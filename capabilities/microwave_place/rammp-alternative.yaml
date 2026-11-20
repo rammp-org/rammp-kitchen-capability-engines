@@ -44,7 +44,9 @@ params:
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # flange face to the closed fingertips (m)
+  # Test the touchscreen route without planning or commanding hardware. Keep false for placement runs.
+  ui_test_mode: false
+  # flange face to the closed fingertips with the 14 mm sensor puck (m)
   tip_past_tool: 0.05955
   # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
   vz_stop: -0.01
