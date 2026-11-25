@@ -76,7 +76,9 @@ Action = engine_class("Action", dataclass=dataclass, field=field)
 Base = engine_class(
     "CapabilityEngine",
     {"availability"},
-    ActionAvailability=lambda action_id, available: SimpleNamespace(action_id=action_id, available=available),
+    ActionAvailability=lambda action_id, available, reason="": SimpleNamespace(
+        action_id=action_id, available=available, reason=reason
+    ),
 )
 
 
@@ -88,7 +90,7 @@ def _tool_T_cam_unused(arm, camera):
     raise NotImplementedError("mock mode never calls this; make()'s non-mock tests fake _grab directly")
 
 
-def _fake_grasp_grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, mock_outcome=None, pace=lambda: None, **motion):
+def _fake_grasp_grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, mock_outcome=None, pace=lambda: None, held=lambda: None, **motion):
     """A stand-in for grasp.grab's own mock branch (detect, open, approach, close, raise): this offline
     harness can't import the real grasp.py (it needs capability_engine.arm, which needs ROS message
     packages not installed here -- see the session notes), so this mirrors grasp.grab's mock checks by
@@ -105,6 +107,7 @@ def _fake_grasp_grab(arm, camera, model, execute, log, progress, grasp_hold=0, m
         raise Abort(mock_outcome.message)
     pace()
     progress("grasp", 70.0, "closing")
+    held()
     pace()
     progress("raise", 85.0)
     return {"executed": True, "raised": True, "grasp_point": [0.0, 0.0, 0.0], "approach": [0.0, 0.0, 1.0], "ring": {}}
@@ -135,6 +138,9 @@ def load():
         "Action": Action,
         "EngineError": EngineError,
         "RunUI": RunUI,
+        "ActionAvailability": lambda action_id, available, reason="": SimpleNamespace(
+            action_id=action_id, available=available, reason=reason
+        ),
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "ui_text": UI_TEXT,
         "grasp": SimpleNamespace(Abort=Abort, grasp_orientation=lambda: np.eye(3), grab=_fake_grasp_grab),
@@ -162,6 +168,7 @@ class FakeCtx:
         self.answers = list(answers)
         self.sent = []
         self.phases = []
+        self.world_writes = []
         self._event = None
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -197,6 +204,9 @@ class FakeCtx:
     def progress(self, phase, pct, message="", pausable=True):
         self.phases.append(phase)
 
+    def write_world_state(self, **updates):
+        self.world_writes.append(updates)
+
 
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
@@ -217,6 +227,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
     node = scope["Capability"]()
     node.mock = False
     node.model = object()  # loaded
+    node.instance_id = "food_container_1"
     node.cfg = {"allow_execute": True, "impedance_gains": "default", **cfg}
     node.get_logger = Mock(return_value=Mock())
     node.fake_ctx = ctx
@@ -276,6 +287,7 @@ def make_mock(scope, ctx, **cfg):
     node.mock = True
     node.model = None
     node.arm = _MockArm()
+    node.instance_id = "food_container_1"
     node.cfg = {
         "allow_execute": True,
         "impedance_gains": "default",
@@ -651,6 +663,44 @@ def test_availability_offers_only_the_ui_grab_on_the_tupperware(scope, tapped, o
     node = scope["Capability"]()
     objects = {} if tapped is None else {"obj": {"perception_class": tapped}}
     assert {a.action_id for a in node.availability("obj", {"objects": objects})} == offered
+
+
+def test_availability_refuses_grab_while_the_gripper_already_holds_something(scope):
+    """Not merely omitted (it still applies to this object) -- refused with a reason, box_opening's own gate,
+    so a second tupperware stays blocked until the first is let go elsewhere."""
+    node = scope["Capability"]()
+    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
+    offered = node.availability("obj", world_state)
+    assert [a.action_id for a in offered] == ["grab_by_brim"]
+    assert offered[0].available is False
+    assert "fd1" in offered[0].reason
+
+
+def test_availability_allows_grab_when_the_gripper_holds_nothing(scope):
+    node = scope["Capability"]()
+    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": None}}
+    offered = node.availability("obj", world_state)
+    assert offered[0].available is True
+
+
+def test_grab_writes_gripper_holding_as_the_gripper_closes(scope):
+    """make_mock's real _grab(), through the fake grasp.grab, calls held() right after the "closing" step and
+    before "raise" -- the same point a real run's grip physically takes hold, so a cancel right after still
+    leaves it written."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    node.execute("grab", {"execute": True}, ctx)
+    assert ctx.world_writes == [{"gripper": {"holding": "food_container_1"}}]
+
+
+def test_grab_does_not_write_world_state_without_a_selected_instance(scope):
+    """A standalone/direct goal (never activated: instance_id stays "") leaves world state untouched, same as
+    box_opening's own guard."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    node.instance_id = ""
+    node.execute("grab", {"execute": True}, ctx)
+    assert ctx.world_writes == []
 
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):

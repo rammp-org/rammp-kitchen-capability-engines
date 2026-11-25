@@ -218,7 +218,20 @@ def level(R):
     return Rotation.from_rotvec(k / np.linalg.norm(k) * angle).as_matrix() @ R
 
 
-def grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, mock_outcome=None, pace=lambda: None, **motion):
+def grab(
+    arm,
+    camera,
+    model,
+    execute,
+    log,
+    progress,
+    grasp_hold=0,
+    mock=False,
+    mock_outcome=None,
+    pace=lambda: None,
+    held=lambda: None,
+    **motion,
+):
     """Detect the ring, then open, approach (view -> pre-grasp -> grasp as one motion, the
     pre-grasp corner blended), close, and raise with the gripper turned level. Dry run (`execute`
     False): detect and plan the approach and the raise with cuRobo, nothing moves. `motion`: the
@@ -230,7 +243,10 @@ def grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, m
     mock-aware), only detect_ring's real camera + model read is swapped for MOCK_EDGE_M/MOCK_RING at
     exactly the point the real one would be read, and mock_outcome's check sits immediately beside each
     step's real one, raising Abort just as it would. `pace` (node.py's mock_phase_s wait): called after
-    every step that doesn't fail; a no-op by default, so a real (non-mock) call need not pass one."""
+    every step that doesn't fail; a no-op by default, so a real (non-mock) call need not pass one.
+    `held` (node.py's world-state write): called once, right after the gripper closes on the brim --
+    before that step's own `pace()`, so a cancel right after the grip still leaves it written; a
+    no-op by default, so a real (non-mock) call, or a dry run, need not pass one."""
     why = arm.not_ready()
     if why is not None:
         raise Abort(why)
@@ -285,6 +301,7 @@ def grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, m
     pace()
     progress("grasp", 70.0, "closing")
     arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    held()
     pace()
 
     # One gentle raise, then HOLD. No re-detect check and no auto-reopen:

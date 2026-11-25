@@ -35,6 +35,7 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL, IMPEDANCE
 from capability_ui import RunUI, cancel_own_run
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import grasp, scene, ui_text
 
@@ -171,8 +172,17 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only the one-press grab (on a tupperware tap); `grab` and `park` stay direct goals."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id == UI_GRAB]
+        """The UI is offered only the one-press grab (on a tupperware tap); `grab` and `park` stay direct goals.
+        Refused (not merely omitted, since it still applies to this object) while the gripper already holds
+        something: `world_state["gripper"]["holding"]`, box_opening's own gate -- a successful grab writes
+        this as the gripper closes (`_grab`'s `held` callback), so a second tupperware stays refused until
+        the first is let go elsewhere (place_container, microwave_place)."""
+        offered = [a for a in super().availability(instance_id, world_state) if a.action_id == UI_GRAB]
+        holding = (world_state.get("gripper") or {}).get("holding")
+        if holding:
+            why = f"the gripper holds {holding}: empty it, attended, before the next grab"
+            return [ActionAvailability(action_id=a.action_id, available=False, reason=why) for a in offered]
+        return offered
 
     def execute(self, action_id, params, ctx):
         if action_id == UI_GRAB:
@@ -349,11 +359,18 @@ class Capability(CapabilityEngine):
         mock_outcome immediately beside its real check, raising grasp.Abort just as the real one would -- a
         change to this order, or to what a step checks, is automatically the mock's too. self.arm's calls are
         unconditional either way (ArmInterface is itself mock-aware). pace(): mock_phase_s's wait, a no-op
-        unless self.mock."""
+        unless self.mock. held(): writes world_state's gripper.holding as the gripper actually closes on the
+        brim (grasp.grab's "closing" step, in both mock and real runs) -- before pace()'s own checkpoint, so
+        a cancel right after the grip still leaves the world state said, same as box_opening's own gate
+        (availability() above refuses a further grab while it reads holding)."""
 
         def pace():
             if self.mock:
                 self._mock_pace(ctx)
+
+        def held():
+            if self.instance_id:
+                ctx.write_world_state(gripper={"holding": self.instance_id})
 
         why = self.arm.not_ready()
         if why is not None:
@@ -414,6 +431,7 @@ class Capability(CapabilityEngine):
                 mock=self.mock,
                 mock_outcome=mock_outcome,
                 pace=pace,
+                held=held,
                 **motion,
             ),
         }
