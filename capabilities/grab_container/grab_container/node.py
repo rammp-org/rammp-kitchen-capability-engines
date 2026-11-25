@@ -26,7 +26,9 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
     make action CAP=grab_container ACTION=grab PARAMS='{"execute": false}'
 """
 
+import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import rammp_arm
@@ -57,6 +59,15 @@ PARAMS = {
     "home_joints": [0.067, -1.8971, -3.137, -2.2691, -0.211, -0.6831, 1.725],
     # the driver's impedance profile for `impedance` goals: default, soft, medium or stiff
     "impedance_gains": "default",
+    # the mock only (mock: true): every failure grab can really report, cycled through once each (in the
+    # order the real grab would meet them), this many attempts apiece, before the mock always succeeds --
+    # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the
+    # default). 0 turns the cycle off: the mock always succeeds, as it did before this parameter existed
+    "mock_fail_repeat": 1,
+    # the mock only (mock: true): how long each of its steps lasts, in seconds. 0.0 (the default): the whole
+    # run is over at once. A second or two and the UI's progress panel can actually be seen (and Stop tried
+    # on it) between steps, with no arm -- see box_opening's own mock_phase_s for the same idea
+    "mock_phase_s": 1.0,
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 GRAB = {"type": "object", "properties": {**EXECUTE["properties"], "impedance": {"type": "boolean", "default": False}}}
@@ -72,6 +83,47 @@ UI_RETRY_STEPS = ("", "home", "locate", "view", "detect")
 # How long the retry question waits for Grab (s): under the orchestrator's 120 s execute timeout (REVIEW_RULES O3),
 # which feat/orchestrator resets on each progress report. No answer ends the action with its refusal.
 UI_PROMPT_TIMEOUT_S = 90.0
+
+
+class MockOutcome:
+    """One MOCK_OUTCOME_CYCLE entry: `step` names where real grab() meets it -- "execution_disabled" is
+    _ui_run's own allow_execute gate, checked before anything moves (never reached in mock mode today,
+    hence mocked here instead); "home"/"locate"/"view"/"detect"/"approach" are the checks grasp.Abort is
+    really raised from. `message` is worded as the real failure would be (ui_text.reason()'s regexes key
+    off it), so a rehearsed failure's panel reads exactly as the real one's would."""
+
+    def __init__(self, code, step, message):
+        self.code = code
+        self.step = step
+        self.message = message
+
+
+# every failure grab can really report, cycled through once each (mock_fail_repeat attempts apiece) in the
+# order the real grab would meet them, before the mock always succeeds. "execution_disabled" is raised
+# directly (EngineError, as _ui_run's own gate does); the rest are raised as grasp.Abort at the named step,
+# exactly where the real check lives, so _direct()'s `except grasp.Abort` and _ui_run's UI_RETRY_STEPS/Done
+# handling apply unchanged -- a mock failure is indistinguishable, downstream, from a real one.
+MOCK_OUTCOME_CYCLE = (
+    MockOutcome(
+        "execution_disabled",
+        "execution_disabled",
+        f"{ui_text.TITLE} is disabled: launch with allow_execute:=true for an attended run.",
+    ),
+    MockOutcome("home_failed", "home", "home: PLANNING_FAILED -- HOLDING HERE"),
+    MockOutcome("locate_failed", "locate", "no 'food container' >= 0.5 in the scene camera (sees ['table'])"),
+    MockOutcome("view_failed", "view", "view: PLANNING_FAILED -- HOLDING HERE"),
+    MockOutcome(
+        "detect_failed", "detect", "ring not seen stably (2/5 good frames; rejected: no ring detected x3)"
+    ),
+    MockOutcome("approach_failed", "approach", "approach: driver refused the move -- HOLDING HERE"),
+)
+
+# mock (mock: true) only: a stand-in for scene.locate_container/tool_T_cam's real scene camera + perception
+# (neither is mock-aware of its own). view_pose/grasp_targets/level's geometry then runs completely
+# unchanged on these, same as it would on a real detection -- nothing here is read off a real sensor.
+MOCK_CONTAINER_POINT_M = np.array([0.5, 0.0, 0.1])
+MOCK_CONTAINER_OBJ = SimpleNamespace(instance_id="food_container_mock", score=0.99)
+MOCK_TOOL_T_CAM = (np.eye(3), np.array([0.03, 0.0, 0.05]))
 
 
 class _PhaseCtx:
@@ -109,6 +161,8 @@ class Capability(CapabilityEngine):
         # the detector's loading (a Future): from startup, so the first grab finds it warm; a grab
         # starts it again after a failed load
         self.model = None if self.mock else ThreadPoolExecutor(1).submit(self._load_model)
+        # mock_fail_repeat's per-action_id attempt count (mock only); see _mock_outcome
+        self._mock_attempts = {}
         grasp.GRASP_DEPTH_M = self.cfg["grasp_depth_m"]
         grasp.N_FRAMES = self.cfg["detect_frames"]
         self.get_logger().info(
@@ -127,25 +181,81 @@ class Capability(CapabilityEngine):
 
     def _direct(self, action_id, params, ctx, sensors=None):
         """`grab` or `park`. `sensors()`: the (wrist, scene camera, detections) to use; None makes them for this run
-        (_sensors)."""
-        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
-        note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
-        if self.mock:
-            ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
-            return {"executed": False, "mock": True}
+        (_sensors).
 
-        log = self.get_logger().info
-        if action_id == "grab" and self.model is None:  # a failed load: again, while the arm moves
-            self.model = ThreadPoolExecutor(1).submit(self._load_model)
+        mock (self.mock: true): `park`/`_grab`/`grasp.grab` run exactly as a real call would -- the same checks,
+        in the same order, reporting the same ctx.progress steps -- there is no separate mock copy of this logic
+        to fall out of step with them. self.arm's own calls are made completely unconditionally (ArmInterface is
+        itself mock-aware: every motion it's asked for succeeds, with no real driver, when it was built with
+        mock: true); only the perception this engine reads with no mock-awareness of its own
+        (scene.locate_container/tool_T_cam, grasp.detect_ring -- all three need a real camera) is swapped for a
+        canned-but-plausible stand-in, at the exact point the real one would be read. mock_fail_repeat's cycle is
+        resolved once here (_mock_outcome) into one scripted MOCK_OUTCOME_CYCLE entry (or None) and threaded
+        through as `mock_outcome`; each step's check for it sits immediately beside that step's real check, so a
+        scripted mock failure is raised in exactly the place, and exactly the shape (grasp.Abort), a real one
+        would be. execute is forced true: a mock run always "executes" (nothing really moves, so there is no
+        dry-run/execute distinction for it, as there was none for the old, separate mock)."""
+        execute = True if self.mock else bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        note = (
+            "allow_execute is false: ran as a DRY RUN"
+            if not self.mock and params.get("execute") and not execute
+            else ""
+        )
+        mock_outcome = self._mock_outcome(action_id) if self.mock else None
+        if mock_outcome is not None and mock_outcome.step == "execution_disabled":
+            # not a real grab's outcome (never raised by _grab/grasp.grab): _ui_run's own allow_execute gate,
+            # which mock mode never reaches on its own, is rehearsed directly here instead.
+            raise EngineError("execution_disabled", mock_outcome.message, recoverable=True)
         try:
+            log = self.get_logger().info
             if action_id == "park":
-                return {**grasp.park(self.arm, execute, log), "note": note}
+                extra = {"mock": True} if self.mock else {}
+                return {**grasp.park(self.arm, execute, log), **extra, "note": note}
+            if action_id == "grab" and self.model is None and not self.mock:  # a failed load: again, while moving
+                self.model = ThreadPoolExecutor(1).submit(self._load_model)
             gains = self.cfg["impedance_gains"]
             motion = {"control_mode": IMPEDANCE, "gains": gains} if params.get("impedance") else {}
-            wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
-            return {**self._grab(wrist, scene_cam, detections, execute, log, ctx, motion), "note": note}
+            if self.mock:  # no real camera/tf/detections subscriptions to make
+                wrist, scene_cam, detections = None, None, None
+            else:
+                wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
+            result = self._grab(wrist, scene_cam, detections, execute, log, ctx, motion, mock_outcome)
+            extra = {"mock": True} if self.mock else {}
+            return {**result, **extra, "note": note}
         except grasp.Abort as e:
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
+
+    def _mock_outcome(self, action_id):
+        """The outcome (if any) this mock attempt at `action_id` simulates: None (it succeeds), or one of
+        MOCK_OUTCOME_CYCLE's entries. mock_fail_repeat attempts show each entry before the next one takes
+        its turn, in order; every entry having had its turn, every further attempt succeeds. The count is
+        kept per action_id ("grab"): grab's own internal Retry re-calls _direct("grab", ...) within the
+        SAME _ui_run while loop (no new goal, unlike box_opening's retry), which is exactly what makes a
+        retried attempt meet the next scripted failure rather than repeating the first one forever. 0 (or
+        less) turns the whole cycle off."""
+        repeat = int(self.cfg.get("mock_fail_repeat", 1))
+        if repeat <= 0:
+            return None
+        attempts = getattr(self, "_mock_attempts", None)
+        if attempts is None:
+            attempts = self._mock_attempts = {}
+        attempt = attempts.get(action_id, 0)
+        attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return MOCK_OUTCOME_CYCLE[index] if index < len(MOCK_OUTCOME_CYCLE) else None
+
+    def _mock_pace(self, ctx):
+        """mock_phase_s (mock only): paces one step with a short wait, checkpoint()d throughout (ctx.checkpoint
+        is the Stop/cancel point: Stop/cancel still interrupts promptly mid-wait, exactly as a real motion's own
+        wait would be) -- 0.0 (the default): no wait, as before mock_phase_s existed."""
+        phase_s = max(0.0, float(self.cfg.get("mock_phase_s", 0.0)))
+        until = time.monotonic() + phase_s
+        while True:
+            ctx.checkpoint()
+            remaining = until - time.monotonic()
+            if remaining <= 0.0:
+                return
+            time.sleep(min(0.05, remaining))
 
     def _sensors(self):
         """(wrist camera, scene camera, scene detections) on one tf buffer. Their subscriptions are per action
@@ -234,25 +344,45 @@ class Capability(CapabilityEngine):
                 ui.done(ui_text.DONE if result.get("raised", True) else ui_text.DONE_NOT_RAISED)
             return result
 
-    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion):
+    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, mock_outcome=None):
+        """mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
+        mock_outcome immediately beside its real check, raising grasp.Abort just as the real one would -- a
+        change to this order, or to what a step checks, is automatically the mock's too. self.arm's calls are
+        unconditional either way (ArmInterface is itself mock-aware). pace(): mock_phase_s's wait, a no-op
+        unless self.mock."""
+
+        def pace():
+            if self.mock:
+                self._mock_pace(ctx)
+
         why = self.arm.not_ready()
         if why is not None:
             raise grasp.Abort(why)
         home = self.cfg["home_joints"]
         if execute:
             ctx.progress("home", 0.0)
+            if mock_outcome is not None and mock_outcome.step == "home":
+                raise grasp.Abort(mock_outcome.message)
             if not self.arm.go_to_joint_config(home, "home", **motion):
                 raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+            pace()
         else:
             plan = self.arm.plan_to_joints(home, self.arm.raw_joints())
             if not plan.success:
                 raise grasp.Abort(f"home: cuRobo found no path ({plan.message}) -- arm not commanded")
             log(f"home             cuRobo {len(plan.t):3d} pts  {plan.t[-1]:.1f} s")
         ctx.progress("locate", 2.0)
-        c, obj = scene.locate_container(detections, scene_cam)
-        pos, quat = scene.view_pose(c, grasp.grasp_orientation(), scene.tool_T_cam(self.arm, wrist))
+        if mock_outcome is not None and mock_outcome.step == "locate":
+            raise grasp.Abort(mock_outcome.message)
+        if self.mock:  # no real scene camera/perception: a canned stand-in (see MOCK_CONTAINER_POINT_M's comment)
+            c, obj, t_T_c = MOCK_CONTAINER_POINT_M, MOCK_CONTAINER_OBJ, MOCK_TOOL_T_CAM
+        else:
+            c, obj = scene.locate_container(detections, scene_cam)
+            t_T_c = scene.tool_T_cam(self.arm, wrist)
+        pos, quat = scene.view_pose(c, grasp.grasp_orientation(), t_T_c)
         log(f"{obj.instance_id} ({obj.score:.2f}) at {np.round(c, 3)}; view from {np.round(pos, 3)}")
         located = {"container": obj.instance_id, "container_point": c.tolist(), "view_pose": pos.tolist()}
+        pace()
         if not execute:
             plan = self.arm.plan_to_pose(pos, quat, home)  # from home, where the run will start
             if not plan.success:
@@ -261,10 +391,32 @@ class Capability(CapabilityEngine):
             log("DRY: located and planned the view only (the grasp is detected from the view)")
             return {"executed": False, **located}
         ctx.progress("view", 5.0)
+        if mock_outcome is not None and mock_outcome.step == "view":
+            raise grasp.Abort(mock_outcome.message)
         if not self.arm.go_to_ee_pose(pos, quat, "view", **motion):
             raise grasp.Abort(f"view: {self.arm.last_error} -- HOLDING HERE")
-        log(f"wrist image turned {90 * wrist.set_upright()} deg for the detector (world up = image up)")
-        return {**located, **grasp.grab(self.arm, wrist, self._model(), True, log, ctx.progress, HOLD_LEVEL, **motion)}
+        if self.mock:
+            log("wrist image turned 0 deg for the detector (mock: no real camera)")
+        else:
+            log(f"wrist image turned {90 * wrist.set_upright()} deg for the detector (world up = image up)")
+        pace()
+        model = None if self.mock else self._model()
+        return {
+            **located,
+            **grasp.grab(
+                self.arm,
+                wrist,
+                model,
+                True,
+                log,
+                ctx.progress,
+                HOLD_LEVEL,
+                mock=self.mock,
+                mock_outcome=mock_outcome,
+                pace=pace,
+                **motion,
+            ),
+        }
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):
         from .camera import Camera

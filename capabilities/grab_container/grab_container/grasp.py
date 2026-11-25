@@ -61,6 +61,12 @@ RADIUS_TOL_M = 0.003  # a fit off by more is a partial or wrong mask
 FIT_RMS_M = 0.004  # the outline's rms distance from its circle (good views: 1.5-2 mm)
 DETECT_TIMEOUT_S = 3.0  # N_FRAMES good frames within this, or grab refuses
 
+# mock (mock: true) only: a stand-in for detect_ring's real wrist camera + YOLO model (neither is
+# mock-aware of its own). grasp_targets/level's geometry then runs completely unchanged on this, same as
+# it would on a real detection -- nothing here is read off a real sensor.
+MOCK_EDGE_M = np.array([0.42, 0.0, 0.08])
+MOCK_RING = {"radius": RING_RADIUS_M, "spread_m": 0.001, "fit_rms_m": 0.0015, "conf": 0.95, "rejected": "none"}
+
 # gripper
 GRIP_OPEN = 0.0
 GRIP_CLOSE = 1.0  # CLOSE stalls on the ring at the force ceiling
@@ -212,17 +218,26 @@ def level(R):
     return Rotation.from_rotvec(k / np.linalg.norm(k) * angle).as_matrix() @ R
 
 
-def grab(arm, camera, model, execute, log, progress, grasp_hold=0, **motion):
+def grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, mock_outcome=None, pace=lambda: None, **motion):
     """Detect the ring, then open, approach (view -> pre-grasp -> grasp as one motion, the
     pre-grasp corner blended), close, and raise with the gripper turned level. Dry run (`execute`
     False): detect and plan the approach and the raise with cuRobo, nothing moves. `motion`: the
     moves' keyword arguments (control_mode, gains). `grasp_hold`: the grasp waypoint's hold
-    (HOLD_*), the pre-grasp -> rim leg (default 0, HOLD_NONE). Returns the result payload."""
+    (HOLD_*), the pre-grasp -> rim leg (default 0, HOLD_NONE). Returns the result payload.
+
+    mock (mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry from node.py, or None): the SAME checks
+    run, in the SAME order, as a real call -- `arm`'s own calls stay unconditional (ArmInterface is itself
+    mock-aware), only detect_ring's real camera + model read is swapped for MOCK_EDGE_M/MOCK_RING at
+    exactly the point the real one would be read, and mock_outcome's check sits immediately beside each
+    step's real one, raising Abort just as it would. `pace` (node.py's mock_phase_s wait): called after
+    every step that doesn't fail; a no-op by default, so a real (non-mock) call need not pass one."""
     why = arm.not_ready()
     if why is not None:
         raise Abort(why)
     progress("detect", 0.0)
-    edge, ring = detect_ring(camera, model)
+    if mock_outcome is not None and mock_outcome.step == "detect":
+        raise Abort(mock_outcome.message)
+    edge, ring = (MOCK_EDGE_M, MOCK_RING) if mock else detect_ring(camera, model)
     log(
         f"ring: radius {ring['radius'] * 100:.2f} cm, {N_FRAMES} frames agree to {ring['spread_m'] * 1000:.1f} mm, "
         f"fit rms <= {ring['fit_rms_m'] * 1000:.1f} mm, conf >= {ring['conf']:.2f} (rejected: {ring['rejected']})"
@@ -241,6 +256,7 @@ def grab(arm, camera, model, execute, log, progress, grasp_hold=0, **motion):
         PoseTarget(tuple(pre), tuple(quat), blend_radius=BLEND_M, speed_scale=APPROACH_SPEED_SCALE),
         PoseTarget(tuple(p_grasp), tuple(quat), hold=grasp_hold, speed_scale=APPROACH_SPEED_SCALE),
     ]
+    pace()
 
     if not execute:
         progress("approach", 30.0, "dry run: planning")
@@ -260,11 +276,16 @@ def grab(arm, camera, model, execute, log, progress, grasp_hold=0, **motion):
 
     progress("grasp", 10.0, "opening")
     arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    pace()
     progress("approach", 30.0, "view -> pre-grasp -> grasp, one motion")
+    if mock_outcome is not None and mock_outcome.step == "approach":
+        raise Abort(mock_outcome.message)
     if not arm.go_to_ee_poses(through, "approach", **motion):
         raise Abort(f"approach: {arm.last_error} -- HOLDING HERE")
+    pace()
     progress("grasp", 70.0, "closing")
     arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    pace()
 
     # One gentle raise, then HOLD. No re-detect check and no auto-reopen:
     # the wrist camera moves with the arm, so a re-detect after lifting isn't
