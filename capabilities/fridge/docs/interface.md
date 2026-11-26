@@ -505,3 +505,10 @@ configured alternative view to start sooner.
 On ROS Humble, action-scoped subscriptions omit the automatic incompatible-QoS
 warning callback to avoid destruction races. Subscription QoS and matching
 remain the same.
+
+`open_step_through` defaults to false. In commissioning mode use the parked
+**Open Fridge Door** button. The chair stays parked and speed is 0.2. The UI
+requires confirmation before the look, approach, gripper close, pull, release
+and post-release motion. A missing answer or Stop ends the action at the
+current phase. A failed grasp check holds for attended recovery. Use the site
+recovery procedure if the hand is at the bar. Keep wrist re-look motion off.

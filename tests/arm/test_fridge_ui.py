@@ -641,3 +641,23 @@ def _no_ui_wrap(monkeypatch):
     from capability_ui import panels as ui_panels
 
     monkeypatch.setattr(ui_panels, "WRAP_CHARS", 10**6)
+
+
+def test_step_through_stops_before_unconfirmed_release(clock):
+    ctx = Ctx(clock, ["look", "approach", "close", "pull", None, "done"])
+    reached = []
+
+    def phases(action_id, params, cap):
+        assert params == {"execute": True, "speed": 0.2, "base_moves": False}
+        for phase in ("look", "approach", "close", "pull", "release", "withdraw"):
+            cap._confirm_open_phase(ctx, phase)
+            reached.append(phase)
+
+    phases.with_cap = True
+    cap = engine(phases)
+    cap.cfg["open_step_through"] = True
+    with pytest.raises(EngineError, match="No confirmation for the release phase") as raised:
+        press(cap, "open_door_ui", ctx)
+    assert raised.value.error_code == "step_through_stopped"
+    assert reached == ["look", "approach", "close", "pull"]
+    assert "hand may still be holding" in ctx.panels[-1]["message"]

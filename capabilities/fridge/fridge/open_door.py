@@ -1322,7 +1322,7 @@ class GraspUnconfirmed(Refused):
 
 
 @timing.timed("grasp_close")
-def confirm_grasp(ai):
+def confirm_grasp(ai, *, hold_on_failure=False):
     if ai.gripper(1.0, force=F.GRASP_FORCE) is False:
         raise Refused("Gripper close did not complete. Check whether the hand is on the handle.")
     grip = ai.gripper_state() if hasattr(ai, "gripper_state") else None
@@ -1333,6 +1333,8 @@ def confirm_grasp(ai):
     if grip is not None and not grip.present:
         raise Refused("Gripper feedback unavailable. Check whether the hand is on the handle.")
     if not F.GRASP_GAP_MIN_M <= gap <= F.GRASP_GAP_MAX_M:
+        if hold_on_failure:
+            raise Refused(f"Grasp unconfirmed ({gap * 1000:.1f} mm). Check whether the hand is on the handle.")
         P._release(ai)
         if 0.0 <= gap < F.GRASP_GAP_MIN_M:
             raise GraspUnconfirmed(
@@ -1384,8 +1386,13 @@ def can_replan_swing(plan, measured_deg, end_error):
 def execute_open(ai, planner, plan, *, fast=False):
     """Approach, confirm closure, swing under impedance, then release at rest."""
     cand, model = plan["cand"], plan["model"]
+    confirm = getattr(planner, "confirm_phase", None)
+    if confirm is not None:
+        confirm("approach")
     st = ai.get_state()
     if float(st["gripper_pos"]) > 0.2:
+        if confirm is not None:
+            raise Refused("Step-through requires open jaws before approach. Check whether the hand is on the handle.")
         say("gripper is closed -- opening it first")
         P._release(ai)
     if not planner.run(plan["approach"], "approach"):
@@ -1396,7 +1403,11 @@ def execute_open(ai, planner, plan, *, fast=False):
         raise Refused(f"Tracking {e * 100:.1f} cm at the grasp -- ABORT, gripper untouched.")
     hook = cand.get("hook", False)
     if not hook:
-        confirm_grasp(ai)
+        if confirm is not None:
+            confirm("close")
+            confirm_grasp(ai, hold_on_failure=True)
+        else:
+            confirm_grasp(ai)
     dc.DOOR_FILE.unlink(missing_ok=True)
     relocalize.ref_file().unlink(missing_ok=True)
     save_door_geometry(**plan["door"], door_mid=plan.get("door_mid"))
@@ -1444,6 +1455,8 @@ def execute_open(ai, planner, plan, *, fast=False):
         hook_closure_at_grasp = position
         if (grip is not None and not grip.present) or not np.isfinite(position) or position <= 0.2:
             raise Refused("No valid closed gripper feedback after the hook command.")
+    if confirm is not None:
+        confirm("pull")
     say(f"swing {plan['swing_deg']} deg, to a stop there ({float(sw.joined.t[-1]):.1f} s); then the gripper opens")
     # the door, not the plan, sets where the hand ends (F.SWING_END_TOL_M): judged by the angle it reached
     with HookLoadTrace(ai, plan["door"]) if hook else ArcTrace(ai) as arc:
@@ -1497,6 +1510,8 @@ def execute_open(ai, planner, plan, *, fast=False):
         plan["after"].replan = True
     elif not ok:
         return False
+    if confirm is not None:
+        confirm("release")
     P._release(ai, early=fast)  # held at the pull angle until the gripper clears the handle
     say(f"released: gripper {float(ai.get_state()['gripper_pos']):.2f}")
     return True
@@ -2018,6 +2033,9 @@ def run(
             return False
         if not plan["cand"].get("hook"):
             record_proven(plan, geom, "arm")  # the swing finished on the arm: tried before ones that only planned
+        confirm = getattr(planner, "confirm_phase", None)
+        if confirm is not None:
+            confirm("withdraw")
         ok = timing.timed("post_pull")(after.execute)(ai, planner, drive_chair)
         if ok and plan["cand"].get("hook"):
             P.FINAL_ANGLE_DEG = float(load_door()["door_open_deg"])

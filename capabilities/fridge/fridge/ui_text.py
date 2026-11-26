@@ -351,9 +351,7 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         hit = _match(_BASE_ERRORS, raw)
         reason = hit[0] if hit else explain(raw)[0]
         state = "The wheelchair and the arm are stopped."
-        todo = (
-            "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
-        )
+        todo = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
         drove = False  # said already
     elif code == "no_answer":
         reason = "There was no answer on the screen in time, so the fridge action ended."

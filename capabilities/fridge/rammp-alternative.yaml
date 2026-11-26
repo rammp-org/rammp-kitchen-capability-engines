@@ -38,6 +38,7 @@ params:
   # false: every goal is a dry run (detect, plan, gate; nothing moves), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).
   mount_tilt_deg: 0

@@ -146,6 +146,7 @@ PARAMS = {
     "docking_max_yaw_speed": 0.12,
     "docking_enabled": False,  # fixture A / Gen1.5, after verifying the route and odometry datum on hardware
     "open_timing_enabled": False,
+    "open_step_through": False,
     "open_early_empty_view_switch": False,
     "open_wrist_relook_enabled": False,  # alternate wrist motion needs calibrated scene geometry
     "open_scene_fallback_enabled": False,  # retry a refused fixed-base wrist look on the scene camera
@@ -407,6 +408,8 @@ class Capability(CapabilityEngine):
         shown or waited for: a move or retry it would ask for ends the goal as the direct action would."""
         action_id, label, ui_params = UI_ACTIONS[ui_id]
         params = dict(ui_params)
+        if ui_id == "open_door_ui" and self.cfg.get("open_step_through"):
+            params.update(speed=0.2, base_moves=False)
         title = UI_TITLE[action_id]
         log = self.get_logger()
         # the clock is this module's `time`, so a test can run the waits on a fake one
@@ -510,7 +513,7 @@ class Capability(CapabilityEngine):
         says so, or a bug (None). Not a refusal before or without the grasp, a gate, bad settings or the base."""
         if action_id != "open":
             return False
-        if error is None or error.error_code == "stopped":
+        if error is None or error.error_code == "stopped" or (error.payload or {}).get("possibly_holding", False):
             return True
         return error.error_code == "refused" and any(t in str(error) for t in ("on the handle", "holding the handle"))
 
@@ -565,6 +568,31 @@ class Capability(CapabilityEngine):
         if not ui.connected:
             return False
         raise EngineError("no_answer", f"no answer on the UI in {constants.UI_PROMPT_TIMEOUT_S:.0f} s", True)
+
+    def _confirm_open_phase(self, ctx, phase):
+        ctx.checkpoint()
+        descriptions = {
+            "look": "The chair must be parked at the surveyed mark. Confirm to look and plan.",
+            "approach": "Verify the path and open jaws. Confirm to approach the handle.",
+            "close": "Verify the jaws straddle the bar. Confirm to close the gripper.",
+            "pull": "Verify the grasp and door sweep. Confirm to pull.",
+            "release": "Verify the supported door and stationary arm. Confirm to release the grip.",
+            "withdraw": "Verify the jaws are clear of the bar and the path is clear. Confirm to continue off the bar.",
+        }
+        ui = self._ui
+        pressed = ui.ask(
+            descriptions[phase],
+            [{"button_id": phase, "label": "Continue"}],
+            timeout_s=constants.UI_PROMPT_TIMEOUT_S,
+        )
+        ctx.checkpoint()
+        if pressed != phase:
+            raise EngineError(
+                "step_through_stopped",
+                f"No confirmation for the {phase} phase. The action ended before that phase.",
+                payload={"possibly_holding": phase in {"pull", "release", "withdraw"}},
+            )
+        ui.moving(UI_MOVING["open"])
 
     def _ui_ask_move(self, ui, action_id, move, then):
         """Ask for the wheelchair move `move` (m, + back), then Continue (or Stop)."""
@@ -869,6 +897,21 @@ class Capability(CapabilityEngine):
                 "drive_base drives the wheelchair itself; chair_moved is for after you moved it by hand -- send one",
                 recoverable=True,
             )
+        step_through = action_id == "open" and execute and self.cfg.get("open_step_through", False)
+        if step_through and (
+            getattr(self, "_ui", None) is None
+            or profile != "standard"
+            or drive_base
+            or params.get("base_moves", True)
+            or params.get("chair_moved")
+            or params.get("release_only")
+            or self.cfg.get("open_wrist_relook_enabled")
+        ):
+            raise EngineError(
+                "step_through_parked_only",
+                "Step-through requires the stationary Open Fridge Door button, with wrist re-look motion disabled.",
+                recoverable=True,
+            )
         if action_id == "go_to_start":  # mock too: self.arm's mock plans and moves the mock joints
             return self._go_to_start(ctx, execute, speed, note)
         if self.mock:
@@ -880,6 +923,9 @@ class Capability(CapabilityEngine):
             self._fk = Chain(self.arm.robot_description())
         world = self._planner_world()
         planner = Planner(self.arm, world, self._fk, ctx.checkpoint, budget_s=constants.PLAN_BUDGET_S)
+        if step_through:
+            planner.confirm_phase = partial(self._confirm_open_phase, ctx)
+            planner.confirm_phase("look")
         # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends
         camera = WristCamera(  # the detection camera (detect_camera): the wrist's or the scene's
             self,

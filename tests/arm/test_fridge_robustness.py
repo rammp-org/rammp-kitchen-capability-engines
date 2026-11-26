@@ -170,3 +170,21 @@ def test_retry_stationary_check_requires_full_world_validation(fridge):
     arm.blend = lambda *args, **kwargs: SimpleNamespace(success=False, message="infeasible state")
     with pytest.raises(planning.StartNotClear, match="stationary check: infeasible state"):
         planner.preflight_start(obstacles, q, q, grasp_retry=True)
+
+
+def test_step_through_unconfirmed_grasp_holds_for_operator(fridge):
+    arm, planner, _ = fridge
+    phases = []
+    planner.confirm_phase = phases.append
+    close = arm.gripper
+
+    def empty(position, **kwargs):
+        close(position, **kwargs)
+        arm.gripper_pos = 1.0
+
+    arm.gripper = empty
+    with pytest.raises(open_door.Refused, match="Grasp unconfirmed"):
+        open_door.run(arm, planner, True, push=False, around=False, swing_deg=60)
+    assert phases == ["approach", "close"]
+    assert [position for position, _, _ in arm.grips] == [1]
+    assert len(arm.sent) == 1
