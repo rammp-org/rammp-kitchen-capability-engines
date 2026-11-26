@@ -172,6 +172,8 @@ class Planner:
         self.search_t0 = self.t0  # when the current search started (search()): the budget's clock
         self.deadline = None  # shared deadline for bounded open preflight
         self.last_failure = {}
+        self.last_motion_stop = None
+        self.motion_monitor = None
         self.plans = 0
         self.feedback_settle = False
         self.finished = False  # the last run(): the driver ran the whole trajectory (no stop), wherever the tool ended
@@ -601,6 +603,7 @@ class Planner:
         limit, rad) instead of stiff position control. `events`: [(t s into the trajectory, fn)] called while it runs (a
         thread: the gripper closing or opening as the arm moves). Returns True when the driver finished the trajectory
         and the tool ended within `tol` (m) of the last goal."""
+        self.last_motion_stop = None
         plan = motion.joined
         q_now = np.asarray(self.arm.get_state()["position"], float)
         off = np.degrees(np.max(np.abs(_short_delta(motion.q0, q_now))))
@@ -618,6 +621,9 @@ class Planner:
                 control_mode=IMPEDANCE,
                 gains={k: impedance[k] for k in ("kq", "zeta", "torque_limit")},
             )
+        if self.motion_monitor is not None:
+            self.motion_monitor()
+            kw["monitor"] = self.motion_monitor
         thread = _timed_events(events, self.say_error) if events else None
         res = None
         try:
@@ -633,7 +639,14 @@ class Planner:
                 thread.join(timeout=10.0)
         self.finished = res.error_code == 0
         if not self.finished:
-            say(f"{label}: STOPPED ({rammp_arm.ERRORS.get(res.error_code, res.error_code)} {res.error_string})")
+            error_name = rammp_arm.ERRORS.get(res.error_code, str(res.error_code))
+            self.last_motion_stop = {
+                "phase": label,
+                "driver_code": res.error_code,
+                "driver_error": error_name,
+                "driver_message": res.error_string,
+            }
+            say(f"{label}: STOPPED ({error_name} {res.error_string})")
             return False
         if not self.feedback_settle:
             time.sleep(SETTLE_S)

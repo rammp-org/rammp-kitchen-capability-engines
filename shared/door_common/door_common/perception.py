@@ -273,6 +273,15 @@ class WristCamera:
             "score": float(obj.score),
         }
 
+    def frame_age_s(self):
+        """Age of the oldest image in the most recent synchronized RGB-D pair."""
+        with self._lock:
+            if self._latest is None:
+                return float("inf")
+            color, _, depth = self._latest
+            now = self.node.get_clock().now().nanoseconds
+            return max(abs(now - Time.from_msg(image.header.stamp).nanoseconds) for image in (color, depth)) / 1e9
+
     def require_frames_after_now(self):
         """Invalidate cached RGB-D and accept only images captured after this call."""
         with self._lock:

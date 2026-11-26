@@ -1147,13 +1147,14 @@ class ArmInterface:
             self._forget(send)
             self._fail(Refused, f"{label}: goal REJECTED" + (" -- nothing moved" if moves else ""))
         rf.add_done_callback(lambda _: self._forget(send))
+        if path or monitor is not None:
+            self.monitor_stopped = False
         if path:
             # record the measured tool path while the goal runs (`last_path`: [(t, x, y, z)], from
             # the /ee_state callback) -- in impedance mode this is where the door actually let the
             # hand go
             self.last_path = []
             self._path_t0 = time.monotonic()
-            self.monitor_stopped = False
         res = None
         try:
             t_end = time.monotonic() + _remaining(timeout_s, deadline)
@@ -1289,12 +1290,14 @@ class ArmInterface:
         gains=None,
         speed_scale=1.0,
         feedback=None,
+        monitor=None,
     ) -> TrajectoryResult:
         """The driver's /execute_joint_trajectory, every field: joints `names` through `points`,
         [(t from start s, positions, velocities), ...] sent as given (no timing or interpolation
         added). Tolerances: position (rad), one for all joints or one per joint; None leaves the
         driver's default. `gains`: see _impedance_gains(). `feedback`: called with each
-        GoalFeedback on the executor (it must not block). Blocking; a cancel of the action
+        GoalFeedback on the executor (it must not block). A motion monitor returning true
+        or raising cancels the driver goal. Blocking; a cancel of the action
         cancels the goal and raises Cancelled, its end raises NotInAction. Raises Refused when
         the arm must not be commanded (EStopped when e-stopped), the goal is refused or no result
         comes in time."""
@@ -1339,7 +1342,7 @@ class ArmInterface:
         if not self._wait_for_server(self._action(name), self._ctx, STATE_WAIT_S):
             self._fail(StateTimeout, "no /execute_joint_trajectory action server")
         timeout_s = duration + goal_time_tolerance + RESULT_MARGIN_S
-        res = self._run_goal(name, g, timeout_s, name, feedback=feedback)
+        res = self._run_goal(name, g, timeout_s, name, feedback=feedback, monitor=monitor)
         return TrajectoryResult(
             res.error_code, res.error_string, np.array(res.final_error.positions)
         )

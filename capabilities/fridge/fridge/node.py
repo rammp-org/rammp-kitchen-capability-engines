@@ -146,6 +146,8 @@ PARAMS = {
     "docking_max_yaw_speed": 0.12,
     "docking_enabled": False,  # fixture A / Gen1.5, after verifying the route and odometry datum on hardware
     "open_timing_enabled": False,
+    "motion_stop_details": False,
+    "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
     "open_early_empty_view_switch": False,
     "open_wrist_relook_enabled": False,  # alternate wrist motion needs calibrated scene geometry
@@ -937,6 +939,8 @@ class Capability(CapabilityEngine):
             sam3_threshold=self.cfg["sam3_threshold"],
             checkpoint=ctx.checkpoint,
         )
+        if action_id == "open" and execute and self.cfg.get("motion_camera_timeout_s", 0.0) > 0:
+            planner.motion_monitor = partial(self._check_open_camera, camera)
         dc.set_camera(camera)
         dc.set_output(self.get_logger().info)
         shared_open.configure(CHECKPOINT=ctx.checkpoint)  # a cancel stops a long plan, not only a motion
@@ -1134,14 +1138,12 @@ class Capability(CapabilityEngine):
                 raise EngineError("refused", str(e), recoverable=False, payload=payload) from e
             raise EngineError("open_no_motion", str(e), recoverable=True, payload=payload) from e
         except dc.Refused as e:
-            if self._drove:
-                raise EngineError(
-                    "refused",
-                    f"{e} -- the arm holds where it is",
-                    recoverable=True,
-                    payload={"base_motion_attempted": True},
-                ) from e
-            raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
+            payload = {"base_motion_attempted": True} if self._drove else {}
+            if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
+                payload["motion_stop"] = planner.last_motion_stop
+            raise EngineError(
+                "refused", f"{e} -- the arm holds where it is", recoverable=True, payload=payload or None
+            ) from e
         except BaseError as e:  # a wheelchair move stopped part way (or the MIB refused it): the base commanded still
             raise EngineError(
                 "base_stopped",
@@ -1156,8 +1158,14 @@ class Capability(CapabilityEngine):
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
         if not ok:
+            payload = None
+            if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
+                payload = {"motion_stop": planner.last_motion_stop}
             raise EngineError(
-                "stopped", f"the {action_id} stopped short -- the arm holds where it is", recoverable=True
+                "stopped",
+                f"the {action_id} stopped short -- the arm holds where it is",
+                recoverable=True,
+                payload=payload,
             )
         # the post-condition (UI_DOOR_NEEDS): the door open after an open, closed after a close. An open that stopped
         # for a wheelchair move left the door part way, the push still to come: not opened yet (the chair_moved goal
@@ -1168,6 +1176,14 @@ class Capability(CapabilityEngine):
         if action_id == "open" and push_open.FINAL_ANGLE_DEG is not None:
             result["push_final_angle_deg"] = push_open.FINAL_ANGLE_DEG
         return result
+
+    def _check_open_camera(self, camera):
+        if camera.frame_age_s() > self.cfg["motion_camera_timeout_s"]:
+            raise EngineError(
+                "camera_motion_stale",
+                "The synchronized camera stream stopped. Verify the door and gripper before recovery.",
+                recoverable=True,
+            )
 
     def _planner_world(self):
         """This action's PlannerWorld: the scenes it pushes list planner_base_layers, and on the level mount the chair

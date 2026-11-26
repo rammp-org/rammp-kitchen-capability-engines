@@ -712,6 +712,12 @@ def test_a_trajectory_that_stops_short_drops_its_later_events(fridge, monkeypatc
         "swing",
         events=[(0.0, lambda: fired.append("close")), (0.5, lambda: fired.append("open"))],
     )
+    assert planner.last_motion_stop == {
+        "phase": "swing",
+        "driver_code": -1,
+        "driver_error": planning.rammp_arm.ERRORS[-1],
+        "driver_message": "e-stopped",
+    }
     time.sleep(0.7)
     assert fired in ([], ["close"])  # the gripper never opens after the arm stopped
 

@@ -253,3 +253,27 @@ def test_a_gripper_cut_short_by_the_end_of_its_action_returns_false(arm_env, mon
     landing = (Publisher, "publish", False)
     result, _ = run_cut_short(arm_env, monkeypatch, lambda arm: arm.gripper(1.0), landing)
     assert result is False
+
+
+def test_trajectory_monitor_failure_cancels_driver_goal(arm_env):
+    arm, _, fake = arm_env
+    fake.hold_goals(HOLD_S)
+    arm.begin_action(FakeCtx(), None)
+    started = time.monotonic()
+
+    def stale_camera():
+        if time.monotonic() - started >= INTERRUPT_AFTER_S:
+            raise RuntimeError("RGB-D stopped")
+        return False
+
+    try:
+        with pytest.raises(RuntimeError, match="RGB-D stopped"):
+            arm.execute_joint_trajectory(
+                [f"arm_joint_{i}" for i in range(1, 8)],
+                [(0.0, [0.0] * 7, [0.0] * 7), (HOLD_S, [0.1] * 7, [0.0] * 7)],
+                monitor=stale_camera,
+            )
+        assert time.monotonic() - started < HOLD_S
+        assert fake.running() == 0
+    finally:
+        arm.end_action()
