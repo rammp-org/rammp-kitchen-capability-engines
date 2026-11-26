@@ -777,3 +777,11 @@ def test_camera_tf_uses_one_budget_then_checks_buffered_latest(perception, monke
     camera._checkpoint.side_effect = RuntimeError("cancelled")
     with pytest.raises(RuntimeError, match="cancelled"):
         camera._base_T("camera", stamp)
+
+
+def test_missing_transform_reports_tf_instead_of_depth():
+    from fridge import door_normal
+
+    detector = door_normal.make_detector()
+    assert detector.detect_instances([(0.9, None, "handle")], {"base_T_cam": None}) == (None, None)
+    assert detector.last_miss == "camera TF unavailable in arm_mount"

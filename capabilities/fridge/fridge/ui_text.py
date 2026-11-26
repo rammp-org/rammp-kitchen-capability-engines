@@ -17,7 +17,7 @@ HOLDING = "The hand may still be holding the handle."
 HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
 DROVE = "The wheelchair has already moved."
 DROVE_TODO = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
-STOPPED_OPEN = "Have the site operator secure the door and check the grip and arm before any release or movement."
+STOPPED_OPEN = HOLDING_TODO
 
 
 def driving(move):
@@ -105,6 +105,12 @@ def _handle_out_of_range(raw):
 
 # (pattern on the raw message, reason, state or None, todo); {name} fields come from the pattern's groups
 _REFUSALS = (
+    (
+        r"camera TF unavailable",
+        "The arm could not locate the camera in its coordinate frame.",
+        None,
+        "Have the site operator verify camera TF and timestamps before retrying.",
+    ),
     # -- seeing the handle ---------------------------------------------------------------------------------------
     (
         r"NO DETECTION",

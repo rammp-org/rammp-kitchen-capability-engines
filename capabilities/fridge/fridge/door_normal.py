@@ -649,6 +649,9 @@ def make_detector(handle_centre_to_face_m=0.070, **kwargs):
             """Fit up to three distinct handle-sized proposals on this RGB-D frame."""
             self.last_miss = ""
             self.last_door_normal = None
+            if instances and frame["base_T_cam"] is None:
+                self.last_miss = "camera TF unavailable in arm_mount"
+                return None, None
             candidates, why = self._handle_candidates(instances, frame)
             if not candidates:
                 self.last_miss = "; ".join(why) if why else "no SAM 3 handle proposal"
