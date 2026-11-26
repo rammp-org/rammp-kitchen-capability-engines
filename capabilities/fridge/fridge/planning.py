@@ -20,6 +20,7 @@ driver's joint impedance, with timed events (the gripper) while it runs.
 import re
 import threading
 import time
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -777,11 +778,18 @@ class _Events(threading.Thread):
         self.t0 = time.monotonic()
         self._cancelled = threading.Event()
         self.called = []  # the events' times, as each was called
+        self._trace_context = copy_context() if timing.active() else None
 
     def cancel(self):
         self._cancelled.set()
 
     def run(self):
+        if self._trace_context is not None:
+            return self._trace_context.run(self._dispatch)
+        return self._dispatch()
+
+    @timing.timed("arm_timed_events")
+    def _dispatch(self):
         for t, fn in self.events:
             if self._cancelled.wait(max(0.0, self.t0 + t - time.monotonic())):
                 return

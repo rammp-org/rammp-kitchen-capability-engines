@@ -8,6 +8,10 @@ from functools import wraps
 _current = ContextVar("door_timing", default=None)
 
 
+def active():
+    return _current.get() is not None
+
+
 class Trace:
     def __init__(self):
         self.start = time.monotonic()

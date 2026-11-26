@@ -1121,3 +1121,18 @@ def test_the_push_is_checked_against_the_door_where_it_is_at_each_step(fridge):
     assert labels[0].startswith(f"the door at {plan['swing_deg']:.0f} deg")
     assert labels[-1].startswith("the door at 90 deg")
     assert all(any(b["name"] == "door_panel" for b in w) for _, w in push.segment_worlds)
+
+
+def test_real_arm_event_thread_records_opt_in_trace():
+    from door_common import timing
+    from fridge.planning import _timed_events
+
+    called = []
+    with timing.record() as trace:
+        thread = _timed_events(
+            [(0.0, lambda: called.append("jaw"))], lambda _, error: pytest.fail(str(error))
+        )
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert called == ["jaw"]
+    assert [span["name"] for span in trace.spans] == ["arm_timed_events"]
