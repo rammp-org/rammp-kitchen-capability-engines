@@ -1750,9 +1750,7 @@ def release_back_off(ai, planner, execute):
     model = FridgeModel(door)
     planner.search()
     pose = (np.asarray(st["ee_pos"][:3]), np.asarray(st["ee_pos"][3:7]))
-    motion, why = planner.motion(
-        back_off_goals(model, float(door["door_open_deg"]), pose), st["position"], start_pose=pose, from_arm=True
-    )
+    _, motion, why = P.plan_back_off(planner, model, float(door["door_open_deg"]), pose, st["position"], True)
     if motion is None:
         raise Refused(f"back-off: {why} -- NOT releasing, arm untouched.")
     if not execute:

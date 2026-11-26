@@ -127,6 +127,21 @@ def back_off_goals(model, deg, pose, distance=None):
     return goals
 
 
+def plan_back_off(planner, model, deg, pose, q, from_arm):
+    """back_off_goals from the tool pose `pose` (joints `q`), planned: (goals, motion or None, why). From the measured
+    arm (`from_arm`) with SIDE_BACK_OFF_MIN_M set, a back-off that ends in a joint's limit margin is tried shorter."""
+    backs = back_off_goals(model, deg, pose)
+    off, why = planner.motion(backs, q, start_pose=pose, from_arm=from_arm)
+    if off is None and from_arm and F.GRASP == "side" and F.SIDE_BACK_OFF_MIN_M > 0 and "of its limit" in why:
+        for shorter in np.arange(F.SIDE_BACK_OFF_M - 0.01, F.SIDE_BACK_OFF_MIN_M - 1e-9, -0.01):
+            shorter_backs = back_off_goals(model, deg, pose, float(shorter))
+            off, _ = planner.motion(shorter_backs, q, start_pose=pose, from_arm=from_arm)
+            if off is not None:
+                say(f"  {why}: backing {shorter * 100:.0f} cm off the handle instead")
+                return shorter_backs, off, ""
+    return backs, off, why
+
+
 def _swung(df, pos, quat, deg):
     """Tool pose (pos, quat) on the closed door carried round the hinge with it, `deg` open."""
     rot = R.from_euler("z", df.sign * deg, degrees=True)
@@ -489,16 +504,7 @@ class PushOpen:
             boxes, padding = planner.world.door_sweep_boxes()
             if DoorSweep(model, boxes, deg0, end, padding).obstacle() is None:
                 routes = ((0.0, end), *routes)
-        backs = back_off_goals(model, deg0, hold_pose)
-        off, why = planner.motion(backs, q_hold, start_pose=hold_pose, from_arm=from_arm)
-        if off is None and from_arm and F.GRASP == "side" and F.SIDE_BACK_OFF_MIN_M > 0 and "of its limit" in why:
-            # The hand has let go. See SIDE_BACK_OFF_MIN_M: a shorter back-off, the rest checked as before.
-            for shorter in np.arange(F.SIDE_BACK_OFF_M - 0.01, F.SIDE_BACK_OFF_MIN_M - 1e-9, -0.01):
-                backs = back_off_goals(model, deg0, hold_pose, float(shorter))
-                off, _ = planner.motion(backs, q_hold, start_pose=hold_pose, from_arm=from_arm)
-                if off is not None:
-                    say(f"  {why}: backing {shorter * 100:.0f} cm off the handle instead")
-                    break
+        backs, off, why = plan_back_off(planner, model, deg0, hold_pose, q_hold, from_arm)
         if off is None:
             return False, f"push-open: {why}"
         off_pose = (backs[-1].pos, backs[-1].quat)

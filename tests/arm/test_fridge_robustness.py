@@ -149,10 +149,12 @@ def test_world_collision_at_release_plans_a_checked_clearance(monkeypatch):
 
 
 def _release_near_j6_limit(monkeypatch, minimum):
-    """A measured release whose 7 cm back-off ends in J6's limit margin and whose 6 cm back-off does not."""
+    """A measured release whose 7 cm back-off ends in J6's limit margin; the 6 cm one does not."""
     from fridge import constants, planning
 
-    model = SimpleNamespace(df=SimpleNamespace(_rot=lambda deg: np.eye(2), n=np.array([0.0, 1.0])), full=lambda deg: [])
+    model = SimpleNamespace(
+        df=SimpleNamespace(_rot=lambda deg: np.eye(2), n=np.array([0.0, 1.0])), full=lambda deg: []
+    )
     monkeypatch.setattr(push_open, "FridgeModel", lambda door: model)
     monkeypatch.setattr(constants, "GRASP", "side")
     monkeypatch.setattr(constants, "SIDE_BACK_OFF_MIN_M", minimum)
@@ -160,17 +162,26 @@ def _release_near_j6_limit(monkeypatch, minimum):
 
     def goals(model, deg, pose, distance=None):
         asked.append(constants.SIDE_BACK_OFF_M if distance is None else distance)
-        return [planning.line(np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), f"back {asked[-1] * 100:.0f} cm", [])]
+        return [
+            planning.line(
+                np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), f"back {asked[-1] * 100:.0f} cm", []
+            )
+        ]
 
     def motion(backs, q, **kwargs):
         if asked[-1] > 0.065:
-            return None, "back 7 cm off the handle: point 7/7: J6 at -114 deg, within 6 deg of its limit"
+            return (
+                None,
+                "back 7 cm off the handle: point 7/7: J6 at -114 deg, within 6 deg of its limit",
+            )
         return planning.Motion(backs, [SimpleNamespace(q=np.array([q]))], q), None
 
     monkeypatch.setattr(push_open, "back_off_goals", goals)
     monkeypatch.setattr(push_open, "release_geometry", lambda *args: np.zeros((1, 3)))
     monkeypatch.setattr(
-        push_open, "plan_finished_push", lambda planner, door, q, *a, **k: (planning.Motion([], [], q), (0.35, 0, 1, False), "")
+        push_open,
+        "plan_finished_push",
+        lambda planner, door, q, *a, **k: (planning.Motion([], [], q), (0.35, 0, 1, False), ""),
     )
     after = push_open.PushOpen((1, 0), base_moves=False)
     monkeypatch.setattr(after, "safe_routes", lambda *args, **kwargs: [(0, 90)])
@@ -198,7 +209,10 @@ def test_release_near_the_j6_limit_backs_off_less_when_enabled(monkeypatch):
 
 def test_the_shortest_release_back_off_still_frees_the_bar(monkeypatch):
     after, planner, pose, asked = _release_near_j6_limit(monkeypatch, 0.05)
-    planner.motion = lambda backs, q, **kwargs: (None, "back off: J6 at -116 deg, within 6 deg of its limit")
+    planner.motion = lambda backs, q, **kwargs: (
+        None,
+        "back off: J6 at -116 deg, within 6 deg of its limit",
+    )
     ok, _ = after.plan(planner, {"door_open_deg": 50.5}, np.zeros(7), pose, from_arm=True)
     assert not ok
     assert asked == pytest.approx([0.07, 0.06, 0.05])
