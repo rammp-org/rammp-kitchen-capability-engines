@@ -1410,6 +1410,11 @@ def execute_open(ai, planner, plan, *, fast=False):
     say(f"grasp: tracking {e * 100:.1f} cm")
     if e > GRASP_TRACK_ABORT_M:
         raise Refused(f"Tracking {e * 100:.1f} cm at the grasp -- ABORT, gripper untouched.")
+    # The door file before the fingers close: a stop from here on can leave the hand on the handle, and release_only
+    # backs off against this door (WS11-MON4: a cancel during the close left no door file, so it refused).
+    dc.DOOR_FILE.unlink(missing_ok=True)
+    relocalize.ref_file().unlink(missing_ok=True)
+    save_door_geometry(**plan["door"], door_mid=plan.get("door_mid"))
     hook = cand.get("hook", False)
     if not hook:
         if confirm is not None:
@@ -1417,9 +1422,6 @@ def execute_open(ai, planner, plan, *, fast=False):
             confirm_grasp(ai, hold_on_failure=True)
         else:
             confirm_grasp(ai)
-    dc.DOOR_FILE.unlink(missing_ok=True)
-    relocalize.ref_file().unlink(missing_ok=True)
-    save_door_geometry(**plan["door"], door_mid=plan.get("door_mid"))
 
     # the swing (and what follows it) from where the arm really is, if that is off the plan: a new search (the time the
     # detection and the approach took doesn't count against it)

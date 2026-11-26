@@ -423,6 +423,27 @@ def test_release_only_backs_off_the_handle(fridge):
     assert arm.grips[-1][0] == 0.0 and len(arm.sent) == 1
 
 
+def test_release_only_works_after_a_stop_while_the_fingers_close(fridge):
+    arm, planner, _ = fridge
+    dc.DOOR_FILE.unlink(missing_ok=True)
+    grip = arm.gripper
+
+    def interrupted(position, *a, **kw):
+        if position > 0.0 and arm.sent:  # the close at the handle, after the approach
+            arm.gripper_pos = 0.8
+            raise KeyboardInterrupt("cancelled while the fingers close")
+        return grip(position, *a, **kw)
+
+    arm.gripper = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        open_door.run(arm, planner, True, push=False, around=False, swing_deg=60)
+    assert len(arm.sent) == 1  # the approach only
+    assert json.loads(dc.DOOR_FILE.read_text())["door_open_deg"] == pytest.approx(0.0)
+    arm.gripper = grip
+    assert open_door.run(arm, planner, True, release_only=True)
+    assert arm.grips[-1][0] == 0.0 and len(arm.sent) == 2
+
+
 # --- the close ------------------------------------------------------------------------------------
 
 
