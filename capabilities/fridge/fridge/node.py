@@ -1183,6 +1183,7 @@ class Capability(CapabilityEngine):
                 "camera_motion_stale",
                 "The synchronized camera stream stopped. Verify the door and gripper before recovery.",
                 recoverable=True,
+                payload={"possibly_holding": True},
             )
 
     def _planner_world(self):
