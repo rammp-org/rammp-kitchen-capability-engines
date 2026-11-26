@@ -83,11 +83,11 @@ def finish_pose(door, out=None):
     return pos, facing_fridge(df, 1.0)
 
 
-def back_off_goals(model, deg, pose):
+def back_off_goals(model, deg, pose, distance=None):
     """Off the handle from the tool pose `pose` (pos, quat) holding it, the door open `deg`: [back_off_goal]; for the
     side grasp then SIDE_BACK_OUT_M out from the door's face (its back-off leaves the hand alongside the door, inside
     cuRobo's padding of it) and on to where the front grasp's back-off would have left the hand."""
-    back = back_off_goal(model, deg, pose)
+    back = back_off_goal(model, deg, pose, distance)
     if F.GRASP != "side":
         return [back]
     # out: cuRobo's own path (free space), not a straight line, and the hand turned about vertical toward the way the
@@ -133,16 +133,17 @@ def _swung(df, pos, quat, deg):
     return df.hinge + rot.apply(pos - df.hinge), (rot * R.from_quat(quat)).as_quat()
 
 
-def back_off_goal(model, deg, pose):
+def back_off_goal(model, deg, pose, distance=None):
     """Straight back off the handle from the tool pose `pose` (pos, quat) holding it, the door open `deg`, along the
-    hand's approach (the side grasp: SIDE_BACK_OFF_M, against side_grasp.hold_world)."""
+    hand's approach (the side grasp: SIDE_BACK_OFF_M or `distance`, against side_grasp.hold_world)."""
     pos, quat = np.asarray(pose[0], float), np.asarray(pose[1], float)
     approach = R.from_quat(quat).as_matrix()[:, 2]
     if F.GRASP == "side":  # back along the hand's own axis (the fingers' way off the bar, and away from the door
         # whatever the hand's turn on the bar: side_grasp.swing_poses' lag), only until the bar is past the fingertips
-        label = f"back {F.SIDE_BACK_OFF_M * 100:.0f} cm off the handle"
+        distance = F.SIDE_BACK_OFF_M if distance is None else distance
+        label = f"back {distance * 100:.0f} cm off the handle"
         return pl.line(
-            pos - approach * F.SIDE_BACK_OFF_M,
+            pos - approach * distance,
             quat,
             label,
             S.hold_world(model, (deg,)),
@@ -490,6 +491,14 @@ class PushOpen:
                 routes = ((0.0, end), *routes)
         backs = back_off_goals(model, deg0, hold_pose)
         off, why = planner.motion(backs, q_hold, start_pose=hold_pose, from_arm=from_arm)
+        if off is None and from_arm and F.GRASP == "side" and F.SIDE_BACK_OFF_MIN_M > 0 and "of its limit" in why:
+            # The hand has let go. See SIDE_BACK_OFF_MIN_M: a shorter back-off, the rest checked as before.
+            for shorter in np.arange(F.SIDE_BACK_OFF_M - 0.01, F.SIDE_BACK_OFF_MIN_M - 1e-9, -0.01):
+                backs = back_off_goals(model, deg0, hold_pose, float(shorter))
+                off, _ = planner.motion(backs, q_hold, start_pose=hold_pose, from_arm=from_arm)
+                if off is not None:
+                    say(f"  {why}: backing {shorter * 100:.0f} cm off the handle instead")
+                    break
         if off is None:
             return False, f"push-open: {why}"
         off_pose = (backs[-1].pos, backs[-1].quat)

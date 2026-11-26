@@ -91,6 +91,11 @@ SIDE_SWING_CHECK_DEG = 6.0  # the swing is checked against the door every this m
 # where that stretch starts, so at most this far behind the hand (~4 cm at the handle, less toward the hinge)
 SIDE_BACK_OFF_M = 0.07  # off the handle: back along the hand's own axis this far -- the bar sits ~1 cm past the tool
 # point, the fingertips 4.3 cm: 3.5 cm frees it, + 3.5 cm -- (further bends the wrist, J6, into its limit) ...
+# Opt-in (open_release_back_off_min_m; 0 = off): after the release, when the full back-off from where the swing really
+# ended bends J6 into its limit margin (the plan before the swing passed by a fraction of a degree; ~2 deg of J6 per
+# cm), back off as far as the margin allows instead of holding with the door half open -- never less than this, which
+# must stay above the 3.5 cm that frees the bar from the fingertips. WS11-MON4, 11-26.
+SIDE_BACK_OFF_MIN_M = 0.0
 SIDE_BACK_OUT_M = 0.08  # ... then (cuRobo's path) this far straight out from the door's face (side branch, 11-06: "then
 # out from the open door's face"), clear of cuRobo's padding round the door ...
 SIDE_UNBEND_DEG = 45.0  # ... the hand turned about vertical on the way, up to this far, toward the way the arm reaches

@@ -150,6 +150,11 @@ PARAMS = {
     "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
     "open_early_empty_view_switch": False,
+    # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
+    # feasible plan (WS11-MON4), so a slower planner refuses opens it could plan. Raise it where robustness matters more
+    "open_preflight_s": 8.0,
+    # after the release, the shortest back-off (m) accepted when the full one ends in J6's limit margin; 0 = off
+    "open_release_back_off_min_m": 0.0,
     "open_wrist_relook_enabled": False,  # alternate wrist motion needs calibrated scene geometry
     "open_scene_fallback_enabled": False,  # retry a refused fixed-base wrist look on the scene camera
     "guided_docking_enabled": False,  # show checked drive steps on the Open UI buttons
@@ -309,6 +314,8 @@ class Capability(CapabilityEngine):
             self.cfg["grasp"],
             hinge_side=self.cfg["hinge_side"],
             early_empty_view_switch=self.cfg["open_early_empty_view_switch"],
+            preflight_s=self.cfg["open_preflight_s"],
+            release_back_off_min_m=self.cfg["open_release_back_off_min_m"],
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
         if self.cfg["handle_source"] not in ("depth", "sam3"):

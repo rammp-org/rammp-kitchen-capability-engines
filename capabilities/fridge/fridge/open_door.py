@@ -267,6 +267,8 @@ def configure(
     *,
     hinge_side="left",
     early_empty_view_switch=False,
+    preflight_s=None,
+    release_back_off_min_m=0.0,
     **measured,
 ):
     """Everything the detection and the door model need from the fridge: call once at startup. `mount_tilt_deg`: a key
@@ -277,7 +279,14 @@ def configure(
     if hinge_side not in ("left", "right"):
         raise ValueError("hinge_side must be left or right when facing the fridge")
     hinge_direction = 1 if hinge_side == "left" else -1
-    global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE
+    global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S
+    if preflight_s is not None:
+        if not preflight_s > 0:
+            raise ValueError("open_preflight_s must be positive")
+        OPEN_PREFLIGHT_S = float(preflight_s)
+    if release_back_off_min_m and not 0.04 <= release_back_off_min_m <= F.SIDE_BACK_OFF_M:
+        raise ValueError(f"open_release_back_off_min_m must be 0 (off) or 0.04 to {F.SIDE_BACK_OFF_M} m")
+    F.SIDE_BACK_OFF_MIN_M = float(release_back_off_min_m)
     m = {**F.MEASURED, **measured}
     _HANDLE_LENGTH = float(m["handle_length_m"])
     configure_handle(_HANDLE_LENGTH)
