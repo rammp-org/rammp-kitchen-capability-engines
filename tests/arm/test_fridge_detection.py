@@ -741,3 +741,39 @@ def test_only_synchronized_empty_first_looks_use_the_early_retry_cap(
     assert type(caught.value) is error
     assert camera.sam3_detect.call_count == expected
     assert sleep.call_count == expected - 1
+
+
+def test_camera_tf_uses_one_budget_then_checks_buffered_latest(perception, monkeypatch):
+    from geometry_msgs.msg import TransformStamped
+
+    camera_module, _ = perception
+    camera = object.__new__(camera_module.WristCamera)
+    camera._checkpoint = MagicMock()
+    camera.base_frame = "arm_mount"
+    camera.tf_buffer = MagicMock()
+    clock = 0.0
+    calls = []
+
+    def lookup(base, target, stamp, *, timeout):
+        nonlocal clock
+        assert (base, target) == ("arm_mount", "camera")
+        calls.append((stamp.nanoseconds, timeout.nanoseconds))
+        clock += timeout.nanoseconds / 1e9
+        if stamp.nanoseconds:
+            raise LookupError("no stamped TF")
+        transform = TransformStamped().transform
+        transform.rotation.w = 1.0
+        return type("Stamped", (), {"transform": transform})()
+
+    monkeypatch.setattr(camera_module.time, "monotonic", lambda: clock)
+    camera.tf_buffer.lookup_transform.side_effect = lookup
+    stamp = camera_module.Time(nanoseconds=1).to_msg()
+    np.testing.assert_array_equal(camera._base_T("camera", stamp), np.eye(4))
+    assert calls[-1] == (0, 0)
+    assert clock == pytest.approx(camera_module.TF_TIMEOUT_S)
+    assert all(wait <= 100_000_000 for _, wait in calls)
+    assert camera._checkpoint.call_count == len(calls) - 1
+
+    camera._checkpoint.side_effect = RuntimeError("cancelled")
+    with pytest.raises(RuntimeError, match="cancelled"):
+        camera._base_T("camera", stamp)

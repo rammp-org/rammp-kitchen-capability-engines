@@ -297,18 +297,33 @@ class WristCamera:
 
     def _base_T(self, target, stamp):
         """4x4 base <- `target` at `stamp` (else the latest available), or None."""
-        for when in (Time.from_msg(stamp), Time()):
-            try:
-                t = self.tf_buffer.lookup_transform(
-                    self.base_frame, target, when, timeout=Duration(seconds=TF_TIMEOUT_S)
-                ).transform
-            except Exception:  # noqa: BLE001 -- tf2's exceptions; try the latest, then give up
-                continue
-            m = np.eye(4)
-            m[:3, :3] = R.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
-            m[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
-            return m
-        return None
+        deadline = time.monotonic() + TF_TIMEOUT_S
+        when = Time.from_msg(stamp)
+        while True:
+            if self._checkpoint is not None:
+                self._checkpoint()
+            remaining = max(0.0, deadline - time.monotonic())
+            wait = min(0.1, remaining) if self._checkpoint is not None else remaining
+            t = self._lookup_tf(target, when, wait)
+            if t is not None or wait >= remaining:
+                break
+        if t is None:
+            # After the stamped lookup's budget, accept a latest transform already in the buffer.
+            t = self._lookup_tf(target, Time(), 0.0)
+        if t is None:
+            return None
+        m = np.eye(4)
+        m[:3, :3] = R.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
+        m[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+        return m
+
+    def _lookup_tf(self, target, stamp, timeout_s):
+        try:
+            return self.tf_buffer.lookup_transform(
+                self.base_frame, target, stamp, timeout=Duration(seconds=timeout_s)
+            ).transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions; retry within the capture budget
+            return None
 
     @timing.timed("capture")
     def grab(self, timeout_s=10.0):
