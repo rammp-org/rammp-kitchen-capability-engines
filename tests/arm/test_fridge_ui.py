@@ -358,7 +358,7 @@ def test_stop_instead_of_retry_cancels_the_run(clock):
         (
             EngineError("refused", "x -- stopping, the hand on the handle", True),
             "open_door_ui",
-            "Open the gripper and move the arm off the handle",
+            "Have the site operator secure the door",
             True,
         ),
         (

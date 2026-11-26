@@ -14,13 +14,10 @@ from capability_ui import explain, failure_text, sentence
 BUTTON = {"open": "Open Fridge Door", "close": "Close Fridge Door", "go_to_start": "Go to Fridge"}
 
 HOLDING = "The hand may still be holding the handle."
-HOLDING_TODO = "Open the gripper and move the arm off the handle (teleop) before anything else."
+HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
 DROVE = "The wheelchair has already moved."
-DROVE_TODO = "Check where the wheelchair is before trying again."
-STOPPED_OPEN = (
-    "If the hand is still on the handle, open the gripper and move the arm off the handle (teleop) before anything "
-    "else."
-)
+DROVE_TODO = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
+STOPPED_OPEN = "Have the site operator secure the door and check the grip and arm before any release or movement."
 
 
 def driving(move):
@@ -348,7 +345,9 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         hit = _match(_BASE_ERRORS, raw)
         reason = hit[0] if hit else explain(raw)[0]
         state = "The wheelchair and the arm are stopped."
-        todo = "Check where the wheelchair is (it may need to go back to its spot) before trying again."
+        todo = (
+            "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
+        )
         drove = False  # said already
     elif code == "no_answer":
         reason = "There was no answer on the screen in time, so the fridge action ended."
