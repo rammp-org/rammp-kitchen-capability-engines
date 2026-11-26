@@ -785,3 +785,21 @@ def test_missing_transform_reports_tf_instead_of_depth():
     detector = door_normal.make_detector()
     assert detector.detect_instances([(0.9, None, "handle")], {"base_T_cam": None}) == (None, None)
     assert detector.last_miss == "camera TF unavailable in arm_mount"
+
+
+def test_wrist_grab_reads_ready_packet_even_with_zero_wait(perception):
+    import threading
+
+    camera_module, _ = perception
+    camera = object.__new__(camera_module.WristCamera)
+    camera._checkpoint = None
+    camera._lock = threading.Lock()
+    camera._latest = (1, 2, 3)
+    camera._frame = MagicMock(return_value={"frame": 4})
+    assert camera.grab(timeout_s=0) == {"frame": 4}
+    camera._frame.assert_called_once_with(1, 2, 3)
+
+    camera._latest = None
+    camera.topics = ["image", "info", "depth"]
+    with pytest.raises(RuntimeError, match="no RGB-D frames"):
+        camera.grab(timeout_s=0)

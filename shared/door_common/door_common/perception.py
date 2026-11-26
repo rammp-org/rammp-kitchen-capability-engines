@@ -281,15 +281,20 @@ class WristCamera:
             self._recent.clear()
 
     def wait_for_frames(self, timeout_s=10.0):
-        t0 = time.time()
-        while time.time() - t0 < timeout_s:
+        return self._wait_for_frame(timeout_s) is not None
+
+    def _wait_for_frame(self, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        while True:
             if self._checkpoint is not None:
                 self._checkpoint()
             with self._lock:
                 if self._latest is not None:
-                    return True
-            time.sleep(0.05)
-        return False
+                    return self._latest
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            time.sleep(min(0.05, left))
 
     def base_T_cam(self, frame_id, stamp):
         """4x4 base <- camera at `stamp` (else the latest available), or None."""
@@ -330,10 +335,9 @@ class WristCamera:
         """The latest frame: {rgb (bgr8), depth_mm (float32), K (3x3), base_T_cam (4x4 or None), time,
         frame_id, box (appliance_box(), or None without a box_topic)}. Raises RuntimeError if no frame has come in
         within `timeout_s`."""
-        if not self.wait_for_frames(timeout_s):
+        latest = self._wait_for_frame(timeout_s)
+        if latest is None:
             raise RuntimeError(f"no RGB-D frames on {', '.join(self.topics)} (depth aligned to colour?)")
-        with self._lock:
-            latest = self._latest
         return self._frame(*latest)
 
     def frame_at(self, stamp):

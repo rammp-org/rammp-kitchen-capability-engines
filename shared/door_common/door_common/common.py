@@ -1299,14 +1299,14 @@ def camera():
     return _camera
 
 
-def grab_frames(n=1, gap_s=0.3):
+def grab_frames(n=1, gap_s=0.3, *, timeout_s=None):
     """`n` RGB-D frames from the wrist camera, each with K and base_T_cam (tf2 arm base <- camera).
     Reads topics only -- nothing is commanded."""
     frames = []
     for i in range(n):
         if i:
             time.sleep(gap_s)
-        f = camera().grab()
+        f = camera().grab() if timeout_s is None else camera().grab(timeout_s=timeout_s)
         if f["base_T_cam"] is None:
             raise RuntimeError("no arm base <- camera transform")
         frames.append(f)
@@ -1414,10 +1414,10 @@ class RunLog:
             say(f"  (run log: could not write run.json: {e})")
 
     @timing.timed("debug_capture")
-    def frame(self, tag):
+    def frame(self, tag, *, timeout_s=None):
         """One RGB-D frame from the wrist camera, saved here with the arm's state (camera read only)."""
         try:
-            f = grab_frames(1)[0]
+            f = grab_frames(1, timeout_s=timeout_s)[0]
             stem = save_frame(f, tag, self.dir, arm_state=self.ai.get_state())
             self.event("frame", tag=tag, path=stem)
         except Exception as e:  # a missing camera must not stop the run

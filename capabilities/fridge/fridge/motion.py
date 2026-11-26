@@ -95,7 +95,7 @@ def logged_run(what, ai, log_args, speed, task, *, fast=False):
         _set_console(log.dir / "console.log")
         to_console("INFO", f"run log: {log.dir}")
         bag = timing.timed("debug_bag_start")(_start_bag)(log.dir)
-        log.frame(f"{what}_start")
+        log.frame(f"{what}_start", timeout_s=0.5)
         ok = task()
         log.event(what, ok=ok)
         log.frame(f"{what}_end")
