@@ -257,7 +257,7 @@ def test_mock_says_no_arm_motion():
 # -- Stop while moving -----------------------------------------------------------------------------------------------
 
 
-def test_stop_during_the_open_says_the_hand_may_be_on_the_handle():
+def test_stop_during_the_open_requires_supported_recovery():
     f = Flow()
     f = _with_outcomes(f, until_stopped(f))
     with pytest.raises(Cancelled):
@@ -266,7 +266,7 @@ def test_stop_during_the_open_says_the_hand_may_be_on_the_handle():
     stopped = f.ctx.sent[-1]
     assert stopped["title"] == "Open fridge: stopped"
     assert stopped["message"].startswith(STOPPED_MESSAGE)
-    assert "If the hand is still on the handle, open the gripper" in stopped["message"]
+    assert "Have the site operator secure the door" in stopped["message"]
     assert stopped["buttons"] == [DONE]
     assert len(f.calls) == 1
 
@@ -567,7 +567,7 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
     failed = f.ctx.sent[-1]
     assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
     assert failed["message"].startswith("The arm stopped.")
-    assert "still be holding the handle" in failed["message"] and "Open the gripper" in failed["message"]
+    assert "still be holding the handle" in failed["message"] and "secure the door" in failed["message"]
 
 
 def test_a_bug_shows_the_generic_failure_and_is_reraised():
