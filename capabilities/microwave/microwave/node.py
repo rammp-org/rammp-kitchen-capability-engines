@@ -22,6 +22,7 @@ from capability_ui import RunUI, cancel_own_run
 from door_common import close_door
 from door_common import common as dc
 from door_common import open_door as shared_open
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import open_door, recording, ui_text
 from .perception import WristCamera
@@ -46,6 +47,21 @@ def _schema(default):
 PARAMS = {
     "allow_execute": False,
     "data_dir": "/microwave_data",
+    # mock (mock:=true) only: force the plan/gate stage's result (the reconfiguration check and whatever the
+    # capability chains after it, e.g. push-open plannability -- door_common.open_door.MOCK_AFTER_SWING) instead of
+    # asking cuRobo for real against a test URDF that wasn't built to agree with it. Both outcomes land on the same
+    # UI panel either way, so this is enough to exercise the UI both ways without needing the real geometry to
+    # satisfy every check. "" (default): not forced, runs for real same as without this. "pass" / "fail": forced.
+    "mock_plan": "",
+    # the mock only: every failure this node can really report (MOCK_FAILURE_CYCLE), each raised for this many
+    # consecutive mock attempts before the next one takes its turn -- so a live UI run's every wait/fail/retry
+    # panel gets rehearsed, one press at a time, in the order a real run would meet them (box_opening's own
+    # mock_fail_repeat, same convention). Then (every one having had its turn) the mock succeeds unconditionally,
+    # without asking the real planner (which may never pass given whatever mock_urdf was given). 0: the cycle is
+    # off -- the mock runs the real planner (swapped detection only), same as it did before this parameter
+    # existed, and can still fail or succeed for real. Counted per action_id ("open" / "close"), kept across
+    # separate goals (_mock_outcome)
+    "mock_fail_repeat": 1,
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
     # every wrist camera's depth, aligned to colour on the D405 and the OAK; the D435i needs aligned_depth_to_color
@@ -113,6 +129,53 @@ UI_ACTIONS = {
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
+
+# mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
+# "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
+# -- caught the SAME way a real door_common/open_door refusal is (-> EngineError("refused", ...)). "close"'s own
+# failures are all a real `say(message); return False`, so execute() calls self._say(message) and ends the action
+# False instead (-> EngineError("stopped", ...)), close's own way of failing before any motion. `holding`: True
+# only where the real failure happens with the gripper already closed on the handle (after the grasp, before
+# push-open lets go) -- on_hold(True) runs first, so the panel says so exactly as it would for the real failure.
+# Every message is copied verbatim (or near enough) from an actual door_common/open_door `raise Refused(...)` /
+# `say(...)`, so ui_text.py's rules key off the SAME text a real run's failure would produce.
+MOCK_FAILURE_CYCLE = {
+    "open": (
+        (False, "No microwave box from boxer (boxer) in 5.0 s -- is it running?"),
+        (False, "No scene camera frames on /scene_camera/color/image_raw in 5.0 s -- is it up?"),
+        (False, "No door in the scene camera after 3 tries -- stopping before any motion."),
+        (False, "No arm base <- camera transform -- can't place the camera for the view pose."),
+        (False, "No view pose (12 tried: (0.6,) m out x (0.0,) m aside x (0.3,) m up) passes the checks "
+        "-- move the microwave or the robot."),
+        (False, "The fixed view pose (VIEW_JOINTS_DEG) puts the arm in the keep-out: the chair"),
+        (False, "cuRobo can't plan to the fixed view pose (VIEW_JOINTS_DEG): no collision-free path"),
+        (False, "Did not reach the view pose -- stopping before detection."),
+        (False, "No RGB-D frames"),
+        (False, "NO DETECTION (color) after 6 retries"),
+        (False, "No two of 3 detections agreed within 3 cm -- refusing."),
+        (False, "the two hinge detections differ by more than 5 cm -- refusing."),
+        (False, "handle x=0.950 outside plausible (0.3, 0.8) -- refusing."),
+        (False, "Face yaw 85.0 deg > 70.0 deg -- implausible plane fit? Refusing."),
+        (False, "GATE FAILED at grasp: range 1.100 (max 0.9), z 0.300 (ok)"),
+        (False, "hinge radius 60.0 cm is implausible (door ~35 cm) -- refusing."),
+        (False, "no tilt and arm configuration gives a grasp + swing that passes the sim checks "
+        "-- refusing before any motion."),
+        (False, "Did not reach the line-up point -- ABORT before touching the handle, gripper untouched."),
+        (False, "cuRobo's line-up + straight-in stopped (ik unreachable) -- ABORT, gripper untouched."),
+        (False, "Tracking 4.0 cm at the grasp -- ABORT, gripper untouched."),
+        (False, "Gripper is OPEN -- nothing grasped. Refusing to swing."),
+        (True, "swing re-check from the real grasp failed (the trajectory: keep-out) "
+        "-- stopping, still holding the handle."),
+        (True, "no safe push-open from where the swing ended -- still holding the handle."),
+        (False, "push-open: 'up and back' stopped (ik unreachable) -- the arm holds where it is."),
+    ),
+    "close": (
+        (False, "need /microwave_data/door.json -- refusing."),
+        (False, "door file has no door_open_deg/open_sign (the pull and push-open write them) -- refusing."),
+        (False, "no plan passes every gate -- refusing, arm untouched."),
+        (False, "the hand would tilt -- refusing, arm untouched."),
+    ),
+}
 
 
 class _PanelCtx:
@@ -191,6 +254,13 @@ class Capability(CapabilityEngine):
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
+        mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
+        if self.cfg["mock_plan"] and mock_plan is None:
+            raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
+        shared_open.MOCK_AFTER_SWING = mock_plan
+        if mock_plan is not None:
+            self.get_logger().info(f"mock_plan={self.cfg['mock_plan']}: the plan/gate stage is forced, not real")
+        self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         if self.cfg["record_bag"] and not self.mock:
             self._set_up_bag()
         self.get_logger().info(
@@ -285,6 +355,20 @@ class Capability(CapabilityEngine):
             del said[:-200]
         self.get_logger().info(text)
 
+    def _mock_outcome(self, action_id):
+        """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
+        each one taken `mock_fail_repeat` attempts in a row before the next takes its turn; once every entry has had
+        its turn, None forever after (the mock runs -- and succeeds -- for real). 0 (or an empty cycle) means
+        always None: the mock always succeeds, as it did before this parameter existed."""
+        repeat = int(self.cfg["mock_fail_repeat"])
+        cycle = MOCK_FAILURE_CYCLE.get(action_id, ())
+        if repeat <= 0 or not cycle:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return cycle[index] if index < len(cycle) else None
+
     def _ui_stopped_note(self, action_id):
         """What the "Stopped" notice adds: whether the hand may be on the handle (only the open grasps it; the close
         pushes with the side of the hand)."""
@@ -297,8 +381,20 @@ class Capability(CapabilityEngine):
 
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS); `open` / `close` stay callable directly (their
-        params need setting: from the UI they would only dry-run)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
+        object) on the door's own opened state, written by execute() below on a real success: open_door_ui refused
+        once it's already open, close_door_ui refused while it isn't -- unknown (never touched) counts as closed,
+        matching a microwave that starts shut (box_opening's own gate, same pattern)."""
+        offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        action_of = {"open_door_ui": "open", "close_door_ui": "close"}
+        out = []
+        for a in offered:
+            wants_open = action_of[a.action_id] == "open"
+            why = "the microwave door is already open" if wants_open and opened else ""
+            why = why or ("the microwave door is already closed" if not wants_open and not opened else "")
+            out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
+        return out
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
@@ -308,35 +404,38 @@ class Capability(CapabilityEngine):
             raise EngineError("bad_params", "'speed' must be in (0, 1]", recoverable=True)
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
-        if self.mock:
-            ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
-            return {"executed": False, "mock": True}
 
         ctx.checkpoint()
-        # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends
-        camera = WristCamera(
-            self,
-            self.cfg["color_topic"],
-            self.cfg["camera_info_topic"],
-            self.cfg["depth_topic"],
-            rammp_arm.FRAME,
-            self.cfg["camera_frame"],
-            self.cfg["box_topic"],
-            self.cfg["box_class"],
-        )
-        dc.set_camera(camera)
-        if action_id == "open" and not self.cfg["box_topic"]:
-            open_door.set_scene_camera(
-                WristCamera(
-                    self,
-                    self.cfg["scene_color_topic"],
-                    self.cfg["scene_camera_info_topic"],
-                    self.cfg["scene_depth_topic"],
-                    rammp_arm.FRAME,
-                    box_class=self.cfg["box_class"],
-                    box2d_topic=self.cfg["scene_detections_topic"],
-                )
+        if self.mock:  # no real camera/tf subscriptions to make; open_door/close_door run exactly as a real call
+            # would (ai.* is itself mock-aware) -- only the wrist/scene cameras' detections are swapped, at the
+            # exact point the real ones would be read (open_door.MOCK_DOOR_FACE/door_common's MOCK_HANDLE etc.)
+            execute = True
+            note = ""
+        else:
+            # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends
+            camera = WristCamera(
+                self,
+                self.cfg["color_topic"],
+                self.cfg["camera_info_topic"],
+                self.cfg["depth_topic"],
+                rammp_arm.FRAME,
+                self.cfg["camera_frame"],
+                self.cfg["box_topic"],
+                self.cfg["box_class"],
             )
+            dc.set_camera(camera)
+            if action_id == "open" and not self.cfg["box_topic"]:
+                open_door.set_scene_camera(
+                    WristCamera(
+                        self,
+                        self.cfg["scene_color_topic"],
+                        self.cfg["scene_camera_info_topic"],
+                        self.cfg["scene_depth_topic"],
+                        rammp_arm.FRAME,
+                        box_class=self.cfg["box_class"],
+                        box2d_topic=self.cfg["scene_detections_topic"],
+                    )
+                )
         dc.set_output(self._say)
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
@@ -350,8 +449,29 @@ class Capability(CapabilityEngine):
             ctx.progress(action_id, 50.0, "holding the handle" if now else "let go of the handle", pausable=not now)
 
         held = " -- still holding the handle" if action_id == "open" else ""
+        repeat = int(self.cfg["mock_fail_repeat"]) if self.mock else 0
         try:
-            if action_id == "open":
+            outcome = self._mock_outcome(action_id) if self.mock else None
+            if outcome is not None:
+                entry_holding, message = outcome
+                if action_id == "open":
+                    if entry_holding:
+                        on_hold(True)
+                    raise dc.Refused(message)
+                self._say(message)
+                ok = False
+            elif self.mock and repeat > 0:
+                # mock_fail_repeat is on and every MOCK_FAILURE_CYCLE entry has had its turn: the mock succeeds from
+                # here on (box_opening's own convention) rather than falling through to the real planner -- which,
+                # with whatever mock_urdf was given, may never pass its geometry checks (that's what mock_plan/
+                # MOCK_AFTER_SWING is for, but it only covers the one after-swing stage; this covers the whole run,
+                # unconditionally, once rehearsed). mock_fail_repeat=0 (the cycle off) still runs the real planner,
+                # swapped-detection only, exactly as mock did before this parameter existed.
+                if action_id == "open":
+                    on_hold(True)
+                    on_hold(False)
+                ok = True
+            elif action_id == "open":
                 ok = open_door.run(
                     self.arm,
                     execute,
@@ -361,9 +481,12 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     view_only=bool(params.get("view_only", False)),
                     on_hold=on_hold,
+                    mock=self.mock,
                 )
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
+                # no camera dependency (just the view pose's joints + dc.DOOR_FILE, a prior open's geometry): runs
+                # the same in mock as for real, exactly where a real close would
                 stop = open_door.close_view_step(self.arm, execute) if bool(params.get("from_view_pose", True)) else ""
                 if stop:  # a dry run away from the view pose: nothing planned or commanded
                     ok, note = True, stop
@@ -391,7 +514,8 @@ class Capability(CapabilityEngine):
             )
         if execute:
             ctx.update_object(self.instance_id, opened=action_id == "open")
-        return {"executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR), "holding_handle": holding}
+        extra = {"mock": True} if self.mock else {}
+        return {**extra, "executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR), "holding_handle": holding}
 
 
 def main():
