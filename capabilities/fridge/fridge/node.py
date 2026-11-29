@@ -137,6 +137,14 @@ PARAMS = {
     "boxes_topic": "/perception/object_detections_3d",
     # drive_base: its limits and the MIB drive profile (base_drive.PARAMS)
     **base_drive.PARAMS,
+    # the mock only: every failure this node can really report for open / close (MOCK_FAILURE_CYCLE), each raised
+    # for this many consecutive mock attempts before the next one takes its turn -- so a live UI run's every
+    # fail/retry panel gets rehearsed, one press at a time, in the order a real run would meet them (box_opening's
+    # own mock_fail_repeat, same convention). Then (every one having had its turn) the mock succeeds
+    # unconditionally, as it always has. 0: the cycle is off -- the mock always succeeds immediately, same as
+    # before this parameter existed (fridge's mock never runs the real detector/planner, unlike microwave's).
+    # Counted per action_id ("open" / "close") independently, kept across separate goals (_mock_outcome)
+    "mock_fail_repeat": 1,
 }
 
 # The UI's buttons (one press each, no settings): the action each runs, with what. Go to Fridge: the start pose
@@ -170,6 +178,50 @@ UI_NOT_MOVED = {
     "close": "Mock: fridge door closed. No arm motion.",
 }
 UI_WHAT = {"open": "open the fridge", "close": "close the fridge", "go_to_start": "move to the fridge"}
+
+# mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (kind, message).
+# "refused" entries are real `raise Refused(message)`s this node's own open_door.py / door_common.open_door /
+# close_door.py can produce (detection, plausibility/agreement checks, grasp tracking, swing re-check, tilt...) --
+# execute() raises EngineError("refused", f"{message} -- the arm holds where it is", ...) for them, the SAME way a
+# real Refused is caught and reported (_ui_maybe_holding/_ui_can_retry key off this text, exactly as for a real
+# refusal: an entry whose words say "on the handle" / "holding the handle" is treated as maybe-holding, same as a
+# real one). "stopped" entries are a motion that halted partway (ok=False: the swing itself, or what follows it) --
+# execute() logs the message then raises the SAME generic EngineError("stopped", "the {action_id} stopped short --
+# the arm holds where it is", ...) a real halted motion produces (no custom text reaches the UI for these either
+# way); _ui_maybe_holding already treats every "stopped" open failure as maybe-holding unconditionally, so no entry
+# needs to signal that separately. One real UI path is NOT mocked here: the close's "move the wheelchair, then
+# retry with chair_moved" branch (_ui_close_move) keys off close_door.LAST_CHAIR_BACK, a real module global the
+# mock never touches -- a close refusal here always just shows as a normal retryable refusal instead.
+MOCK_FAILURE_CYCLE = {
+    "open": (
+        ("refused", "No RGB-D frames"),
+        ("refused", "NO DETECTION (color) after 6 retries"),
+        ("refused", "No two of 3 detections agreed within 3 cm -- refusing."),
+        ("refused", "the two hinge detections differ by more than 5 cm -- refusing."),
+        ("refused", "handle x=0.950 outside plausible (0.3, 0.8) -- refusing."),
+        ("refused", "hinge radius 60.0 cm is implausible (door ~35 cm) -- refusing."),
+        ("refused", "no grasp + swing passes the sim checks from here -- refusing before any motion. "
+        "Start joints [12.0, -45.0, 0.0, -100.0, 0.0, 60.0, 90.0]."),
+        ("refused", "Gripper still closed after opening -- refusing to grasp."),
+        ("refused", "Did not reach the line-up point -- ABORT before touching the handle, gripper untouched."),
+        ("refused", "Tracking 4.0 cm at the grasp -- ABORT, gripper untouched."),
+        ("refused", "Gripper is OPEN -- nothing grasped. Refusing to swing."),
+        ("refused", "swing re-check from the real grasp failed (ik unreachable) -- stopping, still holding the "
+        "handle."),
+        ("stopped", "swing did not finish -- stopping (still holding the handle)."),
+        ("stopped", "RELEASE/PUSH-OPEN STOPPED SHORT: the push or back-off halted partway, the hand already off "
+        "the handle."),
+    ),
+    "close": (
+        ("refused", "/fridge_data/door.json has no opened door: the swing writes it."),
+        ("refused", "chair_moved, but no close has planned a wheelchair move: send a dry run first."),
+        ("refused", "the close doesn't plan with the wheelchair moved back 25 cm: StartNotClear -- refusing."),
+        ("refused", "after the wheelchair move the close no longer plans (StartNotClear) -- the arm holds."),
+        ("refused", "the hand would tilt -- refusing, arm untouched."),
+        ("stopped", "CLOSE STOPPED SHORT: the push halted partway -- the arm holds where it is."),
+    ),
+}
+
 # A failed goal on the UI: its own reason in plain words, what state it leaves things in and what to do (ui_text; the
 # full message stays in the log)
 BASE_CONTROL_STATUS_TOPIC = "/base/control_status"  # the MIB's rt/base/control_status (rammp-rtps control_message.hpp)
@@ -267,6 +319,7 @@ class Capability(CapabilityEngine):
     def __init__(self):
         super().__init__("fridge")
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         # an empty string can arrive as "null" (sheppy's params file, 10-29: camera_frame) -- it means empty
         self.cfg = {
             k: "" if isinstance(v, str) and v.strip().lower() in ("null", "none") else v for k, v in self.cfg.items()
@@ -561,6 +614,20 @@ class Capability(CapabilityEngine):
                 log = self.get_logger().info if back else self.get_logger().error
                 log(f"contact stop: default profile {'back' if back else 'NOT restored'} ({said})")
 
+    def _mock_outcome(self, action_id):
+        """mock_fail_repeat's own cycle (microwave/place_container's convention): this action_id's next
+        MOCK_FAILURE_CYCLE entry, each one taken `mock_fail_repeat` attempts in a row before the next takes its
+        turn; once every entry has had its turn, None forever after (the mock succeeds unconditionally). 0 (or an
+        empty cycle) means always None: the mock always succeeds, as it did before this parameter existed."""
+        repeat = int(self.cfg["mock_fail_repeat"])
+        cycle = MOCK_FAILURE_CYCLE.get(action_id, ())
+        if repeat <= 0 or not cycle:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return cycle[index] if index < len(cycle) else None
+
     def _execute(self, action_id, params, ctx):
         self._drove = False  # whether this goal has driven the wheelchair (drive_base)
         speed = float(params.get("speed", constants.CLOSE_SPEED if action_id == "close" else 1.0))
@@ -583,6 +650,15 @@ class Capability(CapabilityEngine):
         if action_id == "go_to_start":  # mock too: self.arm's mock plans and moves the mock joints
             return self._go_to_start(ctx, execute, speed, note)
         if self.mock:
+            outcome = self._mock_outcome(action_id)
+            if outcome is not None:
+                kind, message = outcome
+                if kind == "refused":
+                    raise EngineError("refused", f"{message} -- the arm holds where it is", recoverable=True)
+                self.get_logger().info(f"mock: {message}")
+                raise EngineError(
+                    "stopped", f"the {action_id} stopped short -- the arm holds where it is", recoverable=True
+                )
             ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
 
