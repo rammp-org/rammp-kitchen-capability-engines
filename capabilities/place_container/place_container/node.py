@@ -181,8 +181,17 @@ PARAMS = {
         "/scene_camera/depth/image_rect_raw",
     ],
     # mock only: place fails at this phase (carry, lower, open, return), to try the UI's error panel
-    # from the UI (which sends no params); "" = none. A goal's own mock_fail wins
+    # from the UI (which sends no params); "" = none. A goal's own mock_fail wins (over mock_fail_repeat too)
     "mock_fail": "",
+    # the mock only (mock_fail unset): every failure this node can really report at "place"/"place_here"
+    # (MOCK_FAILURE_CYCLE), each raised for this many consecutive mock attempts before the next one takes its
+    # turn -- so a live UI run's every retry panel gets rehearsed, one press at a time, in the order a real run
+    # would meet them (box_opening/microwave's own mock_fail_repeat, same convention). Then (every one having
+    # had its turn) the mock succeeds unconditionally -- place_container's mock never calls the real planner
+    # anyway (_mock() returns before plan.Model is built), so there is no real-planner fallback to bypass here.
+    # 0: the cycle is off -- the mock always succeeds, same as before this parameter existed. Counted per
+    # cycle (place and place_here share one: _mock_outcome), kept across separate goals
+    "mock_fail_repeat": 1,
     # place_here's tap-to-place (spots.py): the scene camera's depth (aligned to colour), its camera_info, and
     # the scene segmenter's detections (the table's mask; "" = the plane fit to depth only)
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
@@ -232,6 +241,38 @@ RESET = {
         # move, around the chair's volumes) -- to recover from a different arm posture
         "big_turn": {"type": "boolean", "default": False},
     },
+}
+
+# mock_fail_repeat cycles through these, in the order a real run would meet them: (phase, message). `phase`:
+# which ui.MOCK_PHASES checkpoint the mock has reached when it fires (None: before any phase runs at all --
+# a pre-motion gate, same as `_ready()`/the gripper check below run before the carry). Every message is copied
+# verbatim (or near enough, with representative numbers) from an actual plan.Refused/lower.py Refused this node
+# can really raise, so ui.py's _FAILURES regex table turns it into the SAME plain words a real failure would get.
+# place and place_here share this one cycle (one placement behavior, two entry points -- _mock_outcome keys it
+# "place" for both, not kept apart by action_id).
+MOCK_FAILURE_CYCLE = {
+    "place": (
+        (None, "the gripper is at 0.02 (0 = open; under 0.05 holds nothing): it isn't holding the container. "
+        "Close it on the lip, or set allow_empty_gripper for an empty test run"),
+        (None, "the arm can't be commanded now: e-stop is pressed. Next: clear that (e-stop, control), then "
+        "run again"),
+        ("carry", "no arm pose puts the tool at [0.95, 0.3, 0.25] m (1.00 m from the base axis) -- out of reach "
+        "or joint limits; move the spot or the start position"),
+        ("carry", "carry at 12 cm, 50%: the container would tilt 4.2 deg (max 3.0) -- nothing moved"),
+        ("carry", "carry at 12 cm, 60%: every elbow position is within 8.0 cm of the chair and user boxes or "
+        "needs a joint jump (last kept: forearm 3.2 cm from chair) -- nothing moved"),
+        ("carry", "no carry height plans: carry at 10 cm: no arm shape continues the line at 6/12 (tool at "
+        "[0.6, 0.1, 0.3]): every elbow position is within 8.0 cm of the chair and user boxes or needs a joint "
+        "jump -- nothing moved | carry at 16 cm: the container would tilt 5.0 deg (max 3.0) -- nothing moved"),
+        ("lower", "went down 8 cm without stopping on anything (tool now at z=0.150 m, 8 cm above the marked "
+        "table). Next: the table is lower than marked or the spot is off it -- mark it again"),
+        ("lower", "STOPPED: the hand stopped at tool z=0.180, 3 cm above where the bottom meets the table -- it "
+        "hit something else; NOT letting go (holding in impedance). Next: look at what is under the container; "
+        "take it out of the hand, then reset"),
+        ("open", "STOPPED, hand NOT backed out: the gripper only opened to 0.30. Open it, then `retreat`"),
+        ("return", "STOPPED on the way back (gripper open): IK_FAIL -- no solution found near the goal"),
+        ("return", "STOPPED in the retreat (gripper open): COLLISION -- the path crosses the chair's keep-out"),
+    ),
 }
 
 
@@ -297,6 +338,7 @@ class Capability(CapabilityEngine):
             "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
         }
         self.state_dir = Path(self.cfg["state_dir"])
+        self._mock_attempts = {}  # mock_fail_repeat's count, per cycle key, across separate goals (_mock_outcome)
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -577,12 +619,35 @@ class Capability(CapabilityEngine):
             time.sleep(0.1)
         return False
 
+    def _mock_outcome(self, action_id):
+        """mock_fail_repeat's own cycle (box_opening/microwave's convention): this cycle's next
+        MOCK_FAILURE_CYCLE entry (phase, message), each taken `mock_fail_repeat` attempts in a row before
+        the next one takes its turn; once every entry has had its turn, None forever after (the mock always
+        succeeds, as it did before this parameter existed). 0 (or an empty cycle) means always None."""
+        repeat = int(self.cfg["mock_fail_repeat"])
+        cycle = MOCK_FAILURE_CYCLE.get(action_id, ())
+        if repeat <= 0 or not cycle:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return cycle[index] if index < len(cycle) else None
+
     def _mock(self, action_id, params, ctx):
-        """No hardware: place walks through its phases on the panel (ui.MOCK_PHASE_S each), so the
-        UI can be tried in a sim; `mock_fail` (a phase; the goal's, else the node parameter) ends it
-        there with a refusal instead."""
+        """No hardware: place walks through its phases on the panel (ui.MOCK_PHASE_S each), so the UI can
+        be tried in a sim. `mock_fail` (a phase; the goal's, else the node parameter) ends it there with a
+        refusal, same as before mock_fail_repeat existed -- it wins over the cycle below. Otherwise
+        mock_fail_repeat cycles through MOCK_FAILURE_CYCLE["place"] (place and place_here share it): a
+        `phase` entry fires once the loop reaches it (so progress up to there looks like a real run that
+        far along); a `None` entry fires before the loop at all (a pre-motion gate, e.g. the gripper/ready
+        checks the real _place() runs before any phase). mark/retreat/reset have no phases, so neither
+        mock_fail nor the cycle ever fires for them -- they always succeed here, as before."""
         fail = params.get("mock_fail") or self.cfg["mock_fail"]
-        for phase in ui.MOCK_PHASES if action_id in ("place", "place_here") else ():
+        phases = ui.MOCK_PHASES if action_id in ("place", "place_here") else ()
+        outcome = self._mock_outcome("place") if phases and not fail else None
+        if outcome is not None and outcome[0] is None:
+            raise EngineError("refused", outcome[1], recoverable=True)
+        for phase in phases:
             ctx.checkpoint()
             ctx.progress(phase, 0.0)
             if phase == fail:
@@ -591,6 +656,8 @@ class Capability(CapabilityEngine):
                     f"mock: a failure at '{phase}', as asked (mock_fail). Next: run again without mock_fail",
                     recoverable=True,
                 )
+            if outcome is not None and phase == outcome[0]:
+                raise EngineError("refused", outcome[1], recoverable=True)
             time.sleep(ui.MOCK_PHASE_S)
         return {"executed": False, "mock": True}
 
