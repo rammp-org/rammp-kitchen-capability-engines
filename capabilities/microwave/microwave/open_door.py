@@ -944,7 +944,25 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
 # others -- backing off the handle and off the door (the pull-backs) and "up and back" -- run exactly as checked.
 PUSH_BLENDED = (("over the door", "down inside the door", "push open"), ("back up", "back over the door"))
 PUSH_END_AT_VIEW = True  # after push-open, return to the saved final pose
-PUSH_END_JOINTS_DEG = (21.550383, -43.031677, -91.725433, -110.418961, -59.293488, -94.634583, -169.504547)  # 11-20: captured current arm position
+PUSH_END_JOINTS_DEG = (
+    21.550383,
+    -43.031677,
+    -91.725433,
+    -110.418961,
+    -59.293488,
+    -94.634583,
+    -169.504547,
+)  # 11-20: captured current arm position
+# 11-30 (the user): the push-open ends RELATIVE TO THE MICROWAVE, not at fixed joints -- the wrist camera square in
+# front of the middle of the door the open detected (door file: door_mid, door_z, closed_normal), looking down into
+# the opening, for the grab after it. Candidates in order (sides x heights x distances), the first whose joints
+# (IK seeded from PUSH_END_JOINTS_DEG, so the same arm shape) pass check_curobo_goal; none -> PUSH_END_JOINTS_DEG.
+# cuRobo's world has no door: the open door is not checked on the way there (as the fixed pose wasn't).
+PUSH_END_RELATIVE = True
+PUSH_END_DISTS = (0.30, 0.35, 0.25, 0.40)  # camera this far out from the closed door's face (horizontally) ...
+PUSH_END_HEIGHTS = (0.15, 0.20, 0.10, 0.25)  # ... this far above the door's middle height ...
+PUSH_END_SIDES = (0.0, -0.04, 0.04)  # ... this far along the face toward +y (0: the door's middle) ...
+PUSH_END_AIM_IN_M = 0.15  # ... looking at the point this far inside the opening, behind the face's middle
 
 
 def _run_push_exact(ai, P, label, pl, speed, held):
@@ -999,7 +1017,7 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, end=None, end_label=""
         raise Refused(f"push-open: {end_label} stopped ({getattr(ai, 'last_error', '')}) -- the arm holds where it is.")
 
 
-def _run_push_plans(ai, P, plans, gains, on_release):
+def _run_push_plans(ai, P, plans, gains, on_release, end=None, end_label=""):
     """The push-open's moves as _plan_push_open checked them, in order: open the gripper, back off the handle
     (exact), up and back (exact, the gripper closing meanwhile: a narrower hand round the door), then over, down and
     the push (at its own speed) blended, back off the door (exact), back up and over the door blended -- with
@@ -1027,9 +1045,68 @@ def _run_push_plans(ai, P, plans, gains, on_release):
     _run_push_exact(ai, P, "back off the door", by["back off the door"], None, held)
     save_door_geometry(door_open_deg=PUSH_OPEN_DOOR_DEG)
     say(f"door file: open {PUSH_OPEN_DOOR_DEG:.0f} deg after the push (taken, not measured)")
-    end = np.radians(PUSH_END_JOINTS_DEG) if PUSH_END_AT_VIEW else None
-    _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, held, end=end, end_label="to the saved opening end pose")
+    _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, held, end=end, end_label=end_label)
     return True
+
+
+def _push_end(ai, door):
+    """Where the push-open ends: (joints, label), or (None, "") without PUSH_END_AT_VIEW. With PUSH_END_RELATIVE the
+    wrist camera in front of the middle of the microwave (PUSH_END_*), placed as plan_view places the view pose but
+    from the door file (the wrist camera's detection); none passes, or no door middle / camera transform -> the fixed
+    PUSH_END_JOINTS_DEG. Nothing moves."""
+    fixed = np.radians(PUSH_END_JOINTS_DEG), "to the saved opening end pose"
+    if not PUSH_END_AT_VIEW:
+        return None, ""
+    if not PUSH_END_RELATIVE:
+        return fixed
+    if door.get("door_mid") is None or not door.get("door_z") or door.get("closed_normal") is None:
+        say("push-open end: the door file has no door_mid / door_z / closed_normal -- the fixed end pose")
+        return fixed
+    f = dc.camera().grab()
+    if f.get("base_T_cam") is None:
+        say("push-open end: no arm base <- camera transform -- the fixed end pose")
+        return fixed
+    st = ai.get_state()
+    tool_T_cam = np.linalg.inv(_pose_T(st["ee_pos"][:3], st["ee_pos"][3:7])) @ f["base_T_cam"]
+    n = np.r_[np.asarray(door["closed_normal"], dtype=float)[:2], 0.0]
+    n /= np.linalg.norm(n)  # out of the closed door, toward the arm
+    face = np.r_[np.asarray(door["door_mid"], dtype=float)[:2], float(np.mean(door["door_z"]))]
+    along = np.array([-n[1], n[0], 0.0])
+    along *= 1.0 if along[1] >= 0 else -1.0  # along the face, toward +y
+    aim = face - n * PUSH_END_AIM_IN_M
+    scene, rb = dc.make_sim()
+    seeds = [np.radians(VIEW_JOINTS_DEG)] if VIEW_JOINTS_DEG is not None else []
+    for side, height, dist in ((s, h, d) for s in PUSH_END_SIDES for h in PUSH_END_HEIGHTS for d in PUSH_END_DISTS):
+        pos = face + along * side + n * dist + np.array([0.0, 0.0, height])
+        z = (aim + along * side - pos) / np.linalg.norm(aim + along * side - pos)
+        y = np.array([0.0, 0.0, -1.0]) - z * -z[2]
+        y /= np.linalg.norm(y)
+        T_cam = np.eye(4)
+        T_cam[:3, :3], T_cam[:3, 3] = np.column_stack([np.cross(y, z), y, z]), pos
+        T_tool = T_cam @ np.linalg.inv(tool_T_cam)
+        label = f"to the end pose {dist * 100:.0f} cm out, {height * 100:.0f} cm up, {side * 100:+.0f} cm aside"
+        with captured():
+            q = check_curobo_goal(
+                scene,
+                rb,
+                label,
+                pos=T_tool[:3, 3],
+                quat=R.from_matrix(T_tool[:3, :3]).as_quat(),
+                seed=np.radians(PUSH_END_JOINTS_DEG),
+                more_seeds=seeds,
+            )
+        if q is not None:
+            say(
+                f"push-open end: camera {np.round(pos, 3)}, {dist * 100:.0f} cm out from the door's middle "
+                f"{np.round(face, 3)}, {height * 100:.0f} cm up, {side * 100:+.0f} cm aside, looking "
+                f"{np.degrees(np.arcsin(-z[2])):.0f} deg down into the opening; joints {np.round(np.degrees(q), 1)}"
+            )
+            return q, label
+    say(
+        f"push-open end: no pose in front of the microwave passes ({PUSH_END_DISTS} m out x {PUSH_END_HEIGHTS} m up x "
+        f"{PUSH_END_SIDES} m aside) -- the fixed end pose"
+    )
+    return fixed
 
 
 def push_open(ai, execute, on_release=None):
@@ -1050,7 +1127,8 @@ def push_open(ai, execute, on_release=None):
     say(f"push-open: {P.how}; every move checked from the real joints before letting go")
     gains = shared.grasped_impedance()
     if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints"):
-        return _run_push_plans(ai, P, plans, gains, on_release)
+        end, end_label = _push_end(ai, door)  # placed before letting go: a camera/IK problem shows up here
+        return _run_push_plans(ai, P, plans, gains, on_release, end=end, end_label=end_label)
     go_to = {} if gains is None else dict(control_mode=IMPEDANCE_MODE, gains=shared.GRASPED_GAINS)
     say("opening the gripper ...")
     ai.gripper(0.0)
