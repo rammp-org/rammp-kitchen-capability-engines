@@ -1312,3 +1312,90 @@ def test_a_lid_that_slipped_out_on_the_lift_is_never_shown_as_fingers_closed_on_
         grip = [ln for ln in out if "GRIP" in ln and "FAIL" in ln]
         assert grip and "the lid slipped out of the fingers on the lift" in grip[0], (line, out)
         assert not any("closed on nothing" in ln for ln in out)
+
+
+# 2026-11-30 17:55, from its press to its hold, as the run said it: the hold felt no button, so no grip straight from
+# the press
+PRESSED_1755 = [
+    (
+        51,
+        P + "ONE MOTION from the look pose to below the button: reach:re-aim, reach:slide-in, depth:approach, "
+        "depth:press",
+    ),
+    (
+        57,
+        P + "SIGHT: the button -4 mm in x, +1 mm in y from the aim (by its seam+rim, 2 of 2 frames) — the pads come "
+        "down over it",
+    ),
+    (
+        62,
+        P + "NOTHING PRESSED (2 N), 1 N sideways: the pads held 7 mm below where they met the button, 43 mm above "
+        "the button's top, 10 mm from the aim",
+    ),
+]
+HOVERED = (
+    62,
+    P + "ONE MOTION from the button up over the lid: depth:rise, hover:up — the wrist lens 280 mm over the button's "
+    "top, 60 mm back toward the arm from over it, to look at the knob",
+)
+LOOKED_1755 = (
+    69,
+    P + "AFTER PRESS 1: knob UP 9.3 mm — the box is open (1 look); the button 7 mm from where the box was last "
+    "seen, its lid +2 mm",
+)
+
+
+def test_the_knob_read_from_over_the_lid_is_the_check_and_the_grip_comes_down_from_there():
+    """The look from over the lid after a press (tasks/reach_lid_off._hover_check): the CHECK is the hand rising
+    over the lid to look, and a knob read up there ends it — the grip comes down from there. Not gripped from
+    there, the CHECK goes on to the look pose, said why, and the look there ends it as before; with no hover
+    planned the CHECK is today's, going back to look at the knob, and why not from over the lid is said."""
+    gripped = (
+        65,
+        P + "HOVER AFTER PRESS 1: knob UP 9.3 mm — the box is open, seen from over the lid; the button 4 mm from "
+        "where the box was last seen, its lid +1 mm — the grip comes down from here",
+    )
+    grip = (
+        65,
+        P + "GRIP: the fingers open to the knob's width on the way down; ONE MOTION from over the lid to the knob: "
+        "hover:down, grip:approach, then grip:down on its own from rest, watched — the closed pads 2 mm under the "
+        "lid at 0.248 (the press's top 0.248), the knob read from over the lid",
+    )
+    held = (70, P + "LID GRIPPED — grip 0.459 vs band [0.3, 0.55]")
+    out = [" ".join(line.split()) for line in _view(FOUND + PRESSED_1755 + [HOVERED, gripped, grip, held], 1)]
+    i = out.index("press ... pressing the button")
+    assert out[i + 1 : i + 7] == [
+        "note looked before the stroke: the button 4 mm from the aim (x -4, y +1, by its seam+rim), the pads "
+        "brought over it",
+        "3 PRESS ok 11.0 s",
+        "check ... rising over the lid to look at the knob",
+        "4 CHECK ok knob is up: the box is open (seen from over the lid) 3.0 s",
+        "grip ... coming down round the knob",
+        "5 GRIP ok knob held 5.0 s",
+    ]
+    # read, but not gripped from there: on to the look pose, which ends the CHECK as it always did
+    not_up = (
+        65,
+        P + "HOVER AFTER PRESS 1: the knob 2.0 mm above the lid, not up — back to the look pose to look at the knob",
+    )
+    back = (65, P + "ONE MOTION from over the lid back to the look pose: hover:down, reach:slide-out")
+    out = [" ".join(line.split()) for line in _view(FOUND + PRESSED_1755 + [HOVERED, not_up, back, LOOKED_1755], 1)]
+    i = out.index("check ... rising over the lid to look at the knob")
+    assert out[i + 1 : i + 3] == [
+        "note not gripped from over the lid (the knob 2.0 mm above the lid, not up): going back to look at the knob",
+        "4 CHECK ok knob is up: the box is open 7.0 s",
+    ]
+    # no hover planned: the way back as ever, and why not from over the lid
+    none = (
+        62,
+        P + "HOVER: not planned (the lens 0 mm back: the line up there (a joint limit 68 mm down the line)) — back "
+        "to the look pose to look at the knob",
+    )
+    way_back = (62, P + "ONE MOTION from the button back to the look pose: depth:rise, reach:slide-out")
+    out = [" ".join(line.split()) for line in _view(FOUND + PRESSED_1755 + [none, way_back, LOOKED_1755], 1)]
+    i = out.index("check ... going back to look at the knob")
+    assert out[i - 1] == "3 PRESS ok 11.0 s"
+    assert out[i + 1 : i + 3] == [
+        "note no look from over the lid: the lens 0 mm back: the line up there (a joint limit 68 mm down the line)",
+        "4 CHECK ok knob is up: the box is open 7.0 s",
+    ]

@@ -107,8 +107,13 @@ beside the container, and goes home. It has one action, `open_box`:
    unwatched way down pushed 10-56 N on a pad met 9-20 mm early. A knob that
    gives way softly may be pushed flush, and latch the box again, before it is
    felt. Not flown.
-   Back at the look pose after a press (the grip from the press missed, or the
-   press was not felt), the wrist aims at the button again and compares the
+   Where the press was not felt (or after a second press), the hand first rises
+   over the lid and the wrist reads the knob from there, and where it reads it
+   up the grip comes down from there, with no way back to the look pose (see
+   "The look from over the lid after a press" below); else on to the look pose.
+   Back at the look pose after a press (the grip from the press missed, the
+   press was not felt and the knob not read up from over the lid), the wrist
+   aims at the button again and compares the
    reading with where the box was last seen from that pose: two readings from
    one pose by one method, so the wrist mount's error and its depth bias cancel
    and the difference is how far the box moved. A button read more than
@@ -1455,6 +1460,41 @@ more stroke); the stop adds the arm's settle (0.8 s for the looks in the
 joint impedance, at most 1.2 s), the frames (0.15-0.25 s at 15 fps) and
 about 0.1 s of planning: some 2.5-3 s a press. The switch is
 `reach_press.SIGHT_BEFORE_PRESS`; off, the press is the one before it.
+Not flown.
+
+### The look from over the lid after a press
+
+Owner 2026-11-30: "after the lid was pressed and opened, the arm moved back to
+check, but it doesn't need to do that, it can just check by hovering over the
+opened lid." Where no grip goes straight from the press (the hold felt no
+button, as at 17:55 that day, or it is the second press), the rise off the
+button goes on up in one motion, the hand as the stroke turned it, to where
+the wrist camera's lens stands 0.28 m over the button's top: over the button,
+or up to 8 cm back toward the arm where that is as high as the arm reaches
+(0.71 m out, 6 cm back on flatbot's chain), the button whole in the picture.
+Not from where the sight stood: there the lens is 0.18 m off the lid and the
+wrist camera's depth reads nothing nearer than 0.238 m (every wrist frame
+since 2026-11-12), so the knob's height cannot be read there; from 0.28 m a
+knob 10 mm proud is 0.27 m off, as far as the look pose's own readings.
+There the wrist aims as the look does and reads the knob's height over the
+lid ring round it. Read up (6 mm or more), the button within 15 mm of where
+the box was last seen and the lid within 4 mm of where the look read it
+before the press, the grip comes down from there: the line up flown back
+down to the stroke's start, then the grip's stroke, watched as every grip's
+is. Anything else (no button, the knob not up, the button or the lid off,
+no hover the arm flies), the hand goes on to the look pose and the look
+there decides everything as before: a knob flush is pressed again, a lid
+that rose or moved and a box that slid are judged there, on that pose's own
+footing (a height read straight down and one read 30 degrees aslant are not
+one reading). The run says each on the console (`HOVER AFTER PRESS n: ...`,
+`HOVER: not planned (...)`), in the flight view's CHECK (`rising over the lid
+to look at the knob`, `knob is up: the box is open (seen from over the
+lid)`, or a note and on to the look pose) and in the run log's `hover` row
+(planned or why not, where the lens stood, what it read, whether the grip
+went from there). The frame it read is saved as the aim's are
+(`wrist-reach-hover-*`). A grip from there that closes on air backs out to
+the hover and re-aims from there. The switch is
+`reach_lid_off.HOVER_CHECK`; off, the way back to the look pose as before.
 Not flown.
 
 ### The planner's world

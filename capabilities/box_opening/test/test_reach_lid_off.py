@@ -132,6 +132,7 @@ def _full_flow(
     setdown="met",
     touch_table=False,
     before_hold=None,
+    hover=False,
 ):
     """run_reach_press as a full run (compliant --depth-press, no
     --press-only), everything faked: `aims` the wrist's aims in order, each
@@ -164,8 +165,12 @@ def _full_flow(
     as before the close flew on to the set-down — the lift, then the spot
     look, then the carry; `from_press` True: the first press's hold goes
     straight on to the grip (GRIP_FROM_PRESS), else the way back, the look
-    and the grip from the look pose, as after that grip missed. Returns
-    (exit code, the record, the chain, the run log's rows)."""
+    and the grip from the look pose, as after that grip missed; `hover`
+    True: the look from over the lid in place of the way back
+    (HOVER_CHECK), the wrist's frame and its lens in the hand handed to its
+    plan and the button taken for in view (the fake fk places no camera;
+    None: as True, with no wrist frame for it), else off, as before it was
+    written. Returns (exit code, the record, the chain, the run log's rows)."""
     from conftest import leg as make_leg
 
     from box_opening.runtime import approach
@@ -223,6 +228,10 @@ def _full_flow(
     if isinstance(scene, str):
         scene = _table(r=0.3)  # a small one: every spot on it is judged in each of these runs
     monkeypatch.setattr(rlo, "GRIP_FROM_PRESS", from_press)
+    monkeypatch.setattr(rlo, "HOVER_CHECK", hover is not False)
+    if hover:
+        monkeypatch.setattr(dp, "lens_in_hand", lambda ctx_, grab, still_since_ns=None: ([0.0, 0.065, -0.105], None))
+        monkeypatch.setattr(rp, "_sight_in_view", lambda *a: None)
     if not one_motion:
         monkeypatch.setattr(
             rlo, "grip_ahead", lambda ctx_, cfg_, eyes, q, quat, room=None: (*rlo.plan_lift(ctx_, cfg_, q, quat), None)
@@ -311,6 +320,8 @@ def _full_flow(
     )
     args = SimpleNamespace(execute=True, press_only=press_only, depth_press=True, compliant=True)
     watcher = SimpleNamespace(table_z=BUTTON[2] - 0.121)
+    if hover:
+        watcher.grab = SimpleNamespace(k=np.eye(3), color=np.zeros((400, 640, 3), np.uint8), dist=None)
     code = rp.run_reach_press(None, ctx, cfg, runner, watcher, args, fix, locator)
     rows = []
     for f in sorted(tmp_path.glob("run-*.jsonl")):
@@ -1111,6 +1122,243 @@ def test_a_knob_whose_height_the_look_does_not_read_after_a_press_is_not_pressed
     )
 
 
+# ---- the look from over the lid (HOVER_CHECK) --------------------------------------------------------------
+
+HOVER_UP = ["depth:rise", "hover:up"]  # the rise up the stroke and on up over the lid: one execution
+# the grip from there: hover:up flown back down to the stroke's start, then the grip's stroke; flown as two
+# (GRIP_TOUCH), as the grip from the look pose
+HOVER_GRIP = ["grip:open", "hover:down", "grip:approach", "grip:down"]
+HOVER_GRIP_RUNS = [HOVER_GRIP[:-1], HOVER_GRIP[-1:]]
+HOVER_BACK = ["hover:down", "depth:turn-back", "reach:slide-out"]  # from over the lid back to the look pose: one
+
+
+def test_a_knob_read_up_from_over_the_lid_is_gripped_from_there_with_no_way_back_and_no_look(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """Owner 2026-11-30, of 17:55's run (its hold felt no button, so no grip straight from the press): "after the
+    lid was pressed and opened, the arm moved back to check, but it doesn't need to do that, it can just check by
+    hovering over the opened lid". The rise goes on up over the lid as ONE execution, the wrist aims there
+    ('reach-hover') and reads the knob up, the button and its lid where they were: the grip comes down from there —
+    hover:up flown back to the stroke's start, then the grip's stroke — and the lid comes off as from the look pose.
+    No way back to the look pose (17:55: 7.1 s), no look there, no way in again from it (5.6 s)."""
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], hover=True)
+    assert code == 0
+    assert rec.events == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_GRIP,
+        *CLOSE,
+        *CARRY,
+        *HOME,
+    ]
+    runs = [names for names, _g in _executions(rec)]
+    assert runs == [["reach:look"], WAY_IN, HOVER_UP, *HOVER_GRIP_RUNS, LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    up, down = rec.legs["hover:up"], rec.legs["hover:down"]
+    assert [list(p.positions) for p in down.traj.points] == [list(p.positions) for p in up.traj.points][::-1]
+    (hover,) = (r for r in rows if r["leg"] == "hover")
+    assert (hover["press"], hover["planned"], hover["flown"], hover["found"], hover["grip"]) == (
+        1,
+        True,
+        True,
+        True,
+        True,
+    )
+    assert (hover["call"], hover["knob_up_mm"], hover["shift_mm"], hover["back_mm"]) == ("open", 9.0, 0.0, 0)
+    assert hover["lid_dz_mm"] == pytest.approx(0.4) and hover["why"] is None
+    assert not [r for r in rows if r["leg"] in ("reach_knob", "reach-after")]  # no look from the look pose
+    (grip,) = (r for r in rows if r["leg"] == "reach_grip")
+    assert grip["from_hover"] is True and grip["attempt"] == 1
+    assert grip["lid_z"] == pytest.approx(BUTTON[2] - 0.006 + rlo.GRIP_LID_ABOVE_HELD_M)  # where the hold held the pads
+    # nothing planned while the hover flew; the carry and home after the set-down while the grip's way in did
+    planned = {name: at for name, at in rec.plans}
+    assert planned["lid:carry"] == planned["home"] == rec.events.index("grip:down")
+    assert [at for name, at in rec.plans if name == "home"] == [rec.events.index("grip:down")]
+    out = capsys.readouterr().out
+    assert "ONE MOTION from the button up over the lid: depth:rise, hover:up — the wrist lens" in out
+    assert "HOVER AFTER PRESS 1: knob UP 9.0 mm — the box is open, seen from over the lid" in out
+    assert "ONE MOTION from over the lid to the knob: hover:down, grip:approach, then grip:down" in out
+    assert "back to the look pose" not in out and "LID GRIPPED" in out
+
+
+def test_a_knob_read_flush_from_over_the_lid_is_judged_at_the_look_pose_and_pressed_again_as_ever(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The hover reads the knob 2.0 mm over its lid: not up, so not gripped from there. The hand goes on from the
+    hover to the look pose (hover:up flown back, then the way down backwards: ONE execution), the look there
+    reads it flush twice and the press goes once more, as it always has; after that press the hover reads it up,
+    and the lid comes off from there."""
+    aims = [(BUTTON, 0.4), (BUTTON, 2.0), (BUTTON, 2.0), (BUTTON, 1.5), (UP, 8.0)]
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, hover=True)
+    assert code == 0
+    assert rec.events == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_BACK,
+        "aim:reach-after",
+        "aim:reach-after",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_GRIP,
+        *CLOSE,
+        *CARRY,
+        *HOME,
+    ]
+    runs = [names for names, _g in _executions(rec)]
+    assert runs[2:4] == [HOVER_UP, HOVER_BACK]
+    hovers = [(r["press"], r["call"], r["grip"]) for r in rows if r["leg"] == "hover"]
+    assert hovers == [(1, "shut", False), (2, "open", True)]
+    knobs = [(r["press"], r["popped"], r["call"]) for r in rows if r["leg"] == "reach_knob"]
+    assert knobs == [(1, False, "shut")]
+    out = capsys.readouterr().out
+    assert (
+        "HOVER AFTER PRESS 1: the knob 2.0 mm above the lid, not up — back to the look pose to look at the knob" in out
+    )
+    assert "ONE MOTION from over the lid back to the look pose: hover:down, depth:turn-back, reach:slide-out" in out
+    assert "pressing once more — the same press, from the look pose" in out
+    assert "HOVER AFTER PRESS 2: knob UP 8.0 mm" in out
+
+
+def test_a_hover_that_finds_no_button_goes_on_to_the_look_pose_and_the_look_there_decides(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """No button from over the lid: on to the look pose, home planned from there while the hand flies to it, and
+    the look there reads the knob up: the grip from the look pose, as before the hover was written."""
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), None, (UP, 9.0)], hover=True)
+    assert code == 0
+    assert rec.events == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_BACK,
+        "aim:reach-after",
+        *GRIP,
+        *CLOSE,
+        *CARRY,
+        *HOME,
+    ]
+    (hover,) = (r for r in rows if r["leg"] == "hover")
+    assert (hover["found"], hover["grip"], hover["call"]) == (False, False, "unread")
+    assert hover["why"] == "the wrist does not find the button from over the lid (no circle)"
+    # home planned from the look pose while the hand flew there from over the lid, for a stop there
+    assert [at for name, at in rec.plans if name == "home"][0] == rec.events.index("aim:reach-after")
+    (knob,) = (r for r in rows if r["leg"] == "reach_knob")
+    assert knob["popped"] is True
+    (grip,) = (r for r in rows if r["leg"] == "reach_grip")
+    assert "from_hover" not in grip
+    out = capsys.readouterr().out
+    assert "HOVER AFTER PRESS 1: the wrist does not find the button from over the lid (no circle) — back to" in out
+
+
+@pytest.mark.parametrize(
+    "case, off, dz, code, knob_stop",
+    [
+        ("lid lower", (0.0, 0.0), -0.009, 1, "the press moved the box: its lid -9 mm"),
+        ("lid far higher", (0.0, 0.0), 0.040, 1, "the press moved the box: its lid +40 mm"),
+        ("lid rose", (0.0, 0.0), 0.0096, 0, None),
+        ("button off", (0.025, 0.0), 0.0, 0, None),
+        ("box moved past following", (0.050, 0.0), 0.0, 1, "the press MOVED the box 50.0 mm, farther than the 40"),
+    ],
+)
+def test_a_knob_up_over_a_lid_or_button_off_is_the_look_poses_to_judge_and_every_stop_of_it_still_fires(
+    ctx, monkeypatch, tmp_path, capsys, case, off, dz, code, knob_stop
+):
+    """The hover reads the knob up, but the lid HOVER_LID_SAME_M or more from where the look before the press read
+    it, or the button more than SLIDE_OK_M from where the box was last seen: not gripped from there — two views
+    are two footings, and those are the look's verdicts. On to the look pose, which reads it as before: the box
+    moved, STOP, home, nothing gripped; the lid risen with its knob up, gripped with the rise added; a slide
+    confirmed by a second reading, followed and gripped there; one past REGRIP_MAX_M, STOP."""
+    after = (BUTTON[0] + off[0], BUTTON[1] + off[1], BUTTON[2] - 0.0004 + dz + 0.009)  # the knob 9 mm up
+    aims = [(BUTTON, 0.4), (after, 9.0), (after, 9.0), (after, 9.0)]  # the look's, the hover's, the look's twice
+    got, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, hover=True)
+    assert got == code
+    (hover,) = (r for r in rows if r["leg"] == "hover")
+    assert (hover["found"], hover["call"], hover["grip"]) == (True, "open", False)
+    if off != (0.0, 0.0):
+        assert hover["why"].startswith("the button %.0f mm from where the box was last seen" % (1000 * off[0]))
+    else:
+        assert hover["why"].startswith("its lid %+.0f mm from where the look before the press read it" % (1000 * dz))
+    i = rec.events.index("aim:reach-hover")
+    assert rec.events[i + 1 : i + 4] == HOVER_BACK and rec.events[i + 4] == "aim:reach-after"
+    (knob,) = (r for r in rows if r["leg"] == "reach_knob")
+    if knob_stop is None:
+        assert knob["stop"] is None
+    else:
+        assert knob["stop"].startswith(knob_stop), knob["stop"]
+    gripped = [r for r in rows if r["leg"] == "reach_grip"]
+    assert bool(gripped) == (code == 0) and not any(g.get("from_hover") for g in gripped)
+    if case == "lid rose":
+        assert knob["lid_rose"] is True and gripped[0]["lid_z"] == pytest.approx(
+            BUTTON[2] - 0.006 + rlo.GRIP_LID_ABOVE_HELD_M + dz
+        )
+    if case == "button off":
+        assert knob["followed"] is True and knob["confirmed"] is True
+    if code == 1:
+        assert rec.events[-1] == "home" and ctx.client.gripper_sent == []
+    assert "back to the look pose to look at the knob" in capsys.readouterr().out
+
+
+def test_where_no_hover_is_planned_the_way_back_and_the_look_are_todays_said_in_one_line(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The hover asks the wrist's newest frame (its picture's size, the lens's mount): with none, no hover is
+    planned, and the way back to the look pose and the look there are today's, the run saying why in one line."""
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], hover=None)
+    assert code == 0
+    assert rec.events == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *BACK,
+        "aim:reach-after",
+        *GRIP,
+        *CLOSE,
+        *CARRY,
+        *HOME,
+    ]
+    (hover,) = (r for r in rows if r["leg"] == "hover")
+    assert (hover["planned"], hover["why"]) == (False, "no wrist frame yet")
+    out = capsys.readouterr().out
+    assert "HOVER: not planned (no wrist frame yet) — back to the look pose to look at the knob" in out
+    assert "ONE MOTION from the button back to the look pose: depth:rise, depth:turn-back, reach:slide-out" in out
+
+
+@pytest.mark.parametrize("end", ["stopped", "rejected"])
+def test_a_way_up_over_the_lid_that_stops_holds_and_one_that_never_started_goes_back_as_ever(
+    ctx, monkeypatch, tmp_path, capsys, end
+):
+    """The hover's way up (the third goal, after the look and the way in) stopped part-way: STOP, the springs let
+    go, the arm holds where it stands, nothing gripped. Refused before it moved: the pads still on the button,
+    the way back to the look pose from there as ever, and the look decides."""
+    ends = {3: trp.STOPPED if end == "stopped" else trp.REJECTED}
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], hover=True, ends=ends)
+    (hover,) = (r for r in rows if r["leg"] == "hover")
+    assert (hover["planned"], hover["flown"]) == (True, False)
+    out = capsys.readouterr().out
+    if end == "stopped":
+        assert code == 1 and ctx.client.lets_go and "aim:reach-hover" not in rec.events
+        assert "STOP: the way up over the lid stopped during" in out and "the arm holds" in out
+        assert not any(n.startswith("grip:") for n in rec.events)
+    else:
+        assert code == 0
+        i = rec.events.index("hover:up")
+        assert rec.events[i + 1 : i + 5] == [*BACK, "aim:reach-after"] and "aim:reach-hover" not in rec.events
+        assert "HOVER: its way up did not start (goal rejected by the driver) — back to the look pose" in out
+
+
 BACK_OUT = ["grip:up", "depth:turn-back", "reach:slide-out"]  # the grip's way down backwards, to the look pose
 
 
@@ -1233,6 +1481,48 @@ def test_a_grip_on_air_is_aimed_again_from_the_look_pose_and_gripped_once_more_w
     assert "GRIP MISSED" in out and "RE-AIMED from the look pose" in out and "GRIP ONCE MORE" in out
     assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
     assert ctx.client.lets_go == []  # nothing stopped part-way: nothing let go
+
+
+def test_a_grip_from_over_the_lid_on_air_backs_out_up_over_the_lid_and_is_aimed_again_from_there(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The knob read up from over the lid, the grip from there closes on air: the hand backs out the way it came
+    down — the grip's stroke, then hover:down flown back — to the hover, the wrist aims at the knob again from there
+    (judged against the hover's own reading of it, one pose by one method), and the second grip goes as a second
+    grip always has, 1 cm lower, its way solved from where the hand stands; the run says from where."""
+    asked = _grip_ways(monkeypatch)
+    aims = [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)]
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, knuckle=[AIR, KNOB_ON], hover=True)
+    assert code == 0
+    i = rec.events.index("aim:reach-regrip")
+    assert rec.events[: i + 1] == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_GRIP,
+        *LIFTED,
+        "grip:up",
+        "reach:slide-out",
+        "aim:reach-regrip",
+    ]
+    assert rec.events[i + 1 :] == [*GRIP, *CLOSE, *CARRY, *HOME]
+    # back up the grip's stroke and the hover's line: the hand at the hover again, where the knob was read
+    up, back = rec.legs["hover:up"], rec.legs["reach:slide-out"]
+    assert [list(p.positions) for p in back.traj.points] == [list(p.positions) for p in up.traj.points]
+    # the first grip was the hover's own way down; only the second is solved, 1 cm lower, at the re-aimed knob
+    ((second, lid2, _tilt),) = asked
+    assert second == pytest.approx((REGRIP[0], REGRIP[1], BUTTON[2]))
+    grips = [(r["attempt"], r.get("from_hover", False)) for r in rows if r["leg"] == "reach_grip"]
+    assert grips == [(1, True), (2, False)]
+    (regrip,) = (r for r in rows if r["leg"] == "reach_regrip")
+    assert (regrip["found"], regrip["outcome"]) == (True, "grip again")
+    assert regrip["move_mm"] == pytest.approx([11.0, 0.0])  # from the hover's own reading
+    out = capsys.readouterr().out
+    assert "backing out up over the lid, aiming at the knob once more" in out
+    assert "RE-AIMED from over the lid" in out and "LID GRIPPED" in out
 
 
 def test_a_grip_on_air_twice_backs_out_and_goes_home_after_one_retry_only(ctx, monkeypatch, tmp_path, capsys):

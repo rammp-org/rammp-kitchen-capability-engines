@@ -10,6 +10,20 @@ after the press as before (reach_press._fly_way_in).
           turn and the slide, or the walk, each reversed — to the aimed look
           pose: ONE execution, every line one the proof flew forward, home
           planned from the look pose while it flies (a STOP there flies it).
+  HOVER   in its place (HOVER_CHECK; owner 2026-11-30: "it can just check
+          by hovering over the opened lid"), wherever DIRECT below is not
+          taken: the rise goes on up from the stroke's start, the hand as
+          the stroke turned it, to where the wrist lens stands
+          HOVER_LENS_ABOVE_M over the button's top — over it, or up to
+          HOVER_BACK_M back toward the arm — ONE execution (plan_hover).
+          There the look's own aim reads the knob ('reach-hover'). Read up,
+          the button and its lid where the look would grip them as they
+          are (hover_verdict), the GRIP comes down from there — the line
+          back down to the stroke's start, then the grip's stroke — and no
+          look pose. Anything else (no hover planned, no button, the knob
+          not up, the button or the lid off), on to the look pose
+          (_hover_back) and the LOOK there as before, said in one line.
+          Not flown.
   LOOK    from there, where the wrist aimed before the press: the oblique
           aim again (reach_press._aim) reads the knob's height above its lid,
           and once more where the first read says it is not up. Flatbot's
@@ -328,6 +342,40 @@ GRIP_TOUCH_CLEAR_M = 0.0015
 # that does not get that high opens at the rise's top, as before.
 GRIP_OPEN_ABOVE_HELD_M = KNOB_STROKE_M + LID_POP_M[1]
 _MISSED = "the grip straight from the press missed"  # _grip_from_hold's: back at the look pose
+# THE HOVER (owner 2026-11-30, of that day's 17:55 run: "after the lid was pressed and opened, the arm moved back to
+# check, but it doesn't need to do that, it can just check by hovering over the opened lid"). After a press whose
+# hold the grip straight from the press does not follow, the rise off the button goes on up in ONE motion, the hand
+# as the stroke turned it, to where the wrist lens stands HOVER_LENS_ABOVE_M over the button's top, and the knob is
+# read there by the look's own aim (reach_press._aim: the knob's height over the lid ring round it, in one frame).
+# Read up, the grip comes down from there; no look pose. 17:55's way back to the look pose was planned at 3.55 s
+# and the way in again from there at 1.86 s, flown at half speed: 7.1 s back, 5.6 s in, the look between. Re-timed
+# offline on flatbot's URDF over that button, the hover's way up and the grip's way down from it to the last stretch
+# take 3.2 s, the way back and in again from the look pose 9.8 s; 3.6 s against 6.9 at 0.62 m out (test_hover).
+# Not where the sight stood: there the lens is 0.18 m over the lid, and the wrist's stereo reads nothing nearer
+# than 0.238 m — no wrist frame saved since 2026-11-12 holds depth nearer (the frames to 2026-11-03 read to 0.16 m),
+# and 17:55's sight frame read the lid's middle at 0.242 m against the 0.185 its pose puts it at, the aim's finder
+# refusing every circle in it ("centre -72 mm from lid height"). That run's look-pose frames read the knob +0.9 mm
+# before the press and +9.4 after it, 0.27-0.29 m off. So 0.28 m over the top: a knob 10 mm proud 0.27 m off.
+# HOVER_CHECK False: the way back to the look pose and the look there, as before.
+HOVER_CHECK = True
+HOVER_LENS_ABOVE_M = 0.28
+# ... with the lens over the button where that line flies and the button shows whole in the picture, else this much
+# further back toward the arm, the first of these that does (plan_hover). Near the edge of the reach it depends on the
+# posture the hand comes from: on flatbot's URDF over 17:55's button (0.71 m out, the hand straight down) the line
+# with the lens over the button flies from the press's own stroke (test_hover), while from the posture IK takes from
+# HOME it meets a joint limit 68 mm up and 0.06 m back flies; 0.70 m out at -10 deg only 0.08 m back did. Further
+# back the button stands off the picture's middle toward its top, the side away from the fingers; past 0.08 m its
+# ring nears the picture's edge (reach_press._sight_in_view).
+HOVER_BACK_M = (0.0, 0.02, 0.04, 0.06, 0.08)
+# ... and the grip goes from there only where the look pose would grip as it is, by knob_look's own rules: the knob up
+# (press_demo.knob_is_up), the button within depth_press.SLIDE_OK_M of where the box was last seen, and its lid less
+# than HOVER_LID_SAME_M from where the look before the press read it, either way: not a lid that rose (LID_POP_M; the
+# look measures the rise the grip goes by) nor one that moved (BOX_LIFTED_M; the look stops the run). Two views, two
+# footings: a height read straight down and one read 30 deg aslant are not one reading, and how far apart the two
+# read one lid is not on record, so a lid read even this near a verdict is the look pose's to judge. Anything else —
+# no button, the knob not up, the button or the lid off — back to the look pose, and knob_look decides there.
+HOVER_LID_SAME_M = LID_POP_M[0]
+_LOOKED = "back at the look pose"  # _hover_check's: the knob is to be judged there (knob_look)
 # The grip's close-up record (owner 2026-10-30, "a recorder first"): at each
 # close, once the arm stands still, the wrist's frame — the fingers open
 # round the knob — kept, with where the knob's circle sits in it and whether
@@ -2580,6 +2628,271 @@ def follow_box(ctx, m, at, seen, why):
     return (now[0], now[1], float(at[2])), now
 
 
+# ---- the look from over the lid (HOVER_CHECK) --------------------------------
+
+
+@dataclass
+class Hover:
+    """The look from over the lid after a press (plan_hover): `legs`, the rise up the stroke and 'hover:up' on from
+    where it ends, ONE execution; `line`, hover:up's joints, from the rise's end to the hover; the hand there holding
+    `quat`, the stroke's attitude, its wrist lens `back_m` back toward the arm from over the button and `lens_above_m`
+    over its top (the arm's FK at the line's end); `grip`, the grip's way down from there (a reach_press.WayIn,
+    take_lid_off's): the line back down to the rise's end, the stroke's start, then the grip's stroke (grip_descent)."""
+
+    legs: list
+    line: list
+    quat: list
+    back_m: float
+    lens_above_m: float
+    grip: object
+
+
+def plan_hover(ctx, cfg, way, q_held, button, top_z, lid_z, grab):
+    """The hover after a press on `way`'s stroke, the arm held at joints `q_held` on the button at `button` (its xy;
+    its top `top_z`), before anything moves: (Hover, None) or (None, why). The rise up the stroke to its start
+    (reach_press._rise_legs: only the stroke's own, which the grip's way down then comes back onto), then a straight
+    line from there holding the stroke's attitude to where the wrist lens (depth_press.lens_in_hand, on `grab`'s newest
+    frame, as the sight takes it) stands HOVER_LENS_ABOVE_M over `top_z`: over the button, or HOVER_BACK_M back toward
+    the arm, the first whose line the runner flies (depth_press.line_refusal) and from whose end the button shows whole
+    in the picture (reach_press._sight_in_view, the sight's own check). No line is re-planned round the chair: one
+    the body model refuses is no hover. The grip's way down from there: that line back, then grip_descent from the
+    rise's end onto the lid at `lid_z`, each of its lines one the runner flies."""
+    from box_opening.runtime import approach
+
+    k, color = getattr(grab, "k", None), getattr(grab, "color", None)
+    if k is None or color is None:
+        return None, "no wrist frame yet"
+    pair = dp.lens_in_hand(ctx, grab)
+    if pair is None:
+        return None, "no camera pose for the wrist lens (TF)"
+    lens = np.asarray(pair[0], float)
+    r_hc = np.eye(3) if pair[1] is None else np.asarray(pair[1], float)
+    world = _full_world(ctx)
+    up, on_stroke, why = rp._rise_legs(ctx, way.stroke, q_held, world)
+    if up is None:
+        return None, "no way up off the button (%s)" % why
+    if not on_stroke:
+        return None, "the way up off the button is not back up the stroke"
+    chain = approach._chain()
+    q0 = [float(v) for v in (up[-1].goal_joints if up else q_held)]
+    quat = [float(v) for v in way.stroke.quat]
+    grip, why = grip_descent(chain, cfg, q0, quat, lid_z)
+    if grip is None:
+        return None, "the grip's way down from the stroke's start (%s)" % why
+    for name, pts, _speed in grip.legs:
+        why = dp.line_refusal(chain, pts)
+        if why is not None:
+            return None, "the grip's %s: %s" % (name, why)
+    R = rp._rot(quat)
+    xy = np.asarray(button[:2], float)
+    d = float(np.linalg.norm(xy))
+    toward = -xy / d if d > 1e-6 else np.zeros(2)
+    first = None
+    for back in HOVER_BACK_M:
+        goal = np.r_[xy + back * toward, float(top_z) + HOVER_LENS_ABOVE_M] - R @ lens
+        pts, why = chain.straight_line(q0, [float(v) for v in goal], quat)
+        if pts is not None:
+            why = dp.line_refusal(chain, pts)
+        if pts is None or why is not None:
+            first = first or "the lens %.0f mm back: the line up there (%s)" % (1000 * back, why)
+            continue
+        Re, te = (np.asarray(v, float) for v in chain.fk(pts[-1]))
+        lens_at = te + Re @ lens
+        why = rp._sight_in_view(
+            Re @ r_hc, lens_at, k, getattr(grab, "dist", None), color.shape[:2], xy, top_z, ctx.model
+        )
+        if why is not None:
+            first = first or "the lens %.0f mm back: %s" % (1000 * back, why)
+            continue
+        line = [[float(v) for v in q] for q in pts]
+        legs = up + [dp.compliant_line(ctx, "hover:up", line, quat, rp.free_line_speed(ctx), world)]
+        down = dp.WayDown(line[::-1], quat, way.down.short_deg, True)
+        lens_above = float(lens_at[2]) - float(top_z)
+        return Hover(legs, line, quat, float(back), lens_above, rp.WayIn([], way.plan, down, None, grip)), None
+    return None, first
+
+
+@dataclass
+class HoverRead:
+    """What the look from over the lid read (hover_verdict): the button found; the knob's height over its lid (mm);
+    the button from where the box was last seen (m); the lid from where the look before the press read it (m; None
+    without that reading); `grip`, the grip goes down from the hover — else `why` the look pose is to judge it; and
+    `seen`, the button as the hover read it, which a re-aim from there is judged against (_regrip)."""
+
+    found: bool
+    up_mm: float = None
+    shift_m: float = None
+    lid_dz_m: float = None
+    grip: bool = False
+    why: str = ""
+    seen: tuple = None
+
+
+def hover_verdict(got, status, up, measured, seen, lid_before):
+    """The hover's reading — reach_press._aim's four: `got`, `status`, the knob `up` mm over its lid, the `measured`
+    point — judged against `seen` (where the box was last seen) and `lid_before` (the lid the look read before the
+    press, or None) as knob_look judges the look's: HoverRead, `grip` only for the knob up with the button and the
+    lid where knob_look grips them as they are (HOVER_LID_SAME_M). Pure."""
+    from box_opening.tasks.press_demo import knob_is_up
+
+    if got is None:
+        return HoverRead(False, why="the wrist does not find the button from over the lid (%s)" % status)
+    shift = rp.judge_box_moved(seen, got[0])
+    lid = None if measured is None else rp._lid_z(measured[2], up)
+    dz = None if lid_before is None or lid is None else lid - float(lid_before)
+    read = HoverRead(True, None if up is None else float(up), shift, dz, seen=tuple(float(v) for v in got[0]))
+    if not knob_is_up(up):
+        read.why = "the knob %s" % ("height not read" if up is None else "%.1f mm above the lid, not up" % up)
+    elif shift > dp.SLIDE_OK_M:
+        read.why = "the button %.0f mm from where the box was last seen (more than %.0f): the box may have moved" % (
+            1000 * shift,
+            1000 * dp.SLIDE_OK_M,
+        )
+    elif dz is not None and abs(dz) >= HOVER_LID_SAME_M:
+        read.why = "its lid %+.0f mm from where the look before the press read it (%.0f or more: risen or moved)" % (
+            1000 * dz,
+            1000 * HOVER_LID_SAME_M,
+        )
+    else:
+        read.grip = True
+    return read
+
+
+def _hover_check(ctx, cfg, runner, eyes, way, q_held, held, button, top_z, lid_z, seen, yaw, lid_before, press):
+    """After press number `press` on `way`'s stroke, the arm held at joints `q_held` (`held`, the hold's DepthPress):
+    the knob read from over the lid (HOVER_CHECK). The hover planned (plan_hover: `button` the button the press went
+    by, its top `top_z`; the grip onto the lid at `lid_z`), flown from the hold as ONE motion, and the wrist's aim
+    there ('reach-hover', reach_press._aim, at `seen`, where the box was last seen) judged (hover_verdict). Returns
+    (Hover, HoverRead) at the hover, the knob up and the grip to come down from there; (None, _LOOKED) at the look
+    pose, the knob to be judged there as before — no hover planned (the way back as ever: _way_back) or a reading the
+    grip does not go by (back down from the hover and on to the look pose: _hover_back), each said in one line —; or
+    (None, the exit code) where the run stopped: the arm let go and held where a move stopped part-way, home where the
+    way back did not start, as the way back's own stops. Noted 'hover': planned or why not, where the lens stood, what
+    it read and whether the grip goes from there."""
+    node, watcher = eyes[0], eyes[1]
+    t0 = time.monotonic()
+    try:
+        hover, why = plan_hover(ctx, cfg, way, q_held, button, top_z, lid_z, getattr(watcher, "grab", None))
+    except Exception as e:  # noqa: BLE001 - a hover that cannot be planned is no reason not to look as before
+        hover, why = None, "its plan raised %s: %s" % (type(e).__name__, e)
+    plan_ms = round(1000.0 * (time.monotonic() - t0), 1)
+    if hover is None:
+        runner.note("hover", press=press, planned=False, why=why, plan_ms=plan_ms)
+        log.info("[press_demo] HOVER: not planned (%s) — back to the look pose to look at the knob" % why)
+        code = _way_back(ctx, cfg, runner, way, q_held, held)
+        return None, (_LOOKED if code is None else code)
+    where = dict(press=press, planned=True, back_mm=round(1000 * hover.back_m), plan_ms=plan_ms)
+    where["lens_above_mm"] = round(1000 * hover.lens_above_m, 1)
+    groups = merge_groups(hover.legs)
+    log.info(
+        "[press_demo] %s from the button up over the lid: %s — the wrist lens %.0f mm over the button's top%s, to look "
+        "at the knob"
+        % (
+            "ONE MOTION" if len(groups) == 1 else "in %d goals" % len(groups),
+            ", ".join(lg.name for lg in hover.legs),
+            1000 * hover.lens_above_m,
+            ", %.0f mm back toward the arm from over it" % (1000 * hover.back_m) if hover.back_m else "",
+        )
+    )
+    res = runner.run(hover.legs, execute=True)
+    last = res[-1]
+    if len(res) == 1 and last.flown_traj is not None:
+        rp._note_flight(runner, "hover_flight", [lg.name for lg in groups[0]], last)
+    if not all(r.ok for r in res):
+        runner.note("hover", flown=False, why=last.detail or last.outcome, **where)
+        if _started(last):
+            log.info(
+                "[press_demo] STOP: the way up over the lid stopped during %s (%s) — the arm holds"
+                % (rp._in_flight(hover.legs, last, runner.last_retime), last.detail or last.outcome)
+            )
+            rp.let_go(ctx)
+            return None, 1
+        if len(res) == 1:
+            # nothing moved, the pads still on the button: the way back to the look pose as ever, from there
+            log.info(
+                "[press_demo] HOVER: its way up did not start (%s) — back to the look pose to look at the knob"
+                % (last.detail or last.outcome)
+            )
+            code = _way_back(ctx, cfg, runner, way, ctx.client.joints(), held)
+            return None, (_LOOKED if code is None else code)
+        log.info(
+            "[press_demo] STOP: the way up over the lid's %s did not start (%s) — home from over the box"
+            % (rp._in_flight(hover.legs, last, runner.last_retime), last.detail or last.outcome)
+        )
+        if not rp._home_from_over_box(ctx, cfg, runner, held):
+            rp.let_go(ctx)
+        return None, 1
+    from box_opening.tasks.press_demo import knob_call
+
+    got, status, up, measured = rp._aim(node, watcher, yaw, top_z, seen[:2], runner, "reach-hover")
+    read = hover_verdict(got, status, up, measured, seen, lid_before)
+    runner.note(
+        "hover",
+        flown=True,
+        found=read.found,
+        knob_up_mm=None if read.up_mm is None else round(read.up_mm, 1),
+        call=knob_call(read.up_mm),
+        shift_mm=None if read.shift_m is None else round(1000 * read.shift_m, 1),
+        lid_dz_mm=None if read.lid_dz_m is None else round(1000 * read.lid_dz_m, 1),
+        grip=read.grip,
+        why=read.why or None,
+        **where,
+    )
+    if read.grip:
+        _note_frames(ctx, popped=True)
+        log.info(
+            "[press_demo] HOVER AFTER PRESS %d: knob UP %.1f mm — the box is open, seen from over the lid; the button "
+            "%.0f mm from where the box was last seen%s — the grip comes down from here"
+            % (
+                press,
+                read.up_mm,
+                1000 * read.shift_m,
+                "" if read.lid_dz_m is None else ", its lid %+.0f mm" % (1000 * read.lid_dz_m),
+            )
+        )
+        return hover, read
+    log.info("[press_demo] HOVER AFTER PRESS %d: %s — back to the look pose to look at the knob" % (press, read.why))
+    code = _hover_back(ctx, cfg, runner, way, hover)
+    return None, (_LOOKED if code is None else code)
+
+
+def _hover_back(ctx, cfg, runner, way, hover):
+    """From the hover back to the look pose the press's way in left (_look_joints): 'hover:down' (hover:up flown
+    back, to the stroke's start), then the way down backwards (_down_backwards) — ONE execution where they meet, home
+    planned from the look pose while it flies (ctx.home_ahead, for a stop there), as the way back's (_way_back).
+    None there; else the exit code: the arm let go and held where it stopped part-way; home from the hover where
+    nothing moved, from over the box where hover:down flew and what follows did not start."""
+    world = _full_world(ctx)
+    back = [dp.compliant_line(ctx, "hover:down", hover.line[::-1], hover.quat, rp.free_line_speed(ctx), world)]
+    back += _down_backwards(ctx, way, world)
+    groups = merge_groups(back)
+    log.info(
+        "[press_demo] %s from over the lid back to the look pose: %s"
+        % ("ONE MOTION" if len(groups) == 1 else "in %d goals" % len(groups), ", ".join(lg.name for lg in back))
+    )
+    res = runner.run(back, execute=True, lookahead=lambda end: rp._home_legs(ctx, cfg, start=end))
+    last = res[-1]
+    if all(r.ok for r in res):
+        ctx.home_ahead = runner.lookahead_result  # None where it failed: a stop plans home where the arm stands
+        return None
+    if _started(last):
+        log.info(
+            "[press_demo] STOP: the way back to the look pose from over the lid stopped during %s (%s) — the arm holds"
+            % (rp._in_flight(back, last, runner.last_retime), last.detail or last.outcome)
+        )
+        rp.let_go(ctx)
+        return 1
+    why = "the way back to the look pose from over the lid did not start (%s) — the knob is not judged" % (
+        last.detail or last.outcome
+    )
+    if len(res) == 1:
+        return _stop_home(ctx, cfg, runner, why)
+    log.info("[press_demo] STOP: %s — home from over the box" % why)
+    if not rp._home_from_over_box(ctx, cfg, runner, dp.DepthPress(free=True)):
+        rp.let_go(ctx)
+    return 1
+
+
 # ---- the grip ---------------------------------------------------------------
 
 
@@ -3628,7 +3941,7 @@ def _note_frames(ctx, **facts):
         frames.note(**facts)
 
 
-def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes=None):
+def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes=None, hover=None):
     """Press number `press`: the way in `legs` (way_in_legs of `way`) as
     one execution — or, the sight before the stroke planned (`eyes` the
     run's cameras: rp.fly_press_way_in), the free air to the sight, the
@@ -3645,7 +3958,11 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     `direct(seen)` (the first press's, GRIP_FROM_PRESS): after a hold that
     felt the button, the grip straight from it (_grip_from_hold) in place of
     the way back — its exit code where it ended the run, else (_MISSED) the
-    arm back at the look pose, as after the way back."""
+    arm back at the look pose, as after the way back. `hover(q_held, held,
+    held_z)` (HOVER_CHECK): in place of the way back where the grip straight
+    from the press is not taken, the look from over the lid (_hover_check)
+    and the grip from there — its exit code where it ended the run, else
+    (_LOOKED) the arm at the look pose, as after the way back."""
     from box_opening.tasks.press_demo import viz_hook
 
     names = [lg.name for lg in legs]
@@ -3724,7 +4041,11 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     if direct is not None and held_z is not None and seen.get("held_joints"):
         got = direct(seen)
         return (None, held_z) if got == _MISSED else (got, None)
-    code = _way_back(ctx, cfg, runner, way, seen.get("held_joints") or ctx.client.joints(), held)
+    q_held = seen.get("held_joints") or ctx.client.joints()
+    if hover is not None:
+        got = hover(q_held, held, held_z)
+        return (None, held_z) if got == _LOOKED else (got, None)
+    code = _way_back(ctx, cfg, runner, way, q_held, held)
     return (None, held_z) if code is None else (code, None)
 
 
@@ -4186,7 +4507,11 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
     GRIP_FROM_PRESS the first press's hold goes straight on to the grip
     (_grip_from_hold), the lid video recording from the press on; where
     that grip misses, back at the look pose, the look and all after it as
-    above.
+    above. With HOVER_CHECK every other hold goes up over the lid, not back to
+    the look pose, and the knob is read there (_hover_check): read up, the
+    lid off from there (take_lid_off's `hover`), by the button and the lid
+    the grip from the look pose would go by; anything else, on to the look
+    pose and the look and all after it as above.
     `eyes` (node, watcher, scene_fix, the joints the scene camera looked
     at the arm in): the cameras. Returns the process exit code: 0 only with
     the lid set down and the arm home. From the way in's start on, anything raised lets go (as
@@ -4206,6 +4531,26 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
         _finish_video(video, "the end: %s" % ("the lid set down, the arm home" if code == 0 else "exit %d" % code))
         return code
 
+    def from_hover(q, held, z, way, press):
+        # the knob read from over the lid after press `press` (_hover_check) and, read up there, the lid off from
+        # there: the grip by the button the press went by (the sight's, where one was followed) onto the lid where
+        # this hold held the pads (grip_lid_z), as from the look pose. _LOOKED: the arm at the look pose, to look
+        nonlocal video
+        b = at if way.sighted is None else (way.sighted[0], way.sighted[1], at[2])
+        hz = z if z is not None else held_z
+        lid_z = grip_lid_z(top_z, hz)
+        hover, got = _hover_check(ctx, cfg, runner, eyes, way, q, held, b, top_z, lid_z, seen, yaw, lid_before, press)
+        if hover is None:
+            return got
+        if video is None:
+            video = ctx.lid_video.start() if getattr(ctx, "lid_video", None) is not None else None
+        how = "the lid at %.3f (the press's top %.3f%s), the knob read from over the lid" % (
+            lid_z,
+            top_z,
+            "" if hz is None else ", the pads held at %.3f" % hz,
+        )
+        return take_lid_off(ctx, cfg, runner, eyes, b, tilt, lid_z, how, yaw=yaw, room=room, seen=got.seen, hover=hover)
+
     try:
         if GRIP_FROM_PRESS:
             video = ctx.lid_video.start() if getattr(ctx, "lid_video", None) is not None else None
@@ -4220,7 +4565,13 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 def direct(hold, way=way):
                     return _grip_from_hold(ctx, cfg, runner, eyes, way, hold, room)
 
-            code, z = _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=direct, eyes=eyes)
+            hover = None
+            if HOVER_CHECK:
+
+                def hover(q, held, z, way=way, press=press):
+                    return from_hover(q, held, z, way, press)
+
+            code, z = _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=direct, eyes=eyes, hover=hover)
             if code is not None:
                 return end(code)
             if way.sighted is not None:
@@ -4672,7 +5023,7 @@ class _GripShot:
         )
 
 
-def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=None, live=False):
+def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=None, live=False, where=None):
     """After a first close on air (`detail`, what it read) at `button`: the fingers
     open and the hand backs out the grip's way down to the look pose
     (_back_to_look, `live` as there, home planned while it flies), and from there the wrist
@@ -4692,7 +5043,10 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
     look pose, flying the home planned on the way back. Noted
     'reach_regrip': the re-aim's point, its shift from `button`, its move
     from `seen` (the one judged), whether the box was followed, and what
-    follows."""
+    follows. `where`: where the back-out ends and the re-aim is from, as
+    the run says it (None: the look pose; a grip from over the lid backs out
+    there: take_lid_off's `hover`)."""
+    where = where or "the look pose"
     seen = button if seen is None else seen
     # a slip at the lift's top says so (its detail does); a close on air, that it closed on air
     missed = detail if detail.startswith(SLIPPED_ON_LIFT) else "the grip closed on air (%s)" % detail
@@ -4707,8 +5061,8 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
     if got is None:
         runner.note("reach_regrip", found=False, why=status, outcome="grip again where the first went")
         log.info(
-            "[press_demo] the wrist does not find the button again from the look pose (%s): gripping once more "
-            "where the first grip went" % status
+            "[press_demo] the wrist does not find the button again from %s (%s): gripping once more "
+            "where the first grip went" % (where, status)
         )
         return tuple(float(v) for v in button), None
     shift = rp.judge_box_moved(button, got[0])
@@ -4731,14 +5085,14 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
             cfg,
             runner,
             "%s and the wrist now sees the button %.0f "
-            "mm from where the box was last seen from the look pose — the box moved; the lid is not "
-            "taken off" % (missed, 1000 * math.hypot(*move)),
+            "mm from where the box was last seen from %s — the box moved; the lid is not "
+            "taken off" % (missed, 1000 * math.hypot(*move), where),
         )
     again = (float(got[0][0]), float(got[0][1]), float(button[2]))
     log.info(
-        "[press_demo] RE-AIMED from the look pose: the knob at [%.3f, %.3f], %.0f mm from where the first grip "
+        "[press_demo] RE-AIMED from %s: the knob at [%.3f, %.3f], %.0f mm from where the first grip "
         "went%s — gripping once more there"
-        % (again[0], again[1], 1000 * shift, "" if up is None else ", %.1f mm above its lid" % up)
+        % (where, again[0], again[1], 1000 * shift, "" if up is None else ", %.1f mm above its lid" % up)
     )
     if followed:
         follow_box(
@@ -4752,7 +5106,9 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
     return again, None
 
 
-def take_lid_off(ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, attempt=1, room=None, seen=None):
+def take_lid_off(
+    ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, attempt=1, room=None, seen=None, hover=None
+):
     """From the look pose, the knob up: the lid off, set down, home. The
     grip's way down (solve_grip_way, from where the arm stands), the
     fingers opening as it flies, ONE execution; while it flies, the lift,
@@ -4775,14 +5131,22 @@ def take_lid_off(ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, att
     to the look pose, aim at the knob again (_regrip) and take_lid_off once
     more, `attempt` 2, at the re-aimed button — the same tilt and lid
     height; `seen` (None: `button`) where the box was last seen from the
-    look pose, which the re-aim is judged against. Returns the exit code: 0
+    look pose, which the re-aim is judged against. `hover` (plan_hover's
+    Hover, the arm standing there, the knob read up from there: _hover_check):
+    the grip's way down is the hover's own (Hover.grip: 'hover:down' back to
+    the stroke's start, then the grip's stroke), not one solved from the look
+    pose, and a back-out ends at the hover, the re-aim from there judged
+    against `seen`, the hover's reading. Returns the exit code: 0
     with the lid set down and the arm home."""
     from box_opening.runtime import approach
     from box_opening.tasks.press_demo import viz_hook
 
     world = _full_world(ctx)
     ctx.contact_pad = CONTACT_SHIFT_PAD_M  # the grip meets the box by design
-    way, why = solve_grip_way(ctx, cfg, button, tilt, ctx.client.joints(), lid_z)
+    if hover is None:
+        way, why = solve_grip_way(ctx, cfg, button, tilt, ctx.client.joints(), lid_z)
+    else:
+        way, why = hover.grip, None
     if way is None:
         runner.note("reach_grip_refused", attempt=attempt, why=why)
         return _stop_home(
@@ -4793,6 +5157,8 @@ def take_lid_off(ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, att
             "off" % ("re-aimed " if attempt > 1 else "", why),
         )
     legs = rp.way_in_legs(ctx, cfg, way, air=False)  # one motion on the spring, however the press's way in flies
+    if hover is not None:  # the hover's way down to the stroke's start, by its own name
+        legs = [dataclasses.replace(lg, name="hover:down") if lg.name == "reach:slide-in" else lg for lg in legs]
     # watched (GRIP_TOUCH): 'grip:down' flies on its own from where the way in stops at rest (grip_down)
     down = None
     if GRIP_TOUCH and legs and legs[-1].name == "grip:down":
@@ -4808,13 +5174,15 @@ def take_lid_off(ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, att
         how=how,
         button=[round(float(v), 4) for v in button],
         attempt=attempt,
+        **({"from_hover": True} if hover is not None else {}),
     )
     log.info(
-        "[press_demo] GRIP%s: the fingers open to the knob's width on the way down; ONE MOTION from the look pose "
+        "[press_demo] GRIP%s: the fingers open to the knob's width on the way down; ONE MOTION from %s "
         "to the knob: %s%s — "
         "the closed pads %.0f mm under %s%s"
         % (
             " ONCE MORE, lower" if attempt > 1 else "",
+            "over the lid" if hover is not None else "the look pose",
             ", ".join(lg.name for lg in legs),
             "" if down is None else ", then grip:down on its own from rest, watched",
             1000 * GRIP_BELOW_LID_M,
@@ -4913,22 +5281,34 @@ def take_lid_off(ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, att
         )
         if retry:
             log.info(
-                "[press_demo] GRIP MISSED — %s%s; %sbacking out to the look pose, aiming "
+                "[press_demo] GRIP MISSED — %s%s; %sbacking out %s, aiming "
                 "at the knob once more and coming down %.0f mm lower"
                 % (
                     detail,
                     "" if lifted else ": the fingers closed on air",
                     "" if empty else "opening them, ",
+                    "up over the lid" if hover is not None else "to the look pose",
                     1000 * GRIP_RETRY_LOWER_M,
                 )
             )
             _video(
                 ctx,
-                "GRIP MISSED (%s): back out to the look pose, aim again, %.0f mm lower"
-                % (detail, 1000 * GRIP_RETRY_LOWER_M),
+                "GRIP MISSED (%s): back out %s, aim again, %.0f mm lower"
+                % (detail, "up over the lid" if hover is not None else "to the look pose", 1000 * GRIP_RETRY_LOWER_M),
             )
             regrip, code = _regrip(
-                ctx, cfg, runner, eyes, way, button, yaw, detail, opened=not empty, seen=seen, live=here
+                ctx,
+                cfg,
+                runner,
+                eyes,
+                way,
+                button,
+                yaw,
+                detail,
+                opened=not empty,
+                seen=seen,
+                live=here,
+                where="over the lid" if hover is not None else None,
             )
             if regrip is None:
                 return code

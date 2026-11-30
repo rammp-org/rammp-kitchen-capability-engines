@@ -158,6 +158,12 @@ GRIP_FAILED = re.compile(r"^GRIP (FAILED|MISSED)")
 SLIPPED_ON_LIFT = "the lid slipped out of the fingers on the lift"
 BAND = re.compile(r"grip %s vs band \[%s, %s\]" % (NUM, NUM, NUM))
 WAY_BACK = re.compile(r"^ONE MOTION from the button back to the look pose")
+# the knob read from over the lid after a press (tasks/reach_lid_off._hover_check): the way up there, the knob read
+# up there (the grip comes down from there), or why not and back to the look pose, the way back as before
+HOVER_UP = re.compile(r"^(?:ONE MOTION|in \d+ goals) from the button up over the lid")
+HOVER_KNOB = re.compile(r"^HOVER AFTER PRESS (\d+): knob UP")
+HOVER_NOT = re.compile(r"^HOVER AFTER PRESS \d+: (.*) — back to the look pose to look at the knob$")
+HOVER_NONE = re.compile(r"^HOVER: (?:not planned|its way up did not start) \((.*)\) — back to the look pose")
 AFTER_KNOB = re.compile(r"^AFTER PRESS (\d+): knob (.*)$")
 AFTER_LOST = re.compile(r"^AFTER PRESS (\d+): the wrist does not find the button")
 KNOB_DOWN = re.compile(r"^the knob is not up \(%s mm above the lid\): pressing once more" % NUM)
@@ -755,6 +761,22 @@ class FlightView:
             return
         if WAY_BACK.match(s):
             self._begin("CHECK", "going back to look at the knob")
+            return
+        if HOVER_UP.match(s):
+            self._begin("CHECK", "rising over the lid to look at the knob")
+            return
+        if HOVER_KNOB.match(s):
+            self.knob = "up"
+            self._end("ok", "knob is up: the box is open (seen from over the lid)", name="CHECK")
+            return
+        m = HOVER_NOT.match(s)
+        if m:
+            self._note("not gripped from over the lid (%s): going back to look at the knob" % m.group(1))
+            return
+        m = HOVER_NONE.match(s)
+        if m:
+            self._begin("CHECK", "going back to look at the knob")
+            self._note("no look from over the lid: %s" % m.group(1))
             return
         m = AFTER_LOST.match(s)
         if m:
