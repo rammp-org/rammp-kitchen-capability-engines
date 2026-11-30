@@ -96,6 +96,10 @@ PARAMS = {
     "allow_execute": False,
     # Routes the touchscreen's place action to a test-only result without planning or commanding hardware.
     "ui_test_mode": False,
+    # in mock mode: the mock cycles through MOCK_FAILURE_CYCLE[action_id] (place/take_out), holding each entry for
+    # this many attempts before moving on; once every entry has had its turn (or this is 0), the mock always
+    # succeeds. A per-goal override is not offered (there's no goal-level equivalent in the other engines either).
+    "mock_fail_repeat": 1,
     "record_bag": True,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
@@ -267,6 +271,66 @@ UI_RETRY = {"retrieve": "Grab Tupperware", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
 
+# mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (error_code,
+# message), copied verbatim/near-verbatim from place_motion.py/microwave_detection.py/rim_detection.py/take_out.py's
+# own Refused/NotLocated/NotDetected text. Unlike fridge/microwave, every real failure here is error_code "refused"
+# (or "home_failed" for take_out's own home-motion failures) -- whether it's retryable is decided purely by the
+# message starting with "STOPPED" (added by _started()/the real code once the arm has actually been commanded), so
+# that's reproduced here directly in the message text rather than as a separate flag.
+#
+# Why both "place" and "take_out" stay a fully-separated canned branch here, unlike grab_container/microwave's
+# woven mock (real pipeline run with only perception/camera swapped): both of this engine's actions plan transit
+# moves with cuRobo (arm.plan_to_pose/plan_to_joints, via search_place()/take_out.plan_take_out()), and
+# capability_engine.arm's mock stub for those planner actions (_plan_goal) always returns a "successful" Plan with
+# NO trajectory samples ("mock: not sent"). Every real caller here checks len(plan.q) >= 2 right after planning, so
+# running the real planning code under mock would deterministically hit "cuRobo returned no executable trajectory"
+# every time, not a usable weave. "place" also has a second, independent blocker: run_place's descent
+# (place_motion.lower()) stops on a live contact-detection monitor (a velocity reversal on /ee_state) -- the mock
+# arm backend has no simulated force/contact physics at all, so that check could never pass either. Fixing this for
+# real would mean teaching capability_engine/arm.py's shared mock stub to synthesize trajectory samples (and, for
+# "place", simulated contact) -- a cross-engine change with a much bigger blast radius than this one capability,
+# deliberately left out of scope here.
+MOCK_FAILURE_CYCLE = {
+    "place": (
+        ("refused", "no SAM3 'microwave' mask on the scene frame"),
+        ("refused", "12 depth points on SAM3's 'microwave' mask (need 40)"),
+        ("refused", "cuRobo's set_world(/config/microwave_place/worlds/microwave_place_20261129_000000.yaml) "
+                    "failed: world rejected"),
+        ("refused", "nothing passed: shift +3 heading +0 cuRobo: no plan; shift -3 heading +0 cuRobo: no plan"),
+        ("refused", "the arm is 3.4 deg from where the plan starts (max 2): re-plan"),
+        ("refused", "STOPPED, nothing moved: the arm is e-stopped (fault)"),
+        ("refused", "STOPPED: the approach did not complete (driver fault)"),
+        ("refused", "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- "
+                    "not lowering"),
+        ("refused", "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on "
+                    "anything"),
+        ("refused", "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it "
+                    "hit something else; NOT letting go (holding in impedance)"),
+        ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.03 (asked 0.08)"),
+        ("refused", "STOPPED, gripper open, in the oven (position control): the tilt failed (driver fault)"),
+        ("refused", "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm "
+                    "of 8 cm"),
+        ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
+    ),
+    "take_out": (
+        ("home_failed", "take-out home failed: driver fault"),
+        ("home_failed", "take-out home ended 3.1 deg off target -- not detecting"),
+        ("refused", "SAM3 service /sam3/segment not available within 20 s"),
+        ("refused", "wrist depth (480, 640) px, SAM3's masks (480, 480) px"),
+        ("refused", "no wrist camera_info"),
+        ("refused", "take-out: set_world(/config/robot/curobo/world.yaml) failed: world rejected"),
+        ("refused", "take-out: planner did not confirm config layer platform: config layers: seat 1 person 1"),
+        ("refused", "pre-grasp is 2.4 cm / 3.0 deg off target -- not inserting"),
+        ("refused", "take-out exit: cuRobo refused: no collision-free plan"),
+        ("refused", "STOPPED before insertion: cuRobo approach failed (driver fault)"),
+        ("refused", "STOPPED at the opening: the impedance hold ended early stop"),
+        ("refused", "STOPPED in the oven, gripper open: 2.0 cm off the grasp -- not closing"),
+        ("refused", "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting"),
+        ("refused", "STOPPED in the oven: the fingers are still moving (0.400 -> 0.450) -- not lifting"),
+        ("refused", "STOPPED holding the container: local retreat endpoint tracking error"),
+    ),
+}
+
 
 def _shared_door_model(door_file, common):
     """The recorded microwave door's shared collision boxes at its recorded open angle."""
@@ -400,6 +464,7 @@ class Capability(CapabilityEngine):
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
         microwave_constants.configure(self.cfg["door_data_dir"])
+        self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -526,10 +591,28 @@ class Capability(CapabilityEngine):
         (their params need setting: from the UI they would only dry-run)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
+    def _mock_outcome(self, action_id):
+        """mock_fail_repeat's own cycle (microwave's/fridge's convention): this action_id's next MOCK_FAILURE_CYCLE
+        entry, each one taken `mock_fail_repeat` attempts in a row before the next takes its turn; once every entry
+        has had its turn, None forever after (the mock succeeds unconditionally, as it did before this parameter
+        existed). 0 (or an empty cycle) means always None."""
+        repeat = int(self.cfg["mock_fail_repeat"])
+        cycle = MOCK_FAILURE_CYCLE.get(action_id, ())
+        if repeat <= 0 or not cycle:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return cycle[index] if index < len(cycle) else None
+
     def _execute_behavior(self, action_id, params, ctx):
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
+            outcome = self._mock_outcome(action_id)
+            if outcome is not None:
+                error_code, message = outcome
+                raise EngineError(error_code, message, recoverable=True)
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
