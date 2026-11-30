@@ -252,23 +252,43 @@ RESET = {
 # "place" for both, not kept apart by action_id).
 MOCK_FAILURE_CYCLE = {
     "place": (
-        (None, "the gripper is at 0.02 (0 = open; under 0.05 holds nothing): it isn't holding the container. "
-        "Close it on the lip, or set allow_empty_gripper for an empty test run"),
-        (None, "the arm can't be commanded now: e-stop is pressed. Next: clear that (e-stop, control), then "
-        "run again"),
-        ("carry", "no arm pose puts the tool at [0.95, 0.3, 0.25] m (1.00 m from the base axis) -- out of reach "
-        "or joint limits; move the spot or the start position"),
+        (
+            None,
+            "the gripper is at 0.02 (0 = open; under 0.05 holds nothing): it isn't holding the container. "
+            "Close it on the lip, or set allow_empty_gripper for an empty test run",
+        ),
+        (
+            None,
+            "the arm can't be commanded now: e-stop is pressed. Next: clear that (e-stop, control), then " "run again",
+        ),
+        (
+            "carry",
+            "no arm pose puts the tool at [0.95, 0.3, 0.25] m (1.00 m from the base axis) -- out of reach "
+            "or joint limits; move the spot or the start position",
+        ),
         ("carry", "carry at 12 cm, 50%: the container would tilt 4.2 deg (max 3.0) -- nothing moved"),
-        ("carry", "carry at 12 cm, 60%: every elbow position is within 8.0 cm of the chair and user boxes or "
-        "needs a joint jump (last kept: forearm 3.2 cm from chair) -- nothing moved"),
-        ("carry", "no carry height plans: carry at 10 cm: no arm shape continues the line at 6/12 (tool at "
-        "[0.6, 0.1, 0.3]): every elbow position is within 8.0 cm of the chair and user boxes or needs a joint "
-        "jump -- nothing moved | carry at 16 cm: the container would tilt 5.0 deg (max 3.0) -- nothing moved"),
-        ("lower", "went down 8 cm without stopping on anything (tool now at z=0.150 m, 8 cm above the marked "
-        "table). Next: the table is lower than marked or the spot is off it -- mark it again"),
-        ("lower", "STOPPED: the hand stopped at tool z=0.180, 3 cm above where the bottom meets the table -- it "
-        "hit something else; NOT letting go (holding in impedance). Next: look at what is under the container; "
-        "take it out of the hand, then reset"),
+        (
+            "carry",
+            "carry at 12 cm, 60%: every elbow position is within 8.0 cm of the chair and user boxes or "
+            "needs a joint jump (last kept: forearm 3.2 cm from chair) -- nothing moved",
+        ),
+        (
+            "carry",
+            "no carry height plans: carry at 10 cm: no arm shape continues the line at 6/12 (tool at "
+            "[0.6, 0.1, 0.3]): every elbow position is within 8.0 cm of the chair and user boxes or needs a joint "
+            "jump -- nothing moved | carry at 16 cm: the container would tilt 5.0 deg (max 3.0) -- nothing moved",
+        ),
+        (
+            "lower",
+            "went down 8 cm without stopping on anything (tool now at z=0.150 m, 8 cm above the marked "
+            "table). Next: the table is lower than marked or the spot is off it -- mark it again",
+        ),
+        (
+            "lower",
+            "STOPPED: the hand stopped at tool z=0.180, 3 cm above where the bottom meets the table -- it "
+            "hit something else; NOT letting go (holding in impedance). Next: look at what is under the container; "
+            "take it out of the hand, then reset",
+        ),
         ("open", "STOPPED, hand NOT backed out: the gripper only opened to 0.30. Open it, then `retreat`"),
         ("return", "STOPPED on the way back (gripper open): IK_FAIL -- no solution found near the goal"),
         ("return", "STOPPED in the retreat (gripper open): COLLISION -- the path crosses the chair's keep-out"),

@@ -286,14 +286,20 @@ class MockOutcome:
 # held/released/opened, are whatever a real run that far along would have shown).
 MOCK_OUTCOME_CYCLE = (
     MockOutcome("not_allowed", "raise", recoverable=False, message=NOT_ALLOWED + ": nothing ran (mock)"),
-    MockOutcome("not_lined_up", "run", prefix=0, exit_code=EXIT_NOT_LINED_UP,
-                lines=("STOP: not lined up before the run would have started",)),
+    MockOutcome(
+        "not_lined_up",
+        "run",
+        prefix=0,
+        exit_code=EXIT_NOT_LINED_UP,
+        lines=("STOP: not lined up before the run would have started",),
+    ),
     MockOutcome("not_ready", "run", prefix=0, exit_code=1, lines=("not starting: the robot wasn't ready",)),
     MockOutcome("not_found", "run", prefix=0, exit_code=2, lines=("NO BOX: the container wasn't found",)),
     MockOutcome("no_button", "run", prefix=2, exit_code=1, lines=("STOP: no button found on the container",)),
     MockOutcome("not_home", "run", prefix=0, exit_code=3, lines=("STOP: the arm did not get home before the press",)),
-    MockOutcome("contact_early", "run", prefix=2, exit_code=1,
-                lines=("STOP: something else is in the way of the press",)),
+    MockOutcome(
+        "contact_early", "run", prefix=2, exit_code=1, lines=("STOP: something else is in the way of the press",)
+    ),
     MockOutcome("contact_late", "run", prefix=3, exit_code=1, lines=("STOP: the box is not where it was seen",)),
     MockOutcome("watch_failed", "run", prefix=4, exit_code=1, lines=("STOP: contact watch failed",)),
     MockOutcome("box_moved", "run", prefix=4, exit_code=1, lines=("STOP: the press MOVED the box",)),

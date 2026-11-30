@@ -200,17 +200,24 @@ MOCK_FAILURE_CYCLE = {
         ("refused", "the two hinge detections differ by more than 5 cm -- refusing."),
         ("refused", "handle x=0.950 outside plausible (0.3, 0.8) -- refusing."),
         ("refused", "hinge radius 60.0 cm is implausible (door ~35 cm) -- refusing."),
-        ("refused", "no grasp + swing passes the sim checks from here -- refusing before any motion. "
-        "Start joints [12.0, -45.0, 0.0, -100.0, 0.0, 60.0, 90.0]."),
+        (
+            "refused",
+            "no grasp + swing passes the sim checks from here -- refusing before any motion. "
+            "Start joints [12.0, -45.0, 0.0, -100.0, 0.0, 60.0, 90.0].",
+        ),
         ("refused", "Gripper still closed after opening -- refusing to grasp."),
         ("refused", "Did not reach the line-up point -- ABORT before touching the handle, gripper untouched."),
         ("refused", "Tracking 4.0 cm at the grasp -- ABORT, gripper untouched."),
         ("refused", "Gripper is OPEN -- nothing grasped. Refusing to swing."),
-        ("refused", "swing re-check from the real grasp failed (ik unreachable) -- stopping, still holding the "
-        "handle."),
+        (
+            "refused",
+            "swing re-check from the real grasp failed (ik unreachable) -- stopping, still holding the " "handle.",
+        ),
         ("stopped", "swing did not finish -- stopping (still holding the handle)."),
-        ("stopped", "RELEASE/PUSH-OPEN STOPPED SHORT: the push or back-off halted partway, the hand already off "
-        "the handle."),
+        (
+            "stopped",
+            "RELEASE/PUSH-OPEN STOPPED SHORT: the push or back-off halted partway, the hand already off " "the handle.",
+        ),
     ),
     "close": (
         ("refused", "/fridge_data/door.json has no opened door: the swing writes it."),

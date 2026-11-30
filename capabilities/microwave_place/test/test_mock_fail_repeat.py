@@ -144,7 +144,6 @@ def test_every_entry_is_recoverable_and_a_retryable_error_code(scope):
     """Unlike fridge/microwave, every real failure here is error_code "refused" or "home_failed" -- both are in
     UI_RETRYABLE. Whether a UI run actually offers a retry is decided only by the "STOPPED" message prefix
     (checked below), not by a distinct error_code."""
-    n, ctx = node(scope), FakeCtx()
     cycle = scope["MOCK_FAILURE_CYCLE"]["place"] + scope["MOCK_FAILURE_CYCLE"]["take_out"]
     for code, _message in cycle:
         assert code in scope["UI_RETRYABLE"]

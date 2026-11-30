@@ -144,6 +144,7 @@ alike) until some other capability lets it go; a cancel or a stop right after
 leaves it said, since it is written as the grip closes, not at the run's end.
 A standalone/direct goal (never activated by the orchestrator: no selected
 instance) writes nothing.
+
 - Every final notice is waited on for at most 60 s before `execute()` returns
   or raises. Before each wait for a tap, a `ctx.progress` (phase `ui`) tells
   the orchestrator the action is alive: `feat/orchestrator` cancels an action

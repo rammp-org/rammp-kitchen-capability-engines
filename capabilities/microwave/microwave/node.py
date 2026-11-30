@@ -145,8 +145,11 @@ MOCK_FAILURE_CYCLE = {
         (False, "No scene camera frames on /scene_camera/color/image_raw in 5.0 s -- is it up?"),
         (False, "No door in the scene camera after 3 tries -- stopping before any motion."),
         (False, "No arm base <- camera transform -- can't place the camera for the view pose."),
-        (False, "No view pose (12 tried: (0.6,) m out x (0.0,) m aside x (0.3,) m up) passes the checks "
-        "-- move the microwave or the robot."),
+        (
+            False,
+            "No view pose (12 tried: (0.6,) m out x (0.0,) m aside x (0.3,) m up) passes the checks "
+            "-- move the microwave or the robot.",
+        ),
         (False, "The fixed view pose (VIEW_JOINTS_DEG) puts the arm in the keep-out: the chair"),
         (False, "cuRobo can't plan to the fixed view pose (VIEW_JOINTS_DEG): no collision-free path"),
         (False, "Did not reach the view pose -- stopping before detection."),
@@ -158,14 +161,20 @@ MOCK_FAILURE_CYCLE = {
         (False, "Face yaw 85.0 deg > 70.0 deg -- implausible plane fit? Refusing."),
         (False, "GATE FAILED at grasp: range 1.100 (max 0.9), z 0.300 (ok)"),
         (False, "hinge radius 60.0 cm is implausible (door ~35 cm) -- refusing."),
-        (False, "no tilt and arm configuration gives a grasp + swing that passes the sim checks "
-        "-- refusing before any motion."),
+        (
+            False,
+            "no tilt and arm configuration gives a grasp + swing that passes the sim checks "
+            "-- refusing before any motion.",
+        ),
         (False, "Did not reach the line-up point -- ABORT before touching the handle, gripper untouched."),
         (False, "cuRobo's line-up + straight-in stopped (ik unreachable) -- ABORT, gripper untouched."),
         (False, "Tracking 4.0 cm at the grasp -- ABORT, gripper untouched."),
         (False, "Gripper is OPEN -- nothing grasped. Refusing to swing."),
-        (True, "swing re-check from the real grasp failed (the trajectory: keep-out) "
-        "-- stopping, still holding the handle."),
+        (
+            True,
+            "swing re-check from the real grasp failed (the trajectory: keep-out) "
+            "-- stopping, still holding the handle.",
+        ),
         (True, "no safe push-open from where the swing ended -- still holding the handle."),
         (False, "push-open: 'up and back' stopped (ik unreachable) -- the arm holds where it is."),
     ),

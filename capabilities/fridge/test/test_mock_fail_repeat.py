@@ -103,7 +103,7 @@ def test_cycles_through_every_open_failure_then_always_succeeds(scope):
 
 def test_close_cycles_through_every_failure_then_succeeds(scope):
     n, ctx = node(scope), FakeCtx()
-    for kind, message in scope["MOCK_FAILURE_CYCLE"]["close"]:
+    for kind, _message in scope["MOCK_FAILURE_CYCLE"]["close"]:
         with pytest.raises(EngineError) as raised:
             run_close(n, ctx)
         assert raised.value.error_code == kind
@@ -113,7 +113,7 @@ def test_close_cycles_through_every_failure_then_succeeds(scope):
 def test_repeat_2_fires_each_failure_twice_before_the_next(scope):
     n, ctx = node(scope, mock_fail_repeat=2), FakeCtx()
     cycle = scope["MOCK_FAILURE_CYCLE"]["open"]
-    for kind, message in cycle:
+    for kind, _message in cycle:
         for _ in range(2):
             with pytest.raises(EngineError) as raised:
                 run_open(n, ctx)

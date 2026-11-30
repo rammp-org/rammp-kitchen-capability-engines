@@ -113,9 +113,7 @@ MOCK_OUTCOME_CYCLE = (
     MockOutcome("home_failed", "home", "home: PLANNING_FAILED -- HOLDING HERE"),
     MockOutcome("locate_failed", "locate", "no 'food container' >= 0.5 in the scene camera (sees ['table'])"),
     MockOutcome("view_failed", "view", "view: PLANNING_FAILED -- HOLDING HERE"),
-    MockOutcome(
-        "detect_failed", "detect", "ring not seen stably (2/5 good frames; rejected: no ring detected x3)"
-    ),
+    MockOutcome("detect_failed", "detect", "ring not seen stably (2/5 good frames; rejected: no ring detected x3)"),
     MockOutcome("approach_failed", "approach", "approach: driver refused the move -- HOLDING HERE"),
 )
 

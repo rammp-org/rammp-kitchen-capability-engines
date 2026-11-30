@@ -294,22 +294,35 @@ MOCK_FAILURE_CYCLE = {
     "place": (
         ("refused", "no SAM3 'microwave' mask on the scene frame"),
         ("refused", "12 depth points on SAM3's 'microwave' mask (need 40)"),
-        ("refused", "cuRobo's set_world(/config/microwave_place/worlds/microwave_place_20261129_000000.yaml) "
-                    "failed: world rejected"),
+        (
+            "refused",
+            "cuRobo's set_world(/config/microwave_place/worlds/microwave_place_20261129_000000.yaml) "
+            "failed: world rejected",
+        ),
         ("refused", "nothing passed: shift +3 heading +0 cuRobo: no plan; shift -3 heading +0 cuRobo: no plan"),
         ("refused", "the arm is 3.4 deg from where the plan starts (max 2): re-plan"),
         ("refused", "STOPPED, nothing moved: the arm is e-stopped (fault)"),
         ("refused", "STOPPED: the approach did not complete (driver fault)"),
-        ("refused", "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- "
-                    "not lowering"),
-        ("refused", "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on "
-                    "anything"),
-        ("refused", "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it "
-                    "hit something else; NOT letting go (holding in impedance)"),
+        (
+            "refused",
+            "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- "
+            "not lowering",
+        ),
+        (
+            "refused",
+            "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on " "anything",
+        ),
+        (
+            "refused",
+            "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it "
+            "hit something else; NOT letting go (holding in impedance)",
+        ),
         ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.03 (asked 0.08)"),
         ("refused", "STOPPED, gripper open, in the oven (position control): the tilt failed (driver fault)"),
-        ("refused", "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm "
-                    "of 8 cm"),
+        (
+            "refused",
+            "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm " "of 8 cm",
+        ),
         ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
     ),
     "take_out": (

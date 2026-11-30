@@ -90,7 +90,20 @@ def _tool_T_cam_unused(arm, camera):
     raise NotImplementedError("mock mode never calls this; make()'s non-mock tests fake _grab directly")
 
 
-def _fake_grasp_grab(arm, camera, model, execute, log, progress, grasp_hold=0, mock=False, mock_outcome=None, pace=lambda: None, held=lambda: None, **motion):
+def _fake_grasp_grab(
+    arm,
+    camera,
+    model,
+    execute,
+    log,
+    progress,
+    grasp_hold=0,
+    mock=False,
+    mock_outcome=None,
+    pace=lambda: None,
+    held=lambda: None,
+    **motion,
+):
     """A stand-in for grasp.grab's own mock branch (detect, open, approach, close, raise): this offline
     harness can't import the real grasp.py (it needs capability_engine.arm, which needs ROS message
     packages not installed here -- see the session notes), so this mirrors grasp.grab's mock checks by
@@ -299,7 +312,6 @@ def make_mock(scope, ctx, **cfg):
     node.get_logger = Mock(return_value=Mock())
     node.fake_ctx = ctx
     return node
-
 
 
 def run(scope, node, ctx):
