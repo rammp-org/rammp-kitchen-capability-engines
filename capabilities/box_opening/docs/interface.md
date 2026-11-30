@@ -560,7 +560,10 @@ a run stopped with the lid in the fingers leaves set).
 spot that took it, not one it was taken to and left again. Its height is the
 table's as the set-down went by it (the cameras' moved by the fingers' hold of
 the lid's top). `video` is the MP4
-of both cameras from the grip to the set-down, where one was recorded. As the
+of both cameras from the grip to the set-down, where one was recorded. It is
+written by a process of its own as the run ends, and may still be being
+written when the result comes: the run's end and its result never wait for
+it. As the
 lid is let go on the table, the container's object record gets `opened: true`.
 It is written then, not at the run's end, so a run that stops or is cancelled on
 its way home still leaves the container open. `world_state` says `opened`, or

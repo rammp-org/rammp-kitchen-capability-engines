@@ -4340,18 +4340,44 @@ def _video(ctx, text):
         v.mark(text)
 
 
+def _video_apart(env=None):
+    """Whether the lid video is written by a process of its own as the run
+    ends (camera_video.write_apart): for the engine's run — the engine hands
+    it its budget as it starts it (RUN_BUDGET_ENV) — whose result waits on
+    this process's end, in a container the engine's node outlives it in (its
+    process 1). A run from the command line writes it itself, as before: its
+    container (bo15.sh's `docker run --rm --init`) can end with it, and a
+    writer left behind with that."""
+    return RUN_BUDGET_ENV in (os.environ if env is None else env)
+
+
 def _finish_video(video, caption):
     """The lid video written, `caption` its last picture's, and where it is
-    said; None, no video. Never what stops the run's ending."""
+    said; None, no video. Never what stops the run's ending, nor, in the
+    engine's run (_video_apart), what holds it back: its pictures go to a
+    process of its own that writes the MP4 (camera_video.write_apart) while
+    the run ends, said with that process's number and how long the hand-over
+    took. 2026-11-30 17:56 the run wrote it itself here, after its last motion
+    and its STOP line: OpenCV's writer, 15.5 ms a picture, had written 383 of
+    its 540 when the owner pressed Cancel 5.9 s later, and the goal ended
+    cancelled, not lid_put_back."""
     if video is None:
         return
+    t0 = time.monotonic()
     try:
-        path = video.finish(caption)
+        path = video.finish(caption, apart=_video_apart())
     except Exception as e:  # a video that cannot be written is said, never raised
         log.info("[press_demo] the cameras' video was not written (%s)" % e)
         return
     if path is not None:
-        log.info("[press_demo] VIDEO: what the wrist and scene cameras saw from the grip on: %s" % path)
+        writer = getattr(video, "writer", None)
+        apart = (
+            ""
+            if writer is None
+            else ", handed in %.2f s to process %d, which writes it as the run ends"
+            % (time.monotonic() - t0, writer.pid)
+        )
+        log.info("[press_demo] VIDEO: what the wrist and scene cameras saw from the grip on%s: %s" % (apart, path))
 
 
 def _video_spot(ctx, eyes, drop):
