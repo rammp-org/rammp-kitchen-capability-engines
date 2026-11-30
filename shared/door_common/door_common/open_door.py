@@ -94,7 +94,9 @@ GRASP_TRACK_ABORT = 0.03
 
 # --- swing ---
 SWING_WAYPOINT_SPACING_M = 0.02  # sim-checked spacing
-SWING_DONE_TOL_M = 0.02  # the swing counts as done with the hand this close to its last waypoint
+SWING_DONE_TOL_M = 0.03  # the swing counts as done with the hand this close to its last waypoint (11-30: 2.0 cm
+# on snorlax, the door opened to 53.5 deg, the detected hinge 3.9 cm off the swing's fitted one -- the compliant hand
+# follows the real door, so the end can be off by the hinge error; the push-open plans from where the hand is)
 SWING_SEND_EVERY = 4  # Kortex slows at every waypoint: send every 4th (8 cm chords) + the last
 SWING_DIRECTION = -1
 SWING_MAX_TRY_DEG = 75  # tries this down to 45 in 5-deg steps; 80 dragged the microwave (09-29)
