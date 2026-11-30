@@ -748,20 +748,33 @@ def _view_step(view_only, ai, scene, rb, execute):
 
 
 CLOSE_VIEW_JOINTS_DEG = None  # the close's own view pose (deg; the node's close_view_joints_deg), else VIEW_JOINTS_DEG
+# 11-30 (the user): the close starts from the door model the open saved (DOOR_FILE) -- where the push-open ends, in
+# front of the middle of the microwave (_in_front_of_microwave) -- and the fixed close view pose only when nothing
+# there passes. Off: always the fixed one
+CLOSE_START_FROM_MODEL = True
 
 
 def close_view_step(ai, execute):
-    """Before the close: to the close's view pose (CLOSE_VIEW_JOINTS_DEG, the node's close_view_joints_deg; else the
-    open's, VIEW_JOINTS_DEG, where the open now ends), where it re-detects the open door with the wrist camera and
-    plans from. Already there (VIEW_AT_TOL_M and every joint within VIEW_AT_JOINTS_DEG):
-    nothing moves. Elsewhere, a dry run stops (it can't plan from where the arm isn't): returns why; a real run
-    moves there through a checked cuRobo move (cuRobo's world has no door: someone on the e-stop). Returns "" to go
-    on with the close, else why it stops here (nothing commanded). Raises Refused."""
-    joints = CLOSE_VIEW_JOINTS_DEG if CLOSE_VIEW_JOINTS_DEG is not None else VIEW_JOINTS_DEG
-    if joints is None:
-        return ""
-    which = "the close's view pose" if CLOSE_VIEW_JOINTS_DEG is not None else "the view pose"
-    q_view = np.radians(joints)
+    """Before the close: to where it plans from. With CLOSE_START_FROM_MODEL (and the push-open ending relative to the
+    microwave, PUSH_END_RELATIVE) the pose in front of the middle of the microwave that the push-open ends at, placed
+    the same way from the open's door file (_in_front_of_microwave); else, or when none passes, the close's view pose
+    (CLOSE_VIEW_JOINTS_DEG, the node's close_view_joints_deg; else the open's, VIEW_JOINTS_DEG). Already there
+    (VIEW_AT_TOL_M and every joint within VIEW_AT_JOINTS_DEG): nothing moves. Elsewhere, a dry run stops (it can't
+    plan from where the arm isn't): returns why; a real run moves there through a checked cuRobo move (cuRobo's world
+    has no door: someone on the e-stop). Returns "" to go on with the close, else why it stops here (nothing
+    commanded). Raises Refused."""
+    placed = None
+    if CLOSE_START_FROM_MODEL and PUSH_END_RELATIVE and dc.DOOR_FILE.exists():
+        placed = _in_front_of_microwave(ai, json.loads(dc.DOOR_FILE.read_text()), "close start")
+    if placed is not None:
+        q_view, which = np.asarray(placed[0], dtype=float), "the pose in front of the microwave (the door model)"
+        joints = tuple(np.round(np.degrees(q_view), 1))
+    else:
+        joints = CLOSE_VIEW_JOINTS_DEG if CLOSE_VIEW_JOINTS_DEG is not None else VIEW_JOINTS_DEG
+        if joints is None:
+            return ""
+        which = "the close's view pose" if CLOSE_VIEW_JOINTS_DEG is not None else "the view pose"
+        q_view = np.radians(joints)
     scene, rb = dc.make_sim()
     p_view = np.asarray(sim.tool_pose(scene, rb, q_view)[0], dtype=float)
     ko = sim.keep_out_message(rb, q_view)
@@ -783,9 +796,9 @@ def close_view_step(ai, execute):
         return why
     say(f"close: to {which} first ({off * 100:.0f} cm away) ...")
     moved = (
-        dc.checked_curobo_move(ai, q_view, "close: to view pose", keep_shape=False)
+        dc.checked_curobo_move(ai, q_view, "close: to its start pose", keep_shape=False)
         if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
-        else ai.go_to_joint_config(q_view, "close: to view pose")
+        else ai.go_to_joint_config(q_view, "close: to its start pose")
     )
     if not moved:
         raise Refused(f"close: did not reach {which} -- stopping before the close.")
@@ -1059,13 +1072,22 @@ def _push_end(ai, door):
         return None, ""
     if not PUSH_END_RELATIVE:
         return fixed
+    return _in_front_of_microwave(ai, door, "push-open end") or fixed
+
+
+def _in_front_of_microwave(ai, door, what):
+    """The wrist camera square in front of the middle of the door in `door` (a door file: door_mid, door_z,
+    closed_normal), PUSH_END_* out / up / aside, looking down PUSH_END_AIM_IN_M into the opening: (joints, label) of
+    the first candidate whose joints (IK seeded from PUSH_END_JOINTS_DEG) pass check_curobo_goal, else None (says
+    why, prefixed `what`). The push-open's end and the close's start. Nothing moves."""
     if door.get("door_mid") is None or not door.get("door_z") or door.get("closed_normal") is None:
-        say("push-open end: the door file has no door_mid / door_z / closed_normal -- the fixed end pose")
-        return fixed
-    f = dc.camera().grab()
+        say(f"{what}: the door file has no door_mid / door_z / closed_normal -- the fixed pose")
+        return None
+    cam = dc.camera()
+    f = cam.grab() if cam is not None else {}
     if f.get("base_T_cam") is None:
-        say("push-open end: no arm base <- camera transform -- the fixed end pose")
-        return fixed
+        say(f"{what}: no arm base <- camera transform -- the fixed pose")
+        return None
     st = ai.get_state()
     tool_T_cam = np.linalg.inv(_pose_T(st["ee_pos"][:3], st["ee_pos"][3:7])) @ f["base_T_cam"]
     n = np.r_[np.asarray(door["closed_normal"], dtype=float)[:2], 0.0]
@@ -1084,7 +1106,10 @@ def _push_end(ai, door):
         T_cam = np.eye(4)
         T_cam[:3, :3], T_cam[:3, 3] = np.column_stack([np.cross(y, z), y, z]), pos
         T_tool = T_cam @ np.linalg.inv(tool_T_cam)
-        label = f"to the end pose {dist * 100:.0f} cm out, {height * 100:.0f} cm up, {side * 100:+.0f} cm aside"
+        label = (
+            f"to in front of the microwave, {dist * 100:.0f} cm out, {height * 100:.0f} cm up, "
+            f"{side * 100:+.0f} cm aside"
+        )
         with captured():
             q = check_curobo_goal(
                 scene,
@@ -1097,16 +1122,16 @@ def _push_end(ai, door):
             )
         if q is not None:
             say(
-                f"push-open end: camera {np.round(pos, 3)}, {dist * 100:.0f} cm out from the door's middle "
+                f"{what}: camera {np.round(pos, 3)}, {dist * 100:.0f} cm out from the door's middle "
                 f"{np.round(face, 3)}, {height * 100:.0f} cm up, {side * 100:+.0f} cm aside, looking "
                 f"{np.degrees(np.arcsin(-z[2])):.0f} deg down into the opening; joints {np.round(np.degrees(q), 1)}"
             )
             return q, label
     say(
-        f"push-open end: no pose in front of the microwave passes ({PUSH_END_DISTS} m out x {PUSH_END_HEIGHTS} m up x "
-        f"{PUSH_END_SIDES} m aside) -- the fixed end pose"
+        f"{what}: no pose in front of the microwave passes ({PUSH_END_DISTS} m out x {PUSH_END_HEIGHTS} m up x "
+        f"{PUSH_END_SIDES} m aside) -- the fixed pose"
     )
-    return fixed
+    return None
 
 
 def push_open(ai, execute, on_release=None):

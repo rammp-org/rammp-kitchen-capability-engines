@@ -183,10 +183,13 @@ class Capability(CapabilityEngine):
                 "type": "object",
                 "properties": {
                     **COMMON,
-                    # first to the open's view pose, so the close always plans from the same place (11-12)
+                    # first to where the push-open ends -- in front of the middle of the microwave, placed from the
+                    # open's door model (open_door.close_view_step; the fixed close view pose if none passes) -- so
+                    # the close always plans from the same place relative to the microwave
                     "from_view_pose": {"type": "boolean", "default": True},
-                    # then find the open door again (scene camera) and plan from where it is (open_door.close_redetect)
-                    "redetect": {"type": "boolean", "default": True},
+                    # then find the open door again (wrist camera) and plan from that (open_door.close_redetect).
+                    # Off (11-30): the close plans from the door model the open saved
+                    "redetect": {"type": "boolean", "default": False},
                     **{k: _schema(v) for k, v in close_door.CLOSE_DEFAULTS.items()},
                 },
             },
@@ -436,7 +439,7 @@ class Capability(CapabilityEngine):
                     ok, note = True, stop
                 else:
                     door_file = None
-                    if bool(params.get("redetect", True)):
+                    if bool(params.get("redetect", False)):
                         door_file, settings["door_deg"] = open_door.close_redetect(self.arm)
                     ok = close_door.run(
                         self.arm, execute, speed=speed, log_args=log_args, door_file=door_file, **settings
