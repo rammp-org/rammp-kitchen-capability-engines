@@ -75,6 +75,13 @@ from capability_engine.base import BaseInterface
 ORCHESTRATOR = "/rammp_orchestrator"
 ARM_PARAMS_FIXED_MESSAGE = "arm.* parameters are read at startup; restart to change"
 REGISTER_RETRY_S = 5.0
+# Re-send register_engine on this cadence even while self._registered is True. service_is_ready()
+# alone cannot tell a fast-restarted orchestrator apart from the one last registered with: on a
+# quick restart, CycloneDDS's matched-endpoint count for the client can go 1 -> 2 (old + new) -> 1
+# (new) without ever touching 0, so service_is_ready() stays True the whole time and the early-out
+# in _try_register() would otherwise no-op forever. The orchestrator's _on_registered already
+# treats a duplicate registration as an accepted no-op, so this heartbeat is safe to repeat.
+REGISTER_HEARTBEAT_S = 30.0
 CALL_TIMEOUT_S = 10.0
 INTENT_TIMEOUT_S = 120.0
 STOP_MARGIN_S = 1.0  # on a stop, past self.arm's and self.base's worst settle: the action's code
@@ -318,6 +325,7 @@ class CapabilityEngine(Node):
         self._registered = False
         self._registering = False
         self._register_sent = 0.0  # time.monotonic() the pending RegisterEngine call was sent
+        self._register_confirmed = 0.0  # time.monotonic() of the last accepted registration
         self.instance_id = ""
         # Per-execution control token: the orchestrator embeds one shared
         # session token directly in this engine's execute_action goal (and
@@ -504,8 +512,17 @@ class CapabilityEngine(Node):
             return
         if self._registering and time.monotonic() - self._register_sent > CALL_TIMEOUT_S:
             self._registering = False  # never answered: ask again
-        if self._registered or self._registering:
+        if self._registering:
             return
+        if self._registered:
+            # A fast orchestrator restart can leave service_is_ready() True the whole time (the
+            # old and new endpoints overlap in DDS discovery before the old one's liveliness
+            # lease expires), so _registered can be stale with no observable transition to catch
+            # it on. Re-send anyway, on a slower cadence than the normal retry: the orchestrator
+            # treats a duplicate registration as an accepted no-op, so this self-heals instead of
+            # silently no-op'ing forever.
+            if time.monotonic() - self._register_confirmed < REGISTER_HEARTBEAT_S:
+                return
         self._registering = True
         self._register_sent = time.monotonic()
         future = client.call_async(RegisterEngine.Request(manifest=self._manifest()))
@@ -518,6 +535,7 @@ class CapabilityEngine(Node):
         # duplicate id, so after this node restarts it is still registered.
         if response.accepted or "already registered" in response.message:
             self._registered = True
+            self._register_confirmed = time.monotonic()
             self.get_logger().info(f"registered with the orchestrator: {response.message}")
             self._publish_status()
         else:
