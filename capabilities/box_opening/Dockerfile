@@ -4,7 +4,7 @@
 # the same packages you build natively in ~/ros2_ws, capability_engine and this
 # capability, and runs the same node.
 #
-# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# 2.3.0-jp6 carries rammp-interfaces-ros2 v2.2.0, all seven packages (arm, base,
 # common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
 # token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
@@ -13,7 +13,7 @@
 # Nothing in it uses the GPU since the OWL detectors went (the box comes from the
 # scene segmenter); the base is still rammp-cuda's, as built and tested so far, and
 # may move to rammp-base. arm64 only.
-FROM ghcr.io/rammp-org/rammp-cuda:2.2.0-jp6
+FROM ghcr.io/rammp-org/rammp-cuda:2.3.0-jp6
 
 WORKDIR /module_ws
 

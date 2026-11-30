@@ -10,7 +10,7 @@
 # torch/torchvision from your requirements (the base ships the Jetson wheels).
 # arm64 only.
 #
-# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# 2.3.0-jp6 carries rammp-interfaces-ros2 v2.2.0, all seven packages (arm, base,
 # common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
 # token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
@@ -18,7 +18,7 @@
 # rammp_curobo_interfaces it does not carry.
 # rammp-cuda, not rammp-base: the ring detector's YOLO runs on the Jetson's GPU (the image
 # ships CUDA 12.6 and the Jetson builds of torch 2.10.0 / torchvision 0.25.0).
-FROM ghcr.io/rammp-org/rammp-cuda:2.2.0-jp6
+FROM ghcr.io/rammp-org/rammp-cuda:2.3.0-jp6
 
 WORKDIR /module_ws
 
