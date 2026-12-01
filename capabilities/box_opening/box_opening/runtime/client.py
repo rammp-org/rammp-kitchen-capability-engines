@@ -682,14 +682,21 @@ class PlannerClient:
             )
         return out or None
 
-    def ee_force(self, since=None, span_s=None):
+    def ee_force(self, since=None, span_s=None, until=None):
         """The driver's estimate of the force the world puts on the tool (/ee_state, arm_mount,
-        N), over the samples heard since `since` (time.monotonic()) or in the last `span_s`:
-        {"mean_n": [fx, fy, fz], "peak_up_n", "peak_n", "samples"}, or None. Pressing down, the
-        world pushes up: fz > 0. A held payload reads as force too; NaN while the arm faults."""
+        N), over the samples heard since `since` (time.monotonic()) or in the last `span_s`, and
+        no later than `until` where given: {"mean_n": [fx, fy, fz], "peak_up_n", "peak_n",
+        "samples"}, or None. Pressing down, the world pushes up: fz > 0. A held payload reads as
+        force too; NaN while the arm faults. Read from the newest back (the press's push polls
+        it as it flies, depth_press.PushWatch)."""
         now = time.monotonic()
         lo = since if since is not None else (now - float(span_s or 0.0))
-        w = [x for x in list(getattr(self, "_wrench", ())) if x[0] >= lo and all(math.isfinite(v) for v in x[1:])]
+        w = []
+        for x in reversed(list(getattr(self, "_wrench", ()))):
+            if x[0] < lo:
+                break
+            if (until is None or x[0] <= until) and all(math.isfinite(v) for v in x[1:]):
+                w.append(x)
         if not w:
             return None
         f = np.array([x[1:] for x in w], float)

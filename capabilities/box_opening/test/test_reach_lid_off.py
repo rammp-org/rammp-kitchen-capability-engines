@@ -3031,9 +3031,9 @@ def test_every_way_into_the_hold_pushes_from_where_its_stroke_was_cut(ctx, monke
         legs[0].stop_when = stop
         return got
 
-    def push(ctx_, cfg, runner, stroke, held_ref):
+    def push(ctx_, cfg, runner, stroke, held_ref, free=None):
         pushed.append(([float(v) for v in stroke.legs[-1][1][-1]], list(held_ref)))
-        return real_push(ctx_, cfg, runner, stroke, held_ref)
+        return real_push(ctx_, cfg, runner, stroke, held_ref, free)
 
     monkeypatch.setattr(dp, "watch_press", watch)
     monkeypatch.setattr(dp, "push_down", push)
@@ -5028,6 +5028,37 @@ def test_the_grip_straight_from_the_press_takes_the_lid_off_with_no_way_back_and
     assert result["ok"] is True and result["attempt"] == 0
     out = capsys.readouterr().out
     assert "GRIP STRAIGHT FROM THE PRESS" in out and out.rstrip().endswith("arm home")
+
+
+def test_a_press_whose_push_let_go_after_pressing_is_judged_from_the_look_pose_not_gripped_from_the_hold(
+    ctx, monkeypatch, tmp_path
+):
+    """2026-11-30 17:55: the push pressed the button with force, then the pads went 5.2 mm sideways and the
+    springs let go. The hold says it pressed (felt, with the force the push reached: depth_press.compliant_hold),
+    but the grip is not straight from that hold (GRIP_FROM_PRESS), even where the hold says where the pads
+    stand: the box moved, or the pads slid or went through, and the way back to the look pose and the look
+    there judge the knob and where the box is, as for a run that does not grip from the press."""
+
+    def let_go(ctx_, cfg_, runner_, stroke, top_z, contact):
+        why = "the pads went 5.2 mm sideways; the springs let go"
+        return dp.DepthPress(free=True, contact=True, felt=True, judged=False, press_n=9.8, let_go=why)
+
+    code, rec, _chain, _rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], from_press=True, before_hold=let_go
+    )
+    assert code == 0
+    assert rec.events == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *BACK,
+        "aim:reach-after",
+        *GRIP,
+        *CLOSE,
+        *CARRY,
+        *HOME,
+    ]
 
 
 def test_the_grip_from_the_press_is_up_and_down_the_strokes_line(ctx, monkeypatch):

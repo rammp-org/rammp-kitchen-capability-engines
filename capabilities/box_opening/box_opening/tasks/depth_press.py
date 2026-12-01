@@ -49,7 +49,10 @@ meet the button and pushes from there (push_down): the springs' reference
 set, from the arm as it stands, to where they push straight down on the
 pads, never more than COMPLIANT_PRESS_N, again where the button gives or
 comes back up; then held and read
-(compliant_hold), and back up. Off, as flown to 2026-11-20: the stroke ends
+(compliant_hold), and back up. The force is what the button carries: the
+springs' pull less what they hold of the hand in free air (free_air,
+2026-11-30), and each step is watched as it flies, stopped at the ceiling
+by that or by the driver's own estimate (PushWatch). Off, as flown to 2026-11-20: the stroke ends
 as far past the contact as it was planned past the top, bent to push
 straight down at the button's modelled bottom.
 """
@@ -221,7 +224,8 @@ COMPLIANT_PRESS_N = 10.0
 # box slid 62 mm under it. The floor ("never a graze") gives way to this ceiling: the spring's reference
 # goes no deeper than COMPLIANT_PRESS_MAX_N / k past the bottom
 COMPLIANT_PRESS_MAX_N = 10.0
-# a press felt (the driver's peak, or the spring's own) this far past the ceiling is said as a WARNING
+# a press felt this far past the ceiling, by any reading (the springs' or the driver's z, during the push or
+# at the hold: compliant_hold), is said as a WARNING
 PRESS_OVER_SAID_N = 3.0
 # The compliant stroke's approach and press fly at this fraction of
 # cfg.press_speed and TOUCH_SPEED: 0.175 and 0.075 for the pink box (owner
@@ -339,6 +343,37 @@ PUSH_THROUGH_M = 0.005
 # the pads this far sideways from where the push began: the box moves or the pads slip, no further step.
 # Twice what a bent reference moves pads that give
 PUSH_SLIDE_M = 0.004
+# The push's force is what the button carries, not what the springs pull (2026-11-30, from 17:55's flight
+# files and record, replayed offline on flatbot's URDF with the sensor puck, Kq 400). The springs hold the hand
+# up in free air too: on 17:55's descent, before the pads met the button, they pulled the pads up 2.1-4.8 N
+# (the hand heavier than the driver's gravity model has it), 3.4 N the median; flatbot's 9 compliant presses
+# of 11-12..17 3.4-5.1 (one 1.5), 11-20's on the 1.5 0.2. Pressing, that hand rests on the button as well.
+# Read with the median taken out, the springs agreed with the driver's own estimate (/ee_state, z) at those
+# 10 holds within -0.2..+2.1 N (one +4.6), where read whole they were 0.3-6.9 N under it. The pull
+# moves with the arm: 3.9 N at rest 23 mm over 17:55's contact, 2.1-2.5 as it set off, 4.4-4.8 at speed;
+# on 6 of flatbot's strokes it rose to 8.6-10.2 N where the approach slowed into the touch, a transient:
+# against the driver, the largest sample over-reads the free air by 3-10 N on 7 of the 10 strokes. push_down
+# set each step's reference from the springs' pull alone: at 17:55 its steps asked 9.2 and 9.7 N of the
+# springs, 12.6-14.4 N of the button with the hand on it, which carried 8.7-10.0 and then 10.3-11.6 N at
+# their ends as it gave (4.0 and 2.7 mm). So the springs' free-air pull is read on the
+# stroke's descent (free_air), every force the push and the hold read is the springs' pull less it, and each
+# step's reference is set that much further. A button that yields is met before the watch sees its onset
+# (the push tests' 800 N/m stop: 12 mm before): samples near the onset may already press. Of the samples
+# heard PUSH_TARE_BEFORE_S or more before the onset with the pads PUSH_TARE_ABOVE_M to PUSH_TARE_ABOVE_M +
+# PUSH_TARE_SPAN_M over where it saw them meet, it is the median (a few that press or swing do not move it);
+# the driver's own estimate is read over the same samples. One that holds nothing up is not taken: the push
+# then reads the springs whole, as before, and never asks more than that
+PUSH_TARE_BEFORE_S = 0.1
+PUSH_TARE_ABOVE_M = 0.005
+PUSH_TARE_SPAN_M = 0.04
+# Each step is watched as it flies (PushWatch, its stop_when): the springs' pull at the pads less the free
+# air's, from the driver's joints and the reference at its fraction, and the driver's own estimate of the
+# force on the tool, its z over the last PUSH_DRIVER_SPAN_S less its free air's. A step that asks the force up
+# stops where either reaches COMPLIANT_PRESS_MAX_N less PUSH_STOP_MARGIN_N, the driver holding the reference
+# there. 17:55's first step took the button from ~2 to ~9 N in 0.62 s, ~11 N/s, asking ~17 N/s: a kept
+# sample every ~13 ms and the cancel, ~30 ms, are under 1 N past where it is judged
+PUSH_STOP_MARGIN_N = 0.5
+PUSH_DRIVER_SPAN_S = 0.03
 # A compliant reach-out's way back up from the hold (rise_back_up): the
 # stroke's own samples reversed, joined at the first one whose pads stand
 # this far above where the spring held them, the held arm's step to it no
@@ -1511,6 +1546,162 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
     return contact
 
 
+def springs_pull(J, q, q_ref, d_free=None, kq=None):
+    """The joint springs' pull at the pads (world, N, up +) with the arm at joints `q` about the
+    reference `q_ref`, J the pads' Jacobian (fingertip_jacobian) there: f with J^T f = Kq (q_ref - q),
+    least squares, Kq `kq` (None: COMPLIANT_KQ as it stands when called). `d_free` (FreeAir.d_q): their
+    free-air deflection taken out, what they hold of the hand itself — the rest is the force on what the
+    pads press."""
+    d = np.asarray(q_ref, float) - np.asarray(q, float)
+    if d_free is not None:
+        d = d - np.asarray(d_free, float)
+    pull = np.asarray(COMPLIANT_KQ if kq is None else kq, float)[: len(d)] * d
+    return np.linalg.lstsq(np.asarray(J, float).T, pull, rcond=None)[0]
+
+
+@dataclass
+class FreeAir:
+    """What the joint springs hold of the hand in free air, just before the pads met the button
+    (free_air): `d_q`, the reference less the joints at the sample chosen (rad); `pull_n`, the
+    springs' pull at the pads that is (world, N, up +); `driver_z_n`, the driver's own estimate of
+    the force on the tool over the samples it was chosen from, its z (N; None: none heard);
+    `samples`, how many those were."""
+
+    d_q: list
+    pull_n: list
+    driver_z_n: float = None
+    samples: int = 0
+
+    def record(self):
+        """The run record's 'free_air' (depth_compliant_press)."""
+        return dict(
+            pull_n=[round(float(v), 1) for v in self.pull_n],
+            driver_z_n=None if self.driver_z_n is None else round(float(self.driver_z_n), 1),
+            samples=self.samples,
+        )
+
+
+def free_air(chain, contact, client):
+    """What the springs hold of the hand in free air (FreeAir), read on the stroke that `contact`
+    (watch_press's PressContact) watched, before the pads met the button: of its execution's kept
+    samples heard PUSH_TARE_BEFORE_S or more before the contact's onset with the pads PUSH_TARE_ABOVE_M
+    to PUSH_TARE_ABOVE_M + PUSH_TARE_SPAN_M over where it saw them meet, the one where the springs'
+    pull up on the pads is the median of theirs (the reference at its fraction less the joints, on the
+    reference's side of the wrap; of an even count the higher middle one); the driver's own estimate
+    of the force on the tool over the same samples' span (client.ee_force), its z. None where the watch
+    met nothing, kept no such sample, or the springs held nothing up there: the push and the hold then
+    read the springs' pull whole, as to 2026-11-30."""
+    from box_opening.runtime.branches import on_branch
+
+    info = getattr(contact, "_sent", None)
+    if (
+        getattr(contact, "contact", None) is None
+        or getattr(contact, "traj", None) is None
+        or not isinstance(info, dict)
+    ):
+        return None
+    t_c, z_c = float(contact.contact[0]), float(contact.contact[1])
+    kept = []
+    for s in list(info.get("feedback_q") or ()):
+        if float(s[0]) > t_c - PUSH_TARE_BEFORE_S:
+            continue
+        ref = np.asarray(contact.traj.at(float(s[1])), float)
+        q = np.asarray(on_branch(s[2], ref), float)
+        if not PUSH_TARE_ABOVE_M <= _pads(chain, q)[2] - z_c <= PUSH_TARE_ABOVE_M + PUSH_TARE_SPAN_M:
+            continue
+        kept.append((float(s[0]), ref - q, springs_pull(fingertip_jacobian(chain, q), q, ref)))
+    if not kept:
+        return None
+    _t, d_q, pull = sorted(kept, key=lambda k: float(k[2][2]))[len(kept) // 2]
+    if pull[2] <= 1e-6:  # (nothing held up, to the arithmetic's last digits)
+        return None
+    try:
+        got = getattr(client, "ee_force", lambda **k: None)(since=kept[0][0], until=kept[-1][0])
+    except Exception:  # noqa: BLE001 -- a measurement only: the driver's estimate is then not read
+        got = None
+    driver = float(got["mean_n"][2]) if got else None
+    return FreeAir([float(v) for v in d_q], [float(v) for v in pull], driver, len(kept))
+
+
+class PushWatch:
+    """The push's steps watched as they fly (push_down's; client.execute's stop_when, one for the whole
+    push). Each poll reads what is new of the step's execution: the driver's kept feedback samples
+    (client.last_execution's feedback_q: when, the fraction, the joints), each the springs' push
+    straight down on the pads, their free-air pull taken out (springs_pull, `free`'s), about the
+    reference at that fraction of the trajectory it sent, by the Jacobian where the step began (step);
+    and the driver's own estimate of the force on the tool, its z over the last PUSH_DRIVER_SPAN_S less
+    its free air's (`free`'s driver_z_n). peak_n and driver_peak_n are the most each read over the
+    push, from its first reading (read: the force the stroke's cut left) on. A step `armed` (it asks
+    the force up) stops where either reads `stop_n` or more: True, and `stop` is the reference the
+    driver holds there (the trajectory at the fraction polled) and what read it. A step that takes
+    force off is never stopped. Without `free` the springs' pull is read whole, and without its
+    driver_z_n the driver's z is read whole: in free air it read -0.5..+3.4 N at flatbot's three
+    set-downs' releases (2026-11-13..17), so whole it only stops the push sooner."""
+
+    def __init__(self, chain, client, free, stop_n):
+        self.chain, self.client, self.stop_n = chain, client, float(stop_n)
+        self.d_free = None if free is None else np.asarray(free.d_q, float)
+        self.driver_zero = 0.0 if free is None or free.driver_z_n is None else float(free.driver_z_n)
+        self.peak_n = self.driver_peak_n = None
+        self.J, self.armed, self.stop = None, False, None
+        self._sent, self.traj, self._last_t = None, None, None
+
+    def springs_n(self, J, q, q_ref):
+        """The springs' push straight down on the pads (N) at joints `q` about `q_ref`, free air's out."""
+        return float(-springs_pull(J, q, q_ref, self.d_free)[2]) + 0.0  # (+ 0.0: none says 0 N, not -0)
+
+    def read(self, J, q, q_ref):
+        """springs_n, kept in peak_n: a reading of the arm as it stands. Returns it."""
+        n = self.springs_n(J, q, q_ref)
+        self.peak_n = n if self.peak_n is None else max(self.peak_n, n)
+        return n
+
+    def step(self, J, armed):
+        """A step goes out: the pads' Jacobian `J` where it begins; `armed`, it asks the force up."""
+        self.J, self.armed, self.stop = np.asarray(J, float), bool(armed), None
+
+    def _driver_n(self):
+        """The driver's own estimate, its z less its free air's, kept in driver_peak_n; None: not read."""
+        got = getattr(self.client, "ee_force", lambda **k: None)(span_s=PUSH_DRIVER_SPAN_S)
+        if not got:
+            return None
+        z = float(got["mean_n"][2]) - float(self.driver_zero)
+        self.driver_peak_n = z if self.driver_peak_n is None else max(self.driver_peak_n, z)
+        return z
+
+    def __call__(self, progress):
+        """stop_when: True once an armed step reads stop_n or more."""
+        from box_opening.runtime.branches import on_branch
+        from box_opening.tasks.press_contact import _Traj
+
+        info = getattr(self.client, "last_execution", None)
+        if self.J is None or not isinstance(info, dict) or info.get("sent_traj") is None:
+            return False
+        if info is not self._sent:  # the step's own execution: its trajectory, its samples from the first
+            self._sent, self.traj, self._last_t = info, _Traj(self.chain, info["sent_traj"]), None
+        new = []
+        for s in reversed(info.get("feedback_q") or ()):  # only the newest: polled at every spin
+            if self._last_t is not None and s[0] <= self._last_t:
+                break
+            new.append(s)
+        if not new:
+            return False
+        over = None
+        for s in reversed(new):
+            self._last_t = s[0]
+            ref = self.traj.at(float(s[1]))
+            n = self.read(self.J, on_branch(s[2], ref), ref)
+            if self.armed and over is None and n >= self.stop_n:
+                over = "the springs read %.1f N" % n
+        z = self._driver_n()  # (read as often as the joints: a kept sample is ~11 ms)
+        if self.armed and over is None and z is not None and z >= self.stop_n:
+            over = "the driver read %.1f N" % z
+        if over is None:
+            return False
+        self.stop = ([float(v) for v in self.traj.at(float(progress))], over)
+        return True
+
+
 @dataclass
 class PressPush:
     """What push_down did: the reference `ref` (joints) it left the driver
@@ -1524,7 +1715,12 @@ class PressPush:
     the button's travel; slid: the pads went sideways) and `why`, its
     words. `let_go`: the springs were let go (every end but held), `ref`
     the arm as it stood. `stopped`: which step stopped part-way and the
-    runner's words, else "" — only that ends the run (compliant_hold)."""
+    runner's words, else "" — only that ends the run (compliant_hold).
+    `peak_n` and `driver_peak_n`: the most the button carried while the
+    push held it, by the springs' pull and by the driver's own estimate,
+    their free air's taken out (PushWatch; None: not read), before any
+    let-go; `cuts`, the steps its watch stopped at the ceiling, and what
+    read it."""
 
     ref: list
     steps: int
@@ -1534,6 +1730,14 @@ class PressPush:
     why: str
     let_go: bool = False
     stopped: str = ""  # a step that stopped part-way: which, and the runner's words ("": none did)
+    peak_n: float = None
+    driver_peak_n: float = None
+    cuts: list = dataclasses.field(default_factory=list)
+
+    def reached_n(self):
+        """The most the button carried under the push by either reading (N), or None: none read."""
+        got = [v for v in (self.peak_n, self.driver_peak_n) if v is not None]
+        return max(got) if got else None
 
     def record(self):
         """The run record's 'push' (depth_compliant_press). `force_n` is the
@@ -1548,10 +1752,13 @@ class PressPush:
             why=self.why,
             let_go=self.let_go,
             stopped_part_way=bool(self.stopped),
+            peak_n=None if self.peak_n is None else round(float(self.peak_n), 1),
+            driver_peak_n=None if self.driver_peak_n is None else round(float(self.driver_peak_n), 1),
+            cuts=list(self.cuts),
         )
 
 
-def push_down(ctx, cfg, runner, stroke, held_ref):
+def push_down(ctx, cfg, runner, stroke, held_ref, free=None):
     """The compliant press's push (PRESS_BY_FORCE), after its `stroke`
     (compliant_stroke's) was cut where the pads met the button, the driver
     holding the reference `held_ref` there: up to PUSH_STEPS steps, each a
@@ -1588,14 +1795,27 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
     rp.let_go, the reference the arm as it stands — the stroke's cut
     reference, straight below the pads, unbent and over the cap, is never
     kept — and stopped: a step that stopped part-way,
-    rp.let_go_part_way). After a let-go the hold reads not felt; only
-    "stopped" ends the run (compliant_hold). "Held" is bounded by the
+    rp.let_go_part_way). Only "stopped" ends the run (compliant_hold).
+    "Held" is bounded by the
     wait: an arm wait_still calls still while the button creeps on under
     it, a wait that timed out, or a client with no stream to wait on
     reads as held, and the hold's own reading (press_n, from joints heard
     through the hold) then says the force that was there. Nothing in it
     reads a camera, a stiffness or a planned depth. Said in one line
-    ('PUSH:'). Not flown. Returns a PressPush."""
+    ('PUSH:'). Not flown. Returns a PressPush.
+
+    `free` (free_air's, 2026-11-30): what the springs hold of the hand in
+    free air. Each step's reference is set its deflection further, so that
+    the button, which carries the hand's own weight too, carries F', not
+    F' and that; and every force the push reads has it taken out. Each
+    step flies watched (PushWatch, as its stop_when): one that asks the
+    force up stops where the springs' pull or the driver's own estimate
+    reads COMPLIANT_PRESS_MAX_N less PUSH_STOP_MARGIN_N, the driver holding
+    the reference there, from which the push goes on as after any step.
+    The push's readings (the cut's as the stroke returned, every sample of
+    every step, each wait's) give the most the button carried before any
+    let-go (PressPush.peak_n, driver_peak_n): the hold's verdict on a push
+    that let go (compliant_hold)."""
     from box_opening.runtime import approach
     from box_opening.runtime.branches import on_branch
 
@@ -1608,7 +1828,12 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
     # after the first step corrects an arm not quite still here)
     q = np.asarray(on_branch(ctx.client.joints(), ref), float)  # the reading is wrapped, the reference is not
     first = _pads(chain, q)
-    steps, end, why, let_go, stopped = 0, None, None, False, ""
+    # the springs hold the hand in free air too (free_air): each reference that much further, and every reading
+    # with it taken out. Watched as each step flies (PushWatch); its first reading, what the stroke's cut left
+    d_free = np.zeros(len(ref)) if free is None else np.asarray(free.d_q, float)
+    watch = PushWatch(chain, ctx.client, free, COMPLIANT_PRESS_MAX_N - PUSH_STOP_MARGIN_N)
+    watch.read(fingertip_jacobian(chain, q), q, ref)
+    steps, end, why, let_go, stopped, cuts = 0, None, None, False, "", []
     while end is None:
         # set PUSH_BACK_M short of F, F less K x PUSH_BACK_M: pads that then stand up to PUSH_BACK_M above
         # where it was set for, held, are pushed F at the most, never more. K is the pads' stiffness held
@@ -1616,15 +1841,26 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
         # (1 / C_zz, ~1750, the F / drop of F's reference): pads that rise on the button load the springs
         # by the held K, and the larger K leaves the larger margin
         k_held = float(np.linalg.pinv(fingertip_compliance(chain, q, COMPLIANT_KQ))[2, 2])
-        target, _aside, refused = spring_end(chain, q, force - k_held * PUSH_BACK_M, COMPLIANT_KQ)
+        # ... and never more than the watch stops a step at (PushWatch): asked more, a step on pads that hold
+        # would be stopped part-way along its line, its reference left there, partly sideways. That binds where
+        # the held pads are under ~2500 N/m (17:55's ~975: the push stands at the stop, not 9.8 N)
+        asked = min(force - k_held * PUSH_BACK_M, COMPLIANT_PRESS_MAX_N - PUSH_STOP_MARGIN_N)
+        target, _aside, refused = spring_end(chain, q, asked, COMPLIANT_KQ)
         if refused is not None:
             end, why = "refused", "%s; the springs let go" % refused
             break
+        target = target + d_free  # ... and on, as far as the springs hold the hand in free air (free_air)
         gap = float(np.abs(ref - q).max())
         start = ref if gap <= PUSH_START_MAX_RAD else q + (ref - q) * (PUSH_START_MAX_RAD / gap)
         n = max(2, int(math.ceil(float(np.abs(target - start).max()) / BEND_STEP_RAD)))
         pts = [list(start + (target - start) * (i / n)) for i in range(n + 1)]
-        res = runner.run([compliant_line(ctx, "depth:push", pts, stroke.quat, speed, world)], execute=True)
+        # stopped at the ceiling only where it asks the force up: a step that takes force off (the cut's, over
+        # the cap) only lowers it, along its whole line
+        J = fingertip_jacobian(chain, q)
+        watch.step(J, watch.springs_n(J, q, target) > watch.springs_n(J, q, start))
+        leg = compliant_line(ctx, "depth:push", pts, stroke.quat, speed, world)
+        leg.stop_when = watch
+        res = runner.run([leg], execute=True)
         if any(not r.ok for r in res):
             last = res[-1]
             if last.flown_traj is None or not last.progress:
@@ -1636,12 +1872,17 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
                 end, let_go = "stopped", True
                 why = "step %d stopped part-way (%s); the springs let go" % (steps + 1, last.detail or last.outcome)
             break
-        ref, steps = target, steps + 1
+        steps += 1
+        ref = target
+        if watch.stop is not None and res[-1].outcome == "stopped":  # at the ceiling: the driver holds it there
+            ref = np.asarray(watch.stop[0], float)
+            cuts.append("step %d: %s" % (steps, watch.stop[1]))
         # read from joints heard after the arm stands: client.joints() is what this node last heard, the
         # step's execution as it returned, a button still sinking under it then; wait_still spins and hears
         runner.wait_still("the push's read after step %d" % steps)
         before = _pads(chain, q)
         q = np.asarray(on_branch(ctx.client.joints(), ref), float)
+        watch.read(J, q, ref)
         pad = _pads(chain, q)
         aside = float(np.hypot(*(pad - first)[:2]))
         if aside > PUSH_SLIDE_M:
@@ -1671,6 +1912,8 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
         q = np.asarray(on_branch(ctx.client.joints(), ref), float)
         ref = q  # the driver holds where the arm stands
     pad = _pads(chain, q)
+    if cuts:
+        why = "%s (stopped at the ceiling: %s)" % (why, "; ".join(cuts))
     push = PressPush(
         [float(v) for v in ref],
         steps,
@@ -1680,6 +1923,9 @@ def push_down(ctx, cfg, runner, stroke, held_ref):
         why,
         let_go,
         stopped,
+        watch.peak_n,
+        watch.driver_peak_n,
+        cuts,
     )
     # how far the pads stand from where they met the button, which way: pads that came back up are higher
     went = "%.1f mm %s" % (abs(1000 * push.down_m), "higher" if round(1000 * push.down_m, 1) < 0 else "lower")
@@ -1714,10 +1960,15 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     toward that reference as the pads feel it: the force f, world axes,
     with J^T f = Kq (q_ref - q_held), least squares, J
     fingertip_jacobian's at the held arm. Its downward part is the press,
-    COMPLIANT_FELT_N or more a press (never one whose push let the springs
-    go), and the
-    rest the sideways shove. seen["touch_xyz"] is where the pads were held,
-    pressing, and seen["held_joints"] the arm held there, after the push,
+    COMPLIANT_FELT_N or more a press, and the
+    rest the sideways shove. With the push, its springs' free-air pull is
+    taken out (free_air): the pads press what the hand's own weight adds
+    too. A push that let the springs go is judged by what the button
+    carried while it held it (PressPush.reached_n, before the let-go):
+    pressed with that force, and why it let go (DepthPress.let_go) — the
+    hold then reads an arm let go, not the press. seen["touch_xyz"] is where the pads were held,
+    pressing (none after a let-go: they were not held), and seen["held_joints"] the arm held there,
+    after the push,
     the way back up's start (rise_back_up). The run record
     (depth_compliant_press, the push's facts under 'push') and the console
     say it, the bend, and how far from the aim (the pads at q0) the pads
@@ -1725,8 +1976,10 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     compliant press does not look) — not free where a push step stopped
     part-way: "the push stopped (...) — the arm holds", and each caller
     ends the run there as for a stroke that stopped part-way. Any other
-    push that did not end with the button held let the springs go too, and
-    the hold reads it not felt, free."""
+    push that did not end with the button held let the springs go too,
+    free. A WARNING says a press whose button carried more than
+    COMPLIANT_PRESS_MAX_N + PRESS_OVER_SAID_N by any reading: the springs'
+    or the driver's (its z), during the push or at the hold."""
     from box_opening.runtime import approach
     from box_opening.runtime.branches import on_branch
 
@@ -1756,7 +2009,9 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
             )
         else:
             log.info("[press_demo] CONTACT: none seen on the way down; the stroke flew as planned")
-    push = push_down(ctx, cfg, runner, stroke, q_end) if cut and pushing else None
+    # what the springs hold of the hand in free air, read on the stroke's descent before the pads met the button
+    free = free_air(chain, contact, ctx.client) if cut and pushing else None
+    push = push_down(ctx, cfg, runner, stroke, q_end, free) if cut and pushing else None
     if push is not None:
         q_end = push.ref
     q_end = np.asarray(q_end, float)
@@ -1768,12 +2023,24 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     seen["held_joints"] = [float(v) for v in qh]
     qh = np.asarray(on_branch(qh, q_end), float)  # the reading is wrapped into (-pi, pi], the stroke's joints are not
     pad = _pads(chain, qh)
-    pull = np.asarray(COMPLIANT_KQ, float)[: len(qh)] * (q_end - qh)
-    f = np.linalg.lstsq(fingertip_jacobian(chain, qh).T, pull, rcond=None)[0]
+    J = fingertip_jacobian(chain, qh)
+    springs = float(-springs_pull(J, qh, q_end)[2]) + 0.0  # the springs' pull, whole: press_n to 2026-11-30
+    # what the button carries: their pull less what they hold of the hand in free air (free_air)
+    f = springs_pull(J, qh, q_end, None if free is None else free.d_q)
     force, aside = float(-f[2]) + 0.0, float(np.hypot(f[0], f[1]))  # + 0.0: a spring at rest says 0 N, not -0
-    felt = force >= COMPLIANT_FELT_N and not (push is not None and push.let_go)
-    if felt:
-        seen["touch_xyz"] = tuple(round(float(v), 5) for v in pad)  # where the pads were held, pressing
+    let_go = push is not None and push.let_go
+    if let_go:
+        # the springs were let go: the hold reads an arm let go, not the press. The press is what the button
+        # carried while the push held it, by the springs or the driver (none read: what the hold reads)
+        reached = push.reached_n()
+        pressed_n = force if reached is None else float(reached)
+    else:
+        pressed_n = force
+    felt = pressed_n >= COMPLIANT_FELT_N
+    if felt and not let_go:
+        # where the pads were held, pressing. Not after a let-go: they were not held there (the box moved, they
+        # slid or went through), and the grip goes by the cameras' top, as it did for such a press to 2026-11-30
+        seen["touch_xyz"] = tuple(round(float(v), 5) for v in pad)
     off = pad[:2] - np.asarray(stroke.pad0, float)[:2]  # the held pads from the aim
     facts = dict(
         top_z=round(float(top_z), 4),
@@ -1789,9 +2056,17 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     )
     if stroke.bend_why:
         facts["bend_why"] = stroke.bend_why
+    driver_zero = None if free is None else free.driver_z_n
     if driver_force is not None:
-        # the world pushing up on the pressing tool: its z, against press_n
+        # the world pushing up on the pressing tool: its z, against press_n; less its free air's, where read
         facts["driver_force"] = dict(driver_force, press_n=driver_force["mean_n"][2])
+        if driver_zero is not None:
+            facts["driver_force"]["tared_n"] = round(float(driver_force["mean_n"][2]) - float(driver_zero), 1)
+    if push is not None:
+        facts["springs_n"] = round(springs, 1)
+        facts["free_air"] = None if free is None else free.record()
+        if let_go:
+            facts["pressed_n"] = round(pressed_n, 1)
     lean = _lean_deg(stroke.quat)
     if lean >= LEAN_SAID_DEG:
         facts["lean_deg"] = lean
@@ -1800,23 +2075,40 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     if push is not None:
         facts["push"] = push.record()
     runner.note("depth_compliant_press", **facts)
-    pushed = max(float(force), float((driver_force or {}).get("peak_n") or 0.0))
+    # What the button carried, by every reading: straight down (the driver's z, not the size of its whole
+    # estimate: 17:55's 14.5 N held 10.1 N sideways, where it reads 8-11 N with nothing touched), and with
+    # the free air's taken out where it was read
+    readings = [(force, "the springs at the hold")]
+    if push is not None:
+        readings += [(push.peak_n, "the springs during the push"), (push.driver_peak_n, "the driver during the push")]
+    if driver_force is not None:
+        up = float(driver_force["peak_up_n"]) - (0.0 if driver_zero is None else float(driver_zero))
+        readings.append((up, "the driver at the hold"))
+    pushed, by = max(((float(n), who) for n, who in readings if n is not None), key=lambda r: r[0])
     if pushed > COMPLIANT_PRESS_MAX_N + PRESS_OVER_SAID_N:
-        # the ceiling is the spring's as the arm's model has it; the driver's own reading is what was felt
         log.info(
-            "[press_demo] WARNING: the press pushed ~%.0f N, past its %.0f N ceiling (the spring at the pads is "
-            "stiffer than the model has it, or the button stood higher): bring this run back"
-            % (pushed, COMPLIANT_PRESS_MAX_N)
+            "[press_demo] WARNING: the press pushed ~%.0f N by %s, past its %.0f N ceiling: bring this run back"
+            % (pushed, by, COMPLIANT_PRESS_MAX_N)
         )
     if push is not None:
         below = 1000 * (end_z - pad[2])
         where = "%.0f mm %s where they met the button" % (abs(below), "below" if below >= 0 else "above")
     else:
         where = "%.0f mm above the stroke's %send" % (1000 * (pad[2] - end_z), "cut " if cut else "")
+    said = "PRESSED with ~%.0f N" % pressed_n if felt else "NOTHING PRESSED (%.0f N)" % pressed_n
+    if let_go:
+        # pressed (or not) while the push held it, then let go: why, and what the button carries as the arm stands
+        driver = "" if push.driver_peak_n is None else " (the driver read ~%.0f N)" % push.driver_peak_n
+        said = "%s%s before the springs let go (%s), %.0f N on it after" % (
+            said,
+            driver,
+            push.why.replace("; the springs let go", ""),
+            force,
+        )
     log.info(
         "[press_demo] %s, %.0f N sideways: the pads held %s, %.0f mm %s the button's top, %.0f mm from the aim"
         % (
-            "PRESSED with ~%.0f N" % force if felt else "NOTHING PRESSED (%.0f N)" % force,
+            said,
             aside,
             where,
             1000 * abs(float(top_z) - pad[2]),
@@ -1824,16 +2116,18 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
             1000 * float(np.hypot(*off)),
         )
     )
+    let_why = push.why if let_go else ""
     if push is not None and push.stopped:
         return DepthPress(
             free=False,
             contact=felt,
             felt=felt,
             judged=False,
-            press_n=force,
+            press_n=pressed_n,
             why="the push stopped (%s) — the arm holds" % push.stopped,
+            let_go=let_why,
         )
-    return DepthPress(free=True, contact=felt, felt=felt, judged=False, press_n=force)
+    return DepthPress(free=True, contact=felt, felt=felt, judged=False, press_n=pressed_n, let_go=let_why)
 
 
 def compliant_rise(ctx, runner, stroke, held):
@@ -2018,6 +2312,8 @@ class DepthPress:
     seen_at: tuple = None  # where the after-look saw the button (where_seen), for a look again from there
     judged: bool = True  # a look judged the knob after (a compliant press does not look)
     press_n: float = float("nan")  # a compliant press: what its spring held on the button
+    # a compliant press whose push let the springs go: why ("": none did). Felt, it pressed with press_n before
+    let_go: str = ""
 
 
 def press_down_from_here(
@@ -2402,9 +2698,10 @@ def exit_code(result):
     if not result.judged:
         # a compliant press: no look after it, the press itself is the verdict
         if result.felt:
+            held = "held" if not result.let_go else "pushed, then let go (%s)," % result.let_go
             log.info(
-                "[press_demo] PRESSED: ~%.0f N held on the button (a compliant run does not look at the knob)"
-                % result.press_n
+                "[press_demo] PRESSED: ~%.0f N %s on the button (a compliant run does not look at the knob)"
+                % (result.press_n, held)
             )
             return 0
         log.info("[press_demo] STOP: the stroke pressed nothing (%.0f N at its end)" % result.press_n)
