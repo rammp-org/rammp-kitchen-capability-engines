@@ -1718,7 +1718,10 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     go), and the
     rest the sideways shove. seen["touch_xyz"] is where the pads were held,
     pressing, and seen["held_joints"] the arm held there, after the push,
-    the way back up's start (rise_back_up). The run record
+    the way back up's start (rise_back_up); seen["met_z"] where the stroke's
+    watch had the pads meet the button, whatever the push did after it (the
+    lid's top the grip goes by where no hold is felt: reach_lid_off.
+    grip_lid_z). The run record
     (depth_compliant_press, the push's facts under 'push') and the console
     say it, the bend, and how far from the aim (the pads at q0) the pads
     were held. Returns the verdict: a DepthPress, free, judged False (a
@@ -1754,6 +1757,11 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
                 "[press_demo] CONTACT: the pads met the box at %.3f, %+.0f mm from the top the cameras measured; %s"
                 % (met["z"], met["above_top_mm"], how)
             )
+            if met.get("verdict") is None:
+                # kept whether the push then holds, slides or lets go: the arm's own measure of the button's top
+                # (2026-11-30 17:56: met 50 mm over the cameras' top, the push slid and let go, and the grip,
+                # with no hold to go by, planned to the cameras' top — its touch came 34 mm over its planned end)
+                seen["met_z"] = float(met["z"])
         else:
             log.info("[press_demo] CONTACT: none seen on the way down; the stroke flew as planned")
     push = push_down(ctx, cfg, runner, stroke, q_end) if cut and pushing else None

@@ -2607,7 +2607,7 @@ def hand_lean(R):
     return math.acos(float(np.clip(-float(np.asarray(R, float)[2, 2]), -1.0, 1.0)))
 
 
-def clear_targets(ctx, R, t):
+def clear_targets(ctx, R, t, top_z=None):
     """Where a compliant run's clear takes the tool from (R, t) over the
     box, in the order they are tried: HOME_CLEAR_M + CLEAR_EXTRA_M over the
     box's padded cuboid, higher by what the hand's lean hangs the planner's
@@ -2615,11 +2615,15 @@ def clear_targets(ctx, R, t):
     they clear it by 17 mm or more at any lean — and never lower than the
     hand; and back toward the arm along the box's bearing, CLEAR_BACK_M,
     then REACH_PULLBACK_M: where 16:23's planner took home after its 15 cm
-    back-off."""
+    back-off. `top_z`: the box's top where the arm measured it (the lid's
+    top as the fingers took it: reach_lid_off.box_top_z), the cuboid that
+    much higher where it stands higher than the cameras' top."""
     from box_opening.worlds import planned_top_z
 
+    over = 0.0 if top_z is None else max(0.0, float(top_z) - float(ctx.cpose.xyz[2]) - float(ctx.model.dims[2]))
     want = (
         planned_top_z(ctx.model, ctx.cpose)
+        + over
         + HOME_CLEAR_M
         + HAND_SPHERE_OFF_AXIS_M * math.sin(hand_lean(R))
         + CLEAR_EXTRA_M

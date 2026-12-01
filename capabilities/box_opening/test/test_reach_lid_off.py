@@ -45,6 +45,54 @@ def test_the_grip_goes_by_the_lid_where_the_hold_held_the_pads_not_by_the_scene_
     assert rlo.grip_lid_z(0.3426, 0.3268) == pytest.approx(0.3308)  # 10:58: 3.5 mm lower than it went (0.3343)
 
 
+def test_with_no_hold_the_grip_goes_down_to_where_the_presss_pads_met_the_button_not_the_cameras_top(monkeypatch):
+    """Flatbot 2026-11-30 17:56 (flown.RUN1130_*, on flatbot's URDF): the aim put the button's top at 0.248 over
+    a table at 0.135; the press's watch met it with the pads at 0.297, 50 mm higher; the push slid and let the
+    springs go, so no hold. The grip went by the cameras' top: its way down ended with the closed pads 2 mm
+    under 0.248, and its watch met the lid with the pads at 0.279, 34 mm over that end — the owner saw the
+    fingers push the lid down too far. It goes by where the press's pads met the button instead, as the
+    cameras measure a top (met_top_z: the pads' ends, FINGERS_PAST_MODEL_M past the point the watch measures,
+    and a leaning hand's corner under their middle): the way down ends at 0.275, and the touch comes 4 mm
+    before that end — within 10 mm of it, and above it, so the watch still meets the lid. A hold still wins."""
+    from box_opening.runtime import approach
+    from box_opening.runtime.kinematics import ArmChain, mat_to_quat_xyzw
+    from box_opening.tasks.press_contact import pads_z
+
+    chain = ArmChain(root="arm_mount", path=flatbot_urdf())
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    # the run's own heights from its joints: where the press's watch and the grip's met something
+    assert pads_z(chain, flown.RUN1130_Q_MET) == pytest.approx(flown.RUN1130_MET_Z, abs=3e-4)
+    assert pads_z(chain, flown.RUN1130_Q_TOUCH) == pytest.approx(flown.RUN1130_TOUCH_Z, abs=3e-4)
+    pressing = mat_to_quat_xyzw(np.asarray(chain.fk(flown.RUN1130_Q_MET)[0], float))
+    met = rlo.met_top_z(flown.RUN1130_MET_Z, pressing)
+    assert dp._lean_deg(pressing) < 1.0 and met == pytest.approx(flown.RUN1130_MET_Z - FINGERS_PAST_MODEL_M, abs=3e-4)
+    # the grip's way down from 60 mm over where that day's last stretch began, the hand as it came down
+    cfg = load_press_demo(PINK)
+    R, t = chain.fk(flown.RUN1130_Q_DOWN)
+    quat = [float(v) for v in mat_to_quat_xyzw(np.asarray(R, float))]
+    q0 = chain.nearest_solution(flown.RUN1130_Q_DOWN, [float(t[0]), float(t[1]), float(t[2]) + 0.06], quat)
+
+    def end(lid_z):
+        grip, why = rlo.grip_descent(chain, cfg, q0, quat, lid_z)
+        assert why is None
+        return pads_z(chain, grip.legs[-1][1][-1])
+
+    flew = end(rlo.grip_lid_z(flown.RUN1130_TOP_Z))  # the cameras' top: as it flew
+    assert flown.RUN1130_TOUCH_Z - flew == pytest.approx(0.0337, abs=0.001)
+    now = end(rlo.grip_lid_z(flown.RUN1130_TOP_Z, None, met))
+    assert now == pytest.approx(met - rlo.GRIP_BELOW_LID_M, abs=1e-4)
+    assert 0.0 < flown.RUN1130_TOUCH_Z - now <= 0.010
+    assert flown.RUN1130_TOUCH_Z - now == pytest.approx(0.004, abs=0.001)
+    # a hold, where there is one, still wins; neither, the cameras' top
+    assert rlo.grip_lid_z(flown.RUN1130_TOP_Z, 0.2903, met) == pytest.approx(0.2903 + rlo.GRIP_LID_ABOVE_HELD_M)
+    assert rlo.grip_lid_z(flown.RUN1130_TOP_Z, None, None) == flown.RUN1130_TOP_Z
+    # a hand leaning 30 deg meets the top with its pads' corner, 5.5 mm under their middle
+    leaning = rp.reach_quat(ContainerModel.load(PINK), (0.6, -0.4), 30.0)
+    assert dp._lean_deg(leaning) == pytest.approx(30.0, abs=0.1)
+    assert rlo.met_top_z(0.30, leaning) == pytest.approx(0.30 - FINGERS_PAST_MODEL_M - 0.0055, abs=1e-4)
+    assert rlo.met_top_z(0.30) == pytest.approx(0.30 - FINGERS_PAST_MODEL_M)
+
+
 class _Chain(trp._Chain):
     """test_reach_press's fake chain, with an IK for the lid's spot."""
 
@@ -132,6 +180,7 @@ def _full_flow(
     setdown="met",
     touch_table=False,
     before_hold=None,
+    met=None,
 ):
     """run_reach_press as a full run (compliant --depth-press, no
     --press-only), everything faked: `aims` the wrist's aims in order, each
@@ -158,6 +207,7 @@ def _full_flow(
     `touch_table`: then setdown_table_z's own, the cameras' table moved by
     where that fk has the fingers hold the knob (_touch_table_z); `before_hold`
     called with each hold's arguments before its stand-in holds, the hold's verdict where it returns one;
+    `met`, where each press's watch had the pads meet the button (the hold's seen["met_z"]; None: nothing met);
     `rise` depth_press.rise_back_up's stand-in (None:
     back up the stroke); `at_spot_look()` what else happens at the spot
     look; `one_motion` False: the grip's lookahead plans the lift alone,
@@ -239,6 +289,8 @@ def _full_flow(
         rec.events.append("hold")
         got = None if before_hold is None else before_hold(ctx_, cfg_, runner_, stroke, top_z, contact)
         seen.update(held_joints=[float(v) + 0.002 for v in stroke.legs[-1][1][-1]], touch_xyz=held_pad)
+        if met is not None:
+            seen["met_z"] = met
         if isinstance(got, dp.DepthPress):
             return got
         return dp.DepthPress(free=True, contact=True, felt=True, judged=False, press_n=15.0)
@@ -864,6 +916,33 @@ def test_where_nothing_was_planned_ahead_the_lift_flies_alone_and_the_spot_is_lo
     out = capsys.readouterr().out
     assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
     assert ctx.client.lets_go == []  # nothing stopped: nothing let go
+
+
+@pytest.mark.parametrize("above", [0.040, None])
+def test_a_press_whose_push_let_go_grips_where_its_pads_met_the_button_not_at_the_cameras_top(
+    ctx, monkeypatch, tmp_path, capsys, above
+):
+    """2026-11-30 17:56 as the fake run has it: the press's watch met the button 40 mm over the cameras' top (every
+    press since 2026-11-12 met its button 40-45 mm over it; that day's 50 mm leaves the fake arm's fixed hand no
+    way down), the push slid and let the springs go (the hold not felt: no hold to go by), the look saw the knob
+    up. The grip goes by where the press's pads met the button (met_top_z), not by the cameras' top, and its
+    line says so; felt, the hold's lid as ever (above). A watch that met nothing: the cameras' top, as before."""
+
+    def let_go(*_a):
+        return dp.DepthPress(free=True, contact=False, felt=False, judged=False, press_n=2.0)
+
+    met = None if above is None else BUTTON[2] + above
+    code, _rec, _chain, rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], before_hold=let_go, met=met
+    )
+    assert code == 0
+    (grip,) = (r for r in rows if r["leg"] == "reach_grip")
+    lid = BUTTON[2] if met is None else met - FINGERS_PAST_MODEL_M  # (the fake press hand: straight down)
+    assert grip["lid_z"] == pytest.approx(lid) and grip["pads_z"] == pytest.approx(lid - rlo.GRIP_BELOW_LID_M)
+    said = "" if met is None else ", where the pads' ends met the button, nothing held"
+    assert grip["how"] == "the lid at %.3f (the press's top %.3f%s)" % (lid, BUTTON[2], said)
+    out = capsys.readouterr().out
+    assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
 
 
 def test_a_lid_that_rose_with_its_knob_up_is_the_box_open_and_the_grip_follows_it_up(
@@ -6150,14 +6229,28 @@ def test_the_clear_after_the_lift_goes_only_as_high_as_the_carrys_floor_where_to
     lift, why = rlo.plan_lift(ctx, cfg, [0.0] * 7, [0, 0, 0, 1])
     assert why is None and lift.back_m == pytest.approx(rp.CLEAR_BACK_M)
     assert [round(xyz[2], 6) for xyz, _q in chain.lines[1:]] == [round(want, 6)] * 2 + [round(floor, 6)]
-    # the lid gripped 45 mm over the cameras' top (the study's highest contact): the floor stands
-    # over the lid's top as gripped, never the cameras' alone
-    todays = [lambda xyz, q: abs(xyz[2] - want) < 1e-6 and tuple(xyz[:2]) != lifted]
+    # the lid gripped 45 mm over the cameras' top (the study's highest contact): both clears stand over the
+    # lid's top as gripped, never the cameras' alone — clear_targets' too, that much higher (box_top_z; flatbot
+    # 2026-11-30 17:56: by the cameras' top the clear ended with the lid 19 mm over the canister, inside what
+    # every carry keeps from it, and no carry planned)
+    chain = _HandAt(_grip_z(ctx, 0.045), R=trp.STRAIGHT_DOWN)
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    lift, why = rlo.plan_lift(ctx, cfg, [0.0] * 7, [0, 0, 0, 1])
+    assert why is None and lift.back_m == pytest.approx(rp.CLEAR_BACK_M)
+    assert [xyz[2] for xyz, _q in chain.lines] == pytest.approx(
+        [_grip_z(ctx, 0.045) + rlo.lift_off_m(ctx.model), want + 0.045]
+    )
+    todays = [lambda xyz, q: abs(xyz[2] - want - 0.045) < 1e-6 and tuple(xyz[:2]) != lifted]
     chain = _HandAt(_grip_z(ctx, 0.045), R=trp.STRAIGHT_DOWN, refuse=todays)
     monkeypatch.setattr(approach, "_chain", lambda: chain)
     lift, why = rlo.plan_lift(ctx, cfg, [0.0] * 7, [0, 0, 0, 1])
     assert why is None and lift.back_m == pytest.approx(rp.CLEAR_BACK_M)
-    assert [round(xyz[2], 6) for xyz, _q in chain.lines[1:]] == [round(want, 6)] * 2 + [round(floor + 0.045, 6)]
+    assert [round(xyz[2], 6) for xyz, _q in chain.lines[1:]] == [round(want + 0.045, 6)] * 2 + [round(floor + 0.045, 6)]
+    # ... and the lid gripped lower than the cameras put it: clear_targets' as ever, over the cameras' top
+    chain = _HandAt(_grip_z(ctx, -0.02), R=trp.STRAIGHT_DOWN)
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    lift, why = rlo.plan_lift(ctx, cfg, [0.0] * 7, [0, 0, 0, 1])
+    assert why is None and chain.lines[1][0][2] == pytest.approx(want)
     # and where neither flies, both are said
     chain = _HandAt(grip, R=trp.STRAIGHT_DOWN, refuse=[lambda xyz, q: tuple(xyz[:2]) != lifted])
     monkeypatch.setattr(approach, "_chain", lambda: chain)
@@ -7671,9 +7764,9 @@ def _later_reach(monkeypatch, says, on_check=lambda: None):
     `says`, `on_check()` called at each; the first spot's are the real ones. Returns the checks made."""
     real, made = rlo.drop_reachable, []
 
-    def reach(ctx_, drop, q, seeds=(), held=None, stands=None):
+    def reach(ctx_, drop, q, seeds=(), held=None, stands=None, q_grip=None):
         if held is None:
-            return real(ctx_, drop, q, seeds)
+            return real(ctx_, drop, q, seeds, q_grip=q_grip)
         on_check()
         made.append(drop)
         return says
@@ -8397,9 +8490,9 @@ def test_from_a_spot_left_the_next_is_chosen_with_the_lid_as_the_grip_took_it_an
         plans.append((list(q), kw))
         return real_plan(ctx_, cfg_, q, drop, **kw)
 
-    def reach(ctx_, drop, q, seeds=(), held=None, stands=None):
+    def reach(ctx_, drop, q, seeds=(), held=None, stands=None, q_grip=None):
         reaches.append((list(q), held, stands))
-        return real_reach(ctx_, drop, q, seeds, held=held, stands=stands)
+        return real_reach(ctx_, drop, q, seeds, held=held, stands=stands, q_grip=q_grip)
 
     monkeypatch.setattr(rlo, "plan_carry", plan)
     monkeypatch.setattr(rlo, "drop_reachable", reach)
@@ -9201,11 +9294,12 @@ def test_on_run_1s_map_the_carry_to_every_further_spot_is_the_walk_where_the_joi
 ):
     """Flatbot 2026-11-17 16:40's map, its arm, the lid as gripped there, from the hover over the first
     spot once it is left. The planner is stood in for by a joint-space line to the next hover (no planner
-    offline). To every further spot the search offers, that line brings the lid 23-26 mm under the top it
-    came off, over the open canister, and under the height it is carried at; the arm's own walk to each
-    clears both, the lid 150 mm over the table all the way and the hand's own body clear of what stands.
-    plan_carry flies the walk — it returned the canister's refusal without trying it, and the run would
-    have stood 15-20 s with the lid and then put it back on the box (the review of 2026-11-19). And the
+    offline). To every further spot the search offers, that line sinks 25-26 mm under the height it is
+    carried at; the arm's own walk to each does not, the lid 173 mm over the table all the way and the
+    hand's own body clear of what stands, and plan_carry flies the walk (the review of 2026-11-19). It
+    brought the lid 23-26 mm under the top it came off too, over the open canister, while the hovers went by
+    the cameras' top, 23 mm under the lid's top as the fingers took it: since 2026-11-30 they go by that
+    (box_top_z), and the canister alone no longer refuses it. And the
     further spots are fewer than they were: three of the six the first version offered had the leaning
     hand come down within a finger of what stands 55-65 mm tall beside them."""
     from conftest import leg as make_leg
@@ -9248,12 +9342,12 @@ def test_on_run_1s_map_the_carry_to_every_further_spot_is_the_walk_where_the_joi
     monkeypatch.setattr(rp, "_plan_motion", joint_line)
     said = []
     for d, tier, _says in spots:
-        # the joint-space way, asked alone: refused for the canister and for the height it sinks to
+        # the joint-space way, asked alone: refused for the height it sinks to; the canister alone (no `way`:
+        # no carry the run plans goes without one) does not refuse it, from hovers over the lid's top as held
         carry, why = rlo.plan_carry(ctx, cfg, q1, d, held=q)
-        assert lines and rlo.lid_low_over_box(ctx, lines[-1], q) is not None
-        assert rlo.lid_way_refusal(ctx, tmap, lines[-1], q, table) is not None
-        # ... a hand leaning past 20 deg is asked the canister of it even so, and the walk is flown instead
-        assert why is None and carry.legs[0].plan_free
+        assert lines and rlo.lid_low_over_box(ctx, lines[-1], q) is None
+        assert "the lid would sink" in rlo.lid_way_refusal(ctx, tmap, lines[-1], q, table)
+        assert why is None and not carry.legs[0].plan_free
         # the carry a later spot is planned with: the walk first, the planner not asked at all
         n = len(lines)
         carry, why = rlo.plan_carry(ctx, cfg, q1, d, held=q, over_box=True, way=way)
@@ -9278,6 +9372,125 @@ def test_on_run_1s_map_the_carry_to_every_further_spot_is_the_walk_where_the_joi
             "\nrun 1 replayed on flatbot's BARE arm with its hand's body, from over the first spot: %s\n"
             % "; ".join(said)
         )
+
+
+def _run1130(ctx, monkeypatch):
+    """Flatbot 2026-11-30 17:56 offline (flown.RUN1130_*): flatbot's URDF, the pink canister where the aim put it
+    (its top the aim's, 0.248), the table and the fix the scene camera measured (0.135; the lid's top 102.6 mm
+    over it), the knob held where that run's fingers held it, and the lift plan_lift plans from there, on ctx as
+    the lid's (ctx.lid_lifted). The planner is stood in for by the straight joint line to the nearest IK of its
+    goal (no planner offline). Returns (the chain, the press config, the fix, the run's room map, the lift)."""
+    from conftest import leg as make_leg
+
+    from box_opening.runtime import approach
+    from box_opening.runtime.kinematics import ArmChain, mat_to_quat_xyzw
+
+    chain = ArmChain(root="arm_mount", path=flatbot_urdf())
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    ctx.model = ContainerModel.load(PINK)
+    ctx.cpose = ContainerPose(xyz=(*flown.RUN1130_BOX_XY, flown.RUN1130_TOP_Z - float(ctx.model.dims[2])), yaw=0.0)
+    ctx.worlds.table_extent = flown.RUN1130_EXTENT
+    ctx.worlds.table_top_z = flown.RUN1130_TABLE_Z
+    ctx.held_xy = None  # the press held nothing
+    ctx.contact_pad = rlo.CONTACT_SHIFT_PAD_M
+    fix = SimpleNamespace(top_xyz=flown.RUN1130_FIX_TOP, table_z_scene=flown.RUN1130_TABLE_Z, rough=False)
+
+    def joint_line(ctx_, state, name, target, world, speed):
+        goal = chain.nearest_solution(list(state.joints), target[1], target[2], seeds=())
+        if goal is None:
+            raise RuntimeError("planning failed for %s: MotionGenStatus.IK_FAIL" % name)
+        lg = make_leg(name, start=list(state.joints), end=[float(v) for v in goal], speed=speed, world=world[0])
+        lg.target = target
+        return lg, state
+
+    monkeypatch.setattr(rp, "_plan_motion", joint_line)
+    cfg = load_press_demo(PINK)
+    quat = [float(v) for v in mat_to_quat_xyzw(np.asarray(chain.fk(flown.RUN1130_Q_GRIP)[0], float))]
+    lift, why = rlo.plan_lift(ctx, cfg, flown.RUN1130_Q_GRIP, quat)
+    assert why is None
+    ctx.lid_lifted = lift
+    return chain, cfg, fix, flown.run1130_map(), lift
+
+
+def test_2026_11_30s_lid_is_carried_over_the_box_where_the_fingers_held_it_and_the_carry_plans(ctx, monkeypatch):
+    """Flatbot 2026-11-30 17:56 replayed (_run1130). The fingers held the lid's top 39 mm over where the aim put
+    it, and the set-down's table is moved by the same touch, 49 mm to 0.184. What a carry is ASKED was in that
+    frame already (the canister: the lid's top as gripped; what stands: on the moved table), but the heights a
+    carry was MADE at went by the aim's top: replayed as the run flew, every spot near [0.65, 0.0] was refused
+    both ways it said — each hover held the lid's lowest point 92 mm over the moved table, 11 mm under the top it
+    came off, the way to it sinking 4-10 mm under that top over the canister; and the clear ended with the lid
+    117 mm over the table, 19 mm over the canister's 98 mm on the map, inside the 20 mm a lid keeps over what
+    stands (44-46 mm inside what it must keep). The hover's floor and the clear now go by the box's top as the
+    arm holds the lid (box_top_z): the clear ends with the lid 161 mm over that table, each hover holds the lid
+    CARRY_CLEAR_M + GRIP_BELOW_LID_M over the top it came off (29 mm with its hang), and the carry to a clear
+    spot near [0.65, 0.0] plans — the arm's own walk at the hover's height where the planner's joint line sinks
+    more than CARRY_SAG_M — the lid never under 125 mm over the table on the way."""
+    from box_opening.perception import clear_table
+    from box_opening.primitives.core import CARRY_CLEAR_M, Place, tcp_z
+
+    chain, cfg, fix, tmap, lift = _run1130(ctx, monkeypatch)
+    table = flown.RUN1130_TABLE_Z
+    spot_z, moved = rlo.setdown_table_z(ctx, table, fix)
+    assert spot_z == pytest.approx(0.1844, abs=5e-4) and moved == pytest.approx(0.0494, abs=5e-4)
+    top = rlo.box_top_z(ctx)
+    assert top == pytest.approx(rlo._gripped_lid_top(chain, flown.RUN1130_Q_GRIP)) == pytest.approx(0.287, abs=5e-4)
+    assert top - flown.RUN1130_TOP_Z == pytest.approx(0.039, abs=1e-3)
+    canister = max(mm for (i, j), mm in flown.RUN1130_TALL_MM.items() if 38 <= i <= 46 and 39 <= j <= 46) / 1000.0
+    assert canister == pytest.approx(0.0983)
+    # where the clear ends, and the carry starts: the lid's lowest point well over the canister on the map
+    q = [float(v) for v in lift.legs[-1].traj.points[-1].positions]
+    _xy, low = rlo._lid_along(ctx, [q], q)
+    assert 1000 * (low[0] - spot_z) == pytest.approx(161, abs=2) and low[0] - spot_z > canister + clear_table.UP_SLACK_M
+    search = rlo.SpotSearch(ctx, cfg, None, None, tmap, table, spot_z, held=q, looked_from=q)
+    way = search.way(q)
+    assert way.table_z == pytest.approx(spot_z)
+    lid_h = float(ctx.model.lid_dims[2])
+    for xy in ((0.65, -0.01), (0.62, 0.02), (0.65, 0.0)):
+        d = ContainerPose(xyz=(*xy, spot_z), yaw=0.0)
+        _quat, contact, hover = rlo.setdown_poses(ctx, d, held=q)
+        assert hover[2] == pytest.approx(tcp_z(top + lid_h + CARRY_CLEAR_M))  # the floor over the lid's top as held
+        assert hover == pytest.approx(Place.hover_for(ctx, contact, top))
+        assert Place.hover_for(ctx, contact)[2] < hover[2] - 0.035  # the aim's top alone: as it flew
+        carry, why = rlo.plan_carry(ctx, cfg, q, d, way=way, first=True)
+        assert why is None
+        pts = [list(p.positions) for p in carry.legs[0].traj.points]
+        assert rlo.lid_low_over_box(ctx, pts, q) is None and way.path(pts) is None
+        _xy, low = rlo._lid_along(ctx, rlo._path_states(pts), q)
+        assert low.min() - spot_z > 0.125
+
+
+def test_2026_11_30s_refusals_still_stand_where_the_lid_really_is_that_low_over_the_canister(ctx, monkeypatch):
+    """What refused 2026-11-30 17:56's carries still refuses a lid as low as they said, in the arm's own frame.
+    From the lift's top, the lid's lowest point 105 mm over the table the touch moved — 7 mm over the canister's
+    98 mm on the map, as that run's walk took it to 117 mm, inside the 20 mm a lid keeps over what stands — the
+    carry to the same spot is refused as the run said it, inside what it must keep from what stands by the box,
+    planned and walked; and a lid brought over the canister 20 mm lower than the lift's top is refused for
+    passing under the top it came off. That top is the lid's as the fingers took it, not the aim's 39 mm under
+    it: by the aim's alone the same lid would pass. (From where that run's clear ended, the lid 121 mm over
+    the table, the walk to the hover over the lid's top as held now rises all the way and is not refused.)"""
+    from box_opening.runtime.kinematics import mat_to_quat_xyzw
+
+    chain, cfg, fix, tmap, lift = _run1130(ctx, monkeypatch)
+    spot_z, _moved = rlo.setdown_table_z(ctx, flown.RUN1130_TABLE_Z, fix)
+    q = [float(v) for v in lift.q_top]
+    _xy, low = rlo._lid_along(ctx, [q], q)
+    assert 1000 * (low[0] - spot_z) == pytest.approx(105, abs=1.5)
+    way = rlo.SpotSearch(ctx, cfg, None, None, tmap, flown.RUN1130_TABLE_Z, spot_z, held=q, looked_from=q).way(q)
+    d = ContainerPose(xyz=(0.65, -0.01, spot_z), yaw=0.0)
+    carry, why = rlo.plan_carry(ctx, cfg, q, d, way=way, first=True)
+    assert carry is None and why.startswith("the carry (")
+    planned, walked = why.split("; walked: ")
+    assert "inside what it must keep from what stands near" in walked
+    assert "under the top it came off, over the open canister" in planned  # the planner's joint line: the canister
+    # over the canister, 20 mm under the lift's top: the lid's lowest point 18 mm under the top it came off
+    R, t = chain.fk(lift.q_top)
+    quat = [float(v) for v in mat_to_quat_xyzw(np.asarray(R, float))]
+    down, _why = chain.straight_line(lift.q_top, [float(t[0]), float(t[1]), float(t[2]) - 0.020], quat)
+    assert down is not None
+    why = rlo.lid_low_over_box(ctx, down, lift.q_top)
+    assert why == "the lid's lowest point would pass 18 mm under the top it came off, over the open canister"
+    ctx.lid_lifted = None  # the aim's top alone: 39 mm lower
+    assert rlo.lid_low_over_box(ctx, down, lift.q_top) is None
 
 
 # ---- after "held": the wrist's look, the hand's footprint, the same height twice ------------------------------
