@@ -1727,6 +1727,20 @@ def test_what_the_driver_said_of_an_execution_is_kept_the_residual_peaks_and_the
     assert c.ee_force(since=time.monotonic() + 5) is None
 
 
+def test_the_drivers_force_is_read_over_a_span_that_may_end_before_now():
+    """The press's push reads the driver's estimate over its stroke's free air, ended before the pads met
+    the button (depth_press.free_air): `until` ends the span; without it the span runs to now."""
+    c = _client()
+    c._wrench = client_mod.deque(
+        [(10.0, 0.0, 0.0, 1.0), (10.1, 0.0, 0.0, 3.0), (10.2, 0.0, 0.0, 9.0), (10.3, 0.0, 0.0, float("nan"))],
+        maxlen=100,
+    )
+    f = c.ee_force(since=9.95, until=10.15)
+    assert f["mean_n"] == [0.0, 0.0, 2.0] and f["peak_up_n"] == 3.0 and f["samples"] == 2
+    assert c.ee_force(since=10.05)["samples"] == 2  # to now, the NaN left out
+    assert c.ee_force(since=10.25, until=10.4) is None
+
+
 def test_the_drivers_thresholds_are_set_only_where_it_enforces_and_only_on_a_change(monkeypatch):
     srv_mod = pytest.importorskip("rammp_arm_interfaces.srv")
     if not hasattr(srv_mod, "SetContactThresholds"):

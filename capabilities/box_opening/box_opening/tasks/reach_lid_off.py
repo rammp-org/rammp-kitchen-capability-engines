@@ -3643,7 +3643,9 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     where the way back did not start. Home is planned from the look pose
     while the way back flies: ctx.home_ahead, for a stop there (_stop_home).
     `direct(seen)` (the first press's, GRIP_FROM_PRESS): after a hold that
-    felt the button, the grip straight from it (_grip_from_hold) in place of
+    felt the button, its push holding it to the end (not let go: the way
+    back and the look after it judge one that was), the grip straight from
+    it (_grip_from_hold) in place of
     the way back — its exit code where it ended the run, else (_MISSED) the
     arm back at the look pose, as after the way back."""
     from box_opening.tasks.press_demo import viz_hook
@@ -3721,7 +3723,9 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     held_z = float(seen["touch_xyz"][2]) if held.felt and seen.get("touch_xyz") else None
     if held_z is not None:
         ctx.held_xy = (float(seen["touch_xyz"][0]), float(seen["touch_xyz"][1]))  # where the button was held
-    if direct is not None and held_z is not None and seen.get("held_joints"):
+    # (a push that let the springs go pressed, but the pads were not held there: the box moved, they slid or
+    # went through, and the after-press look from the look pose judges the knob and where the box is)
+    if direct is not None and held_z is not None and seen.get("held_joints") and not held.let_go:
         got = direct(seen)
         return (None, held_z) if got == _MISSED else (got, None)
     code = _way_back(ctx, cfg, runner, way, seen.get("held_joints") or ctx.client.joints(), held)
