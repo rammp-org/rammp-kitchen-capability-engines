@@ -362,13 +362,19 @@ class Place:
         self.touch_nm = touch_nm
 
     @staticmethod
-    def hover_for(ctx, target_xyz):
+    def hover_for(ctx, target_xyz, top_z=None):
         """The carry pose above a set-down target: hover standoff plus a
         lid height, raised to the carry floor — the carried lid hangs a
         lid-height below the fingertips and the planner cannot see it, so
-        the carry must clear the container body even directly overhead."""
+        the carry must clear the container body even directly overhead.
+        `top_z`: the box's top where the arm measured it (reach_lid_off.
+        box_top_z: the lid's top as the fingers took it), the floor over it
+        where it stands higher than the cameras' top."""
         m = ctx.model
-        carry_floor = ctx.cpose.xyz[2] + m.dims[2] + m.lid_dims[2] + CARRY_CLEAR_M
+        top = ctx.cpose.xyz[2] + m.dims[2]
+        if top_z is not None:
+            top = max(top, float(top_z))
+        carry_floor = top + m.lid_dims[2] + CARRY_CLEAR_M
         z = max(target_xyz[2] + m.hover_standoff + m.lid_dims[2], tcp_z(carry_floor))
         return [target_xyz[0], target_xyz[1], z]
 

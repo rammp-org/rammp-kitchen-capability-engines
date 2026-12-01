@@ -3062,6 +3062,47 @@ def test_pads_that_go_sideways_under_the_push_stop_it_with_a_warning(ctx, monkey
     assert _let_go_verdict(result, note, pressed.settles[0][2]) >= dp.COMPLIANT_FELT_N
 
 
+@pytest.mark.parametrize("verdict", [None, "early"])
+def test_where_the_pads_met_the_button_is_kept_for_the_grip_whatever_the_push_did(ctx, monkeypatch, tmp_path, verdict):
+    """Flatbot 2026-11-30 17:56 (setdown_flown.RUN1130_*, on flatbot's URDF): the press's watch met the button with
+    the pads at 0.297, 50 mm over the cameras' top; the push slid and let the springs go, and the hold, the springs
+    at rest on the arm, felt nothing — so nothing was held, and the grip went by the cameras' top. The hold keeps
+    where the stroke's watch had the pads meet the button (seen["met_z"], its record's contact z) whatever the push
+    did after it; where the pads were held (touch_xyz) only for a hold that felt the button. A contact the watch
+    refused is kept for nothing (a refused press is never held: refuse_press comes first)."""
+    import setdown_flown as flown
+    from conftest import runner as make_runner
+
+    from box_opening.runtime import approach
+    from box_opening.runtime.kinematics import ArmChain, mat_to_quat_xyzw
+
+    chain = ArmChain(root="arm_mount", path=flatbot_urdf())
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    q = [float(v) for v in flown.RUN1130_Q_MET]
+    ctx.client.live = list(q)  # the hold reads the arm where the springs' reference is: nothing pushed
+    met = {"met": True, "cut": True, "cut_mm": 72.7, "past_mm": 0.0, "z": flown.RUN1130_MET_Z, "verdict": verdict}
+    met["above_top_mm"] = 49.8
+    contact = SimpleNamespace(held_ref=None, stop_z=None, record=lambda: dict(met))
+    stroke = SimpleNamespace(
+        k=918.7,
+        end_z=0.2247,
+        q_end=q,
+        legs=[],
+        q0=q,
+        pad0=dp._pads(chain, q),
+        quat=[float(v) for v in mat_to_quat_xyzw(np.asarray(chain.fk(q)[0], float))],
+        bent=False,
+        bend_m=0.0,
+        bend_why=None,
+    )
+    seen = {}
+    got = dp.compliant_hold(
+        ctx, load_press_demo(PINK), make_runner(ctx.client, tmp_path), stroke, 0.2476, seen, contact=contact
+    )
+    assert got.free and not got.felt and "touch_xyz" not in seen and seen["held_joints"] == q
+    assert seen.get("met_z") == (flown.RUN1130_MET_Z if verdict is None else None)
+
+
 def test_a_button_that_keeps_giving_is_pushed_push_steps_times_and_no_more(ctx, monkeypatch, tmp_path, gen3):
     """A button that resists 4 N along a travel longer than the steps' reach: (10 - 4) N / ~2800 N/m a
     step, PUSH_STEPS (8) steps go ~17 mm, short of it. The push stops there and says so: reported,

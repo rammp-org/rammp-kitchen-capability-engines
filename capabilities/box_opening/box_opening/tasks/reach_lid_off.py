@@ -155,6 +155,7 @@ import numpy as np
 from box_opening import LOGGER as log
 from box_opening.constants import (
     DRIFT_REPLAN_RAD,
+    FINGERS_PAST_MODEL_M,
     GRIPPER_CMD_CLOSED,
     GRIPPER_CMD_OPEN,
     PLANNER_LIMIT_MARGIN_RAD,
@@ -807,38 +808,64 @@ def touch_rise_m(model):
     return max(onto, 0.0) + GRIP_TOUCH_CLEAR_M
 
 
-def grip_lid_z(top_z, held_z=None):
+def grip_lid_z(top_z, held_z=None, met_z=None):
     """The lid's height the grip goes by: GRIP_LID_ABOVE_HELD_M above where
     the compliant hold held the pads on the button (`held_z`), the arm's own
-    touch; without a hold, the press's top (`top_z`, the higher of the
-    aim's and the scene camera's)."""
-    if held_z is None:
-        return float(top_z)
-    return float(held_z) + GRIP_LID_ABOVE_HELD_M
+    touch; without a hold, where the press's pads met the button (`met_z`,
+    met_top_z's), the arm's own touch too, whatever the push did after it;
+    without either, the press's top (`top_z`, the higher of the aim's and
+    the scene camera's)."""
+    if held_z is not None:
+        return float(held_z) + GRIP_LID_ABOVE_HELD_M
+    if met_z is not None:
+        return float(met_z)
+    return float(top_z)
 
 
-def setdown_poses(ctx, drop, held=None):
+# Where no hold was felt, the grip went by the cameras' top, however far from it the press's pads had met the
+# button. Flatbot 2026-11-30 17:56: the aim put the top at 0.248, the press's watch met the button with the
+# pads at 0.297 (+50 mm; every press since 2026-11-12 met its button 40-45 mm over the cameras' top), the push
+# slid 5 mm and let go, so nothing was held; the grip planned its way down to the closed pads 2 mm under 0.248
+# and its watch met the lid with them at 0.279, 34 mm over that end — the knob popped, the fingers closed on it,
+# and the owner saw them push the lid down too far. The press's contact is the arm's own measure of the top
+# whatever the push does after it; it stands in for the cameras' top in the cameras' own terms (met_top_z): the
+# watch measures the point the heights go by, and the pads meet a top FINGERS_PAST_MODEL_M further out, their
+# lowest corner under their middle where the hand leans — what the press's own band takes a top the cameras
+# measured to be met at (depth_press.watch_press), read back. That day: 0.297 - 0.020 = 0.277, the way down's
+# end 0.275, and the touch at 0.279 4 mm before it.
+def met_top_z(met_z, quat=None):
+    """The button's top where the press's pads met it, as the cameras measure a top: `met_z`, the height the
+    stroke's watch had the pads meet it at (depth_press.compliant_hold's seen["met_z"]: the point the heights go
+    by), less FINGERS_PAST_MODEL_M and, the hand at `quat` leaning, its pads' lowest corner under their middle
+    (fingers.pad_corner_below_m; None: straight down)."""
+    corner = 0.0 if quat is None else fingers.pad_corner_below_m(dp._lean_deg(quat))
+    return float(met_z) - FINGERS_PAST_MODEL_M - corner
+
+
+def setdown_poses(ctx, drop, held=None, q_grip=None):
     """(attitude, tool where the lid meets the table, the carry's hover)
     for the spot `drop`: the hand straight down, turned by the spot's yaw
     (press_demo.place_quat, the attitude lid_spots judged the room
     for); the lid hangs where the grip took it, GRIP_BELOW_LID_M under the
     pads' reference; the hover above it as Place.hover_for has it, high
-    enough for the lid to clear the box. A LeanSpot: the hand leaning
-    (_lean_setdown_poses), the lid as gripped by the hand at joints `held`."""
+    enough for the lid to clear the box — the box's top as the arm holds the
+    lid, the knob gripped at joints `q_grip` (box_top_z; None: the lift's).
+    A LeanSpot: the hand leaning (_lean_setdown_poses), the lid as gripped by
+    the hand at joints `held`."""
     from box_opening.tasks.press_demo import place_quat
 
     if float(getattr(drop, "lean_deg", 0.0) or 0.0) != 0.0:
-        return _lean_setdown_poses(ctx, drop, held)
+        return _lean_setdown_poses(ctx, drop, held, q_grip)
     quat = list(place_quat(ctx.model, drop))
     contact = [
         float(drop.xyz[0]),
         float(drop.xyz[1]),
         tcp_z(float(drop.xyz[2]) + float(ctx.model.lid_dims[2]) - GRIP_BELOW_LID_M),
     ]
-    return quat, contact, [float(v) for v in Place.hover_for(ctx, contact)]
+    return quat, contact, [float(v) for v in Place.hover_for(ctx, contact, box_top_z(ctx, q_grip))]
 
 
-def _lean_setdown_poses(ctx, drop, held):
+def _lean_setdown_poses(ctx, drop, held, q_grip=None):
     """setdown_poses for a LeanSpot: the hand leaning drop.lean_deg back
     toward the arm, facing the spot (reach_press.reach_quat). The lid as
     the grip took it, the hand at the joints `held` — where the carry
@@ -847,9 +874,10 @@ def _lean_setdown_poses(ctx, drop, held):
     reference (depth_press.DOWN_CONTACT_TOOL), held so in the hand: at the
     lean its bottom's centre over the spot, its lowest point on the table
     where the tool meets it; the hover over that as Place.hover_for has it,
-    its carry floor (the lid's underside CARRY_CLEAR_M over the box) taken
-    under the lid's lowest point. Straight down, held straight down, this
-    is setdown_poses' own."""
+    its carry floor (the lid's underside CARRY_CLEAR_M over the box's top
+    as the arm holds the lid, the knob gripped at joints `q_grip`:
+    box_top_z) taken under the lid's lowest point. Straight down, held
+    straight down, this is setdown_poses' own."""
     from box_opening.perception.d405 import quat_to_mat
     from box_opening.runtime import approach
 
@@ -868,7 +896,7 @@ def _lean_setdown_poses(ctx, drop, held):
     lid_r = 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1]))
     low = float(bottom[2]) - lid_r * math.sqrt(max(0.0, 1.0 - float(n[2]) ** 2))  # its lowest point, from the tool
     contact = [float(drop.xyz[0]) - float(bottom[0]), float(drop.xyz[1]) - float(bottom[1]), float(drop.xyz[2]) - low]
-    floor = float(ctx.cpose.xyz[2]) + float(m.dims[2]) + core.CARRY_CLEAR_M + GRIP_BELOW_LID_M - low
+    floor = box_top_z(ctx, q_grip) + core.CARRY_CLEAR_M + GRIP_BELOW_LID_M - low
     hover = [contact[0], contact[1], max(contact[2] + float(m.hover_standoff) + float(m.lid_dims[2]), floor)]
     return quat, contact, hover
 
@@ -934,22 +962,17 @@ def lid_low_over_box(ctx, pts, held, q_grip=None):
     took it, the hand then at joints `held`, hanging LID_HANG_M lower than the model's cap
     (_lid_along) — stands over the box's footprint (round every place the run has the box:
     box_centres) with its lowest point under the top the lid came off: the cameras' top of the
-    box, or the lid's top as the fingers took it where that stands higher (_gripped_lid_top: the knob
+    box, or the lid's top as the fingers took it where that stands higher (box_top_z: the knob
     held at joints `q_grip`; None, the lift's, ctx.lid_lifted — a carry planned ahead of the lift
     has none of this grip's there yet: CarrySearch). The
     hover of every spot holds the lid CARRY_CLEAR_M over that top (Place.hover_for, _lean_setdown_poses);
     this asks it of the way between two hovers, and of a hand that leans further than any flown
     (SETDOWN_LEAN_MAX_DEG's note: the canister stands open under it)."""
-    from box_opening.runtime import approach
     from box_opening.tasks.press_demo import container_half
 
     m = ctx.model
     over = container_half(m) + 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1]))
-    floor = float(ctx.cpose.xyz[2]) + float(m.dims[2])
-    if q_grip is None:
-        q_grip = getattr(getattr(ctx, "lid_lifted", None), "q_grip", None)
-    if q_grip is not None:
-        floor = max(floor, _gripped_lid_top(approach._chain(), q_grip))
+    floor = box_top_z(ctx, q_grip)
     centres = box_centres(ctx)
     xy, low = _lid_along(ctx, _path_states(pts), held)
     under = 0.0  # the most the lid passes under that top, anywhere over the box (not the first state that does)
@@ -1166,7 +1189,7 @@ class LaterWay:
         return hand_into_standing(self.ctx, self.tmap, pts, self.table_z)
 
 
-def drop_reachable(ctx, drop, q_start, seeds=(), held=None, stands=None):
+def drop_reachable(ctx, drop, q_start, seeds=(), held=None, stands=None, q_grip=None):
     """Why the hand does not set the lid down at `drop`, or None: no hand
     at the carry's hover at the set-down's attitude (straight down; for a
     LeanSpot leaning, the lid as gripped at `q_start`: setdown_poses) — the
@@ -1176,12 +1199,14 @@ def drop_reachable(ctx, drop, q_start, seeds=(), held=None, stands=None):
     where those are not `q_start` (a carry from one spot to the next starts
     with the hand as the set-down left it, not as the grip had it:
     SpotSearch.held). `stands(drop, line)`: what else the way down is asked
-    (LaterWay.descent: a leaning hand's body and what stands on the table)."""
+    (LaterWay.descent: a leaning hand's body and what stands on the table).
+    `q_grip`: the joints the knob is gripped at, where the lift is not on ctx
+    yet (the hover's carry floor: setdown_poses)."""
     from box_opening.runtime import approach
     from box_opening.runtime import kinematics as kin
 
     chain = approach._chain()
-    quat, contact, hover = setdown_poses(ctx, drop, held=q_start if held is None else held)
+    quat, contact, hover = setdown_poses(ctx, drop, held=q_start if held is None else held, q_grip=q_grip)
     q = chain.nearest_solution(list(q_start), hover, quat, seeds=tuple(seeds))
     if q is None:
         lean = float(getattr(drop, "lean_deg", 0.0) or 0.0)
@@ -2241,7 +2266,7 @@ class _Reach:
     — are taken as they are, their time saved (saved_s); every spot not
     among them is judged here (ik_s) and kept (`found`)."""
 
-    def __init__(self, known=None, held=None, stands=None):
+    def __init__(self, known=None, held=None, stands=None, q_grip=None):
         self.known = dict(known or {})
         self.found = {}
         self.ik_s = 0.0
@@ -2249,6 +2274,7 @@ class _Reach:
         self.reused = 0
         self.held = held  # the joints the lid hangs level at, where not the ones it judges from (drop_reachable)
         self.stands = stands  # what else a way down is asked (drop_reachable's: LaterWay.descent)
+        self.q_grip = q_grip  # the joints the knob is gripped at, ahead of the lift (drop_reachable's)
 
     def __call__(self, ctx, drop, q, seeds=()):
         key = _spot_key(drop)
@@ -2260,10 +2286,10 @@ class _Reach:
         if key in self.found:  # judged before from these joints (the same search, a later pass over the spot)
             return self.found[key][0]
         t = time.monotonic()
-        if self.stands is None:
+        if self.stands is None and self.q_grip is None:
             why = drop_reachable(ctx, drop, q, seeds, held=self.held)
         else:
-            why = drop_reachable(ctx, drop, q, seeds, held=self.held, stands=self.stands)
+            why = drop_reachable(ctx, drop, q, seeds, held=self.held, stands=self.stands, q_grip=self.q_grip)
         took = time.monotonic() - t
         self.ik_s += took
         self.found[key] = (why, took)
@@ -2770,6 +2796,34 @@ def _gripped_lid_top(chain, q_grip):
     return pads_z(chain, q_grip) + GRIP_BELOW_LID_M
 
 
+# The box's top a held lid is carried over, in the one frame the arm holds the lid in (box_top_z). What a carry
+# is ASKED was in it already: the canister under the lid (lid_low_over_box: the lid's top as the fingers took
+# it, where that stands higher than the cameras') and what stands under its way (LaterWay.over: on the table the
+# set-down goes by, setdown_table_z's, moved by the same touch, where that stands higher). What a carry is MADE
+# at went by the cameras' top all the same: the hover's carry floor (Place.hover_for), a leaning set-down's
+# (_lean_setdown_poses) and the clear's height over the box (reach_press.clear_targets), every one of them the
+# whole touch's difference too low over the box the checks then asked it of. Flatbot 2026-11-30 17:56: the aim's
+# top 0.248, the lid's top as gripped 0.287, the table moved 49 mm to 0.184. Every spot's hover held the lid's
+# lowest point 92 mm over that table, 11 mm under the top it came off, the planner's way to it sinking further
+# over the canister ("6-14 mm under the top it came off"); and the clear ended with the lid 117 mm over the
+# table, 19 mm over the canister's 98 mm on the map, inside the 20 mm a lid keeps over what stands ("46-52 mm
+# inside what it must keep"): no spot, the lid put back on the box. The heights a carry is made at go by this
+# top too; and where the cameras' stands higher (no grip yet, or the fingers took the lid lower than they put
+# it) by theirs, as before.
+def box_top_z(ctx, q_grip=None):
+    """The box's top the held lid is carried over: the cameras' (ctx.cpose's), or the lid's top as the fingers
+    took it where that stands higher (_gripped_lid_top: the knob held at joints `q_grip`; None, the lift's,
+    ctx.lid_lifted; neither, the cameras' alone)."""
+    from box_opening.runtime import approach
+
+    top = float(ctx.cpose.xyz[2]) + float(ctx.model.dims[2])
+    if q_grip is None:
+        q_grip = getattr(getattr(ctx, "lid_lifted", None), "q_grip", None)
+    if q_grip is not None:
+        top = max(top, _gripped_lid_top(approach._chain(), q_grip))
+    return top
+
+
 def _least_room(chain, q):
     """The least room any joint of joints `q` has to its URDF limit (rad);
     inf for a chain that names none."""
@@ -2820,7 +2874,7 @@ def _clear_after_lift(ctx, chain, q, quat, top_z=None):
     (None, 0, why)."""
     R, t = chain.fk(q)
     R = np.asarray(R, float)
-    pts, back, why = _first_clear(ctx, chain, q, quat, rp.clear_targets(ctx, R, t))
+    pts, back, why = _first_clear(ctx, chain, q, quat, rp.clear_targets(ctx, R, t, top_z))
     if pts is not None and _least_room(chain, pts[-1]) >= PLANNER_LIMIT_MARGIN_RAD:
         return pts, back, None
     low, low_back, low_why = _first_clear(ctx, chain, q, quat, lift_clear_targets(ctx, R, t, top_z))
@@ -3417,7 +3471,7 @@ def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, firs
     world = _full_world(ctx)
     q_from = [float(v) for v in q_from]
     held = q_from if held is None else [float(v) for v in held]
-    quat, contact, hover = setdown_poses(ctx, drop, held=held)
+    quat, contact, hover = setdown_poses(ctx, drop, held=held, q_grip=None if way is None else way.q_grip)
     asked = over_box or way is not None or _spot_lean(drop) > SETDOWN_LEAN_DEG
     later = way is not None and not first  # the walk first, and a leaning set-down's way down asked
 
@@ -3634,8 +3688,10 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     run's cameras: rp.fly_press_way_in), the free air to the sight, the
     sight and the stroke as two —, the hold on the button whose top is at `top_z`, and the
     way back to the look pose (_way_back) as one more. Returns (None,
-    where the hold held the pads when it felt the button, else None) at the
-    look pose, or (the exit code, None) where the run stopped: home from the
+    where the hold held the pads when it felt the button, else None, where
+    the stroke's watch had the pads meet the button as the cameras measure a
+    top — met_top_z, held or not —, else None) at the look pose, or (the
+    exit code, None, None) where the run stopped: home from the
     look pose where the way in did not start (from over the box, the clear
     first, where its free air flew in position and only the stroke did not
     start: rp.fly_way_in), the arm let go and held where
@@ -3677,7 +3733,7 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
         code = _way_back(
             ctx, cfg, runner, way, ctx.client.joints(), dp.DepthPress(free=True, why=refused, judged=False)
         )
-        return (code if code is not None else _stop_home(ctx, cfg, runner, refused)), None
+        return (code if code is not None else _stop_home(ctx, cfg, runner, refused)), None, None
     if not flown and not _started(last) and over_box:
         # Its free air flew in position and arrived, and the stroke's own execution did not start
         # (rp.fly_way_in): the hand stands turned down at the stroke's start, 35-60 mm over the lid, not at
@@ -3694,22 +3750,26 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
         if not rp._home_from_over_box(ctx, cfg, runner, dp.DepthPress(free=True, why=why, judged=False)):
             rp.let_go(ctx)
             log.info("[press_demo] STOP: the arm did not get home — it holds; home it with sheppy's home_arm")
-        return 1, None
+        return 1, None, None
     if not flown and not _started(last):
-        return _stop_home(
-            ctx,
-            cfg,
-            runner,
-            "the way in did not start (%s) — nothing was pressed%s"
-            % (last.detail or last.outcome, "" if press == 1 else " again"),
-        ), None
+        return (
+            _stop_home(
+                ctx,
+                cfg,
+                runner,
+                "the way in did not start (%s) — nothing was pressed%s"
+                % (last.detail or last.outcome, "" if press == 1 else " again"),
+            ),
+            None,
+            None,
+        )
     if not flown:
         log.info(
             "[press_demo] STOP: the way in stopped during %s (%s) — the arm holds"
             % (rp._phase_at(names, retimed.get("seg_start_fracs") or [0.0], last.progress), last.detail or last.outcome)
         )
         rp.let_go(ctx)
-        return 1, None
+        return 1, None, None
     runner.note("reach_slid_in", turned_down=way.down.walked, residual_nm=None)
     seen = {}
     held = dp.compliant_hold(ctx, cfg, runner, way.stroke, top_z, seen, contact=contact)
@@ -3717,7 +3777,7 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
         # the hold's push stopped part-way (dp.compliant_hold), its springs let go there: the run ends where
         # the arm holds, as where the way in stopped part-way — no rise, no grip, no second press
         log.info("[press_demo] STOP: %s" % held.why)
-        return 1, None
+        return 1, None, None
     if held.felt:
         _note_frames(ctx, stage="pressed", touch_xyz=list(seen["touch_xyz"]) if seen.get("touch_xyz") else None)
     held_z = float(seen["touch_xyz"][2]) if held.felt and seen.get("touch_xyz") else None
@@ -3725,11 +3785,12 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
         ctx.held_xy = (float(seen["touch_xyz"][0]), float(seen["touch_xyz"][1]))  # where the button was held
     # (a push that let the springs go pressed, but the pads were not held there: the box moved, they slid or
     # went through, and the after-press look from the look pose judges the knob and where the box is)
+    met_z = None if seen.get("met_z") is None else met_top_z(seen["met_z"], getattr(way.stroke, "quat", None))
     if direct is not None and held_z is not None and seen.get("held_joints") and not held.let_go:
         got = direct(seen)
-        return (None, held_z) if got == _MISSED else (got, None)
+        return (None, held_z, met_z) if got == _MISSED else (got, None, None)
     code = _way_back(ctx, cfg, runner, way, seen.get("held_joints") or ctx.client.joints(), held)
-    return (None, held_z) if code is None else (code, None)
+    return (None, held_z, met_z) if code is None else (code, None, None)
 
 
 def _way_back(ctx, cfg, runner, way, q, held):
@@ -4186,7 +4247,8 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
     or, where the look found the press slid the box (KnobLook.move_xy,
     follow_box), the confirmed reading itself, the sight's correction not
     carried across the follow, the box moved with it; the grip going by
-    the lid where the last hold held the pads (grip_lid_z). With
+    the lid where the last hold held the pads, else where the last press's
+    pads met the button (grip_lid_z). With
     GRIP_FROM_PRESS the first press's hold goes straight on to the grip
     (_grip_from_hold), the lid video recording from the press on; where
     that grip misses, back at the look pose, the look and all after it as
@@ -4203,6 +4265,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
     seen = button  # where the box was last seen from the look pose: the first aim, then each followed reading
     ctx.contact_pad = CONTACT_SHIFT_PAD_M  # the stroke meets the box by design: every world pads it from here
     held_z = None
+    met_z = None  # where the last press's pads met the button (met_top_z), for a grip with no hold to go by
     video = None
     room = room_ahead(ctx, eyes)  # the lid's spot judged on the scene camera's map while the press flies
 
@@ -4224,7 +4287,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 def direct(hold, way=way):
                     return _grip_from_hold(ctx, cfg, runner, eyes, way, hold, room)
 
-            code, z = _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=direct, eyes=eyes)
+            code, z, met = _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=direct, eyes=eyes)
             if code is not None:
                 return end(code)
             if way.sighted is not None:
@@ -4234,6 +4297,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 # from there, on one footing
                 at = (way.sighted[0], way.sighted[1], at[2])
             held_z = z if z is not None else held_z
+            met_z = met if met is not None else met_z
             knob = knob_look(node, ctx, runner, watcher, seen, yaw, lid_before, press)
             _note_frames(ctx, popped=bool(knob.popped) if knob.found else None)
             if knob.stop is not None:
@@ -4297,7 +4361,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 k=round(way.stroke.k, 1),
                 end_z=round(way.stroke.end_z, 4),
             )
-        lid_z = grip_lid_z(top_z, held_z)
+        lid_z = grip_lid_z(top_z, held_z, met_z)
         rose = ""
         if knob.lid_rose:
             # the knob up on a released lid (with it flush, knob_look
@@ -4318,7 +4382,14 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 tilt,
                 lid_z,
                 "the lid at %.3f (the press's top %.3f%s%s)"
-                % (lid_z, top_z, "" if held_z is None else ", the pads held at %.3f" % held_z, rose),
+                % (
+                    lid_z,
+                    top_z,
+                    ", the pads held at %.3f" % held_z
+                    if held_z is not None
+                    else ("" if met_z is None else ", where the pads' ends met the button, nothing held"),
+                    rose,
+                ),
                 yaw=yaw,
                 room=room,
                 seen=seen,
@@ -5420,7 +5491,7 @@ class CarrySearch:
         # the counter's edges this map shows, kept out of the carry and the set-down planned from it
         pd.keep_out_counter(ctx, tmap, table_z, "the lid's spot map", key="spot")
         rest = list(pd.rest_joints(self.cfg))
-        self._reach = _Reach()
+        self._reach = _Reach(q_grip=self.q_grip)
         spot_z, moved = setdown_table_z(ctx, table_z, scene_fix, self.q_grip)
         _say_setdown_table(spot_z, moved, table_z)
         self.ahead = CarryAhead(

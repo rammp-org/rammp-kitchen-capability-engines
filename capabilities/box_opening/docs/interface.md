@@ -79,11 +79,14 @@ beside the container, and goes home. It has one action, `open_box`:
    not end with the button held (the arm cannot fly or start it, the pads
    slide more than 4 mm sideways, the button still gives, or still comes
    back up, after eight pushes, or goes past its travel) lets the springs
-   go, and the press counts as not felt: the grip then has no height from
-   the press and goes by the cameras' top, its watched way down meeting the
-   lid where it is (with `reach_lid_off.GRIP_TOUCH` off there is no such
-   net: the grip's way down is planned to the cameras' top, which has stood
-   40-45 mm under where the pads met the button). Not flown: the press as
+   go, and the press counts as not felt: the grip then has no hold to go by
+   and goes by where the stroke's watch had the pads meet the button, as the
+   cameras measure a top (`reach_lid_off.met_top_z`: 20 mm under it, the
+   fingers reaching past the arm's model of them), the cameras' top only
+   where the watch met nothing; its watched way down meets the lid where it
+   is (with `reach_lid_off.GRIP_TOUCH` off there is no such net: the grip's
+   way down is planned to that height; 2026-11-30 17:56, by the cameras'
+   top, the touch came 34 mm over the way down's end). Not flown: the press as
    flown to 2026-11-20, the stroke ending the button's travel past the
    contact, is one switch away (`depth_press.PRESS_BY_FORCE`; not
    `press_contact.PRESS_FROM_CONTACT`, which also turns off the grip's and
