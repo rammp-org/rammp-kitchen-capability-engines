@@ -215,3 +215,23 @@ def test_on_flatbot_the_hover_stands_the_lens_over_the_lid_and_its_way_is_quicke
             _flown_s(today_in[:-1]),
         )
     )
+
+
+def test_a_stroke_whose_hand_leans_so_far_that_the_grip_shifts_is_left_to_the_look_pose(ctx, monkeypatch, pink):
+    """Review of 2026-12-01 (S3): a hand leaning more than ~10 deg grips with the knob under its pads' low half, a
+    shift out from the arm (grip_shift_m) that the look pose's grip and the grip straight from the press make. From
+    the hover the grip would come down the stroke's own line, the pads meeting the knob's side 4.6-5.5 mm higher at
+    25-30 deg: no hover is planned for such a stroke, and the look pose grips it. Straight down nothing shifts."""
+    ctx.model = pink
+    xy = (0.66, -0.2)
+    monkeypatch.setattr(dp, "lens_in_hand", lambda ctx_, grab, still_since_ns=None: (list(LENS_1755), R_HAND_CAM_1755))
+    monkeypatch.setattr(rp, "_rise_legs", lambda ctx_, stroke, q, world: ([], True, None))
+    grab = SimpleNamespace(k=K_1755, color=np.zeros((400, 640, 3), np.uint8), dist=None)
+    for lean in (15, 25, 30):
+        quat = rp.reach_quat(pink, xy, lean)
+        way = SimpleNamespace(stroke=SimpleNamespace(quat=quat), down=SimpleNamespace(short_deg=float(lean)), plan=None)
+        hover, why = rlo.plan_hover(ctx, None, way, [0.0] * 7, (*xy, 0.30), 0.30, 0.30, grab)
+        assert hover is None and rlo.grip_shift_m(quat) > 0.0
+        assert why.startswith("the hand leans %d deg, and its grip comes down " % lean), why
+        assert why.endswith("further out from the arm: the look pose's grip makes that shift")
+    assert rlo.grip_shift_m(rp.reach_quat(pink, xy, 0)) == 0.0

@@ -1643,6 +1643,122 @@ def test_a_grip_from_over_the_lid_on_air_backs_out_up_over_the_lid_and_is_aimed_
     assert "RE-AIMED from over the lid" in out and "LID GRIPPED" in out
 
 
+def test_a_grip_from_over_the_lid_that_fails_backs_out_to_the_hover_and_goes_home_through_the_clear(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """Review of 2026-12-01 (M1): a grip from the hover that fails — the fingers stopped wide, on something larger
+    than the knob: not a miss a re-aim mends — backs out the way it came down, and that way ends at the hover, over
+    the box. Home from there goes as every stop over the box does (reach_press._home_from_over_box: up and back
+    clear of the box's padded volume first, then home planned there), never by a home planned at the hover: none is
+    planned while the back-out flies, and none is kept for the stop."""
+    real_over, real_back, real_legs = rp._home_from_over_box, rlo._back_to_look, rp._home_legs
+    order, over = [], []
+
+    def from_over_box(ctx_, cfg_, runner_, result):
+        over.append(([float(v) for v in ctx_.client.joints()], result.why, ctx_.home_ahead))
+        return real_over(ctx_, cfg_, runner_, result)
+
+    def back_to_look(*a, **k):
+        got = real_back(*a, **k)
+        order.append(("back", a[7] if len(a) > 7 else k.get("at_hover", False)))
+        return got
+
+    def home_legs(ctx_, cfg_, start=None):
+        order.append(("home planned", "ahead" if start is not None else "where the arm stands"))
+        return real_legs(ctx_, cfg_, start=start)
+
+    monkeypatch.setattr(rp, "_home_from_over_box", from_over_box)
+    monkeypatch.setattr(rlo, "_back_to_look", back_to_look)
+    monkeypatch.setattr(rp, "_home_legs", home_legs)
+    aims = [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)]
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, knuckle=0.2, hover=True)
+    assert code == 1
+    i = rec.events.index("grip:up")
+    assert rec.events[: i + 2] == [
+        "reach:look",
+        "aim:reach-aim",
+        *WAY_IN,
+        "hold",
+        *HOVER_UP,
+        "aim:reach-hover",
+        *HOVER_GRIP,
+        *LIFTED,
+        "grip:open",
+        "grip:up",
+        "reach:slide-out",
+    ]
+    assert rec.events[i + 2 :] in (["home"], ["depth:clear", "home"])  # the clear, where the hand is not high already
+    assert "aim:reach-regrip" not in rec.events
+    # the back-out ended at the hover, and home went from there through the clear, with no home in hand
+    hover_end = [float(v) for v in rec.legs["hover:up"].traj.points[-1].positions]
+    ((q, why, ahead),) = over
+    assert q == pytest.approx(hover_end) and ahead is None and why.startswith("the grip failed (")
+    back = order.index(("back", True))
+    assert ("home planned", "ahead") not in order[back:]  # nothing planned at the hover while the back-out flew
+    assert ("home planned", "where the arm stands") in order[back:]
+    out = capsys.readouterr().out
+    assert "GRIP FAILED" in out and "STOP: the grip failed (" in out and "— returning home" in out
+
+
+class _HighChain(_Chain):
+    """_Chain with the hand 30 mm higher wherever it stands: the stroke's start as 17:55's sight stood it (80 mm over
+    the top), high enough for the grip's way down onto a lid met 49 mm over the cameras' top (the fake's own hand
+    stands too low for more than 40)."""
+
+    def fk(self, q):
+        R, t = super().fk(q)
+        return R, np.asarray(t, float) + np.array([0.0, 0.0, 0.03])
+
+
+@pytest.mark.parametrize("hover", [True, None], ids=["from over the lid", "no hover planned"])
+def test_1755s_press_that_let_go_is_read_from_over_the_lid_and_gripped_down_to_where_its_pads_met_the_button(
+    ctx, monkeypatch, tmp_path, capsys, hover
+):
+    """Review of 2026-12-01 (S4), the merged code's default for 17:55's case: the cameras' top at 0.2476, the press's
+    watch met the button with the pads at 0.297 (+49.4 mm), the push slid and let go — nothing held, so no grip
+    straight from the press (GRIP_FROM_PRESS on, as on the robot). Up over the lid (HOVER_CHECK), the knob read up
+    there, and the grip comes down from there to where the pads met the button (grip_lid_z's met top: met_top_z,
+    0.277 that day; here the same 49.4 mm over the fake's top), not to the cameras' top. With no hover planned, the
+    look pose's grip goes to the same lid."""
+
+    def let_go(*_a):
+        return dp.DepthPress(
+            free=True, contact=True, felt=False, judged=False, press_n=2.0, let_go="the pads went 5.2 mm sideways"
+        )
+
+    met = BUTTON[2] + (0.297 - 0.2476)
+    code, rec, _chain, rows = _full_flow(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        [(BUTTON, 0.4), (UP, 9.0)],
+        before_hold=let_go,
+        met=met,
+        hover=hover,
+        from_press=True,
+        chain=_HighChain(),
+    )
+    assert code == 0
+    lid = rlo.met_top_z(met, trp.DOWN_QUAT)
+    assert lid == pytest.approx(met - FINGERS_PAST_MODEL_M) and lid > BUTTON[2] + 0.025
+    (grip,) = (r for r in rows if r["leg"] == "reach_grip")
+    assert grip["lid_z"] == pytest.approx(lid) and grip["pads_z"] == pytest.approx(lid - rlo.GRIP_BELOW_LID_M)
+    i = rec.events.index("hold")
+    if hover:
+        assert rec.events[i + 1 : i + 8] == [*HOVER_UP, "aim:reach-hover", *HOVER_GRIP]
+        assert "reach:slide-out" not in rec.events and "aim:reach-after" not in rec.events
+        (h,) = (r for r in rows if r["leg"] == "hover")
+        assert (h["planned"], h["grip"], grip["from_hover"]) == (True, True, True)
+        assert "the pads met it at %.3f" % lid in grip["how"]
+    else:
+        assert rec.events[i + 1 : i + 5] == [*BACK, "aim:reach-after"]
+        (h,) = (r for r in rows if r["leg"] == "hover")
+        assert h["planned"] is False and "from_hover" not in grip
+    assert not [r for r in rows if r["leg"] == "grip_open"]  # no grip straight from the press: nothing held
+    out = capsys.readouterr().out
+    assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
+
+
 def test_a_grip_on_air_twice_backs_out_and_goes_home_after_one_retry_only(ctx, monkeypatch, tmp_path, capsys):
     """The second close reads air as well: the hand backs out to the look
     pose once more, the fingers shut, and goes home from there, exit 1 —

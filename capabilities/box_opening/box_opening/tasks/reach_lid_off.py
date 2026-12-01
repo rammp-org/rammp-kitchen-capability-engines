@@ -2682,7 +2682,10 @@ def plan_hover(ctx, cfg, way, q_held, button, top_z, lid_z, grab):
     the arm, the first whose line the runner flies (depth_press.line_refusal) and from whose end the button shows whole
     in the picture (reach_press._sight_in_view, the sight's own check). No line is re-planned round the chair: one
     the body model refuses is no hover. The grip's way down from there: that line back, then grip_descent from the
-    rise's end onto the lid at `lid_z`, each of its lines one the runner flies."""
+    rise's end onto the lid at `lid_z`, each of its lines one the runner flies. None for a stroke whose hand leans
+    so far that a grip comes down shifted out from the arm (grip_shift_m): the look pose's grip makes that shift
+    (solve_grip_way), and from the stroke's line the pads would meet the knob's side 4.6-5.5 mm higher at 25-30
+    deg (the review of 2026-12-01, S3)."""
     from box_opening.runtime import approach
 
     k, color = getattr(grab, "k", None), getattr(grab, "color", None)
@@ -2699,9 +2702,15 @@ def plan_hover(ctx, cfg, way, q_held, button, top_z, lid_z, grab):
         return None, "no way up off the button (%s)" % why
     if not on_stroke:
         return None, "the way up off the button is not back up the stroke"
+    quat = [float(v) for v in way.stroke.quat]
+    shift = grip_shift_m(quat)
+    if shift > 0.0:
+        return None, "the hand leans %.0f deg, and its grip comes down %.0f mm further out from the arm: the look " % (
+            dp._lean_deg(quat),
+            1000 * shift,
+        ) + "pose's grip makes that shift"
     chain = approach._chain()
     q0 = [float(v) for v in (up[-1].goal_joints if up else q_held)]
-    quat = [float(v) for v in way.stroke.quat]
     grip, why = grip_descent(chain, cfg, q0, quat, lid_z)
     if grip is None:
         return None, "the grip's way down from the stroke's start (%s)" % why
@@ -2886,8 +2895,8 @@ def _hover_back(ctx, cfg, runner, way, hover):
     """From the hover back to the look pose the press's way in left (_look_joints): 'hover:down' (hover:up flown
     back, to the stroke's start), then the way down backwards (_down_backwards) — ONE execution where they meet, home
     planned from the look pose while it flies (ctx.home_ahead, for a stop there), as the way back's (_way_back).
-    None there; else the exit code: the arm let go and held where it stopped part-way; home from the hover where
-    nothing moved, from over the box where hover:down flew and what follows did not start."""
+    None there; else the exit code: the arm let go and held where it stopped part-way; where nothing moved, or
+    hover:down flew and what follows did not start, home from over the box (_home_from_hover)."""
     world = _full_world(ctx)
     back = [dp.compliant_line(ctx, "hover:down", hover.line[::-1], hover.quat, rp.free_line_speed(ctx), world)]
     back += _down_backwards(ctx, way, world)
@@ -2911,11 +2920,22 @@ def _hover_back(ctx, cfg, runner, way, hover):
     why = "the way back to the look pose from over the lid did not start (%s) — the knob is not judged" % (
         last.detail or last.outcome
     )
-    if len(res) == 1:
-        return _stop_home(ctx, cfg, runner, why)
-    log.info("[press_demo] STOP: %s — home from over the box" % why)
-    if not rp._home_from_over_box(ctx, cfg, runner, dp.DepthPress(free=True)):
+    return _home_from_hover(ctx, cfg, runner, why)
+
+
+def _home_from_hover(ctx, cfg, runner, why):
+    """STOP where the hand stands at the hover, or where a back-out from the grip from there ended (it ends there:
+    _back_to_look's `at_hover`): over the box or beside it, the fingers ~0.15 m over the lid, where every look-pose
+    stop stands 0.15 m back behind the box. Home goes as every stop over the box does (reach_press
+    ._home_from_over_box: up and back clear of the box's padded volume where the hand is not that high already, then
+    home planned there; its refusal backs off), never by a home planned at the hover: none is kept in
+    ctx.home_ahead, and the planner's world does not hold the box, nor does home's own check. An arm that does not
+    get home says so last, as after a stroke that did not start (_press_and_back). Returns 1."""
+    ctx.home_ahead = None
+    runner.wait_still("the clear, from over the lid")
+    if not rp._home_from_over_box(ctx, cfg, runner, dp.DepthPress(free=True, why=why, judged=False)):
         rp.let_go(ctx)
+        log.info("[press_demo] STOP: the arm did not get home — it holds; home it with sheppy's home_arm")
     return 1
 
 
@@ -4846,14 +4866,19 @@ def _video_spot(ctx, eyes, drop):
         return
 
 
-def _back_out(ctx, cfg, runner, way, why, opened=True, live=False):
+def _back_out(ctx, cfg, runner, way, why, opened=True, live=False, at_hover=False):
     """From the knob, the fingers on nothing they keep: back to the look
-    pose (_back_to_look, `live` as there), then home. Returns 1."""
-    code = _back_to_look(ctx, cfg, runner, way, why, opened, live)
-    return code if code is not None else _stop_home(ctx, cfg, runner, why)
+    pose (_back_to_look, `live` as there), then home. `at_hover`: `way` is
+    a hover's (take_lid_off's `hover`), so the back-out ends at the hover,
+    over the box, and home goes from there as every stop over the box does
+    (_home_from_hover). Returns 1."""
+    code = _back_to_look(ctx, cfg, runner, way, why, opened, live, at_hover)
+    if code is not None:
+        return code
+    return _home_from_hover(ctx, cfg, runner, why) if at_hover else _stop_home(ctx, cfg, runner, why)
 
 
-def _back_to_look(ctx, cfg, runner, way, why, opened=True, live=False):
+def _back_to_look(ctx, cfg, runner, way, why, opened=True, live=False, at_hover=False):
     """From the knob, the fingers on nothing they keep: open (`opened`
     False: left as they are: open already, or shut on nothing, a close that
     reached its target: _close_reached), the grip's way down backwards to the look
@@ -4862,7 +4887,10 @@ def _back_to_look(ctx, cfg, runner, way, why, opened=True, live=False):
     planned from there while it flies (ctx.home_ahead, for a stop there:
     _stop_home). Returns None at the look pose, or 1 where the run stops,
     the arm let go: the fingers did not open, or the way back out did not
-    fly or was not found. `why` says what the STOP line says first."""
+    fly or was not found. `why` says what the STOP line says first.
+    `at_hover`: `way` is a hover's, whose way down backwards ends at the
+    hover, over the box: no home is planned there while it flies, and none
+    is kept (a stop there goes home by _home_from_hover)."""
     world = _full_world(ctx)
     if opened:
         res = runner.run(
@@ -4881,8 +4909,10 @@ def _back_to_look(ctx, cfg, runner, way, why, opened=True, live=False):
         return 1
     log.info("[press_demo] backing out the way the hand came down: %s" % ", ".join(lg.name for lg in back))
     # home from where the back-out ends, planned as it flies, as the way
-    # back's (_press_and_back): 2026-10-28 16:24:21 stood 0.21 s there for it
-    res = runner.run(back, execute=True, lookahead=lambda end: rp._home_legs(ctx, cfg, start=end))
+    # back's (_press_and_back): 2026-10-28 16:24:21 stood 0.21 s there for it.
+    # Not at the hover: a stop there clears the box first (_home_from_hover)
+    home = None if at_hover else (lambda end: rp._home_legs(ctx, cfg, start=end))
+    res = runner.run(back, execute=True, lookahead=home)
     if not all(r.ok for r in res):
         log.info(
             "[press_demo] STOP: %s, and the way back out %s (%s) — the arm holds"
@@ -4890,7 +4920,7 @@ def _back_to_look(ctx, cfg, runner, way, why, opened=True, live=False):
         )
         rp.let_go(ctx)
         return 1
-    ctx.home_ahead = runner.lookahead_result
+    ctx.home_ahead = None if at_hover else runner.lookahead_result
     return None
 
 
@@ -5131,7 +5161,9 @@ class _GripShot:
         )
 
 
-def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=None, live=False, where=None):
+def _regrip(
+    ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=None, live=False, where=None, at_hover=False
+):
     """After a first close on air (`detail`, what it read) at `button`: the fingers
     open and the hand backs out the grip's way down to the look pose
     (_back_to_look, `live` as there, home planned while it flies), and from there the wrist
@@ -5153,12 +5185,13 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
     from `seen` (the one judged), whether the box was followed, and what
     follows. `where`: where the back-out ends and the re-aim is from, as
     the run says it (None: the look pose; a grip from over the lid backs out
-    there: take_lid_off's `hover`)."""
+    there: take_lid_off's `hover`); `at_hover`: that is the hover, over the
+    box, and a stop there goes home by _home_from_hover."""
     where = where or "the look pose"
     seen = button if seen is None else seen
     # a slip at the lift's top says so (its detail does); a close on air, that it closed on air
     missed = detail if detail.startswith(SLIPPED_ON_LIFT) else "the grip closed on air (%s)" % detail
-    code = _back_to_look(ctx, cfg, runner, way, missed, opened, live)
+    code = _back_to_look(ctx, cfg, runner, way, missed, opened, live, at_hover)
     if code is not None:
         runner.note("reach_regrip", found=None, outcome="the back-out did not fly")
         return None, code
@@ -5188,7 +5221,7 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
         outcome="home" if moved else "grip again",
     )
     if moved:
-        return None, _stop_home(
+        return None, (_home_from_hover if at_hover else _stop_home)(
             ctx,
             cfg,
             runner,
@@ -5215,7 +5248,20 @@ def _regrip(ctx, cfg, runner, eyes, way, button, yaw, detail, opened=True, seen=
 
 
 def take_lid_off(
-    ctx, cfg, runner, eyes, button, tilt, lid_z, how, yaw=None, attempt=1, room=None, seen=None, hover=None
+    ctx,
+    cfg,
+    runner,
+    eyes,
+    button,
+    tilt,
+    lid_z,
+    how,
+    yaw=None,
+    attempt=1,
+    room=None,
+    seen=None,
+    hover=None,
+    at_hover=False,
 ):
     """From the look pose, the knob up: the lid off, set down, home. The
     grip's way down (solve_grip_way, from where the arm stands), the
@@ -5244,8 +5290,10 @@ def take_lid_off(
     the grip's way down is the hover's own (Hover.grip: 'hover:down' back to
     the stroke's start, then the grip's stroke), not one solved from the look
     pose, and a back-out ends at the hover, the re-aim from there judged
-    against `seen`, the hover's reading. Returns the exit code: 0
-    with the lid set down and the arm home."""
+    against `seen`, the hover's reading. A stop with the arm at the hover
+    (`hover`, or `at_hover`: a second grip solved from there after a back-out
+    to it) goes home as every stop over the box does (_home_from_hover).
+    Returns the exit code: 0 with the lid set down and the arm home."""
     from box_opening.runtime import approach
     from box_opening.tasks.press_demo import viz_hook
 
@@ -5255,9 +5303,10 @@ def take_lid_off(
         way, why = solve_grip_way(ctx, cfg, button, tilt, ctx.client.joints(), lid_z)
     else:
         way, why = hover.grip, None
+    over = hover is not None or at_hover  # the arm stands at the hover, over the box
     if way is None:
         runner.note("reach_grip_refused", attempt=attempt, why=why)
-        return _stop_home(
+        return (_home_from_hover if over else _stop_home)(
             ctx,
             cfg,
             runner,
@@ -5319,7 +5368,7 @@ def take_lid_off(
     last = res[-1]
     if not all(r.ok for r in res):
         if not _started(last):
-            return _stop_home(
+            return (_home_from_hover if over else _stop_home)(
                 ctx,
                 cfg,
                 runner,
@@ -5348,6 +5397,7 @@ def take_lid_off(
                     % (last.detail or last.outcome),
                     opened=False,
                     live=True,
+                    at_hover=hover is not None,
                 )
             log.info(
                 "[press_demo] STOP: the way down to the knob stopped during grip:down (%s) — the arm holds"
@@ -5371,7 +5421,7 @@ def take_lid_off(
         return met or max(abs(ang_diff(a, b)) for a, b in zip(q, q_end, strict=False)) > DRIFT_REPLAN_RAD
 
     def back_out(why, opened=True):
-        return _back_out(ctx, cfg, runner, way, why, opened=opened, live=live())
+        return _back_out(ctx, cfg, runner, way, why, opened=opened, live=live(), at_hover=hover is not None)
 
     def miss(detail, air, empty=False, lifted=False):
         # lifted: the lid slipped out on the lift (_lift_top), the hand at its top: the way back is solved
@@ -5417,6 +5467,7 @@ def take_lid_off(
                 seen=seen,
                 live=here,
                 where="over the lid" if hover is not None else None,
+                at_hover=hover is not None,
             )
             if regrip is None:
                 return code
@@ -5439,6 +5490,7 @@ def take_lid_off(
                 yaw=yaw,
                 attempt=attempt + 1,
                 room=room,
+                at_hover=hover is not None,
             )
         log.info(
             "[press_demo] GRIP FAILED%s — %s%s"
@@ -5459,6 +5511,7 @@ def take_lid_off(
             % (" twice, the second time %.0f mm lower" % (1000 * GRIP_RETRY_LOWER_M) if attempt > 1 else "", detail),
             opened=not empty,
             live=here,
+            at_hover=hover is not None,
         )
 
     return _close_and_carry(ctx, cfg, runner, eyes, ahead, way.stroke.quat, attempt, room, back_out, miss)

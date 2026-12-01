@@ -1499,7 +1499,13 @@ lid)`, or a note and on to the look pose) and in the run log's `hover` row
 (planned or why not, where the lens stood, what it read, whether the grip
 went from there). The frame it read is saved as the aim's are
 (`wrist-reach-hover-*`). A grip from there that closes on air backs out to
-the hover and re-aims from there. The switch is
+the hover and re-aims from there. Any stop with the hand at the hover (a grip
+from there that failed and backed out to it, a box the re-aim finds moved, a
+way down that did not start) goes home as every stop over the box does: up
+and back clear of the box first, then home planned there, never a home
+planned at the hover. A press whose hand leans more than about 10 degrees is
+gripped from the look pose, whose way down shifts the pads out for the lean.
+The switch is
 `reach_lid_off.HOVER_CHECK`; off, the way back to the look pose as before.
 Not flown.
 
