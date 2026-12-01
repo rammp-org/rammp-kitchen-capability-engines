@@ -777,6 +777,9 @@ def test_a_full_run_with_the_sight_flies_its_way_back_and_its_second_press(ctx, 
     monkeypatch.setattr(rlo, "take_lid_off", take_lid_off)
     monkeypatch.setattr(rlo, "room_ahead", lambda ctx_, eyes_: None)
     monkeypatch.setattr(rlo, "_fingers_shut", lambda ctx_, cfg_, runner_: None)
+    # the way back to the look pose after each press, as this run flew before the look from over the lid
+    # (HOVER_CHECK; that run: test_a_full_run_with_the_sight_reads_the_knob_from_over_the_lid_and_grips_from_there)
+    monkeypatch.setattr(rlo, "HOVER_CHECK", False)
     monkeypatch.setattr(rp, "_home_legs", lambda ctx_, cfg_, start=None: [])
     monkeypatch.setattr(dp, "refuse_press", lambda *a, **k: None)
     monkeypatch.setattr(dp, "compliant_hold", hold)
@@ -798,6 +801,69 @@ def test_a_full_run_with_the_sight_flies_its_way_back_and_its_second_press(ctx, 
     assert way.sighted is not None and math.hypot(way.sighted[0] - true[0], way.sighted[1] - true[1]) < 0.002
     assert len(took) == 1 and math.hypot(took[0][0] - true[0], took[0][1] - true[1]) < 0.002
     assert took[0][2] == button[2]
+
+
+def test_a_full_run_with_the_sight_reads_the_knob_from_over_the_lid_and_grips_from_there(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The same run with the look from over the lid (reach_lid_off.HOVER_CHECK) and the runner's own gates on every
+    execution: the first press sighted and followed, its hold not felt; the rise up the stroke goes on up over the
+    lid as ONE execution, the wrist lens HOVER_LENS_ABOVE_M over the button's top, and the wrist's aim there reads
+    the knob up: the lid comes off from there (take_lid_off handed the hover), by the sighted button. No way back
+    to the look pose, no look from there, nothing stops."""
+    import json
+
+    from box_opening.runtime.runner import Runner
+    from box_opening.tasks import reach_lid_off as rlo
+
+    button = NEAR
+    chain, cfg, way, legs = _way(ctx, monkeypatch, button)
+    true = (button[0] + 0.012, button[1] - 0.004)
+    eyes = _eyes(ctx, monkeypatch, chain, true, button[2])
+    aimed, took = [], []
+
+    def aim(node, watcher, yaw, lid_z, prior_xy, runner_, tag, min_hits=None, **kw):
+        aimed.append((tag, [float(v) for v in ctx.client.joints()]))
+        point = (true[0], true[1], button[2] + 0.009)  # the knob 9 mm proud where the sight saw the button
+        return (point, yaw), "2/2 frames", 9.0, point
+
+    def take_lid_off(ctx_, cfg_, runner_, eyes_, at, tilt, lid_z, how, **k):
+        took.append((tuple(at), k.get("hover"), [float(v) for v in ctx_.client.joints()], lid_z))
+        return 0
+
+    def no_look(*a, **k):
+        raise AssertionError("the knob looked at from the look pose")
+
+    def hold(ctx_, cfg_, runner_, stroke, top_z, seen, contact=None):
+        return dp.DepthPress(free=True, contact=False, felt=False, judged=False)  # nothing felt: no grip from it
+
+    monkeypatch.setattr(rlo, "HOVER_CHECK", True)
+    monkeypatch.setattr(rp, "_aim", aim)
+    monkeypatch.setattr(rlo, "knob_look", no_look)
+    monkeypatch.setattr(rlo, "take_lid_off", take_lid_off)
+    monkeypatch.setattr(rlo, "room_ahead", lambda ctx_, eyes_: None)
+    monkeypatch.setattr(rp, "_home_legs", lambda ctx_, cfg_, start=None: [])
+    monkeypatch.setattr(dp, "refuse_press", lambda *a, **k: None)
+    monkeypatch.setattr(dp, "compliant_hold", hold)
+    runner = Runner(ctx.client, log_dir=tmp_path)
+    code = rlo.run_full(ctx, cfg, runner, eyes, way, legs, button, 0.0, None)
+    out = capsys.readouterr().out
+    assert code == 0, out[-3000:]
+    assert "STOP" not in out and "back to the look pose" not in out
+    rows = [json.loads(line) for f in sorted(tmp_path.glob("**/*.jsonl")) for line in open(f)]
+    (hover,) = (r for r in rows if r.get("leg") == "hover")
+    assert (hover["planned"], hover["flown"], hover["found"], hover["grip"]) == (True, True, True, True), hover
+    assert hover["lens_above_mm"] == pytest.approx(1000 * rlo.HOVER_LENS_ABOVE_M, abs=1.0)
+    (flight,) = (r for r in rows if r.get("leg") == "hover_flight")
+    assert flight["legs"] == ["depth:rise", "hover:up"] and flight["outcome"] == "arrived"
+    ((tag, q_aim),) = aimed
+    ((at, hovered, q_took, lid_z),) = took
+    assert tag == "reach-hover" and hovered is not None
+    assert q_aim == pytest.approx(hovered.line[-1], abs=1e-6) and q_took == pytest.approx(q_aim, abs=1e-9)
+    R, t = (np.asarray(v, float) for v in chain.fk(q_aim))
+    assert (t + R @ np.asarray(LENS))[2] - button[2] == pytest.approx(rlo.HOVER_LENS_ABOVE_M, abs=0.001)
+    assert math.hypot(at[0] - true[0], at[1] - true[1]) < 0.002 and at[2] == button[2] == lid_z
+    assert hovered.grip.stroke.q0 == pytest.approx(way.stroke.q0)  # down again onto the sighted stroke's line
 
 
 def test_a_part_whose_stroke_the_arm_does_not_fly_is_not_taken(ctx, monkeypatch):

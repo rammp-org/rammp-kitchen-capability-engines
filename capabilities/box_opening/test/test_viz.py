@@ -1379,3 +1379,23 @@ def test_the_full_run_hands_over_each_press_the_grip_and_the_lid_spot_as_reach_l
     lid = shown["lid spot"].pose.position
     assert (lid.x, lid.y) == pytest.approx(ctx.lid_drop.xyz[:2])
     assert shown["lid spot: label"].text.startswith("LID SPOT (clear): ")
+
+
+def test_the_knob_look_from_over_the_lid_is_marked_and_captioned_as_the_look_after_a_press():
+    """The look from over the lid after a press (reach_lid_off._hover_check, its aim "reach-hover") is given the
+    button the press was aimed at, its top the press's, as the look after a press from the look pose is: its frame's
+    markers say so; and its verdict line (HOVER AFTER PRESS) captions the wrist's image, as AFTER PRESS does."""
+    assert (
+        viz.PRIOR_WORDS["reach-hover"]
+        == viz.PRIOR_WORDS["reach-after"]
+        == (
+            "where the press was aimed",
+            "the press's top",
+        )
+    )
+    phase, text = viz.said(
+        "[press_demo] HOVER AFTER PRESS 1: knob UP 9.3 mm — the box is open, seen from over the lid; the button 4 mm "
+        "from where the box was last seen — the grip comes down from here"
+    )
+    assert phase == "HOVER AFTER PRESS" and phase in viz.CAPTION_PHASE["wrist"]
+    assert text.startswith("HOVER AFTER PRESS 1: knob UP 9.3 mm")
