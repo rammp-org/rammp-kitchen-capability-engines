@@ -594,6 +594,10 @@ MOCK_APPROACH_PHASES = 6  # the mock's line-up: its box comes into reach over th
 # flatbot's 2026-10-30 13:28 run set it down here, beside the box
 MOCK_LID_XYZ = [0.597, -0.071, 0.209]
 VIDEO_LINE = re.compile(r"\] VIDEO: .*: (\S+)$")
+# ... and the process its MP4 is written by once the run has ended (camera_video.write_apart): the run hands
+# it the pictures and ends, its result not held back by the writing (2026-11-30 17:56: 5.9 s, then a Cancel)
+VIDEO_WRITER = re.compile(r"\] VIDEO: .*\bprocess (\d+)\b")
+WRITER_POLL_S = 1.0  # how often a run's video writer left behind is looked at until it has ended (reap_writer)
 # a line the run's own rclpy logger wrote: "[ERROR] [1793385477.635189323] [box_opening_run]: ..."
 ROS_LINE = re.compile(r"^\[(DEBUG|INFO|WARN|ERROR|FATAL)\] \[[0-9.]+\] \[([^\]]*)\]: (.*)$")
 LEVELS = {
@@ -636,13 +640,40 @@ def budget_env(env, budget_s, timed):
     return dict(env, **{RUN_BUDGET_ENV: json.dumps(told)})
 
 
+def reap_writer(pid, log, poll_s=None):
+    """The run's video writer (camera_video.write_apart), still writing as the run ended, waited for on a
+    thread of its own. Once the run has exited, the writer is this node's child where this node is its
+    container's first process (sheppy's: no init in the container), and one nobody waits for stays a zombie
+    until the node restarts; where it is some other process's (a run by hand, a node that is not process 1),
+    there is nothing here to wait for. A writer that ends without its video is said. Returns the thread."""
+    poll_s = WRITER_POLL_S if poll_s is None else float(poll_s)
+
+    def wait():
+        while True:
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return  # not this node's child: its own parent waits for it
+            if done == pid:
+                code = os.waitstatus_to_exitcode(status)
+                if code != 0:
+                    log(logging.WARNING, f"the run's video was not written (its writer, process {pid}, exited {code})")
+                return
+            time.sleep(poll_s)
+
+    t = threading.Thread(target=wait, name="box-opening-video-writer", daemon=True)
+    t.start()
+    return t
+
+
 class Run:
     """One command line's run as a child process: its console lines logged (`log(level, text)`)
-    and kept (the last TAIL_LINES), the video it announced, its exit code."""
+    and kept (the last TAIL_LINES), the video it announced and the process writing it, its exit code."""
 
     def __init__(self, argv, env, log, talk=False):
         self.lines = deque(maxlen=TAIL_LINES)
         self.video = None
+        self.video_writer = None  # the process writing its video as it ends (VIDEO_WRITER), until finish
         self.started = time.monotonic()
         self.timed_out = False  # stopped by the node at RUN_BUDGET_S
         self._log = log
@@ -692,6 +723,8 @@ class Run:
             m = VIDEO_LINE.search(text)
             if m:
                 self.video = m.group(1)
+                w = VIDEO_WRITER.search(text)
+                self.video_writer = int(w.group(1)) if w else None
             self._log(level, text)
 
     def messages(self):
@@ -735,7 +768,12 @@ class Run:
             self.proc.wait()
 
     def finish(self):
+        """Its exit code, once it has exited (None before), its last lines read; the video writer it left
+        behind waited for apart (reap_writer), the once."""
         self._reader.join(2.0)
+        if self.proc.returncode is not None and self.video_writer is not None:
+            pid, self.video_writer = self.video_writer, None
+            reap_writer(pid, LOGGER.log)  # (the node's log, not the run's: its flight view has ended)
         return self.proc.returncode
 
 

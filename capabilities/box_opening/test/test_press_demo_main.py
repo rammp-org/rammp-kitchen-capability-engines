@@ -331,6 +331,74 @@ def test_the_last_arrivals_settle_is_noted_as_the_run_ends(monkeypatch, tmp_path
     assert rows[-1]["leg"] == "settle" and rows[-1]["cut"] == "run end" and rows[-1]["legs"][-1] == rows[-2]["leg"]
 
 
+def test_a_run_ends_as_its_last_motion_and_stop_line_do_its_video_written_apart_its_unheard_settle_said(
+    monkeypatch, tmp_path, capsys
+):
+    """2026-11-30 17:55 (v2-0c18c4c, half speed): no carry planned, the lid went back on the box and the arm
+    home; the home arrived at 17:56:44.002 and the STOP was said at .022. Then nothing for 5.9 s: the run
+    wrote its lid video itself before it could exit (OpenCV's writer, the image having no ffmpeg: 15.5 ms a
+    picture, 540 of them), and its last row, the home's settle, came only after the owner's Cancel, with no
+    reading in it (nothing spins the node after the last motion). The goal ended cancelled, not
+    lid_put_back. The same end here: the home flown by a client that hears nothing after it, the STOP line,
+    a video whose writing in the run's process would take the robot's 8.4 s, the run the engine's (handed
+    its budget). The run's process ends within a second of its STOP line, exit 1, the video handed to a
+    process of its own, and the home's settle noted unheard at the run's end and said."""
+    import time
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+    from conftest import Q1, leg
+
+    from box_opening import LOGGER as log
+    from box_opening.perception import camera_video as cvid
+    from box_opening.tasks import reach_lid_off as rlo
+    from box_opening.tasks import reach_press
+
+    def as_on_the_robot(frames, fps, path, deadline=None):
+        time.sleep(8.4)  # 540 pictures at 15.5 ms
+        return path
+
+    monkeypatch.setattr(cvid, "_ffmpeg", lambda *a, **k: None)  # the image has none
+    monkeypatch.setattr(cvid, "_opencv", as_on_the_robot)
+    # the engine's run, as the engine starts it (node.budget_env)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, json.dumps({"s": 100.0, "from": time.monotonic(), "go": False}))
+    said = []
+
+    def put_back_and_home(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
+        cam = SimpleNamespace(color=np.full((400, 640, 3), 90, np.uint8), color_stamp=1)
+        video = cvid.CameraVideo([("wrist", cam), ("scene", cam)], tmp_path / "captures")
+        video._t0, video._when = time.monotonic() - 53.0, "20261130-175551"
+        ok, jpg = cv2.imencode(".jpg", np.full((cvid.CAPTION_H + cvid.PANEL_H, 2 * cvid.PANEL_W, 3), 90, np.uint8))
+        video.frames = [(i / 10.0, jpg.tobytes()) for i in range(30)]  # (written for real by its writer)
+        runner.run([leg("home", ctx.client.joints(), Q1)], execute=True)  # the run's last motion
+        runner.finish()
+        log.info(
+            "[press_demo] STOP: no carry plans to a spot on the table the cameras measured — the lid is back on "
+            "the box, and the arm is home"
+        )
+        said.append(time.monotonic())
+        rlo._finish_video(video, "the end: exit 1")  # (run_full's end)
+        said.append(video)
+        return 1
+
+    def tweak(mp, _locator):
+        mp.setattr(reach_press, "run_reach_press", put_back_and_home)
+
+    code, _c, rows = run_main(monkeypatch, tmp_path, ["--execute"], _at_staging(), client=_Hears(), tweak=tweak)
+    assert code == 1 and time.monotonic() - said[0] < 1.0
+    motions = [r for r in rows if r.get("kind") == "motion"]
+    assert motions[-1]["leg"] == "home" and motions[-1]["outcome"] == "arrived"  # the last motion
+    settle = rows[-1]
+    assert settle["leg"] == "settle" and settle["legs"] == ["home"] and settle["cut"] == "run end"
+    assert settle["samples"] == 0 and settle["window_s"] < 1.0
+    out = capsys.readouterr().out
+    assert "[runner] the settle after home is not measured: no joint state was heard in the " in out
+    video = said[1]
+    assert "to process %d, which writes it as the run ends: %s" % (video.writer.pid, video.path) in out
+    assert video.writer.wait(60) == 0 and video.path.exists()  # (the test waits for the writer; the run did not)
+
+
 def _refused(ctx):
     """The scene approach refused: the run goes home and stops (exit 1),
     right after the start these tests are about."""

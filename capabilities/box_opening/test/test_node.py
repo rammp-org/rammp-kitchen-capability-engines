@@ -223,6 +223,17 @@ with open(runs / "run-20261030-140000.jsonl", "a") as f:
         f.write(json.dumps(row) + "\\n")
 for line in json.loads(os.environ["SAY"]):
     sys.stdout.write(line + "\\n")
+if os.environ.get("WRITER_UNTIL"):
+    # its video handed to a process of its own that writes it as the run ends (camera_video.write_apart),
+    # here one that writes until the file WRITER_UNTIL appears (30 s at most)
+    import subprocess
+    w = subprocess.Popen(
+        [sys.executable, "-c", "import os, time\\nt = time.monotonic()\\n"
+         "while not os.path.exists(%r) and time.monotonic() - t < 30: time.sleep(0.02)" % os.environ["WRITER_UNTIL"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    sys.stdout.write("[press_demo] VIDEO: what the wrist and scene cameras saw from the grip on, handed in 0.05 s "
+                     "to process %d, which writes it as the run ends: /state/captures/lid-video-x.mp4\\n" % w.pid)
 sys.stdout.write("ARGV " + " ".join(sys.argv[1:]) + "\\n")
 sys.stdout.flush()
 if os.environ.get("WAIT"):
@@ -423,6 +434,60 @@ def test_a_lid_put_back_on_the_box_leaves_the_gripper_empty_and_the_run_retryabl
     assert e.value.error_code == "lid_put_back" and e.value.recoverable and "still in the fingers" not in str(e.value)
     assert not ctx.world or ctx.world[-1] == {"gripper": {"holding": None}}  # not left holding
     assert not any("system_status" in w for w in ctx.world)  # recoverable: the arm is not in error
+
+
+def test_a_run_that_put_the_lid_back_and_went_home_ends_lid_put_back_at_once_and_its_video_writer_is_waited_for(
+    engine, monkeypatch, tmp_path
+):
+    """2026-11-30 17:55: no carry planned, the lid back on the box and the arm home, the STOP said at
+    17:56:44.022 — and the goal ended "CANCELLED at step 7": the run wrote its video before it exited,
+    5.9 s, until the owner pressed Cancel. Its end as it comes now: its rows to the home and the home's
+    settle with no reading in it, its STOP line, its video handed to a process of its own that is still
+    writing, exit 1 at once. The goal ends with the run's own code, lid_put_back (recoverable), not a
+    cancel, while the writer still writes. Once the run has gone, the writer is this node's child where
+    the node is its container's process 1 (sheppy's container has no init; here the test's process is
+    made the orphans' reaper the same way): it is waited for when it ends, never left a zombie."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    pr_set_child_subreaper = 36
+    assert libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) == 0
+    try:
+        rows = (
+            FULL_RUN[:8]
+            + [FULL_RUN[10]]
+            + [
+                {"leg": "lid:release", "kind": "gripper", "ok": True, "outcome": "arrived"},
+                {"leg": "lid_put_back", "kind": "note", "ok": True, "why": "no carry plans to a spot on the table"},
+                {"leg": "lid:rise-off", "kind": "motion", "ok": True, "outcome": "arrived"},
+                {"leg": "home", "kind": "motion", "ok": True, "outcome": "arrived"},
+                {"leg": "settle", "kind": "note", "legs": ["home"], "window_s": 0.04, "cut": "run end", "samples": 0},
+            ]
+        )
+        stop = (
+            "[press_demo] STOP: no carry plans to a spot on the table the cameras measured — the lid is back on "
+            "the box, and the arm is home"
+        )
+        given(monkeypatch, rows, [stop], code=1)
+        done = tmp_path / "written"
+        monkeypatch.setenv("WRITER_UNTIL", str(done))
+        monkeypatch.setattr(node, "WRITER_POLL_S", 0.05)
+        waited = []
+        real = node.reap_writer
+        monkeypatch.setattr(node, "reap_writer", lambda pid, log, poll_s=None: waited.append((pid, real(pid, log))))
+        ctx = FakeCtx()
+        engine.instance_id = "food_container_2"
+        with pytest.raises(EngineError) as e:
+            engine.execute("open_box", {}, ctx)
+        assert e.value.error_code == "lid_put_back" and e.value.recoverable and not ctx.cancel
+        ((pid, waiting),) = waited
+        stat = Path("/proc/%d/stat" % pid).read_text()
+        assert stat.split(") ")[1][0] != "Z" and waiting.is_alive()  # still writing as the goal ended
+        done.touch()
+        waiting.join(10)
+        assert not waiting.is_alive() and not Path("/proc/%d" % pid).exists()  # waited for: no zombie
+    finally:
+        libc.prctl(pr_set_child_subreaper, 0, 0, 0, 0)
 
 
 def test_the_selection_is_read_once_as_the_goal_comes(engine, monkeypatch):

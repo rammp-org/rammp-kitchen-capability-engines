@@ -344,6 +344,7 @@ class _Video:
     def __init__(self, sources, out_dir, rec=None, ctx=None):
         self.sources, self.out_dir, self.rec, self.ctx = [n for n, _g in sources], out_dir, rec, ctx
         self.said, self.started, self.finished, self.stopped = [], None, None, None
+        self.apart = None  # whether the run had it written by a process of its own (camera_video.write_apart)
 
     def start(self):
         self.started = list(self.rec.events)
@@ -355,8 +356,9 @@ class _Video:
     def overlay(self, name, uv, text=""):
         self.said.append("overlay %s" % name)
 
-    def finish(self, caption=None):
+    def finish(self, caption=None, apart=False):
         self.finished = (caption, len(self.ctx.client.lets_go))
+        self.apart = apart
         return "/captures/lid-video-x.mp4"
 
     def stop(self):
@@ -408,9 +410,46 @@ def test_a_full_run_records_both_cameras_from_the_grip_on_says_each_step_and_wri
         and "LIFT and read the fingers, then ONE MOTION: CLEAR, CARRY to" in v.said[1]
     )
     assert v.finished[0] == "the end: the lid set down, the arm home"
+    assert v.apart is False  # a run by hand writes it itself, as before (_video_apart: the engine's run does not)
     assert "VIDEO: what the wrist and scene cameras saw from the grip on: /captures/lid-video-x.mp4" in (
         capsys.readouterr().out
     )
+
+
+def test_the_runs_end_never_waits_for_its_video_to_be_written(tmp_path, monkeypatch, capsys):
+    """2026-11-30 17:55: the lid back on the box and the arm home (put_lid_back), the run said its STOP at
+    17:56:44.022, then wrote its lid video itself, here (_finish_video): OpenCV's writer, the image having
+    no ffmpeg, 15.5 ms a picture on the robot, 8.4 s for its 540. Nothing reached the engine meanwhile;
+    the owner pressed Cancel at 17:56:49.935 with 383 written, and the goal ended cancelled at step 7, not
+    lid_put_back. The engine's run (it is handed its budget) hands its pictures to a process of its own
+    and goes on at once: the writing in the run's own process, were it done there, takes the robot's 8.4 s
+    here. A run by hand writes it itself, as before: its container can end with it."""
+    import time
+
+    import cv2
+
+    from box_opening.perception import camera_video as cvid
+
+    def as_on_the_robot(frames, fps, path, deadline=None):
+        time.sleep(8.4)  # 540 pictures at 15.5 ms
+        return path
+
+    assert not rlo._video_apart({}) and rlo._video_apart({rlo.RUN_BUDGET_ENV: '{"s": 100.0}'})
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, json.dumps({"s": 100.0, "from": time.monotonic(), "go": False}))
+    monkeypatch.setattr(cvid, "_ffmpeg", lambda *a, **k: None)  # the image has none
+    monkeypatch.setattr(cvid, "_opencv", as_on_the_robot)
+    cam = SimpleNamespace(color=np.full((400, 640, 3), 90, np.uint8), color_stamp=1)
+    v = cvid.CameraVideo([("wrist", cam), ("scene", cam)], tmp_path)
+    v._t0, v._when = time.monotonic() - 53.0, "20261130-175551"
+    ok, jpg = cv2.imencode(".jpg", np.full((cvid.CAPTION_H + cvid.PANEL_H, 2 * cvid.PANEL_W, 3), 90, np.uint8))
+    v.frames = [(i / 10.0, jpg.tobytes()) for i in range(30)]  # (the run's were 540: these are written for real)
+    t0 = time.monotonic()
+    rlo._finish_video(v, "the end: exit 1")
+    assert time.monotonic() - t0 < 1.0
+    out = capsys.readouterr().out
+    said = "VIDEO: what the wrist and scene cameras saw from the grip on, handed in "
+    assert said in out and "to process %d, which writes it as the run ends: %s" % (v.writer.pid, v.path) in out
+    assert v.writer.wait(60) == 0 and v.path.exists()  # (the test waits for the writer; the run does not)
 
 
 def test_a_ctrl_c_with_the_lid_in_the_fingers_lets_go_first_and_writes_no_video(ctx, monkeypatch, tmp_path):

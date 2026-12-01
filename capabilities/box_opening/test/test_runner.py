@@ -2137,6 +2137,37 @@ def test_a_settle_nothing_was_heard_after_claims_nothing(tmp_path, monkeypatch):
     assert [note["within_%gmm_s" % mm] for mm in (5, 2, 1)] == [None, None, None]
 
 
+def test_a_settle_with_no_joint_state_in_its_window_is_said_and_never_waited_for(tmp_path, monkeypatch, capsys):
+    """2026-11-30 17:56: the home arrived, and the run's settle note for it had no reading: nothing spins
+    the node after a run's last motion, so its /joint_states are not heard. It is noted as it is the
+    moment the run ends, said in a line of the run's own, and nothing waits for a reading to come."""
+    clock, c, r = _creep(monkeypatch, tmp_path, script=[(0.0, 0.8)])  # in at 0.8 mm, then nothing heard
+    r.run([leg("home", Q0, Q1)], execute=True)
+    clock.mono += 0.04  # the STOP line, the video handed over, the perception thread stopped
+    t0 = time.monotonic()  # (this module's time: the runner's is the hand-moved clock)
+    r.flush()
+    assert time.monotonic() - t0 < 0.5  # (the fake clock never moves by itself: nothing could wait on it)
+    (note,) = _settles(tmp_path)
+    assert note["cut"] == "run end" and note["window_s"] == pytest.approx(0.04) and note["samples"] == 0
+    assert (
+        "[runner] the settle after home is not measured: no joint state was heard in the 0.04 s after it arrived "
+        "(the run ended, and nothing spins the node after its last motion) — noted so, not waited for"
+        in capsys.readouterr().out
+    )
+
+
+def test_a_settle_window_with_no_reading_in_it_is_cut_at_the_run_end_whatever_came_after(tmp_path, monkeypatch):
+    """2026-11-30 17:56's home: its note came 5.9 s after it arrived, once the Ctrl+C's release had spun
+    the node and brought readings 4.4 s past its 1.5 s window, and none in it. That window was noted
+    whole (cut None): it was not heard at all, and says so, cut where the run ended."""
+    clock, c, r = _creep(monkeypatch, tmp_path, script=[(0.0, 0.8), (5.9, 0.6)])
+    r.run([leg("home", Q0, Q1)], execute=True)
+    clock.mono += 6.0
+    r.flush()
+    (note,) = _settles(tmp_path)
+    assert note["cut"] == "run end" and note["window_s"] == 1.5 and note["samples"] == 0
+
+
 def test_a_settle_heard_through_its_whole_window_is_whole_at_the_run_end(tmp_path, monkeypatch):
     """A window whose readings run on past its end was heard whole, whenever
     its note is written: at the run's end too it is not cut."""
