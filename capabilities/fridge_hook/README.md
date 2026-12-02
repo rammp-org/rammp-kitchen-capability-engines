@@ -1,0 +1,73 @@
+# Fridge hook open
+
+This experimental alternative opens the fridge with one pull. The hand grasps
+the bar from the front and pivots about it as the door swings. The existing
+`fridge` capability pulls partway, releases, goes around the door, and pushes
+it open. The hook package uses the same `fridge` engine and UI entries.
+
+Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
+includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.
+The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
+Start one fridge engine per ROS domain. The image uses `allow_execute: false`
+by default. For an attended run with someone at the e-stop, enable
+`allow_execute` in Sheppy's parameter panel. Send `open` with no goal
+options or press **Open Fridge Door** after **Go to Fridge**.
+
+The arm looks twice, fits the bar and door in the arm mount frame, and checks
+the full sweep against the planner's collision world. It closes firmly and
+pulls through the seal to 8°. Expect a stop of about a second while the jaws
+open 3 mm and close with a light squeeze. The arm pulls the rest of the way
+under joint impedance, then releases and backs off. A cancel stops the
+motion. If a stop leaves the hand on the bar, an attended
+`open` with `{"release_only": true, "execute": true}` requests release
+and a planned straight withdrawal from the settled arm pose.
+
+| Parameter                                        | Default and purpose                                                                                     |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                      |
+| `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                            |
+| `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
+| `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
+| `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.012` / `0.08`. Grasp 12 mm deeper and line up 8 cm out.                                              |
+| `open_hook_lags_deg`                             | `[65, 70, 60, 55, 45]`. Try those end angles between the hand and door in order.                        |
+| `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
+| `open_speed`                                     | `0.7`. Default trajectory speed scale.                                                                  |
+| `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
+| `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
+| `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
+
+On December 1, 2026, the hook took 27–39 s from goal to result at speed scales
+0.3–0.7, with 6–12 s of planning and about 4.5 s of pulling. The
+pull-then-push open took 124 s that day. Speed 1.0 did not improve on 0.7.
+At 25° tilt, the light squeeze completed 4 of 5 pulls at 0.05 and 0 of 3 at
+0.02. At 5° and 0.02, one pull was attempted and completed. These are small
+samples.
+
+The deeper grasp followed a slip at 39° with the original depth. Raising
+the pull damping ratio to 1.5 reduced joint 5's peak tracking error from
+17.5° to 11.6°. At 5° tilt, joint 7's peak error dropped from 15.3° to 3.4°
+and finger creep disappeared in the test run. The approach at 0° did not
+plan. A 0.9° replan threshold at the regrasp shortened the stop from about
+5 s to 1.2 s. The withdrawal plan starts from the joints after they settle.
+
+The handle needs to be about 0.75–0.80 m in front of the arm mount. Closer
+poses can hit the elbow joint limit. A 13 mm change in a handle reading
+turned a workable plan into a refusal. Hand rotation about the bar follows a
+fixed schedule. Grasps more than about 5 cm above the middle can lose the bar.
+
+The position-controlled in-run back-off and the raised lag cap have yet to
+complete on the real arm. Keep the `home` preset off. It needs the Gen1.5
+armrest model and exact joint-space planning from deployments #216 and #217.
+With the older seat model, the preset collides and the driver can choose
+another arm configuration. The updated planner reached the preset in
+planning-only checks. The move after a powered pull still needs a hardware
+test. Cabinet-aware collision geometry was checked in simulation and ships off. The firm-to-light jaw check was relaxed from 0.002 to 0.01.
+That change and the rest of the port are awaiting independent review.
+
+## Tests
+
+Run `make test` for the fragment and UI checks and `make test-arm` for the
+planning and motion tests in the Humble test image. Tests that use the local
+WS11 recordings skip unless `FRIDGE_HOOK_REPLAY_ROOT` points to a read-only
+mount of the original source tree inside that container. Use
+`ARM_TEST_DOCKER_ARGS` to pass the mount and environment variable.

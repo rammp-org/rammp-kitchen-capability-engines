@@ -1,4 +1,5 @@
 CAP ?= example
+ENGINE_ID = $(if $(filter fridge_hook,$(CAP)),fridge,$(CAP))
 IMAGE = ghcr.io/rammp-org/rammp-kitchen-capability-engines/$(CAP)
 TAG ?= dev
 ROS_DOMAIN_ID ?= 0
@@ -15,7 +16,7 @@ LAUNCH_ARGS = use_orchestrator:=$(if $(filter 1,$(STANDALONE)),false,true) \
 ACTION ?=
 PARAMS ?= {}
 
-.PHONY: new build run action check smoke lint test-arm sync-chair
+.PHONY: new build run action check smoke lint test test-arm sync-chair
 
 # Start a capability from the example: make new CAP=button_press
 new:
@@ -39,13 +40,18 @@ run:
 #   make action CAP=example ACTION=count PARAMS='{"to": 5}'
 action:
 	docker run --rm --network host --ipc host -e ROS_DOMAIN_ID=$(ROS_DOMAIN_ID) $(DDS_ENV) \
-		$(IMAGE):$(TAG) ros2 action send_goal --feedback /$(CAP)/execute_action \
+		$(IMAGE):$(TAG) ros2 action send_goal --feedback /$(ENGINE_ID)/execute_action \
 		rammp_orchestrator_interfaces/action/ExecuteAction \
-		'{engine_id: $(CAP), action_id: $(ACTION), params_json: "$(subst ",\",$(PARAMS))"}'
+		'{engine_id: $(ENGINE_ID), action_id: $(ACTION), params_json: "$(subst ",\",$(PARAMS))"}'
 
-check:
-	uv run --no-project --with pyyaml --with pytest python3 -m pytest -q tests --ignore=tests/arm
+check: test
 	uv run --no-project --with pyyaml --with "$(SHEPPY)" python3 scripts/check_capabilities.py
+
+FRIDGE_HOOK_OFFLINE_TESTS = $(wildcard capabilities/fridge_hook/test/test_fridge_hook_fragment.py \
+                                      capabilities/fridge_hook/test/test_fridge_hook_ui_*.py)
+test:
+	PYTHONPATH=$(CURDIR)/capabilities/fridge_hook:$$PYTHONPATH \
+		uv run --no-project --with pyyaml --with pytest python3 -m pytest -q tests --ignore=tests/arm $(FRIDGE_HOOK_OFFLINE_TESTS)
 
 smoke:
 	uv run --no-project --with pyyaml python3 scripts/smoke.py $(CAP) $(IMAGE):$(TAG)
@@ -56,15 +62,22 @@ lint:
 # self.arm tests, in an x86 ROS 2 Humble image with the repo mounted at /repo (edits need
 # no rebuild). Directories that do not exist yet are skipped. ARGS replaces the paths:
 #   make test-arm ARGS=tests/arm/test_sim.py -k golden
+# ARM_TEST_BUILD=0 reuses an already built image. ARM_TEST_DOCKER_ARGS can
+# pass a read-only dataset mount for offline replay tests.
 # ARM_CMD replaces pytest with another command in the same container:
 #   make test-arm ARM_CMD='python3 /repo/scripts/compare_models.py'
 ARM_CMD ?= python3 -m pytest -q -p no:cacheprovider $(or $(ARGS),$(ARM_TEST_DIRS))
 ARM_TEST_IMAGE = rammp-arm-test:dev
-ARM_TEST_DIRS = $(wildcard capability_engine/test tests/arm)
+ARM_TEST_DIRS = $(wildcard capability_engine/test tests/arm capabilities/fridge_hook/test)
+ARM_TEST_BUILD ?= 1
 test-arm:
+ifeq ($(ARM_TEST_BUILD),1)
 	docker build -f docker/test.Dockerfile -t $(ARM_TEST_IMAGE) docker
-	docker run --rm --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
-		-v $(CURDIR):/repo $(ARM_TEST_IMAGE) $(ARM_CMD)
+endif
+	docker run --rm --cpus 10 --memory 12g --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+		-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+		-e PYTHONPATH=/repo/capability_engine:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge:/repo/capabilities/fridge_hook \
+		-v $(CURDIR):/repo $(ARM_TEST_DOCKER_ARGS) $(ARM_TEST_IMAGE) $(ARM_CMD)
 
 # The chair and user boxes PyBullet checks, the same ones cuRobo plans around, copied into each
 # package that checks them. Run this whenever rammp-deployments changes them or the demo robot
