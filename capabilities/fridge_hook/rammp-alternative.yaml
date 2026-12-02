@@ -53,8 +53,13 @@ params:
   open_hook_lineup_m: 0.08
   open_hook_lags_deg: [65.0, 70.0, 60.0, 55.0, 45.0]
   open_hook_home_preset: ""
-  # Before the hook's jaws open, hold the arm at its measured joints in position control
-  # (a joint_position streaming session opened and closed). false: the jaws open under the pull's impedance.
+  # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
+  # trajectory at the joints just measured (no streaming session), sent only when that reading is under
+  # 0.1 s old and no joint is over 3 deg/s. A hold the driver accepts and then fails, or that ends over
+  # 0.2 deg from those joints, stops with the jaws closed (recover with release_only); one rejected before
+  # anything is sent opens the jaws as with false. false: the jaws open under the pull's impedance.
+  # NOT CLEARED FOR USE ON THE ARM: measured in simulation only, and a driver halt during the hold can
+  # command joints cached at the end of the pull while the bar is gripped. Keep false.
   open_hook_hold_before_release: false
   # Planning speed (all off: as before). open_swing_checks stretch: the swing's per-pose door checks
   # that share one door world go to cuRobo as the legs of one request (pose: a request each).

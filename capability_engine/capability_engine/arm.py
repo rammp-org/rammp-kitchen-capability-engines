@@ -112,6 +112,7 @@ from capability_engine.driver_state import (
     ArmError,
     DriverState,
     EStopped,
+    GoalRejected,
     NotInAction,
     Refused,
     StateTimeout,
@@ -1153,7 +1154,9 @@ class ArmInterface:
             )
         if not gh.accepted:
             self._forget(send)
-            self._fail(Refused, f"{label}: goal REJECTED" + (" -- nothing moved" if moves else ""))
+            self._fail(
+                GoalRejected, f"{label}: goal REJECTED" + (" -- nothing moved" if moves else "")
+            )
         rf.add_done_callback(lambda _: self._forget(send))
         if path or monitor is not None:
             self.monitor_stopped = False

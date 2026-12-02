@@ -2,8 +2,8 @@
 
 SpringDriver adds the driver behaviour the release depends on (kinova-gen3-driver's Supervisor): a
 finished impedance trajectory leaves the reference at its last sample, the closed jaws hold the arm
-off that reference, and the arm goes to the reference when the jaws open; closing a streaming
-session latches the reference at the measured joints.
+off that reference, and the arm goes to the reference when the jaws open; a position trajectory
+leaves the reference at its last sample.
 """
 
 import threading
@@ -45,11 +45,12 @@ class SpringDriver(FakeDriver):
         self.order.append(f"open {request.controller}")
         return super()._srv_open_stream(request, response)
 
-    def _srv_close_stream(self, request, response):
-        with self._lock:
-            self.reference = list(self._joints)  # close_stream: hold at MEASURED q
-        self.order.append("close")
-        return super()._srv_close_stream(request, response)
+    def _run_goal(self, name, handle):
+        result = super()._run_goal(name, handle)
+        if name == "execute_joint_trajectory" and result.error_code == 0:
+            self.order.append("trajectory")
+            self.reference = list(handle.request.trajectory.points[-1].positions)
+        return result
 
     def _on_gripper(self, m):
         if m.position < 0.2 and "jaws open" not in self.order:
@@ -93,12 +94,22 @@ def test_the_hold_keeps_the_arm_at_its_measured_joints_when_the_jaws_open(spring
     arm, fake = spring
     monkeypatch.setattr(push_open, "HOLD_BEFORE_RELEASE", True)
     push_open._release(arm, hold=True)
-    assert fake.order == ["open joint_position", "close", "jaws open"]
-    assert not any(fake.requests["open_stream"][0].gains.custom.kq)  # position control: no gains
-    np.testing.assert_allclose(
-        fake.setpoints["/setpoint/joint_position"][-1].values, HELD, atol=1e-6
-    )
+    assert fake.order == ["trajectory", "jaws open"]
+    (goal,) = fake.goals["execute_joint_trajectory"]
+    assert goal.control_mode == 0  # position control
+    assert [p.time_from_start.nanosec for p in goal.trajectory.points] == [0, 100_000_000]
+    for point in goal.trajectory.points:
+        np.testing.assert_allclose(point.positions, HELD, atol=1e-6)
+        assert not any(point.velocities)
     assert moved_deg(arm) == pytest.approx(0.0, abs=0.01)
+
+
+def test_the_hold_opens_no_streaming_session(spring, monkeypatch):
+    arm, fake = spring
+    monkeypatch.setattr(push_open, "HOLD_BEFORE_RELEASE", True)
+    push_open._release(arm, hold=True)
+    assert not fake.requests["open_stream"] and not fake.requests["close_stream"]
+    assert not fake.setpoints["/setpoint/joint_position"]
     assert not fake.session_open()
 
 
@@ -119,13 +130,71 @@ def test_a_release_that_is_not_the_hooks_is_not_held(spring, monkeypatch):
     assert fake.order == ["jaws open"]
 
 
-def test_a_refused_session_still_opens_the_jaws(spring, monkeypatch):
-    arm, fake = spring
-    said = []
+@pytest.fixture
+def said(monkeypatch):
+    lines = []
     monkeypatch.setattr(push_open, "HOLD_BEFORE_RELEASE", True)
-    monkeypatch.setattr(push_open, "say", said.append)
-    fake.set_controllers([("joint_position", ["joint_position"], False)])
+    monkeypatch.setattr(push_open, "say", lines.append)
+    return lines
+
+
+def test_the_hold_says_how_far_the_arm_is_from_the_joints_it_sent(spring, said):
+    arm, fake = spring
+    push_open._release(arm, hold=True)
+    assert "now 0.00 deg from them" in said[0]
+
+
+def test_a_refused_trajectory_still_opens_the_jaws(spring, said):
+    arm, fake = spring
+    fake.accept("execute_joint_trajectory", False)
     push_open._release(arm, hold=True)
     assert fake.order == ["jaws open"]
-    assert "no hold at the measured joints" in said[0]
+    assert "no hold at the measured joints" in said[0] and "REJECTED" in said[0]
     assert float(arm.gripper_state().position) < 0.2
+
+
+def test_a_failed_accepted_trajectory_keeps_the_jaws_closed(spring, said):
+    arm, fake = spring
+    fake.set_result("execute_joint_trajectory", -4)
+    with pytest.raises(
+        push_open.Refused, match="ended the hold with -4.*jaws kept closed.*release_only"
+    ):
+        push_open._release(arm, hold=True)
+    assert "jaws open" not in fake.order
+    assert float(arm.gripper_state().position) > 0.2
+
+
+def test_a_successful_trajectory_off_target_keeps_the_jaws_closed(spring, said, monkeypatch):
+    from dataclasses import replace
+
+    arm, fake = spring
+    read = arm.joint_states
+
+    def off_target():
+        js = read()
+        if fake.order == ["trajectory"]:
+            return replace(js, position=js.position + np.radians(0.3))
+        return js
+
+    monkeypatch.setattr(arm, "joint_states", off_target)
+    with pytest.raises(push_open.Refused, match="0.30 deg.*jaws kept closed.*release_only"):
+        push_open._release(arm, hold=True)
+    assert fake.order == ["trajectory"]
+    assert float(arm.gripper_state().position) > 0.2
+
+
+def test_a_moving_arm_is_not_held(spring, said, monkeypatch):
+    arm, fake = spring
+    # the fake driver reports zero velocity
+    monkeypatch.setattr(push_open, "HOLD_STILL_DEG_S", -1.0)
+    push_open._release(arm, hold=True)
+    assert fake.order == ["jaws open"] and not fake.goals["execute_joint_trajectory"]
+    assert "the fastest joint at 0.0 deg/s" in said[0]
+
+
+def test_an_old_joint_reading_is_not_held(spring, said, monkeypatch):
+    arm, fake = spring
+    monkeypatch.setattr(push_open, "HOLD_FRESH_S", -1.0)
+    push_open._release(arm, hold=True)
+    assert fake.order == ["jaws open"] and not fake.goals["execute_joint_trajectory"]
+    assert "ms old" in said[0]

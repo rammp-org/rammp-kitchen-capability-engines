@@ -31,7 +31,9 @@ from contextvars import copy_context
 from dataclasses import replace
 
 import numpy as np
+import rammp_arm
 from capability_engine import ArmError
+from capability_engine.driver_state import GoalRejected, StateTimeout
 from scipy.spatial.transform import Rotation as R
 
 from fridge_hook._door import timing
@@ -68,7 +70,10 @@ REPLAN_WHILE_RELEASING = False  # open_replan_while_releasing (needs open_plan_d
 # open_hook_hold_before_release: before a hook's jaws open, the arm is held at its MEASURED joints in position control
 # (hold_measured), so the wrist does not go back to the planned stop when the bar lets it go
 HOLD_BEFORE_RELEASE = False
-HOLD_CONTROLLER = "joint_position"  # the driver's streaming controller: joint setpoints under position control
+HOLD_S = 0.10  # the hold's trajectory: the measured joints at 0 and again at this time, in position control
+HOLD_FRESH_S = 0.1  # ... sent only from a joint reading no older than this
+HOLD_STILL_DEG_S = 3.0  # ... and with no joint faster than this (the twin's arm against a stopped door: 0.12 deg/s)
+HOLD_CONFIRM_DEG = 0.2  # ... and confirmed when the arm ends this close to them (ten times the twin's measured error)
 RELEASE_REPLAN_MODES = ("search", "same")
 
 
@@ -850,19 +855,55 @@ AFTER_RELEASE = {**F.PULL_GAINS, "path_tol": F.AFTER_RELEASE_PATH_TOL_RAD}  # ev
 
 @timing.timed("release")
 def hold_measured(ai):
-    """Hold the arm at its measured joints in position control: a streaming session on HOLD_CONTROLLER, opened and
-    closed, nothing streamed. Opening it takes the driver out of the pull's impedance with its reference at the measured
-    joints, and closing it latches the hold there (kinova-gen3-driver Supervisor::on_stream_open, close_stream). Under
-    the pull's impedance the reference stays at the planned stop, which the bar holds the wrist 5-10 deg off, and the
-    wrist went back to it when the jaws opened (2026-12-01, seven hook releases: the tool moved 36-46 mm in 1 s). False
-    (said) when the driver refuses the session: the arm is as it was."""
+    """Hold the arm at its measured joints in position control: one trajectory with the measured joints at 0 and at
+    HOLD_S, zero velocities. The driver changes to position control with its reference at the measured joints and runs
+    the constant target (kinova-gen3-driver Supervisor::sampler_loop). Under the pull's impedance the reference stays
+    at the planned stop, which the bar holds the wrist 5-10 deg off, and the wrist went back to it when the jaws opened
+    (2026-12-01, seven hook releases: the tool moved 36-46 mm in 1 s). No streaming session: closing one can latch the
+    joints of an earlier session. False (said) when nothing was sent -- the reading is old or not finite, the arm is
+    moving, or the driver rejects the goal: the arm is as it was and the jaws open as before. Refused once the driver
+    has accepted the hold and it cannot be confirmed (it fails, the reading after it is old, or the arm is over
+    HOLD_CONFIRM_DEG from the joints sent): the jaws stay closed, for release_only."""
+
+    def stop(reason):
+        return Refused(
+            f"release hold unconfirmed ({reason}) -- jaws kept closed. Check the door and grip, "
+            "then use release_only."
+        )
+
     try:
-        with ai.stream(HOLD_CONTROLLER):
-            pass
+        js = ai.joint_states()
+        speed = float(np.degrees(np.abs(js.velocity).max()))
+        if (
+            not np.isfinite(js.position).all()
+            or not np.isfinite(speed)
+            or not 0 <= js.age_s <= HOLD_FRESH_S
+            or speed > HOLD_STILL_DEG_S
+        ):
+            raise ArmError(f"the joint reading is {js.age_s * 1e3:.0f} ms old, the fastest joint at {speed:.1f} deg/s")
+        q, still = js.position, np.zeros(len(js.position))
     except ArmError as e:
         say(f"  no hold at the measured joints before the release ({e}) -- the jaws open as before")
         return False
-    say("  the arm holds its measured joints in position control before the jaws open")
+
+    try:
+        res = ai.execute_joint_trajectory(rammp_arm.JOINTS, [(0.0, q, still), (HOLD_S, q, still)])
+    except (GoalRejected, StateTimeout) as e:
+        say(f"  no hold at the measured joints before the release ({e}) -- the jaws open as before")
+        return False
+    except ArmError as e:
+        raise stop(str(e)) from e
+    if res.error_code != 0:
+        raise stop(f"the driver ended the hold with {res.error_code} {res.error_string}")
+
+    try:
+        actual = ai.joint_states()
+    except ArmError as e:
+        raise stop(str(e)) from e
+    off = float(np.degrees(np.abs(pl._short_delta(q, actual.position)).max()))
+    if not 0 <= actual.age_s <= HOLD_FRESH_S or not 0 <= off <= HOLD_CONFIRM_DEG:
+        raise stop(f"last joint reading {actual.age_s * 1e3:.0f} ms old, {off:.2f} deg from the requested hold")
+    say(f"  the arm holds its measured joints in position control before the jaws open (now {off:.2f} deg from them)")
     return True
 
 

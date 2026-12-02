@@ -35,7 +35,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_speed`                                     | `0.6`. Default trajectory speed scale.                                                                  |
 | `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
-| `open_hook_hold_before_release`                  | `false`. `true` holds the arm at its measured joints in position control before the jaws open.          |
+| `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
 | `open_swing_checks`                              | `pose`. `stretch` sends the swing's door checks that share a door world to cuRobo as one request.       |
@@ -49,6 +49,20 @@ pull-then-push open took 124 s that day. Speed 1.0 did not improve on 0.7.
 In the earlier tilt comparison, 25° completed 4 of 5 pulls at 0.05 and 0
 of 3 at 0.02. At 5° and 0.02, one pull was attempted and completed. These
 are small samples.
+
+With `open_hook_hold_before_release` on, the node sends one 0.1 s position
+trajectory at the joints it has just measured before the hook's jaws open, so
+the wrist does not go back to the planned stop when the bar lets it go. It
+opens no streaming session. It sends the hold only when the joint reading is
+under 0.1 s old and no joint moves faster than 3°/s. If the driver rejects the
+goal, nothing was sent and the jaws open as they do with the option off. If the
+driver accepts the hold and it then fails, or the arm ends more than 0.2° from
+those joints, or the reading that confirms it is stale, the run stops with the
+jaws closed and the door file kept. Recover with `release_only`. This option
+is not cleared for use on the arm. It has been measured in simulation only,
+and when the driver halts with a failed feedback read it can command joints it
+cached at the end of the pull while the bar is gripped. Keep it `false` until
+the driver's halt path is fixed.
 
 The bar slipped at 39° with the original grip. With 12 mm of extra depth
 the bar still slid to the fingertips near the end of two pulls. Added depth of

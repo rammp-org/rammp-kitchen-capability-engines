@@ -187,7 +187,7 @@ PARAMS = {
     # the driver's preset the arm goes to after a completed hook open ('' = it stays backed off the handle)
     "open_hook_home_preset": "",
     # profile hook: before the jaws open at the end of the pull (and in release_only on a hook door) the arm is held at
-    # its measured joints in position control (a 'joint_position' streaming session opened and closed), so the wrist
+    # its measured joints in position control (one 0.1 s trajectory at those joints, no streaming session), so the wrist
     # does not go back to the planned stop as the bar lets it go. Off: the jaws open under the pull's impedance
     "open_hook_hold_before_release": False,
     # the hook grasp's tilt, deg (+ nose-down, 0 level); 25 is the front grasp's first tilt
