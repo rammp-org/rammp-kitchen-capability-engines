@@ -10,16 +10,16 @@ import types
 from functools import partial
 
 import pytest
+from capability_engine import BaseError, StateTimeout
+from capability_engine.engine import Cancelled
 from door_common import common as dc
-from fridge import base_drive, close_door, constants, open_door, push_open
 from fridge_fake import (  # noqa: F401 -- fridge: the fixture
     door_is_open,
     door_where_it_stands,
     fridge,
 )
 
-from capability_engine import BaseError, StateTimeout
-from capability_engine.engine import Cancelled
+from fridge import base_drive, close_door, constants, open_door, push_open
 
 CFG = dict(base_drive.PARAMS)
 TOL = CFG["base_tolerance"]
@@ -87,9 +87,7 @@ class FakeBase:
         q = types.SimpleNamespace(x=0.0, y=0.0, z=math.sin(self.yaw / 2), w=math.cos(self.yaw / 2))
         return types.SimpleNamespace(
             pose=types.SimpleNamespace(
-                pose=types.SimpleNamespace(
-                    position=types.SimpleNamespace(x=x, y=y, z=0.0), orientation=q
-                )
+                pose=types.SimpleNamespace(position=types.SimpleNamespace(x=x, y=y, z=0.0), orientation=q)
             )
         )
 
@@ -113,9 +111,7 @@ def _move(base, arm, ctx, move, speed=0.05, cfg=CFG, execute=True):
     return base_drive.move_chair(base, arm, ctx, move, speed=speed, cfg=cfg, execute=execute)
 
 
-@pytest.mark.parametrize(
-    "move,speed", [(0.30, 0.03), (0.05, 0.03), (-0.10, 0.05), (0.20, 0.15), (-0.35, 0.10)]
-)
+@pytest.mark.parametrize("move,speed", [(0.30, 0.03), (0.05, 0.03), (-0.10, 0.05), (0.20, 0.15), (-0.35, 0.10)])
 def test_it_drives_the_distance_within_the_tolerance_and_ends_still(clock, move, speed):
     ctx = Ctx()
     base = FakeBase(clock, ctx)
@@ -218,9 +214,7 @@ def test_ending_further_off_than_the_tolerance_fails(clock):
 def test_the_tolerance_is_a_parameter(clock):
     ctx = Ctx()
     base = FakeBase(clock, ctx, coast=0.02)
-    assert _move(base, Arm(), ctx, 0.30, cfg={**CFG, "base_tolerance": 0.03}) == pytest.approx(
-        0.30, abs=0.03
-    )
+    assert _move(base, Arm(), ctx, 0.30, cfg={**CFG, "base_tolerance": 0.03}) == pytest.approx(0.30, abs=0.03)
 
 
 def test_check_refuses_without_odometry_or_the_arms_status(clock):
@@ -247,9 +241,8 @@ def test_it_drives_the_engines_base_interface_in_mock_mode():
     """The real self.base (mock: dead reckoning, nothing sent), real time: the calls base_drive
     makes are its API."""
     import rclpy
-    from rclpy.callback_groups import ReentrantCallbackGroup
-
     from capability_engine.base import BaseInterface
+    from rclpy.callback_groups import ReentrantCallbackGroup
 
     context = rclpy.context.Context()  # its own: the engine tests may hold the default one
     rclpy.init(context=context)
@@ -307,9 +300,7 @@ def test_the_open_drives_the_base_for_the_push_and_pushes_in_one_goal(fridge, cl
     arm, planner, _ = fridge
     arm.unreachable = _needs_a_move
     base, drive = _driver(clock, arm)
-    assert open_door.run(
-        arm, planner, False, drive_chair=drive
-    )  # a dry run: says it will drive, drives nothing
+    assert open_door.run(arm, planner, False, drive_chair=drive)  # a dry run: says it will drive, drives nothing
     assert "DRIVES THE BASE" in push_open.NEXT_STEP and base.sent == [] and arm.sent == []
     m = re.search(r"DRIVES THE BASE ~(\d+) cm (back|forward)", push_open.NEXT_STEP)
     planned = int(m.group(1)) * (1 if m.group(2) == "back" else -1)
@@ -330,10 +321,7 @@ def test_the_open_drives_the_base_for_the_push_and_pushes_in_one_goal(fridge, cl
     moved = -base.x
     assert abs(moved * 100 - planned) <= 1
     door = json.loads(dc.DOOR_FILE.read_text())
-    assert (
-        door["door_open_deg"] == constants.PUSH_OPEN_TO_DEG
-        and door["push_after_chair_move"] is None
-    )
+    assert door["door_open_deg"] == constants.PUSH_OPEN_TO_DEG and door["push_after_chair_move"] is None
     assert seen["push_after_chair_move"] == pytest.approx(moved)  # the drive really made
     assert door["hinge"][0] == pytest.approx(seen["hinge"][0] + moved)  # the door where it now is
 
@@ -346,9 +334,7 @@ def test_an_open_whose_drive_stops_leaves_no_push_waiting(fridge, clock):
         open_door.run(arm, planner, True, drive_chair=drive)
     assert base.vx == 0.0 and arm.gripper_pos == 0.0  # off the handle, base stopped
     assert json.loads(dc.DOOR_FILE.read_text()).get("push_after_chair_move") is None
-    with pytest.raises(
-        dc.Refused, match="no push waiting"
-    ):  # a chair_moved goal can't push the wrong door
+    with pytest.raises(dc.Refused, match="no push waiting"):  # a chair_moved goal can't push the wrong door
         open_door.run(arm, planner, True, chair_moved=True)
 
 
