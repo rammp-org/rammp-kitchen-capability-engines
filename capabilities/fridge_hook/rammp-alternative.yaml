@@ -51,7 +51,7 @@ params:
   open_hook_tilt_deg: 5
   open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
-  open_hook_lags_deg: [65.0, 70.0, 60.0, 55.0, 45.0]
+  open_hook_lags_deg: [65.0, 60.0, 55.0, 45.0]
   open_hook_home_preset: ""
   # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
   # trajectory at the joints just measured (no streaming session), sent only when that reading is under
