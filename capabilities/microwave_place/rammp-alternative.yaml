@@ -46,7 +46,7 @@ params:
   allow_execute: false
   # Test the touchscreen route without planning or commanding hardware. Keep false for placement runs.
   ui_test_mode: false
-  # flange face to the closed fingertips with the 14 mm sensor puck (m)
+  # closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck does not change it
   tip_past_tool: 0.05955
   # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
   vz_stop: -0.01
