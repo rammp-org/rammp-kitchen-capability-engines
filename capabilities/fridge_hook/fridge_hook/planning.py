@@ -53,6 +53,11 @@ RAISED_RETRIES = 1  # a leg whose cuRobo plan raised (status EXCEPTION, not a pl
 KEYPOINT_TOL_M = 0.015  # a motion counts as done with the tool this close to its last goal
 CONTACT_SPEED = 0.5  # a contact leg (`contact`) runs at this fraction of the free-space speed
 SETTLE_S = 0.3  # after a motion, let the arm's state catch up
+# A through leg's segment checks (Planner._check_segments; the node's open_swing_checks). "pose": one cuRobo request
+# per pose whose (label, world) pair is its own object -- the hook and side swings, a request every 2 deg of door.
+# "stretch": the same per-pose trajectories, the ones that share a world sent as the legs of ONE request, stopping at
+# each pose
+SEGMENT_CHECKS = "pose"
 
 
 class StartNotClear(Refused):
@@ -478,16 +483,27 @@ class Planner:
             label, world = goal.segment_worlds[k]
             before = q_start if start == 0 else qs[start - 1]
             t, qq, qd = timed(before, qs[start : end + 1])
+            legs = [LocalPlan(True, "local IK", t, qq, qd)]
+            if SEGMENT_CHECKS == "stretch":
+                # the poses after this one that are checked against the very same world: each one's own trajectory,
+                # as it would be sent alone, the next leg of this request
+                while end + 1 < len(qs) and goal.segment_worlds[segs[end + 1]][1] is world:
+                    first = end + 1
+                    end = first
+                    pose = goal.segment_worlds[segs[first]]
+                    while end + 1 < len(qs) and goal.segment_worlds[segs[end + 1]] is pose:
+                        end += 1
+                    legs.append(LocalPlan(True, "local IK", *timed(qs[first - 1], qs[first : end + 1])))
             self.push_world(world, label)
             t0 = time.monotonic()
             res = self._ask(
                 partial(
                     self.arm.blend,
-                    [LocalPlan(True, "local IK", t, qq, qd)],
-                    [],
-                    speed_scale=[1.0],
-                    hold=[goal.hold],
-                    hold_orientation=[goal.quat if goal.hold != HOLD_NONE else None],
+                    legs,
+                    [0.0] * (len(legs) - 1),
+                    speed_scale=[1.0] * len(legs),
+                    hold=[goal.hold] * len(legs),
+                    hold_orientation=[goal.quat if goal.hold != HOLD_NONE else None] * len(legs),
                     **self.request_kwargs(),
                 ),
                 f"{goal.label} against {label}",
@@ -495,7 +511,7 @@ class Planner:
             self.plan_s += time.monotonic() - t0
             if not res.success:
                 self.last_failure.update(
-                    min_path_limit_margin_deg=self.limit_margin(qq),
+                    min_path_limit_margin_deg=self.limit_margin(np.vstack([leg.q for leg in legs])),
                     collision_world=label,
                     first_segment_waypoint=start + 1,
                 )

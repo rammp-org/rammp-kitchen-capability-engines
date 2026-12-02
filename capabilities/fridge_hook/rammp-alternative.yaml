@@ -56,6 +56,12 @@ params:
   # Before the hook's jaws open, hold the arm at its measured joints in position control
   # (a joint_position streaming session opened and closed). false: the jaws open under the pull's impedance.
   open_hook_hold_before_release: false
+  # Planning speed (all off: as before). open_swing_checks stretch: the swing's per-pose door checks
+  # that share one door world go to cuRobo as the legs of one request (pose: a request each).
+  # open_fresh_start_frame true: the run's start frame is the first one captured after the goal, not
+  # the camera's last frame of the action before (a 2 s wait for its pose once it is over 10 s old).
+  open_swing_checks: pose
+  open_fresh_start_frame: false
   open_pull_kq: [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
   open_pull_zeta: 1.5
   open_pull_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
@@ -160,6 +166,9 @@ params:
   planner_base_layers: [/config/robot/curobo/layer_mebot_floor.yaml]
   planner_restore_world: world.yaml
   planner_sweep_config: /config/robot/curobo/planner.yaml
+  # planner_poll_s: how often a request to the planner polls for its answer, in seconds (0.002 on the
+  # chair's replay); 0 = arm.poll_s, as before. Motions keep arm.poll_s.
+  planner_poll_s: 0.0
   # How each look measures the door's direction: handle_model (the printed handle's model fit to SAM 3's
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).

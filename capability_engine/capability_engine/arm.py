@@ -123,6 +123,10 @@ DIAGNOSTICS_STALE_S = 3.0  # /diagnostics (1 Hz) older than this is an error
 GOAL_ACCEPT_S = 5.0  # how long a motion waits for the driver to accept or reject its goal
 RESULT_MARGIN_S = 30.0  # a trajectory's result may come this long after its planned duration
 POLL_S = 0.01  # how often a running motion polls its result, its monitor and the action's cancel
+# ... and how often a request to the cuRobo planner (a plan, a blend, a world) polls for its answer;
+# None: POLL_S. A capability that asks the planner often sets it lower (the fridge's
+# planner_poll_s): a check cuRobo answers in a few ms otherwise waits out two POLL_S sleeps
+PLANNER_POLL_S = None
 CANCEL_SETTLE_S = 0.4  # after cancelling a goal, how long to wait for the driver to settle it
 SUCCESSFUL = 0  # error_code of a goal that succeeded
 PREEMPTED = -6  # error_code of a goal settled by a cancel
@@ -212,12 +216,12 @@ def _rammp(method):
     return call
 
 
-def wait_until(ready, timeout_s, ctx=None):
-    """Poll ready() every POLL_S: True once it is, False after `timeout_s`. Raises the engine's
-    Cancelled once `ctx` (an action's) is cancelled, and whatever ready() raises (NotInAction
-    once the action has ended). Every wait that observes a cancel goes through here; the few that
-    do not (settling a cancelled goal or a stream, GO_TO_SETTLE_S, HALT_STATUS_WAIT_S) are bounded
-    and counted in ArmInterface.worst_settle_s()."""
+def wait_until(ready, timeout_s, ctx=None, *, poll_s=None):
+    """Poll ready() every POLL_S (or `poll_s`): True once it is, False after `timeout_s`. Raises
+    the engine's Cancelled once `ctx` (an action's) is cancelled, and whatever ready() raises
+    (NotInAction once the action has ended). Every wait that observes a cancel goes through here;
+    the few that do not (settling a cancelled goal or a stream, GO_TO_SETTLE_S, HALT_STATUS_WAIT_S)
+    are bounded and counted in ArmInterface.worst_settle_s()."""
     deadline = time.monotonic() + timeout_s
     while True:
         if ready():
@@ -226,7 +230,7 @@ def wait_until(ready, timeout_s, ctx=None):
             ctx.checkpoint()  # raises the engine's Cancelled
         if time.monotonic() > deadline:
             return False
-        time.sleep(POLL_S)
+        time.sleep(poll_s or POLL_S)
 
 
 def _remaining(timeout_s, deadline):
@@ -1130,8 +1134,12 @@ class ArmInterface:
         the goal runs; True cancels the goal and sets monitor_stopped. `path`: record last_path.
         `moves`: a goal that moves the arm (not a plan), so a refusal says nothing moved."""
         ctx = self._ctx
+        poll_s = POLL_S if moves else PLANNER_POLL_S or POLL_S
         wait_until(
-            lambda: send.done() or not self._in_action, _remaining(GOAL_ACCEPT_S, deadline), ctx
+            lambda: send.done() or not self._in_action,
+            _remaining(GOAL_ACCEPT_S, deadline),
+            ctx,
+            poll_s=poll_s,
         )
         gh = send.result() if send.done() else None
         with self._alive(ACTION_ENDED_MESSAGE):  # end_action() settles it then
@@ -1164,7 +1172,7 @@ class ArmInterface:
                 if monitor is not None and not self.monitor_stopped and monitor():
                     self.monitor_stopped = True
                     self._cancel(gh)  # the driver stops the arm, then settles PREEMPTED
-                time.sleep(POLL_S)
+                time.sleep(poll_s)
             if rf.done():
                 res = rf.result()
         except BaseException as e:
@@ -1484,8 +1492,12 @@ class ArmInterface:
             future = client.call_async(request)
             if on_sent is not None:
                 on_sent(future)
+        poll_s = PLANNER_POLL_S if path.startswith("/rammp_curobo/") else None
         if not wait_until(
-            lambda: self._live(future.done), _remaining(SERVICE_CALL_S, deadline), ctx
+            lambda: self._live(future.done),
+            _remaining(SERVICE_CALL_S, deadline),
+            ctx,
+            poll_s=poll_s,
         ):
             self._fail(Refused, f"{path}: no answer in {SERVICE_CALL_S:g} s")
         return future.result()

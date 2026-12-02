@@ -13,6 +13,7 @@ from functools import partial
 import numpy as np
 import rammp_arm
 from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
+from capability_engine import arm as arm_module
 from capability_ui import RunUI, cancel_own_run
 
 from fridge_hook._door import common as dc
@@ -117,6 +118,9 @@ PARAMS = {
     "planner_world_dir_in_planner": "",
     "planner_base_layers": ["/config/robot/curobo/layer_mebot_floor.yaml"],
     "planner_restore_world": "world.yaml",
+    # how often a request to the planner polls for its answer (s); 0: arm.poll_s (0.01), as before. A hook open asks
+    # the planner about 80 things before it moves, each answered in a few ms and each then waiting out two polls
+    "planner_poll_s": 0.0,
     "planner_sweep_config": "/config/robot/curobo/planner.yaml",
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
@@ -188,6 +192,13 @@ PARAMS = {
     "open_hook_hold_before_release": False,
     # the hook grasp's tilt, deg (+ nose-down, 0 level); 25 is the front grasp's first tilt
     "open_hook_tilt_deg": 25,
+    # the swing's checks against the door where it is (side and hook pulls). pose: one cuRobo request per 2 deg pose, as
+    # before. stretch: the same per-pose trajectories, the ones checked against one world (6 deg of door) in one request
+    "open_swing_checks": "pose",
+    # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
+    # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
+    # goal (waited for 0.5 s at most, as before)
+    "open_fresh_start_frame": False,
     # the pull's joint impedance (constants.PULL_GAINS, PULL_PATH_TOL_RAD), j1..j7: stiffness N m/rad (at most 400),
     # damping ratio, torque limits N m (at most 39 for j1-j4, 9 for j5-j7) and the tracking limit rad
     "open_pull_kq": [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0],
@@ -414,6 +425,7 @@ class Capability(CapabilityEngine):
             hook_home_preset=self.cfg["open_hook_home_preset"],
             hook_hold_before_release=self.cfg["open_hook_hold_before_release"],
             hook_tilt_deg=self.cfg["open_hook_tilt_deg"],
+            swing_checks=self.cfg["open_swing_checks"],
             pull_kq=self.cfg["open_pull_kq"],
             pull_zeta=self.cfg["open_pull_zeta"],
             pull_torque_limit=self.cfg["open_pull_torque_limit"],
@@ -476,6 +488,10 @@ class Capability(CapabilityEngine):
             stereo = [stereo] if all(stereo) else []
             full = _base_topics()
             motion.BAG = lambda run_dir: RunBag(self, run_dir, cams, self.cfg["bag_frame_hz"], extra, stereo, full)
+        motion.FRESH_START_FRAME = bool(self.cfg["open_fresh_start_frame"])
+        if not 0.0 <= self.cfg["planner_poll_s"] <= 0.05:
+            raise ValueError("planner_poll_s must be from 0 (arm.poll_s) to 0.05 s")
+        arm_module.PLANNER_POLL_S = float(self.cfg["planner_poll_s"]) or None
         self._fk = None  # the arm's forward kinematics, from its model (read in the first action)
         self._stage = None
         if self.cfg["stage_viz_enabled"] and not self.mock:

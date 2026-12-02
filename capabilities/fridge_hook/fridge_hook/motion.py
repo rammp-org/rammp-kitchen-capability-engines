@@ -35,6 +35,12 @@ def _set_console(path):
 
 
 BAG = None  # (run_dir) -> a recorder with close() (bag.RunBag; the node sets it, record_bag); None records nothing
+# The run's start frame (logged_run): the camera keeps the last frame of the action before this one (its subscription
+# is the action's), so the frame saved as "<what>_start" was that old one, and once it is older than the transform
+# buffer (10 s) its stamped camera pose waits out perception.TF_TIMEOUT_S, 2 s, before the latest is taken (chair runs
+# 126-129 of 2026-12-01: 2.1-2.2 s from the goal to the first look; 0.15 s in runs 118 and 125). True (the node's
+# open_fresh_start_frame): only a frame captured after the goal is saved
+FRESH_START_FRAME = False
 BAG_MIN_FREE_GB = 2.0  # no bag with less than this free on the data disk (~75 MB a minute a camera at 1 frame a
 # second, ~30 more with the wrist camera's stereo pair)
 
@@ -96,6 +102,11 @@ def logged_run(what, ai, log_args, speed, task, *, fast=False):
         _set_console(log.dir / "console.log")
         to_console("INFO", f"run log: {log.dir}")
         bag = timing.timed("debug_bag_start")(_start_bag)(log.dir)
+        if FRESH_START_FRAME:
+            try:
+                dc.camera().require_frames_after_now()
+            except Refused:  # no camera (mock): log.frame says so
+                pass
         log.frame(f"{what}_start", timeout_s=0.5)
         ok = task()
         log.event(what, ok=ok)

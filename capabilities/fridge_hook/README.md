@@ -38,6 +38,9 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_hold_before_release`                  | `false`. `true` holds the arm at its measured joints in position control before the jaws open.          |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
+| `open_swing_checks`                              | `pose`. `stretch` sends the swing's door checks that share a door world to cuRobo as one request.       |
+| `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
+| `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales

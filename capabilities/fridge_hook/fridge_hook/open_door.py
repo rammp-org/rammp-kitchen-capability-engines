@@ -324,6 +324,7 @@ def configure(
     hook_home_preset="",
     hook_hold_before_release=False,
     hook_tilt_deg=25,
+    swing_checks="pose",
     pull_kq=None,
     pull_zeta=None,
     pull_torque_limit=None,
@@ -357,6 +358,9 @@ def configure(
     if not -40 <= int(hook_tilt_deg) <= 40:
         raise ValueError("open_hook_tilt_deg must be from -40 to 40 deg")
     HOOK_TILT_DEG = int(hook_tilt_deg)
+    if swing_checks not in ("pose", "stretch"):
+        raise ValueError("open_swing_checks must be pose or stretch")
+    pl.SEGMENT_CHECKS = swing_checks
     if hook_lineup_m is not None:
         if hook_lineup_m != 0 and not 0.05 <= hook_lineup_m <= 0.20:
             raise ValueError("open_hook_lineup_m must be 0 (the front grasp's) or from 0.05 to 0.20 m")
