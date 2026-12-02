@@ -11,6 +11,16 @@
 
 T1–T4 are four terminals on the robot's computer: T1 sheppy, T2 the fridge node, T3 goals, T4 the e-stop.
 
+## Unit tests
+
+`test/` runs on any x86 machine, no robot: the planning on a fake cuRobo (`test/fridge_fake.py`, no collision
+checks), the detection, the base drive and the UI. They run in the repo's arm-test image, which has the flatbot URDF
+the fake planner's IK reads; CI doesn't run them, so run them before a fridge PR:
+
+```bash
+make test-arm ARGS=capabilities/fridge/test
+```
+
 ## Set up
 
 ```bash

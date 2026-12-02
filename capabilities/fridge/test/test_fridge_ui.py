@@ -15,13 +15,13 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from capability_engine import Cancelled, EngineError
 from capability_ui import DONE, STOP, STOPPED_MESSAGE, panel_open
 from door_common import common as dc
-from fridge import close_door, constants, open_door, push_open
-from fridge import constants as F
 from fridge_fake import door_is_open, fridge  # noqa: F401 -- fridge: the fake-planner fixture
 
-from capability_engine import Cancelled, EngineError
+from fridge import close_door, constants, open_door, push_open, ui_text
+from fridge import constants as F
 
 fridge_node = None  # fridge.node, imported by the fixture below
 
@@ -62,9 +62,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch, _fridge_node):
     c = Clock()
-    monkeypatch.setattr(
-        fridge_node, "time", types.SimpleNamespace(monotonic=c.monotonic, sleep=c.sleep)
-    )
+    monkeypatch.setattr(fridge_node, "time", types.SimpleNamespace(monotonic=c.monotonic, sleep=c.sleep))
     return c
 
 
@@ -145,11 +143,7 @@ def engine(*outcomes, mock=False, allow_execute=True):
         cap._drove = False  # as the real _execute: per goal attempt
         out = queue.pop(0)
         if callable(out) and not isinstance(out, BaseException):
-            out = (
-                out(action_id, params, cap)
-                if getattr(out, "with_cap", False)
-                else out(action_id, params)
-            )
+            out = out(action_id, params, cap) if getattr(out, "with_cap", False) else out(action_id, params)
         if isinstance(out, BaseException):
             raise out
         return out
@@ -218,9 +212,7 @@ def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
     assert constants.START_JOINTS_DEG == (103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5)
     assert ui["open_door_ui"][2] == {"execute": True, "speed": 0.7}
     assert ui["open_door_drive_ui"][2]["speed"] == 0.7
-    assert ui["close_door_ui"][2] == {
-        "execute": True
-    }  # the close's own 0.7: slower doesn't shut it
+    assert ui["close_door_ui"][2] == {"execute": True}  # the close's own 0.7: slower doesn't shut it
     for ui_id in ("open_door_drive_ui", "close_door_drive_ui"):
         assert ui[ui_id][2]["drive_base"] is True and ui[ui_id][2]["base_speed"] == 0.03
     declared = {a.action_id: a.label for a in fridge_node.Capability.actions}
@@ -287,7 +279,7 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
     assert ctx.cancel and len(cap.calls) == 1
     stopped = ctx.panels[-1]
     assert stopped["title"] == "Open fridge: stopped"
-    assert stopped["message"] == f"{STOPPED_MESSAGE} {fridge_node.UI_STOPPED_OPEN}"
+    assert stopped["message"] == f"{STOPPED_MESSAGE} {ui_text.STOPPED_OPEN}"
     assert stopped["buttons"] == [DONE] and stopped["style"] == "warning"
     assert clock.t < 1.0  # ended at Done
 
@@ -326,7 +318,7 @@ def test_a_refusal_offers_the_same_button_again(clock):
     assert press(cap, "open_door_ui", ctx) == OK
     retry = ctx.panels[1]
     assert retry["title"] == "Couldn't open the fridge"
-    assert "Press Open Fridge Door to try again" in retry["message"]
+    assert "press Open Fridge Door to try again" in retry["message"]
     assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge Door"}, STOP]
     assert "NO DETECTION" not in retry["message"]  # the log has it, not the UI
     assert len(cap.calls) == 2
@@ -354,19 +346,19 @@ def test_stop_instead_of_retry_cancels_the_run(clock):
         (
             EngineError("refused", "x -- stopping, the hand on the handle", True),
             "open_door_ui",
-            "safety check",
+            "Open the gripper and move the arm off the handle",
             True,
         ),
         (
             EngineError("stopped", "the open stopped short", True),
             "open_door_ui",
-            "stopped partway",
+            "The arm stopped.",
             True,
         ),
         (
             EngineError("stopped", "the close stopped short", True),
             "close_door_ui",
-            "stopped partway",
+            "The arm stopped.",
             False,
         ),
         (
@@ -396,7 +388,8 @@ def test_a_bug_shows_the_generic_failure_and_is_reraised(clock):
     with pytest.raises(KeyError) as raised:
         press(cap, "close_door_ui", ctx)
     assert raised.value is bug
-    assert ctx.panels[-1]["message"] == fridge_node.UI_ERROR_OTHER
+    assert ctx.panels[-1]["message"] == ui_text.failure("close", None)
+    assert ctx.panels[-1]["message"].startswith("Something unexpected went wrong")
 
 
 def test_a_cancel_shows_no_failure(clock):
@@ -412,7 +405,7 @@ def test_execution_off_says_so_and_runs_nothing(clock):
     with pytest.raises(EngineError) as raised:
         press(cap, "open_door_ui", ctx)
     assert raised.value.error_code == "execution_disabled" and cap.calls == []
-    assert "allow_execute is false" in ctx.panels[-1]["message"]
+    assert "Arm motion is turned off" in ctx.panels[-1]["message"]
     assert "holding the handle" not in ctx.panels[-1]["message"]  # nothing moved
 
 
@@ -454,9 +447,7 @@ def test_no_ui_session(clock):
     cap = engine(OK)
     assert press(cap, "go_to_start_ui", Ctx(clock, session=False)) == OK
     cap = engine(pulled_asking(0.05))
-    assert press(cap, "open_door_ui", Ctx(clock, session=False))[
-        "executed"
-    ]  # its note says the move
+    assert press(cap, "open_door_ui", Ctx(clock, session=False))["executed"]  # its note says the move
     assert len(cap.calls) == 1
     close_refusal = EngineError("refused", "Move the WHEELCHAIR ...", True)
     cap = engine(lambda a, p: (setattr(close_door, "LAST_CHAIR_BACK", 0.1), close_refusal)[1])
@@ -528,11 +519,7 @@ def test_every_panel_matches_the_bridge_schema(clock):
     ctx = Ctx(clock, ["retry", "continue", "done"])
     press(cap, "open_door_ui", ctx)
     for panel in ctx.panels:
-        assert (
-            {"title", "message", "buttons"}
-            <= set(panel)
-            <= {"title", "message", "buttons", "style"}
-        )
+        assert {"title", "message", "buttons"} <= set(panel) <= {"title", "message", "buttons", "style"}
         assert all(set(b) == {"button_id", "label"} for b in panel["buttons"])
         assert STOP in panel["buttons"] or panel["buttons"] == [DONE]  # Stop, or the final Done
         json.dumps(panel)
@@ -566,9 +553,7 @@ def drove_then(error):
 @pytest.mark.parametrize("ui_id", ["close_door_drive_ui", "open_door_drive_ui"])
 def test_no_retry_once_the_wheelchair_drove(clock, ui_id):
     """A retry would drive the picked move again from where the chair now is (TESTING.md)."""
-    error = EngineError(
-        "refused", "after the wheelchair move the close no longer plans -- the arm holds.", True
-    )
+    error = EngineError("refused", "after the wheelchair move the close no longer plans -- the arm holds.", True)
     cap, ctx = engine(drove_then(error)), Ctx(clock, ["done"])
     with pytest.raises(EngineError) as raised:
         press(cap, ui_id, ctx)
@@ -598,9 +583,7 @@ def test_an_executed_close_refuses_naming_its_move_and_continue_closes(fridge): 
     assert open_door.run(arm, planner, False, save_door=True)
     first = {}
 
-    def unreachable(
-        pos, quat, obstacles
-    ):  # the door where it stands: no plan; moved with the chair: plans
+    def unreachable(pos, quat, obstacles):  # the door where it stands: no plan; moved with the chair: plans
         if not (isinstance(obstacles, list) and door_is_open(obstacles)):
             return False
         door = np.round(next(b for b in obstacles if b["name"] == "door")["position"], 4).tolist()
@@ -621,9 +604,7 @@ def test_an_executed_close_refuses_naming_its_move_and_continue_closes(fridge): 
 
 def test_an_executed_open_that_needs_a_move_reports_it_in_next_move(fridge):  # noqa: F811
     arm, planner, _ = fridge
-    arm.unreachable = lambda pos, quat, obstacles: (
-        isinstance(obstacles, list) and door_is_open(obstacles)
-    )
+    arm.unreachable = lambda pos, quat, obstacles: (isinstance(obstacles, list) and door_is_open(obstacles))
     assert open_door.run(arm, planner, True)  # the pull, off the handle, then it asks
     move = open_door.LAST_PLAN["after"].chair_move
     assert move and push_open.NEXT_MOVE == pytest.approx(move)

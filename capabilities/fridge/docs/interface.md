@@ -145,6 +145,8 @@ Panels, in order:
   (and a driving base) stops and holds, then "Stopped. The arm is holding still where it was." with **Done**; after
   an open it adds that the hand may be on the handle (let go with `release_only`), after a drive that the wheelchair
   has moved. The goal ends `Cancelled`.
+- While the base drives the wheelchair (the "(wheelchair drives)" buttons): "The wheelchair is driving itself straight
+  back, away from the fridge, about N cm. Press Stop to stop it." with **Stop**, then the action's own text again.
 - A wheelchair move (the open's push, or the close's planned move; not on the driving buttons): "Move your wheelchair
   straight back, away from the fridge, about N cm, without turning it. Then press Continue ..." with **Continue**
   (runs the rest with `chair_moved`) and **Stop**.
@@ -302,7 +304,6 @@ engine id, so each capability sends its goals under its own name.
 
 | Name                           | Default                                            | Meaning                                                    |
 | ------------------------------ | -------------------------------------------------- | ---------------------------------------------------------- |
-| `arm.tool_z`                   | `0.12`                                             | Tool frame offset along the flange z (m)                   |
 | `arm.dt`                       | `0.02`                                             | Trajectory sample spacing (s)                              |
 | `arm.joint_speed`              | `0.85`                                             | Peak joint speed of joint moves (rad/s)                    |
 | `arm.cart_speed`               | `0.16`                                             | Peak tool speed of Cartesian paths (m/s)                   |
@@ -324,8 +325,6 @@ engine id, so each capability sends its goals under its own name.
 | `arm.go_to_track_deg`          | `2.0`                                              | go_to_joint_config: largest end joint error (deg)          |
 | `arm.max_ik_err`               | `0.02`                                             | IK position error above which a pose is unreachable (m)    |
 | `arm.max_step_jump_deg`        | `20.0`                                             | Largest joint change of a planned step (deg)               |
-| `arm.j6_guard_deg`             | `115.0`                                            | Largest absolute J6 the sim accepts (deg)                  |
-| `arm.j4_guard_deg`             | `144.0`                                            | Largest absolute J4 the sim accepts (deg)                  |
 | `arm.max_continuous_delta_deg` | `170.0`                                            | Largest short-way step of a free joint (deg)               |
 | `arm.keep_out_err`             | `9.0`                                              | IK error reported for a keep-out solution (m)              |
 | `arm.ik_max_iterations`        | `200`                                              | PyBullet IK iterations per solve                           |

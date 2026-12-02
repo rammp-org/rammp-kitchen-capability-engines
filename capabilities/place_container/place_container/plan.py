@@ -7,7 +7,7 @@ up, x forward, y left, origin on the arm base axis. The driver applies the mount
 pitch), so there is no tilt correction here.
 
 Where the container is, along the hand's pointing direction (tool z):
-  flange --TOOL_Z (12 cm)--> tool frame --tip_ahead--> fingertips --BOWL_RADIUS--> container centre
+  flange --TOOL_Z (13.4 cm with the puck)--> tool frame --TIP_PAST_TOOL--> tips --BOWL_RADIUS--> container centre
 The fingers pinch the lip, so the lip is at the tool frame's height and the bottom BOWL_DEPTH below.
 
 The hand holds the container level with the camera on its right (tool x up, tool z = the heading),
@@ -17,8 +17,9 @@ pointed `pitch` deg down so the far side touches the table before the fingers.
 import re
 
 import numpy as np
+import rammp_arm
 from capability_engine import sim
-from rammp_arm import CONTINUOUS, TOOL_Z
+from rammp_arm import CONTINUOUS
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation, Slerp
 
@@ -26,7 +27,9 @@ from scipy.spatial.transform import Rotation, Slerp
 BOWL_RADIUS = 0.055  # m, centre to the wall the fingertips are pushed in to
 LIP_WIDTH = 0.03175  # m, 1.25 in: the flat lip past BOWL_RADIUS
 BOWL_DEPTH = 0.08  # m, lip (= tool frame height) to the bottom
-FLANGE_TO_TIP = 0.17955  # m, flange face to the closed fingertips (Gen3 + 2F-85; not ruler-measured)
+# m, the closed fingertips past the tool frame (2F-85; not ruler-measured): the gripper alone, so the
+# sensor puck, which moves the tool frame, doesn't change it (was FLANGE_TO_TIP 0.17955 = 0.120 + this)
+TIP_PAST_TOOL = 0.05955
 PLACE_PITCH_DEG = 5.0  # the hand points this many deg down while placing
 # --- the motion ---
 SAFE_HEIGHT = 0.30  # m, tool frame above the table while carrying the container over to the spot
@@ -60,7 +63,7 @@ IK_ROT_TOL_DEG = 1.0
 # which refuses a goal any closer (GOAL_IN_LIMIT_MARGIN), plus 0.02 of slack: the solver pins a joint ON
 # its bound, and at exactly 0.10 the driver refused it (flatbot, 2026-11-12: J6 at the retreat's end).
 # Without any margin a retreat that ran out of elbow room looked complete (2026-11-10: J4 at 2.570).
-LIMIT_MARGIN = 0.12
+LIMIT_MARGIN = sim.JOINT_LIMIT_MARGIN_RAD + 0.02
 MAX_STEP_JUMP_DEG = 120.0  # one joint move
 UP = np.array([0.0, 0.0, 1.0])
 
@@ -78,9 +81,9 @@ def wrap_deg(rad):
     return np.degrees(wrap(rad))
 
 
-def hold_reach(flange_to_tip=FLANGE_TO_TIP):
+def hold_reach(tip_past_tool=TIP_PAST_TOOL):
     """Container centre in front of the tool frame (m)."""
-    return BOWL_RADIUS + flange_to_tip - TOOL_Z
+    return BOWL_RADIUS + tip_past_tool
 
 
 def hand_orientation(heading, camera_left=False, pitch_deg=PLACE_PITCH_DEG):
@@ -132,13 +135,13 @@ class Model:
     model, rooted at arm_mount). fk() gives 4x4 poses in arm_mount of the tool frame (the sim's ee
     link, arm_tool_frame), the flange or the fingertips."""
 
-    def __init__(self, flange_to_tip=FLANGE_TO_TIP, pitch_deg=PLACE_PITCH_DEG):
+    def __init__(self, tip_past_tool=TIP_PAST_TOOL, pitch_deg=PLACE_PITCH_DEG):
         import pybullet as p
 
         self.scene, self.rb = sim.make_sim()
-        self.flange_to_tip = float(flange_to_tip)
+        self.tip_past_tool = float(tip_past_tool)
         self.pitch = float(pitch_deg)
-        self.reach = hold_reach(self.flange_to_tip)
+        self.reach = hold_reach(self.tip_past_tool)
         info = [p.getJointInfo(self.rb.robot_id, j, physicsClientId=self.rb.physics_client_id) for j in sim.ARM]
         # (lower, upper) in rad; continuous joints come back as lower > upper
         self.limits = [(float(i[8]), float(i[9])) for i in info]
@@ -148,7 +151,7 @@ class Model:
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat(quat).as_matrix()
         T[:3, 3] = pos
-        offset = {"tool": 0.0, "flange": -TOOL_Z, "tip": self.flange_to_tip - TOOL_Z}[link]
+        offset = {"tool": 0.0, "flange": -rammp_arm.TOOL_Z, "tip": self.tip_past_tool}[link]
         T[:3, 3] += offset * T[:3, 2]
         return T
 
@@ -156,10 +159,17 @@ class Model:
         return bowl_tilt_deg(self.fk(q)[:3, :3], self.pitch)
 
     def limit_violations(self, q):
+        """The joints of q the driver would refuse: past a limit or within its joint_limit_margin_rad of one
+        (sim.JOINT_LIMIT_MARGIN_RAD; cuRobo's band, as sim.limit_room). With the raw limits, a back-out ending
+        0.07-0.09 rad from J4's limit planned, then cuRobo's check refused it (gen_1_5, 2026-11-19)."""
+        m = sim.JOINT_LIMIT_MARGIN_RAD
         bad = []
         for i, (v, (lo, hi)) in enumerate(zip(q, self.limits, strict=True)):
-            if lo < hi and not (lo <= v <= hi):
-                bad.append(f"J{i + 1} {np.degrees(v):.0f} deg (limit {np.degrees(lo):.0f}..{np.degrees(hi):.0f})")
+            if lo < hi and not (lo + m <= v <= hi - m):
+                bad.append(
+                    f"J{i + 1} {np.degrees(v):.0f} deg (limit {np.degrees(lo):.0f}..{np.degrees(hi):.0f}, "
+                    f"the driver keeps {np.degrees(m):.1f} deg off it)"
+                )
         return bad
 
     def ik(self, pos, quat, seed, restarts=10, rot_weight=0.2, stay=0.0):
@@ -710,6 +720,49 @@ class VzContact:
             return False
         self.moved = self.moved or vz < -self.moving
         self.count = self.count + 1 if self.moved and vz >= self.stop else 0
+        return self.count >= self.need
+
+
+class FzContact:
+    """Contact on the way down from the wrist force (/ee_state force z, in arm_mount: + = the table pushing up):
+    fz `rise` N or more above the hand's free-air fz for `hits` new messages in a row = the container is on
+    something. It catches what VzContact can't: a touch inside contact_ignore_m, or a hand lagging its command too
+    much to "move then stop" (gen_1_5, 2026-11-20 02:33: a table 2.5 cm higher than marked, fz -4.5 -> +20 N, the
+    speed test never fired).
+    The free-air fz is the median of `baseline_n` messages taken once the SAG IS OVER: the hand has fallen faster
+    than `still_vz` and then moved slower than it for `still_n` messages in a row, or `max_wait_s` has passed;
+    `skip_n` messages after that are left out (the step's own spike: 03:02 read -0.7 there, -2.2 a moment on). The
+    wrench is estimated from the joint torques, and it reads differently while the compliant arm falls through its
+    sag than once it holds: at the sag's end fz stepped up 2.5-7 N with nothing touched (gen_1_5 11-20 03:02 and
+    03:05, the latter taken as contact 6% into the lowering when the free air was taken during the sag).
+    rise <= 0: off."""
+
+    def __init__(self, rise=5.0, hits=3, baseline_n=10, still_vz=0.01, still_n=3, max_wait_s=1.5, skip_n=10):
+        self.rise, self.need, self.baseline_n = float(rise), int(hits), int(baseline_n)
+        self.still_vz, self.still_n, self.max_wait_s = float(still_vz), int(still_n), float(max_wait_s)
+        self.skip_n = int(skip_n)
+        self.fell, self.still, self.settled, self.skipped = False, 0, False, 0
+        self.seen, self.count, self.baseline = [], 0, None
+
+    def update(self, fz, vz, t):
+        """One new /ee_state message: fz (N), the hand's vz (m/s, + up), t (s since the lowering started).
+        True once it is contact."""
+        if self.rise <= 0:
+            return False
+        if self.baseline is None:
+            if not self.settled:
+                self.fell = self.fell or vz < -self.still_vz
+                self.still = self.still + 1 if self.fell and abs(vz) < self.still_vz else 0
+                self.settled = self.still >= self.still_n or t >= self.max_wait_s
+                return False
+            if self.skipped < self.skip_n:
+                self.skipped += 1
+                return False
+            self.seen.append(float(fz))
+            if len(self.seen) >= self.baseline_n:
+                self.baseline = float(np.median(self.seen))
+            return False
+        self.count = self.count + 1 if float(fz) - self.baseline >= self.rise else 0
         return self.count >= self.need
 
 
