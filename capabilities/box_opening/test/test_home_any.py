@@ -925,6 +925,43 @@ def test_a_runs_first_home_stops_with_the_arm_holding_where_the_step_out_cannot_
     assert node.error_for("open_box", 3, out.splitlines()).error_code == "not_home"
 
 
+class HomeRefusedClient(HangsClient):
+    """HangsClient whose planner refuses every way home: from where the step out leaves the arm too."""
+
+    def plan_to_joints(self, q7, start_joints):
+        super().plan_to_joints(q7, start_joints)
+        return SimpleNamespace(success=False, message="MotionGenStatus.TRAJOPT_FAIL", trajectory=None)
+
+
+def test_a_runs_first_home_refused_after_the_step_out_flew_stops_with_the_arm_holding(monkeypatch, tmp_path, capsys):
+    """Review of 2026-12-02: the step out of the padding flies while home is planned. Where it flew and home was
+    then refused, home_first said "not starting ... the arm is probably down at the table" and returned False,
+    which main ends exit 3 (not_home, recoverable) though the arm had moved. It ends as an arm that holds, as
+    where the step out falls short: its STOP line, then StepOutStopped (main's exit 1)."""
+    from conftest import runner as make_runner
+
+    from box_opening import node
+    from box_opening.tasks import press_demo
+
+    ctx, _chain, client, q = _in_the_slab(monkeypatch, tmp_path, client=HomeRefusedClient())
+    with pytest.raises(core.StepOutStopped):
+        press_demo.home_first(ctx, make_runner(client, tmp_path), True, list(HOME))
+    assert len(client.stood) >= 1 and len(client.executed) == len(client.stood)  # the steps out flew, no home
+    assert client.joint_starts[0] == pytest.approx(client.stood[-1])  # home asked for from where the arm stood
+    out = capsys.readouterr().out
+    assert "not starting" not in out and "probably down at the table" not in out
+    last = [ln for ln in out.splitlines() if "STOP" in ln][-1]
+    assert "[press_demo] STOP: the step out of the chair and user's padding flew, and no way to the rest pose" in last
+    assert "The arm holds where it stands" in last and "nothing moved" not in last.lower()
+    err = node.error_for("open_box", 1, out.splitlines())
+    assert err.error_code == "arm_holds" and err.recoverable is False
+    # a preview flies no step: the same refusal is still a start refused with nothing moved (exit 3)
+    client.live = list(q)
+    flown = len(client.executed)
+    assert not press_demo.home_first(ctx, make_runner(client, tmp_path), False, list(HOME))
+    assert len(client.executed) == flown and "not starting" in capsys.readouterr().out
+
+
 def test_home_arm_flies_the_step_out_as_it_plans_only_when_it_executes(monkeypatch, tmp_path):
     import sys
 

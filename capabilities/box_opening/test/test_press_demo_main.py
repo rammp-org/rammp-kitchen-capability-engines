@@ -1714,6 +1714,27 @@ def test_the_scene_cameras_lid_top_goes_with_a_wrist_find_taken_for_its_containe
     assert code == 0 and seen == [None, None]
 
 
+def test_the_lower_cameras_top_a_round_pressed_down_to_is_not_the_next_rounds(monkeypatch, tmp_path):
+    """Review of 2026-12-02: reach_press sets ctx.press_low_top_z at its aim (the lower camera's top the stroke
+    reaches on down to), and the next round's proof plans its stroke with it (depth_press.low_top_kw) before
+    that round's aim sets its own. Kept across a guided round, the proof from the chair's new place stroked
+    down to the last place's lid: each round starts with none."""
+    from types import SimpleNamespace
+
+    from box_opening.tasks.reach_press import NO_WAY_IN
+
+    seen, codes = [], [NO_WAY_IN, 0]
+
+    def round_(ctx):
+        seen.append(getattr(ctx, "press_low_top_z", None))
+        ctx.press_low_top_z = 0.385  # (as an aim leaves one where the wrist's top is the lower)
+        return SimpleNamespace(code=codes.pop(0))
+
+    _guided_by(monkeypatch)  # (guide_chair stood in for: what clears it here is the round's own start)
+    code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute", "--guide"], round_)
+    assert code == 0 and seen == [None, None]
+
+
 def test_the_guidance_is_handed_the_place_no_press_planned_for_which_may_be_a_look_agains_lid(monkeypatch, tmp_path):
     """Review of 2026-11-20: a look again's lid did not plan, the reach-out answered NO_WAY_IN, and main handed
     the guidance its own scene fix, 16-19 cm from the lid. The engine bars the cell of the place it is handed:

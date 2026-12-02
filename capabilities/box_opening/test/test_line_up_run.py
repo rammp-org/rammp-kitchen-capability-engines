@@ -914,9 +914,11 @@ def test_what_the_cameras_measured_before_the_chair_moves_is_forgotten(guided):
     """The owner's rule: the table's height and extent, what stands on it, only from the cameras, each time.
     The run measured them from where the chair stood. After the move they are true of nowhere: the table's
     extent is in the arm's frame, and the counter's edges the arm is held out of would stand in the air."""
+    guided.ctx.press_low_top_z = 0.2945  # the lower camera's top the last press reached down to (reach_press)
     _guiding(guided, Round(2, go=True))
     ctx = guided.ctx
     assert ctx.cpose is None and ctx.counter_boxes is None and ctx.survey_clouds is None
+    assert ctx.press_low_top_z is None  # (review of 2026-12-02: the next place's proof stroked down to it)
     assert ctx.wrist_far is None and ctx.home_ahead is None
     assert guided.obstacles == [[]]  # the body check's run-time boxes cleared
     assert ctx.worlds.table_top_z is None and ctx.worlds.table_extent is None
