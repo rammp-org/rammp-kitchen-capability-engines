@@ -662,58 +662,78 @@ the UI (the base class's `ctx.update_user_panel()`, to the bridge's
   "title": "Opening the container",
   "message": "Pressing the button",
   "progress": {"phase": "press", "pct": 35.0, "message": "Pressing the button", "pausable": false},
-  "buttons": [{"button_id": "cancel", "label": "Cancel", "style": "warning"}]
+  "buttons": [{"button_id": "cancel", "label": "Stop", "style": "warning"}]
 }
 ```
 
 `message` is the progress message of the phase the run is in, `pct` the same
 fraction on the UI bar's scale, 0 to 100 (`docs/UI_JSON_SCHEMA.md`; the
-progress the orchestrator gets stays 0 to 1). The one button is **Cancel**, and
+progress the orchestrator gets stays 0 to 1). The one button is **Stop** (id `cancel`), and
 it is the orchestrator's cancel: the base class's own `CANCEL`, so the run gets
 its Ctrl+C (the motion in flight is cancelled first and the arm holds where it
 is), the action ends cancelled, and nothing is written to the world state after
-it. There is no Pause: a run cannot pause. Once the run is being stopped (Cancel,
+it. There is no Pause: a run cannot pause. Once the run is being stopped (Stop,
 the orchestrator's cancel, or the 90 s budget) the panel says so
 (`Cancelled: the arm is stopping where it is`) and has no button left.
 
 The run's own panel asks the user nothing and the run never waits on it (a
 line-up's panel does: below). It is sent as
 the phase changes, and again every second so a panel the bridge took down comes
-back with its Cancel; the base class closes it as the action ends, with the
+back with its Stop; the base class closes it as the action ends, with the
 token. The node acquires no `ui_control` of its own. Standalone (no token)
-nothing is sent. Every button carries its `style` (the bridge's
-`USER_INPUT_JSON_SCHEMA.md`): Cancel `warning`, as on the orchestrator's own
-progress panel, Open `normal`.
+nothing is sent. `message` is broken into lines of at most 40 characters
+(`capability_ui.wrap`): the UI does not wrap, and a longer line runs off its
+screen; `progress.message` is left whole. Every button carries its `style` (the
+bridge's `USER_INPUT_JSON_SCHEMA.md`): Stop `warning`, as on the orchestrator's
+own progress panel, Open `normal`.
 
-How the action ended is said on the panel for 5 s before the action ends
-(`END_SHOW_S`), with no button, in one short line:
+How the run ended is shown on a final notice before `execute()` returns
+(`capability_ui.RunUI`, the team's shared panels; words in
+`box_opening/ui_text.py`), with one button, **Done**:
 
-| The end                                                                                                                    | The panel says                                                                                       |
-| -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| the lid off and set down                                                                                                   | `Done. The lid is off, on the table`                                                                 |
-| ended clean with the lid not off                                                                                           | `Finished. The lid was not taken off`                                                                |
-| the person's Cancel (or `n`)                                                                                               | `Cancelled`                                                                                          |
-| an error                                                                                                                   | what its code always means, then `You can try again` (recoverable) or `Ask someone to check the arm` |
-| a line-up nobody answered at `Ready`                                                                                       | `No answer in time. Nothing was pressed. You can try again`                                          |
-| a line-up in which no camera ever saw the container                                                                        | `The arm never saw the container. Nothing was pressed. You can try again`                            |
-| a line-up whose panel the UI stopped showing                                                                               | `The screen lost the arm's panel. Nothing was pressed. You can try again`                            |
-| something in view that cannot be tied to the selected container (`not_found`)                                              | `The arm cannot tell which container you chose. Choose it again. You can try again`                  |
-| two things that could be the container, at the find (`not_found`)                                                          | `The arm cannot choose between two things that could be the container. You can try again`            |
-| what watches delivers nothing: a camera, its pose or calibration, the scene segmenter, a watch fallen silent (`not_found`) | `The arm's vision is not working. Nothing was pressed. You can try again`                            |
-| a fourth request to be guided in one goal (`not_lined_up`)                                                                 | `Ready three times, and the arm could not go on. Nothing was pressed. You can try again`             |
-| any end with the lid still in the fingers                                                                                  | `Cancelled.` or `Stopped.` then `The lid is still in the fingers. Ask someone to check the arm`      |
+| Ended                              | Title                                | Message                                                                                                 |
+| ---------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| Lid off                            | `Opening the container`              | `The container is open. The lid is on the table beside it.` (the mock: `Mock: ... No arm motion.`)      |
+| Ended its own way, no lid set down | `Opening the container`              | `The run finished, but the lid may not be off. Check the container.`                                    |
+| Any `EngineError`                  | `Opening the container: failed`      | What happened in plain words, where the arm (and the lid, if still held) is, what to do; per error code |
+| `not_allowed`                      | `Opening the container: not started` | Switched off on this robot; nothing moved                                                               |
+| The person's own **Stop** (or `n`) | `Opening the container: stopped`     | `Stopped. The arm is holding still where it was.` (and the lid, if still held)                          |
+| The orchestrator's cancel          | none                                 | The orchestrator has taken the UI back                                                                  |
 
-An error's line (`END_SAYS` in `node.py`) says only what its code always means:
-`timeout` is `Taking too long. The run was stopped`, never that the arm stands
-still (a run that had to be killed may leave a motion in flight), and
-`no_press` is `The button was not pressed`. An error's panel has the `style`
-`error`. The whole reason stays in the action's result and the node's log.
+A few ends share their error code with words that are not true of them, and the
+error carries its own (`ui_text.SAYS`): what happened, and what to do where the
+code's is not true of it either. Where the arm is stays the code's
+(`Nothing was pressed.`):
 
-The orchestrator shows no result of its own: its panel returns as the action
-ends. The end is shown only for a goal whose line-ups wait for the person (see
-"How long a line-up may take"), and not where nobody would see it: after the
-orchestrator's own cancel (the screen is its own again), while the node is being
-stopped, or once the bridge has not held the panel for 1.5 s (`END_UNSHOWN_S`).
+| The end                                                                                                                    | What happened                                                           | What to do                         |
+| -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------- |
+| a line-up nobody answered at `Ready` (`not_lined_up`)                                                                      | `No answer came in time.`                                               | the code's                         |
+| a line-up in which no camera ever saw the container (`not_lined_up`)                                                       | `The arm never saw the container.`                                      | the code's                         |
+| a line-up whose panel the UI stopped showing (`not_lined_up`)                                                              | `The screen lost the arm's panel.`                                      | the code's                         |
+| a fourth request to be guided in one goal (`not_lined_up`)                                                                 | `Ready three times, and the arm could not go on.`                       | `Try again.`                       |
+| something in view that cannot be tied to the selected container (`not_found`)                                              | `The arm cannot tell which container you chose.`                        | `Choose it again, then try again.` |
+| two things that could be the container, at the find (`not_found`)                                                          | `The arm cannot choose between two things that could be the container.` | `Try again.`                       |
+| what watches delivers nothing: a camera, its pose or calibration, the scene segmenter, a watch fallen silent (`not_found`) | `The arm's vision is not working.`                                      | `Try again.`                       |
+
+A notice says where the arm is only where the run's last STOP line says it
+(`arm_holds`, `arm_halted`, `lid_dropped`, `lid_put_back`, a stop before
+anything was pressed). Several STOP lines are said before the way home, which
+may not get there (`contact_early`, `box_moved`, ...): those notices say
+nothing about it. A run the node had to kill (its stop's last resort, Stop or
+`timeout`) says so and says no arm state.
+
+A notice waits for **Done** at most 60 s (`NOTICE_S`). Under the
+orchestrator's 120 s rule it never waits past 110 s from the goal's start (the
+120 s less 10). Where the orchestrator restarts its 120 s at every progress item
+(see "How long a line-up may take") the goal's start may be minutes back, and
+the notice waits its whole 60 s, the newest progress sent again the while as all
+through the goal: until 2026-12-02 box opening showed its own end there, 5 s
+with no button, because on the rig (2026-11-19) the screen went from
+`Going home` straight to the orchestrator's own panel. Not tapping never changes
+the result, which is the run's own (error code and its STOP line, as in
+"Errors"). Nothing is shown while the node is being stopped, nor after the
+orchestrator's own cancel. Standalone (no token) no notice is sent and nothing
+waits.
 
 #### Lining up first
 
@@ -735,22 +755,22 @@ came with the orchestrator's token (`orchestrated`), `line_up_far_m`,
 starts: a `ros2 param set` lives only in the running node, and a restart puts
 the deployment's values back.
 
-| Panel message                                                     | Buttons           | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Looking for the container`                                       | Cancel            | Nothing has looked yet (the wrist is turning to its view, the scene camera's first look has not ended), or what watches has had no container for less than 1.5 s: one frame without it is not said as a container the arm cannot see                                                                                                                                                                                                                                                                                     |
-| `The arm cannot see the container. Move the chair in front of it` | Cancel            | What watches delivers frames and has had nothing in them that could be the container for 1.5 s, or one that was seen has not been for 3 s (an instruction that is up stands until then: see below). From the first panel where the run's own look had found none before it asked (and no yes was given yet in this goal). No direction, no distance: none is known. It never ends a line-up: only the line-up's time does                                                                                                |
-| `The arm's vision is not working`                                 | Cancel, then none | What the line-up watches with has delivered nothing for 1.5 s: a camera with no frame, no pose or calibration for its frames, the scene segmenter down or not for this container; or the watch itself has said nothing for 5 s. No word of moving: no move cures it. Standing 10 s, its last 3 s with no button, the action fails `not_found`. Where the line-up watches with the wrist, the scene camera's sightings neither hide the wrist camera's fault nor start its 10 s again                                     |
-| `The arm cannot tell which container you chose`                   | Cancel, then none | What watches HAS something that could be the container in view, and nothing ties it to the selected one: the wrist has a lid and the selected id is in none of the scene camera's detections (`wrist_alone` off). The same 10 s and end. (A lid that stands off the scene camera's line to a selected container the scene camera DOES hold is another thing on the table: the cannot-see sentence, which never ends.) Never of a selected id that is merely absent with nothing in view: that is the cannot-see sentence |
-| `The arm sees two things that could be the container`             | Cancel            | What watches sees two lid-sized tops it cannot choose between (the second may be no container at all). Said while they stand, and it ends nothing: the line-up goes on reading sightings to its own time. Each of these sentences stands 3 s before another of them replaces it                                                                                                                                                                                                                                          |
-| `Move closer, about 15 cm`                                        | Cancel            | Outside the boundary: closer, back, left or right, the larger miss. The opposite of the instruction last given, by under 5 cm, only once it has stood 1 s                                                                                                                                                                                                                                                                                                                                                                |
-| `Hold still, checking`                                            | Cancel            | Inside, not yet still for 1 s, or not yet judged                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `Ready. Open the container?`                                      | Open, Cancel      | Inside, still, and the run plans for it there                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `Press open again when you are in place`                          | none              | The line-up's time passed (see "How long a line-up may take": 35 s from the goal's start, or `ui_line_up_s`; for a goal sent by hand, `Out of time. Start open_box again when you are in place` after 10 minutes): shown 3 s, then the action fails `not_lined_up`                                                                                                                                                                                                                                                       |
-| `Container not seen in time. Press open again in front of it`     | none              | ... and no camera saw the container in all that time (with no UI, `Out of time: the container was never seen. Start open_box again in front of it`): the same end                                                                                                                                                                                                                                                                                                                                                        |
-| `The arm is not at its rest pose: home it, then press open again` | none              | The arm stands off rest (more than a wrist a line-up left turned): shown 3 s, then the action fails `not_home`                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `The wrist is turning back to rest`                               | Cancel            | The line-up is over and the wrist that looked turns back                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `Ending`                                                          | Cancel            | The line-up is over and no wrist turned: the run is ending                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `The screen is not showing this any more`                         | none              | The UI stopped showing the line-up's panel for 20 s (see "How long a line-up may take"): the line-up ends `not_lined_up` and the wrist turns back. Nobody may see it: it is what the panel is sent while that ends                                                                                                                                                                                                                                                                                                       |
+| Panel message                                                     | Buttons         | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Looking for the container`                                       | Stop            | Nothing has looked yet (the wrist is turning to its view, the scene camera's first look has not ended), or what watches has had no container for less than 1.5 s: one frame without it is not said as a container the arm cannot see                                                                                                                                                                                                                                                                                     |
+| `The arm cannot see the container. Move the chair in front of it` | Stop            | What watches delivers frames and has had nothing in them that could be the container for 1.5 s, or one that was seen has not been for 3 s (an instruction that is up stands until then: see below). From the first panel where the run's own look had found none before it asked (and no yes was given yet in this goal). No direction, no distance: none is known. It never ends a line-up: only the line-up's time does                                                                                                |
+| `The arm's vision is not working`                                 | Stop, then none | What the line-up watches with has delivered nothing for 1.5 s: a camera with no frame, no pose or calibration for its frames, the scene segmenter down or not for this container; or the watch itself has said nothing for 5 s. No word of moving: no move cures it. Standing 10 s, its last 3 s with no button, the action fails `not_found`. Where the line-up watches with the wrist, the scene camera's sightings neither hide the wrist camera's fault nor start its 10 s again                                     |
+| `The arm cannot tell which container you chose`                   | Stop, then none | What watches HAS something that could be the container in view, and nothing ties it to the selected one: the wrist has a lid and the selected id is in none of the scene camera's detections (`wrist_alone` off). The same 10 s and end. (A lid that stands off the scene camera's line to a selected container the scene camera DOES hold is another thing on the table: the cannot-see sentence, which never ends.) Never of a selected id that is merely absent with nothing in view: that is the cannot-see sentence |
+| `The arm sees two things that could be the container`             | Stop            | What watches sees two lid-sized tops it cannot choose between (the second may be no container at all). Said while they stand, and it ends nothing: the line-up goes on reading sightings to its own time. Each of these sentences stands 3 s before another of them replaces it                                                                                                                                                                                                                                          |
+| `Move closer, about 15 cm`                                        | Stop            | Outside the boundary: closer, back, left or right, the larger miss. The opposite of the instruction last given, by under 5 cm, only once it has stood 1 s                                                                                                                                                                                                                                                                                                                                                                |
+| `Hold still, checking`                                            | Stop            | Inside, not yet still for 1 s, or not yet judged                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `Ready. Open the container?`                                      | Open, Stop      | Inside, still, and the run plans for it there                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `Press open again when you are in place`                          | none            | The line-up's time passed (see "How long a line-up may take": 35 s from the goal's start, or `ui_line_up_s`; for a goal sent by hand, `Out of time. Start open_box again when you are in place` after 10 minutes): shown 3 s, then the action fails `not_lined_up`                                                                                                                                                                                                                                                       |
+| `Container not seen in time. Press open again in front of it`     | none            | ... and no camera saw the container in all that time (with no UI, `Out of time: the container was never seen. Start open_box again in front of it`): the same end                                                                                                                                                                                                                                                                                                                                                        |
+| `The arm is not at its rest pose: home it, then press open again` | none            | The arm stands off rest (more than a wrist a line-up left turned): shown 3 s, then the action fails `not_home`                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `The wrist is turning back to rest`                               | Stop            | The line-up is over and the wrist that looked turns back                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `Ending`                                                          | Stop            | The line-up is over and no wrist turned: the run is ending                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `The screen is not showing this any more`                         | none            | The UI stopped showing the line-up's panel for 20 s (see "How long a line-up may take"): the line-up ends `not_lined_up` and the wrist turns back. Nobody may see it: it is what the panel is sent while that ends                                                                                                                                                                                                                                                                                                       |
 
 `progress.phase` is `looking` (the first five messages), `move`, `hold`,
 `ready`, `go`, `timed_out` or `unable` (the last 3 s of a line-up that ends on
@@ -794,7 +814,7 @@ A miss of 5 cm or more the other way is said at once.
 The run starts only on **Open**, and only where it is pressed on a `Ready`
 panel whose container was seen within the last second; then the panel is the
 run's. `Ready` is kept through half a second of frames that cannot be judged or
-say no, so one bad frame does not take the button away. **Cancel** is the
+say no, so one bad frame does not take the button away. **Stop** is the
 orchestrator's cancel, as on the run's panel, and is read from the first panel
 to the run's last. With `wrist_first` off nothing moves while lining up; with
 it on the fingers close and the wrist turns to look as soon as the line-up
@@ -866,7 +886,7 @@ and the run's proof for the box itself once it is inside), and can move nothing.
 How a line-up that turned the wrist ends without **Open**: out of time, the run
 is told so, turns the wrist back to rest as gently and ends, nothing pressed
 (its exit 5); the panel says the wrist is turning back and a cancel stops that
-turn too. **Cancel** (the panel's or the orchestrator's) is the run's Ctrl+C as
+turn too. **Stop** (the panel's) or the orchestrator's cancel is the run's Ctrl+C as
 every cancel is: a turn in flight stops and the arm holds where it is, the
 wrist where it looked. The next line-up looks on from there; a run with
 `line_up` off homes first as always. A wrist turn of the line-up's own that
@@ -949,10 +969,10 @@ with `line_up` off as the owner flies. Now, with `line_up` on or off:
   press where the watch had one. Nothing holds the two to agreeing, and each
   round has the line-up's whole time. A fourth request ends the action
   (`not_lined_up`, recoverable): the run is told to stop, its wrist turns back,
-  the panel's end says
-  `Ready three times, and the arm could not go on. Nothing was pressed. You can try again`,
+  the final notice says
+  `Ready three times, and the arm could not go on. Nothing was pressed. Try again.`,
   and the next `open_box` does not line up first (it would ask the same watch).
-- Without the yes it ends as a line-up before a run does: **Cancel** (or `n`)
+- Without the yes it ends as a line-up before a run does: **Stop** (or `n`)
   is the run's Ctrl+C, read at every moment; out of time the run turns its wrist
   back to rest and the action fails `not_lined_up`, recoverable, its message
   carrying the last instruction (`last told: Move closer, about 15 cm`) and why
@@ -992,14 +1012,14 @@ Guidance is for what moving the chair can cure, and that is the one state it
 is given for. A find with no container is one of four things (the `what` of
 its `reach_refused` row). The other three end the run as they always have
 (`NO BOX`, the arm home, `not_found`, recoverable: the arm is at rest and
-nothing was pressed), each with its own sentence as the panel's end:
+nothing was pressed), each with its own words on the final notice:
 
-| `what`       | The find                                                                                                                                                                                                                                                                                               | What follows                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| `unseen`     | The camera a guidance would watch with delivered frames, and nothing in them could be the container: nothing lid-sized, a lid a view cuts; for the scene camera also a selected `instance_id` that is in none of its frames (the container may simply be out of its view)                              | The chair is guided (below)                                                                         |
-| `not_chosen` | Something that could be the container IS in view, and nothing ties it to the selected one: the wrist has a lid (or two places, or a top out of reach) and the selected `instance_id` is in none of the scene camera's detections (typed by hand, or a track perception has dropped; `wrist_alone` off) | `NO BOX`; `The arm cannot tell which container you chose. Choose it again. You can try again`       |
-| `several`    | Two things that could be the container, and nothing says which is meant: two places the finder cannot choose between, a second lid-sized top in the selected container's direction, two tops under `wrist_alone`                                                                                       | `NO BOX`; `The arm cannot choose between two things that could be the container. You can try again` |
-| `fault`      | The camera a guidance would watch with delivered nothing: no wrist frame at a view the wrist stood at, or a scene camera's look the segmenter gave no frame of (streams or TF missing, the segmenter down, silent or showing another camera)                                                           | `NO BOX`; `The arm's vision is not working. Nothing was pressed. You can try again`                 |
+| `what`       | The find                                                                                                                                                                                                                                                                                               | What follows                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `unseen`     | The camera a guidance would watch with delivered frames, and nothing in them could be the container: nothing lid-sized, a lid a view cuts; for the scene camera also a selected `instance_id` that is in none of its frames (the container may simply be out of its view)                              | The chair is guided (below)                                                                                       |
+| `not_chosen` | Something that could be the container IS in view, and nothing ties it to the selected one: the wrist has a lid (or two places, or a top out of reach) and the selected `instance_id` is in none of the scene camera's detections (typed by hand, or a track perception has dropped; `wrist_alone` off) | `NO BOX`; `The arm cannot tell which container you chose. Nothing was pressed. Choose it again, then try again.`  |
+| `several`    | Two things that could be the container, and nothing says which is meant: two places the finder cannot choose between, a second lid-sized top in the selected container's direction, two tops under `wrist_alone`                                                                                       | `NO BOX`; `The arm cannot choose between two things that could be the container. Nothing was pressed. Try again.` |
+| `fault`      | The camera a guidance would watch with delivered nothing: no wrist frame at a view the wrist stood at, or a scene camera's look the segmenter gave no frame of (streams or TF missing, the segmenter down, silent or showing another camera)                                                           | `NO BOX`; `The arm's vision is not working. Nothing was pressed. Try again.`                                      |
 
 Which camera that is: the wrist's, where `wrist_first` is on and the wrist
 looked from a view. Its word then counts, however alive or dead the scene
@@ -1079,7 +1099,7 @@ The guidance itself:
   it stays true as the chair is driven. It is not turned toward the table as
   the cameras measured it before the move: where that stood in the arm's frame
   is true of nowhere once the chair has moved, which is why the run forgets it.
-- The user is told at once, with **Cancel** alone:
+- The user is told at once, with **Stop** alone:
   `The arm cannot see the container. Move the chair in front of it` (the run
   has looked, so not `Looking for the container` while the wrist turns). Not
   after a yes of the same goal: the watch had the container a moment ago where
@@ -1101,7 +1121,7 @@ The guidance itself:
   so the first direction comes later than in a line-up that began with the
   container seen (how much later is not measured).
 - Where the watch comes to a state no moving of the chair cures, that is said
-  as what it is, with **Cancel** and no word of moving, once it has stood 1.5 s
+  as what it is, with **Stop** and no word of moving, once it has stood 1.5 s
   (until then `Looking for the container`, or the sentence that stood before
   it, or, of a container that had been seen, the instruction that was up, for
   3 s from its last sighting; never, for these, that the arm cannot see the
@@ -1153,7 +1173,7 @@ The guidance itself:
   0.04 to 0.24 s into a look by the logs the review read; the segmenter's own
   second is four times that).
 - Everything else is the guidance's own: the same time (see "How long a
-  line-up may take"), **Cancel** or `n` at any moment ending with the run's
+  line-up may take"), **Stop** or `n` at any moment ending with the run's
   Ctrl+C, nothing moving toward the container without a yes, and at the yes a
   fresh find. A user who never brings the container into view gets the end of
   one who never brings it into reach: `not_lined_up`, recoverable, the wrist
@@ -1226,7 +1246,7 @@ answer said before the action began is not kept.
 - `y` is **Open**'s press: taken only while the question stands, on a container
   seen within the last second. One that comes at any other time is not a yes;
   the console says `that y was not to a question: answer once it asks`.
-- `n` is **Cancel**, at any moment of the action, the run's flight included: the
+- `n` is **Stop**, at any moment of the action, the run's flight included: the
   run's Ctrl+C, as every cancel is.
 - With the UI live the answers are read as well as the panel's buttons.
 
@@ -1350,7 +1370,7 @@ passes them as a params file.
 | `use_orchestrator`    | `true`                 | `false` runs standalone: no registration, drive it by CLI                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `mock`                | `false`                | `true` skips hardware (the mock alternative sets it)                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `ui_bridge_node_name` | `"ui_bridge_node"`     | The UI bridge's node, whose `request_user_input` the base class's panel calls go to (see "The UI")                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `mock_phase_s`        | `0.0`                  | The mock only: how long each of its phases lasts (s); `0` and its run is over at once. A second or two rehearses the UI on it with no arm (the panel, its bar, Cancel)                                                                                                                                                                                                                                                                                                                                           |
+| `mock_phase_s`        | `0.0`                  | The mock only: how long each of its phases lasts (s); `0` and its run is over at once. A second or two rehearses the UI on it with no arm (the panel, its bar, Stop, its final notice)                                                                                                                                                                                                                                                                                                                           |
 | `line_up`             | `false`                | Line up before a run's first move: the user is told which way to move, asked, and the run goes on only on their yes (**Open** on the UI; `y` on `/box_opening/answer` for a goal with no UI: see "Lining up first"). Off (the default), `open_box` starts its run at once and lines up only where it finds no press from where the chair stands ("Lining up in the middle of a run"). With `wrist_first` the wrist turns to look while the user lines up; without it only the scene camera follows the container |
 | `ui_line_up_s`        | `0.0`                  | How long (s) a line-up of a goal from the UI waits for the person. Above `0` it is the deployment's word that its orchestrator restarts its 120 s at every progress item (rammp-orchestrator e17c625 and later); the package's fragment says `300.0`. `0.0`: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s of the goal). See "How long a line-up may take" for where it is `0.0` whatever is set                                                             |
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                |
@@ -1493,9 +1513,7 @@ there decides everything as before: a knob flush is pressed again, a lid
 that rose or moved and a box that slid are judged there, on that pose's own
 footing (a height read straight down and one read 30 degrees aslant are not
 one reading). The run says each on the console (`HOVER AFTER PRESS n: ...`,
-`HOVER: not planned (...)`), in the flight view's CHECK (`rising over the lid
-to look at the knob`, `knob is up: the box is open (seen from over the
-lid)`, or a note and on to the look pose) and in the run log's `hover` row
+`HOVER: not planned (...)`), in the flight view's CHECK (`rising over the lid to look at the knob`, `knob is up: the box is open (seen from over the lid)`, or a note and on to the look pose) and in the run log's `hover` row
 (planned or why not, where the lens stood, what it read, whether the grip
 went from there). The frame it read is saved as the aim's are
 (`wrist-reach-hover-*`). A grip from there that closes on air backs out to
@@ -1905,7 +1923,7 @@ from its own views, tied to nothing, and what it finds is taken only where it is
 the one container its frames hold; a second lid-sized top anywhere in them (a
 place that passes, or a top a view cut), or two places the finder cannot choose
 between, and the run has found no container, saying so (`not_found`, the
-panel's end `The arm cannot choose between two things that could be the container`:
+final notice's `The arm cannot choose between two things that could be the container.`:
 no place of the chair parts two tops that stand side by side). The look stops at the
 first view that shows a lid whole, so "one" is one in the views looked from by
 then, not on the whole table. With it on the arm opens whichever single

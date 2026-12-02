@@ -15,7 +15,7 @@ import rclpy
 from capability_engine.engine import Cancelled, EngineError
 from rclpy.parameter import Parameter
 
-from box_opening import LOGGER, node
+from box_opening import LOGGER, node, ui_text
 
 FRAGMENT_MOCK = Path(__file__).resolve().parents[1] / "rammp-alternative.mock.yaml"
 
@@ -296,6 +296,12 @@ class NowWriter:
         ok = write()
         if done is not None:
             done(ok)
+
+
+@pytest.fixture(autouse=True)
+def no_notice_wait(monkeypatch):
+    """A final notice is shown and not waited on for its Done (NOTICE_S 60 s), unless a test asks."""
+    monkeypatch.setattr(node, "NOTICE_S", 0.0)
 
 
 @pytest.fixture(scope="module")
@@ -826,7 +832,7 @@ def test_the_panel_says_what_the_run_does_with_a_bar_and_one_button_cancel():
             "title": "Opening the container",
             "message": "Starting",
             "progress": {"phase": "locate", "pct": 0.0, "message": "Starting", "pausable": False},
-            "buttons": [{"button_id": "cancel", "label": "Cancel", "style": "warning"}],
+            "buttons": [{"button_id": "cancel", "label": "Stop", "style": "warning"}],
         }
     ]
     panel.say("press", 0.35, "pressing the button")
@@ -857,7 +863,7 @@ def test_cancel_pressed_on_the_panel_is_said_once_and_leaves_no_button():
     ctx.events.append(CANCEL_PRESS)
     assert panel.tick() is True and panel.pressed
     # the press took the bridge's panel down: it is sent again at once, saying the arm is stopping, no button
-    assert ctx.panels[-1]["message"] == node.PANEL_CANCELLED and ctx.panels[-1]["buttons"] == []
+    assert ctx.panels[-1]["message"] == node.wrap(node.PANEL_CANCELLED) and ctx.panels[-1]["buttons"] == []
     assert ctx.panels[-1]["progress"]["pausable"] is False and ctx.panels[-1]["progress"]["pct"] == 35.0
     ctx.events.append(CANCEL_PRESS)  # a second one (a stale panel's): not a second cancel
     assert panel.tick() is False and panel.pressed
@@ -909,8 +915,8 @@ def test_a_run_from_the_ui_shows_its_panel_and_cancel_on_it_is_the_runs_own_ctrl
     assert sent == [signal.SIGINT] and base == [1] and time.monotonic() - t0 < 6.0
     messages = [p["message"] for p in ctx.panels]
     assert messages[0] == "Starting" and "Pressing the button" in messages
-    assert messages[-1] == node.PANEL_CANCELLED and ctx.panels[-1]["buttons"] == []
-    running = [p for p in ctx.panels if p["message"] != node.PANEL_CANCELLED]
+    assert messages[-1] == node.wrap(node.PANEL_CANCELLED) and ctx.panels[-1]["buttons"] == []
+    running = [p for p in ctx.panels if p["message"] != node.wrap(node.PANEL_CANCELLED)]
     assert all([b["button_id"] for b in p["buttons"]] == ["cancel"] for p in running)
     pcts = [p["progress"]["pct"] for p in ctx.panels]
     assert pcts == sorted(pcts) and pcts[-1] == 35.0  # the bar's 0-100, never backwards
@@ -1428,11 +1434,14 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
         phases = node.MOCK_PHASES["open_box"]
         assert len(phases) * 0.3 <= time.monotonic() - t0 < len(phases) * 0.3 + 2.0
         assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
-        shown = [p["message"] for p in ctx.panels]
+        run = [p for p in ctx.panels if "progress" in p]  # the run's panels, then its Done notice
+        shown = [p["message"] for p in run]
         assert [m for m in dict.fromkeys(shown) if m != "Starting"] == [d[:1].upper() + d[1:] for _, _, d in phases]
-        assert [p["progress"]["pct"] for p in ctx.panels] == sorted(p["progress"]["pct"] for p in ctx.panels)
-        assert ctx.panels[-1]["progress"]["pct"] == 100.0
-        assert all([b["button_id"] for b in p["buttons"]] == ["cancel"] for p in ctx.panels)
+        assert [p["progress"]["pct"] for p in run] == sorted(p["progress"]["pct"] for p in run)
+        assert run[-1]["progress"]["pct"] == 100.0
+        assert all([b["button_id"] for b in p["buttons"]] == ["cancel"] for p in run)
+        assert ctx.panels[-1]["message"] == node.wrap("Mock: " + ui_text.DONE + " No arm motion.")
+        assert [b["button_id"] for b in ctx.panels[-1]["buttons"]] == ["done"]
         # Cancel pressed while it "presses": cancelled, nothing held, nothing opened
         ctx = FakeCtx()
         import threading
@@ -1442,7 +1451,8 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
             cap.execute("open_box", {}, ctx)
         assert [p for p, *_ in ctx.said] == ["locate", "look", "press"]
         assert ctx.objects == {} and ctx.world == []
-        assert ctx.panels[-1]["message"] == node.PANEL_CANCELLED and ctx.panels[-1]["buttons"] == []
+        assert ctx.panels[-2]["message"] == node.wrap(node.PANEL_CANCELLED) and ctx.panels[-2]["buttons"] == []
+        assert ctx.panels[-1]["title"] == "Opening the container: stopped"  # then the Stopped notice
     finally:
         cap.destroy_node()
         LOGGER.handlers[:] = handlers
@@ -1480,7 +1490,8 @@ def test_the_mock_lines_up_first_and_runs_only_on_open(ros, monkeypatch):
         assert asked and [b["button_id"] for b in asked[0]["buttons"]] == ["open", "cancel"]
         first_run_panel = next(i for i, p in enumerate(ctx.panels) if p["progress"]["phase"] == "locate")
         assert all(
-            p["progress"]["phase"] not in ("looking", "move", "hold", "ready") for p in ctx.panels[first_run_panel:]
+            p.get("progress", {}).get("phase") not in ("looking", "move", "hold", "ready")
+            for p in ctx.panels[first_run_panel:]
         )
     finally:
         cap.destroy_node()
@@ -1523,7 +1534,8 @@ def test_a_user_not_in_place_in_time_is_told_to_press_open_again_and_nothing_run
         assert e.value.error_code == "not_lined_up" and e.value.recoverable
         # never "nothing moved": with the wrist look the wrist turned to look, and back
         assert "nothing was pressed" in str(e.value) and "nothing moved" not in str(e.value)
-        assert ctx.panels[-1]["message"] == "Press open again when you are in place"
+        assert ctx.panels[-2]["message"] == "Press open again when you are in place"
+        assert ctx.panels[-1]["title"] == "Opening the container: failed"  # then the failed notice
         assert {p for p, *_ in ctx.said} == {"line_up"} and ctx.objects == {} and ctx.world == []
     finally:
         cap.destroy_node()
@@ -2662,11 +2674,11 @@ def test_with_the_ui_the_guidance_in_the_middle_of_a_run_is_on_its_panel_and_ope
     assert out["lid_off"] and told == [{"go": True}] and len(runs) == 1
     asked = [i for i, p in enumerate(ctx.panels) if p["message"] == "Ready. Open the container?"]
     assert asked and [b["button_id"] for b in ctx.panels[asked[0]]["buttons"]] == ["open", "cancel"]
-    after = ctx.panels[asked[-1] + 1 :]
-    assert after[0]["message"] == "Opening the container"
+    *after, notice = ctx.panels[asked[-1] + 1 :]  # ... and the run's final notice, last (execute)
+    assert after[0]["message"] == "Opening the container" and notice["buttons"] == [DONE]
     run_phases = {ph for ph, *_ in node.MOCK_PHASES["open_box"]}  # the run's own panel again, Cancel alone on it
     assert after[-1]["progress"]["phase"] in run_phases
-    assert after[-1]["buttons"] == [{"button_id": "cancel", "label": "Cancel", "style": "warning"}]
+    assert after[-1]["buttons"] == [{"button_id": "cancel", "label": "Stop", "style": "warning"}]
     view = capsys.readouterr().out
     assert "             ask   Ready. Open the container?   (Open on the UI)" in view
     assert "LINE UP   ok    Open pressed" in view and node.CONSOLE_HOW not in view
@@ -2788,7 +2800,7 @@ def test_until_the_arm_is_at_rest_nothing_says_the_chair_is_to_move(engine, monk
     assert ctx.said[phases.index("line_up")][2].endswith(". Move the chair as told")
     # the panel: for the whole home flight it says to wait
     said = [message for _t, message, _buttons in seen]
-    wait = said.index("No press plans from here: wait, the arm comes to rest first")
+    wait = said.index(node.wrap("No press plans from here: wait, the arm comes to rest first"))  # (#60's wrap)
     assert seen[wait + 1][0] - seen[wait][0] >= 1.2 and said[wait + 1] == "Going to rest"
     asked = said.index("Hold still, checking")  # the line-up's own first panel (its box stands in place)
     assert asked > wait + 1 and not [m for m in said[:asked] if _tells_to_move(m)]
@@ -2922,7 +2934,8 @@ def test_a_guidance_that_runs_out_of_time_says_what_was_still_to_do_and_turns_th
     assert "no press planned from where the chair stood: no press plans from here: the slide in swings" in str(e.value)
     assert told == [{"stop": True}] and sent == [] and engine._run is None
     assert engine._line_up_first is not None  # the next open_box lines up first
-    assert ctx.panels[-1]["message"] in ("The wrist is turning back to rest", "Press open again when you are in place")
+    assert ctx.panels[-2]["message"] in ("The wrist is turning back to rest", "Press open again when you are in place")
+    assert ctx.panels[-1]["title"] == "Opening the container: failed"  # then the final notice
     view = capsys.readouterr().out
     assert "             say   Move closer, about 40 cm" in view
     assert "             say   The wrist is turning back to rest" in view
@@ -3414,18 +3427,18 @@ def test_what_a_run_is_guided_for_is_said_as_what_it_is():
 
 # -- what no moving of the chair cures: said as what it is, and ended (review of 2026-11-19) ------------------
 NO_CURE_CASES = [
-    # (the watch's mode in FAKE_RUN, what it is of, the panel's sentence while it stands, its end's)
+    # (the watch's mode in FAKE_RUN, what it is of, the panel's sentence while it stands, its final notice's)
     (
         "untied",
         "not_chosen",
         "The arm cannot tell which container you chose",
-        "The arm cannot tell which container you chose. Choose it again. You can try again",
+        "The arm cannot tell which container you chose. Nothing was pressed. Choose it again, then try again.",
     ),  # fmt: skip
     (
         "camera",
         "fault",
         "The arm's vision is not working",
-        "The arm's vision is not working. Nothing was pressed. You can try again",
+        "The arm's vision is not working. Nothing was pressed. Try again.",
     ),  # fmt: skip
 ]
 
@@ -3462,7 +3475,8 @@ def test_what_no_chair_move_cures_is_said_as_what_it_is_and_ends_the_guidance_in
         engine.execute("open_box", {}, ctx)
     assert time.monotonic() - t0 < 12.0  # seconds, not the 60 its line-up had
     assert (e.value.error_code, e.value.recoverable) == ("not_found", True)
-    assert node.end_says(error=e.value) == (ends, True) and len(ends) <= 100
+    assert ui_text.failure(e.value.error_code, str(e.value), says=e.value.says) == ends
+    assert _notices(ctx)[-1]["message"] == node.wrap(ends)  # the final notice says it
     assert node.NO_CURE_WHY[kind] in str(e.value) and "nothing was pressed" in str(e.value)
     # ... and the watch's own last word on it, for whoever reads the result
     word = {"untied": "the run would not take it", "camera": "no new wrist frame"}[mode]
@@ -3523,7 +3537,7 @@ def test_a_line_up_before_a_run_whose_camera_gives_no_frame_never_says_to_move_t
     ctx = FakeCtx()
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, ctx)
-    assert (e.value.error_code, e.value.recoverable, e.value.says) == ("not_found", True, node.END_NO_CURE["fault"])
+    assert (e.value.error_code, e.value.recoverable, e.value.says) == ("not_found", True, node.guide.K_FAULT)
     said = [m for _p, _pct, m, _pausable in ctx.said]
     assert said[:2] == ["Looking for the container", "The arm's vision is not working"]
     assert not [m for m in said if "cannot see" in m or _tells_to_move(m)]
@@ -3549,7 +3563,7 @@ def test_a_line_up_whose_time_runs_out_on_a_camera_that_gives_no_frame_ends_as_t
     ctx = FakeCtx()
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, ctx)
-    assert (e.value.error_code, e.value.recoverable, e.value.says) == ("not_found", True, node.END_NO_CURE["fault"])
+    assert (e.value.error_code, e.value.recoverable, e.value.says) == ("not_found", True, node.guide.K_FAULT)
     assert "as the line-up's" in str(e.value) and "ran out" in str(e.value) and engine._line_up_first is None
     said = [m for _p, _pct, m, _pausable in ctx.said]
     assert said[:2] == ["Looking for the container", "The arm's vision is not working"]
@@ -3563,46 +3577,54 @@ def test_a_find_that_ends_on_what_no_chair_move_cures_ends_as_it_always_did_with
 ):
     """At the find itself nothing is guided for these: the run says NO BOX, goes home and ends with exit 2,
     as at 21aa7cc, and the action fails not_found, recoverable. Its row says what the find was, and the
-    panel's end says that, not "The arm could not find the container": of a container in front of the arm
-    that nothing ties to the one chosen, the cure is to choose it again, and the person is told so."""
+    final notice says that, not "The container wasn't found": of a container in front of the arm that
+    nothing ties to the one chosen, the cure is to choose it again, and the person is told so."""
     why = "NO BOX — scene camera: scene segmenter: the selected container (fc_9) was in none of its 70 frames"
     row = {"leg": "reach_refused", "kind": "note", "why": why, **({"what": what} if what else {})}
     given(monkeypatch, [row, FULL_RUN[-1]], ["[press_demo] " + why + " — returning home"], code=2)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
     with pytest.raises(EngineError) as e:
-        engine.execute("open_box", {}, FakeCtx())
+        engine.execute("open_box", {}, ctx)
     assert (e.value.error_code, e.value.recoverable) == ("not_found", True) and "NO BOX" in str(e.value)
-    said, failed = node.end_says(error=e.value)
-    assert failed and len(said) <= 100
-    assert (
-        said
-        == {
-            "not_chosen": "The arm cannot tell which container you chose. Choose it again. You can try again",
-            "several": "The arm cannot choose between two things that could be the container. You can try again",
-            "fault": "The arm's vision is not working. Nothing was pressed. You can try again",
-            None: "The arm could not find the container. Nothing was pressed. You can try again",
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: failed" and notice["style"] == "error"
+    assert notice["message"] == node.wrap(
+        {
+            "not_chosen": "The arm cannot tell which container you chose. Nothing was pressed. "
+            "Choose it again, then try again.",
+            "several": "The arm cannot choose between two things that could be the container. "
+            "Nothing was pressed. Try again.",
+            "fault": "The arm's vision is not working. Nothing was pressed. Try again.",
+            None: "The container wasn't found. Nothing was pressed. "
+            "Make sure the container is on the table in view of the camera, then try again.",
         }[what]
     )
 
 
-def test_the_ends_on_what_no_chair_move_cures_are_one_short_line_each_and_true_of_every_case():
-    """Every end sentence: one short line, 100 characters at most with what follows it, and saying nothing
-    that is not known in every case that shows it."""
+def test_the_ends_on_what_no_chair_move_cures_say_their_own_words_true_of_every_case():
+    """Every end an error carries words of its own for (ui_text.SAYS): its own what-happened, where the arm is
+    as its code says (nothing was pressed), and saying nothing that is not known in every case that shows it."""
     from box_opening import guide
 
-    assert set(node.END_NO_CURE) == set(node.NO_CURE_WHY) == set(guide.NO_CURE)
-    for sentence in (*node.END_NO_CURE.values(), node.END_DISAGREE):
-        for code, recoverable in (("not_found", True), ("not_found", False), ("not_lined_up", True)):
-            error = node.saying(EngineError(code, "the log's words", recoverable=recoverable), sentence)
-            said, failed = node.end_says(error=error)
-            assert failed and said.startswith(sentence) and len(said) <= 100 and "\n" not in said, said
+    assert set(node.NO_CURE_WHY) == set(guide.NO_CURE) and set(guide.NO_CURE) <= set(ui_text.SAYS)
+    for says, (reason, todo) in ui_text.SAYS.items():
+        for code in ("not_found", "not_lined_up"):
+            error = node.saying(EngineError(code, "the log's words", recoverable=True), says)
+            said = ui_text.failure(error.error_code, str(error), says=error.says)
+            assert said.startswith(reason) and "Nothing was pressed." in said and "\n" not in said, said
+            assert "log's words" not in said and (todo is None or said.endswith(todo))
+        # the lid in the fingers is still said beside them
+        assert ui_text.HELD in ui_text.failure("not_found", "x -- the lid is still in the fingers", says=says)
+    reasons = {says: " ".join(filter(None, words)) for says, words in ui_text.SAYS.items()}
     # (a selected id the scene camera's detections do not hold: whether a camera sees a container at all is
     # not known in every case, and what one sees may be the very container the person chose)
-    assert "sees a container" not in node.END_NO_CURE["not_chosen"]
-    assert "not the one" not in node.END_NO_CURE["not_chosen"]
+    assert "sees a container" not in reasons[guide.K_NOT_CHOSEN]
+    assert "not the one" not in reasons[guide.K_NOT_CHOSEN]
     # (two lid-sized tops: the second may be a bowl)
-    assert "containers" not in node.END_NO_CURE["several"]
+    assert "containers" not in reasons[guide.K_SEVERAL]
     # nothing tells the person to change what stands on the table
-    for sentence in (*node.END_NO_CURE.values(), node.END_DISAGREE, *guide.NO_CURE.values()):
+    for sentence in (*reasons.values(), *guide.NO_CURE.values()):
         assert not [bad for bad in ("move the container", "take away", "remove", "table") if bad in sentence.lower()]
 
 
@@ -3635,10 +3657,9 @@ def test_three_guidances_in_one_goal_and_the_next_request_ends_it_saying_the_two
     finally:
         stop.set()
     assert (e.value.error_code, e.value.recoverable) == ("not_lined_up", True)
-    assert e.value.says == node.END_DISAGREE
-    assert node.end_says(error=e.value) == (
-        "Ready three times, and the arm could not go on. Nothing was pressed. You can try again",
-        True,
+    assert e.value.says == ui_text.DISAGREE
+    assert ui_text.failure(e.value.error_code, str(e.value), says=e.value.says) == (
+        "Ready three times, and the arm could not go on. Nothing was pressed. Try again."
     )
     assert "a fourth time in one goal" in str(e.value) and "the slide in swings the arm wide" in str(e.value)
     assert told == [{"go": True}] * 3 + [{"stop": True}] and len(made) == 3 and len(runs) == 1
@@ -3792,7 +3813,6 @@ def test_fake_run_script_is_python():
 def kept_alive(monkeypatch, **params):
     """The mock, lining up, for a goal of that orchestrator: its goal brings the token."""
     monkeypatch.setattr(node, "goal_brings_token", lambda: True)
-    monkeypatch.setattr(node, "END_SHOW_S", 0.4)
     # ... and the deployment says so (`ui_line_up_s`: the package's fragment has the owner's 5 minutes)
     return _mock_lining_up(monkeypatch, **dict({"ui_line_up_s": 300.0}, **params))
 
@@ -3853,30 +3873,42 @@ def test_under_such_an_orchestrator_a_line_up_outlasts_the_120_s_rule_and_the_en
     ros, monkeypatch
 ):
     """LINE_UP_S (what a goal's 120 s leave a line-up) does not bound it there: the person's Open, well after
-    it, still starts the run. And how the action ended stays on the panel, with no button, before it ends."""
+    it, still starts the run. And how the action ended is the final notice (capability_ui.RunUI, #60), waited
+    on for its Done NOTICE_S whole: the goal's own start, well past the 120 s rule's bound by then, does not
+    cut it to nothing (the screen would go from "Going home" straight to the orchestrator's own, as on the rig
+    2026-11-19), and its progress is sent again the while, so the orchestrator's clock is kept alive."""
     import threading
 
     handlers = list(LOGGER.handlers)
     cap = kept_alive(monkeypatch, mock_phase_s=0.2)
     try:
         monkeypatch.setattr(node, "LINE_UP_S", 0.5)  # under the 120 s rule: over before the box is in reach
+        monkeypatch.setattr(node, "NOTICE_S", 1.0)
+        # under the 120 s rule's arithmetic this goal would have no second left for its notice
+        monkeypatch.setattr(node, "ORCHESTRATOR_TIMEOUT_S", node.NOTICE_MARGIN_S + 1.0)
+        monkeypatch.setattr(node, "KEEP_ALIVE_S", 0.3)
         ctx = FakeCtx()
         threading.Timer(3.2, ctx.events.append, args=(OPEN_PRESS,)).start()
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
         assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
-        assert time.monotonic() - t0 >= 3.2 + 0.4  # ... the end's 0.4 s on the panel included
-        assert ctx.panels[-1] == {"title": node.PANEL_TITLE, "message": node.END_DONE, "buttons": []}
-        before = [p for p in ctx.panels if p["message"] != node.END_DONE]
+        assert time.monotonic() - t0 >= 3.2 + 1.0  # ... the notice's 1 s, never tapped, included
+        done = node.wrap("Mock: " + ui_text.DONE + " No arm motion.")  # the mock's words for it
+        assert ctx.panels[-1] == {"title": node.PANEL_TITLE, "message": done, "buttons": [DONE]}
+        before = [p for p in ctx.panels if p["buttons"] != [DONE]]
         assert before[-1]["message"] == "Going home" and ctx.panels.index(ctx.panels[-1]) > ctx.panels.index(before[-1])
-        # the same goal under the 120 s rule: not in place in time, and no panel of the end's (no time for one)
+        last = ctx.said[-1]
+        assert last[2] == "going home" and sum(1 for said in ctx.said if said == last) >= 3  # kept alive meanwhile
+        # the same goal under the 120 s rule: not in place in time, and the notice bound by those 120 s
         monkeypatch.setattr(node, "goal_brings_token", lambda: False)
         monkeypatch.setattr(node.line_up, "LINGER_S", 0.3)
+        monkeypatch.setattr(node, "ORCHESTRATOR_TIMEOUT_S", 120.0)
         ctx = FakeCtx()
         with pytest.raises(EngineError) as e:
             cap.execute("open_box", {}, ctx)
         assert e.value.error_code == "not_lined_up"
-        assert ctx.panels[-1]["message"] == "Press open again when you are in place"
+        assert ctx.panels[-2]["message"] == "Press open again when you are in place"
+        assert ctx.panels[-1]["title"] == "Opening the container: failed"
     finally:
         cap.destroy_node()
         LOGGER.handlers[:] = handlers
@@ -3892,9 +3924,9 @@ def test_a_person_not_in_place_within_the_deployments_wait_is_told_so_and_nothin
             cap.execute("open_box", {}, ctx)
         assert e.value.error_code == "not_lined_up" and e.value.recoverable and "within 1 s" in str(e.value)
         assert ctx.panels[-1] == {
-            "title": node.PANEL_TITLE,
-            "message": "Not in place in time. Nothing was pressed. You can try again",
-            "buttons": [],
+            "title": "Opening the container: failed",
+            "message": node.wrap(ui_text.failure("not_lined_up", str(e.value))),
+            "buttons": [DONE],
             "style": "error",
         }
         assert {p for p, *_ in ctx.said} == {"line_up"} and ctx.objects == {} and ctx.world == []
@@ -3909,12 +3941,17 @@ def test_a_cancel_under_such_an_orchestrator_is_said_on_the_panel_as_the_action_
     handlers = list(LOGGER.handlers)
     cap = kept_alive(monkeypatch, mock_phase_s=1.0)
     try:
-        monkeypatch.setattr(cap, "_cancel_from_ui", lambda *a: setattr(cap, "_person_cancelled", True))
+        monkeypatch.setattr(cap, "_cancel_from_ui", lambda *a: setattr(cap, "_ui_stopped", True))
         ctx = FakeCtx()
         threading.Timer(0.6, ctx.events.append, args=(CANCEL_PRESS,)).start()
         with pytest.raises(Cancelled):
             cap.execute("open_box", {}, ctx)
-        assert ctx.panels[-1] == {"title": node.PANEL_TITLE, "message": "Cancelled", "buttons": []}
+        assert ctx.panels[-1] == {
+            "title": "Opening the container: stopped",
+            "message": node.wrap(ui_text.stopped()),
+            "buttons": [DONE],
+            "style": "warning",
+        }
         assert ctx.objects == {} and ctx.world == []
         # the orchestrator's own cancel: the screen is its own again, and no end is sent to it
         ctx = FakeCtx()
@@ -3922,7 +3959,7 @@ def test_a_cancel_under_such_an_orchestrator_is_said_on_the_panel_as_the_action_
         t0 = time.monotonic()
         with pytest.raises(Cancelled):
             cap.execute("open_box", {}, ctx)
-        assert time.monotonic() - t0 < 0.6 + 0.35 and all(p["message"] != "Cancelled" for p in ctx.panels)
+        assert time.monotonic() - t0 < 0.6 + 0.35 and _notices(ctx) == []
         assert cap._clock_from_goal is False  # ... and nowhere near 120 s after the goal
     finally:
         cap.destroy_node()
@@ -3991,63 +4028,36 @@ def test_kept_alive_sends_the_newest_progress_again_only_after_its_period_of_sil
     assert len(ctx.said) == 1 and ctx.said[0][3] is False
 
 
-def test_how_the_action_ended_is_one_short_line_in_the_persons_words():
-    assert node.end_says(result={"lid_off": True}) == (node.END_DONE, False)
-    assert node.end_says(result={"lid_off": False}) == (node.END_NOT_OFF, False)
-    assert node.end_says(cancelled=True) == ("Cancelled", False)
-    said, failed = node.end_says(error=EngineError("not_lined_up", "many words for the log", recoverable=True))
-    assert failed and said == "Not in place in time. Nothing was pressed. You can try again"
-    said, failed = node.end_says(error=EngineError("timeout", "...", recoverable=True))
-    assert failed and said == "Taking too long. The run was stopped. You can try again"
-    said, _failed = node.end_says(error=EngineError("a_code_of_tomorrow", "...", recoverable=False))
-    assert said == "The container was not opened. Ask someone to check the arm"
-    # an end with the lid in the fingers says that, whatever else (review of 2026-11-19: a cancel during the
-    # carry said only "Cancelled", and open_box was then not offered with no word why)
-    held = "The lid is still in the fingers. Ask someone to check the arm"
-    assert node.end_says(cancelled=True, holding=True) == ("Cancelled. " + held, True)
-    assert node.end_says(error=EngineError("timeout", "...", recoverable=False), holding=True) == (
-        "Stopped. " + held,
-        True,
-    )
-    # an error may carry its own words, where its code's are not true of it
-    error = node.saying(EngineError("not_lined_up", "...", recoverable=True), node.END_NO_ANSWER)
-    assert node.end_says(error=error) == ("No answer in time. Nothing was pressed. You can try again", True)
-    # no line claims what its code does not always mean (the review's three)
-    assert "stopped where it is" not in " ".join([node.END_CANCELLED, *node.END_SAYS.values()])
-    assert "reach" not in node.END_SAYS["no_press"] and "othing moved" not in node.END_SAYS["not_home"]
-    # every way a run's last words are read has a line of its own, bar the one that names a fault inside
-    assert {code for _pattern, code, _recoverable in node.STOP_CODES} - set(node.END_SAYS) == {"watch_failed"}
-    for code in node.END_SAYS:
-        for recoverable in (True, False):
-            said, failed = node.end_says(error=EngineError(code, "", recoverable=recoverable))
-            assert failed and len(said) <= 100 and "\n" not in said
-    # ... and so is every line an error carries for itself (saying)
-    own = (node.END_NO_ANSWER, node.END_UI_GONE, node.END_NOT_SEEN, *node.END_NO_CURE.values(), node.END_DISAGREE)
-    for sentence in own:
-        for recoverable in (True, False):
-            error = node.saying(EngineError("failed", "", recoverable=recoverable), sentence)
-            said, failed = node.end_says(error=error)
-            assert failed and said.startswith(sentence) and len(said) <= 100 and "\n" not in said
+def test_an_error_with_its_own_words_says_them_on_its_notice_and_the_rest_its_codes():
+    """An error may carry its own words (node.saying, ui_text.SAYS), where its code's are not true of it: the
+    line-up's three ends that share not_lined_up with "not in place" and are not that. Where the arm is stays
+    its code's, and the lid in the fingers is said beside it."""
+    for says, reason in (
+        (ui_text.NO_ANSWER, "No answer came in time."),  # the person was in place, and was asked
+        (ui_text.UI_GONE, "The screen lost the arm's panel."),
+        (ui_text.NOT_SEEN, "The arm never saw the container."),
+    ):
+        error = node.saying(EngineError("not_lined_up", "many words for the log", recoverable=True), says)
+        assert ui_text.failure(error.error_code, str(error), says=error.says) == (
+            reason + " Nothing was pressed. Line up again, then press Open the container."
+        )
+    # without its own words, its code's
+    plain = ui_text.failure("not_lined_up", "many words for the log")
+    assert plain.startswith(ui_text.WORDS["not_lined_up"][0]) and "log" not in plain
+    # a key nobody knows is no words of its own
+    assert ui_text.failure("not_lined_up", "many words for the log", says="something_new") == plain
 
 
-def test_the_end_is_not_held_on_the_panel_for_nobody(ros, monkeypatch):
-    """Not while the node is being stopped (the goal's result must be out inside its stop's wait), and no
-    longer than END_UNSHOWN_S where the bridge does not hold the panel (it refuses the goal's token)."""
+def test_the_end_is_not_shown_while_the_node_is_being_stopped(ros, monkeypatch):
+    """The goal's result must be out inside its stop's wait: no notice is sent, and nothing waits for one."""
     handlers = list(LOGGER.handlers)
     cap = kept_alive(monkeypatch)
     try:
-        monkeypatch.setattr(node, "END_SHOW_S", 5.0)  # as flown
-        assert node.END_UNSHOWN_S == 1.5
-        monkeypatch.setattr(node, "END_UNSHOWN_S", 0.3)
-        ctx = cap._kept = FakeCtx()
-        ctx._run = _RunOf(held=False)
-        t0 = time.monotonic()
-        cap._show_end("Cancelled", False)
-        assert 0.3 <= time.monotonic() - t0 < 1.0
+        monkeypatch.setattr(node, "NOTICE_S", 5.0)
         ctx = cap._kept = FakeCtx()
         cap._on_shutdown()
         t0 = time.monotonic()
-        cap._show_end("Cancelled", False)
+        cap._notice(ctx, t0, ui_text.stopped(), stopped=True)
         assert time.monotonic() - t0 < 0.2 and ctx.panels == []
     finally:
         cap.destroy_node()
@@ -4091,7 +4101,7 @@ def test_a_goal_cut_120_s_after_it_came_turns_the_long_wait_off_for_this_node(ro
         with pytest.raises(Cancelled):
             cap.execute("open_box", {}, ctx)
         assert cap._clock_from_goal is True and cap._ui_wait_s() == 0.0
-        # the next goal is under the 120 s rule again: its line-up has what those leave, no end panel
+        # the next goal is under the 120 s rule again: its line-up has what those leave, then its notice
         monkeypatch.setattr(node, "LINE_UP_S", 0.6)
         monkeypatch.setattr(node.line_up, "LINGER_S", 0.3)
         ctx = FakeCtx()
@@ -4099,7 +4109,8 @@ def test_a_goal_cut_120_s_after_it_came_turns_the_long_wait_off_for_this_node(ro
             cap.execute("open_box", {}, ctx)
         assert (
             e.value.error_code == "not_lined_up"
-            and ctx.panels[-1]["message"] == "Press open again when you are in place"
+            and ctx.panels[-2]["message"] == "Press open again when you are in place"
+            and ctx.panels[-1]["title"] == "Opening the container: failed"
         )
     finally:
         cap.destroy_node()
@@ -4135,8 +4146,10 @@ def test_a_person_in_place_who_does_not_answer_is_not_told_they_were_not_in_plac
         ctx = FakeCtx()
         with pytest.raises(EngineError) as e:
             cap.execute("open_box", {}, ctx)
-        assert e.value.error_code == "not_lined_up" and e.value.says == node.END_NO_ANSWER
-        assert ctx.panels[-1]["message"] == "No answer in time. Nothing was pressed. You can try again"
+        assert e.value.error_code == "not_lined_up" and e.value.says == ui_text.NO_ANSWER
+        assert ctx.panels[-1]["message"] == node.wrap(
+            "No answer came in time. Nothing was pressed. Line up again, then press Open the container."
+        )
     finally:
         cap.destroy_node()
         LOGGER.handlers[:] = handlers
@@ -4145,10 +4158,9 @@ def test_a_person_in_place_who_does_not_answer_is_not_told_they_were_not_in_plac
 # --- ... on the REAL path (its run FAKE_RUN): the tests above are all the mock's (review of 2026-11-19) ---
 
 
-def _kept_real(engine, monkeypatch, end_s=0.2):
+def _kept_real(engine, monkeypatch):
     """The real node for a goal of the orchestrator whose clock restarts, with the UI, as its deployment says."""
     monkeypatch.setattr(node, "goal_brings_token", lambda: True)
-    monkeypatch.setattr(node, "END_SHOW_S", end_s)
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
     engine.set_parameters([Parameter("ui_line_up_s", value=300.0)])
 
@@ -4173,7 +4185,7 @@ def test_a_real_runs_budget_starts_at_the_persons_yes_under_such_an_orchestrator
         t0 = time.monotonic()
         out = engine.execute("open_box", {}, ctx)
         assert out["lid_off"] and time.monotonic() - t0 >= 4.0
-        assert ctx.panels[-1]["message"] == node.END_DONE
+        assert ctx.panels[-1]["message"] == node.wrap(ui_text.DONE)
 
     _guided(engine, monkeypatch)
     check(GUIDE="1")  # guided in the middle of the run
@@ -4194,7 +4206,7 @@ def test_the_orchestrator_is_told_while_a_real_run_flies_in_silence_and_while_it
     monkeypatch.setenv("WAIT_S", "2.5")
     ctx = FakeCtx()
     out = engine.execute("open_box", {}, ctx)
-    assert out["lid_off"] is False and ctx.panels[-1]["message"] == node.END_NOT_OFF
+    assert out["lid_off"] is False and ctx.panels[-1]["message"] == node.wrap(ui_text.DONE_NO_LID)
     last = ctx.said[-1]
     assert sum(1 for said in ctx.said if said == last) >= 5
     # ... and while the wrist turns back after a line-up the person did not get in place for
@@ -4210,7 +4222,7 @@ def test_the_orchestrator_is_told_while_a_real_run_flies_in_silence_and_while_it
         engine.execute("open_box", {}, ctx)
     assert e.value.error_code == "not_lined_up"
     assert len([m for _p, _pct, m, _pausable in ctx.said if m == node.PANEL_TURNING_BACK]) >= 4
-    assert ctx.panels[-1]["message"].startswith("Not in place in time")
+    assert ctx.panels[-1]["message"] == node.wrap(ui_text.failure("not_lined_up", str(e.value)))
 
 
 def test_a_real_guidance_whose_panel_the_ui_stopped_showing_turns_the_wrist_back_and_is_carried_over(
@@ -4232,7 +4244,7 @@ def test_a_real_guidance_whose_panel_the_ui_stopped_showing_turns_the_wrist_back
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, ctx)
     assert e.value.error_code == "not_lined_up" and "the UI stopped showing" in str(e.value)
-    assert e.value.says == node.END_UI_GONE  # not "not in place": the person was
+    assert e.value.says == ui_text.UI_GONE  # not "not in place": the person was
     # told its line-up is over, it turned its wrist back and ended its own way: no Ctrl+C
     assert told == [{"stop": True}] and sent == [] and runs[0].proc.returncode == 5 and engine._run is None
     assert any(m == node.PANEL_TURNING_BACK for _p, _pct, m, _pausable in ctx.said)
@@ -4240,6 +4252,8 @@ def test_a_real_guidance_whose_panel_the_ui_stopped_showing_turns_the_wrist_back
 
 
 def test_a_cancel_with_the_lid_in_the_fingers_says_so_on_the_panel(engine, monkeypatch):
+    """Review of 2026-11-19: a cancel during the carry said only "Cancelled", and open_box was then not
+    offered with no word why. Its Stopped notice says the lid is still in the gripper."""
     import threading
 
     _kept_real(engine, monkeypatch)
@@ -4248,7 +4262,7 @@ def test_a_cancel_with_the_lid_in_the_fingers_says_so_on_the_panel(engine, monke
     ctx = FakeCtx()
 
     def cancel(*_by):
-        engine._person_cancelled = True
+        engine._ui_stopped = True
         ctx.cancel = True
 
     monkeypatch.setattr(engine, "_cancel_from_ui", cancel)
@@ -4257,11 +4271,12 @@ def test_a_cancel_with_the_lid_in_the_fingers_says_so_on_the_panel(engine, monke
         engine.execute("open_box", {}, ctx)
     assert ctx.world[-1] == {"gripper": {"holding": "c1:lid"}}
     assert ctx.panels[-1] == {
-        "title": node.PANEL_TITLE,
-        "message": "Cancelled. The lid is still in the fingers. Ask someone to check the arm",
-        "buttons": [],
-        "style": "error",
+        "title": "Opening the container: stopped",
+        "message": node.wrap(ui_text.stopped(held=True)),
+        "buttons": [DONE],
+        "style": "warning",
     }
+    assert ui_text.HELD in ui_text.stopped(held=True)
 
 
 class _RunOf:
@@ -4399,3 +4414,137 @@ def test_the_legs_of_a_lid_taken_on_or_back_are_not_said_as_lifting_it_off():
     # ... and the fraction done never goes backwards from a set-down's touch to the next spot's carry
     pct = {start: p for start, _phase, p, _doing in node.LEG_PHASES}
     assert pct["place:down"] <= pct["lid:back-up"] <= pct["place:touch"] == pct["lid:back-"]
+
+
+# -- how a run ends on the UI: a final notice with Done (capability_ui.RunUI, ui_text's words) ----------------
+DONE_PRESS = {"type": "button", "button_id": "done"}
+DONE = {"button_id": "done", "label": "Done"}  # the final notice's one button (capability_ui.DONE)
+
+
+def _notices(ctx):
+    """The final notices sent: the panels with a Done button."""
+    return [p for p in ctx.panels if [b["button_id"] for b in p["buttons"]] == ["done"]]
+
+
+def test_a_run_from_the_ui_ends_on_a_done_notice_waited_on_until_done(engine, monkeypatch):
+    import threading
+
+    given(monkeypatch, FULL_RUN)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    monkeypatch.setattr(node, "NOTICE_S", 30.0)
+    engine.instance_id = "food_container_1"
+    ctx = FakeCtx()
+    threading.Timer(1.5, ctx.events.append, args=(DONE_PRESS,)).start()
+    t0 = time.monotonic()
+    out = engine.execute("open_box", {}, ctx)
+    assert out["lid_off"] and 1.5 <= time.monotonic() - t0 < 10.0  # held on the notice until Done, no longer
+    (notice,) = _notices(ctx)
+    assert notice is ctx.panels[-1] and notice["title"] == "Opening the container"
+    assert notice["message"] == node.wrap(ui_text.DONE) and "style" not in notice
+
+
+def test_a_failed_run_says_what_happened_and_where_the_arm_is_in_plain_words(engine, monkeypatch):
+    given(monkeypatch, FULL_RUN[:5], ["[press_demo] STOP: the slide in stopped before the button — the arm holds"], 1)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, ctx)
+    assert e.value.error_code == "arm_holds" and "STOP" in str(e.value)  # the result keeps the run's own words
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: failed" and notice["style"] == "error"
+    text = notice["message"]
+    assert "holding still where" in text and "clear it" in text
+    assert "STOP" not in text and "press_demo" not in text and "_" not in text
+
+
+def test_stop_on_the_panel_ends_on_a_stopped_notice_and_an_orchestrator_cancel_on_none(engine, monkeypatch):
+    import threading
+
+    given(monkeypatch, FULL_RUN[:5], wait=True)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    threading.Timer(1.0, ctx.events.append, args=(CANCEL_PRESS,)).start()
+    with pytest.raises(Cancelled):
+        engine.execute("open_box", {}, ctx)
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: stopped" and notice["style"] == "warning"
+    assert notice["message"] == node.wrap(ui_text.stopped())
+    # the orchestrator's cancel: it has taken the UI back, so nothing more is shown
+    ctx = FakeCtx()
+    threading.Timer(1.0, setattr, args=(ctx, "cancel", True)).start()
+    with pytest.raises(Cancelled):
+        engine.execute("open_box", {}, ctx)
+    assert _notices(ctx) == []
+
+
+def test_without_the_ui_a_run_shows_no_notice(engine, monkeypatch):
+    given(
+        monkeypatch, FULL_RUN[:5], ["[press_demo] STOP: no button from the look pose (none) — nothing was pressed"], 1
+    )
+    ctx = FakeCtx()  # standalone: no token, _ui_live() False
+    with pytest.raises(EngineError):
+        engine.execute("open_box", {}, ctx)
+    assert ctx.panels == []
+
+
+def test_a_notice_never_waits_past_the_orchestrators_budget(engine, monkeypatch):
+    given(monkeypatch, FULL_RUN)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    monkeypatch.setattr(node, "NOTICE_S", 60.0)
+    monkeypatch.setattr(node, "ORCHESTRATOR_TIMEOUT_S", node.NOTICE_MARGIN_S + 2.0)  # 2 s left of the budget
+    ctx = FakeCtx()
+    t0 = time.monotonic()
+    engine.execute("open_box", {}, ctx)
+    assert time.monotonic() - t0 < 4.0 and len(_notices(ctx)) == 1  # shown, never tapped, not waited 60 s
+
+
+def test_the_panels_long_lines_are_wrapped_for_the_ui():
+    ctx = FakeCtx()
+    panel = node.Panel(ctx, lambda: True)
+    panel.say("locate", 0.03, "looking for the container with the wrist camera")
+    panel.stopping = node.PANEL_TIMED_OUT
+    panel.tick()
+    lines = ctx.panels[-1]["message"].split("\n")
+    assert len(lines) > 1 and all(len(ln.replace("</>", "").replace("<body-sm-light>", "")) <= 40 for ln in lines)
+    assert ctx.panels[-1]["progress"]["message"] == node.PANEL_TIMED_OUT  # the orchestrator's copy is as said
+
+
+@pytest.mark.parametrize(
+    "code", sorted({c for _p, c, _r in node.STOP_CODES} | set(ui_text.WORDS) | {"failed", "something_new"})
+)
+def test_every_error_has_plain_words_on_the_ui(code):
+    text = ui_text.failure(code, "[press_demo] STOP: reach:slide-in stopped (CONTACT_STOP) -- the arm holds")
+    assert text and "STOP:" not in text and "press_demo" not in text and "slide-in" not in text
+    held = ui_text.failure(code, "something -- the lid is still in the fingers")
+    assert ui_text.HELD in held
+
+
+def test_a_notice_says_where_the_arm_is_only_where_the_run_said_it():
+    # said once the arm is home (tasks/reach_lid_off's STOP lines)
+    assert "The arm is home." in ui_text.failure("lid_dropped", "STOP: the arm is home, but the lid slipped out")
+    assert "The arm is home." in ui_text.failure(
+        "lid_put_back", "STOP: x — the lid is back on the box, and the arm is home"
+    )
+    # said before the way home, which may not get there: no state, and no "went back"
+    for code in ("contact_early", "contact_late", "box_moved", "not_popped", "watch_failed"):
+        text = ui_text.failure(code, "STOP: x")
+        assert "home" not in text and "went back" not in text and "holding still" not in text
+    # the lid in the fingers keeps where the arm is beside it
+    held = ui_text.failure("arm_holds", "STOP: x — the arm holds -- the lid is still in the fingers")
+    assert "holding still where it stopped" in held and ui_text.HELD in held
+    # a run that had to be killed says no arm state, after a Stop or its budget
+    for text in (ui_text.stopped(killed=True), ui_text.failure("timeout", "the run took longer", killed=True)):
+        assert "holding still" not in text and ui_text.KILLED in text and ui_text.CHECK_ARM in text
+    assert ui_text.failure("stopped", "signal 9", killed=True).count(ui_text.KILLED) == 1
+
+
+def test_a_killed_run_says_no_arm_state_on_its_notice(engine, monkeypatch):
+    given(monkeypatch, FULL_RUN[:5], ["[press_demo] STOP: the slide in stopped — the arm holds"], -9)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, ctx)
+    assert e.value.error_code == "stopped" and engine._ui_killed
+    (notice,) = _notices(ctx)
+    said = ui_text.failure("stopped", "", killed=True)
+    assert notice["message"] == node.wrap(said) and ui_text.CHECK_ARM in said and "holding still" not in said

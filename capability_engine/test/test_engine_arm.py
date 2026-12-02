@@ -14,7 +14,7 @@ import numpy as np
 import pybullet as p
 import pytest
 import rammp_arm
-from fake_driver import FLATBOT_URDF, FakeDriver, counts
+from fake_driver import FLATBOT_URDF, FakeBase, FakeDriver, counts
 from geometry_msgs.msg import TransformStamped
 from rammp_orchestrator_interfaces.action import ExecuteAction
 from rammp_orchestrator_interfaces.msg import Result
@@ -37,6 +37,7 @@ from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 
 from capability_engine import arm as arm_module
+from capability_engine import base as base_module
 from capability_engine import engine as engine_module
 from capability_engine import sim
 from capability_engine.action_scope import TF_STATIC_QOS, ScopeClosed
@@ -51,13 +52,15 @@ POLL_S = 0.01
 # name takes the shared /rosout publisher with it, losing the next engine's log lines.
 ENGINE_IDS = itertools.count()
 TARGET = [0.3] * 7  # the joint target of the tests' moves
-STRUCTURE = {"JOINTS", "CONTINUOUS", "ERRORS", "IMPEDANCE"}  # rammp_arm constants, not tunables
+# rammp_arm constants, not tunables (TOOL_Z comes from the driver's model)
+STRUCTURE = {"JOINTS", "CONTINUOUS", "ERRORS", "IMPEDANCE", "TOOL_Z", "DEFAULT_TOOL_Z"}
 CART_STEP = np.array([0.02, 0.0, 0.0])  # the mock Cartesian move: 2 cm along x
 PRE_STEP = np.array([0.0, 0.05, -0.05])  # the mock go_to_ee_pose: from the start to a line-up
 UNREACHABLE = [5.0, 0.0, 0.0]  # a tool position 5 m out: no IK solution
 SHORT_WAIT_S = 0.5  # STATE_WAIT_S in the test of a driver with no trajectory server
 REGISTER_RETRY_TEST_S = 0.1  # REGISTER_RETRY_S in the registration test
 REGISTER_TIMEOUT_TEST_S = 0.5  # CALL_TIMEOUT_S there: how long an unanswered call is waited on
+REGISTER_HEARTBEAT_TEST_S = 0.3  # REGISTER_HEARTBEAT_S in the registration-heartbeat test
 SHUTDOWN_LIMIT_S = 5.0  # how long a SIGTERMed engine may take to exit
 REPLY_WAIT_S = 1.0  # how long the SIGTERM test waits for one Control reply
 INTERRUPT_AFTER_S = 0.3  # when the lifecycle tests interrupt a running action
@@ -79,6 +82,7 @@ class ArmEngine(CapabilityEngine):
     """One action, "run", whose execute() calls `body(engine, ctx)`."""
 
     actions = [Action("run", "Run")]
+    required_resources = ["arm", "gripper", "base"]
 
     def __init__(self, engine_id, body, **node_kwargs):
         super().__init__(engine_id, **node_kwargs)
@@ -157,6 +161,45 @@ def test_engine_has_arm_and_releases_everything(env):
     assert seen["counts"] != base
     assert counts(engine) == base
     assert len(env.fake.goals["execute_joint_trajectory"]) == 1
+
+
+def test_a_failed_action_leaves_the_base_stopped(env):
+    """An exception after a twist: the engine's end of the action sends the base zeros, and
+    destroys the publisher."""
+    fake_base = FakeBase()
+    env.executor.add_node(fake_base)
+
+    def body(engine, ctx):
+        wait_until(lambda: (engine.base.send_twist(0.3, 0.1), fake_base.received())[1])
+        raise RuntimeError("bug in execute()")
+
+    try:
+        engine = env.make(body)
+        idle = counts(engine)
+        result = env.run(engine)
+        assert (result.status, result.error_code) == (Result.STATUS_FAILED, "exception")
+        wait_until(lambda: fake_base.received()[-1][:3] == (0.0, 0.0, 0.0))
+        assert counts(engine) == idle
+    finally:
+        env.executor.remove_node(fake_base)
+        fake_base.destroy_node()
+
+
+def test_self_base_needs_base_in_required_resources(env, monkeypatch):
+    """An engine that does not declare "base" fails the action, and nothing reaches the base."""
+    monkeypatch.setattr(ArmEngine, "required_resources", ["arm", "gripper"])
+    fake_base = FakeBase()
+    env.executor.add_node(fake_base)
+    try:
+        engine = env.make(lambda engine, ctx: engine.base.send_twist(0.3, 0.1))
+        idle = counts(engine)
+        result = env.run(engine)
+        assert (result.status, result.error_code) == (Result.STATUS_FAILED, "exception")
+        time.sleep(0.2)  # a stray twist has landed
+        assert fake_base.received() == [] and counts(engine) == idle
+    finally:
+        env.executor.remove_node(fake_base)
+        fake_base.destroy_node()
 
 
 def test_token_none_until_orchestrator_sends_one(env):
@@ -511,6 +554,36 @@ def test_reregisters_after_the_orchestrator_restarts(env, monkeypatch):
     assert calls == [env.engine_id, env.engine_id]
     env.executor.remove_node(restarted)
     restarted.destroy_node()
+
+
+def test_reregisters_on_heartbeat_even_when_service_never_goes_unready(env, monkeypatch):
+    """Issue #73: a fast orchestrator restart can leave two DDS endpoints matched for the
+    register_engine client at once (the old one not yet reaped, the new one already up), so
+    service_is_ready() never observes a False in between and _registered is never cleared by
+    that path. The periodic heartbeat must re-register anyway."""
+    monkeypatch.setattr(engine_module, "REGISTER_RETRY_S", REGISTER_RETRY_TEST_S)
+    monkeypatch.setattr(engine_module, "CALL_TIMEOUT_S", REGISTER_TIMEOUT_TEST_S)
+    monkeypatch.setattr(engine_module, "REGISTER_HEARTBEAT_S", REGISTER_HEARTBEAT_TEST_S)
+    calls = []
+    first = registrar(f"{env.engine_id}_first", calls)
+    env.executor.add_node(first)
+    engine = env.make(lambda engine, ctx: None, use_orchestrator=True)
+    wait_until(lambda: engine._registered)
+    assert calls == [env.engine_id]
+    # A second orchestrator comes up before the first is torn down: both register_engine services
+    # are matched at once, so the client's service_is_ready() stays True throughout, exactly as in
+    # the race from #73 -- no transition for the old early-out logic to catch.
+    second_calls = []
+    second = registrar(f"{env.engine_id}_second", second_calls)
+    env.executor.add_node(second)
+    assert engine._registered  # still true: no not-ready transition happened
+    # the heartbeat reaches the new one (each request goes to every matched server, the old one too)
+    wait_until(lambda: env.engine_id in second_calls)
+    assert engine._registered
+    env.executor.remove_node(first)
+    first.destroy_node()
+    env.executor.remove_node(second)
+    second.destroy_node()
 
 
 SHUTDOWN_SCRIPT = """
@@ -917,5 +990,6 @@ def test_the_stop_budget_follows_the_arm_parameters(env):
         + 10.0
         + arm_module.CANCEL_SETTLE_S  # end_action()'s
         + 2 * arm_module.CLOSE_STREAM_WAIT_S
+        + base_module.BaseInterface.worst_settle_s()
         + engine_module.STOP_MARGIN_S
     )

@@ -4,16 +4,16 @@
 # the same packages you build natively in ~/ros2_ws, capability_engine and this
 # capability, and runs the same node.
 #
-# nightly-20261103 is the base the nightly arm driver is built on (interfaces
-# 788be6341a8c: SetContactThresholds and CONTACT_STOP, which box opening's use of
-# the driver's contact monitor needs), so box opening speaks the driver's exact
-# messages. It carries the
-# arm, common, orchestrator, perception and UI-bridge interfaces (the base class's
-# panel calls: rammp_ui_bridge_interfaces 1.2.0, the definitions the example pins);
-# rammp_curobo_interfaces it does not. Nothing in it uses the GPU since the OWL detectors went (the box comes
-# from the scene segmenter); the base is still rammp-cuda's, as built and tested so
-# far, and may move to rammp-base. arm64 only.
-FROM ghcr.io/rammp-org/rammp-cuda:nightly-20261103
+# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
+# token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
+# arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
+# and CONTACT_STOP were added), so self.arm speaks them exactly.
+# rammp_curobo_interfaces it does not carry.
+# Nothing in it uses the GPU since the OWL detectors went (the box comes from the
+# scene segmenter); the base is still rammp-cuda's, as built and tested so far, and
+# may move to rammp-base. arm64 only.
+FROM ghcr.io/rammp-org/rammp-cuda:2.2.0-jp6
 
 WORKDIR /module_ws
 
@@ -23,27 +23,15 @@ WORKDIR /module_ws
 RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from a pinned RAMMP-CuRobo commit alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/525b7527df7ac75b5446f0a9367e651a0ecdb303.tar.gz /tmp/curobo.tar.gz
+# build it from a pinned RAMMP-CuRobo commit (v2.0.1: self.arm.blend needs its Blend
+# action) alongside the packages below.
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/10ad896883158247039a8bd850bcabcab016a50d.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
-# rammp_ui_bridge_interfaces as the base class now speaks it (SetEngineOverlayVisible, for
-# ctx.set_overlay_visible(); the example's pin): the base carries 1.2.0, which has no such service,
-# so the pinned one is built here and overlays it.
-ADD https://github.com/rammp-org/rammp-interfaces-ros2/archive/7731552bf7b1288d2d4d93adcb78ae0bfc9b5e73.tar.gz /tmp/ui_bridge.tar.gz
-RUN mkdir -p src && tar -xzf /tmp/ui_bridge.tar.gz -C src --strip-components=1 --wildcards '*/rammp_ui_bridge_interfaces' && rm /tmp/ui_bridge.tar.gz
-
-# rammp_orchestrator_interfaces as the base class now reads it: since the engine update (#42) the
-# per-execution token comes in the execute_action goal's own `token` field, which the base's
-# definition (788be63, 2026-11-03) does not have: the engine then failed EVERY goal with
-# AttributeError before anything ran (found 2026-11-16, in the image built from 49666ac). The pin is
-# docker/test.Dockerfile's INTERFACES_REF, the definitions the base class is tested against; the
-# package depends on nothing of RAMMP's, so it overlays the base's alone. An orchestrator that sends
-# goals of the older definition does not reach this image, nor this image's goals an older engine.
-ADD https://github.com/rammp-org/rammp-interfaces-ros2/archive/ebaacf7ed71d81b40aea9541bb1cb104ce5fce7b.tar.gz /tmp/orchestrator.tar.gz
-RUN mkdir -p src && tar -xzf /tmp/orchestrator.tar.gz -C src --strip-components=1 --wildcards '*/rammp_orchestrator_interfaces' && rm /tmp/orchestrator.tar.gz
-
 COPY capability_engine/ src/capability_engine/
+# capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
+# shared with the other capabilities
+COPY shared/capability_ui/ src/capability_ui/
 COPY capabilities/box_opening/ src/box_opening/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

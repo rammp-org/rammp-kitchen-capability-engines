@@ -42,7 +42,7 @@ def test_a_drive_up_is_told_closer_then_hold_still_then_asked_and_open_flies():
     said = _drive(guide, far)
     assert said[0][1].state == g.MOVE and said[0][1].message == "Move closer, about 25 cm"
     assert said[-1][1].message == "Move closer, about 5 cm" and said[-1][1].hint[0] == "closer"
-    assert [s.buttons for _t, s in said] == [((g.CANCEL, "Cancel"),)] * 10  # nothing to say yes to yet
+    assert [s.buttons for _t, s in said] == [((g.CANCEL, "Stop"),)] * 10  # nothing to say yes to yet
     assert said[-1][1].pct > said[0][1].pct  # the bar fills as the box comes in
     # inside, but still rolling: hold still, once it has read inside for HOLD_AFTER_MOVE_S (the instruction
     # stands until then: a box on the boundary's edge reads inside one frame and outside the next)
@@ -56,14 +56,14 @@ def test_a_drive_up_is_told_closer_then_hold_still_then_asked_and_open_flies():
     said = _drive(guide, [((0.69, -0.15), IN)] * 3, t0=4.0)
     ready = said[-1][1]
     assert ready.state == g.READY and ready.message == "Ready. Open the container?"
-    assert ready.buttons == ((g.OPEN, "Open"), (g.CANCEL, "Cancel")) and ready.pct == 100.0
+    assert ready.buttons == ((g.OPEN, "Open"), (g.CANCEL, "Stop")) and ready.pct == 100.0
     assert ready.panel() == {
         "title": "Opening the container",
         "message": "Ready. Open the container?",
         "progress": {"phase": "ready", "pct": 100.0, "pausable": False},
         "buttons": [
             {"button_id": "open", "label": "Open", "style": "normal"},
-            {"button_id": "cancel", "label": "Cancel", "style": "warning"},
+            {"button_id": "cancel", "label": "Stop", "style": "warning"},
         ],
     }
     assert guide.press(g.CANCEL, 4.5) is False and guide.state == g.READY  # Cancel is the caller's
@@ -237,7 +237,7 @@ def test_a_container_no_camera_sees_is_said_and_the_chair_is_what_is_to_move():
     say = guide.update(0.2 + g.LOST_S, None, None, none=UNSEEN)
     assert say.state == g.LOOKING and say.message == g.UNSEEN
     assert say.message == "The arm cannot see the container. Move the chair in front of it"
-    assert say.buttons == ((g.CANCEL, "Cancel"),) and say.hint is None and say.pct == 0.0
+    assert say.buttons == ((g.CANCEL, "Stop"),) and say.hint is None and say.pct == 0.0
     assert guide.press(g.OPEN, 2.0) is False and not guide.saw_box and guide.instruction is None
     # it stands for as long as nothing that could be the container is seen
     for i in range(3):

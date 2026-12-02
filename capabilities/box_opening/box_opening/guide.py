@@ -16,7 +16,7 @@ example does (capabilities/example: ctx.update_user_panel / ctx.poll_ui_event).
               ... what no chair move cures         "The arm's vision is not working" and the like (NO_CURE)
     MOVE      the box is outside the boundary      "Move closer, about 15 cm"   (or back / left / right)
     HOLD      inside, not yet steady or planned    "Hold still, checking"
-    READY     inside, steady, and the run plans    "Ready. Open the container?"  [Open] [Cancel]
+    READY     inside, steady, and the run plans    "Ready. Open the container?"  [Open] [Stop]
     GO        Open pressed on a fresh READY        the arm flies
     TIMED_OUT the time for lining up ran out       "Press open again when you are in place"
     UNABLE    the run says what no waiting cures   "The arm is not at its rest pose: home it, then ..."  (unable())
@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 
 LOOKING, MOVE, HOLD, READY, GO, TIMED_OUT = "looking", "move", "hold", "ready", "go", "timed_out"
 
-OPEN, CANCEL = "open", "cancel"  # the panel's button ids
+OPEN, CANCEL = "open", "cancel"  # the panel's button ids (CANCEL's label is Stop, as on every capability's panel)
 # What the run's line-up says, in the place of where the container is, of an arm that does not stand at its rest
 # pose (press_demo.line_up_watch): a line-up moves nothing but the wrist of an arm at rest, so no waiting and no
 # driving the chair brings its Ready. The engine ends the line-up on it at once, the panel saying it (UNABLE)
@@ -478,7 +478,7 @@ class Guide:
                 return self._answer(now, Say(TIMED_OUT, NO_CURE[ends]), at_once=True)
             # what was missing, in its last words: the container in reach, or the container in view at all
             return self._answer(now, Say(TIMED_OUT, self.again if self.saw_box else self.again_unseen), at_once=True)
-        cancel = ((CANCEL, "Cancel"),)
+        cancel = ((CANCEL, "Stop"),)
         if lost:
             self._bad_since = self._hold_since = None
             self._side = self._side_since = None
@@ -595,5 +595,5 @@ class Guide:
             )
             return False
         self.press_why = ""
-        self._answer(float(now), Say(GO, "Opening the container", ((CANCEL, "Cancel"),), 100.0), at_once=True)
+        self._answer(float(now), Say(GO, "Opening the container", ((CANCEL, "Stop"),), 100.0), at_once=True)
         return True

@@ -19,8 +19,9 @@ instance_id, passed to the run as --instance-id), and a lid box stacked on it. N
 runs in this node.
 
 Started from the UI (the orchestrator's token for the execution in hand), the run shows a panel
-for as long as it goes: what it is doing, a bar, and one button, Cancel, which is the
-orchestrator's cancel (Panel). No Pause: a run cannot pause.
+for as long as it goes: what it is doing, a bar, and one button, Stop, which is the
+orchestrator's cancel (Panel). No Pause: a run cannot pause. It ends on a final notice with Done
+(capability_ui.RunUI: Done, failed in ui_text's plain words, or Stopped), waited on, bounded.
 
 A box the arm cannot press from where the chair stands does not end the run (owner 2026-11-17: "it
 should NOT just fail EVER"): the run asks to be guided, the arm at rest and its wrist turned to look,
@@ -53,10 +54,11 @@ from pathlib import Path
 
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.action_scope import ScopeClosed
+from capability_ui import RunUI, cancel_own_run, wrap
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from rammp_orchestrator_interfaces.srv import Control
 
-from . import LOGGER, guide, line_up
+from . import LOGGER, guide, line_up, ui_text
 from .constants import AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_dir
 from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
@@ -165,7 +167,7 @@ PARAMS = {
     # at 0.63 and 0.68 m (2026-11-12)
     "line_up_far_m": 0.0,
     # the mock only: how long each of its phases lasts (s). 0, the default, and its run is over at once, as it
-    # always was; a second or two and the UI can be rehearsed on it (the panel, its bar, Cancel) with no arm
+    # always was; a second or two and the UI can be rehearsed on it (the panel, its bar, Stop) with no arm
     "mock_phase_s": 0.0,
 }
 NOT_ALLOWED = "allow_execute is off: open_box moves the arm only on a node set for an attended run"
@@ -266,15 +268,6 @@ CLOCK_FROM_GOAL_S = (ORCHESTRATOR_TIMEOUT_S - 3.0, ORCHESTRATOR_TIMEOUT_S + 6.0)
 # the wait for their answer, a long carry): its newest progress, sent again once this long has passed with
 # none (KeptAlive). A quarter of the orchestrator's 120 s: three may be lost before it would cancel
 KEEP_ALIVE_S = 30.0
-# How the action ended stays on the panel this long before the action itself ends. The orchestrator shows no
-# result of its own: on the rig's first run (2026-11-19) the screen went from "Going home" straight to the
-# orchestrator's "select an action", and a run that failed would have told the person nothing at all. Only
-# under an orchestrator whose clock is kept alive: under the 120 s rule a run stopped at its budget has no
-# seconds left to say it in
-END_SHOW_S = 5.0
-# ... given up after this long where the bridge does not hold it (a press takes a panel down for under a
-# second; a bridge that refuses the goal's token never takes it): the action is not kept 5 s for nobody
-END_UNSHOWN_S = 1.5
 # A line-up that waits minutes for its person must not wait them out on a screen that no longer shows it. On
 # the rig (2026-11-19, bridge_restart: the real orchestrator and UI bridge, the bridge stopped and started
 # again while the chair was being guided) the new bridge refused this goal's token from then on ("token
@@ -294,55 +287,6 @@ UE_SILENT_S = 5.0
 UE_CONNECTION_TOPIC = "/%s/ue_connection"  # the bridge's node name (the base class's ui_bridge_node_name)
 UI_GONE = "The screen is not showing this any more"  # the panel's words for it, should anything show them
 UI_WENT = "the UI stopped showing the line-up's panel (none on it for %.0f s): nothing was pressed (start again)"
-# ... in the person's words, one short message (the panel shows one; the whole reason is the result's and
-# the log's). By the error code the action ends with (error_for, STOP_CODES, and the engine's own)
-END_DONE = "Done. The lid is off, on the table"
-END_NOT_OFF = "Finished. The lid was not taken off"
-# Each says only what its error code always means (review of 2026-11-19: "the arm stopped where it is" was
-# said of a run that had to be killed, a motion perhaps still in flight; "could not reach the button" of
-# fingers that had not shut; "nothing moved" of a home that may have begun)
-END_CANCELLED = "Cancelled"
-END_STOPPED = "Stopped"
-END_HOLDING = "The lid is still in the fingers"  # after either: the one thing the person must be told
-END_FAILED = "The container was not opened"
-END_SAYS = {
-    "not_lined_up": "Not in place in time. Nothing was pressed",
-    "not_found": "The arm could not find the container. Nothing was pressed",
-    "not_home": "The arm could not get to its rest position",
-    "not_ready": "The robot is not ready. Nothing moved",
-    "not_allowed": "Opening is switched off on this robot. Nothing moved",
-    "line_up_unavailable": "The arm could not watch the container. Nothing was pressed",
-    "timeout": "Taking too long. The run was stopped",
-    "lid_put_back": "The lid could not be set down. It is back on the container",
-    "contact_early": "Something was in the way of the button. Nothing was pressed",
-    "contact_late": "The container was not where the arm saw it. Nothing was pressed",
-    "box_moved": "The container moved. The arm stopped",
-    "not_popped": "The button did not open the lid",
-    "no_button": "The arm could not find the button. Nothing was pressed",
-    "no_press": "The button was not pressed",
-    "lid_dropped": "The lid slipped out of the fingers",
-    "arm_holds": "The arm is holding where it stopped",
-    "arm_halted": "The arm was halted",
-}
-# ... and two ends of a line-up that share not_lined_up with "not in place" and are not that (the error
-# carries them: its `says`)
-END_NO_ANSWER = "No answer in time. Nothing was pressed"
-END_UI_GONE = "The screen lost the arm's panel. Nothing was pressed"
-END_NOT_SEEN = "The arm never saw the container. Nothing was pressed"
-# ... the three ends of a find, and of a line-up (but for the second: guide.ENDS), on what no moving of the
-# chair cures (not_found; by guide.K_*), each true of every case that shows it: the first of something in
-# view that nothing ties to the selected container (it may be the very one the person chose, so it is not
-# said to be another); the second of two lid-sized tops, the second of which may be no container at all;
-# the third of all that "vision" is here: a camera, its pose or calibration, the scene segmenter, the watch
-END_NO_CURE = {
-    guide.K_NOT_CHOSEN: "The arm cannot tell which container you chose. Choose it again",
-    guide.K_SEVERAL: "The arm cannot choose between two things that could be the container",
-    guide.K_FAULT: "The arm's vision is not working. Nothing was pressed",
-}
-# ... and of a goal whose run asked to be guided once more than GUIDES_MAX (not_lined_up)
-END_DISAGREE = "Ready three times, and the arm could not go on. Nothing was pressed"
-END_RETRY = "You can try again"
-END_HELP = "Ask someone to check the arm"
 
 
 def goal_brings_token():
@@ -358,21 +302,9 @@ def goal_brings_token():
         return False
 
 
-def end_says(result=None, error=None, cancelled=False, holding=False):
-    """How the action ended, for the panel: (words, whether it failed). `holding`: it ended with the lid in
-    the fingers, which is then what is said, whatever else."""
-    if holding:
-        return "%s. %s. %s" % (END_CANCELLED if cancelled else END_STOPPED, END_HOLDING, END_HELP), True
-    if cancelled:
-        return END_CANCELLED, False
-    if error is None:
-        return (END_DONE if (result or {}).get("lid_off") else END_NOT_OFF), False
-    what = getattr(error, "says", None) or END_SAYS.get(getattr(error, "error_code", ""), END_FAILED)
-    return "%s. %s" % (what, END_RETRY if getattr(error, "recoverable", False) else END_HELP), True
-
-
 def saying(error, says):
-    """`error`, with the panel's own words for its end (end_says) where its code's are not true of it."""
+    """`error`, with its own words for its end on the UI's final notice (ui_text.SAYS: the key `says`) where its
+    code's are not true of it."""
     error.says = says
     return error
 
@@ -861,25 +793,29 @@ class WorldWriter:
 
 # The run's panel on the UI (Panel). The bar's scale is the UI's, 0 to 100 (docs/UI_JSON_SCHEMA.md, the
 # base class's example); ctx.progress keeps REVIEW_RULES U2's fraction from 0 to 1.
-PANEL_TITLE = "Opening the container"
-PANEL_CANCEL = "cancel"  # the Cancel button's id
+PANEL_TITLE = ui_text.TITLE
+PANEL_CANCEL = "cancel"  # the Stop button's id (its label is Stop, as on every capability's panel: #60)
 # with its style, as the orchestrator's own progress panel sends its Cancel (engine_node._progress_panel:
 # "warning") and the bridge's schema asks of every button (rammp-UI-bridge docs/USER_INPUT_JSON_SCHEMA.md 6.3)
-PANEL_CANCEL_BUTTON = {"button_id": PANEL_CANCEL, "label": "Cancel", "style": "warning"}
+PANEL_CANCEL_BUTTON = {"button_id": PANEL_CANCEL, "label": "Stop", "style": "warning"}
 PANEL_PCT = 100.0
 # an unchanged panel is sent again this often: a goal the bridge ended on its own (its abort, a refusal) is opened
-# again by the next send, and Cancel is back on the screen (the microwave engine's period)
+# again by the next send, and Stop is back on the screen (the microwave engine's period)
 PANEL_REFRESH_S = 1.0
 PANEL_CANCELLED = "Cancelled: the arm is stopping where it is"
 PANEL_TIMED_OUT = "Taking too long: the arm is stopping where it is"
-# a line-up that ended without its Open: the run turns its wrist back to rest, and Cancel stays on the screen
+# a line-up that ended without its Open: the run turns its wrist back to rest, and Stop stays on the screen
 PANEL_TURNING_BACK = "The wrist is turning back to rest"
 PANEL_LINE_UP_OVER = "Ending"  # the run told its line-up is over, where its wrist never turned
+# the final notice (Done, Stopped, failed) is waited on for its Done at most this long, and never past the
+# orchestrator's 120 s less NOTICE_MARGIN_S from the goal's start: a notice must never become its timeout
+NOTICE_S = 60.0
+NOTICE_MARGIN_S = 10.0
 
 
 class Panel:
     """open_box's panel on the UI for as long as it runs (REVIEW_RULES U3): what the run is doing (the phase and
-    the message its progress reports), a bar, and ONE button, Cancel. No Pause, and `pausable` false: a run is one
+    the message its progress reports), a bar, and ONE button, Stop. No Pause, and `pausable` false: a run is one
     motion and cannot pause. Once the run is being stopped (`stopping`: a cancel, its budget) it says so and has
     no button left: there is nothing more to ask of it.
 
@@ -896,7 +832,7 @@ class Panel:
         self._said = ("locate", 0.0, "starting")
         self._sent = None  # the panel as last sent, None where the last send did not go out
         self._tried_at = None  # when a send was last tried
-        self.pressed = False  # Cancel was pressed on it (it stays said)
+        self.pressed = False  # Stop was pressed on it (it stays said)
         self.stopping = ""  # the run is being stopped, in the user's words: no button is offered
 
     def say(self, phase, pct, message=""):
@@ -913,7 +849,7 @@ class Panel:
         text = self.stopping or (message[:1].upper() + message[1:])
         return {
             "title": PANEL_TITLE,
-            "message": text,
+            "message": wrap(text),  # the UI does not wrap: a long line runs off its screen (capability_ui.wrap)
             "progress": {"phase": phase, "pct": round(PANEL_PCT * pct, 1), "message": text, "pausable": False},
             "buttons": [] if self.stopping else [dict(PANEL_CANCEL_BUTTON)],
         }
@@ -921,7 +857,7 @@ class Panel:
     def tick(self):
         """Read a press, and send the panel where it is due: at once where it changed (or a press took the
         bridge's panel down), every PANEL_REFRESH_S where it did not, and no oftener than that where the last
-        send did not go out. True the once Cancel is pressed: the panel says the arm is stopping from then on."""
+        send did not go out. True the once Stop is pressed: the panel says the arm is stopping from then on."""
         event = self._ctx.poll_ui_event()
         pressed = False
         if event is not None and event.get("type") == "button":
@@ -944,7 +880,7 @@ class Asking:
 
     `ui`: the goal has the UI (Capability._ui_live): the panel says and asks, Open is the yes. Without it
     the flight view says each line on this node's console and the question is answered y or n on ~/answer
-    (the answers are read either way: a y is Open's press, an n is Cancel's).
+    (the answers are read either way: a y is Open's press, an n is Stop's).
     `timed`: the orchestrator ends the goal 120 s after it came, so its line-ups must end LINE_UP_S after
     the goal began, whichever of them it is (the orchestrator's goal, where its clock is not kept alive:
     Capability._ui_wait_s). Not timed, each line-up waits for the person: `wait_s`, the UI's wait for the
@@ -1003,7 +939,7 @@ class Tracker:
         self.home = False  # ... and the last that did was a way home (or to rest) that got there
         self.opened = None  # the object record's `opened`: None not asked, then the orchestrator's answer
         # what the run's NO BOX was, where its row says (guide.K_*: press_demo.no_container_kind), for the
-        # panel's own sentence on how the action ended (END_NO_CURE)
+        # final notice's own words on how the action ended (ui_text.SAYS)
         self.no_box = None
 
     def add(self, row):
@@ -1097,7 +1033,7 @@ class Tracker:
             self.held = self.held or bool(row.get("ok"))
             return "grip", self.pct, "holding the lid" if row.get("ok") else "the grip missed the lid"
         if leg == "reach_refused":
-            self.no_box = row.get("what") if row.get("what") in END_NO_CURE else self.no_box
+            self.no_box = row.get("what") if row.get("what") in guide.NO_CURE else self.no_box
             return "locate", self.pct, "stopping: the run refused to go on"
         return None
 
@@ -1249,14 +1185,17 @@ class Capability(CapabilityEngine):
         self._kept = None  # this goal's context where its orchestrator's clock is kept alive (_execute)
         self._ue_heard = None  # the bridge's newest word on its app in this action (_hear_bridge)
         self._clock_from_goal = False  # this node's orchestrator was seen not to restart its 120 s (execute)
-        self._person_cancelled = False  # this goal's cancel was the person's (the panel's Cancel, an n)
-        self._ends_holding = False  # this goal ends with the lid in the fingers (_execute)
         self._shutting_down = False
         self._cancelled_token = None  # the execution a CANCEL came for before its goal did (_on_control)
         self._cancelled_at = None  # ... and when it came (the clock's), where it came with no token to keep it by
         self._answers = line_up.Answers()  # the y or n heard on ~/answer while an action runs (_hear_answers)
         # (when an open_box ended not_lined_up in the middle of its run, the places its runs refused): _lines_up
         self._line_up_first = None
+        # this goal's cancel was the person's own: the panel's Stop, or an n on ~/answer (_cancel_from_ui). Its
+        # end is a Stopped notice (execute): the screen is still this goal's
+        self._ui_stopped = False
+        self._ui_held = False  # this execution's run ended with the lid in the fingers (for its notice)
+        self._ui_killed = False  # ... and was killed, not ended by its Ctrl+C: its notice says no arm state
         self._mock_pubs = self._mock_interface() if self.mock else []
         use_node_logger(self)
         self.context.on_shutdown(self._on_shutdown)
@@ -1340,11 +1279,11 @@ class Capability(CapabilityEngine):
     def _on_ue_connection(self, msg):
         self._ue_heard = (time.monotonic(), bool(getattr(msg, "data", False)))
 
-    def _cancel_from_ui(self, by="Cancel pressed on the UI"):
-        """The panel's Cancel is the orchestrator's: the base class's own Control.CANCEL, so the run ends the
+    def _cancel_from_ui(self, by="Stop pressed on the UI"):
+        """The panel's Stop is the orchestrator's cancel: the base class's own Control.CANCEL, so the run ends the
         one way a cancel ends it (its Ctrl+C, the result cancelled, no world-state write after it). `by`:
         who cancelled, for the log (the person's n on ~/answer is the same cancel)."""
-        self._person_cancelled = True  # the end is said on the panel: the screen is still this goal's
+        self._ui_stopped = True  # the person's own: the action ends on a Stopped notice (execute)
         self.get_logger().warning(f"{by}: the action is cancelled")
         CapabilityEngine._on_control(self, Control.Request(command=Control.Request.CANCEL), Control.Response())
 
@@ -1394,7 +1333,7 @@ class Capability(CapabilityEngine):
 
     def _said_no(self, panel=None):
         """Whether the person's n came (read where no line-up is asking: while the run flies, while a wrist
-        turns back): the cancel, as Cancel on the panel is, which `panel` then says. A y heard here answers
+        turns back): the cancel, as Stop on the panel is, which `panel` then says. A y heard here answers
         nothing: no question is up."""
         while True:
             answer = self._answers.poll()
@@ -1592,7 +1531,7 @@ class Capability(CapabilityEngine):
                         % ({4: "fourth"}.get(rounds, "%dth" % rounds), why, GUIDES_MAX),
                         recoverable=True,
                     ),
-                    END_DISAGREE,
+                    ui_text.DISAGREE,
                 )
             if asked is not None and ask.timed and left < GUIDE_MIN_S:
                 why = guide_reason(asked, "no press plans from where the chair stands")
@@ -1633,6 +1572,7 @@ class Capability(CapabilityEngine):
                         run_.stop(CANCEL_ESCALATE_S)
                         raise
                 code = run_.finish()
+                self._ui_killed = code == -signal.SIGKILL  # for its notice (execute)
                 if late and any(LINE_UP_ENDED in line for line in run_.lines):
                     # stopped late, but it had said its line-up was over and the wrist back at rest: only its
                     # own end was slow (its threads, its log), and that is no arm left part-turned
@@ -1670,7 +1610,7 @@ class Capability(CapabilityEngine):
         """Whether a cancel came between the line-up's Open and the run's go. The line-up's source is closed
         in between (reach_probe ended at once on an Open, its terminate keeping its grid: a moment, and up to
         line_up.STOP_WAIT_S for one that does not end), the panel already says the container is being opened
-        and has its Cancel, and
+        and has its Stop, and
         nothing reads the press or the orchestrator's cancel in that time: read here, once, so a cancel that
         came then is acted on before the arm is told to go and not a moment after."""
         event = ctx.poll_ui_event()
@@ -1685,7 +1625,7 @@ class Capability(CapabilityEngine):
         """A run told its line-up is over ({"stop": true}), followed until it has ended. Where its wrist
         turned (`turned`: it said its view) it turns it
         back to rest, beside the user: a motion as any other, so a cancel is read all through it (every
-        line_up.POLL_S) and the panel says what the arm does and keeps its Cancel, which is the orchestrator's
+        line_up.POLL_S) and the panel says what the arm does and keeps its Stop, which is the orchestrator's
         cancel as the run's own panel's is. A cancel is the run's Ctrl+C (the arm stops where it is). A run
         still going LINE_UP_END_S after it was told is stopped that way too, and killed if it has not ended
         CANCEL_ESCALATE_S after that. Returns (cancelled, late): a cancel came; it had to be stopped, so its
@@ -1764,7 +1704,7 @@ class Capability(CapabilityEngine):
         on their yes (line_up.GO), with the seconds it took. `ask` (Asking, decided by execute(): neither the
         param nor the UI is asked after again here): where it is said and asked, and how long it may take.
         With the UI, on its panel, and the yes is Open. Without it, on this node's console through the flight
-        view, one line each time what it says changes, and the yes is a y on ~/answer; an n there is Cancel's
+        view, one line each time what it says changes, and the yes is a y on ~/answer; an n there is Stop's
         press, with or without the UI. `asked`: the run's own request, where this is a line-up in the middle
         of it (None: before its first move).
 
@@ -1878,7 +1818,7 @@ class Capability(CapabilityEngine):
             uncured = getattr(source, "uncured", "")
         elif outcome == line_up.TIMED_OUT:
             uncured = getattr(lining.guide, "uncured", "")
-        if uncured in END_NO_CURE:
+        if uncured in guide.NO_CURE:
             # a state that ends a line-up (guide.ENDS) stood for guide.NO_CURE_S (BoxSource), or was what
             # the panel said as the line-up's time ran out (Guide.uncured: a line-up the 120 s rule gave
             # less): what watches delivering nothing (a camera, its pose, the segmenter, or the watch itself
@@ -1898,7 +1838,7 @@ class Capability(CapabilityEngine):
                     "%s, %s: nothing was pressed%s" % (NO_CURE_WHY[uncured], when, f" -- {why}" if why else ""),
                     recoverable=True,
                 ),
-                END_NO_CURE[uncured],
+                uncured,  # the notice's own words for it (ui_text.SAYS)
             )
         if outcome == line_up.TIMED_OUT:
             why = getattr(source, "why_none", "")
@@ -1928,17 +1868,17 @@ class Capability(CapabilityEngine):
                     str(asked.get("why") or "no reason given")
                 )
             error = EngineError("not_lined_up", message + (f" -- {why}" if why else ""), recoverable=True)
-            # the person was in place and asked, and did not answer: not "not in place" (the panel's end)
+            # the person was in place and asked, and did not answer: not "not in place" (the final notice)
             asked_last = [st for st in states if st != guide.TIMED_OUT][-1:] == [guide.READY]
             if not lining.guide.saw_box:
-                raise saying(error, END_NOT_SEEN)  # ... nor one no camera ever saw
-            raise saying(error, END_NO_ANSWER) if asked_last else error
+                raise saying(error, ui_text.NOT_SEEN)  # ... nor one no camera ever saw
+            raise saying(error, ui_text.NO_ANSWER) if asked_last else error
         if outcome == line_up.UNABLE and getattr(source, "lost", False):
             # the UI went, not the arm: ended as a line-up out of time is, the wrist turned back (the caller)
             if (asked is not None or getattr(ask, "carried", False)) and lining.guide.saw_box:
                 self._line_up_again(ask)  # as a line-up out of time: the next open_box goes on from the line-up
             ended("the UI stopped showing it")
-            raise saying(EngineError("not_lined_up", UI_WENT % UI_GONE_S, recoverable=True), END_UI_GONE)
+            raise saying(EngineError("not_lined_up", UI_WENT % UI_GONE_S, recoverable=True), ui_text.UI_GONE)
         if outcome == line_up.UNABLE:
             # what no waiting and no driving the chair cures (the arm not at its rest pose: a line-up moves
             # nothing but the wrist of an arm at rest). Said on the panel, and ended at once: the user is not
@@ -1969,69 +1909,77 @@ class Capability(CapabilityEngine):
         return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in self.actions]
 
     def execute(self, action_id, params, ctx):
+        """open_box (_execute), and how it ended on the UI: a final notice through the team's shared panels
+        (capability_ui.RunUI, #60) in ui_text's plain words: Done, failed (saying where the arm and the lid
+        are), or after the person's own Stop (or n) Stopped. Each waits for its Done, bounded (_notice). An
+        orchestrator cancel shows nothing more: the orchestrator has taken the UI back. Standalone (no UI)
+        nothing is sent. Nothing here changes how the action ends: the result is the run's."""
+        t0 = time.monotonic()
         self._kept = None  # this goal's context where its orchestrator's clock is kept alive (_execute)
-        self._person_cancelled = self._ends_holding = False
-        ended, began = None, time.monotonic()  # how it ended, for the panel: (words, failed)
+        self._ui_stopped = self._ui_held = self._ui_killed = False
         try:
-            result = self._execute(action_id, params, ctx)
-            ended = end_says(result=result)
-            return result
-        except Cancelled:
-            took = time.monotonic() - began
-            if self._kept is not None and not self._person_cancelled and not self._shutting_down:
-                if CLOCK_FROM_GOAL_S[0] <= took <= CLOCK_FROM_GOAL_S[1]:
-                    self._clock_from_goal = True
-                    self.get_logger().error(
-                        "this goal was cancelled %.0f s after it came, its progress sent all the while: the "
-                        "orchestrator does not restart its 120 s at each progress item. ui_line_up_s is taken "
-                        "as 0 from now until this node is started again (set it 0 in the deployment)" % took
-                    )
-            elif self._person_cancelled:
-                # the person's own cancel is said on the panel. The orchestrator's is not: the screen is its
-                # own again from that moment, and the bridge refuses this goal's panel
-                ended = end_says(cancelled=True, holding=self._ends_holding)
-            raise
-        except EngineError as e:
-            ended = end_says(error=e, holding=self._ends_holding)
-            raise
-        finally:
             try:
-                if ended is not None:
-                    self._show_end(*ended)
-            finally:
-                lines = getattr(self, "lines", None)
-                if lines is not None:
-                    lines.to_console()  # the goal's file closed: this node's lines are the console's again
+                result = self._execute(action_id, params, ctx)
+            except Cancelled:
+                took = time.monotonic() - t0
+                if self._kept is not None and not self._ui_stopped and not self._shutting_down:
+                    if CLOCK_FROM_GOAL_S[0] <= took <= CLOCK_FROM_GOAL_S[1]:
+                        self._clock_from_goal = True
+                        self.get_logger().error(
+                            "this goal was cancelled %.0f s after it came, its progress sent all the while: the "
+                            "orchestrator does not restart its 120 s at each progress item. ui_line_up_s is taken "
+                            "as 0 from now until this node is started again (set it 0 in the deployment)" % took
+                        )
+                elif self._ui_stopped:
+                    # the person's own cancel is said: the screen is still this goal's. The orchestrator's is
+                    # not: the screen is its own again from that moment, and the bridge refuses this goal's panel
+                    words = ui_text.stopped(self._ui_held, self._ui_killed)
+                    self._notice(ctx, t0, words, f"{PANEL_TITLE}: stopped", "warning", stopped=True)
+                raise
+            except EngineError as error:
+                if not ctx.cancelled():
+                    if error.error_code == "not_allowed":
+                        self._notice(ctx, t0, ui_text.NOT_ALLOWED, f"{PANEL_TITLE}: not started", "warning")
+                    else:
+                        says = getattr(error, "says", None)  # its own words, where its code's are not true of it
+                        words = ui_text.failure(error.error_code, str(error), self._ui_killed, says=says)
+                        self._notice(ctx, t0, words, f"{PANEL_TITLE}: failed", "error")
+                raise
+            except Exception as error:
+                if not ctx.cancelled():
+                    self._notice(ctx, t0, ui_text.unexpected(error), f"{PANEL_TITLE}: failed", "error")
+                raise
+            done = ui_text.done(result)
+            self._notice(ctx, t0, f"Mock: {done} No arm motion." if result.get("mock") else done)
+            return result
+        finally:
+            lines = getattr(self, "lines", None)
+            if lines is not None:
+                lines.to_console()  # the goal's file closed: this node's lines are the console's again
 
-    def _show_end(self, said, failed):
-        """How the action ended, on the UI's panel for END_SHOW_S, before the action ends and the orchestrator
-        puts its own panel back. Only for a goal with the UI whose orchestrator's clock is kept alive
-        (self._kept): its progress goes on being sent the while. No button: there is nothing left to ask.
-        Nothing here changes how the action ends: a send that fails is logged and the end goes on."""
-        ctx = self._kept
-        if ctx is None or not said:
-            return
-        panel = {"title": PANEL_TITLE, "message": said, "buttons": []}
-        if failed:
-            panel["style"] = "error"  # the bridge's schema: a panel's own style, absent where it is normal
+    def _notice(self, ctx, t0, message, title=None, style=None, stopped=False):
+        """A final notice with Done (capability_ui.RunUI.notice), where this execution has the UI, waited on for
+        at most NOTICE_S. Under the orchestrator's 120 s rule never past its 120 s (less NOTICE_MARGIN_S) from
+        `t0`, the goal's start. Where this goal's clock is kept alive (self._kept: an orchestrator that restarts
+        its 120 s at every progress item) the notice is shown on that context, whose reads of the cancel and
+        the panel go on keeping it alive, and NOTICE_S is the whole bound: there the goal's start may be
+        minutes back (a line-up that waited for its person), and the old bound would show the end to nobody,
+        the screen going from "Going home" straight to the orchestrator's own (the rig, 2026-11-19).
+        `stopped`: after the person's own Stop, which the notice stays up through, until Done. Nothing is
+        shown while the node is being stopped. Never raises."""
         try:
-            began, sent_at = time.monotonic(), None
-            while time.monotonic() - began < END_SHOW_S:
-                if self._shutting_down or not self._ui_live():
-                    return  # the node is being stopped, or the UI is not there: nobody to say it to
-                if time.monotonic() - began >= END_UNSHOWN_S and not self._shown(ctx):
-                    # the bridge does not hold it (it refuses this goal's token: restarted, or the
-                    # orchestrator has the screen again): the action is not held up for a panel nobody sees
-                    return
-                if ctx.poll_ui_event() is not None:
-                    sent_at = None  # a press on the panel before this one took the bridge's panel down
-                now = time.monotonic()
-                if sent_at is None or now - sent_at >= PANEL_REFRESH_S:
-                    ctx.update_user_panel(panel_json=panel)
-                    sent_at = now
-                time.sleep(POLL_S)
-        except Exception as e:  # noqa: BLE001 - the end is the run's own, whatever the panel does
-            self.get_logger().warning(f"the end was not shown on the panel: {e!r}")
+            if self._shutting_down or not self._ui_live():
+                return  # the node is being stopped, or there is no UI: nobody to say it to
+            kept = self._kept
+            if kept is not None:
+                wait_s = NOTICE_S
+            else:
+                wait_s = max(0.0, min(NOTICE_S, ORCHESTRATOR_TIMEOUT_S - NOTICE_MARGIN_S - (time.monotonic() - t0)))
+            ui = RunUI(kept or ctx, PANEL_TITLE, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+            ui.user_stopped = stopped  # the notice stays up through the cancel it made, until Done
+            ui.notice(message, title=title, timeout_s=wait_s, style=style)
+        except Exception as e:  # noqa: BLE001 -- the action's outcome is decided: a notice must not change it
+            self.get_logger().warning(f"UI: the final notice was not shown: {type(e).__name__}: {e}")
 
     def _lines_to_file(self, runs):
         """This goal's full lines go to runs/console-<stamp>.log from here until it ends (NodeLogHandler); the
@@ -2183,13 +2131,14 @@ class Capability(CapabilityEngine):
             view.finish(
                 code, cancelled=ctx.cancelled() or panel.pressed, timed_out=run_.timed_out, held=bool(track.held)
             )
+            self._ui_held = bool(track.held)  # for its notice (execute)
+            self._ui_killed = run_.proc.returncode == -signal.SIGKILL
             if code is None:
                 # following it raised (a line-up in the run's middle that ended it; a failure of the engine's):
                 # what was queued for the world state is written, and its writer's thread ends with the goal
                 world.wait(WORLD_WAIT_S)
         if ctx.cancelled() or panel.pressed:
             world.wait(WORLD_WAIT_S)  # those queued before the cancel
-            self._ends_holding = bool(track.held)  # said on the panel as the action ends (end_says)
             raise Cancelled()
         result = {
             "executed": True,
@@ -2210,13 +2159,12 @@ class Capability(CapabilityEngine):
             )
         elif code != 0:
             error = error_for(action_id, code, run_.lines)
-            if error.error_code == "not_found" and track.no_box in END_NO_CURE:
-                # the find ended on what no moving of the chair cures, and its row says which: the panel
-                # says that, not "The arm could not find the container" (end_says)
-                saying(error, END_NO_CURE[track.no_box])
+            if error.error_code == "not_found" and track.no_box in guide.NO_CURE:
+                # the find ended on what no moving of the chair cures, and its row says which: the final
+                # notice says that, not "The container wasn't found" (ui_text.SAYS)
+                saying(error, track.no_box)
         if error is not None:
             if track.held:
-                self._ends_holding = True
                 # the next run would start holding it (availability): nothing to retry until it is emptied
                 error = EngineError(error.error_code, f"{error} -- the lid is still in the fingers", recoverable=False)
             if not error.recoverable and self.orchestrated:  # standalone: no world state to tell
@@ -2237,7 +2185,7 @@ class Capability(CapabilityEngine):
 
     def _follow(self, run_, log, track, ctx, world, panel, budget_s=RUN_BUDGET_S, since=None, guide=None):
         """Progress from the run's rows until it ends, on `panel` too; a cancel (the orchestrator's, the
-        panel's Cancel, which is made the orchestrator's, or the person's n on ~/answer) is its Ctrl+C. Its
+        panel's Stop, which is made the orchestrator's, or the person's n on ~/answer) is its Ctrl+C. Its
         exit code. The world-state writes the rows call for are `world`'s, never this loop's to wait on.
         `budget_s`: the run's own time, counted from `since` (None: from its start): what a line-up before
         it left of RUN_BUDGET_S.
@@ -2450,10 +2398,10 @@ class Capability(CapabilityEngine):
                 ask.view.finish(None, cancelled=isinstance(e, Cancelled), timed_out=False, held=False)
                 raise
         world = WorldWriter(self.get_logger())
-        panel = Panel(ctx, self._ui_live)  # the real run's, Cancel included
+        panel = Panel(ctx, self._ui_live)  # the real run's, Stop included
 
         def cancel_point():
-            """A cancel (the orchestrator's, the panel's Cancel, or the person's n) ends the mock here, as
+            """A cancel (the orchestrator's, the panel's Stop, or the person's n) ends the mock here, as
             the real run."""
             if panel.tick():
                 self._cancel_from_ui()
@@ -2494,7 +2442,7 @@ class Capability(CapabilityEngine):
 
     def _on_shutdown(self):
         """SIGTERM (docker stop) or Ctrl+C: a run under way stops its own way first."""
-        self._shutting_down = True  # nothing more is shown or waited for (_show_end)
+        self._shutting_down = True  # nothing more is shown or waited for (_notice)
         run_ = self._run
         if run_ is not None:
             run_.stop(SHUTDOWN_WAIT_S)

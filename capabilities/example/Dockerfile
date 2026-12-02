@@ -10,11 +10,13 @@
 # torch/torchvision from your requirements (the base ships the Jetson wheels).
 # arm64 only.
 #
-# nightly-20261030 is the base the nightly arm driver is built on (interfaces
-# 73e7ed1716bf, which has GoToEEPoses / GoToJointConfigs), so self.arm speaks
-# the driver's exact messages. It carries the arm, common and orchestrator
-# interfaces; rammp_curobo_interfaces and rammp_ui_bridge_interfaces it does not.
-FROM ghcr.io/rammp-org/rammp-base:nightly-20261030
+# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
+# token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
+# arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
+# and CONTACT_STOP were added), so self.arm speaks them exactly.
+# rammp_curobo_interfaces it does not carry.
+FROM ghcr.io/rammp-org/rammp-base:2.2.0-jp6
 
 WORKDIR /module_ws
 
@@ -26,21 +28,17 @@ WORKDIR /module_ws
 RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from a pinned RAMMP-CuRobo commit alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/fd8b89cb18fd854f3add36ab9b1b72933dbabf76.tar.gz /tmp/curobo.tar.gz
+# build it from a pinned RAMMP-CuRobo commit (v2.0.1: self.arm.blend needs its Blend
+# action) alongside the packages below.
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/10ad896883158247039a8bd850bcabcab016a50d.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
-# rammp_ui_bridge_interfaces (the direct engine<->UI-bridge messages, see
-# CapabilityEngine's Context.update_user_panel/poll_ui_event/publish_overlay_image)
-# is not in the base either: build it from a pinned rammp-interfaces-ros2 commit.
-ADD https://github.com/rammp-org/rammp-interfaces-ros2/archive/7731552bf7b1288d2d4d93adcb78ae0bfc9b5e73.tar.gz /tmp/ui_bridge.tar.gz
-RUN mkdir -p src && tar -xzf /tmp/ui_bridge.tar.gz -C src --strip-components=1 --wildcards '*/rammp_ui_bridge_interfaces' && rm /tmp/ui_bridge.tar.gz
-
 COPY capability_engine/ src/capability_engine/
+COPY shared/capability_ui/ src/capability_ui/
 COPY capabilities/example/ src/example/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
-# base's entrypoint sources its install/ automatically. The nightly base ships
+# base's entrypoint sources its install/ automatically. The base ships
 # rosdep's sources but no cache, so rosdep update first.
 RUN . /opt/ros/humble/setup.sh \
     && . /ros2_ws/install/setup.sh \
