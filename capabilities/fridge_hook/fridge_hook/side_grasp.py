@@ -248,19 +248,22 @@ def hold_world(model, degs):
     return out
 
 
-def swing_worlds(model, degs):
+def swing_worlds(model, degs, *, start_deg=0.0):
     """For each pose of the swing (the door open `degs` there, in order from the closed door): the (label, world)
     the way to it is checked against -- the door where it is when that stretch of SIDE_SWING_CHECK_DEG starts
     (hold_world): never ahead of the hand (the door opens toward the arm, so a door further open than the hand would be
     inside it), at most SIDE_SWING_CHECK_DEG behind it. The hand turns with the door, but the arm behind it doesn't:
     alongside the door, it could meet it. One world per stretch: each is a world load and a cuRobo check."""
+    # `start_deg`: the door where this swing starts (the light pull after the hook's firm pull): the geometry of the
+    # first world only. The stretches' boundaries, and so every later world, are the same whatever it is.
     out, start, current = [], 0.0, None
     for d in degs:
         if current is None or d - start > F.SIDE_SWING_CHECK_DEG + 1e-9:
             start = out[-1][2] if out else 0.0
+            world_deg = start if out else start_deg
             current = (
-                f"the door at {start:.0f} deg (the hand's window: its face recessed, no handle)",
-                hold_world(model, (start,)),
+                f"the door at {world_deg:.0f} deg (the hand's window: its face recessed, no handle)",
+                hold_world(model, (world_deg,)),
             )
         out.append((*current, d))
     return [(label, world) for label, world, _ in out]

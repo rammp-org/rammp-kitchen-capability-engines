@@ -127,3 +127,17 @@ def test_a_wait_for_the_planner_polls_at_its_own_period(monkeypatch):
     ready = iter([False, True])
     assert arm.wait_until(lambda: next(ready), 1.0)  # every other wait: POLL_S, as before
     assert slept == [arm.POLL_S] and arm.PLANNER_POLL_S is None
+
+
+def test_the_light_pulls_first_pose_is_checked_against_the_door_where_that_pull_starts(monkeypatch):
+    from fridge_hook import side_grasp
+
+    monkeypatch.setattr(side_grasp, "hold_world", lambda _, degs: list(degs))
+    worlds = side_grasp.swing_worlds(None, [10.0, 12.0, 14.0, 16.0], start_deg=8.0)
+    # only the first world moves
+    assert [boxes for _, boxes in worlds] == [[8.0], [10.0], [10.0], [10.0]]
+    assert worlds[0][1] is not worlds[1][1]
+    assert worlds[1][1] is worlds[3][1]
+    # a swing from the closed door: as before
+    before = side_grasp.swing_worlds(None, [10.0, 12.0, 14.0, 16.0])
+    assert [boxes for _, boxes in before] == [[0.0], [10.0], [10.0], [10.0]]

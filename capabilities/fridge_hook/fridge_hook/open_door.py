@@ -860,7 +860,7 @@ def swing_goals(model, cand, swing, lag=0.0, span=None, lag_from=0.0):
         f"swing to {b:.0f} deg",
         model.cabinet(),
         world_label="the cabinet (the door turns with the hand)",
-        segment_worlds=S.swing_worlds(model, degs) if cand.get("side") or cand.get("hook") else None,
+        segment_worlds=S.swing_worlds(model, degs, start_deg=a) if cand.get("side") or cand.get("hook") else None,
     )
     if cand.get("hook"):
         # Speed up the middle of the stroke, keeping the original cap as the
