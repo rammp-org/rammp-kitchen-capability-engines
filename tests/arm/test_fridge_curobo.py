@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation as R
 from capability_engine import sim
 
 IMPEDANCE = planning.IMPEDANCE
+PLACEMENT_SEARCH_S = open_door.PLACEMENT_SEARCH_S  # the node's; the fridge fixture turns it off
 
 
 def _closed_door(tmp_path):
@@ -479,7 +480,6 @@ def test_without_base_moves_the_push_plans_no_wheelchair_move_and_the_open_refus
     fridge, monkeypatch
 ):
     arm, planner, _ = fridge
-    monkeypatch.setattr(open_door, "PLACEMENT_SEARCH_S", 0.0)
     # as above: the push plans only after a wheelchair move -- which base_moves false never plans
     arm.unreachable = lambda pos, quat, obstacles: isinstance(obstacles, list) and door_is_open(
         obstacles
@@ -783,7 +783,6 @@ def _refusal(arm, planner, handle, normal=(-1.0, 0.0, 0.0), **kw):
 def test_a_refusal_about_feasibility_leads_with_where_to_move_the_wheelchair(fridge, monkeypatch):
     _placement_region(monkeypatch)
     arm, planner, _ = fridge
-    monkeypatch.setattr(open_door, "PLACEMENT_SEARCH_S", 0.0)
     arm.unreachable = lambda pos, quat, obstacles: True  # nothing plans anywhere
     msg = _refusal(arm, planner, [0.85, -0.04, 0.30])  # right of the region (y -0.04 > -0.15)
     assert "no grasp" in msg and "Wheelchair placement (" in msg and "to its left" in msg
@@ -870,6 +869,7 @@ def test_a_refused_open_searches_the_wheelchair_moves_that_make_it_plan(fridge, 
         return real_ik(self, goal, q_start, start_pose, from_arm)
 
     monkeypatch.setattr(planning.Planner, "leg", leg)
+    monkeypatch.setattr(open_door, "PLACEMENT_SEARCH_S", PLACEMENT_SEARCH_S)
     budget = planner.budget_s
     with pytest.raises(dc.Refused) as e:
         open_door.run(arm, planner, False)

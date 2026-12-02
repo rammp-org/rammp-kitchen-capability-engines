@@ -214,6 +214,10 @@ def fridge(request, tmp_path, monkeypatch):
         lambda: (HANDLE.copy(), HANDLE_QUAT, NORMAL.copy(), None, None, None),
     )
     monkeypatch.setattr(planning, "_timed_events", _events_now)
+    # No wheelchair-placement search after a refused open: it is up to 24 more whole opens (~5.5
+    # min per refusing test on 48 cores) for advice only the search's own test checks; it turns
+    # it back on (#52)
+    monkeypatch.setattr(open_door, "PLACEMENT_SEARCH_S", 0.0)
     dc.set_camera(type("NoFrames", (), {"grab": lambda self: None})())
     arm = FakeCurobo()
     planner_world = PlannerWorld(
