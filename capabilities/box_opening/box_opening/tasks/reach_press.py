@@ -458,7 +458,14 @@ def way_down(ctx, cfg, q_look, slide_pts, start_xyz, quat, top_z):
     if way is None:
         return None, None, why
     slide = slide_pts if way.slide is None else way.slide  # it turned lower down: the slide carries on to there
-    stroke, why = dp.compliant_stroke(chain, cfg, way.pts[-1] if way.pts else slide[-1], way.quat, top_z)
+    stroke, why = dp.compliant_stroke(
+        chain,
+        cfg,
+        way.pts[-1] if way.pts else slide[-1],
+        way.quat,
+        top_z,
+        **dp.low_top_kw(ctx),
+    )
     if stroke is None:
         return None, None, why
     # the walk or the turn passed the runner's gate in turn_walk; the slide
@@ -1941,7 +1948,7 @@ def _level_and_stroke(ctx, cfg, q, quat, point_tool, xy, top_z, solve):
     pts, why = solve(goal, around_body(chain, way_in_guard(ctx, chain, top_z)))
     if pts is None:
         return None, None, "the level line over it is not one the arm flies (%s)" % why
-    stroke, why = dp.compliant_stroke(chain, cfg, pts[-1] if pts else q, quat, top_z)
+    stroke, why = dp.compliant_stroke(chain, cfg, pts[-1] if pts else q, quat, top_z, **dp.low_top_kw(ctx))
     if stroke is None:
         return None, None, "the stroke from over it (%s)" % why
     for name, line in [("the level line over it", pts)] + [(name, line) for name, line, _speed in stroke.legs]:
@@ -4311,11 +4318,21 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     scene_top = getattr(ctx, "scene_top_z", None)
     if by_wrist and scene_top is not None and math.isfinite(float(scene_top)):
         tops.append((float(scene_top), "the scene camera"))
+    ctx.press_low_top_z = None  # (dp.LOW_TOP_REACH_MAX_M: the stroke and its watch reach on down to the aim's top)
     if soft and tops and max(tops)[0] > button[2]:
         top_z, whose = max(tops)
+        from box_opening.tasks import depth_press as dp  # imports this module: not at the top
+
+        reach_low = top_z - float(button[2]) <= dp.LOW_TOP_REACH_MAX_M
+        if reach_low:
+            ctx.press_low_top_z = float(button[2])
         log.info(
-            "[press_demo] %s puts the lid %.0f mm higher than the wrist's aim: pressing from that height"
-            % (whose, 1000 * (top_z - button[2]))
+            "[press_demo] %s puts the lid %.0f mm higher than the wrist's aim: pressing from that height%s"
+            % (
+                whose,
+                1000 * (top_z - button[2]),
+                ", on down to the aim's top before a press finds nothing" if reach_low else "",
+            )
         )
         button = (button[0], button[1], top_z)
     # the box is where its button is, not where the scene camera put it: every

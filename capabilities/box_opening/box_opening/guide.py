@@ -177,6 +177,10 @@ FRESH_S = 1.0  # Open counts only on a box seen this recently
 STEADY_S = 1.0  # the box has stood still this long ...
 STEADY_M = 0.015  # ... within this much: the chair is not moving
 LEAVE_S = 0.5  # READY is left once the box has been outside, moving, or not judged, this long
+# ... but not while the box still reads inside, planned, and within this much of where it stood when the question
+# was asked: 2026-12-02 17:29 the panel changed between "Ready. Open the container?" and "Hold still, checking"
+# 14 times in 20 s (a jitter past STEADY_M of a box that did not move), and Open was never pressed
+READY_KEEP_M = 0.04
 # "Hold still, checking" replaces a "Move ..." only once the box has read inside the boundary (or not judged)
 # for this long without a break. A box on the boundary's edge reads inside on one wrist frame and a
 # centimetre or two outside on the next (five frames a second, the 3 cm margin either side of it): without
@@ -329,6 +333,7 @@ class Guide:
     _said: Say = None
     _said_at: float = None
     _bad_since: float = None  # in READY: since when the box has been outside, moving, or not judged
+    _ready_xy: tuple = None  # where the box stood when READY was asked (READY_KEEP_M)
     _hold_since: float = None  # with a "Move ..." up: since when the box has read inside without a break
     _word: str = None  # the instruction last said ("closer"), until the question is asked
     _band: bool = False  # the box has read just past the boundary's other side: small instructions are held back
@@ -349,6 +354,16 @@ class Guide:
         self._track.append((fix.t, float(fix.xy[0]), float(fix.xy[1])))
         while self._track and fix.t - self._track[0][0] > STEADY_S + 0.5:
             self._track.pop(0)
+
+    def _keeps_ready(self, now, reach):
+        """READY kept through a tick that is not `good` (READY_KEEP_M): the box read inside and not refused by
+        the plan, seen within FRESH_S, within READY_KEEP_M of where it stood when the question was asked."""
+        if reach is None or not bool(reach.inside) or reach.planned is False or self._ready_xy is None:
+            return False
+        if self._last_fix is None or now - self._last_fix.t > FRESH_S:
+            return False
+        x, y = float(self._last_fix.xy[0]), float(self._last_fix.xy[1])
+        return math.hypot(x - self._ready_xy[0], y - self._ready_xy[1]) <= READY_KEEP_M
 
     def steady(self, now):
         """The box seen all through the last STEADY_S, never more than STEADY_M from where it is now."""
@@ -515,6 +530,9 @@ class Guide:
                 return prev
             return self._answer(now, Say(LOOKING, told, cancel), at_once=True)
         good = reach is not None and bool(reach.inside) and reach.planned is True and self.steady(now)
+        if self.state == READY and not good and self._keeps_ready(now, reach):
+            self._bad_since = None
+            return self._said  # inside, planned, fresh, and where it was when asked: the question stands
         if self.state == READY and not good:
             # a jitter of the box or of the boundary is not yet a reason to take the question away; nor is a
             # tick the boundary cannot judge at all (no Reach: one frame's lid height in another grid's bucket)
@@ -530,6 +548,8 @@ class Guide:
             # (in place: what follows is another approach, and no word of this one is held against it)
             self._hold_since = self._word = self._side = self._side_since = None
             self._band = False
+            if self.state != READY and self._last_fix is not None:
+                self._ready_xy = (float(self._last_fix.xy[0]), float(self._last_fix.xy[1]))
             ready = Say(READY, ASK, ((OPEN, "Open"),) + cancel, 100.0)
             return self._answer(now, ready, at_once=True)
         if reach.inside and reach.planned is not False:

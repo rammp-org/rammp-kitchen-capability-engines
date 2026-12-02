@@ -2188,7 +2188,11 @@ def test_a_compliant_reach_out_reads_nothing_at_rest_and_no_leg_can_stop_it(ctx,
     # the stroke solved for that top: the fake chain's pads infinitely stiff, so no overshoot past its bottom (the
     # 10 N ceiling over an infinite spring)
     cfg = load_press_demo(PINK)
-    assert got["stroke"].end_z == pytest.approx(trp.BUTTON[2] - cfg.button_travel_m)
+    # ... on down to the aim's own top where the press goes by a higher one (depth_press.LOW_TOP_REACH_MAX_M,
+    # 2026-12-02): the stroke starts over the higher top and ends under the lower
+    low = ctx.press_low_top_z if ctx.press_low_top_z is not None else trp.BUTTON[2]
+    assert low < trp.BUTTON[2]
+    assert got["stroke"].end_z == pytest.approx(low - cfg.button_travel_m)
     assert not ctx.client.compliant  # the client is as it was once the run is over
 
 

@@ -1310,7 +1310,17 @@ def spring_end(chain, q, force, kq=COMPLIANT_KQ, drop_within=None):
     return q_end, aside, None
 
 
-def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ):
+# Where the press goes by the higher of two cameras' tops (reach_press: the scene camera's over the wrist's aim)
+# the stroke still starts over the higher one, but comes on down, slowly and watched, to the lower one's
+# bottom, and the watch's "late" is judged against the lower one: only a touch says which camera is right.
+# 2026-12-02 17:27 and 17:37, RAMMP 1.5: the scene camera read the lid 105-118 mm over the wrist's (its mount
+# re-aligned 11-30); the stroke ended 12 mm under the scene camera's top, met nothing, and was refused "late"
+# both times, the lid ~10 cm further down where the wrist had it. Only within this much of each other: two
+# tops further apart than this are no measure, and the press goes by the higher one alone, as before
+LOW_TOP_REACH_MAX_M = 0.15
+
+
+def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ, low_top_z=None):
     """press_compliant's stroke from the hand turned down at joints `q0`,
     holding `quat`, onto the button whose top is at `top_z`, as the arm's
     own kinematics solves it: straight down to TOUCH_SLOW_M above the top,
@@ -1333,6 +1343,8 @@ def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ):
     R0, t0 = np.asarray(R0, float), np.asarray(t0, float)
     pad0 = t0 + R0 @ np.asarray(DOWN_CONTACT_TOOL, float)
     bottom = float(top_z) - float(cfg.button_travel_m)
+    if low_top_z is not None and 0.0 < float(top_z) - float(low_top_z) <= LOW_TOP_REACH_MAX_M:
+        bottom = float(low_top_z) - float(cfg.button_travel_m)  # on down to the lower camera's top (above)
 
     def down_to(q, z):
         # the straight line from q until the pads stand at z, the attitude held: [] when already this low
@@ -1486,6 +1498,28 @@ def press_text(stroke, cfg):
     )
 
 
+def low_top_of(ctx):
+    """The lower camera's top the press reaches down to (reach_press sets ctx.press_low_top_z), or None."""
+    low = getattr(ctx, "press_low_top_z", None)
+    return float(low) if isinstance(low, int | float) and math.isfinite(float(low)) else None
+
+
+def low_top_kw(ctx):
+    """compliant_stroke's low_top_z, only where there is one (a stroke planned as before otherwise)."""
+    low = low_top_of(ctx)
+    return {} if low is None else {"low_top_z": low}
+
+
+def _low_top_extra(ctx, top_z):
+    """How much further down than the press's top (the higher camera's) its watch waits for a touch before it
+    calls the press "late": down to the lower camera's top (LOW_TOP_REACH_MAX_M), else nothing."""
+    low = low_top_of(ctx)
+    if low is None or top_z is None:
+        return 0.0
+    extra = float(top_z) - low
+    return extra if 0.0 < extra <= LOW_TOP_REACH_MAX_M else 0.0
+
+
 def watch_press(ctx, legs, stroke, top_z, cut=True):
     """Contact detection for the compliant `stroke` (compliant_stroke's,
     onto the button whose top the cameras put at `top_z`) flown in the
@@ -1538,7 +1572,7 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
         # PADS_FROM_FLANGE_M; every press since 2026-11-12 met its button 40-45 mm "above" it, and 2026-11-17
         # 16:44's 56 mm was refused as something in the way)
         early_m=CONTACT_EARLY_M + corner + FINGERS_PAST_MODEL_M,
-        late_m=max(CONTACT_LATE_M - FINGERS_PAST_MODEL_M, 0.0),
+        late_m=max(CONTACT_LATE_M - FINGERS_PAST_MODEL_M, 0.0) + _low_top_extra(ctx, top_z),
         abort_on_failure=True,
     )
     contact.watch_beside(SHADOW_RISE_M, SHADOW_WINDOW_S, SHADOW_SAMPLES)
@@ -2245,7 +2279,7 @@ def press_compliant(ctx, cfg, runner, contact_tool, seen, turned=None, top_z=Non
         quat, _moved, why = turn_down(ctx, runner, contact_tool, None, shorts=COMPLIANT_TURN_SHORT_DEG)
         if quat is None:
             return DepthPress(free=why.startswith("no straight-down"), why=why)
-    stroke, why = compliant_stroke(approach._chain(), cfg, ctx.client.joints(), quat, top_z)
+    stroke, why = compliant_stroke(approach._chain(), cfg, ctx.client.joints(), quat, top_z, **low_top_kw(ctx))
     if stroke is None:
         return DepthPress(free=True, why=why)
     world = _full_world(ctx)
