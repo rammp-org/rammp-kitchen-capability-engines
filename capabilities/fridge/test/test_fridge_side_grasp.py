@@ -7,11 +7,12 @@ import numpy as np
 import pytest
 from door_common import common as dc
 from door_common import open_door as shared
+from fridge_fake import HANDLE, HANDLE_QUAT, NORMAL, fridge  # noqa: F401 -- fridge: the fixture
+from scipy.spatial.transform import Rotation as R
+
 from fridge import constants as F
 from fridge import open_door, push_open, side_grasp
 from fridge.world import FridgeModel
-from fridge_fake import HANDLE, HANDLE_QUAT, NORMAL, fridge  # noqa: F401 -- fridge: the fixture
-from scipy.spatial.transform import Rotation as R
 
 
 @pytest.fixture
@@ -61,10 +62,7 @@ def test_every_tilt_from_40_up_to_40_down_keeps_the_pads_on_the_bar(side):
     assert [c["pitch"] for c in cands] == list(F.SIDE_TILTS_DEG)
     assert min(F.SIDE_TILTS_DEG) == -40 and max(F.SIDE_TILTS_DEG) == 40
     assert F.SIDE_TILTS_DEG[0] == 0  # level first: what ran on the arm
-    pads = [
-        c["pos"] + R.from_quat(c["quat"]).as_matrix()[:, 2] * shared.GRASP_PADS_PAST_TOOL
-        for c in cands
-    ]
+    pads = [c["pos"] + R.from_quat(c["quat"]).as_matrix()[:, 2] * shared.GRASP_PADS_PAST_TOOL for c in cands]
     for c, p in zip(cands, pads, strict=True):
         np.testing.assert_allclose(p, pads[0], atol=1e-9)
         nose = R.from_quat(c["quat"]).as_matrix()[:, 2][2]  # + tilt: nose down
@@ -155,12 +153,8 @@ def test_the_side_back_off_slides_off_the_bar_then_out_then_to_the_front_grasps_
     assert float((back.pos - pos) @ n60) > 0  # off the bar away from the door's face, never into it
     np.testing.assert_allclose(out.pos, back.pos + n60 * F.SIDE_BACK_OUT_M, atol=1e-9)
     # where the front grasp's back-off ends: its hold carried round with the door, BACK_OFF_M back
-    p, q = push_open._swung(
-        model.df, np.asarray(cand["front"][:3]), np.asarray(cand["front"][3:]), 60.0
-    )
-    np.testing.assert_allclose(
-        front.pos, p - R.from_quat(q).as_matrix()[:, 2] * F.BACK_OFF_M, atol=1e-9
-    )
+    p, q = push_open._swung(model.df, np.asarray(cand["front"][:3]), np.asarray(cand["front"][3:]), 60.0)
+    np.testing.assert_allclose(front.pos, p - R.from_quat(q).as_matrix()[:, 2] * F.BACK_OFF_M, atol=1e-9)
     assert any(b["name"].startswith("handle") for b in front.world)  # round the handle too
 
 
