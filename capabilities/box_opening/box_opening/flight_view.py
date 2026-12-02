@@ -169,6 +169,7 @@ AFTER_LOST = re.compile(r"^AFTER PRESS (\d+): the wrist does not find the button
 KNOB_DOWN = re.compile(r"^the knob is not up \(%s mm above the lid\): pressing once more" % NUM)
 KNOB_UNJUDGED = re.compile(r"^the knob is not judged after press (\d+)")
 SETDOWN = re.compile(r"^SET-DOWN CONTACT")
+SETDOWN_AT_END = re.compile(r"^SET-DOWN LET GO at the touch's end")  # (reach_lid_off.LET_GO_AT_TOUCH_END)
 SETDOWN_NONE = re.compile(r"^SET-DOWN: no table felt")
 # ... a spot the lid is taken on from (reach_lid_off.another_spot): which, and what the watch said of it
 SETDOWN_ON = re.compile(r"^SET-DOWN: no table felt at spot (\d+), \[.*?\] — (.*); the lid is not let go: up with it")
@@ -804,6 +805,12 @@ class FlightView:
         if SETDOWN.match(s):
             self.setdown_met = True
             self.between = None
+            return
+        if SETDOWN_AT_END.match(s):
+            # no table felt, the lid let go at the touch's end all the same (owner 2026-12-02): on the table
+            self.setdown_met = True
+            self.between = None
+            self._note("no table felt; the lid let go at the touch's end")
             return
         m = SETDOWN_ON.match(s)
         if m:

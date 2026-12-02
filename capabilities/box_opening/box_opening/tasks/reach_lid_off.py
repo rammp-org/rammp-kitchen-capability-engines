@@ -1370,6 +1370,14 @@ def _table_z(watcher, scene_fix, cpose):
 # over and 45 mm under what it meets (press_contact.CONTACT_*), the aim's top up to 15 mm over the
 # fix's; a difference past that is no measure of the table.
 TOUCH_TABLE_MAX_M = 0.08
+# A set-down whose touch flew to its planned end with nothing felt lets the lid go there, not up with it and on
+# to another spot (another_spot) or back onto the box: the spot is on the table the cameras measured and off the
+# box's no-land radius, and the lid stands at most the touch's depth plus the table's error over it. Owner
+# 2026-12-02 (19:22: the lid pressed lightly onto open table, no table felt, lifted, every other spot refused,
+# put back on the box): "we don't need THIS many checks for placing the lid ... as long as it gets placed OFF
+# the container and it is not dropped on the floor". Something that held the lid up well over the table
+# ("held") and a set-down nobody watched ("failed") still keep the lid
+LET_GO_AT_TOUCH_END = True
 
 
 def setdown_table_z(ctx, table_z, fix, q_grip=None):
@@ -7467,7 +7475,24 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
         spot=spots,
         xyz=[round(float(v), 4) for v in drop.xyz],
     )
-    if not met and kept:
+    # a touch flown to its planned end with nothing felt: the lid is on (or a centimetre or two over) the table
+    # there, a spot the cameras measured, off the box: let go (LET_GO_AT_TOUCH_END)
+    let_go_at_end = (
+        LET_GO_AT_TOUCH_END
+        and not met
+        and kept
+        and refused is not None
+        and refused[0] == "never"
+        and watch is not None
+        and getattr(watch, "armed_t", None) is not None
+    )
+    if let_go_at_end:
+        log.info(
+            "[press_demo] SET-DOWN LET GO at the touch's end: no table felt (%s); the lid is let go there, a spot "
+            "on the table the cameras measured, off the box" % refused[1]
+        )
+        _video(ctx, "NO TABLE FELT: the lid let go at the touch's end")
+    if not met and kept and not let_go_at_end:
         felt = refused[1] if refused else "nothing says the lid met the table"
         if search is None:
             return carry_back(ctx, cfg, runner, carry, felt)
