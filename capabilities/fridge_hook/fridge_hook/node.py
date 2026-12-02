@@ -74,6 +74,7 @@ PARAMS = {
     "open_profile": "standard",
     "open_hook_fallback": True,
     "open_speed": 0.7,
+    "open_grasp_offset_m": 0.0,
     "open_base_moves": True,
     "open_execute": False,
     "data_dir": "/fridge_data",
@@ -335,7 +336,7 @@ class Capability(CapabilityEngine):
                     "around": {"type": "boolean", "default": True},
                     # grasp this far (m) above the middle of the handle bar, below if negative; refused off the bar
                     # (handle_length_m)
-                    "grasp_offset_m": {"type": "number", "default": 0.0},
+                    "grasp_offset_m": {"type": "number"},
                     # a run stopped holding the handle: let go, back off, nothing else
                     "release_only": {"type": "boolean", "default": False},
                     # stage_viz_enabled only: wait after these stages (stage_viz.STOPS: look, search, approach, close,
@@ -1272,7 +1273,7 @@ class Capability(CapabilityEngine):
                     release_only=bool(params.get("release_only", False)),
                     speed=speed,
                     log_args=log_args,
-                    grasp_offset=float(params.get("grasp_offset_m", 0.0)),
+                    grasp_offset=float(params.get("grasp_offset_m", self.cfg.get("open_grasp_offset_m", 0.0))),
                     save_door=bool(params.get("save_door", False)),
                     around=bool(params.get("around", True)),
                     chair_moved=bool(params.get("chair_moved", False)),

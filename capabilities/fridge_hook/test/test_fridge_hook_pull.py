@@ -553,3 +553,28 @@ def test_hook_lineup_is_the_front_grasps_first_unless_set():
 
     assert scope(0.0) is None and scope(0.08) is None
     assert used == [0.12, 0.08]
+
+
+def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
+    tree = ast.parse(MODULE.read_text())
+    back_off = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HookBackOff")
+    execute = next(node for node in back_off.body if isinstance(node, ast.FunctionDef) and node.name == "execute")
+    model = Mock()
+    planner = Mock()
+    arm = Mock()
+    arm.get_state.return_value = {"position": np.zeros(7)}
+    planned = SimpleNamespace(title="back off after hook pull", motion=SimpleNamespace(q0=np.zeros(7)))
+    scope = {
+        "np": np,
+        "pl": SimpleNamespace(START_TOL_DEG=2.0, _short_delta=np.subtract),
+        "say": Mock(),
+        "load_door": lambda: {"door_open_deg": 94.0},
+        "FridgeModel": Mock(return_value=model),
+        "HOOK_HOME_PRESET": "home",
+    }
+    exec(compile(ast.Module(body=[execute], type_ignores=[]), str(MODULE), "exec"), scope)
+    assert scope["execute"](planned, arm, planner)
+    model.no_handle.assert_called_once_with(94.0)
+    model.full.assert_not_called()
+    planner.push_world.assert_called_once_with(model.no_handle.return_value, "the open door, no handle")
+    arm.go_to_preset.assert_called_once_with("home")

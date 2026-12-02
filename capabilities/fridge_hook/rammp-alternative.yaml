@@ -40,7 +40,8 @@ params:
   mock: false
   open_profile: hook
   open_hook_fallback: false
-  open_speed: 0.7
+  open_speed: 0.6
+  open_grasp_offset_m: 0.02
   open_base_moves: false
   # An open with no goal options requests execution. allow_execute still gates it.
   open_execute: true
@@ -48,7 +49,7 @@ params:
   open_hook_relax_force_n: 13.0
   open_hook_force: 0.02
   open_hook_tilt_deg: 5
-  open_grasp_deeper_m: 0.012
+  open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
   open_hook_lags_deg: [65.0, 70.0, 60.0, 55.0, 45.0]
   open_hook_home_preset: ""

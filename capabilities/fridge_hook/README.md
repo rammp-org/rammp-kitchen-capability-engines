@@ -28,10 +28,11 @@ and a planned straight withdrawal from the settled arm pose.
 | `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                            |
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
-| `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.012` / `0.08`. Grasp 12 mm deeper and line up 8 cm out.                                              |
+| `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
 | `open_hook_lags_deg`                             | `[65, 70, 60, 55, 45]`. Try those end angles between the hand and door in order.                        |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
-| `open_speed`                                     | `0.7`. Default trajectory speed scale.                                                                  |
+| `open_grasp_offset_m`                            | `0.02`. Grasp 2 cm above the middle of the bar.                                                         |
+| `open_speed`                                     | `0.6`. Default trajectory speed scale.                                                                  |
 | `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
@@ -39,11 +40,15 @@ and a planned straight withdrawal from the settled arm pose.
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales
 0.3–0.7, with 6–12 s of planning and about 4.5 s of pulling. The
 pull-then-push open took 124 s that day. Speed 1.0 did not improve on 0.7.
-At 25° tilt, the light squeeze completed 4 of 5 pulls at 0.05 and 0 of 3 at
-0.02. At 5° and 0.02, one pull was attempted and completed. These are small
-samples.
+In the earlier tilt comparison, 25° completed 4 of 5 pulls at 0.05 and 0
+of 3 at 0.02. At 5° and 0.02, one pull was attempted and completed. These
+are small samples.
 
-The deeper grasp followed a slip at 39° with the original depth. Raising
+The bar slipped at 39° with the original grip. With 12 mm of extra depth
+the bar still slid to the fingertips near the end of two pulls. Added depth of
+16 mm reduced closure drift to 0.013 and 20 mm reduced it to 0.009. The
+20 mm default is the current bound. A deeper setting may need a higher
+bound. Raising
 the pull damping ratio to 1.5 reduced joint 5's peak tracking error from
 17.5° to 11.6°. At 5° tilt, joint 7's peak error dropped from 15.3° to 3.4°
 and finger creep disappeared in the test run. The approach at 0° did not
@@ -53,16 +58,26 @@ plan. A 0.9° replan threshold at the regrasp shortened the stop from about
 The handle needs to be about 0.75–0.80 m in front of the arm mount. Closer
 poses can hit the elbow joint limit. A 13 mm change in a handle reading
 turned a workable plan into a refusal. Hand rotation about the bar follows a
-fixed schedule. Grasps more than about 5 cm above the middle can lose the bar.
+fixed schedule. At the final parking position, grasping at the middle
+hit the elbow limit and 2 cm higher worked. Grasps more than about 5 cm
+above the middle can lose the bar.
 
-The position-controlled in-run back-off and the raised lag cap have yet to
-complete on the real arm. Keep the `home` preset off. It needs the Gen1.5
-armrest model and exact joint-space planning from deployments #216 and #217.
-With the older seat model, the preset collides and the driver can choose
-another arm configuration. The updated planner reached the preset in
-planning-only checks. The move after a powered pull still needs a hardware
-test. Cabinet-aware collision geometry was checked in simulation and ships off. The firm-to-light jaw check was relaxed from 0.002 to 0.01.
-That change and the rest of the port are awaiting independent review.
+The final attended run succeeded in 39 s at speed 0.6. It pulled to 94°,
+backed off in position control with 0.0 cm measured end error, and reached
+the optional `home` preset within 0.01°. Position-controlled back-off ran
+twice on the arm and the home move ran once. Keep `home` off by default. It
+needs the Gen1.5 armrest model and exact joint-space planning from
+rammp-org/rammp-deployments#216 and rammp-org/rammp-deployments#217. With
+the older seat model the preset collides and the driver can fall back to a
+different arm configuration. The raised lag cap has yet to complete on the
+arm. Cabinet-aware geometry was checked in simulation and ships off. The
+firm-to-light jaw check was relaxed from 0.002 to 0.01. That change and the
+port await independent review.
+
+Sheppy leaves the running node in place when only the image behind
+`:dev` changes. Recreate the node to pick up that image. On the chair,
+three address changes on the `eno1` interface interrupted DDS discovery.
+Each required restarting the deployment stack.
 
 ## Tests
 

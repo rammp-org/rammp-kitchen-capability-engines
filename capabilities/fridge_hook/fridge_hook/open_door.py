@@ -2104,7 +2104,8 @@ class HookBackOff(_AfterPull):
         say(f"{self.title.upper()} {'DONE' if ok else 'STOPPED SHORT'}")
         if ok and HOOK_HOME_PRESET:
             say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
-            planner.push_world(model.full(float(door["door_open_deg"])), "the open door")
+            # The withdrawn hand starts inside the padding around the handle.
+            planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
             ok = bool(ai.go_to_preset(HOOK_HOME_PRESET))
             say(f"PRESET {HOOK_HOME_PRESET.upper()} {'DONE' if ok else 'NOT REACHED'}")
         return ok
