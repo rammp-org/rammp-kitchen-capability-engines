@@ -2021,6 +2021,12 @@ def guide_chair(node, ctx, cfg, runner, watcher, args, locator, rest_tol, place,
     return turned, held
 
 
+class HomeFirstHolds(RuntimeError):
+    """home_first's move to the rest pose stopped part way after the arm had moved (review of 2026-12-02): it
+    holds where it stands, said on a STOP line, and main ends the run as for StepOutStopped (exit 1: the node's
+    arm_holds), never as a start refused with nothing moved (exit 3: not_home, recoverable)."""
+
+
 def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
     """The mission's first motion: the arm to its exact rest pose (`rest`,
     HOME) unless it already stands within `tol` of it, so every run starts
@@ -2035,6 +2041,9 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
     stands (core.home_any's `fly`); where it cannot be brought clear by the
     margin, or where it flew and no way home then plans from where it
     stands, StepOutStopped is raised after its STOP line: the arm has moved.
+    A home that flies and stops part way after the arm has moved raises
+    HomeFirstHolds after its STOP line; one that never started (the
+    runner's or the driver's refusal, no step out flown) returns False.
 
     main passes tol=REST_TOL_RAD for a compliant run, which relaxes "the
     same place" from 0.01 to 0.05 rad for that run alone. An impedance hold
@@ -2107,7 +2116,20 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
         )
         return False
     res = runner.run(legs, execute=execute)
-    return all(r.ok for r in res)
+    if all(r.ok for r in res):
+        return True
+    last = res[-1]
+    # the arm has moved where a leg before the one that failed flew (the runner stops at the first that fails),
+    # where the failed one was sent and the driver reported it under way (reach_press's "moved"), or where the
+    # step out flew. Else it never started: the runner's gates, the client's or the driver's refused it
+    started = last.flown_traj is not None and bool(last.progress)
+    if any(r.ok for r in res) or started or (fly is not None and fly.flown):
+        log.info(
+            "[press_demo] STOP: the move to the rest pose stopped part way (%s: %s) — the arm holds where it "
+            "stands; nothing else moves in this run." % (last.leg_name, last.detail or last.outcome)
+        )
+        raise HomeFirstHolds("%s: %s" % (last.leg_name, last.detail or last.outcome))
+    return False
 
 
 def _home_first_legs(ctx, live, rest, world, fly=None):
@@ -3155,7 +3177,7 @@ def main():
         if not wrist_turned:
             try:
                 homed = home_first(ctx, runner, args.execute, rest_joints(cfg), tol=start_tol)
-            except StepOutStopped:
+            except (StepOutStopped, HomeFirstHolds):
                 sys.exit(1)  # said by home_first (STOP ... the arm holds where it stands): it has moved
             if not homed:
                 sys.exit(3)

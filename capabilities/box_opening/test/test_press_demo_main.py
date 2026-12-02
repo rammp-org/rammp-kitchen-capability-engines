@@ -264,6 +264,13 @@ def test_a_step_out_of_the_padding_that_stops_short_ends_the_run_as_an_arm_that_
     code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute"], _at_staging(), home_first=lambda *a, **k: False)
     assert code == 3  # a first home refused before anything moved: as before
 
+    # ... and a first home that stopped part way after the arm moved (review of 2026-12-02): the arm holds, exit 1
+    def part_way(*a, **k):
+        raise press_demo.HomeFirstHolds("home: driver fault")
+
+    code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute"], _at_staging(), home_first=part_way)
+    assert code == 1 and REACH_OUTS == []
+
 
 def test_a_run_whose_scene_camera_finds_no_box_says_so_in_its_record(monkeypatch, tmp_path):
     """NO BOX is printed and the arm goes home: the record now says why the
