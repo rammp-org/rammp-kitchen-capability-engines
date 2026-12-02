@@ -10,13 +10,14 @@ import threading
 
 import numpy as np
 import pytest
-from capability_engine.arm import ArmInterface
 from fake_driver import SETPOINT_QOS, FakeCtx, FakeDriver
 from fridge_hook import push_open
 from rammp_arm_interfaces.msg import GripperSetpoint
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+
+from capability_engine.arm import ArmInterface
 
 PLANNED = np.radians(
     [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]
