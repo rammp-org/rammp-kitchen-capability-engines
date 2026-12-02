@@ -505,7 +505,9 @@ With `viz: true` the run also draws what it sees on `/box_opening/viz/*`
 ## Subscribes
 
 While an action runs (its run subscribes; the node itself reads only
-`/box_opening/answer`).
+`/box_opening/answer` and the UI bridge's `/ui_bridge_node/ue_connection`,
+`std_msgs/Bool`, whether the Unreal app is connected, which a run's end notice
+waits on).
 
 | Topic                                | Type                                           | Required | Meaning                                                                                                                                                                                                            |
 | ------------------------------------ | ---------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -548,8 +550,8 @@ itself, its `token` field (the base class keeps it for the action's length; it
 is what the UI bridge takes the run's panel by, see "The UI"). Until the engine
 update of 2026-11-16 it was pushed through `/box_opening/acquire_control`, which
 the base class no longer serves: an orchestrator of that older protocol and
-this engine do not reach each other, and the image builds
-`rammp_orchestrator_interfaces` at the base class's pin for the goal's field.
+this engine do not reach each other. The goal's `token` field comes with the
+base image (`rammp-cuda:2.2.0-jp6`, rammp-interfaces-ros2 v2.1.0).
 
 It is activated when the user selects a `food container` (the scene
 segmenter's class), or a `food_container`: the same class without its space,
@@ -1254,6 +1256,7 @@ answer said before the action began is not kept.
 
 ```bash
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=$ROS_DOMAIN_ID \
+  -e CYCLONEDDS_URI=<the robot's, as its other nodes have it> \
   <the image the node runs> ros2 run box_opening open_box_terminal
 ```
 

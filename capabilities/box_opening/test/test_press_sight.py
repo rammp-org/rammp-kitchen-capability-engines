@@ -675,7 +675,7 @@ def test_one_frame_delivered_again_is_one_frame(ctx, monkeypatch):
     button = NEAR
     chain, cfg, way, legs = _way(ctx, monkeypatch, button)
     eyes = _eyes(ctx, monkeypatch, chain, (button[0] + 0.012, button[1]), button[2], stamps=lambda n: 1)
-    monkeypatch.setattr(rp, "SIGHT_S", 0.5)
+    monkeypatch.setattr(rp, "SIGHT_S", 2.0)  # (0.5 s held only one grab on the Jetson: the stand-in renders slowly)
     runner = _Runner(ctx)
     _fly(ctx, cfg, way, legs, button, eyes, runner)
     note = dict(runner.notes)["sight"]
@@ -911,7 +911,7 @@ def test_a_frame_older_than_the_last_judged_is_not_judged(ctx, monkeypatch):
     eyes = _eyes(
         ctx, monkeypatch, chain, (button[0] + 0.012, button[1]), button[2], stamps=lambda n: 10 if n == 1 else 5
     )
-    monkeypatch.setattr(rp, "SIGHT_S", 0.5)
+    monkeypatch.setattr(rp, "SIGHT_S", 2.0)  # (0.5 s held only one grab on the Jetson: the stand-in renders slowly)
     runner = _Runner(ctx)
     _fly(ctx, cfg, way, legs, button, eyes, runner)
     note = dict(runner.notes)["sight"]
