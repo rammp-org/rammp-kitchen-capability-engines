@@ -108,7 +108,8 @@ def test_open_is_no_yes_to_a_box_that_is_not_ready_or_was_last_seen_a_while_ago(
     assert guide.press(g.OPEN, 0.6) is False and guide.state == g.MOVE  # a press while it says "move closer"
     _drive(guide, [((0.69, 0.0), IN)] * 8, t0=1.0)
     assert guide.state == g.READY
-    assert guide.press(g.OPEN, 2.4 + g.FRESH_S + 0.1) is False  # the camera has shown nothing since: no yes
+    # the camera has shown nothing for longer than FRESH_PRESS_S: no yes, and why
+    assert guide.press(g.OPEN, 2.4 + g.FRESH_PRESS_S + 0.1) is False and "last seen" in guide.press_why
     assert guide.state == g.READY
     # ... and with nothing seen for LOST_S the question goes: nothing to press on a box that is not seen
     say = guide.update(2.4 + g.LOST_S + 0.1, None, IN)
@@ -117,6 +118,15 @@ def test_open_is_no_yes_to_a_box_that_is_not_ready_or_was_last_seen_a_while_ago(
     # ... and out of view for OUT_STANDS_S the arm no longer sees it, and says so
     say = guide.update(2.4 + g.OUT_STANDS_S + 0.1, None, IN)
     assert say.state == g.LOOKING and say.message == g.UNSEEN and g.OPEN not in dict(say.buttons)
+
+
+def test_open_is_a_yes_on_a_box_seen_within_fresh_press_s_while_ready_stands():
+    """2026-12-02 14:07:32: Open pressed with the newest sighting older than FRESH_S, READY still up, is a yes
+    (FRESH_PRESS_S): the wrist camera behind the Puck delivers its frames late."""
+    guide = g.Guide()
+    _drive(guide, [((0.69, 0.0), IN)] * 8, t0=1.0)
+    assert guide.state == g.READY
+    assert guide.press(g.OPEN, 2.4 + g.FRESH_S + 0.5) is True and guide.state == g.GO
 
 
 def test_ready_survives_a_flicker_and_is_withdrawn_when_the_box_really_leaves_or_moves():

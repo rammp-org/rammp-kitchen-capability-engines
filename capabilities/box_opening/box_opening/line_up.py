@@ -235,6 +235,9 @@ class LineUp:
                     self.said_yes = answered
                     self._show(self.guide.update(now, None, None), now)  # "Opening the container"
                     return GO
+                said = getattr(self._source, "_log", None)
+                if pressed == guide.OPEN and getattr(self.guide, "press_why", "") and said is not None:
+                    said("Open pressed, not taken: %s" % self.guide.press_why)
                 if answered and self._on_unasked is not None:
                     self._on_unasked()  # a y with nothing asked (or asked of a box no longer seen): no yes
             fix, reach = (None, None) if timed_out_at is not None else self._source.look(now)

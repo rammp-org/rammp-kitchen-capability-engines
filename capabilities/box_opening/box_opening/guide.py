@@ -173,7 +173,13 @@ LOST_S = 1.5  # no box seen for this long: looking again
 # said once that has stood LOST_S. Nothing is asked the while: the question needs a sighting within
 # FRESH_S, and Open is taken on nothing older
 OUT_STANDS_S = 3.0
-FRESH_S = 1.0  # Open counts only on a box seen this recently
+FRESH_S = 1.0  # Open counts only on a box seen this recently ...
+# ... while READY is up, a sighting this old still counts for Open (press): the run finds and aims at the box
+# again itself before anything moves, and READY is held only while the box stays put (READY_KEEP_M). 2026-12-02
+# 14:07:32, RAMMP 1.5, the wrist camera behind the Puck (H.264, 10 fps): Open pressed 2.8 s into READY was
+# dropped without a word (its newest sighting older than FRESH_S), the same question was asked again, and the
+# person saw nothing happen
+FRESH_PRESS_S = 3.0
 STEADY_S = 1.0  # the box has stood still this long ...
 STEADY_M = 0.015  # ... within this much: the chair is not moving
 LEAVE_S = 0.5  # READY is left once the box has been outside, moving, or not judged, this long
@@ -334,6 +340,7 @@ class Guide:
     _said_at: float = None
     _bad_since: float = None  # in READY: since when the box has been outside, moving, or not judged
     _ready_xy: tuple = None  # where the box stood when READY was asked (READY_KEEP_M)
+    press_why: str = ""  # why the last Open was not taken (press), for the log
     _hold_since: float = None  # with a "Move ..." up: since when the box has read inside without a break
     _word: str = None  # the instruction last said ("closer"), until the question is asked
     _band: bool = False  # the box has read just past the boundary's other side: small instructions are held back
@@ -578,8 +585,15 @@ class Guide:
         """A button: Open flies only from READY on a box seen within FRESH_S; Cancel is the caller's.
         Returns True where the press is taken as the user's yes."""
         if button_id != OPEN or self.state != READY:
+            self.press_why = "not asked (the panel said: %s)" % self.state if button_id == OPEN else ""
             return False
-        if self._last_fix is None or float(now) - self._last_fix.t > FRESH_S:
+        if self._last_fix is None or float(now) - self._last_fix.t > FRESH_PRESS_S:
+            self.press_why = (
+                "no box seen yet"
+                if self._last_fix is None
+                else "the box last seen %.1f s ago (more than %.0f)" % (float(now) - self._last_fix.t, FRESH_PRESS_S)
+            )
             return False
+        self.press_why = ""
         self._answer(float(now), Say(GO, "Opening the container", ((CANCEL, "Cancel"),), 100.0), at_once=True)
         return True
