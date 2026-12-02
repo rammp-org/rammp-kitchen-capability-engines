@@ -322,6 +322,7 @@ def configure(
     hook_lineup_m=None,
     grasp_deeper_m=0.0,
     hook_home_preset="",
+    hook_hold_before_release=False,
     hook_tilt_deg=25,
     pull_kq=None,
     pull_zeta=None,
@@ -352,6 +353,7 @@ def configure(
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
     global HOOK_HOME_PRESET, HOOK_TILT_DEG
     HOOK_HOME_PRESET = str(hook_home_preset)
+    P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
         raise ValueError("open_hook_tilt_deg must be from -40 to 40 deg")
     HOOK_TILT_DEG = int(hook_tilt_deg)
@@ -1928,7 +1930,7 @@ def execute_open(ai, planner, plan, *, fast=False):
         # holding it); the angle decides whether the open counts
         plan["hook_short"] = not 90.0 <= inferred <= HOOK_ANGLE_DEG + 2
         plan["after"].replan = not ok or abs(inferred - HOOK_ANGLE_DEG) > 1.0
-        P._release(ai, early=fast)
+        P._release(ai, early=fast, hold=True)
         return True
     if watch is not None and watch.lost is not None and watch.stop:
         save_door_geometry(door_open_deg=float(abs(watch.lost["door_deg"] or 0.0)))
@@ -2285,7 +2287,7 @@ def release_back_off(ai, planner, execute):
         say("DRY RUN (release + back-off) -- nothing commanded.")
         return True
     planner.join(motion, model.cabinet())
-    P._release(ai)
+    P._release(ai, hold=bool(door.get("hook")))
     # The arm settles when the jaws let a loaded door go (WS11-HOOK2, 1.2 N m of hinge friction: 1.1 deg, and the
     # back-off planned before the release was refused with the jaws open): plan it again from where the arm is now.
     now = ai.get_state()

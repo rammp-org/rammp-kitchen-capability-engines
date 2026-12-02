@@ -53,6 +53,9 @@ params:
   open_hook_lineup_m: 0.08
   open_hook_lags_deg: [65.0, 70.0, 60.0, 55.0, 45.0]
   open_hook_home_preset: ""
+  # Before the hook's jaws open, hold the arm at its measured joints in position control
+  # (a joint_position streaming session opened and closed). false: the jaws open under the pull's impedance.
+  open_hook_hold_before_release: false
   open_pull_kq: [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
   open_pull_zeta: 1.5
   open_pull_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
@@ -140,6 +143,12 @@ params:
   chair_back_dir: [1.0, 0.0]
   # go_to_start pose, arm joints J1 through J7 in degrees.
   start_joints_deg: [103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5]
+  # go_to_start chooses the look pose from where the scene camera sees the handle: the wrist camera
+  # look_standoff_m out from it and look_height_m above it, as a joint goal near start_joints_deg.
+  # start_joints_deg when the scene look refuses. false: start_joints_deg always.
+  look_from_scene: false
+  look_standoff_m: 0.45
+  look_height_m: 0.20
   # cuRobo plans every motion against the fridge: the node writes its collision world into
   # planner_world_dir (the volume above; the planner sees it at planner_world_dir_in_planner, "" = the
   # same path) and loads it with set_world. A pushed world replaces the robot's world.yaml, so it lists

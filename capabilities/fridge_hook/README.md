@@ -35,6 +35,9 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_speed`                                     | `0.6`. Default trajectory speed scale.                                                                  |
 | `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
+| `open_hook_hold_before_release`                  | `false`. `true` holds the arm at its measured joints in position control before the jaws open.          |
+| `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
+| `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales

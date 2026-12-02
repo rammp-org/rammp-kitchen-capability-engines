@@ -7,7 +7,7 @@ through the orchestrator.
 
 | Action        | Goal options                                                                                                                   |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `go_to_start` | `execute` and `speed`. The joint target is `start_joints_deg`.                                                                 |
+| `go_to_start` | `execute` and `speed`. The joint target is `start_joints_deg`, or a scene-camera look pose with `look_from_scene`.             |
 | `open`        | Omit goal options to use the profile's hook defaults. Set `execute: false` for a dry run or `release_only: true` for recovery. |
 | `close`       | `execute` and `speed`. Uses the door geometry saved by the open.                                                               |
 

@@ -31,6 +31,7 @@ from contextvars import copy_context
 from dataclasses import replace
 
 import numpy as np
+from capability_engine import ArmError
 from scipy.spatial.transform import Rotation as R
 
 from fridge_hook._door import timing
@@ -64,6 +65,10 @@ RELEASE_REUSE_M = F.PUSH_RELEASE_REUSE_M  # open_release_reuse_m: the checked pl
 PUSH_POINT_DEG = float(F.PUSH_OPEN_POINT_DEG)  # open_push_point_deg: the push leg's poses, and the door worlds each
 # step is checked against, every this much door (2 as built; up to 6: fewer, coarser checks of the same arc)
 REPLAN_WHILE_RELEASING = False  # open_replan_while_releasing (needs open_plan_during_pull): PullAhead.measured
+# open_hook_hold_before_release: before a hook's jaws open, the arm is held at its MEASURED joints in position control
+# (hold_measured), so the wrist does not go back to the planned stop when the bar lets it go
+HOLD_BEFORE_RELEASE = False
+HOLD_CONTROLLER = "joint_position"  # the driver's streaming controller: joint setpoints under position control
 RELEASE_REPLAN_MODES = ("search", "same")
 
 
@@ -844,10 +849,29 @@ AFTER_RELEASE = {**F.PULL_GAINS, "path_tol": F.AFTER_RELEASE_PATH_TOL_RAD}  # ev
 
 
 @timing.timed("release")
-def _release(ai, *, early=False):
+def hold_measured(ai):
+    """Hold the arm at its measured joints in position control: a streaming session on HOLD_CONTROLLER, opened and
+    closed, nothing streamed. Opening it takes the driver out of the pull's impedance with its reference at the measured
+    joints, and closing it latches the hold there (kinova-gen3-driver Supervisor::on_stream_open, close_stream). Under
+    the pull's impedance the reference stays at the planned stop, which the bar holds the wrist 5-10 deg off, and the
+    wrist went back to it when the jaws opened (2026-12-01, seven hook releases: the tool moved 36-46 mm in 1 s). False
+    (said) when the driver refuses the session: the arm is as it was."""
+    try:
+        with ai.stream(HOLD_CONTROLLER):
+            pass
+    except ArmError as e:
+        say(f"  no hold at the measured joints before the release ({e}) -- the jaws open as before")
+        return False
+    say("  the arm holds its measured joints in position control before the jaws open")
+    return True
+
+
+def _release(ai, *, early=False, hold=False):
     """Open the gripper, slowly, the hand still (the swing has stopped at its angle). Refused if the gripper's own
     reported position (its joint state, not a camera) still says closed after the command: backing off then would drag
-    the door."""
+    the door. `hold`: a hook's release, which holds the measured joints first when HOLD_BEFORE_RELEASE is set."""
+    if hold and HOLD_BEFORE_RELEASE:
+        hold_measured(ai)
     kwargs = {"open_threshold": 0.2} if early else {}
     opened = ai.gripper(0.0, speed=F.GRIP_OPEN_SPEED, **kwargs)
     state = ai.gripper_state() if opened is not False and hasattr(ai, "gripper_state") else None

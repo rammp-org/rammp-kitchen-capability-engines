@@ -30,6 +30,7 @@ from . import (
     open_door,
     push_open,
     relocalize,
+    scene_look,
     start_routine,
     ui_text,
 )
@@ -120,6 +121,13 @@ PARAMS = {
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
     "start_joints_deg": list(constants.START_JOINTS_DEG),
+    # go_to_start chooses the look pose from the scene camera (scene_look): the handle found on the scene_* topics, the
+    # wrist camera then look_standoff_m straight out from it and look_height_m above it, aimed at it, as a joint goal
+    # continued from start_joints_deg. start_joints_deg itself when the scene look refuses, the wrist camera has no
+    # transform or no joint solution is near start_joints_deg; and always with go_to_start_stepped or in mock
+    "look_from_scene": False,
+    "look_standoff_m": scene_look.LOOK_STANDOFF_M,
+    "look_height_m": scene_look.LOOK_HEIGHT_M,
     # every run also records a rosbag into its run folder (bag.RunBag): the wrist camera this many times a second
     # (~75 MB a minute at 1) and TF
     "record_bag": True,
@@ -174,6 +182,10 @@ PARAMS = {
     "open_grasp_deeper_m": 0.0,
     # the driver's preset the arm goes to after a completed hook open ('' = it stays backed off the handle)
     "open_hook_home_preset": "",
+    # profile hook: before the jaws open at the end of the pull (and in release_only on a hook door) the arm is held at
+    # its measured joints in position control (a 'joint_position' streaming session opened and closed), so the wrist
+    # does not go back to the planned stop as the bar lets it go. Off: the jaws open under the pull's impedance
+    "open_hook_hold_before_release": False,
     # the hook grasp's tilt, deg (+ nose-down, 0 level); 25 is the front grasp's first tilt
     "open_hook_tilt_deg": 25,
     # the pull's joint impedance (constants.PULL_GAINS, PULL_PATH_TOL_RAD), j1..j7: stiffness N m/rad (at most 400),
@@ -400,6 +412,7 @@ class Capability(CapabilityEngine):
             hook_lineup_m=self.cfg["open_hook_lineup_m"],
             grasp_deeper_m=self.cfg["open_grasp_deeper_m"],
             hook_home_preset=self.cfg["open_hook_home_preset"],
+            hook_hold_before_release=self.cfg["open_hook_hold_before_release"],
             hook_tilt_deg=self.cfg["open_hook_tilt_deg"],
             pull_kq=self.cfg["open_pull_kq"],
             pull_zeta=self.cfg["open_pull_zeta"],
@@ -440,6 +453,8 @@ class Capability(CapabilityEngine):
         shared_perception.configure_sam3(self.cfg["sam3_timeout_s"], self.cfg["sam3_frame_keep_s"])
         if len(self.cfg["start_joints_deg"]) != len(constants.START_JOINTS_DEG):
             raise ValueError(f"start_joints_deg must be 7 joint angles (deg), not {self.cfg['start_joints_deg']!r}")
+        if not 0.35 <= self.cfg["look_standoff_m"] <= 0.70 or not 0.0 <= self.cfg["look_height_m"] <= 0.40:
+            raise ValueError("look_standoff_m must be from 0.35 to 0.70 m and look_height_m from 0 to 0.40 m")
         if self.cfg["record_bag"] and not self.mock:
             from .bag import RunBag  # here, not at import: rosbag2, which the planning tests don't have
 
@@ -1423,6 +1438,8 @@ class Capability(CapabilityEngine):
         action_id = "go_to_start"
         target = np.radians(np.asarray(self.cfg["start_joints_deg"], float))
         ctx.checkpoint()
+        if self.cfg["look_from_scene"] and not self.mock and not self.cfg.get("go_to_start_stepped"):
+            target = self._look_from_scene(ctx, target)
         q_now = np.asarray(self.arm.joint_states().position, float)
         gap = _joint_gap_deg(target, q_now)
         if gap <= constants.START_REACHED_DEG:
@@ -1471,6 +1488,46 @@ class Capability(CapabilityEngine):
             world.restore()  # the robot's own planner world back (only if this action pushed one)
         ctx.progress(action_id, 1.0, "at the fridge start pose")
         return {"executed": True, "note": note}
+
+    def _look_from_scene(self, ctx, reference):
+        """look_from_scene: the look joints (rad) for where the scene camera sees the handle (scene_look), or
+        `reference` (start_joints_deg), saying why."""
+        log = self.get_logger().info
+        try:
+            if self.cfg["detect_camera"] != "wrist":
+                raise dc.Refused("detect_camera is not the wrist's")
+            if self._fk is None:
+                self._fk = Chain(self.arm.robot_description())
+            wrist = WristCamera(
+                self, *self.detect_topics, rammp_arm.FRAME, self.cfg["camera_frame"], checkpoint=ctx.checkpoint
+            )
+            scene = self._open_scene_camera(None, ctx.checkpoint)
+            if not wrist.wait_for_frames(10.0):
+                raise dc.Refused("no wrist camera frames")
+            base_T_cam = wrist.grab()["base_T_cam"]
+            if base_T_cam is None:
+                raise dc.Refused("no transform from the arm to the wrist camera")
+            tool_T_cam = np.linalg.inv(scene_look.pose_matrix(self.arm.get_state()["ee_pos"])) @ base_T_cam
+            dc.set_camera(scene)
+            dc.set_output(log)
+            shared_open.configure(CHECKPOINT=ctx.checkpoint)
+            shared_open.FRAME_ARM = self.arm
+            scene.require_frames_after_now()
+            handle = scene_look.scene_handle()
+            joints, why = scene_look.look_joints(
+                self._fk, handle, tool_T_cam, reference, self.cfg["look_standoff_m"], self.cfg["look_height_m"]
+            )
+            if joints is None:
+                raise dc.Refused(f"handle {np.round(handle, 3)} from the scene camera: {why}")
+        except (dc.Refused, RuntimeError) as e:
+            log(f"look_from_scene: {e} -- the look pose is start_joints_deg")
+            return reference
+        log(
+            f"look_from_scene: handle {np.round(handle, 3)} from the scene camera; look joints "
+            f"{np.round(np.degrees(joints), 1)} deg, {_joint_gap_deg(joints, reference):.1f} deg at most from "
+            "start_joints_deg"
+        )
+        return joints
 
     def _go_to_start_stepped(self, ctx, execute, target, note, step):
         """go_to_start_stepped: start_routine's steps at speed 0.2, each confirmed on the UI's panel or, on a direct

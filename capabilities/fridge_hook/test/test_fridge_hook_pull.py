@@ -174,7 +174,7 @@ def test_free_swinging_door_with_the_bar_in_the_jaws_is_released():
     scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.70, moment=-0.010, polls=(0.728, 0.71, 0.70))
     assert scope["execute_open"](arm, planner, plan, fast=True)
     arm.gripper.assert_called_once_with(0.82, force=0.15)
-    push._release.assert_called_once()
+    push._release.assert_called_once_with(arm, early=True, hold=True)  # open_hook_hold_before_release applies
     assert not plan["hook_short"]
     assert scope["LAST_CHECKS"]["grip"]["held"]
     scope["dc"].DOOR_FILE.unlink.assert_called_once()  # only the stale file, before the door file is written
@@ -257,7 +257,7 @@ def test_release_only_after_a_hook_stop_backs_off_along_the_hand(settled_deg, pl
     assert scope["release_back_off"](arm, planner, True)
     assert tried == [0.05, 0.04] * plans
     push.plan_back_off.assert_not_called()
-    push._release.assert_called_once()
+    push._release.assert_called_once_with(arm, hold=True)  # a hook door: open_hook_hold_before_release applies
     assert planner.run.call_args.args[0] == "hook 0.04"
 
 
