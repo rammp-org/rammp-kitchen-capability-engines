@@ -367,8 +367,8 @@ class Guide:
         the plan, seen within FRESH_S, within READY_KEEP_M of where it stood when the question was asked."""
         if reach is None or not bool(reach.inside) or reach.planned is False or self._ready_xy is None:
             return False
-        if self._last_fix is None or now - self._last_fix.t > FRESH_S:
-            return False
+        if self._last_fix is None or now - self._last_fix.t > FRESH_PRESS_S:
+            return False  # (FRESH_PRESS_S, as Open: 12-02 14:45 READY still went every 1.5-6 s on late frames)
         x, y = float(self._last_fix.xy[0]), float(self._last_fix.xy[1])
         return math.hypot(x - self._ready_xy[0], y - self._ready_xy[1]) <= READY_KEEP_M
 
