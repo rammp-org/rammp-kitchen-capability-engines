@@ -74,7 +74,7 @@ test-arm:
 ifeq ($(ARM_TEST_BUILD),1)
 	docker build -f docker/test.Dockerfile -t $(ARM_TEST_IMAGE) docker
 endif
-	docker run --rm --cpus 10 --memory 12g --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+	docker run --rm --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
 		-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
 		-e PYTHONPATH=/repo/capability_engine:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge:/repo/capabilities/fridge_hook \
 		-v $(CURDIR):/repo $(ARM_TEST_DOCKER_ARGS) $(ARM_TEST_IMAGE) $(ARM_CMD)
