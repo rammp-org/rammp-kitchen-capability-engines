@@ -566,16 +566,19 @@ def test_reregisters_on_heartbeat_even_when_service_never_goes_unready(env, monk
     monkeypatch.setattr(engine_module, "REGISTER_HEARTBEAT_S", REGISTER_HEARTBEAT_TEST_S)
     calls = []
     first = registrar(f"{env.engine_id}_first", calls)
+    env.executor.add_node(first)
     engine = env.make(lambda engine, ctx: None, use_orchestrator=True)
     wait_until(lambda: engine._registered)
     assert calls == [env.engine_id]
     # A second orchestrator comes up before the first is torn down: both register_engine services
     # are matched at once, so the client's service_is_ready() stays True throughout, exactly as in
     # the race from #73 -- no transition for the old early-out logic to catch.
-    second = registrar(f"{env.engine_id}_second", calls)
+    second_calls = []
+    second = registrar(f"{env.engine_id}_second", second_calls)
     env.executor.add_node(second)
     assert engine._registered  # still true: no not-ready transition happened
-    wait_until(lambda: calls == [env.engine_id, env.engine_id])
+    # the heartbeat reaches the new one (each request goes to every matched server, the old one too)
+    wait_until(lambda: env.engine_id in second_calls)
     assert engine._registered
     env.executor.remove_node(first)
     first.destroy_node()
