@@ -12,6 +12,7 @@ import tf2_ros
 from rclpy.action import ActionClient
 from rclpy.callback_groups import CallbackGroup
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos_event import SubscriptionEventCallbacks
 from tf2_msgs.msg import TFMessage
 
 TF_QOS = QoSProfile(depth=100)
@@ -66,8 +67,9 @@ class ActionScope:
     """Entities on `node` for one action, their callbacks in a _Gate over `group`. close()
     destroys them all, in the safe order, and refuses any made after it (ScopeClosed)."""
 
-    def __init__(self, node, group):
+    def __init__(self, node, group, *, default_callbacks=True):
         self._node = node
+        self._default_callbacks = default_callbacks
         self._gate = _Gate(group)
         self._lock = threading.Lock()
         self._entities = []  # (destroy, entity), in creation order
@@ -83,9 +85,15 @@ class ActionScope:
 
     def create_subscription(self, msg_type, topic, callback, qos_profile):
         node = self._node
+        # Humble's default QoS event waitables sit outside the callback gate.
+        options = (
+            {}
+            if self._default_callbacks
+            else {"event_callbacks": SubscriptionEventCallbacks(use_default_callbacks=False)}
+        )
         return self._add(
             lambda: node.create_subscription(
-                msg_type, topic, callback, qos_profile, callback_group=self._gate
+                msg_type, topic, callback, qos_profile, callback_group=self._gate, **options
             ),
             node.destroy_subscription,
         )
