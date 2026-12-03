@@ -46,6 +46,12 @@ RUN . /opt/ros/humble/setup.sh \
     && colcon build \
     && rm -rf build log
 
+# The goal the base class reads is the goal this image holds: a build whose execute_action goal
+# has no token field is one whose every goal fails, and no test of the package shows it (they run
+# on docker/test.Dockerfile's image).
+RUN . /opt/ros/humble/setup.sh && . /ros2_ws/install/setup.sh && . /module_ws/install/setup.sh \
+    && python3 -c "from rammp_orchestrator_interfaces.action import ExecuteAction; g = ExecuteAction.Goal(); assert hasattr(g, 'token') and len(g.token) == 16, g.get_fields_and_field_types()"
+
 # The run's point-cloud work is numpy on one core at a time; one BLAS thread
 # keeps it from spreading over the Jetson's cores, the arm driver's included.
 ENV OPENBLAS_NUM_THREADS=1

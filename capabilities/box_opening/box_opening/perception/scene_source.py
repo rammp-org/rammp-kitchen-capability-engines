@@ -1352,6 +1352,7 @@ class SceneLocator:
         self.last_judged = {}  # source -> (its candidates, SceneBoxFix, colour frame, T_base_color): what viz draws
         self.last_seg_state = None  # the segmenter's state when locate() or prime() last looked
         self._look = None  # what the last locate() saw of the segmenter (look_record)
+        self._adopted_said = None  # the id last said to be read for the selected one (once a run, not once a look)
         self._clock, self._sleep = time.monotonic, time.sleep  # tests drive them
         # where the calibration saw the cabinet's tag (scene_calib.scene_tag_px):
         # checked once per locate, before any fix is trusted
@@ -1361,6 +1362,11 @@ class SceneLocator:
         # (lift "rough"), before any vote: the line-up follows the box by them while the chair moves, when
         # no two agree (tasks/box_watch). None, as in every run: nothing is told
         self.on_sighting = None
+        # this camera checked against the wrist's (perception/camera_check): the turn about the vertical
+        # through its lens that base_to_color places it with, none until this run's own pair is measured
+        from box_opening.perception.camera_check import CameraCheck
+
+        self.check = CameraCheck()
         if self.seg is not None and not self.seg.available:
             log.info("[scene] the scene segmenter cannot be read (%s): no look can find the box" % self.seg.why)
 
@@ -1375,19 +1381,45 @@ class SceneLocator:
                 age = max(0.0, (seg_args[3] - m_seg.stamp_ns) / 1e9)  # its frame against the camera's newest
             else:
                 age = self._clock() - float(m_seg.recv_s)  # no stamps to compare: since it came
-            told(sighting, age)
+            # (placed as the fix made of it would be, the check against the wrist camera in force: a
+            # line-up's proof and the run's plan are then of one place: camera_check.own_sighting)
+            from box_opening.perception.camera_check import own_sighting
+
+            told(own_sighting(self, sighting), age)
         except Exception as e:  # noqa: BLE001 - a listener's problem is not the look's
             log.info("[scene] on_sighting raised %s: %s (the look goes on)" % (type(e).__name__, e))
 
-    def base_to_link(self):
-        """T(base <- the camera's link): the calibration's, or TF's."""
-        if self.T_base_link is not None:
-            return self.T_base_link
-        return self.grab.lookup(self.base_frame, self.grab.link_frame)
+    def base_to_link(self, raw=False):
+        """T(base <- the camera's link): the calibration's, or TF's, turned by the check against the wrist
+        camera where one is in force (perception/camera_check: about the vertical through the lens, so
+        the camera stays where its mount has it). `raw`: as the mount gives it, nothing turned."""
+        T = (
+            self.T_base_link
+            if self.T_base_link is not None
+            else self.grab.lookup(self.base_frame, self.grab.link_frame)
+        )
+        if raw or T is None:
+            return T
+        D = self._turn(T, self.grab.link_to_color())
+        return T if D is None else D @ T
 
-    def base_to_color(self):
-        T_bl, T_lc = self.base_to_link(), self.grab.link_to_color()
-        return None if T_bl is None or T_lc is None else T_bl @ T_lc
+    def base_to_color(self, raw=False):
+        T_bl, T_lc = self.base_to_link(raw=True), self.grab.link_to_color()
+        if T_bl is None or T_lc is None:
+            return None
+        D = None if raw else self._turn(T_bl, T_lc)
+        return T_bl @ T_lc if D is None else D @ T_bl @ T_lc
+
+    def _turn(self, T_bl, T_lc):
+        """The check's turn as a 4x4 on the arm's frame (camera_check.rotation about the lens), or None:
+        no check on this locator (one built bare, a test's), the check off, no lens yet, or no turn in
+        force (none until this run's own pair is measured: camera_check.adopt)."""
+        check = getattr(self, "check", None)
+        if check is None or not check.active or T_bl is None or T_lc is None or not check.turn_rad:
+            return None
+        from box_opening.perception.camera_check import rotation
+
+        return rotation((T_bl @ T_lc)[:2, 3], check.turn_rad)
 
     def ready(self):
         return not self.grab.missing() and self.grab.depth_to_color() is not None and self.base_to_color() is not None
@@ -1430,6 +1462,10 @@ class SceneLocator:
         newest frame (what SEG_FRESH_S bounds) and how long ago it had
         arrived (SEG_SILENT_S's), as [min, median, max] s."""
         rec = {"timing": dict(self.last_timing)}
+        check = getattr(self, "check", None)
+        if check is not None and check.by:
+            # the turn its numbers were lifted with (perception/camera_check): this run's own measure
+            rec["camera_check"] = check.row()
         look = getattr(self, "_look", None)
         if look is None:
             return rec
@@ -1450,10 +1486,34 @@ class SceneLocator:
             seg["selected"] = look["selected"]  # frames the selected container was in
             seg["followed"] = look.get("followed")  # ... by where it was, under that id (its own lost)
             seg["resolved"] = look.get("resolved")  # ... the holder under it, the selected box its lid
+            if look.get("adopted"):
+                # ... under another id, the one container of its classes in view (the selected id in no frame)
+                seg["adopted"] = look["adopted"]
+        if look.get("containers") is not None:
+            seg["containers"] = look["containers"]  # the most containers of its classes any one frame held
         rec["segmenter"] = seg
         return rec
 
+    def only_one(self):
+        """Whether the scene camera holds ONE container of this container's classes and no other, by its
+        segmenter's newest frames (SegmenterRung.only_one); False where that cannot be said (no segmenter, a
+        stand-in without the count, too few frames)."""
+        ask = getattr(getattr(self, "seg", None), "only_one", None)
+        try:
+            return bool(ask(self._clock())) if callable(ask) else False
+        except Exception:  # noqa: BLE001 - what cannot be counted is not "only one"
+            return False
+
     def locate(self, timeout_s):
+        """The box (_locate), as the check against the wrist camera has the container itself where one is
+        in force (camera_check.own_fix: moved along the line of sight by what the two cameras differ by
+        there; the turn is already in every number _locate lifts). Every fix this locator returns is
+        placed the same way, so two of them (before and after a press) compare as they did."""
+        from box_opening.perception.camera_check import own_fix
+
+        return own_fix(self, self._locate(timeout_s))
+
+    def _locate(self, timeout_s):
         """The box, from the scene frames that arrive from now on. Each new
         segmenter message's boxes (the band above the holder) go through the
         gate (scene_fix_from_boxes) as they come. A fix commits when the two
@@ -1567,6 +1627,19 @@ class SceneLocator:
                     "[scene] the selected container (%s) is boxed as the lid on %s's holder: the holder is read, "
                     "its lid on it" % (self.instance_id, resolved)
                 )
+            adopted = getattr(m_seg, "adopted", None)
+            if adopted and look.get("adopted") != adopted:
+                look["adopted"] = adopted
+                if getattr(self, "_adopted_said", None) != adopted:
+                    self._adopted_said = adopted
+                    log.info(
+                        "[scene] the selected container (%s) is in none of the segmenter's frames, and they hold one "
+                        "container of its kind and no other, %s: that one is read for it, for as long as it is the "
+                        "only one in view" % (self.instance_id, adopted)
+                    )
+            held = getattr(m_seg, "containers", None)
+            if held is not None:
+                look["containers"] = max(int(held), look.get("containers") or 0)
             followed = getattr(m_seg, "followed", None)
             if followed and look.get("followed") != followed:
                 look["followed"] = followed

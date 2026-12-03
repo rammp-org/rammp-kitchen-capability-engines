@@ -19,7 +19,9 @@ mode is gone). States logged one line each:
           TF carries the camera's mount (world external_static_tf:
           flatbot). What it sees standing on the table goes into the
           planner's worlds. The wrist never searches (owner, 2026-10-22):
-          no scene fix -> home, exit 2. The fingers close as the run starts.
+          no scene fix -> home, exit 2 (a run the engine guides, --guide,
+          has the chair moved instead where a camera looked and saw no
+          container: owner 2026-11-19). The fingers close as the run starts.
   SPOT    where the lid will go, among what the scene camera sees standing
           on the table, the first spot the hand reaches: resolved before
           anything moves toward the box; none -> exit 4
@@ -61,10 +63,12 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import rclpy
 
 from box_opening import LOGGER as log
+from box_opening import guide
 from box_opening.constants import (
     COMPLIANT_DEFAULT,
     GRIPPER_CMD_CLOSED,
@@ -85,7 +89,7 @@ from box_opening.models.container import (
     from_container,
     load_press_demo,
 )
-from box_opening.perception import clear_table
+from box_opening.perception import camera_check, clear_table
 from box_opening.perception.depth_source import BoxTopWatcher
 from box_opening.primitives.core import (
     CARRY_CLEAR_M,
@@ -93,15 +97,17 @@ from box_opening.primitives.core import (
     ClearMarginFree,
     Ctx,
     PlanState,
+    StepOutStopped,
     _full_world,
     _interaction_world,
     _plan_motion,
     as_home,
+    flown_then_measured,
     home_any,
 )
 from box_opening.primitives.look import look_joints, sweep_targets
 from box_opening.runtime import driver, fingers
-from box_opening.runtime.abort import EXIT_HALTED, EXIT_NOT_LINED_UP, ArmHalted
+from box_opening.runtime.abort import EXIT_HALTED, EXIT_LINE_UP_HOLDS, EXIT_NOT_LINED_UP, ArmHalted
 from box_opening.runtime.runner import Runner
 from box_opening.tasks import cli_common
 from box_opening.worlds import WorldStore
@@ -189,6 +195,17 @@ SCENE_LOCATE_S = 5.0
 # (26-28 depth points in each) and the run went home; 25 s later the next
 # run had the box 0.83 s in. Looking longer costs only time.
 SCENE_FIRST_LOCATE_S = 15.0
+# ... but short after the go of a line-up whose wrist held the container as the go came (--line-up; its
+# watch's last fix a moment old at most: line_up_watch's wrist_held), and the scene camera had the whole
+# line-up to see it.
+# A wrist that was turned and never showed the box (the scene camera's sightings brought the Ready) leaves
+# the scene camera all the run has, and that keeps the long look.
+# This look only refreshes the selected container's box (selection_tie reads the segmenter's newest frame)
+# and the hint for where the wrist looks first. At 15 s the arm stood with its wrist turned for 15 s after
+# Open, which reads as a hang, and the time came out of a run budget the line-up had already used: both
+# clean runs of 2026-11-12 spent the whole first look and the scene camera found nothing in front of the
+# arm. 2 s is about ten of the segmenter's messages at its 5 Hz, several times the 0.35 s a fix takes it.
+SCENE_LINED_UP_LOCATE_S = 2.0
 # How long the straight-down aim gets (aim_button_at_staging's default:
 # record_detection_set's, from its staging over a placed box; the reach-out
 # gives its oblique aim its own). From 12 cm the lid fills a third of the
@@ -408,6 +425,7 @@ def aim_button_at_staging(
     lid_z=None,
     prior_xy=None,
     min_hits=None,
+    lid_by_view=False,
 ):
     """The wrist's press aim: the button's circle alone (owner's design
     2026-09-17 — no OWL and no box-footprint gate here; the scene camera
@@ -421,12 +439,26 @@ def aim_button_at_staging(
     lid_z / prior_xy: the lid height to expect and where the button should
     be — what the reach-out press's oblique look aims with (button_aim);
     min_hits: the agreeing hits a tilted view's fix takes (unset, MIN_HITS).
+    lid_by_view: lid_z is the lid top a frame of this same view measured
+    (reach_press.lid_under_look), and the lid is judged against that top as
+    it is (button_aim.find_button); the table is the watcher's all the same,
+    so the table offset, and the fix's z raised by it, are the wrist against
+    the run's table. The AIM line and the aim's row then say which top it
+    was judged against.
     `out` gets button_up_mm and measured_xyz, the press point as the wrist
     measured it: what the wrist's own later readings are judged against."""
     from box_opening.perception.button_aim import ButtonAimer
 
     # only what is set: unset, the call is the straight-down aim's own
     kw = {k: v for k, v in (("lid_z", lid_z), ("prior_xy", prior_xy), ("min_hits", min_hits)) if v is not None}
+    # the lid top the aim went by, said where it is the look frame's own
+    by_view, by_view_row = "", {}
+    if lid_by_view:
+        if lid_z is None:
+            raise ValueError("lid_by_view without the lid_z that view measured")
+        kw["lid_by_view"] = True
+        by_view = "; the lid judged against its top as the look's own frame measured it, %.3f" % lid_z
+        by_view_row = dict(lid_by_view=True, lid_z=round(float(lid_z), 4))
     aimer = ButtonAimer(watcher.grab, watcher.model, watcher.table_z, **kw)
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_s:
@@ -449,7 +481,7 @@ def aim_button_at_staging(
             # "4/19 frames agree" where 3 of its 4 hits did
             log.info(
                 "[press_demo] AIM: button circle at pixel (%.0f, %.0f) r %.0f px, %.0f mm across, %s above its own "
-                "lid%s%s; pressing its centre; %d of %d hits agree (%d frames, %.1f s)"
+                "lid%s%s; pressing its centre; %d of %d hits agree (%d frames, %.1f s)%s"
                 % (
                     s.uv[0],
                     s.uv[1],
@@ -462,6 +494,7 @@ def aim_button_at_staging(
                     aimer.hits,
                     aimer.frames,
                     time.monotonic() - t0,
+                    by_view,
                 )
             )
             warn = table_offset_warning(off_raw)
@@ -507,6 +540,7 @@ def aim_button_at_staging(
                     # cause (moving, no pose, a gate) recorded nowhere
                     rejects=dict(aimer.rejects.most_common(AIM_REJECTS_KEPT)),
                     capture=None if folder is None else str(folder),
+                    **by_view_row,
                 )
             return (xyz, yaw), aimer.status()
         # A tick that took a frame goes straight on to the next: judging a
@@ -528,6 +562,7 @@ def aim_button_at_staging(
             hit_s=[round(float(v), 2) for v in aimer.hit_s],
             rejects=dict(aimer.rejects.most_common(AIM_REJECTS_KEPT)),
             last_reject=aimer.last_why,
+            **by_view_row,
         )
     return None, aimer.status()
 
@@ -1011,6 +1046,9 @@ def keep_out_counter(ctx, tmap, table_z, source, runner=None, key=None):
         log.info("[press_demo] COUNTER (%s): the body check is off — the counter's edges are not kept out" % source)
         return None
     key = source if key is None else key
+    # boxes a map of the scene camera's points gave under another reading of that camera (the cameras'
+    # check has measured since: camera_check.adopt) are not what "its last map showed" any more
+    counter_after_adopt(ctx, runner)
     kept = dict(getattr(ctx, "counter_boxes", None) or {})
     before = list(kept.get(key) or [])
     if tmap is None:
@@ -1025,6 +1063,11 @@ def keep_out_counter(ctx, tmap, table_z, source, runner=None, key=None):
                 "is kept out (%d boxes its last map kept out stay in force)" % (source, e, len(before))
             )
             return []
+        # which reading of the scene camera this key's boxes were placed under, and whether any of them
+        # can be the scene camera's at all (counter_after_adopt)
+        made = dict(getattr(ctx, "counter_made", None) or {})
+        made[key] = (_cameras_in_force(ctx), _scene_made(source, key, made))
+        ctx.counter_made = made
     kept[key] = boxes
     ctx.counter_boxes = kept
     every = [b for bs in kept.values() for b in bs]
@@ -1069,6 +1112,77 @@ def keep_out_counter(ctx, tmap, table_z, source, runner=None, key=None):
             in_force=len(every),
         )
     return edges
+
+
+def _cameras_in_force(ctx):
+    """(turn_rad, along_m) of the cameras' check as its last measure left it on `ctx` (camera_check.adopt),
+    (0.0, 0.0) with none."""
+    got = getattr(ctx, "cameras_in_force", None)
+    try:
+        return (float(got[0]), float(got[1])) if got is not None else (0.0, 0.0)
+    except (TypeError, ValueError, IndexError):
+        return 0.0, 0.0
+
+
+def _scene_made(source, key, made):
+    """Whether the boxes a map called `source` gives can hold the SCENE camera's points: its name says the
+    scene camera, or it is the lid's spot map (key "spot", which pools the cloud of the fix the run flies)
+    of a run whose look's map was the scene camera's. A map of the wrist's frames alone is not: the cameras'
+    check moves nothing the wrist saw."""
+    words = str(source).lower()
+    if "scene" in words:
+        return True
+    return key == "spot" and bool((made.get("look") or (None, False))[1])
+
+
+def counter_after_adopt(ctx, runner=None):
+    """Drop the counter's keep-out boxes that were placed by the scene camera's points under ANOTHER reading
+    of that camera than the one in force now, and say so. camera_check.adopt turns box opening's reading of
+    the scene camera for the rest of the run; boxes its points gave before that stand where the old reading
+    put them (15 cm from where the new one does, on RAMMP 1.5 on 2026-11-20), and keep_out_counter keeps a
+    key's last boxes wherever a later map is missing (a wrist fix with no counter points: tmap None). They
+    are not turned here: a spot map pools both cameras' points, and which box came from which is not kept.
+    Dropped, the next map of that key puts the counter back where the reading in force has it; until then
+    nothing is kept out THERE, which is said, and the boxes the wrist's own frames gave stay. Called by
+    keep_out_counter before it reads a key's last boxes, and by whoever calls adopt. Returns the keys
+    dropped."""
+    from box_opening.runtime import approach
+
+    kept = dict(getattr(ctx, "counter_boxes", None) or {})
+    made = dict(getattr(ctx, "counter_made", None) or {})
+    now = _cameras_in_force(ctx)
+    stale = [
+        key
+        for key, (under, scene) in made.items()
+        if scene and kept.get(key) and (abs(under[0] - now[0]) > 1e-9 or abs(under[1] - now[1]) > 1e-9)
+    ]
+    if not stale:
+        return []
+    n = sum(len(kept[key]) for key in stale)
+    for key in stale:
+        kept[key] = []
+        made.pop(key, None)
+    ctx.counter_boxes, ctx.counter_made = kept, made
+    every = [b for bs in kept.values() for b in bs]
+    approach.set_obstacles(every)
+    log.info(
+        "[press_demo] COUNTER: %d box%s placed by the scene camera's points before the two cameras were measured "
+        "against each other (%s) %s dropped: they stand where the old reading of that camera put the counter's "
+        "edges. Nothing is kept out there until the next map of the counter (%d boxes of the wrist's own frames "
+        "stay in force)" % (n, "" if n == 1 else "es", ", ".join(stale), "is" if n == 1 else "are", len(every))
+    )
+    if runner is not None and hasattr(runner, "note"):
+        runner.note(
+            "counter_edges",
+            source="the cameras' check",
+            mapped=False,
+            dropped=stale,
+            dropped_boxes=n,
+            in_force=len(every),
+            turn_deg=round(math.degrees(now[0]), 2),
+            along_mm=round(1000 * now[1], 1),
+        )
+    return stale
 
 
 def container_half(m):
@@ -1256,7 +1370,9 @@ def try_home(ctx, runner, execute, why):
                     "home (last: %s) — jog the arm clear by hand" % (CLEAR_MARGIN_MAX_STEP_RAD, last)
                 )
     except RuntimeError as e:
-        log.info("[press_demo] home plan refused (%s) — arm holds" % e)
+        # a STOP of its own, as reach_press._go_home's: the run's last word is that the arm holds, not the
+        # line that sent it home ("NO BOX ...", read `not_found`, a run to ask for again)
+        log.info("[press_demo] STOP: home plan refused (%s) — arm holds" % e)
         return False
     res = runner.run(legs, execute=execute)
     return all(r.ok for r in res)
@@ -1370,16 +1486,52 @@ AT_REST_RAD = 0.01
 # log), and the engine answers on stdin with one JSON line.
 LINE_UP_MARK = "@@ "
 LINE_UP_LOOK_S = 0.3  # the scene camera's own look, each time round (its sightings said as they are made)
+# SegmenterRung.state's words for a scene segmenter that delivers (perception/segmenter_source: a message
+# within its SEG_SILENT_S, 1 s, and no more than SEG_FRESH_S, 1 s, behind the camera's newest frame). A look
+# of LINE_UP_LOOK_S that ends "no frame newer than the look" with the segmenter in one of these has met a
+# segmenter that is BEHIND, not one that is down: its first frame comes 0.04 to 0.24 s into a look by the
+# logs the review of 2026-11-19 read, so a third of a second misses some, and one 0.3 s behind misses every
+# one. That is no fault of what watches (line_up_watch's scene_kind). The segmenter's own second is four
+# times the longest of those delays
+SEG_DELIVERS = ("live", "waiting")
+SEG_LATE = "no frame newer than the look"
+# what the watch says of a find where NOTHING ties any find to the selected container (the selected id is in
+# none of the scene camera's detections, and --wrist-alone is off): it is not said, and it is of the kind no
+# moving of the chair cures (line_up_watch's judge)
+UNTIED = (
+    "the selected container %s is in none of the scene camera's detections: nothing says that what the wrist "
+    "sees is the one selected, and the run would not take it"
+)
+# what the engine is told where the arm stands off rest by more than its wrist's own turn: nothing of a line-up
+# homes it (the wrist's turn is the one motion made before the go). The engine's line-up ends on these words
+# at once and its panel says them (guide.ARM_NOT_AT_REST: the one sentence, both sides')
+LINE_UP_NOT_AT_REST = guide.ARM_NOT_AT_REST
+# the wrist's watch held the container as the go came where its last fix is no older than this: the guide's own
+# "seen" (guide.LOST_S). One frame without a find between the user's Open and the go's arrival is not the
+# wrist having lost the box
+LINE_UP_HELD_S = guide.LOST_S
+# The scene camera's own place for the selected container, as the watch's judge ties a wrist find by it
+# (line_up_watch.scene_place): no older than this, the guide's own "seen". Both cameras ride the chair, so
+# what one saw a second ago stands where the other sees it now but for what the chair moved in that
+# second, well inside the 0.20 m the tie allows along the line. Older, and the scene camera is asked again,
+# at most once in as long.
+LINE_UP_PLACE_S = guide.LOST_S
 
 
 class LineUpEar:
     """What the engine says on stdin while the user lines up, heard on a thread of its own: `go`, or `stop`
-    (said, or the pipe closed: an engine that is gone has not said go)."""
+    (said, or the pipe closed: an engine that is gone has not said go).
+
+    One ear serves the whole run: a run may be lined up more than once (before its first move with
+    --line-up, and again wherever no press plans from where the chair stands, --guide), and each round is
+    answered by one line. again() opens the next round: the go that let the run on is forgotten, and an
+    engine that has gone since (the pipe closed after its go) is a stop from the start."""
 
     def __init__(self, stream=None):
         import threading
 
         self.go = self.stop = False
+        self._closed = False  # the pipe ended: nothing more will ever be heard
         self._stream = sys.stdin if stream is None else stream
         threading.Thread(target=self._listen, name="line-up-ear", daemon=True).start()
 
@@ -1394,35 +1546,72 @@ class LineUpEar:
                     continue
                 if isinstance(msg, dict) and msg.get("go") is True:
                     self.go = True
-                    return
-                if isinstance(msg, dict) and msg.get("stop"):
-                    break
+                elif isinstance(msg, dict) and msg.get("stop"):
+                    self.stop = True
         except (OSError, ValueError):
             pass
-        self.stop = True
+        self._closed = True
+        if not self.go:  # (after a go the run flies on, as it did: the pipe's end is the next round's stop)
+            self.stop = True
+
+    def again(self):
+        """The next round: neither a go nor a stop heard yet, unless the engine is gone."""
+        self.go, self.stop = False, self._closed
 
     def heard(self):
         return self.go or self.stop
 
 
-def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=None, out=None):
-    """--line-up: say where the container is until the engine answers, (went, wrist_turned).
+def wrist_looks_from(live, rest, rest_tol):
+    """Whether the line-up's wrist look starts from the joints `live`: every joint within `rest_tol` of the
+    rest pose `rest`, but for the three the front look turns (survey.FRONT_JOINTS), which may stand as far
+    from rest as that look ever turns them (survey.FRONT_MAX_RAD, and `rest_tol`). That is the arm as a
+    line-up's own turn leaves it: after a Cancel while the wrist watched, or a run that refused after
+    Ready, the wrist stands turned, and no line-up homes the arm before its go."""
+    from box_opening.tasks import survey as sv
+
+    return all(
+        abs(ang_diff(a, b)) <= (sv.FRONT_MAX_RAD + rest_tol if j in sv.FRONT_JOINTS else rest_tol)
+        for j, (a, b) in enumerate(zip(live, rest, strict=False))
+    )
+
+
+def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=None, out=None, rest_any=False):
+    """--line-up: say where the container is until the engine answers, (went, wrist_turned, wrist_held:
+    the wrist's own watch held the container as the go came, its last fix no older than LINE_UP_HELD_S).
+    `rest_any` (a line-up in the middle of a run, guide_chair): a wrist that stands turned as the watch
+    ends without a go is turned back to rest whoever turned it: this watch, or the run's own look before
+    it, where the watch's own turn never began (a stop heard at once: the engine had no time to guide).
 
     The scene camera's sightings are said as they are made, as tasks/box_watch says them
-    (SceneLocator.on_sighting). With --wrist-first, --execute and the arm at rest (within `rest_tol`: the
-    wrist's turn is the only motion a line-up makes of its own, and an arm that stands elsewhere is not
-    brought home before the go), the fingers close as at every run's start and the wrist turns to look
-    (survey.watch_front, flown as a look), its frames' fixes said too. On a go the run goes on from there,
-    the wrist where it looked. On a stop the wrist is turned back to rest, as gently, and nothing was
-    pressed. A turn stopped part way: the arm holds, and the line-up ends (went False)."""
+    (SceneLocator.on_sighting). With --wrist-first, --execute and the arm at rest (within `rest_tol`) or at
+    rest but for a wrist an earlier line-up left turned (wrist_looks_from), the fingers close as at every
+    run's start and the wrist turns to look from where it stands (survey.watch_front, flown as a look), its
+    frames' fixes said too. The wrist's turn is the only motion a line-up makes of its own: an arm that
+    stands anywhere else is not brought home before the go, nothing turns, and the engine is told so
+    (LINE_UP_NOT_AT_REST). With the orchestrator's selection (--instance-id) a wrist fix is said only where
+    the run after the go would look for that container (selection_look, wrist_look's own rule); where it
+    would not, why is said in the fix's place. On a go the run goes on from there, the wrist where it
+    looked. On a stop the wrist is turned back to rest, as gently, and nothing was pressed (went False:
+    main's EXIT_NOT_LINED_UP).
+    A turn stopped part way, out or back: the arm holds where it stopped, the wrist turned, and the run ends
+    here with the exit that says so (EXIT_LINE_UP_HOLDS), as a wrist look stopped part way ends a run."""
     import json
 
     from box_opening.tasks import box_watch
     from box_opening.tasks import survey as sv
 
     out = sys.stdout if out is None else out
+    held_at = [None]  # when the wrist's own watch last said a fix: its camera held the container then
+    refused = {}  # the newest find this watch would not say, as its "none" reads -> what that is of (judge)
 
     def say(msg):
+        if msg.get("fix", {}).get("by") == "wrist":
+            held_at[0] = time.monotonic()
+        if "none" in msg and "kind" not in msg and msg["none"] in refused:
+            # what the "none" is of, where this watch knows it better than its words tell (guide.K_*): the
+            # engine says a state no moving of the chair cures as what it is, and ends on it (line_up.BoxSource)
+            msg = dict(msg, kind=refused[msg["none"]])
         out.write(LINE_UP_MARK + json.dumps(msg) + "\n")
         out.flush()
 
@@ -1433,20 +1622,106 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
     say({"robot": {"urdf": str(urdf) if urdf.is_file() else None, "root": ctx.worlds.base_frame}})
 
     def scene_look():
-        if locator is not None and locator.locate(LINE_UP_LOOK_S) is None and locator.last_why:
-            return str(locator.last_why)
-        return None
+        """The scene camera's own look: (its fix or None, why it has none where it says)."""
+        fix = None if locator is None else locator.locate(LINE_UP_LOOK_S)
+        return fix, (str(locator.last_why) if locator is not None and fix is None and locator.last_why else None)
+
+    def scene_kind(why):
+        """What the scene camera's word on having no container is of (guide.K_*): its words' own
+        (guide.kind_of: streams or TF missing, the segmenter down by its own state, a selected id that is
+        merely absent from its frames, which is a container not in view), but for a look that the segmenter,
+        delivering by its own state (SEG_DELIVERS, the look's record), gave no frame NEWER than its start:
+        a segmenter that is behind, of which nothing is known but that no container was seen. As first
+        written a second of such looks read as a camera that is not working, and ten of them ended the
+        line-up (review of 2026-11-19, the second)."""
+        kind = guide.kind_of(why)
+        if kind != guide.K_FAULT or SEG_LATE not in why:
+            return kind
+        try:
+            state = (locator.look_record() or {})["segmenter"]["state"]
+        except Exception:  # noqa: BLE001 - a record that cannot be read says nothing: the look's words do
+            return kind
+        return guide.K_UNSEEN if state in SEG_DELIVERS else kind
+
+    placed = [None, 0.0, 0.0]  # the scene camera's newest sighting (xyz, rough), when, and when last asked for
+    quiet = [False]  # a look of the judge's own: its sightings are kept, not said
 
     if locator is not None:
 
         def told(sighting, age_s):
             line = box_watch.fix_line(sighting, age_s)
             if line is not None:
-                say(line)
+                placed[0], placed[1] = (tuple(line["fix"]["xyz"]), bool(line["fix"]["rough"])), time.monotonic()
+                if not quiet[0]:
+                    say(line)
 
         locator.on_sighting = told
-    at_rest = rest_distance(ctx.client.joints(), rest) <= rest_tol
-    wrist = bool(getattr(args, "wrist_first", False)) and bool(args.execute) and at_rest
+
+    def scene_place():
+        """Where the scene camera itself has the selected container now, as a fix selection_tie reads
+        (top_xyz, rough), or None: its newest sighting no older than LINE_UP_PLACE_S, looked for once more
+        (a look of LINE_UP_LOOK_S whose sightings are kept and not said: the wrist's find is what is being
+        said) where that has aged, at most once in LINE_UP_PLACE_S."""
+        if locator is None:
+            return None
+        now = time.monotonic()
+        if (placed[0] is None or now - placed[1] > LINE_UP_PLACE_S) and now - placed[2] >= LINE_UP_PLACE_S:
+            placed[2], quiet[0] = now, True
+            try:
+                locator.locate(LINE_UP_LOOK_S)
+            finally:
+                quiet[0] = False
+        if placed[0] is None or time.monotonic() - placed[1] > LINE_UP_PLACE_S:
+            return None
+        return SimpleNamespace(top_xyz=placed[0][0], rough=placed[0][1])
+
+    selected = getattr(args, "instance_id", None) or None
+    judge = None
+    if selected:
+
+        def judge(fix, find):
+            """Why the run after the go would not take this find for the selected container, or None: nothing
+            ties any find to it (selection_look: the id is in none of the scene camera's detections), or
+            something does and what stands here is not it (tie_refusal, alone_refusal: wrist_first's own
+            tests). What that is of goes with it (`refused`, for say). The wrist HAS a lid in view here, so
+            none of them is a container the arm cannot see: one that nothing ties to the selection, or that
+            stands off the scene camera's line to the selected one, is something in view that cannot be
+            tied (guide.K_NOT_CHOSEN); a second top beside it is two that could be it (K_SEVERAL). As
+            first written a find off the line was K_UNSEEN: with the scene camera's mount off, as on
+            2026-11-17, "The arm cannot see the container" for the whole wait with a lid in every frame
+            (review of 2026-11-19, the second).
+            The tie is by where the scene camera itself has the selected container now (scene_place: the
+            run after the go ties by its own fix too), else by the instance's box in its image. Only the
+            first has a range, and only with a range does the one-container rule apply
+            (SELECTED_WIDE_DEG): a cone with no depth would have this watch say, and ask Ready for, any
+            lone top across the table, which the run would then refuse (review of 2026-11-20)."""
+            tie, alone = selection_look(
+                locator, scene_place(), ctx.model, selected, getattr(args, "wrist_alone", False)
+            )
+            if tie is not None:
+                why = tie_refusal(tie, find, fix.top_xyz)[0]
+                kind = guide.K_UNSEEN if why is None else guide.kind_of(why)  # (its words: tie_refusal)
+                if kind == guide.K_NOT_CHOSEN:
+                    # The scene camera HOLDS the selected container here, and the lid the wrist has stands
+                    # off its line to it: another thing (a bowl nearer the arm, a second container), and the
+                    # chosen one is not in the wrist's view: a container the arm cannot see, which moving the
+                    # chair cures and which never ends a guidance. As K_NOT_CHOSEN (the round before, for a
+                    # scene mount that is off) it ended a healthy guided approach in 10 s with "Choose it
+                    # again", which could not help (review of 2026-11-20). The price: with the scene mount
+                    # off, the cannot-see sentence for the whole wait, a lid in every frame
+                    kind = guide.K_UNSEEN
+            elif alone:
+                why, kind = alone_refusal(alone, find, fix.top_xyz, ctx.model), guide.K_SEVERAL
+            else:
+                why, kind = UNTIED % selected, guide.K_NOT_CHOSEN
+            if why is not None:
+                refused.clear()
+                refused[str(why)[:300]] = kind  # (as watch_front cuts it for its "none")
+            return why
+
+    asked = bool(getattr(args, "wrist_first", False)) and bool(args.execute)
+    wrist = asked and wrist_looks_from(ctx.client.joints(), rest, rest_tol)
+    not_at_rest = asked and not wrist
     turned = False
     try:
         if wrist:
@@ -1457,7 +1732,11 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
                 wrist = False
                 log.info("[press_demo] LINE-UP: the fingers did not close: the wrist does not look")
         if wrist:
-            log.info("[press_demo] LINE-UP: the wrist turns to look at the table in front; the arm above it stands")
+            log.info(
+                "[press_demo] LINE-UP: the wrist turns to look at the table in front; the arm above it only "
+                "settles onto its rest pose"
+            )
+            stood = list(ctx.client.joints())
             state, why = sv.watch_front(
                 node,
                 ctx,
@@ -1469,42 +1748,283 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
                 rest=rest,
                 camera_cfg_name=ctx.worlds.wrist_camera_config,
                 also=scene_look,
+                judge=judge,
             )
             turned = state == "watched"
+            if state == "stopped" and rest_distance(ctx.client.joints(), stood) <= rest_tol:
+                # "stopped" is also the turn the client would not send at all (no fresh joint states, the
+                # driver's action not there, its gate): the arm stands where it stood, nothing holds
+                # part-turned, and the line-up goes on by the scene camera as for any look that did not start
+                state = "not flown"
             if state == "stopped":
                 log.info("[press_demo] STOP: the line-up's wrist turn: %s — the arm holds; nothing was pressed" % why)
-                return False, False
+                sys.exit(EXIT_LINE_UP_HOLDS)
             if state != "watched":
                 log.info("[press_demo] LINE-UP: the wrist does not look (%s): the scene camera alone" % why)
-                say({"none": "wrist camera: %s" % str(why)[:260]})
-        elif getattr(args, "wrist_first", False) and args.execute:
+                # (no camera's word on a container: the scene camera's own looks follow, and say what they see)
+                say({"none": "wrist camera: %s" % str(why)[:260], "kind": guide.K_UNSEEN})
+        elif not_at_rest:
             log.info("[press_demo] LINE-UP: the arm is not at rest: the wrist does not look before the go")
         last_none = 0.0
         while not ear.heard():  # the scene camera alone
-            why = scene_look()
-            if why is not None and time.monotonic() - last_none >= sv.LINE_UP_NONE_S:
+            # this watch only sleeps and reads, so a Ctrl+C that did not arrive as an exception (it came out
+            # as another error under the planner's wait, taken for a refusal) would never end it
+            if getattr(getattr(ctx.client, "_abort", None), "requested", False):
+                raise KeyboardInterrupt
+            t_look = time.monotonic()
+            fix, why = scene_look()
+            if (why is not None or not_at_rest) and time.monotonic() - last_none >= sv.LINE_UP_NONE_S:
                 last_none = time.monotonic()
-                say({"none": why[:300]})
-            if locator is None:
-                time.sleep(LINE_UP_LOOK_S)
+                if why is not None:
+                    say({"none": why[:300], "kind": scene_kind(why)})
+                if not_at_rest:  # said last: the engine's end reason is the last word it heard
+                    say({"none": LINE_UP_NOT_AT_REST})
+            # a pass with no fix lasts the look's period: with no scene camera, or one whose look answers at
+            # once (no segmenter to read), the rest of it is slept out, and the loop never spins beside the
+            # arm's driver. A look that ends early with its fix is followed by the next at once, as ever.
+            left = LINE_UP_LOOK_S - (time.monotonic() - t_look)
+            if fix is None and left > 0.0:
+                time.sleep(left)
     finally:
         if locator is not None:
             locator.on_sighting = None
+            # A scene fix made here left the segmenter rung following the selected container by where its
+            # box was in the image then (SegmenterRung.follow). The scene camera rides the chair, which has
+            # moved since: in the run that box may be another container's. Forgotten, so the run's first
+            # look starts as a fresh run's does, the chair parked.
+            # ... and so may the one container read for a selected id the frames no longer held (its alias):
+            # forgotten with it, to be established again from where the chair stands now
+            seg = getattr(locator, "seg", None)
+            if seg is not None:
+                forget = getattr(seg, "forget", None)
+                if callable(forget):
+                    forget()
+                else:
+                    seg.near = None
     if ear.go:
+        held = turned and held_at[0] is not None and time.monotonic() - held_at[0] <= LINE_UP_HELD_S
         log.info("[press_demo] LINE-UP: go — the run starts")
-        runner.note("line_up", stage="go", wrist=turned)
-        return True, turned
+        runner.note("line_up", stage="go", wrist=turned, held=held)
+        return True, turned, held
     runner.note("line_up", stage="stop", wrist=turned)
-    if turned:
+    back = turned
+    if not turned and rest_any and args.execute:
+        live = ctx.client.joints()
+        back = rest_distance(live, rest) > rest_tol and wrist_looks_from(live, rest, rest_tol)
+    if back:
         state, why = sv.rest_wrist(ctx, runner, args.execute, rest=rest)
         if state != "flown":
             log.info("[press_demo] STOP: the line-up ended and the wrist did not turn back (%s) — the arm holds" % why)
-            return False, False
+            sys.exit(EXIT_LINE_UP_HOLDS)
     log.info(
-        "[press_demo] LINE-UP: ended without a go; nothing was pressed%s"
-        % (", the wrist back at rest" if turned else "")
+        "[press_demo] LINE-UP: ended without a go; nothing was pressed%s" % (", the wrist back at rest" if back else "")
     )
-    return False, False
+    return False, False, False
+
+
+def far_tops(find, model):
+    """The lid-sized tops a wrist look found that all stand out of the arm's reach: [(x, y, top z)], the
+    nearest the arm first; [] where it found a container, found none, or has one within reach (which
+    the finder then takes or refuses for its own reasons). The finder's own test of each place
+    (survey._within_reach: reach_press.out_of_reach, the arm's kinematic bound), asked again of what
+    it kept: a container the wrist can see and the arm cannot reach is one the chair is moved for
+    (--guide), not a NO BOX."""
+    from box_opening.tasks import survey as sv
+
+    if find is None or getattr(find, "fix", None) is not None:
+        return []
+    try:
+        tops = [
+            (float(q.xy[0]), float(q.xy[1]), float(q.top_z))
+            for q in getattr(find, "places", ()) or ()
+            if getattr(q, "button", None) != "none"
+        ]
+        within = sv._within_reach(model)
+        if not tops or any(within(top) for top in tops):
+            return []
+        return sorted(tops, key=lambda top: math.hypot(top[0], top[1]))
+    except Exception:  # noqa: BLE001 - what it cannot read of a find is no reason to guide, and never the look's end
+        return []
+
+
+def looked_kind(survey):
+    """What a wrist look that ended with no container saw (guide.K_*), or None where it did not look at
+    all: no view to turn to, a view that was not flown, the body model off. Its camera delivering nothing
+    at a view it stood at ("no wrist frame at ...": tasks/survey.run_survey) is the camera's fault,
+    guide.K_FAULT; else, what its finder said of the frames it judged: two that could be the container
+    (K_SEVERAL), or nothing that could (K_UNSEEN)."""
+    kind = guide.kind_of(getattr(survey, "why", ""))
+    if getattr(survey, "find", None) is None:
+        return guide.K_FAULT if kind == guide.K_FAULT else None
+    return guide.K_UNSEEN if kind == guide.K_FAULT else kind  # (its finder judged a frame: the camera delivers)
+
+
+def no_container_kind(ctx, args, locator, scene_said=None):
+    """What a find that ended with no container is OF (guide.K_*), for a run the engine can guide. Guidance
+    is for what moving the chair cures: K_UNSEEN, nothing that could be the container in any view, and
+    that alone is guided (main's NOT SEEN). The rest end the run as they did at 21aa7cc (NO BOX), each
+    with what it was in its record for the engine's own words (review of 2026-11-19: all of them were
+    guided with "The arm cannot see the container. Move the chair in front of it", for a wait that is five
+    minutes on the UI):
+
+    K_NOT_CHOSEN  a look saw something that could be the container and nothing ties it to the selection
+                  (the wrist's lid with the selected id in none of the scene camera's detections, or off
+                  the scene camera's line to the selected one);
+    K_SEVERAL     a look saw two that could be it, and nothing says which;
+    K_FAULT       the camera the guidance would watch with delivered nothing.
+
+    Which camera that is: the wrist's, where the wrist look is on (--wrist-first) and it looked from a
+    view. It is then the wrist's word that counts, however alive or dead the scene segmenter is: a wrist
+    camera with no frame is a fault whatever the scene camera gave, and a wrist that looked and saw
+    nothing is a container not in view whatever the scene camera made of something further off. Else the
+    scene camera's: a look the segmenter gave no frame of (K_FAULT), two places that pass (K_SEVERAL), and
+    K_UNSEEN for the rest, a selected id that is in none of its frames among them: that says only that
+    the id is absent, of a container that may simply be out of its view, and a container merely out of
+    view is guided for (review of 2026-11-19, the second: it was K_NOT_CHOSEN, and where only the scene
+    camera watched, "Choose it again" for a container that was not in view yet). What the scene camera
+    cannot say is whether another container stands in its view under another id: the segmenter rung keeps
+    only the selected one's boxes of a frame."""
+    wrist, side = getattr(ctx, "wrist_seen", None), getattr(ctx, "side_seen", None)
+    for ends in (guide.K_NOT_CHOSEN, guide.K_SEVERAL):
+        if ends in (wrist, side):
+            return ends
+    if getattr(args, "wrist_first", False) and wrist is not None:
+        return wrist
+    try:
+        frames = ((locator.look_record() or {}).get("segmenter") or {}).get("frames")
+    except Exception:  # noqa: BLE001 - a record that cannot be read is no frame known of
+        frames = None
+    if not frames:
+        return guide.K_FAULT
+    return guide.kind_of(scene_said or getattr(locator, "last_why", "")) or guide.K_UNSEEN
+
+
+def forget_scene(ctx, worlds, watcher):
+    """The chair is about to be moved: what this run's cameras measured of the scene was measured from
+    where the chair stood, and is true of nowhere else. The table's height and extent (adopt_scene_table),
+    the counter's edges the arm is held out of (keep_out_counter: the body check's run-time boxes), the
+    box's pose and the wrist look's points are forgotten, so that the look after the move measures them
+    again as a run's first look does (the owner's rule: the environment only from the cameras, each time)."""
+    from box_opening.runtime import approach
+
+    ctx.cpose = None
+    ctx.counter_boxes = None
+    ctx.counter_made = None  # (... and which reading of the scene camera each was placed under)
+    approach.set_obstacles([])
+    ctx.survey_clouds = None
+    ctx.wrist_far = None
+    ctx.wrist_seen = ctx.side_seen = None
+    ctx.scene_top_z = ctx.no_way_in_at = None
+    # (... and the lower camera's top the press stroke reaches on down to, which reach_press sets at its aim:
+    # left, the next place's proof planned its stroke down to this place's lid. Review of 2026-12-02)
+    ctx.press_low_top_z = None
+    ctx.home_ahead = None
+    worlds.table_top_z = None  # the world file's own again, where it names a table; else none until measured
+    worlds.table_extent = None
+    watcher.table_z = worlds.table_top_z
+    watcher.roi = None
+
+
+# The longest reason handed to the engine with a request to be guided (reason_for_engine). Run 2 of
+# 2026-11-17's own line was 752 characters, four tilts with two joints' numbers each; a refusal that also
+# names the shifted proofs runs to two or three times that. The request is one line on the pipe the run's log
+# lines share, and a line of up to 4096 bytes is written whole (a pipe's atomic write): this keeps it under
+# that with room for the box and the few characters JSON writes as six
+GUIDE_WHY_MAX = 2500
+
+
+def reason_for_engine(why, limit=GUIDE_WHY_MAX):
+    """`why` (reach_press's line: "... (30 deg: <why>; 35 deg: <why>; ...)") as the engine is handed it:
+    whole. As first written it was cut at 300 characters, which for run 2 of 2026-11-17's own line ended
+    inside the second of its four tilts: everything the engine said from it (the progress line a person at
+    open_box_terminal reads, the not_lined_up message) gave "the slide in swings the arm wide (30, 35 deg)"
+    and dropped "the press stroke would pass too close to the user (40, 45 deg)" (review of 2026-11-17).
+    Only a line longer than `limit` is shortened, and then at the end of a whole tilt's reason, never inside
+    one: what is said of a tilt is its real reason or nothing."""
+    import re
+
+    why = str(why)
+    if len(why) <= limit:
+        return why
+    ends = [m.start() for m in re.finditer(r"; \d+ deg: ", why) if m.start() <= limit]
+    return (why[: ends[-1]] if ends else why[:limit]) + " ..."
+
+
+# What a run asks to be guided for, said with its request and in its record (guide_chair's `what`) where it
+# is not that no press plans for a container it found: one its wrist sees out of the arm's reach, or one no
+# camera sees at all. The engine says each in its own words (node.guide_reason)
+GUIDE_FAR, GUIDE_UNSEEN = "far", "unseen"
+# ... and how the STOP reads where the arm does not get home for the chair to be moved
+GUIDE_STOPS = {
+    None: "no press plans from where the chair stands",
+    GUIDE_FAR: "the container stands out of the arm's reach",
+    GUIDE_UNSEEN: "no camera sees the container",
+}
+
+
+def guide_chair(node, ctx, cfg, runner, watcher, args, locator, rest_tol, place, why, n, ear, out=None, what=None):
+    """--guide, where the run found no press from where the chair stands (reach_press.NO_WAY_IN), a
+    container the wrist sees out of the arm's reach (`what` GUIDE_FAR), or no container at all (`what`
+    GUIDE_UNSEEN, `place` None): the run does not end. Flatbot 2026-11-17 16:43 ended "FAILED ... arm:
+    where the look left it"; the owner: "it should NOT just fail EVER ... don't end, just tell you how far
+    to move until it's close enough then asking if ready y/n".
+
+    The arm is brought to rest first where the run's look left it anywhere else (the side survey's pose):
+    the chair is told to move only with the arm at rest, its wrist alone turned. Then the engine is asked
+    to guide ({"guide": {"box", "why", "n"}}: where the box stood and why no press plans there, which the
+    engine holds against that place; with `what`, that too), what the cameras measured from here is
+    forgotten (forget_scene), and the run watches as a line-up's watch does (line_up_watch: the wrist
+    turned to look, every frame's fix said) until the engine answers. On its go the run looks for the box
+    again from where the wrist stands: (wrist_turned, wrist_held), as line_up_watch gives them. On a stop,
+    or an engine that is gone, the wrist is turned back to rest and the run ends EXIT_NOT_LINED_UP, nothing
+    pressed; a turn that stopped part way ends it EXIT_LINE_UP_HOLDS (line_up_watch).
+
+    Nothing of this starts from a container having been seen, so a run that saw none is guided the same
+    way. No place is handed on (`place` None: the engine holds nothing against any). This find placed no
+    box and adopted no table, so forget_scene has only what an earlier round of the run measured to forget,
+    which is as stale. And the wrist turns where it turns for every line-up: to the front view that shows
+    the most of where the arm itself presses (survey.watch_front, with no hint), which is where the
+    container has to be brought, the arm's own to know (its kinematics and the chair's model, solved on
+    each run) and as true once the chair has moved. Not toward a table the cameras measured before the
+    move: where that stood in the arm's frame is true of nowhere once the chair is driven, which is why
+    it is forgotten."""
+    import json
+
+    out = sys.stdout if out is None else out
+    rest = rest_joints(cfg)
+    if not wrist_looks_from(ctx.client.joints(), rest, rest_tol):
+        # ("TO REST": the flight view's word for this home. It is no refusal: as "NO WAY IN: ..." the view read
+        # it as a second one, and printed a PRESS FAIL for a run that had tried no press: review of 2026-11-17)
+        if not try_home(ctx, runner, args.execute, "TO REST: the arm goes to rest before the chair is guided"):
+            log.info(
+                "[press_demo] STOP: %s, and the arm did not get home for the chair to be moved — the arm holds; "
+                "nothing was pressed" % GUIDE_STOPS.get(what, GUIDE_STOPS[None])
+            )
+            sys.exit(1)
+    forget_scene(ctx, ctx.worlds, watcher)
+    ear.again()
+    box = None if place is None else [round(float(v), 4) for v in place[:3]]
+    why = reason_for_engine(why)
+    asked = {"n": n, "box": box, "why": why, **({"what": what} if what else {})}
+    runner.note("guide", **asked)
+    log.info(
+        "[press_demo] GUIDE %d: the arm rests and the wrist looks while the chair is moved; the run goes on at "
+        "the user's yes" % n
+    )
+    out.write(LINE_UP_MARK + json.dumps({"guide": asked}) + "\n")
+    out.flush()
+    went, turned, held = line_up_watch(
+        node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=ear, out=out, rest_any=True
+    )
+    if not went:
+        sys.exit(EXIT_NOT_LINED_UP)
+    return turned, held
+
+
+class HomeFirstHolds(RuntimeError):
+    """home_first's move to the rest pose stopped part way after the arm had moved (review of 2026-12-02): it
+    holds where it stands, said on a STOP line, and main ends the run as for StepOutStopped (exit 1: the node's
+    arm_holds), never as a start refused with nothing moved (exit 3: not_home, recoverable)."""
 
 
 def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
@@ -1515,7 +2035,15 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
     may stand. Returns False — nothing moved — when that is refused, with
     the recovery named: an arm that far down (holding at the table after an
     abort) is home_arm's case, whose bare-world and lift-first fallbacks
-    want the operator's eye on the bench, not an automatic start.
+    want the operator's eye on the bench, not an automatic start. An arm
+    parked inside the chair and user's padding steps out of it first, and
+    with `execute` that step is flown here and judged where the arm then
+    stands (core.home_any's `fly`); where it cannot be brought clear by the
+    margin, or where it flew and no way home then plans from where it
+    stands, StepOutStopped is raised after its STOP line: the arm has moved.
+    A home that flies and stops part way after the arm has moved raises
+    HomeFirstHolds after its STOP line; one that never started (the
+    runner's or the driver's refusal, no step out flown) returns False.
 
     main passes tol=REST_TOL_RAD for a compliant run, which relaxes "the
     same place" from 0.01 to 0.05 rad for that run alone. An impedance hold
@@ -1554,9 +2082,33 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
         return True
     log.info("[press_demo] HOME FIRST: the arm is %.2f rad from its rest pose — going there before anything else" % off)
     world = ctx.worlds.push_name("bench", model=ctx.model)
+    # an arm parked inside the chair and user's padding (RAMMP 1.5, 2026-11-19: where the team's rest pose
+    # leaves it, at the start of every run) steps out of it first, and that step is flown as soon as it is
+    # planned: home is then planned from where the arm stands, by its measured joints (core.home_any's `fly`)
+    fly = flown_then_measured(ctx, runner) if execute else None
     try:
-        legs = _home_first_legs(ctx, live, rest, world)
+        legs = _home_first_legs(ctx, live, rest, world, fly=fly)
+    except StepOutStopped as e:
+        # the arm has moved and is not clear by the margin: no "not starting", no "nothing moved". It holds,
+        # and main ends the run as any stop with the arm holding (exit 1: the node's arm_holds), not as a
+        # start that was refused (exit 3: not_home, which a caller may simply ask for again)
+        log.info(
+            "[press_demo] STOP: the step out of the chair and user's padding did not bring the arm clear — %s. "
+            "No way to the rest pose was planned and nothing else moves in this run." % e
+        )
+        raise
     except RuntimeError as e:
+        if fly is not None and fly.flown:
+            # the step out flew, and no way home planned from where the arm then stands: it has moved, and this
+            # is no start refused with nothing moved, nor an arm "probably down at the table". Ended as the
+            # StepOutStopped above (exit 1: arm_holds); as first written it said "not starting" and main ended it
+            # exit 3 (not_home, recoverable: a start a caller may simply ask for again). Review of 2026-12-02
+            log.info(
+                "[press_demo] STOP: the step out of the chair and user's padding flew, and no way to the rest pose "
+                "plans from where the arm now stands — %s. The arm holds where it stands; nothing else moves in "
+                "this run." % e
+            )
+            raise StepOutStopped("home refused after the step out of the padding flew: %s" % e) from e
         log.info(
             "[press_demo] not starting: the move home was refused in the bench world (%s) — the arm is "
             "probably down at the table, and this run does not start from there. Home the arm on its own first:\n"
@@ -1564,10 +2116,23 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
         )
         return False
     res = runner.run(legs, execute=execute)
-    return all(r.ok for r in res)
+    if all(r.ok for r in res):
+        return True
+    last = res[-1]
+    # the arm has moved where a leg before the one that failed flew (the runner stops at the first that fails),
+    # where the failed one was sent and the driver reported it under way (reach_press's "moved"), or where the
+    # step out flew. Else it never started: the runner's gates, the client's or the driver's refused it
+    started = last.flown_traj is not None and bool(last.progress)
+    if any(r.ok for r in res) or started or (fly is not None and fly.flown):
+        log.info(
+            "[press_demo] STOP: the move to the rest pose stopped part way (%s: %s) — the arm holds where it "
+            "stands; nothing else moves in this run." % (last.leg_name, last.detail or last.outcome)
+        )
+        raise HomeFirstHolds("%s: %s" % (last.leg_name, last.detail or last.outcome))
+    return False
 
 
-def _home_first_legs(ctx, live, rest, world):
+def _home_first_legs(ctx, live, rest, world, fly=None):
     """home_first's move from the live joints `live`: HOME (`rest`) planned
     in `world` — after home_arm's plan-free step along the joint line toward
     it, the shortest one HOME plans from (primitives.ClearMarginFree, as
@@ -1583,7 +2148,9 @@ def _home_first_legs(ctx, live, rest, world):
     def plan_to(at, name, q):
         return as_home(_plan_motion(ctx, at, name, ("joints", list(q)), world, HOME_SPEED)[0])
 
-    return home_any(ctx, _state(live), rest, plan_to, who="[press_demo]", goal_words="the rest pose", plan_words="home")
+    return home_any(
+        ctx, _state(live), rest, plan_to, who="[press_demo]", goal_words="the rest pose", plan_words="home", fly=fly
+    )
 
 
 # The orchestrator's selection (--instance-id) is one of the SCENE camera's detections, and the
@@ -1602,6 +2169,35 @@ def _home_first_legs(ctx, live, rest, world):
 # says which is the selected one: neither is taken (a wrong fix is worse than NO BOX).
 SELECTED_ACROSS_M = 0.075
 SELECTED_ALONG_M = 0.20
+# ONE CONTAINER IN EACH CAMERA'S VIEW IS THE SAME CONTAINER (owner 2026-11-20). The 75 mm is there to tell
+# the selected container from a neighbour, and it takes the scene camera's direction for right. On RAMMP
+# 1.5 it was not: five sightings of one container by both cameras (2026-11-20 13:39-13:44, the chair at
+# four places, the scene lens at [0.151, -0.572]) put the wrist's lid 148-206 mm to the side of the scene
+# camera's line and 47-60 mm nearer along it, a steady 13.0-14.9 deg about the scene lens: its mount as
+# TF has it is turned that much from where it points. Every find was refused for the selected container,
+# every run reached for the scene camera's place, 16-19 cm from the lid, and ended "no button from the
+# look pose" with the lid in the frame's corner. Where the scene camera holds ONE container of the
+# selected one's kind (SegmenterRung.only_one: no neighbour to tell it from) AND placed it (a fix: the
+# rule needs its range), what the wrist finds is the selected container within SELECTED_WIDE_DEG about
+# the scene lens of its line and within SELECTED_ALONG_M of that range from the lens. 20 deg: a third
+# more than the worst seen; past it the two cameras are taken to see two things. Without a range (the
+# selected instance's box in the scene image alone) the rule does not apply: a cone with no depth takes
+# any lone top across the table. ANY second lid-sized top in that cone, within the arm's reach or not,
+# and neither is taken (the review of 2026-11-20: as first written a top out of reach was no rival of a
+# find within it, and with the scene camera at [0.912, 0.000], the container at [0.988, -0.201] out of
+# reach and a tin at [0.820, -0.200] within it, the tin was the selected container). A top within the
+# 75 mm of the line is a rival of every find, as it always was. Where the scene camera holds two or more
+# of the kind, the 75 mm stands alone.
+# WHAT THIS RULE CANNOT TELL, and takes (the owner's rule as given: one container in each camera's view
+# is the same container): two different containers 16-25 cm apart, the selected one in the scene
+# camera's view and hidden from the wrist, the other in the wrist's view and hidden from the scene
+# camera. The other is taken for the selected one.
+SELECTED_WIDE_DEG = 20.0
+# How a wrist find was taken for the run's container (wrist_first leaves it on ctx.wrist_taken_by;
+# reach_press.lid_from_here answers with it): tied to the selection by the 75 mm, tied by the
+# one-container rule alone, --wrist-alone's one container, or with no selection at all (the finder's one
+# find). What a pair of the two cameras' places made of such a find rests on (perception/camera_check).
+BY_TIE, BY_TIE_ONE, BY_ALONE, BY_ONLY = "tie", "tie-one-container", "wrist-alone", "no-selection"
 
 
 @dataclass(frozen=True)
@@ -1610,7 +2206,11 @@ class SelectionTie:
     frame's horizontal plane: `a`, `b` the unit directions to the container's two sides as it sees
     them — one line (a == b) through `at_xy` where it placed the lid (a fix: whole, cut or rough),
     else the two sides of the instance's own box in its image, `wider_m` more past a side its frame
-    cuts the box at (the lid's width: the part out of view lies there)."""
+    cuts the box at (the lid's width: the part out of view lies there).
+    `wide_deg` (0: the 75 mm rule alone): the scene camera holds no other container of the selected
+    one's kind, and where it placed the lid (`at_xy`: the rule needs that range) a find this many
+    degrees about its lens off the line, near that range, is still the selected one
+    (SELECTED_WIDE_DEG's note)."""
 
     instance_id: str
     cam_xy: tuple
@@ -1620,39 +2220,100 @@ class SelectionTie:
     wider_m: tuple = (0.0, 0.0)
     lid_m: float = 0.105
     by: str = "where the scene camera placed it"
+    wide_deg: float = 0.0
 
-    def judge(self, xy):
-        """(tied, words): is (x, y) in the direction the scene camera has the selection, and how
-        far off it lies, said."""
+    def off(self, xy):
+        """How far (x, y) lies from where the scene camera has the selection: None behind its view of it,
+        else {"across_m": to the side of its line(s) of sight, "deg": that as an angle about its lens,
+        "along_m": along the line from where it placed the lid (None where it placed none; negative:
+        nearer the lens), "range_m": the same as a difference of ranges from the lens, which a turn about
+        the lens leaves at zero}."""
         rx, ry = float(xy[0]) - self.cam_xy[0], float(xy[1]) - self.cam_xy[1]
         ahead = rx * (self.a[0] + self.b[0]) + ry * (self.a[1] + self.b[1])
         if ahead <= 0.0:
-            return False, "behind the scene camera's view of it"
+            return None
         turn = self.a[0] * self.b[1] - self.a[1] * self.b[0]
         s = -1.0 if turn < 0.0 else 1.0
         out_a = -s * (self.a[0] * ry - self.a[1] * rx)  # > 0: outside, past the side `a`
         out_b = -s * (rx * self.b[1] - ry * self.b[0])
         across = max(out_a - self.wider_m[0], out_b - self.wider_m[1], 0.0)
-        words = "%.0f mm to the side of the scene camera's line of sight to it" % (1000 * across)
-        tied = across <= SELECTED_ACROSS_M
+        rng = math.hypot(rx, ry)
+        deg = math.degrees(math.asin(min(1.0, across / rng))) if rng > 1e-6 else 0.0
+        along = by_range = None
         if self.at_xy is not None:
             reach = math.hypot(self.at_xy[0] - self.cam_xy[0], self.at_xy[1] - self.cam_xy[1])
-            along = rx * self.a[0] + ry * self.a[1] - reach
+            along, by_range = rx * self.a[0] + ry * self.a[1] - reach, rng - reach
+        return {"across_m": across, "deg": deg, "along_m": along, "range_m": by_range}
+
+    def _narrow(self, off):
+        """The 75 mm rule: beside the line, and where the scene camera placed the lid, near it along it."""
+        return (
+            off is not None
+            and off["across_m"] <= SELECTED_ACROSS_M
+            and (off["along_m"] is None or abs(off["along_m"]) <= SELECTED_ALONG_M)
+        )
+
+    def _wide(self, off):
+        """The one-container rule (wide_deg): in the cone about the lens AND near the range the scene
+        camera placed the lid at. Where it placed none (the instance's box alone), the rule does not apply."""
+        return (
+            self.wide_deg > 0.0
+            and off is not None
+            and off["range_m"] is not None
+            and off["deg"] <= self.wide_deg
+            and abs(off["range_m"]) <= SELECTED_ALONG_M
+        )
+
+    def cameras_apart(self, xy):
+        """What the two cameras differ by on a find at (x, y) that is the selected container only by the
+        one-container rule (not within the 75 mm): {"across_mm", "about_lens_deg", "nearer_mm" (along the
+        scene camera's line, from where it placed the lid; None where it placed none; negative: farther)},
+        or None where the 75 mm rule ties it, or nothing does."""
+        off = self.off(xy)
+        if self._narrow(off) or not self._wide(off):
+            return None
+        return {
+            "across_mm": round(1000 * off["across_m"]),
+            "about_lens_deg": round(off["deg"], 1),
+            "nearer_mm": None if off["along_m"] is None else round(-1000 * off["along_m"]),
+        }
+
+    def judge(self, xy):
+        """(tied, words): is (x, y) in the direction the scene camera has the selection, and how
+        far off it lies, said (with the angle about the lens where only the one-container rule ties
+        it). What the words say is where it lies, never that it is taken: a rival may still refuse it
+        (tie_refusal)."""
+        off = self.off(xy)
+        if off is None:
+            return False, "behind the scene camera's view of it"
+        words = "%.0f mm to the side of the scene camera's line of sight to it" % (1000 * off["across_m"])
+        if off["along_m"] is not None:
             words += " and %.0f mm %s along it than %s" % (
-                1000 * abs(along),
-                "nearer" if along < 0 else "farther",
+                1000 * abs(off["along_m"]),
+                "nearer" if off["along_m"] < 0 else "farther",
                 self.by,
             )
-            tied = tied and abs(along) <= SELECTED_ALONG_M
-        return tied, words
+        if self._narrow(off):
+            return True, words
+        if self._wide(off):
+            return True, words + " (%.1f deg about its lens)" % off["deg"]
+        return False, words
 
     def rival(self, find, xy):
         """(x, y) of another lid-sized top the wrist's frames hold in the selection's direction — a
-        place that passes, or a top a view cut — at least half a lid from `xy`; or None."""
+        place that passes, or a top a view cut — at least half a lid from `xy` (the find); or None. In
+        the direction: within the 75 mm rule, whatever the find. Of a find the one-container rule alone
+        ties, also ANY top of the wide cone, within the arm's reach or not: two lid-sized tops there,
+        and nothing says which is the selected container."""
         tops = [q.xy for q in getattr(find, "places", ()) if getattr(q, "button", "") != "none"]
         tops += [p.xy for p in getattr(find, "patches", ()) if getattr(p, "why", "").endswith("cut off by the view")]
+        mine = self.off(xy)
+        wide_find = not self._narrow(mine) and self._wide(mine)
         for t in tops:
-            if math.hypot(t[0] - xy[0], t[1] - xy[1]) >= 0.5 * self.lid_m and self.judge(t)[0]:
+            if math.hypot(t[0] - xy[0], t[1] - xy[1]) < 0.5 * self.lid_m:
+                continue
+            off = self.off(t)
+            if self._narrow(off) or (wide_find and self._wide(off)):
                 return float(t[0]), float(t[1])
         return None
 
@@ -1663,7 +2324,9 @@ def selection_tie(locator, scene_fix, model, instance_id):
     instance's own box in the scene image (the segmenter's newest frame that holds it:
     SegFrame.mine), its two sides as lines of sight from the lens; None where neither says where the
     selected container is (it was in none of the frames, or TF or the intrinsics are missing):
-    nothing would tie what the wrist finds to it."""
+    nothing would tie what the wrist finds to it. Where the scene camera holds no other container of the
+    selected one's kind (locator.only_one), the tie has the wide cone too (SELECTED_WIDE_DEG), which
+    ties only where the tie is by a fix (its range): a tie by the instance's box is the 75 mm alone."""
     import numpy as np
 
     T = locator.base_to_color() if locator is not None else None
@@ -1672,6 +2335,9 @@ def selection_tie(locator, scene_fix, model, instance_id):
     T = np.asarray(T, float)
     cam = (float(T[0, 3]), float(T[1, 3]))
     lid_m = float(max(model.lid_dims[0], model.lid_dims[1]))
+    # the scene camera holds no other container of this kind: the wide cone (which ties only by a fix's range)
+    one = getattr(locator, "only_one", None)
+    wide = {"wide_deg": SELECTED_WIDE_DEG} if callable(one) and one() else {}
 
     def unit(dx, dy):
         n = math.hypot(dx, dy)
@@ -1683,7 +2349,7 @@ def selection_tie(locator, scene_fix, model, instance_id):
         if d is None:
             return None
         by = "where the scene camera placed it%s" % (" roughly" if getattr(scene_fix, "rough", False) else "")
-        return SelectionTie(str(instance_id), cam, d, d, at_xy=at, lid_m=lid_m, by=by)
+        return SelectionTie(str(instance_id), cam, d, d, at_xy=at, lid_m=lid_m, by=by, **wide)
     frame = getattr(getattr(locator, "seg", None), "latest", None)
     box = getattr(frame, "mine", None)
     g = getattr(locator, "grab", None)
@@ -1713,7 +2379,7 @@ def selection_tie(locator, scene_fix, model, instance_id):
     cut = frame_edges(box, wh) if wh[0] else ()
     wider = (lid_m if "left" in cut else 0.0, lid_m if "right" in cut else 0.0)
     return SelectionTie(
-        str(instance_id), cam, a, b, wider_m=wider, lid_m=lid_m, by="its box in the scene camera's image"
+        str(instance_id), cam, a, b, wider_m=wider, lid_m=lid_m, by="its box in the scene camera's image", **wide
     )
 
 
@@ -1725,6 +2391,19 @@ def selection_unseen(locator):
     record = locator.look_record() if locator is not None else None
     seg = (record or {}).get("segmenter")
     return seg is not None and seg.get("selected") == 0
+
+
+def selection_look(locator, scene_fix, model, selected, wrist_alone):
+    """Whether the wrist looks for the selected container `selected`, and by what its find is then taken:
+    (tie, alone). `tie`: the SelectionTie (selection_tie), or None where nothing the scene camera saw says
+    where the selected container is. `alone`: the selected id where there is no tie, the run has
+    --wrist-alone (`wrist_alone`), the scene camera has no fix and its last look held the selection in none
+    of its frames (selection_unseen); else None. Neither: the wrist is not turned for it. The run's own look
+    (wrist_look) and the line-up's watch before it (line_up_watch) both ask this, so the panel never asks
+    the user to open a container the run would then not look for."""
+    tie = selection_tie(locator, scene_fix, model, selected)
+    alone = tie is None and bool(wrist_alone) and scene_fix is None and selection_unseen(locator)
+    return tie, (selected if alone else None)
 
 
 def other_tops(find, xy, lid_m):
@@ -1739,7 +2418,51 @@ def other_tops(find, xy, lid_m):
     return out
 
 
-def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie=None, alone=None):
+def tie_refusal(tie, find, at):
+    """(why the wrist's find at `at` is not taken for the selected container `tie` ties, or None where it is
+    taken; how the tie judged it): it does not stand in the direction the scene camera has the selected
+    container, or a second lid-sized top of `find` stands in that direction too. wrist_first's rule, asked
+    by the line-up's watch as well, so the panel asks the user to open only what the run would take."""
+    tied, how = tie.judge(at[:2])
+    rival = tie.rival(find, at[:2]) if tied else None
+    if tied and rival is None:
+        asked = getattr(tie, "cameras_apart", None)
+        if callable(asked) and asked(at[:2]) is not None:
+            # taken by the one-container rule alone: said as that, here where it IS taken
+            how += (
+                "; the scene camera holds no other container of its kind, so the cameras disagree and the wrist's "
+                "is the selected one"
+            )
+        return None, how
+    why = "a container at [%.3f, %.3f], %s" % (at[0], at[1], how)
+    if rival is not None:
+        why += ", and another lid-sized top at [%.3f, %.3f] in the same direction" % rival
+    return why + ": not taken for the selected container %s" % tie.instance_id, how
+
+
+def alone_refusal(alone, find, at, model):
+    """Why the wrist's find at `at` is not taken for the selected container `alone` (--wrist-alone: in none
+    of the scene camera's detections, so nothing ties a find to it), or None where it is: a second lid-sized
+    top stands in the wrist's frames, and nothing says which of the two was selected. A top out of the
+    arm's reach is no second container: the arm could not open it, so it is not what was selected to be
+    opened, the rule the finder itself goes by (wrist_finder: "a place the arm cannot reach is no rival of
+    one it can"; both runs that opened the box on 2026-11-12 had a lid-sized top 1.08 m out in the wrist's
+    frame, which refused every find here). wrist_first's rule, asked by the line-up's watch as well."""
+    from box_opening.tasks import survey as sv
+
+    within = sv._within_reach(model)
+    others = other_tops(find, at[:2], float(max(model.lid_dims[0], model.lid_dims[1])))
+    others = [o for o in others if within((o[0], o[1], float(at[2])))]
+    if not others:
+        return None
+    return (
+        "a container at [%.3f, %.3f] and another lid-sized top at [%.3f, %.3f]: two containers, and the "
+        "selected one (%s) is in none of the scene camera's detections, so nothing says which it is"
+        % (at[0], at[1], *others[0], alone)
+    )
+
+
+def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie=None, alone=None, untied=None):
     """--wrist-first: the wrist turned where the arm rests (tasks/survey.run_survey, front) and
     the container its camera finds in front of the arm: the fix (a SceneFix, source "wrist"), its
     frames' points kept on ctx — or None where it finds none, the run going on with the scene
@@ -1752,7 +2475,16 @@ def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie
     top does; else it is not taken (None), and said.
     `alone` (the selected id, --wrist-alone: a selection the scene camera's detections do not hold,
     so nothing ties a find to it): what the wrist finds is taken only where it is the ONE container
-    its frames hold; a second lid-sized top anywhere in them, and it is not taken (None), and said."""
+    its frames hold; a second lid-sized top anywhere in them, and it is not taken (None), and said.
+    `untied` (the selected id, of a run the engine can guide, where nothing ties a find to it and
+    --wrist-alone is off): the wrist looks only to tell whether anything that could be the container
+    stands in front of the arm. What it finds is never taken (None), and said.
+    What the look saw where it took no container is left on ctx.wrist_seen (looked_kind; of a find
+    it would not take: guide.K_NOT_CHOSEN or K_SEVERAL), for main's word on what the find was
+    (no_container_kind). A find taken by the one-container rule alone (SELECTED_WIDE_DEG: the cameras
+    disagree on where the one container stands) is noted with how far, and that is left on
+    ctx.cameras_apart (SelectionTie.cameras_apart, with both cameras' places and the scene lens). How a
+    find that is taken was taken is left on ctx.wrist_taken_by (BY_*)."""
     from box_opening.tasks import survey as sv
 
     survey = sv.run_survey(
@@ -1772,15 +2504,46 @@ def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie
     if survey.preview:
         log.info("[press_demo] preview ends at the wrist look's pose: its frames, the aim and the press need --execute")
         sys.exit(0)
+    # lid-sized tops it saw that all stand out of the arm's reach: with --guide the chair is moved for them
+    ctx.wrist_taken_by = None  # how the find is taken, where it is (BY_*)
+    ctx.wrist_far = far_tops(survey.find, getattr(ctx, "model", None))
+    # ... and what it saw where it finds no container, or none it takes: a camera that delivered nothing,
+    # two that could be the container, or nothing that could (looked_kind)
+    ctx.wrist_seen = None if survey.fix is not None else looked_kind(survey)
+    if untied:
+        # it looked only to tell what stands in front of the arm. Anything that could be the container
+        # (a find, two the finder cannot choose between, a lid-sized top out of the arm's reach) is
+        # something nothing ties to the selection: the chair is not guided to it, near or far, for no
+        # place of the chair makes it the one selected
+        far = ctx.wrist_far
+        if survey.fix is not None or ctx.wrist_seen == guide.K_SEVERAL or far:
+            if survey.fix is not None:
+                seen = "a container at [%.3f, %.3f]" % tuple(survey.fix.top_xyz[:2])
+            elif far:
+                seen = "a lid-sized top at [%.2f, %.2f], out of the arm's reach" % tuple(far[0][:2])
+            else:
+                seen = "two places that could be a container"
+            why = (
+                "%s, and the selected container %s is in none of the scene camera's detections: nothing says "
+                "it is the one selected" % (seen, untied)
+            )
+            ctx.wrist_seen, ctx.wrist_far = guide.K_NOT_CHOSEN, None
+            log.info("[press_demo] WRIST LOOK: %s" % why)
+            runner.note("wrist_first", found=survey.fix is not None, tied=False, untied=True, why=why, scene=False)
+            if said is not None:
+                said.append(why)
+            return None
     if survey.fix is not None and tie is not None:
         at = survey.fix.top_xyz
-        tied, how = tie.judge(at[:2])
-        rival = tie.rival(survey.find, at[:2]) if tied else None
-        if not tied or rival is not None:
-            why = "a container at [%.3f, %.3f], %s" % (at[0], at[1], how)
-            if rival is not None:
-                why += ", and another lid-sized top at [%.3f, %.3f] in the same direction" % rival
-            why += ": not taken for the selected container %s" % tie.instance_id
+        why, how = tie_refusal(tie, survey.find, at)
+        if why is not None:
+            # (a second top in the selection's direction: two that could be it; else a lid in view that
+            # stands off the scene camera's line to the selected one: something in view nothing ties to it)
+            ctx.wrist_seen = guide.kind_of(why)
+            if ctx.wrist_seen == guide.K_NOT_CHOSEN:
+                # (a lid off the scene camera's line to the selected container is another thing, and the
+                # chosen one is not in the wrist's view: as line_up_watch's judge has it, 2026-11-20)
+                ctx.wrist_seen = guide.K_UNSEEN
             log.info("[press_demo] WRIST LOOK: %s" % why)
             runner.note("wrist_first", found=True, tied=False, why=why, scene=scene_fix is not None)
             if said is not None:
@@ -1789,15 +2552,26 @@ def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie
         log.info(
             "[press_demo] WRIST LOOK: the container it finds is the selected one (%s): %s" % (tie.instance_id, how)
         )
+        asked = getattr(tie, "cameras_apart", None)  # (a tie that does not measure it says nothing of it)
+        apart = asked(at[:2]) if callable(asked) else None
+        ctx.wrist_taken_by = BY_TIE if apart is None else BY_TIE_ONE
+        if apart is not None:
+            # taken by the one-container rule alone (SELECTED_WIDE_DEG): how far the two cameras put one
+            # container apart, kept for the record and for what goes by the scene camera's numbers after this
+            ctx.cameras_apart = dict(
+                apart,
+                wrist_xy=[round(float(v), 4) for v in at[:2]],
+                scene_xy=None if tie.at_xy is None else [round(float(v), 4) for v in tie.at_xy],
+                scene_lens_xy=[round(float(v), 4) for v in tie.cam_xy],
+            )
+            runner.note(
+                "wrist_first", found=True, tied=True, wide=True, scene=scene_fix is not None, **ctx.cameras_apart
+            )
     if survey.fix is not None and alone:
         at = survey.fix.top_xyz
-        others = other_tops(survey.find, at[:2], float(max(ctx.model.lid_dims[0], ctx.model.lid_dims[1])))
-        if others:
-            why = (
-                "a container at [%.3f, %.3f] and another lid-sized top at [%.3f, %.3f]: two containers, and the "
-                "selected one (%s) is in none of the scene camera's detections, so nothing says which it is"
-                % (at[0], at[1], *others[0], alone)
-            )
+        why = alone_refusal(alone, survey.find, at, ctx.model)
+        if why is not None:
+            ctx.wrist_seen = guide.K_SEVERAL
             log.info("[press_demo] WRIST LOOK: %s" % why)
             runner.note("wrist_first", found=True, alone=True, taken=False, why=why, scene=False)
             if said is not None:
@@ -1808,7 +2582,10 @@ def wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=None, tie
             "which is in none of the scene camera's detections (--wrist-alone)" % (at[0], at[1], alone)
         )
         runner.note("wrist_first", found=True, alone=True, taken=True, at=[round(float(v), 4) for v in at[:2]])
+        ctx.wrist_taken_by = BY_ALONE
     if survey.fix is not None:
+        if tie is None and not alone:
+            ctx.wrist_taken_by = BY_ONLY  # no selection: the finder's one find, tied to nothing
         ctx.survey_clouds = survey.clouds
         if scene_fix is not None:
             a, b = survey.fix.top_xyz, scene_fix.top_xyz
@@ -1851,7 +2628,9 @@ def wrist_look(node, ctx, cfg, runner, watcher, args, locator, scene_fix, said):
     finds none, or none tied, the run goes on with the scene camera's fix of the selected
     container, unless that fix is a rough one (a box its frame cut): that is no place to open a
     container on by itself, and the run ends NO BOX. Where nothing the scene camera saw says where
-    the selected container is, the wrist is not turned at all: it could not tell which container
+    the selected container is, a run by hand does not turn the wrist at all, and one the engine can
+    guide (--guide) turns it only to tell whether anything that could be the container stands in
+    front of the arm (wrist_first's `untied`: nothing it finds is taken): it could not tell which container
     it found.
 
     --wrist-alone (off unless a deployment sets it) is for a selection that is no detection of the
@@ -1860,15 +2639,35 @@ def wrist_look(node, ctx, cfg, runner, watcher, args, locator, scene_fix, said):
     only where it is the one container its frames hold (wrist_first's `alone`); two, and NO BOX. A
     selection the scene camera did hold is tied as above, with or without it."""
     selected = getattr(args, "instance_id", None) or None
-    tie, alone = None, None
+    tie, alone, untied = None, None, None
+    # (the selected id, its tie, alone, the scene locator asked): what a look later in this run is judged by
+    # too (reach_press._selection, which asks the locator again whether it still holds one container)
+    ctx.selection = None
+    ctx.cameras_apart = ctx.wrist_taken_by = None
+    ctx.scene_top_z = None  # the scene camera's top of a lid the wrist's find was taken for (main, look_again)
     if selected:
-        tie = selection_tie(locator, scene_fix, ctx.model, selected)
-        if tie is None and getattr(args, "wrist_alone", False) and scene_fix is None and selection_unseen(locator):
-            alone = selected
+        tie, alone = selection_look(locator, scene_fix, ctx.model, selected, getattr(args, "wrist_alone", False))
+        ctx.selection = (selected, tie, alone, locator)
+        if alone:
             log.info(
                 "[press_demo] WRIST LOOK: the selected container %s is in none of the scene camera's detections: the "
                 "wrist looks from its own views, and what it finds is taken only where it is the one container it "
                 "sees (--wrist-alone)" % selected
+            )
+        elif tie is None and getattr(args, "guide", False):
+            # A run the engine can guide. Nothing the wrist finds can be taken for this selection, and the
+            # run still has to know which of two things this is: a container that stands in no camera's
+            # view, which moving the chair cures and the engine guides for (owner 2026-11-19), or a
+            # container in front of the arm that nothing ties to the one selected, which no moving of the
+            # chair cures. The scene camera cannot say (the id "was in none of its frames" either way), so
+            # the wrist looks, as it looks for every other find, and takes nothing (wrist_first's `untied`).
+            # As first guided (e16c35c) this find went straight into "The arm cannot see the container.
+            # Move the chair in front of it" with a lid in every frame of the watch (review of 2026-11-19)
+            untied = selected
+            log.info(
+                "[press_demo] WRIST LOOK: the selected container %s is in none of the scene camera's detections: "
+                "the wrist looks only to tell whether anything that could be it stands in front of the arm (what "
+                "it finds is not taken)" % selected
             )
         elif tie is None:
             said.append(
@@ -1876,8 +2675,10 @@ def wrist_look(node, ctx, cfg, runner, watcher, args, locator, scene_fix, said):
                 "wrist cannot tell which container was selected" % selected
             )
             log.info("[press_demo] WRIST LOOK: %s" % said[-1])
-    if not selected or tie is not None or alone:
-        wrist_fix = wrist_first(node, ctx, cfg, runner, watcher, args, scene_fix, said=said, tie=tie, alone=alone)
+    if not selected or tie is not None or alone or untied:
+        wrist_fix = wrist_first(
+            node, ctx, cfg, runner, watcher, args, scene_fix, said=said, tie=tie, alone=alone, untied=untied
+        )
         if wrist_fix is not None:
             return wrist_fix, None, None
     if selected and scene_fix is not None and getattr(scene_fix, "rough", False):
@@ -1891,7 +2692,16 @@ def wrist_look(node, ctx, cfg, runner, watcher, args, locator, scene_fix, said):
     return scene_fix, locator, None
 
 
-def wrist_survey_or_exit(node, ctx, cfg, runner, watcher, args, locator, wrist_look=None, scene_said=None):
+def side_survey_has_a_turn(args):
+    """Whether the wrist's survey over the arm's side is tried where nothing else finds the container
+    (wrist_survey_or_exit): --wrist-survey, and no selection of the orchestrator's (the wrist cannot tell
+    which container was selected)."""
+    return bool(getattr(args, "wrist_survey", False)) and not getattr(args, "instance_id", None)
+
+
+def wrist_survey_or_exit(
+    node, ctx, cfg, runner, watcher, args, locator, wrist_look=None, scene_said=None, or_none=False, unseen=None
+):
     """The scene camera found no box (locator.last_why): the wrist survey's fix (tasks/survey) with
     --wrist-survey, its frames' points kept on ctx (survey_clouds); else the run's end — NO BOX and
     home (exit 2), as without the survey; a survey motion stopped part way: the arm holds (exit 1);
@@ -1899,7 +2709,16 @@ def wrist_survey_or_exit(node, ctx, cfg, runner, watcher, args, locator, wrist_l
     (--instance-id) does not survey: the selection is one of the scene camera's detections, and the
     wrist cannot tell which container it is (docs/interface.md). `wrist_look`: what the wrist
     look in front (--wrist-first) said where it found none too, said with the NO BOX; `scene_said`:
-    what to say of the scene camera where its own last word is not it (a rough fix not opened on)."""
+    what to say of the scene camera where its own last word is not it (a rough fix not opened on).
+    `or_none` (a guided run whose wrist saw a lid-sized top in front, out of the arm's reach): a survey
+    that finds no container is not the run's end; None is returned, the survey's word said, and the caller
+    has the chair guided to that top (main).
+    `unseen` (a list, of a run the engine can guide: --guide): where nothing that could be the container
+    is in any view (no_container_kind: guide.K_UNSEEN), that is not the run's end either (owner
+    2026-11-19): why is added to it, None is returned with no NO BOX and no home, and the caller has the
+    chair guided (main's NOT SEEN). What no moving of the chair cures (a camera that delivered nothing, a
+    container nothing ties to the selection, two that could be it) is the NO BOX it was, in the same
+    words, with what it was in its row (`what`) for the engine's own sentence."""
     from box_opening.tasks import survey as sv
 
     why = "scene camera: %s" % (scene_said or locator.last_why)
@@ -1932,8 +2751,22 @@ def wrist_survey_or_exit(node, ctx, cfg, runner, watcher, args, locator, wrist_l
             ctx.survey_clouds = survey.clouds
             return survey.fix
         why += "; wrist survey: %s" % survey.why
+        ctx.side_seen = looked_kind(survey)  # what the look over the arm's side saw (no_container_kind)
+        if or_none:
+            log.info(
+                "[press_demo] WRIST SURVEY: no container beside the arm either (%s): the chair is guided to the "
+                "lid-sized top the wrist saw in front" % survey.why
+            )
+            return None
+    what = {}
+    if unseen is not None:
+        kind = no_container_kind(ctx, args, locator, scene_said)
+        if kind == guide.K_UNSEEN:
+            unseen.append(why)
+            return None
+        what = {"what": kind}  # (a run by hand says none: its row is as it always was)
     # the look's seconds and the segmenter's verdict: what a NO BOX was
-    runner.note("reach_refused", why="NO BOX — %s" % why, **locator.look_record())
+    runner.note("reach_refused", why="NO BOX — %s" % why, **what, **locator.look_record())
     try_home(ctx, runner, args.execute, "NO BOX — %s" % why)
     sys.exit(2)
 
@@ -1950,6 +2783,114 @@ def adopt_scene_table(ctx, worlds, watcher, scene_fix):
     watcher.table_z = scene_fix.table_z_scene
     if ctx.mission_frames is not None:
         ctx.mission_frames.note(table_z=float(scene_fix.table_z_scene))
+
+
+# The two cameras' tables this far apart are said as a warning (the aim's own bound on the wrist's table
+# against the one it is given: table_offset_warning).
+TABLES_WARN_M = TABLE_OFFSET_WARN_M
+
+
+def say_tables(runner, scene_seen, fix, run_table_z=None, ctx=None):
+    """Which camera's table and lid height the run goes by, said where both read one (owner 2026-11-20:
+    the heights from the wrist camera where it has them). The run's heights are its fix's own, one
+    camera's throughout: the wrist's where its find was taken (`fix`, source "wrist": the lid's top
+    and the counter under it, read in one frame), the scene camera's where the wrist found none
+    (`scene_seen`, its own fix: also `fix` then, and nothing is said). The table and the lid over it
+    are never mixed, and the scene camera's table is never put under the wrist's lid: each camera reads
+    every height its own way, and what a run needs of them is the lid's top over the table it stands on,
+    which one camera's frame gives (reach_lid_off.setdown_table_z). One thing alone takes the scene
+    camera's lid top on a wrist find: the height the press STARTS from, the higher of the two cameras'
+    tops (reach_press: the wrist reads low, and a press that starts too low starts inside the lid).
+    The wrist's stand lower than the scene camera's
+    (flatbot since 2026-10-27: its table 18-22 mm under the scene's, button_aim's note; the press met
+    the lid 40-45 mm over the wrist's top on 2026-11-13 and 11-17; RAMMP 1.5 2026-11-20, the finder
+    on four runs' saved frames: its table 31-50 mm and its lid 39-58 mm under the scene camera's),
+    which every run on a wrist find has flown with: the press and the set-down go down by touch.
+    Which camera is right in height on a given chair only that touch says. `run_table_z`: the table the run
+    plans by (the watcher's), which is the fix's own unless the world file names one. Past
+    TABLES_WARN_M apart a WARNING, once a run (`ctx` remembers it; None: every time): on a robot whose
+    two mounts differ so, it is a standing fact of the mounts and not news of each look. Returns the
+    wrist's table less the scene camera's (m), or None where one of them read none."""
+    if scene_seen is None or fix is None or getattr(fix, "source", "") != "wrist":
+        return None
+    try:
+        wrist, scene = float(fix.table_z_scene), float(scene_seen.table_z_scene)
+        top, lid = float(fix.top_xyz[2]), float(fix.top_xyz[2]) - float(scene_seen.top_xyz[2])
+    except (AttributeError, TypeError, ValueError, IndexError):
+        return None  # (a fix that does not say: nothing to compare)
+    if not (math.isfinite(wrist) and math.isfinite(scene) and math.isfinite(lid)):
+        return None
+    off = wrist - scene
+    own = run_table_z is None or abs(float(run_table_z) - wrist) < 1e-6
+    log.info(
+        "[press_demo] HEIGHTS: the wrist camera, which found the box, reads the table at %.3f and the lid's top "
+        "at %.3f, %.0f mm over it; the scene camera read them at %.3f (%+.0f mm) and %.3f (%+.0f mm). %s"
+        % (
+            wrist,
+            top,
+            1000 * (top - wrist),
+            scene,
+            -1000 * off,
+            float(scene_seen.top_xyz[2]),
+            -1000 * lid,
+            "The run goes by the wrist's table and lid; only the press starts from the higher of the two tops, "
+            "and finds the lid by touch"
+            if own
+            else "The run's table is the world file's, %.3f" % float(run_table_z),
+        )
+    )
+    if abs(off) > TABLES_WARN_M + 1e-9 and not getattr(ctx, "heights_warned", False):
+        if ctx is not None:
+            ctx.heights_warned = True
+        log.info(
+            "[press_demo] WARNING: on this robot the two cameras read heights %.0f mm apart (the wrist's %s; "
+            "more than %.0f): a standing difference of their mounts, in height or tilt, not of this run. "
+            "Which is right only a touch says: the press and the set-down find the lid and the table by touch"
+            % (1000 * abs(off), "lower" if off < 0 else "higher", 1000 * TABLES_WARN_M)
+        )
+    if runner is not None and hasattr(runner, "note"):
+        runner.note(
+            "heights",
+            by="wrist" if own else "world",
+            table_z=round(wrist if own else float(run_table_z), 4),
+            lid_z=round(top, 4),
+            wrist_table_z=round(wrist, 4),
+            scene_table_z=round(scene, 4),
+            scene_lid_z=round(float(scene_seen.top_xyz[2]), 4),
+            table_off_mm=round(1000 * off, 1),
+            lid_off_mm=round(1000 * lid, 1),
+        )
+    return off
+
+
+def cameras_paired(ctx, args, locator, wrist_fix):
+    """(what establishes that the wrist's find `wrist_fix`, just taken, and the scene camera's fix are ONE
+    container, "") or ("", why nothing does): camera_check.corroborated, told what the run knows. With the
+    orchestrator's selection the wrist's find is taken only by its tie to the selected container as the
+    scene camera has it (wrist_look), and that is the pairing. Without one the wrist's find is taken
+    whatever the scene camera has (any box of the container's classes): the two are one container only
+    where the scene camera holds exactly one of the kind (its locator's only_one) and the wrist's frames
+    no other lid-sized top (the look's own finder's answer, ctx.wrist_find, which tasks/survey.run_survey
+    leaves: other_tops). As first written (2026-11-20) every wrist find of an unselected run was measured
+    against the scene camera's box: a lid 15 cm beside a healthy camera's box read as a mount 12 deg
+    off (the review of the same day)."""
+    if getattr(args, "instance_id", None):
+        return camera_check.corroborated(locator, None, tied=True)
+    find, others = getattr(ctx, "wrist_find", None), None
+    if find is not None:
+        try:
+            lid_m = float(max(ctx.model.lid_dims[0], ctx.model.lid_dims[1]))
+            others = other_tops(find, wrist_fix.top_xyz[:2], lid_m)
+        except Exception:  # noqa: BLE001 - a find that cannot be read is not "no other top"
+            others = None
+    return camera_check.corroborated(locator, others)
+
+
+def runner_stamp(runner):
+    """The run's own name, for what is kept of it beyond the run: its record's file name where it has
+    written a row, else the time now in the same form."""
+    path = getattr(runner, "_log_path", None)
+    return time.strftime("run-%Y%m%d-%H%M%S") if path is None else Path(str(path)).stem
 
 
 def keep_mission_frames(frames, exc):
@@ -2033,6 +2974,16 @@ def main():
         "and nothing moves before the go",
     )
     ap.add_argument(
+        "--guide",
+        action="store_true",
+        help="for the engine (node.Capability._follow): where no press plans from where the chair stands, the "
+        "wrist sees the container out of the arm's reach, or no camera that looked sees a container at all, the "
+        "run does not end. It brings the arm to rest, says "
+        '{"guide": ...} on stdout, watches as --line-up does while the engine tells the user how to move the '
+        'chair, and on {"go": true} on stdin looks for the box again and goes on; {"stop": true} (or the pipe '
+        "closed) and it turns the wrist back and ends with nothing pressed. Only with --execute",
+    )
+    ap.add_argument(
         "--wrist-first",
         action="store_true",
         help="the wrist camera finds the container: before anything else the wrist turns where the arm rests so "
@@ -2056,10 +3007,12 @@ def main():
         "over the arm's side (a chair parked side-on to a counter; tasks/survey); not with --instance-id",
     )
     args = ap.parse_args()
+    cli_common.say_rest_or_exit(args, "[press_demo]")  # first: which rest pose this run takes
     # the reach-out reads it (reach_press.run_reach_press): its depth press
     # is the run (owner 2026-10-28), whatever the command line said
     args.depth_press = True
     args.compliant = COMPLIANT_DEFAULT and not args.guarded
+    args.guide = bool(args.guide and args.execute)  # a preview moves nothing and is guided nowhere
     cfg_path = args.container or cli_common.default_container_yaml()
     bench = args.bench_world or cli_common.default_bench_yaml()
     model = ContainerModel.load(cfg_path)
@@ -2082,10 +3035,16 @@ def main():
             "[press_demo] not starting: /arm/robot_description not heard in 5 s (arm_state_publisher down?) — "
             "the arm kinematics for %s are unavailable (%s). Nothing moved." % (worlds.base_frame, why)
         )
+    cli_common.hand_or_exit(
+        "[press_demo]", worlds.wrist_camera_config, guarded=not args.compliant
+    )  # its hand, said first
     # the chair and its user, every plan-free line held out of them (runtime/body)
     body_model = cli_common.load_body_or_exit(args, "[press_demo]")
-    # the goals the body check lets through: the rest this run starts and ends at (flatbot's HOME
-    # stands inside the chair model's armrest today; every goal the run chooses is held to it)
+    # the robot's own rest pose, before anything reads HOME (runtime/rest: one inside the chair's padding
+    # or at a joint limit ends the run here)
+    cli_common.load_rest_or_exit(args, "[press_demo]")
+    # the goals the body check lets through: the rest this run starts and ends at (the built-in HOME
+    # stands inside some chair models' armrest; every goal the run chooses is held to it)
     set_rest_goals([list(HOME), rest_joints(cfg)])
     runner = Runner(client)
     cli_common.apply_speed_scale(runner, args)
@@ -2200,16 +3159,28 @@ def main():
         # guarded reach-out reads an at-rest reference at the rest pose and
         # checks gravity against it.
         start_tol = REST_TOL_RAD if (args.compliant and not args.wrist_detect) else AT_REST_RAD
-        wrist_turned = False
+        wrist_turned = wrist_held = False
+        # the engine's answers on stdin, heard for the whole run: its go or stop to the line-up before the
+        # run (--line-up), and to each one in the middle of it (--guide)
+        ear = LineUpEar() if (getattr(args, "line_up", False) or args.guide) else None
         if getattr(args, "line_up", False):
             # THE LINE-UP (--line-up; owner 2026-11-16): the user is told which way to drive until the
             # container is where the arm opens it, and nothing of the run starts but on their Open
-            went, wrist_turned = line_up_watch(node, ctx, cfg, runner, watcher, args, locator, start_tol)
+            # (a wrist turn of its own that stopped part way ends the run in there: EXIT_LINE_UP_HOLDS)
+            went, wrist_turned, wrist_held = line_up_watch(
+                node, ctx, cfg, runner, watcher, args, locator, start_tol, ear=ear
+            )
             if not went:
                 sys.exit(EXIT_NOT_LINED_UP)
-        # (a line-up that turned the wrist started from rest, and the run's own look goes on from its view)
-        if not wrist_turned and not home_first(ctx, runner, args.execute, rest_joints(cfg), tol=start_tol):
-            sys.exit(3)
+        # (a line-up that turned the wrist started from rest, or from rest but for its wrist, and the run's own
+        # look goes on from its view)
+        if not wrist_turned:
+            try:
+                homed = home_first(ctx, runner, args.execute, rest_joints(cfg), tol=start_tol)
+            except (StepOutStopped, HomeFirstHolds):
+                sys.exit(1)  # said by home_first (STOP ... the arm holds where it stands): it has moved
+            if not homed:
+                sys.exit(3)
         if args.wrist_detect:
             # the calibration observation parks at the look pose and stays
             # there: a sighting must not cut its motion short
@@ -2256,37 +3227,216 @@ def main():
         # owner 2026-11-04): never pressed on as it stands, it says only
         # where the wrist looks, and the wrist's aim from there places the
         # button (SceneFix.rough).
-        t_scene = time.monotonic()
-        scene_fix = locator.locate(SCENE_FIRST_LOCATE_S)
-        viz_hook("scene", locator, scene_fix)  # what it judged, drawn off this thread (perception/viz)
-        if ctx.mission_frames is not None:
-            ctx.mission_frames.scene(
-                scene_frame(locator.grab, locator.base_to_link()),
-                fix_xyz=None if scene_fix is None else scene_fix.top_xyz,
-                score=None if scene_fix is None else scene_fix.score,
-                why=locator.last_why if scene_fix is None else None,
-                source=None if scene_fix is None else getattr(scene_fix, "source", "segmenter"),
-                boxes=getattr(locator, "last_boxes", None),
+        # FIND THE BOX AND PRESS IT, and again from the find wherever no press plans from where the chair
+        # stands (--guide; owner 2026-11-17: "it should NOT just fail EVER"), or no camera sees the
+        # container at all (owner 2026-11-19): the engine has the user move the chair (guide_chair), and
+        # everything the cameras measured before the move is measured again
+        guided = 0  # line-ups in the middle of this run
+        while True:
+            t_scene = time.monotonic()
+            scene_fix = locator.locate(SCENE_LINED_UP_LOCATE_S if wrist_held else SCENE_FIRST_LOCATE_S)
+            viz_hook("scene", locator, scene_fix)  # what it judged, drawn off this thread (perception/viz)
+            # the scene camera's own fix, as its look returned it: what the wrist's find is measured against
+            # where it is taken for the same container (camera_check.adopt, below)
+            scene_seen = scene_fix
+            if ctx.mission_frames is not None:
+                # what is kept is the camera as its MOUNT has it and the scene camera's OWN fix, with the
+                # correction that was in force beside them under its own name: a refit from these frames
+                # (how the pairs of 2026-11-20 were read) must see the mount's whole error, not what a
+                # correction left of it
+                ctx.mission_frames.scene(
+                    scene_frame(locator.grab, camera_check.raw_mount(locator)),
+                    fix_xyz=None if scene_fix is None else camera_check.raw_xyz(locator, scene_fix.top_xyz),
+                    score=None if scene_fix is None else scene_fix.score,
+                    why=locator.last_why if scene_fix is None else None,
+                    source=None if scene_fix is None else getattr(scene_fix, "source", "segmenter"),
+                    boxes=getattr(locator, "last_boxes", None),
+                    check=camera_check.kept_row(locator, None if scene_fix is None else scene_fix.top_xyz),
+                )
+            if locator.moved_note and scene_fix is not None:
+                log.info("[press_demo] scene camera: %s" % locator.moved_note)  # e.g. the tag was not in view
+            # the scene camera that checks the box again after the press: none for the wrist's box,
+            # which it never saw (a box it found elsewhere would be taken for this one moved)
+            reach_locator = locator
+            wrist_said, scene_said = [], None
+            ctx.wrist_far = None  # (wrist_first says what it saw out of the arm's reach)
+            ctx.wrist_seen = ctx.side_seen = None  # (... and each wrist look, what it saw where it found none)
+            ctx.scene_top_z = ctx.no_way_in_at = None  # (... and what the round before left of its lid and its refusal)
+            ctx.press_low_top_z = None  # (... and of the lower camera's top its stroke reached down to: reach_press)
+            if getattr(args, "wrist_first", False):
+                # THE WRIST CAMERA FINDS THE BOX (--wrist-first; owner, 2026-11-11: "having the wrist
+                # cam just find the box ... the arm would just need to angle itself so it can see the
+                # scene"): facing a table, the arm presses in front of itself, where the scene camera
+                # sees no lid whole and puts what it sees 7-9 cm out (tasks/survey's front note). The
+                # scene camera's box is kept for where the wrist finds none. With the orchestrator's
+                # selection too (--instance-id, 2026-11-12): the wrist's box is taken where it is tied
+                # to the selected container as the scene camera has it (wrist_look, SelectionTie).
+                scene_fix, reach_locator, scene_said = wrist_look(
+                    node, ctx, cfg, runner, watcher, args, locator, scene_fix, wrist_said
+                )
+                if scene_seen is not None and getattr(scene_fix, "source", "") == "wrist":
+                    # BOTH CAMERAS HAVE A CONTAINER, and the run goes on with the wrist's. Where the two are
+                    # known to be ONE container (cameras_paired: the selection's tie, or one container in
+                    # each camera's view), how far apart they have it is measured and the scene camera's
+                    # numbers are turned by it for the rest of this run (perception/camera_check; RAMMP 1.5,
+                    # 2026-11-20: 155-215 mm apart, about 14 deg about the scene lens). Where they are not,
+                    # nothing is measured, and why is said. How the wrist's find was taken is
+                    # ctx.wrist_taken_by (BY_*: wrist_first's take); cameras_paired asks the same of the run
+                    paired, why_not = cameras_paired(ctx, args, locator, scene_fix)
+                    camera_check.adopt(
+                        ctx,
+                        locator,
+                        scene_seen,
+                        scene_fix,
+                        runner,
+                        by=runner_stamp(runner),
+                        paired=paired,
+                        why_not=why_not,
+                    )
+                    counter_after_adopt(ctx, runner)  # (nothing the old reading placed stands on unsaid)
+                    if not getattr(scene_seen, "rough", False):
+                        # ... and the scene camera's own top of that lid: the press starts from the higher
+                        # of the two cameras' (reach_press: the wrist's place and table, the higher top)
+                        ctx.scene_top_z = float(scene_seen.top_xyz[2])
+            far = (getattr(ctx, "wrist_far", None) or []) if args.guide else []
+            not_seen = [] if args.guide else None  # why no camera has it, where the run does not end on that
+            if scene_fix is None and (not far or side_survey_has_a_turn(args)):
+                # No camera has the container in front. With --wrist-survey the wrist looks over the arm's
+                # side BEFORE anything else is made of it, as it did before there was any guidance: the
+                # container may stand beside the chair, and a lid-sized top far off in front is then not
+                # it. As first written the guidance below came first, and with both flags on the side
+                # survey was never tried (review of 2026-11-17). By hand (no --guide), and where what the
+                # find was is nothing the chair's move cures, this is the run's end where the survey finds
+                # none (NO BOX); guided, its None comes back here
+                scene_fix = wrist_survey_or_exit(
+                    node,
+                    ctx,
+                    cfg,
+                    runner,
+                    watcher,
+                    args,
+                    locator,
+                    wrist_look="; ".join(wrist_said),
+                    scene_said=scene_said,
+                    or_none=bool(far),
+                    unseen=not_seen,
+                )
+                reach_locator = None
+            if scene_fix is None and far:
+                # THE WRIST SEES IT, OUT OF THE ARM'S REACH (--guide), and the side survey, where it has a
+                # turn, found no container either: no NO BOX and no end. The chair is moved for it, as for a
+                # box no press plans to (guide_chair, which first brings an arm the survey left over its
+                # side to rest), and the run looks again
+                why = "the wrist camera sees a lid-sized top at [%.2f, %.2f], out of the arm's reach%s" % (
+                    far[0][0],
+                    far[0][1],
+                    "" if not scene_said else " (scene camera: %s)" % scene_said,
+                )
+                log.info("[press_demo] OUT OF REACH: %s; nothing was pressed" % why)
+                runner.note("reach_refused", why=why, guided=True, what=GUIDE_FAR, **locator.look_record())
+                guided += 1
+                wrist_turned, wrist_held = guide_chair(
+                    node, ctx, cfg, runner, watcher, args, locator, start_tol, far[0], why, guided, ear, what=GUIDE_FAR
+                )
+                continue
+            if scene_fix is None:
+                # NOTHING THAT COULD BE THE CONTAINER IS IN ANY CAMERA'S VIEW (--guide; no_container_kind): no
+                # NO BOX and no end either (owner 2026-11-19, asked whether a box no camera sees at all
+                # should become guidance too, "move so the container is in front of the arm": yes). Until
+                # then such a run said NO BOX, went home and ended not_found. The chair is moved for it as
+                # for a box out of reach: the arm at rest with only its wrist turned to look, the person
+                # told that the arm cannot see the container until a camera does, and nothing moves toward
+                # a box but on their yes. No place is handed to the engine: none was measured
+                why = "no camera sees the container (%s)" % not_seen[-1]
+                log.info("[press_demo] NOT SEEN: %s; nothing was pressed" % why)
+                runner.note("reach_refused", why=why, guided=True, what=GUIDE_UNSEEN, **locator.look_record())
+                guided += 1
+                wrist_turned, wrist_held = guide_chair(
+                    node, ctx, cfg, runner, watcher, args, locator, start_tol, None, why, guided, ear, what=GUIDE_UNSEEN
+                )
+                continue
+            if not scene_by_tf and reach_locator is not None:
+                trusted, distrust = scene_trust(
+                    residuals_path_for(args.scene_calib), args.scene_calib or scene_calib_path()
+                )
+                if not trusted:
+                    log.info(
+                        "[press_demo] scene camera: %s — reaching out to its box anyway; the wrist's aim from the "
+                        "look pose decides" % distrust
+                    )
+            sp = scene_fix.pose
+            adopt_scene_table(ctx, worlds, watcher, scene_fix)
+            say_tables(runner, scene_seen, scene_fix, watcher.table_z, ctx=ctx)
+            surveyed = watcher.table_z
+            log.info(
+                "[press_demo] %s: box at [%.3f, %.3f] yaw %.1f deg from %d lid points%s "
+                "(%s; the %s reads the table at %.3f%s, surveyed %s; %.1f s to locate "
+                "[%s], %.1f s since start) — reaching out"
+                % (
+                    "SCENE" if reach_locator is not None else "WRIST SURVEY",
+                    sp.xyz[0],
+                    sp.xyz[1],
+                    math.degrees(sp.yaw),
+                    scene_fix.n_points,
+                    (
+                        " (%s from its lid's side in view — ROUGH: the wrist's aim from the look pose places it)"
+                        % scene_fix.partial
+                        if getattr(scene_fix, "rough", False)
+                        else " (%s, finished from its lid's arc in view)" % scene_fix.partial
+                    )
+                    if getattr(scene_fix, "partial", "")
+                    else "",
+                    scene_source_label(scene_fix),
+                    "scene" if reach_locator is not None else "wrist camera",
+                    scene_fix.table_z_scene,
+                    table_seen_over(scene_fix.table_extent),
+                    ("%.3f" % surveyed) if surveyed is not None else "n/a",
+                    time.monotonic() - t_scene,
+                    " ".join("%s %.2f" % (k[:-2], v) for k, v in locator.last_timing.items()),
+                    time.monotonic() - t_main,
+                )
             )
-        if locator.moved_note and scene_fix is not None:
-            log.info("[press_demo] scene camera: %s" % locator.moved_note)  # e.g. the tag was not in view
-        # the scene camera that checks the box again after the press: none for the wrist's box,
-        # which it never saw (a box it found elsewhere would be taken for this one moved)
-        reach_locator = locator
-        wrist_said, scene_said = [], None
-        if getattr(args, "wrist_first", False):
-            # THE WRIST CAMERA FINDS THE BOX (--wrist-first; owner, 2026-11-11: "having the wrist
-            # cam just find the box ... the arm would just need to angle itself so it can see the
-            # scene"): facing a table, the arm presses in front of itself, where the scene camera
-            # sees no lid whole and puts what it sees 7-9 cm out (tasks/survey's front note). The
-            # scene camera's box is kept for where the wrist finds none. With the orchestrator's
-            # selection too (--instance-id, 2026-11-12): the wrist's box is taken where it is tied
-            # to the selected container as the scene camera has it (wrist_look, SelectionTie).
-            scene_fix, reach_locator, scene_said = wrist_look(
-                node, ctx, cfg, runner, watcher, args, locator, scene_fix, wrist_said
+            runner.note(
+                "scene_fix",
+                origin_xyz=[round(float(v), 4) for v in sp.xyz],
+                yaw_deg=round(math.degrees(sp.yaw), 2),
+                top_xyz=[round(float(v), 4) for v in scene_fix.top_xyz],
+                n_points=scene_fix.n_points,
+                owl_score=round(scene_fix.score, 3),  # the detector's score (the run log's field name since 2026-09)
+                source=getattr(scene_fix, "source", "segmenter"),
+                n_sightings=int(getattr(scene_fix, "n_sightings", 1)),
+                rough=bool(getattr(scene_fix, "rough", False)),
+                # the box's height as this run measured it: the lid's top over the table it was read on (the model's
+                # dims.z only bounds it, scene_source.lid_band_off)
+                box_height_mm=None
+                if scene_fix.table_z_scene != scene_fix.table_z_scene
+                else round(1000.0 * (float(scene_fix.top_xyz[2]) - float(scene_fix.table_z_scene)), 1),
+                table_z_scene=None
+                if scene_fix.table_z_scene != scene_fix.table_z_scene
+                else round(scene_fix.table_z_scene, 4),
+                **locator.look_record(),  # timing, segmenter: the look's seconds and what the segmenter gave it
             )
-        if scene_fix is None:
-            scene_fix = wrist_survey_or_exit(
+            # EVERY box the scene camera fixes is pressed by the reach-out: the
+            # tilted look, the wrist's aim, the hand turned down onto the button,
+            # and — the full run — the lid off and set down (tasks/reach_press,
+            # tasks/reach_lid_off). Owner 2026-10-28: "make the arm always go to
+            # that 45 degree looking pose even if it's close enough to go
+            # straight up and down. completely scrap the home -> straight
+            # vertical if close enough mode".
+            from box_opening.tasks.reach_press import NO_WAY_IN, run_reach_press
+
+            ctx.cpose = scene_fix.pose  # the box every world and plan from here is built around
+            watcher.roi = None  # the scene bbox never applied to the wrist frame
+            code = run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, reach_locator)
+            if code != NO_WAY_IN:
+                sys.exit(code)
+            if not args.guide:  # (the reach-out answers NO_WAY_IN only to a guided run: a failure, as it was)
+                sys.exit(1)
+            # NO PRESS PLANS FROM WHERE THE CHAIR STANDS (reach_press.no_way_in, only with --guide): nothing
+            # was pressed, and the arm rests but for a wrist the look turned. The chair is moved, and the
+            # run goes round again from the find
+            guided += 1
+            wrist_turned, wrist_held = guide_chair(
                 node,
                 ctx,
                 cfg,
@@ -2294,82 +3444,14 @@ def main():
                 watcher,
                 args,
                 locator,
-                wrist_look="; ".join(wrist_said),
-                scene_said=scene_said,
+                start_tol,
+                # the place no press planned for: the find's, or the lid a look again found elsewhere
+                # (reach_press.no_way_in's `at`): the engine bars THAT place, and the chair is moved for it
+                getattr(ctx, "no_way_in_at", None) or scene_fix.top_xyz,
+                getattr(ctx, "no_way_in", "") or "no press plans from where the chair stands",
+                guided,
+                ear,
             )
-            reach_locator = None
-        if not scene_by_tf and reach_locator is not None:
-            trusted, distrust = scene_trust(
-                residuals_path_for(args.scene_calib), args.scene_calib or scene_calib_path()
-            )
-            if not trusted:
-                log.info(
-                    "[press_demo] scene camera: %s — reaching out to its box anyway; the wrist's aim from the "
-                    "look pose decides" % distrust
-                )
-        sp = scene_fix.pose
-        adopt_scene_table(ctx, worlds, watcher, scene_fix)
-        surveyed = watcher.table_z
-        log.info(
-            "[press_demo] %s: box at [%.3f, %.3f] yaw %.1f deg from %d lid points%s "
-            "(%s; the %s reads the table at %.3f%s, surveyed %s; %.1f s to locate "
-            "[%s], %.1f s since start) — reaching out"
-            % (
-                "SCENE" if reach_locator is not None else "WRIST SURVEY",
-                sp.xyz[0],
-                sp.xyz[1],
-                math.degrees(sp.yaw),
-                scene_fix.n_points,
-                (
-                    " (%s from its lid's side in view — ROUGH: the wrist's aim from the look pose places it)"
-                    % scene_fix.partial
-                    if getattr(scene_fix, "rough", False)
-                    else " (%s, finished from its lid's arc in view)" % scene_fix.partial
-                )
-                if getattr(scene_fix, "partial", "")
-                else "",
-                scene_source_label(scene_fix),
-                "scene" if reach_locator is not None else "wrist camera",
-                scene_fix.table_z_scene,
-                table_seen_over(scene_fix.table_extent),
-                ("%.3f" % surveyed) if surveyed is not None else "n/a",
-                time.monotonic() - t_scene,
-                " ".join("%s %.2f" % (k[:-2], v) for k, v in locator.last_timing.items()),
-                time.monotonic() - t_main,
-            )
-        )
-        runner.note(
-            "scene_fix",
-            origin_xyz=[round(float(v), 4) for v in sp.xyz],
-            yaw_deg=round(math.degrees(sp.yaw), 2),
-            top_xyz=[round(float(v), 4) for v in scene_fix.top_xyz],
-            n_points=scene_fix.n_points,
-            owl_score=round(scene_fix.score, 3),  # the detector's score (the run log's field name since 2026-09)
-            source=getattr(scene_fix, "source", "segmenter"),
-            n_sightings=int(getattr(scene_fix, "n_sightings", 1)),
-            rough=bool(getattr(scene_fix, "rough", False)),
-            # the box's height as this run measured it: the lid's top over the table it was read on (the model's
-            # dims.z only bounds it, scene_source.lid_band_off)
-            box_height_mm=None
-            if scene_fix.table_z_scene != scene_fix.table_z_scene
-            else round(1000.0 * (float(scene_fix.top_xyz[2]) - float(scene_fix.table_z_scene)), 1),
-            table_z_scene=None
-            if scene_fix.table_z_scene != scene_fix.table_z_scene
-            else round(scene_fix.table_z_scene, 4),
-            **locator.look_record(),  # timing, segmenter: the look's seconds and what the segmenter gave it
-        )
-        # EVERY box the scene camera fixes is pressed by the reach-out: the
-        # tilted look, the wrist's aim, the hand turned down onto the button,
-        # and — the full run — the lid off and set down (tasks/reach_press,
-        # tasks/reach_lid_off). Owner 2026-10-28: "make the arm always go to
-        # that 45 degree looking pose even if it's close enough to go
-        # straight up and down. completely scrap the home -> straight
-        # vertical if close enough mode".
-        from box_opening.tasks.reach_press import run_reach_press
-
-        ctx.cpose = scene_fix.pose  # the box every world and plan from here is built around
-        watcher.roi = None  # the scene bbox never applied to the wrist frame
-        sys.exit(run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, reach_locator))
     except KeyboardInterrupt:
         sys.exit(130)  # the abort path already reported what was confirmed
     except ArmHalted as e:

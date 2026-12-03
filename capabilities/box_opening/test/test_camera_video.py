@@ -105,6 +105,36 @@ def test_the_lid_s_spot_is_drawn_where_the_scene_camera_sees_that_place():
     assert not marks
 
 
+def test_the_lid_s_spot_drawn_after_a_followed_slide_is_where_it_was_drawn_before_it():
+    """The box slid 30 mm and the run followed it (follow_box): the scene camera's error at the box is what
+    it was before the slide, so the rim drawn for the same spot is the rim drawn before the follow — not
+    moved back by the slide, which the scene camera never saw."""
+    marks = {}
+    video = SimpleNamespace(overlay=lambda name, uv, text: marks.update({name: (np.asarray(uv), text)}))
+    T = np.eye(4)
+    T[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    T[:3, 3] = [0.5, 0.0, 1.0]
+    loc = SimpleNamespace(
+        base_to_color=lambda: T, grab=SimpleNamespace(k=np.array([[500.0, 0, 320], [0, 500, 240], [0, 0, 1]]))
+    )
+    ctx = SimpleNamespace(
+        lid_video=video,
+        scene_locator=loc,
+        model=SimpleNamespace(lid_dims=(0.10, 0.10, 0.03)),
+        cpose=ContainerPose(xyz=(0.70, 0.0, 0.0), yaw=0.0),
+        held_xy=None,
+        home_ahead=None,
+    )
+    fix = SimpleNamespace(pose=ContainerPose(xyz=(0.72, 0.0, 0.0), yaw=0.0))
+    drop = ContainerPose(xyz=(0.5, 0.0, 0.0), yaw=0.0)
+    rlo._video_spot(ctx, (None, None, fix, None), drop)
+    before = marks["scene"][0]
+    rlo.follow_box(ctx, (0.030, -0.010), (0.7, 0.0, 0.1), (0.7, 0.0, 0.1), "slid")
+    marks.clear()
+    rlo._video_spot(ctx, (None, None, fix, None), drop)
+    assert marks["scene"][0] == pytest.approx(before)
+
+
 def test_a_long_caption_shrinks_to_fit_the_picture_and_a_short_one_does_not(tmp_path):
     """Sweep startup_cpu-g-caption-fit: the one-motion captions needed 1 293
     and 1 296 px of the 1 280 and ran off the edge ('... 1.6 mm past the
@@ -160,3 +190,79 @@ def test_a_writer_that_fails_leaves_no_empty_video_beside_the_one_that_plays(tmp
     ok, jpg = cv2.imencode(".jpg", np.zeros((8, 8, 3), np.uint8))
     got = cvid._opencv([jpg.tobytes()] * 3, 10, tmp_path / "lid-video-x.mp4")
     assert got == tmp_path / "lid-video-x.avi" and sorted(p.name for p in tmp_path.iterdir()) == ["lid-video-x.avi"]
+
+
+def _pictures(n, grey=90):
+    """`n` pictures of the run's size (wrist and scene side by side under the caption), JPEG."""
+    ok, jpg = cv2.imencode(".jpg", np.full((cvid.CAPTION_H + cvid.PANEL_H, 2 * cvid.PANEL_W, 3), grey, np.uint8))
+    return [(i / 10.0, jpg.tobytes()) for i in range(n)]
+
+
+def test_at_the_runs_end_the_mp4_is_written_by_a_process_of_its_own_while_the_run_goes_on(tmp_path, monkeypatch):
+    """2026-11-30 17:56: the run wrote its video itself after its last motion and its STOP line (OpenCV's
+    writer, the image having no ffmpeg: 15.5 ms a picture, 540 of them), and nothing reached the engine
+    until it was done; 5.9 s in, the owner pressed Cancel. finish(apart=True) hands the pictures to a
+    process of its own (in a file beside the MP4) and returns where the MP4 will be: nothing is encoded
+    in the run's process. That process writes it as finish would, the last picture held, removes the
+    pictures' file and keeps the newest VIDEOS_KEPT."""
+    for i in range(cvid.VIDEOS_KEPT + 2):
+        (tmp_path / ("lid-video-20261029-0000%02d.mp4" % i)).write_bytes(b"old")
+
+    def here(*a, **k):
+        raise AssertionError("encoded in the run's own process")
+
+    monkeypatch.setattr(cvid, "_ffmpeg", here)
+    monkeypatch.setattr(cvid, "_opencv", here)
+    v = cvid.CameraVideo([("wrist", _cam(80, 480, 640)), ("scene", _cam(160, 720, 1280))], tmp_path)
+    v._t0, v._when = time.monotonic() - 3.0, "20261130-175551"
+    v.frames = _pictures(30)
+    t0 = time.monotonic()
+    path = v.finish("the end: exit 1", apart=True)
+    handed_s = time.monotonic() - t0
+    assert path == tmp_path / "lid-video-20261130-175551.mp4" and v.path == path and handed_s < 1.0
+    assert v.writer is not None and v.writer.wait(60) == 0  # (the test waits for it; the run does not)
+    cap = cv2.VideoCapture(str(path))
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == len(v.timeline()) and cap.read()[0]
+    assert not list(tmp_path.glob("*" + cvid.FRAMES_SUFFIX))  # the pictures' file removed once written
+    assert len(list(tmp_path.glob("lid-video-*"))) == cvid.VIDEOS_KEPT and path.exists()
+    assert v.finish("again", apart=True) == path  # once only
+
+
+def test_a_writer_that_cannot_be_started_raises_and_nothing_is_written_in_the_run(tmp_path, monkeypatch):
+    """No process to write the MP4: the run is told (_finish_video says so) and writes nothing itself,
+    the pictures' file gone with it."""
+    import subprocess
+
+    def refused(*a, **k):
+        raise OSError("no process for it")
+
+    monkeypatch.setattr(subprocess, "Popen", refused)
+    v = cvid.CameraVideo([("wrist", _cam(80, 480, 640))], tmp_path)
+    v._t0, v._when = time.monotonic() - 1.0, "20261130-175551"
+    v.frames = _pictures(5)
+    with pytest.raises(OSError):
+        v.finish("the end", apart=True)
+    assert v.writer is None and not list(tmp_path.iterdir())
+
+
+def test_the_writer_apart_reads_the_pictures_as_they_were_handed_and_stops_at_its_deadline(tmp_path, monkeypatch):
+    """The pictures' file gives back every JPEG in order; OpenCV's writer writes no picture past its
+    deadline but the first (the writer apart is bounded: ENCODE_TIMEOUT_S), the video ending there."""
+    import subprocess
+
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)) or "writer")
+    frames = [jpg for _t, jpg in _pictures(4)] + [b"\xff\xd8x"]
+    assert cvid.write_apart(frames, 10, tmp_path / "x.mp4", "x") == "writer"
+    ((cmd, kw),) = started
+    assert cmd[cmd.index("-m") + 1 :] == [
+        "box_opening.perception.camera_video",
+        str(tmp_path / "x.mp4.frames"),
+        str(tmp_path / "x.mp4"),
+        "10",
+        "x",
+    ]
+    assert kw["start_new_session"] and kw["stdout"] == subprocess.DEVNULL  # no Ctrl+C of the run's, no pipe of its
+    assert cvid.read_frames(tmp_path / "x.mp4.frames") == frames
+    got = cvid._opencv(frames[:4], 10, tmp_path / "lid-video-y.mp4", deadline=time.monotonic() - 1.0)
+    assert got == tmp_path / "lid-video-y.mp4" and int(cv2.VideoCapture(str(got)).get(cv2.CAP_PROP_FRAME_COUNT)) == 1

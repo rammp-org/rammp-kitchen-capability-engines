@@ -994,6 +994,31 @@ def test_flagged_gripper_leg_is_not_sent_under_a_guarded_motion(tmp_path):
     r.finish()
 
 
+def test_a_gripper_leg_sent_under_a_motion_is_forgotten_once_joined_and_never_stands_in_for_a_later_one(
+    tmp_path, monkeypatch
+):
+    """The runner tells an early-sent leg by its identity. Every leg here is
+    given the same one (as a later leg Python puts where a freed one stood
+    would be): the open that rode the retreat is skipped once, where it comes
+    up, and the close of a later run still goes out."""
+    import box_opening.runtime.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "id", lambda _obj: 7, raising=False)
+    c = _AsyncGripClient()
+    r = runner(c, tmp_path)
+    open_leg = leg("grip:open", kind=Kind.GRIPPER, cmd=0.0, chain=1, world="interaction_b")
+    open_leg.defer_join = open_leg.send_with_previous_motion = True
+    g = GuardSpec(touch_nm=7.0, trip="obstruction")
+    down = leg("grip:down", Q1, Q2, guard=g, world="interaction_b", chain=2)
+    r.run([leg("retreat", Q0, Q1, chain=1, world="interaction_b"), open_leg, down], execute=True)
+    assert c.events == ["execute", "send", "join", "execute"]  # the open sent once, joined once
+    assert not r._sent_early  # nothing remembered after the join
+    close = leg("grip:close", kind=Kind.GRIPPER, cmd=0.8, chain=3)
+    res = r.run([close], execute=True)
+    assert [(x.leg_name, x.ok) for x in res] == [("grip:close", True)]
+    assert c.events[4:] == ["send", "join"]  # the close went out
+
+
 class _StillGripClient(_AsyncGripClient):
     """_AsyncGripClient whose waits for a still arm are events too, each
     answering `settle` (s waited, timed out)."""
@@ -2110,6 +2135,37 @@ def test_a_settle_nothing_was_heard_after_claims_nothing(tmp_path, monkeypatch):
     assert note["gap_ms"] == 1500.0 and note["peak_qd"] is None and note["max_mm"] == 0.8
     assert note["end_mm"] is None
     assert [note["within_%gmm_s" % mm] for mm in (5, 2, 1)] == [None, None, None]
+
+
+def test_a_settle_with_no_joint_state_in_its_window_is_said_and_never_waited_for(tmp_path, monkeypatch, capsys):
+    """2026-11-30 17:56: the home arrived, and the run's settle note for it had no reading: nothing spins
+    the node after a run's last motion, so its /joint_states are not heard. It is noted as it is the
+    moment the run ends, said in a line of the run's own, and nothing waits for a reading to come."""
+    clock, c, r = _creep(monkeypatch, tmp_path, script=[(0.0, 0.8)])  # in at 0.8 mm, then nothing heard
+    r.run([leg("home", Q0, Q1)], execute=True)
+    clock.mono += 0.04  # the STOP line, the video handed over, the perception thread stopped
+    t0 = time.monotonic()  # (this module's time: the runner's is the hand-moved clock)
+    r.flush()
+    assert time.monotonic() - t0 < 0.5  # (the fake clock never moves by itself: nothing could wait on it)
+    (note,) = _settles(tmp_path)
+    assert note["cut"] == "run end" and note["window_s"] == pytest.approx(0.04) and note["samples"] == 0
+    assert (
+        "[runner] the settle after home is not measured: no joint state was heard in the 0.04 s after it arrived "
+        "(the run ended, and nothing spins the node after its last motion) — noted so, not waited for"
+        in capsys.readouterr().out
+    )
+
+
+def test_a_settle_window_with_no_reading_in_it_is_cut_at_the_run_end_whatever_came_after(tmp_path, monkeypatch):
+    """2026-11-30 17:56's home: its note came 5.9 s after it arrived, once the Ctrl+C's release had spun
+    the node and brought readings 4.4 s past its 1.5 s window, and none in it. That window was noted
+    whole (cut None): it was not heard at all, and says so, cut where the run ended."""
+    clock, c, r = _creep(monkeypatch, tmp_path, script=[(0.0, 0.8), (5.9, 0.6)])
+    r.run([leg("home", Q0, Q1)], execute=True)
+    clock.mono += 6.0
+    r.flush()
+    (note,) = _settles(tmp_path)
+    assert note["cut"] == "run end" and note["window_s"] == 1.5 and note["samples"] == 0
 
 
 def test_a_settle_heard_through_its_whole_window_is_whole_at_the_run_end(tmp_path, monkeypatch):

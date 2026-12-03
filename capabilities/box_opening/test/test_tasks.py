@@ -634,9 +634,14 @@ def test_a_stop_above_the_box_still_gets_home(ctx, tmp_path, capsys):
 
 def test_a_stop_with_no_box_located_holds_honestly(ctx, tmp_path, capsys):
     """... and when there is no located box to rise over, a refused home
-    still leaves the arm holding with an honest line, as before."""
+    still leaves the arm holding with an honest line, as before. The line
+    is a STOP of its own (final gate R2): after "NO BOX ... — returning
+    home" it is the run's last word, and the node reads the arm holding,
+    not a container to look for again, whether or not the refusal says
+    "FAIL"."""
     from conftest import runner as make_runner
 
+    from box_opening import node
     from box_opening.tasks import press_demo
 
     c = ctx
@@ -648,8 +653,12 @@ def test_a_stop_with_no_box_located_holds_honestly(ctx, tmp_path, capsys):
         trajectory = None
 
     c.client.plans = [Refused()]
-    assert press_demo.try_home(c, make_runner(c.client, tmp_path), True, "STOP: test") is False
-    assert "arm holds" in capsys.readouterr().out and c.client.executed == []
+    assert press_demo.try_home(c, make_runner(c.client, tmp_path), True, "NO BOX — test") is False
+    said = [ln for ln in capsys.readouterr().out.splitlines() if "[press_demo]" in ln]
+    assert "arm holds" in said[-1] and "FAIL" not in said[-1] and c.client.executed == []
+    assert "NO BOX — test — returning home" in said[0]
+    error = node.error_for("open_box", 2, said)
+    assert error.error_code == "arm_holds" and not error.recoverable and "home plan refused" in str(error)
 
 
 def test_a_home_that_was_refused_or_did_not_arrive_says_so(ctx, tmp_path):
@@ -1202,6 +1211,35 @@ def test_a_home_refused_once_and_planned_on_the_next_ask_flies(ctx, tmp_path, ca
     assert "home_arm --execute" not in capsys.readouterr().out
 
 
+def test_a_first_home_that_stops_part_way_ends_with_the_arm_holding_and_one_never_started_does_not(
+    ctx, tmp_path, capsys
+):
+    """Review of 2026-12-02: a first home that flew and stopped part way returned False, which main ends exit 3
+    (not_home, recoverable: a start refused with nothing moved), though the arm had moved. It ends as an arm
+    that holds: its STOP line, then HomeFirstHolds (main's exit 1, the node's arm_holds). A home the driver
+    rejected before it moved is still the start refused (False: exit 3)."""
+    from conftest import runner as make_runner
+
+    from box_opening import node
+    from box_opening.constants import HOME
+    from box_opening.tasks import press_demo
+
+    ctx.client.live = [v + 0.3 for v in HOME]
+    ctx.client.exec_script = [("failed", {"message": "driver fault", "progress": 0.4, "torque_peak": 0.0})]
+    with pytest.raises(press_demo.HomeFirstHolds):
+        press_demo.home_first(ctx, make_runner(ctx.client, tmp_path), True, list(HOME))
+    out = capsys.readouterr().out
+    last = [ln for ln in out.splitlines() if "STOP" in ln][-1]
+    assert "[press_demo] STOP: the move to the rest pose stopped part way (home: driver fault)" in last
+    assert "the arm holds where it stands" in last and "not starting" not in out
+    err = node.error_for("open_box", 1, out.splitlines())
+    assert err.error_code == "arm_holds" and err.recoverable is False
+    # rejected before it moved (no progress): nothing moved, and the start is refused as before
+    ctx.client.exec_script = [("failed", {"message": "goal rejected by the driver", "progress": 0.0})]
+    assert not press_demo.home_first(ctx, make_runner(ctx.client, tmp_path), True, list(HOME))
+    assert "stopped part way" not in capsys.readouterr().out and len(ctx.client.executed) == 2
+
+
 def test_detect_only_reports_the_scene_cameras_fixes_with_nothing_moving(monkeypatch, capsys):
     """--detect-only is the scene camera's answer, repeated: the wrist does
     not find the box (owner, 2026-10-22), and nothing is flown to ask."""
@@ -1323,6 +1361,78 @@ def test_the_staging_aim_builds_its_aimer_the_straight_down_way_when_no_reach_ou
     assert made[-1] == {"lid_z": 0.2, "prior_xy": (0.8, 0.0)}
     press_demo.aim_button_at_staging(None, w, 0.0, timeout_s=0, lid_z=0.2, prior_xy=(0.8, 0.0), min_hits=2)
     assert made[-1] == {"lid_z": 0.2, "prior_xy": (0.8, 0.0), "min_hits": 2}
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_an_aim_given_the_lid_top_its_own_view_measured_says_so_on_the_runs_table(monkeypatch, capsys, fixed):
+    """reach_press.lid_under_look's top: the aimer is told it is this view's own (lid_by_view) and is built
+    on the watcher's table as every aim is (nothing hands the aim another table: its offset, and the fix's z
+    raised by it, are the wrist against the run's table); the AIM line and the aim's row, fixed or missed,
+    say which top it was judged against. Unasked, nothing is said (the tests above)."""
+    from collections import Counter
+    from types import SimpleNamespace
+
+    from box_opening.perception import button_aim
+    from box_opening.tasks import press_demo
+
+    made = []
+
+    class Aimer:
+        last_why = "no circle"
+        frames, hits, hit_s, above_lid, pair_dt_ms, rejects = 2, 2, [0.1, 0.2], [0.001, 0.001], [], Counter()
+        last_sighting = SimpleNamespace(uv=(320.0, 200.0), r_px=20.0, diameter_m=0.044, oblique=True, disc_fill=0.8)
+
+        def __init__(self, grab, model, table_z, **kw):
+            made.append((table_z, kw))
+
+        def tick(self):
+            return fixed
+
+        def fix(self, measured=False):
+            return (0.575, -0.269, 0.378)
+
+        def fix_hits(self):
+            return [0, 1]
+
+        def button_above_lid_m(self):
+            return 0.001
+
+        def table_offset_m(self, raw=False):
+            return float("nan")
+
+        def status(self):
+            return "2 of 2 hits agree in 2 frames"
+
+        def judged_frame(self):
+            return None
+
+    monkeypatch.setattr(button_aim, "ButtonAimer", Aimer)
+    monkeypatch.setattr(press_demo, "_spin_detect", lambda node: None)
+    notes = []
+    runner = SimpleNamespace(note=lambda leg, **kw: notes.append((leg, kw)))
+    w = SimpleNamespace(
+        grab=SimpleNamespace(color=None, depth=None, k=None, color_stamp=None), model=None, table_z=0.252
+    )
+    press_demo.aim_button_at_staging(
+        None,
+        w,
+        0.0,
+        timeout_s=0.05,
+        runner=runner,
+        tag="reach-aim",
+        lid_z=0.3771,
+        prior_xy=(0.575, -0.269),
+        min_hits=2,
+        lid_by_view=True,
+    )
+    assert made == [(0.252, {"lid_z": 0.3771, "prior_xy": (0.575, -0.269), "min_hits": 2, "lid_by_view": True})]
+    ((leg, kw),) = notes
+    assert leg == ("reach-aim" if fixed else "aim_missed")
+    assert (kw["lid_by_view"], kw["lid_z"]) == (True, 0.3771) and "table_z" not in kw
+    said = "the lid judged against its top as the look's own frame measured it, 0.377"
+    assert (said in capsys.readouterr().out) == fixed
+    with pytest.raises(ValueError, match="lid_by_view without the lid_z"):
+        press_demo.aim_button_at_staging(None, w, 0.0, timeout_s=0, lid_by_view=True)
 
 
 def test_the_aim_judges_frames_back_to_back_and_waits_only_when_none_is_new(monkeypatch, capsys):

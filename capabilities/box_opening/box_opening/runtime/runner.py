@@ -186,6 +186,14 @@ SETTLE_WITHIN_MM = (5.0, 2.0, 1.0)
 # have no sign
 TRAVEL_FROM_RAD = 1e-3
 
+# why a settle window heard no joint state, by what cut it (Runner._note_settle's `cut`)
+_UNHEARD = {
+    "run end": "the run ended, and nothing spins the node after its last motion",
+    "next goal": "a goal went out first",
+    "next execution": "the next execution went out first",
+    None: "nothing spun the node in it",
+}
+
 # an arrival whose settle is still to be noted (Runner._keep_flight): its
 # execution's number and legs, when it arrived (time.monotonic(),
 # time.time()), the reading end_err_* measured, the end of what flew and
@@ -825,7 +833,10 @@ class Runner:
             # that depends on the fingers having arrived: another gripper
             # leg, or any guarded motion (the press descends with them
             # closed). Everything else — a plain transit, a replan — is
-            # exactly what we want it to overlap with.
+            # exactly what we want it to overlap with. A gripper leg sent
+            # under the motion before it is still the one pending: told apart
+            # before the join forgets it, and skipped once, here
+            sent_early = lead.kind is Kind.GRIPPER and id(lead) in self._sent_early
             if self._pending is not None and (lead.kind is Kind.GRIPPER or any(g.guard is not None for g in group)):
                 res = self._join_pending()
                 results.append(res)
@@ -834,8 +845,8 @@ class Runner:
                     return results
 
             if lead.kind is Kind.GRIPPER:
-                if id(lead) in self._sent_early:
-                    continue  # dispatched under the previous motion; pending
+                if sent_early:
+                    continue  # dispatched under the previous motion; joined just above
                 if lead.send_when_still:
                     self.wait_still(lead.name)  # what the fingers close on stops moving first
                     if lead.when_still is not None:
@@ -1088,6 +1099,8 @@ class Runner:
     def _join_pending(self):
         leg, handle, t0 = self._pending
         self._pending = None
+        # an id is kept only while its leg is pending, so no later leg at the same address is taken for it
+        self._sent_early.discard(id(leg))
         res = self._join_gripper(leg, handle, t0)
         self._log(res, leg)
         return res
@@ -1771,9 +1784,15 @@ class Runner:
                 (((s.stamp + off if s.stamp else s.t) - t0, s) for s in history(since=t0)), key=lambda r: r[0]
             )
             rows = [(0.0, pend.live, None)] + [(dt, s.q, s.qd) for dt, s in heard if 0.0 < dt <= until - t0]
+            unheard = len(rows) == 1  # no reading in the window: only the arrival's own
             if later and until == min(later):
                 cut = "next goal"
-            elif ending and (until < t0 + SETTLE_WINDOW_S or not any(dt >= until - t0 for dt, _s in heard)):
+            elif ending and (
+                # a window with no reading in it was not heard through, whatever came after it: 2026-11-30
+                # 17:56's home, noted 5.9 s late, had none in its 1.5 s and was called whole (cut None)
+                # for the readings its release's spin brought 4.4 s past it
+                unheard or until < t0 + SETTLE_WINDOW_S or not any(dt >= until - t0 for dt, _s in heard)
+            ):
                 cut = "run end"
             elif until < t0 + SETTLE_WINDOW_S:
                 cut = "next execution"
@@ -1786,6 +1805,13 @@ class Runner:
             except Exception:  # noqa: BLE001 - no chain: the joints alone
                 chain = None
             fields = settle_report(rows, pend.end, pend.signs, until - t0, chain)
+            if unheard:
+                # said, never waited for: the client hears /joint_states only while something spins its
+                # node (an execution, a wait), and nothing does after a run's last motion
+                log.info(
+                    "[runner] the settle after %s is not measured: no joint state was heard in the %.2f s after "
+                    "it arrived (%s) — noted so, not waited for" % (pend.legs[-1], until - t0, _UNHEARD[cut])
+                )
             self.note(
                 "settle",
                 seq=pend.seq,

@@ -10,11 +10,22 @@ picture is kept JPEG-encoded in memory. Nothing is written while the arm
 moves (detection_set.MissionFrames' rule): finish() writes the MP4 once the
 run has ended, with ffmpeg's H.264 where there is an ffmpeg, else OpenCV's.
 The sampling thread runs at nice 19 (the arm driver's real-time loop has
-CPU 11 to itself, isolcpus). BOX_OPENING_VIDEO=0 turns it off."""
+CPU 11 to itself, isolcpus). BOX_OPENING_VIDEO=0 turns it off.
+
+The engine's run (reach_lid_off._finish_video, _video_apart) has the MP4
+written by a process of its own (finish(apart=True), write_apart): the run
+hands it the pictures in one file and ends; a run by hand writes it itself,
+as before. 2026-11-30 17:56 the run wrote it itself
+after its last motion and its STOP line, with OpenCV's writer (the image has
+no ffmpeg; 15.5 ms a picture, 8.4 s for that run's 540), and nothing reached
+the engine until it was done: 5.9 s in, the owner pressed Cancel, and the
+goal ended cancelled instead of with the run's own end."""
 
 import os
 import shutil
+import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -30,9 +41,13 @@ VIDEO_MAX_S = 180.0
 JPEG_QUALITY = 80  # 80 kB a picture against 93 at 85, composed as fast; the MP4 re-encodes at crf 26
 VIDEOS_KEPT = 20  # newest videos kept of each tag; older ones are pruned (read when it prunes)
 STALE_S = 1.0  # a camera with no new frame for this long says so on its panel
-# ffmpeg took 1.6 s for a 25 s run, ~12 s at most for VIDEO_MAX_S: the run's process waits for
-# it before it exits, inside the engine's 100 s budget (node.RUN_BUDGET_S)
+# ffmpeg took 1.6 s for a 25 s run, ~12 s at most for VIDEO_MAX_S; OpenCV's writer 15.5 ms a
+# picture on the robot (the 2026-11-30 17:55 run's 540 in 8.4 s, ~28 s for VIDEO_MAX_S). Either is
+# cut here: the writer apart (main) ends within it, and nothing of the run waits for it
 ENCODE_TIMEOUT_S = 60.0
+# the pictures handed to the writer apart, beside the MP4 it writes from them: <mp4>FRAMES_SUFFIX,
+# each picture its length (4 bytes, big-endian) and its JPEG; the writer removes it once done
+FRAMES_SUFFIX = ".frames"
 
 
 def enabled(env=None):
@@ -100,7 +115,8 @@ class CameraVideo:
         self.max_frames = int(max_s * self.fps)
         self.caption = ""
         self.frames = []  # (seconds since start, JPEG bytes), in order
-        self.path = None  # the MP4 finish() wrote
+        self.path = None  # the MP4 finish() wrote (apart: the one its writer writes)
+        self.writer = None  # finish(apart=True)'s writer: the process writing the MP4 (a Popen)
         self._overlays = {}  # source name -> (polyline in its full frame's pixels, text)
         self._seen = {}  # source name -> (its newest stamp, when that stamp first came)
         self._stop = threading.Event()
@@ -197,11 +213,14 @@ class CameraVideo:
             out.append(self.frames[j][1])
         return out
 
-    def finish(self, caption=None, hold_s=1.0):
+    def finish(self, caption=None, hold_s=1.0, apart=False):
         """Stop and write the MP4: its path, or None with no picture taken or
         none written. `caption`: the last picture's, held `hold_s` (how the
         run ended). Once only. Run it once the arm no longer needs this
-        process."""
+        process. `apart`: written by a process of its own (write_apart, its
+        Popen self.writer) while this one goes on, the path returned where it
+        will be; where that process cannot be started this raises, and
+        nothing is written here (what the run's end must never wait for)."""
         if self._done:
             return self.path
         self._done = True
@@ -220,9 +239,80 @@ class CameraVideo:
             return None
         self.out_dir.mkdir(parents=True, exist_ok=True)
         path = self.out_dir / ("%s-%s.mp4" % (self.tag, self._when))
+        if apart:
+            self.writer = write_apart(frames, self.fps, path, self.tag)
+            self.path = path
+            return path
         self.path = _ffmpeg(frames, self.fps, path) or _opencv(frames, self.fps, path)
         _prune(self.out_dir, self.tag)
         return self.path
+
+
+def write_apart(frames, fps, path, tag):
+    """The JPEGs `frames` (timeline's) handed to a process of its own that
+    writes the MP4 at `path` from them as finish would (main), at nice 19,
+    in a session of its own (no Ctrl+C meant for the run reaches it), while
+    the caller goes on: they are put in <path>FRAMES_SUFFIX first (~80 kB a
+    picture: tens of ms for a run's), which that process removes once done,
+    and it keeps the newest VIDEOS_KEPT of `tag`. Its Popen. Where the file
+    cannot be written or the process not started, this raises and leaves
+    nothing behind."""
+    tmp = Path(str(path) + FRAMES_SUFFIX)
+    try:
+        with open(tmp, "wb") as f:
+            for jpg in frames:
+                f.write(struct.pack(">I", len(jpg)))
+                f.write(jpg)
+        nice = shutil.which("nice")
+        cmd = [sys.executable, "-m", __name__, str(tmp), str(path), "%g" % fps, str(tag)]
+        return subprocess.Popen(
+            ([nice, "-n", "19"] if nice else []) + cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except BaseException:
+        _unlink(tmp)
+        raise
+
+
+def read_frames(path):
+    """The JPEGs write_apart put in the file `path`, in order."""
+    data = Path(path).read_bytes()
+    out, i = [], 0
+    while i + 4 <= len(data):
+        (n,) = struct.unpack_from(">I", data, i)
+        out.append(data[i + 4 : i + 4 + n])
+        i += 4 + n
+    return out
+
+
+def main(argv=None):
+    """write_apart's process, `python3 -m box_opening.perception.camera_video
+    <frames file> <mp4> <fps> <tag>`: the MP4 written from the frames file as
+    finish writes it (ffmpeg's, else OpenCV's), within ENCODE_TIMEOUT_S; the
+    newest VIDEOS_KEPT of `tag` kept; the frames file removed whatever
+    happens. Exit 0 with a video written, 1 without."""
+    tmp, path, fps, tag = (sys.argv[1:] if argv is None else argv)[:4]
+    tmp, path = Path(tmp), Path(path)
+    written = None
+    try:
+        frames = read_frames(tmp)
+        if frames:
+            deadline = time.monotonic() + ENCODE_TIMEOUT_S
+            written = _ffmpeg(frames, float(fps), path) or _opencv(frames, float(fps), path, deadline=deadline)
+    finally:
+        _unlink(tmp)
+        _prune(path.parent, tag)
+    return 0 if written is not None else 1
+
+
+def _unlink(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
 
 
 def _ffmpeg(frames, fps, path):
@@ -269,9 +359,11 @@ def _ffmpeg(frames, fps, path):
     return path if r.returncode == 0 and path.exists() and path.stat().st_size > 0 else None
 
 
-def _opencv(frames, fps, path):
+def _opencv(frames, fps, path, deadline=None):
     """The JPEGs `frames` by OpenCV: an MP4 (mp4v) at `path`, else a motion
-    JPEG .avi beside it. The file's path, or None."""
+    JPEG .avi beside it. The file's path, or None. `deadline` (a
+    time.monotonic()): no picture after the first is written past it, the
+    video ending there (the writer apart's bound, main)."""
     import cv2
 
     first = cv2.imdecode(np.frombuffer(frames[0], np.uint8), cv2.IMREAD_COLOR)
@@ -279,7 +371,9 @@ def _opencv(frames, fps, path):
     for p, code in ((path, "mp4v"), (path.with_suffix(".avi"), "MJPG")):
         w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*code), fps, size)
         if w.isOpened():
-            for f in frames:
+            for i, f in enumerate(frames):
+                if i and deadline is not None and time.monotonic() > deadline:
+                    break
                 w.write(cv2.imdecode(np.frombuffer(f, np.uint8), cv2.IMREAD_COLOR))
             w.release()
             if p.exists() and p.stat().st_size > 0:
@@ -304,3 +398,7 @@ def _prune(out_dir, tag, kept=None):
             f.unlink()
     except OSError:
         pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

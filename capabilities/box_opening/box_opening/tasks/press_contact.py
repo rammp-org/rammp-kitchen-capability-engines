@@ -92,7 +92,9 @@ CONTACT_SLOW_RISE_M = 0.005
 CONTACT_ONSET_M = 0.001
 HISTORY_S = 3.0  # how far back the onset is looked for
 # The stroke ends as far past the contact as it was planned past the top
-# (PressContact.past_m), never deeper than planned. False: watched only, nothing cut
+# (PressContact.past_m), never deeper than planned. False: watched only, nothing cut — the press's, and
+# the grip's and the set-down's touch cuts too (PressContact.cut). Not the way back to the press as flown:
+# that is depth_press.PRESS_BY_FORCE = False alone
 PRESS_FROM_CONTACT = True
 # a cut shallower than this leaves the planned end: not worth a cancel
 CUT_MIN_M = 0.001
@@ -211,13 +213,18 @@ class PressContact:
     fraction, the joints) and the trajectory it sent (sent_traj), each kept
     sample once (feed). held_ref is the reference the driver holds where it
     cut: what the hold's spring pulls toward (depth_press.compliant_hold).
-    record() is what the run record keeps of it. With `final` it watches
+    record() is what the run record keeps of it, with how far the reference
+    already stood below `arm_z` when it was first polled (_first_poll). With `final` it watches
     only the execution's last stretch below `arm_z` (_Traj.frac_final_below):
     the set-down's, which flies in one execution from a lift off a box that
     may stand lower (reach_lid_off.watch_setdown). `rise_m`, `window_s` and
     `rise_samples` set its fast rule (None: CONTACT_RISE_M, CONTACT_WINDOW_S,
     CONTACT_SAMPLES, read as it judges). A change of the driver's applied
-    speed scale while it watches re-settles it (_scale, SCALE_*)."""
+    speed scale while it watches re-settles it (_scale, SCALE_*). Its
+    `ceiling` (depth_press.StrokeForce, which watch_press sets with the push
+    on; None: none) reads the force on what the pads press at each sample
+    it judges, and stops the stroke where that reads its stop
+    (_at_ceiling)."""
 
     def __init__(
         self,
@@ -254,6 +261,9 @@ class PressContact:
         self.window_s = None if window_s is None else float(window_s)
         self.rise_samples = None if rise_samples is None else int(rise_samples)
         self.shadow = None  # a watch judging beside this one, on its samples (watch_beside)
+        # what the button carries, read at each sample judged (depth_press.StrokeForce; None: not read): the
+        # stroke stops where it reads its ceiling (_at_ceiling)
+        self.ceiling = None
         self.traj = None
         self._sent = None  # the info whose trajectory self.traj is
         self._reset()
@@ -289,6 +299,9 @@ class PressContact:
         self.late_at = None  # (t, the pads measured) where nothing met was judged late
         self.verdict = None  # "early" | "late" | "failed": the press refused, stopped where it was judged
         self.failed = None  # what the watcher raised, where it failed
+        # how far the reference already stood below arm_z when this execution's watch was first polled
+        # (_first_poll): 0 polled in time, None never polled
+        self.first_polled_below_m = None
 
     # -- the samples ------------------------------------------------------------------
     def feed(self, t, frac, q):
@@ -302,7 +315,8 @@ class PressContact:
             return  # before the stretch it watches (final): nothing to judge
         if self.armed_t is None and self.traj.z_at(frac) > self.arm_z + 0.005:
             return  # well above the slow leg: nothing to judge, no kinematics spent
-        z_ref = pads_z(self.chain, self.traj.at(frac))
+        q_ref = self.traj.at(frac)
+        z_ref = pads_z(self.chain, q_ref)
         if self.armed_t is None and z_ref > self.arm_z:
             return
         if prev is not None:
@@ -322,6 +336,10 @@ class PressContact:
                 self.shadow._judge(t, frac, z_ref, z_meas)
             except Exception as e:  # noqa: BLE001 -- the shadow's own failure: in its record, nothing more
                 self.shadow.failed = "%s: %s" % (type(e).__name__, e)
+        if self.ceiling is not None and self.verdict is None and (self.f_stop is None or frac < self.f_stop):
+            over = self.ceiling(t, q, q_ref, z_meas)
+            if over is not None:
+                self._at_ceiling(t, frac, z_meas)
 
     def _arm(self, t, z_ref):
         """A sample with the reference's pads at `z_ref`, at or below where it arms: watched from
@@ -441,6 +459,22 @@ class PressContact:
             if self.cut:
                 self.f_stop = self.traj.frac_reaching(stop_z, frac)
 
+    def _at_ceiling(self, t, frac, z_meas):
+        """What the button carries read the ceiling at `t` (`frac` of the trajectory; the pads at
+        `z_meas`): the stroke stops here, at the next poll, whatever the rules made of it so far. Where
+        they had not yet seen the pads meet anything, the contact is the onset of the rise the gap shows
+        (_met, "force"): over its least since the slow leg's start settled (the slow rule's), else over
+        the least of the last window (the fast one's). Judged against the band as any contact is: met
+        well off the cameras' top, the press is refused there."""
+        if self.contact is None:
+            least = self._slow_least if self._slow_least is not None else min(self._win, key=lambda s: s[1])
+            self._met(t, frac, least, "force")
+        if self.verdict is not None:
+            return  # refused, stopped where it was judged
+        if self.stop_z is None:  # (a contact at or below the planned end, which the rules would not cut)
+            self.stop_z = (self.contact[1] if self.contact is not None else z_meas) - self.past_m
+        self.f_stop = frac if self.f_stop is None else min(self.f_stop, frac)
+
     def _feed_new(self):
         info = getattr(self.client, "last_execution", None)
         if not isinstance(info, dict) or info.get("sent_traj") is None:
@@ -453,7 +487,11 @@ class PressContact:
             if self.shadow is not None:  # the shadow afresh too, on the same trajectory
                 self.shadow._reset()
                 self.shadow._sent, self.shadow.traj, self.shadow.arm_frac = info, self.traj, self.arm_frac
+            if self.ceiling is not None:
+                self.ceiling.reset()
         kept = info.get("feedback_q")
+        if self.first_polled_below_m is None:
+            self._first_poll(kept[-1][1] if kept else None)
         if not kept or (self._last_t is not None and kept[-1][0] <= self._last_t):
             return  # polled at every spin (~1 kHz); a sample is kept every 10th feedback
         new = []
@@ -464,6 +502,23 @@ class PressContact:
         for s in reversed(new):
             self._last_t = s[0]
             self.feed(float(s[0]), float(s[1]), s[2])
+
+    def _first_poll(self, frac):
+        """The watch first polled for this execution, the newest feedback kept at `frac` of the
+        trajectory's time (None: none kept yet): how far the reference already stood below arm_z
+        there (first_polled_below_m; 0 above it, or before the stretch it watches). The client polls
+        a stop_when only once what its execution hosts has run (client.execute's while_running):
+        for that long the watch judged nothing, and its samples are judged now, too late to stop
+        anything sooner. A measurement for the run record: no rule reads it."""
+        below = 0.0
+        if frac is not None and self.arm_frac is not None and frac >= self.arm_frac:
+            below = max(0.0, self.arm_z - self.traj.z_at(frac))
+        self.first_polled_below_m = below
+        if below > 0.0:
+            log.info(
+                "[press_demo] the contact watch was first polled with its reference %.1f mm below where it arms: "
+                "it saw nothing of that stretch while it flew" % (1000 * below)
+            )
 
     def __call__(self, progress):
         """stop_when: True once the reference stands where the stroke ends
@@ -553,6 +608,10 @@ class PressContact:
         refused = self.refusal()
         out = {
             "watched": self.armed_t is not None,
+            # how far below where it arms the reference already stood when it was first polled (0: in time)
+            "first_polled_below_arm_mm": None
+            if self.first_polled_below_m is None
+            else round(1000 * self.first_polled_below_m, 1),
             "cut_on": self.cut,
             "samples": self.samples,
             "feedback_gap_max_ms": None if self.gap_max_s is None else round(1000 * self.gap_max_s, 1),
@@ -577,6 +636,8 @@ class PressContact:
             out["failed"] = self.failed
         if self.shadow is not None:
             out["shadow"] = self._shadow_record()
+        if self.ceiling is not None:  # the force read on the stroke, and whether it stopped it
+            out["ceiling"] = self.ceiling.record()
         if self.contact is None:
             out["met"] = False
             return out

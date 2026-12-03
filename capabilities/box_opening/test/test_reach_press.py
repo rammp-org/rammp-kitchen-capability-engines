@@ -634,6 +634,7 @@ class _Rec:
         self.primes = []  # each locator.prime(): how many events came before it
         self.reads = 0  # at-rest reads (client.settled_efforts)
         self.runs = []  # per runner.run: (its legs' names, the gains each execution it took was sent)
+        self.aims = []  # each aim: (its tag, lid_z, prior_xy, the rest of what it was asked with)
 
 
 def _flow(
@@ -727,10 +728,11 @@ def _flow(
         assert runner.start_gripper("press:close", GRIPPER_CMD_CLOSED, True)
     aims = [first, after]
 
-    def aim(node, watcher, yaw, lid_z, prior_xy, runner_, tag):
+    def aim(node, watcher, yaw, lid_z, prior_xy, runner_, tag, **kw):
         # each aim: (press point, knob mm[, the press point as the wrist
         # measured it, before the raise — by default the same])
         rec.events.append("aim:" + tag)
+        rec.aims.append((tag, lid_z, tuple(prior_xy), kw))
         got = aims.pop(0)
         if got is None:
             return None, "no circle", None, None
@@ -995,6 +997,30 @@ def test_the_open_shut_call_before_the_press_looks_once_more_between_flush_and_u
     assert (note["looks"], note["reads_mm"], note["call"], note["pressed"]) == (looks, want, call, call == "shut")
 
 
+def test_the_recheck_between_flush_and_up_goes_by_the_heights_the_first_aim_went_by(monkeypatch, tmp_path):
+    """The look's aim judged against the lid top the look's own frame measured (lid_under_look): a knob read
+    in between is aimed at once more against the same top, never the find's that the first aim was spared."""
+    from conftest import FakeClient
+
+    from box_opening.runtime.runner import Runner
+
+    first = (((0.66, -0.57, 0.40), 0.0), "2 of 2 hits", 4.4, (0.66, -0.57, 0.39))
+    asked = []
+
+    def aim(node, watcher, yaw, lid_z, prior_xy, runner_, tag, **kw):
+        asked.append((tag, lid_z, prior_xy, kw))
+        return (((0.66, -0.57, 0.40), 0.0), "2 of 2 hits", 1.0, (0.66, -0.57, 0.39))
+
+    monkeypatch.setattr(reach_press, "_aim", aim)
+    runner = Runner(FakeClient(), log_dir=tmp_path)
+    _got, said, _reads = reach_press.judge_knob(None, None, 0.0, (0.66, -0.57, 0.401), runner, first, 0.377)
+    assert said == "shut"
+    assert asked == [("reach-recheck", 0.377, (0.66, -0.57), {"lid_by_view": True})]
+    asked.clear()
+    reach_press.judge_knob(None, None, 0.0, (0.66, -0.57, 0.401), runner, first)  # no lid by that frame
+    assert asked == [("reach-recheck", 0.401, (0.66, -0.57), {})]
+
+
 def _reach_world_button(ctx):
     from box_opening.models.container import from_container
 
@@ -1097,6 +1123,45 @@ def test_a_home_refused_for_a_joint_on_its_limit_steps_off_it_first(ctx, tmp_pat
     end = ctx.client.joint_starts[0]
     assert hi - end[5] == pytest.approx(CLEAR_MARGIN_FIRST_RAD, abs=1e-6)
     assert len(ctx.client.executed) == 2 and ctx.client.live == pytest.approx(rest)
+
+
+@pytest.mark.parametrize("backed_off", [False, True], ids=["refused at once", "refused after the back-off"])
+def test_a_home_the_planner_refuses_is_the_runs_last_stop_and_says_the_arm_holds(
+    ctx, monkeypatch, tmp_path, capsys, backed_off
+):
+    """Final gate F4: a STOP whose own class is recoverable (here the press moved the box: box_moved) sends
+    the arm home, and the planner refuses home, at once or after the back-off: the arm stands out where
+    the STOP left it. The refusal is a STOP of its own, the run's last word, so the node reports the arm
+    holding (arm_holds, not recoverable), never the earlier stop's class, and the flight view does not say
+    the arm is home."""
+    from conftest import runner as make_runner
+
+    from box_opening import node
+    from box_opening.flight_view import FlightView
+
+    ctx.press_cfg = cfg = load_press_demo(PINK)
+    refusal = "MotionGenStatus.INVALID_START_STATE_JOINT_LIMITS" if backed_off else "MotionGenStatus.IK_FAIL"
+
+    def refused(ctx_, cfg_):
+        raise RuntimeError("planning failed for home: %s" % refusal)
+
+    monkeypatch.setattr(reach_press, "_home_legs", refused)
+    monkeypatch.setattr(reach_press, "_back_off", lambda *a, **k: True)
+    stop = "STOP: the press MOVED the box 20 mm from where it was seen"
+    assert reach_press._go_home(ctx, cfg, make_runner(ctx.client, tmp_path), stop) is False
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1].startswith("[press_demo] STOP: home plan refused (") and "the arm holds" in lines[-1]
+    sent_home = [ln for ln in lines if ln.endswith("— returning home")]
+    assert node.error_for("open_box", 1, sent_home).error_code == "box_moved"  # that stop alone: recoverable
+    error = node.error_for("open_box", 1, lines)
+    assert error.error_code == "arm_holds" and not error.recoverable
+    out = []
+    view = FlightView(write=out.append, clock=lambda: 0.0)
+    view.start()
+    for line in lines:
+        view.feed(line)
+    view.finish(1)
+    assert out[-1].rstrip().endswith("arm: holding where it stopped") and not any("arm: home" in ln for ln in out)
 
 
 @pytest.mark.parametrize("off, flown", [(0.0, True), (0.039, True), (0.041, False)])
@@ -2103,8 +2168,10 @@ def test_on_flatbot_1623s_scene_button_is_proven_turning_short_after_the_slide(c
     assert plan.stroke.q0 == pytest.approx([float(v) for v in plan.down.pts[-1]])
     assert [name for name, _pts, _speed in plan.stroke.legs] == ["depth:approach", "depth:press"]
     assert plan.stroke.k == pytest.approx(1270.0, abs=20.0) and plan.stroke.end_z < SCENE_1623[2] - cfg.button_travel_m
-    assert plan.stroke.over == pytest.approx(dp.COMPLIANT_OVERSHOOT_M[0], abs=0.0005)
-    assert plan.stroke.bent and plan.stroke.bend_m == pytest.approx(0.006, abs=0.001)
+    # the springs' reference 10 N / k past the bottom (the ceiling, under the 15 mm floor), bent ~3 mm aside
+    assert plan.stroke.k * plan.stroke.over == pytest.approx(dp.COMPLIANT_PRESS_MAX_N, abs=0.1)
+    assert plan.stroke.over < dp.COMPLIANT_OVERSHOOT_M[0]
+    assert plan.stroke.bent and 0.0 < plan.stroke.bend_m < 0.006
     plan, why = reach_press.plan_reach(ctx, cfg, AIMED_1519, home, depth=True)
     assert why is None and plan.tilt_deg == 30 and plan.down.walked and plan.down.short_deg == 0.0
     # a box the guarded leans reached only 30 mm off (r 0.766 m, az -15 deg) is reached as it stands
@@ -2981,3 +3048,551 @@ def test_the_way_ins_executions_are_one_or_the_free_air_and_the_stroke():
     assert reach_press.way_in_parts(two) == [two[:1], two[1:]]
     wrong = [line("reach:slide-in", Q0, mid, False), line("depth:press", mid, Q1, True)]  # the stroke in position
     assert reach_press.way_in_parts(wrong) is None
+
+
+# --- the look again's own find: the wrist's finder on a frame from the look pose (2026-11-20) ----------------
+GEN15_LOOK = "wrist_reach_look_gen15_20261120_1841.npz"  # the 13:41:02 look: the lid whole, upper right of the frame
+GEN15_LENS = (0.151329, -0.571954)  # the scene camera's lens that day (arm_mount)
+GEN15_SCENE = (0.681, -0.035)  # where it had the selected container; the look was aimed there
+
+
+def _gen15_tie(wide=True):
+    from box_opening.tasks import press_demo
+
+    d = np.subtract(GEN15_SCENE, GEN15_LENS)
+    d = tuple(d / np.linalg.norm(d))
+    return press_demo.SelectionTie(
+        "food_container_2", GEN15_LENS, d, d, at_xy=GEN15_SCENE, wide_deg=press_demo.SELECTED_WIDE_DEG if wide else 0.0
+    )
+
+
+def _from_the_look(monkeypatch, ctx, frame, selection=None, instance_id=None, aimed=GEN15_SCENE, locator=None):
+    """reach_press.lid_from_here on `frame` (a WristFrame, or None with why), the run's selection as its own look
+    left it: ((fix, why, how it was taken), the captions its frame was kept with)."""
+    from box_opening.tasks import survey as sv
+
+    kept = []
+    got = (frame, "snap", "pose", None) if not isinstance(frame, str) else (None, None, None, frame)
+    monkeypatch.setattr(sv, "grab_frame", lambda node, watcher, runner, tag: got)
+    monkeypatch.setattr(sv, "save_frame", lambda watcher, snap, pose, f, caption: kept.append(caption))
+    monkeypatch.setattr(sv, "_cloud", lambda f: {"tag": "look"})
+    ctx.model = ContainerModel.load(PINK)
+    ctx.selection, ctx.survey_clouds = selection, None
+    args = SimpleNamespace(instance_id=instance_id, wrist_alone=False)
+    scene_fix = SimpleNamespace(top_xyz=(*GEN15_SCENE, 0.443), source="segmenter")
+    return reach_press.lid_from_here(None, ctx, None, SimpleNamespace(), args, locator, scene_fix, aimed), kept
+
+
+def _one(only=True):
+    """A scene locator that holds one container of the kind (or two), as a tie's wide cone is asked of it again."""
+    return SimpleNamespace(only_one=lambda: only)
+
+
+def test_the_wrists_finder_has_the_lid_in_the_frame_the_look_of_2026_11_20_ended_on(ctx, monkeypatch):
+    """The frame the 13:41 run ended on ("1 circle(s) on the rectified lid plane, none the button: 190 mm from the
+    prior"): the wrist's own finder has the container in it, 190 mm from where the scene camera had it and within
+    1 cm of where the wrist's look from rest had put it ([0.770, -0.193]). It is the selected container by the
+    one-container rule, and not by the 75 mm alone."""
+    from conftest import fixture_path
+
+    from box_opening.perception import wrist_finder as wf
+    from box_opening.tasks import press_demo
+
+    frame = wf.frame_from_capture(fixture_path(GEN15_LOOK))
+    sel = ("food_container_2", _gen15_tie(), None, _one())
+    (fix, why, how), kept = _from_the_look(monkeypatch, ctx, frame, selection=sel, instance_id="food_container_2")
+    assert why is None and fix.source == "wrist" and how == press_demo.BY_TIE_ONE
+    assert fix.top_xyz[:2] == pytest.approx((0.776, -0.200), abs=0.003)
+    assert fix.top_xyz[2] == pytest.approx(0.392, abs=0.003)
+    assert np.hypot(fix.top_xyz[0] - 0.770, fix.top_xyz[1] + 0.193) < 0.010
+    assert fix.table_z_scene == pytest.approx(0.301, abs=0.003)  # its own counter, 92 mm under the lid's top
+    assert len(kept) == 1 and kept[0].startswith("the container at [0.776, -0.200], its top 92 mm above the counter")
+    assert ctx.survey_clouds == [{"tag": "look"}]  # its points kept with the wrist's others
+    # with a second container of the kind in the scene camera's view the 75 mm stands, and no look again is flown:
+    # by a tie made that way, and by one made with one container where the scene camera holds two NOW
+    for sel in (
+        ("food_container_2", _gen15_tie(wide=False), None, _one()),
+        ("food_container_2", _gen15_tie(), None, _one(False)),
+    ):
+        (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, frame, selection=sel, instance_id="food_container_2")
+        assert fix is None and how is None
+        assert why.startswith("the wrist's frame from the look pose: a container at [0.776, -0.200], 1")
+        assert why.endswith(": not taken for the selected container food_container_2")
+        assert ctx.survey_clouds is None
+    # no selection (a run by hand): the one top in view
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, frame)
+    assert why is None and how == press_demo.BY_ONLY
+    assert fix.top_xyz[:2] == pytest.approx((0.776, -0.200), abs=0.003)
+    # a selection nothing ties a find to takes none
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, frame, instance_id="food_container_2")
+    assert fix is None and "nothing the scene camera saw ties it to the selected container food_container_2" in why
+    # the lid where the look was aimed already: no button was found on it, and there is no other
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, frame, aimed=(0.790, -0.180))
+    assert fix is None and why == (
+        "the wrist's frame from the look pose shows no lid but the lid-sized top at [0.776, -0.200], where the look "
+        "was aimed and the aim found no button"
+    )
+    # no frame from the look pose
+    (fix, why, how), kept = _from_the_look(monkeypatch, ctx, "no new wrist frame")
+    assert fix is None and why == "no wrist frame from the look pose (no new wrist frame)" and not kept
+
+
+def _tops(monkeypatch, *tops):
+    """wrist_finder.find_container scripted for a frame that shows the lid-sized tops `tops` [(x, y)]: unasked it
+    will not guess between two; named one (`seen_at`), it places that one. Returns what it was named."""
+    from box_opening.perception import wrist_finder as wf
+
+    places = tuple(SimpleNamespace(xy=t, top_z=0.392, button="unchecked") for t in tops)
+    named = []
+
+    def find_container(frames, model, check_buttons=True, reachable=None, seen_at=None, far_nearest=False):
+        assert check_buttons is False and reachable is None  # geometry alone, and no top left out for its reach
+        if seen_at is None:
+            fix = SimpleNamespace(top_xyz=(*tops[0], 0.392), source="wrist") if len(tops) == 1 else None
+            return SimpleNamespace(fix=fix, why="wrist camera: %d places" % len(tops), places=places, patches=())
+        named.append(tuple(round(float(v), 3) for v in seen_at))
+        fix = SimpleNamespace(top_xyz=(*named[-1], 0.392), source="wrist")
+        return SimpleNamespace(fix=fix, why="the container at %s" % (named[-1],), places=places, patches=())
+
+    monkeypatch.setattr(wf, "find_container", find_container)
+    return named
+
+
+def test_what_stands_where_the_look_was_aimed_is_left_out_and_the_lid_elsewhere_is_looked_at(ctx, monkeypatch):
+    """Review of 2026-11-20: the finder was told where the look was aimed, the place the aim had just found NO
+    button at. A lid-sized top 10-60 mm from there was named, the 75 mm tied it, and the answer was "the look
+    stood over it" with the lid in view, in the cone, never looked at. What stands within half a lid of the
+    aimed place is left out; of the rest the one the tie takes, alone, is the lid."""
+    from box_opening.tasks import press_demo
+
+    lid, tin = (0.776, -0.200), (0.700, -0.020)  # the tin 24 mm from where the look was aimed
+    sel = ("food_container_2", _gen15_tie(), None, _one())
+    named = _tops(monkeypatch, lid)
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert why is None and fix.top_xyz[:2] == lid and how == press_demo.BY_TIE_ONE and named == [lid]
+    # ... but a lid-sized top WHERE the look was aimed may be the container itself, its button merely not found
+    # (re-check of 2026-11-20): another top is then not looked at, whatever the tie says of it, and the STOP stands
+    named = _tops(monkeypatch, tin, lid)
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert (
+        fix is None
+        and named == []
+        and why
+        == (
+            "the wrist's frame from the look pose has a lid-sized top at [0.700, -0.020], where the look was "
+            "aimed: the look stood over it, and no other is looked at"
+        )
+    )
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object())
+    assert fix is None and "where the look was aimed: the look stood over it" in why
+    # two tops the tie takes (both in the cone, away from the aimed place): nothing says which, none is taken
+    named = _tops(monkeypatch, lid, (0.830, -0.060))
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert (
+        fix is None
+        and named == []
+        and why
+        == (
+            "the wrist's frame from the look pose: lid-sized tops at [0.776, -0.200] and [0.830, -0.060], both where "
+            "the scene camera has the selected container food_container_2: nothing says which it is"
+        )
+    )
+    # a top off the cone is no rival of the one in it
+    named = _tops(monkeypatch, lid, (0.520, -0.330))
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert why is None and fix.top_xyz[:2] == lid and named == [lid]
+    # none the tie takes: the nearest is said, as the refusal it is
+    named = _tops(monkeypatch, (0.520, -0.330))
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert fix is None and why.endswith(": not taken for the selected container food_container_2")
+    # by hand (no selection): the one top there is, and two are not guessed between
+    named = _tops(monkeypatch, lid)
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object())
+    assert why is None and fix.top_xyz[:2] == lid and how == press_demo.BY_ONLY
+    named = _tops(monkeypatch, lid, (0.520, -0.330))
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object())
+    assert fix is None and why.endswith("refusing to guess")
+    # the finder, named the lid, places another top (two too near each other to name one): no lid
+    from box_opening.perception import wrist_finder as wf
+
+    _tops(monkeypatch, lid)
+    scripted = wf.find_container
+    monkeypatch.setattr(
+        wf,
+        "find_container",
+        lambda frames, model, seen_at=None, **k: scripted(
+            frames, model, seen_at=None if seen_at is None else (0.900, 0.100), **k
+        ),
+    )
+    (fix, why, how), _kept = _from_the_look(monkeypatch, ctx, object(), selection=sel, instance_id="food_container_2")
+    assert fix is None and how is None and "the lid-sized top at [0.776, -0.200] is not placed" in why
+
+
+def test_the_selection_a_look_again_is_judged_by_is_the_runs_own_looks_or_asked_of_the_scene_camera(ctx, monkeypatch):
+    from box_opening.tasks import press_demo
+
+    ctx.model = ContainerModel.load(PINK)
+    args = SimpleNamespace(instance_id="food_container_2", wrist_alone=False)
+    tie = _gen15_tie()
+    ctx.selection = ("food_container_2", tie, None, _one())
+    assert reach_press._selection(ctx, args, None, None) == ("food_container_2", tie, None)
+    assert reach_press._selection(ctx, SimpleNamespace(instance_id=None), None, None) == (None, None, None)
+    # the tie was made with ONE container of the kind in the scene camera's view. Where it holds two now, or
+    # cannot say, the find from the look pose is judged by the 75 mm alone (review of 2026-11-20)
+    for asked in (_one(False), SimpleNamespace(), None):
+        ctx.selection = ("food_container_2", tie, None, asked)
+        _sel, now, _alone = reach_press._selection(ctx, args, None, None)
+        assert now.wide_deg == 0.0 and now.at_xy == tie.at_xy and tie.wide_deg == press_demo.SELECTED_WIDE_DEG
+    # ... asked of the reach's own locator where the look left none
+    ctx.selection = ("food_container_2", tie, None, None)
+    assert reach_press._selection(ctx, args, _one(), None)[1].wide_deg == press_demo.SELECTED_WIDE_DEG
+    narrow = _gen15_tie(wide=False)
+    ctx.selection = ("food_container_2", narrow, None, _one())
+    assert reach_press._selection(ctx, args, None, None)[1] is narrow  # (nothing to ask again of the 75 mm)
+    # a run whose own look left none (no --wrist-first): asked of the scene camera's locator, by its fix
+    ctx.selection = None
+    asked = []
+    monkeypatch.setattr(
+        press_demo,
+        "selection_look",
+        lambda loc, fix, model, sel, alone: (asked.append((loc, fix, sel)), (narrow, None))[1],
+    )
+    scene_fix = SimpleNamespace(source="segmenter")
+    assert reach_press._selection(ctx, args, "locator", scene_fix) == ("food_container_2", narrow, None)
+    assert asked == [("locator", scene_fix, "food_container_2")]
+    # ... and with no scene camera to ask (the wrist's own box), nothing ties
+    assert reach_press._selection(ctx, args, None, scene_fix) == ("food_container_2", None, None)
+
+
+# --- the look again itself: the pair measured first, the counter pooled, the lid's place handed on --------------
+def _again(ctx, monkeypatch, scene_fix, lid, locator, plans=True, guide=True, aborts=False, seen=None, watcher_z=None):
+    """reach_press.look_again with the frame's finder answering `lid`, the plan and the maps stood in: (its
+    answer, what was seen as each thing was asked: the plans, the counter maps, the keep-outs, the homes)."""
+    from box_opening.tasks import press_demo
+    from box_opening.tasks import reach_lid_off as rlo
+
+    got = SimpleNamespace(plans=[], maps=[], kept=[], homes=[], rows=[], flown=[])
+    monkeypatch.setattr(reach_press, "lid_from_here", lambda *a: (lid, None, press_demo.BY_TIE_ONE))
+
+    def plan_reach(c, cfg, button, q, **kw):
+        check = getattr(locator, "check", None)
+        got.plans.append((tuple(button), c.cpose, None if check is None else check.by, kw))
+        if aborts:
+            c.client._abort = SimpleNamespace(requested=True)  # a Ctrl+C asked for while the plan was waited on
+        return (SimpleNamespace(tilt_deg=30, look_leg="the look"), None) if plans else (None, "30 deg: IK_FAIL")
+
+    def counter_map(c, w, fix, q, table_z, aim=False, more=()):
+        got.maps.append((fix, list(q), [(f, list(mq)) for f, mq in more]))
+        return "a map"
+
+    monkeypatch.setattr(reach_press, "plan_reach", plan_reach)
+    monkeypatch.setattr(rlo, "counter_map", counter_map)
+    monkeypatch.setattr(
+        press_demo, "keep_out_counter", lambda c, tmap, tz, source, runner, key: got.kept.append((tmap, tz, source))
+    )
+    monkeypatch.setattr(reach_press, "_go_home", lambda c, cfg, runner, why, **k: got.homes.append(why) or True)
+    runner = SimpleNamespace(
+        note=lambda kind, **kw: got.rows.append((kind, kw)),
+        run=lambda legs, execute: got.flown.append(list(legs)) or [SimpleNamespace(ok=True)],
+        _log_path=None,
+    )
+    ctx.model, ctx.mission_frames = ContainerModel.load(PINK), None
+    ctx.scene_top_z = ctx.no_way_in_at = None
+    ctx.worlds.table_top_z, ctx.worlds.table_extent = scene_fix.table_z_scene, scene_fix.table_extent
+    watcher = SimpleNamespace(table_z=scene_fix.table_z_scene if watcher_z is None else watcher_z)
+    q0 = [0.1] * 7
+    seen = [(scene_fix, q0, reach_press._seen(scene_fix))] if seen is None else seen
+    args = SimpleNamespace(guide=guide)
+    aimed = scene_fix.top_xyz
+    answer = reach_press.look_again(
+        None, ctx, None, runner, watcher, args, locator, scene_fix, aimed, True, 0, None, seen
+    )
+    got.watcher = watcher
+    return answer, got
+
+
+def test_a_look_again_measures_the_cameras_first_pools_what_was_seen_and_keeps_the_scene_cameras_top(
+    ctx, monkeypatch, tmp_path
+):
+    """The scene camera's fix the look was aimed by and the wrist's lid are one container: measured against each
+    other BEFORE the lid's look is planned (a look that does not plan must not lose the pair), the scene camera's
+    points pooled as the check then in force has them with the look's own frame (one look-pose frame alone
+    showed 1-3 edges on 2026-11-20, the scene camera's 14-20 boxes), the table's extent pooled as well, and the
+    scene camera's lid top kept for the press's start height."""
+    import test_camera_check as tcc
+
+    from box_opening.perception import camera_check as cc
+
+    scene = tcc._fix(tcc.PAIRS[1][0])  # [0.680, -0.034], top 0.443 on a table at 0.343
+    lid = tcc._fix(tcc.PAIRS[1][1], z=0.385, table=0.293, source="wrist")
+    loc = tcc._locator(mode=cc.RUN)
+    (again, code, why), got = _again(ctx, monkeypatch, scene, lid, loc)
+    assert code is None and why is None and again.fix is lid and got.flown == [["the look"]]
+    # measured before the plan: the check is this run's own as the look is planned, with the box where the lid is
+    assert loc.check.by == "run" and math.degrees(loc.check.turn_rad) == pytest.approx(-13.94, abs=0.01)
+    assert got.plans == [((0.770, -0.192, 0.385), lid.pose, "run", {"depth": True})]
+    # what the counter is read from: the look's own frame and the scene camera's points, turned onto the lid
+    ((fix, q, more),) = got.maps
+    assert fix is lid and q == list(ctx.client.joints()) and len(more) == 1 and more[0][1] == [0.1] * 7
+    turned = more[0][0]
+    assert turned is not scene and turned.source == "segmenter"
+    assert turned.top_xyz[:2] == pytest.approx(lid.top_xyz[:2], abs=1e-6) and turned.top_xyz[2] == scene.top_xyz[2]
+    assert np.allclose(
+        turned.table_points[:, :2], [cc.turn_xyz(tcc.LENS, loc.check.turn_rad, p)[:2] for p in scene.table_points]
+    )
+    assert got.kept == [("a map", 0.293, "the scene camera and the wrist from a look pose")]
+    assert [label for _f, _q, label in again.seen] == [reach_press.SEEN_SCENE, reach_press.SEEN_LOOK]
+    assert again.seen[0][0] is turned and again.seen[1][:2] == (lid, again.q_from)
+    # the run goes on with the wrist's lid and the wrist's own table; the table as far as either camera showed it
+    assert ctx.cpose is lid.pose and ctx.worlds.table_top_z == got.watcher.table_z == 0.293
+    x0, x1, y0, y1 = ctx.worlds.table_extent
+    tx = turned.table_extent
+    assert (x0, x1, y0, y1) == pytest.approx(
+        (
+            min(tx[0], lid.table_extent[0]),
+            max(tx[1], lid.table_extent[1]),
+            min(tx[2], lid.table_extent[2]),
+            max(tx[3], lid.table_extent[3]),
+        )
+    )
+    assert ctx.scene_top_z == 0.443  # the scene camera's top of this lid, for the press's start height
+    kinds = [kind for kind, _row in got.rows]
+    assert kinds == ["camera_check", "look_again"] and got.rows[1][1]["by"] == "tie-one-container"
+    assert got.rows[1][1]["planned"] is True and got.rows[1][1]["from_aimed_mm"] == 182
+
+
+def test_a_lid_whose_look_does_not_plan_keeps_the_pair_and_hands_the_guidance_the_lids_own_place(
+    ctx, monkeypatch, tmp_path
+):
+    """Review of 2026-11-20: the lid's look did not plan, the run returned before the two cameras were measured
+    against each other, and main handed the guidance its ORIGINAL scene fix, 18 cm from the lid: the engine
+    barred a cell the lid did not stand in and asked "Ready?" with the chair unmoved. The pair is measured as
+    soon as the lid is taken, and the place handed on is the lid's."""
+    import test_camera_check as tcc
+
+    from box_opening.perception import camera_check as cc
+
+    scene, lid = tcc._fix(tcc.PAIRS[1][0]), tcc._fix(tcc.PAIRS[1][1], z=0.385, table=0.293, source="wrist")
+    loc = tcc._locator(mode=cc.RUN)
+    (again, code, why), got = _again(ctx, monkeypatch, scene, lid, loc, plans=False)
+    assert again is None and code == reach_press.NO_WAY_IN and got.flown == []
+    assert loc.check.by == "run"  # the pair was not lost with the plan
+    assert ctx.no_way_in_at == pytest.approx(lid.top_xyz) and ctx.no_way_in == why
+    assert why.startswith("no reach-out press plans for the lid the wrist sees from the look pose, at [0.770, -0.192]")
+    assert len(got.homes) == 1 and got.homes[0].startswith("NO WAY IN: no reach-out press plans for the lid")
+    # by hand: its STOP, the arm home, exit 1; the place is still the lid's
+    loc = tcc._locator(mode=cc.RUN)
+    (again, code, why), got = _again(ctx, monkeypatch, scene, lid, loc, plans=False, guide=False)
+    assert code == 1 and ctx.no_way_in_at == pytest.approx(lid.top_xyz) and got.homes[0].startswith("STOP: ")
+    # a refusal with no place of its own (every other no_way_in) leaves none behind
+    reach_press.no_way_in(ctx, None, SimpleNamespace(note=lambda *a, **k: None), SimpleNamespace(guide=True), "x")
+    assert ctx.no_way_in_at is None
+
+
+def test_a_ctrl_c_while_the_look_agains_plan_is_waited_on_is_the_cancel_it_was(ctx, monkeypatch, tmp_path):
+    """A Ctrl+C asked for while a plan is waited on comes out of the planner's wait as a refusal (survey.fly_view's
+    note). Read as one, the look again answered "no press plans for the lid", went home and had the chair guided
+    (rows reach_refused and home_refused, exit 1): the cancel it was instead."""
+    import test_camera_check as tcc
+
+    scene, lid = tcc._fix(tcc.PAIRS[1][0]), tcc._fix(tcc.PAIRS[1][1], z=0.385, table=0.293, source="wrist")
+    with pytest.raises(KeyboardInterrupt):
+        _again(ctx, monkeypatch, scene, lid, tcc._locator(mode="run"), plans=False, aborts=True)
+    ctx.client._abort = SimpleNamespace(requested=False)
+
+
+def test_a_look_again_from_a_rough_fix_a_wrist_fix_or_a_world_files_table_takes_only_what_it_may(
+    ctx, monkeypatch, tmp_path
+):
+    import test_camera_check as tcc
+
+    from box_opening.perception import camera_check as cc
+
+    lid = tcc._fix(tcc.PAIRS[1][1], z=0.385, table=0.293, source="wrist")
+    # a ROUGH scene fix (a box its frame cut): its top is no measure and the pair none (camera_check's own rule)
+    rough = tcc._fix(tcc.PAIRS[1][0], rough=True)
+    loc = tcc._locator(mode=cc.RUN)
+    (again, _code, _why), got = _again(ctx, monkeypatch, rough, lid, loc)
+    assert again is not None and ctx.scene_top_z is None and loc.check.by == ""
+    assert got.maps[0][2][0][0] is rough  # nothing measured: its points as they were (moved at the box, as ever)
+    # the look before went by the wrist's own find (its look from rest): no scene camera in it at all
+    survey = tcc._fix((0.700, -0.150), z=0.385, table=0.293, source="wrist")
+    (again, _code, _why), got = _again(ctx, monkeypatch, survey, lid, None)
+    assert again is not None and ctx.scene_top_z is None
+    assert got.kept[0][2] == "the wrist survey and the wrist from a look pose" and got.maps[0][2][0][0] is survey
+    assert got.rows[-1][1]["had"] == "the wrist's own look"
+    # a table the world file names (not the fix's own) stays, extent and all
+    scene = tcc._fix(tcc.PAIRS[1][0])
+    (again, _code, _why), got = _again(ctx, monkeypatch, scene, lid, tcc._locator(mode=cc.RUN), watcher_z=0.20)
+    assert got.watcher.table_z == 0.20 and ctx.worlds.table_top_z == scene.table_z_scene
+    assert ctx.worlds.table_extent == scene.table_extent and got.kept[0][1] == 0.20
+    # a second look again pools the first's frame too, each camera named once
+    first = tcc._fix((0.760, -0.180), z=0.385, table=0.293, source="wrist")
+    seen = [(scene, [0.1] * 7, reach_press.SEEN_SCENE), (first, [0.2] * 7, reach_press.SEEN_LOOK)]
+    (again, _code, _why), got = _again(ctx, monkeypatch, first, lid, None, seen=seen)
+    assert got.kept[0][2] == "the scene camera and the wrist from a look pose" and len(got.maps[0][2]) == 2
+    assert reach_press._seen_words(again.seen, aim=True) == (
+        "the scene camera, the wrist from a look pose and the wrist at the look"
+    )
+
+
+# RAMMP 1.5 2026-11-20 22:09 (test_button_aim's GEN15_2209_*): the frame the look again shot from the look
+# pose, the wrist's finder on it; the run's heights, the find's (the survey from rest), and where the look
+# was aimed
+GEN15_2209_LID = "wrist_look_lid_gen15_20261120_2209.npz"
+GEN15_2209_TABLE, GEN15_2209_TOP, GEN15_2209_AIMED = 0.2520, 0.3680, (0.575, -0.269)
+
+
+def _look_frame(monkeypatch, frame=None, tops=None, raises=None):
+    """reach_press.lid_under_look's frame and finder scripted: `frame` what survey.grab_frame shoots from the
+    look pose (None: a stand-in; a str: no frame, and why); the wrist's finder on it the real one, or with
+    `tops` one that has the lid-sized tops [(x, y, top z, counter z)] in it, or raises `raises`. Returns the
+    captions the frame was kept with and the waits it was shot with (grab_frame's keywords)."""
+    from box_opening.perception import wrist_finder as wf
+    from box_opening.tasks import survey as sv
+
+    kept, waits = [], []
+    if isinstance(frame, str):
+        got = (None, None, None, frame)
+    else:
+        got = (SimpleNamespace(tag="look") if frame is None else frame, "snap", "pose", None)
+    monkeypatch.setattr(sv, "grab_frame", lambda node, watcher, runner, tag, **kw: (waits.append(kw), got)[1])
+    monkeypatch.setattr(sv, "save_frame", lambda watcher, snap, pose, f, caption: kept.append(caption))
+    if tops is not None or raises is not None:
+
+        def find_container(frames, model, check_buttons=True, reachable=None, seen_at=None, far_nearest=False):
+            assert check_buttons is False and seen_at is None  # geometry alone, nothing named to it
+            if raises is not None:
+                raise raises
+            places = tuple(
+                SimpleNamespace(xy=(x, y), top_z=top, table_z=table, button="unchecked") for x, y, top, table in tops
+            )
+            return SimpleNamespace(fix=None, why="wrist camera: %d places" % len(places), places=places, patches=())
+
+        monkeypatch.setattr(wf, "find_container", find_container)
+    return kept, waits
+
+
+def _lid_under_look(ctx, tmp_path, aimed, table_z):
+    """reach_press.lid_under_look from the look pose aimed at `aimed` (the look's prior button), the watcher's
+    table `table_z`: (what it returned, its look_lid row)."""
+    import json
+
+    from conftest import FakeClient
+
+    from box_opening.runtime.runner import Runner
+
+    ctx.model = ContainerModel.load(PINK)
+    runner = Runner(FakeClient(), log_dir=tmp_path)
+    got = reach_press.lid_under_look(None, ctx, runner, SimpleNamespace(table_z=table_z), aimed)
+    rows = [json.loads(line) for line in next(tmp_path.glob("run-*.jsonl")).read_text().splitlines()]
+    (row,) = (r for r in rows if r["leg"] == "look_lid")
+    return got, row
+
+
+def test_the_lid_under_the_2209_look_is_the_one_its_own_frame_measures(ctx, monkeypatch, tmp_path, capsys):
+    """RAMMP 1.5 2026-11-20 22:09: the find (the survey from rest) had the lid's top at 0.368 over a table at
+    0.252, a box 116 mm tall, and the aim from the look pose refused the button against it. The look pose's
+    own frame has the lid 4 mm from the aimed point, its top 0.377 over a counter at 0.282: that top is what
+    the look's aims judge the lid against, the counter a record. The frame is waited for no longer than the aim
+    itself may, and kept; nothing of the run's box or worlds changes."""
+    from conftest import fixture_path
+
+    from box_opening.perception import wrist_finder as wf
+
+    kept, waits = _look_frame(monkeypatch, wf.frame_from_capture(fixture_path(GEN15_2209_LID)))
+    cpose, clouds = ctx.cpose, getattr(ctx, "survey_clouds", None)
+    got, row = _lid_under_look(ctx, tmp_path, (*GEN15_2209_AIMED, GEN15_2209_TOP), GEN15_2209_TABLE)
+    assert got == pytest.approx(0.377, abs=0.003)
+    assert row["found"] is True and row["why"] is None
+    assert row["top_z"] == pytest.approx(got, abs=1e-4) and row["table_z"] == pytest.approx(0.282, abs=0.003)
+    assert waits == [{"timeout_s": reach_press.REACH_AIM_S}]
+    assert (row["find_top_z"], row["table_given"]) == (GEN15_2209_TOP, GEN15_2209_TABLE)
+    assert row["from_aimed_mm"] < 8.0 and row["frame_s"] >= 0.0 and row["finder_s"] > 0.0
+    assert len(kept) == 1
+    assert ctx.cpose is cpose and getattr(ctx, "survey_clouds", None) is clouds
+    out = capsys.readouterr().out
+    assert "LOOK: the look pose's own frame has the lid" in out
+    assert "the frame's top +9 mm from it, its counter +30 mm, the box -21 mm)" in out
+
+
+@pytest.mark.parametrize(
+    "frame, tops, raises, why",
+    [
+        ("no new wrist frame", None, None, "no wrist frame from the look pose (no new wrist frame)"),
+        (None, [], None, "no lid-sized top within half a lid of the aimed point (wrist camera: 0 places)"),
+        # a top 0.6 of a lid (63 mm) from the aimed point is another container's, not the lid under the look
+        (None, [(0.063, 0.0)], None, "no lid-sized top within half a lid of the aimed point (the nearest 63 mm"),
+        (None, [(0.01, 0.0), (-0.02, 0.01)], None, "2 lid-sized tops within half a lid of the aimed point"),
+        (None, None, RuntimeError("boom"), "the look pose's frame or finder failed: boom"),
+        (None, [(0.01, 0.0, float("nan"), 0.300)], None, "the lid-sized top under the look has no height over a"),
+        (None, [(0.01, 0.0, 0.392, float("nan"))], None, "the lid-sized top under the look has no height over a"),
+    ],
+)
+def test_without_one_lid_under_the_look_in_its_own_frame_there_are_no_heights_by_it(
+    ctx, monkeypatch, tmp_path, capsys, frame, tops, raises, why
+):
+    aimed = (0.66, -0.57, 0.40)
+    tops = None if tops is None else [(aimed[0] + t[0], aimed[1] + t[1], *(t[2:] or (0.392, 0.300))) for t in tops]
+    _look_frame(monkeypatch, frame, tops, raises)
+    got, row = _lid_under_look(ctx, tmp_path, aimed, 0.279)
+    assert got is None and row["found"] is False and row["why"].startswith(why), row["why"]
+    assert row["top_z"] is None and (row["find_top_z"], row["table_given"]) == (0.40, 0.279)
+    out = capsys.readouterr().out
+    assert "LOOK: no lid by the look pose's own frame (%s" % why in out
+    assert "the aim goes by the find's top at 0.400 over the table at 0.279" in out
+
+
+@pytest.mark.parametrize("off, found", [(0.0520, True), (0.0530, False)])  # half the pink lid: 52.5 mm
+def test_the_lid_under_the_look_is_one_within_half_a_lid_of_the_aimed_point(ctx, monkeypatch, tmp_path, off, found):
+    aimed = (0.66, -0.57, 0.40)
+    _look_frame(monkeypatch, tops=[(aimed[0] + off * 0.6, aimed[1] - off * 0.8, 0.392, 0.300)])
+    got, row = _lid_under_look(ctx, tmp_path, aimed, 0.279)
+    assert (got == 0.392 if found else got is None) and row["from_aimed_mm"] == pytest.approx(1000 * off)
+
+
+def test_the_looks_aim_goes_by_the_lid_its_own_frame_measures_and_nothing_else_changes(ctx, monkeypatch, tmp_path):
+    """One lid-sized top under the look in its own frame, in a guarded run (where the press starts from the
+    aim's own z): the look's aim judges the lid against its top (lid_by_view) and is handed nothing else, its
+    table the run's and its prior the find's place as ever; the aim after the press goes by the aimed button,
+    and the run flies, presses and goes home exactly as it does without that lid."""
+    from conftest import CFG, LID_SPOT, FakeClient, FakeStore
+
+    from box_opening.models.container import ContainerPose
+    from box_opening.primitives.core import Ctx
+
+    code0, rec0, chain0, _home0 = _flow(ctx, monkeypatch, tmp_path / "without")
+    without = (_reach_world_button(ctx), list(ctx.client.executed), list(ctx.client.exec_starts))
+    ctx = Ctx(
+        model=ContainerModel.load(CFG),
+        cpose=ContainerPose(xyz=(0.45, 0.0, -0.07), yaw=0.0),
+        client=FakeClient(),
+        worlds=FakeStore(),
+        config_path=CFG,
+        lid_drop=LID_SPOT,
+    )  # conftest's ctx, afresh
+    _look_frame(monkeypatch, tops=[(BUTTON[0] + 0.004, BUTTON[1], 0.392, 0.300)])
+    code, rec, chain, _home = _flow(ctx, monkeypatch, tmp_path / "with")
+    assert code == code0 == 0
+    assert rec0.aims[0] == ("reach-aim", BUTTON[2], BUTTON[:2], {})
+    assert rec.aims[0] == ("reach-aim", 0.392, BUTTON[:2], {"lid_by_view": True})
+    assert rec.aims[1:] == rec0.aims[1:] and [a[0] for a in rec.aims[1:]] == ["reach-after"]
+    assert rec.events == rec0.events and chain.lines == chain0.lines  # every line flown, the press's start too
+    assert (_reach_world_button(ctx), list(ctx.client.executed), list(ctx.client.exec_starts)) == without
+
+
+@pytest.mark.parametrize(
+    "frame, tops, raises",
+    [
+        ("no new wrist frame", None, None),
+        (None, [(BUTTON[0] + 0.063, BUTTON[1], 0.392, 0.300)], None),  # a top beyond half a lid
+        (None, None, RuntimeError("boom")),
+    ],
+)
+def test_without_a_lid_under_the_look_in_its_own_frame_the_aim_is_asked_as_before(
+    ctx, monkeypatch, tmp_path, frame, tops, raises
+):
+    _look_frame(monkeypatch, frame, tops, raises)
+    code, rec, _chain, _home = _flow(ctx, monkeypatch, tmp_path)
+    assert code == 0
+    assert rec.aims[0] == ("reach-aim", BUTTON[2], BUTTON[:2], {})

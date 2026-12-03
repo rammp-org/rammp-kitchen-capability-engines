@@ -2070,3 +2070,139 @@ def test_a_rival_out_of_the_arms_reach_does_not_make_a_container_within_it_ambig
     assert within_reach_rivals(top, (far,), None) == (far,)  # no word on reach: every rival counts
     assert within_reach_rivals(far, (top,), reach) == (top,)  # the top itself out of reach: nothing is settled by reach
     assert within_reach_rivals(top, (), reach) == ()
+
+
+class _LiveWorld(_World):
+    """_World whose segmenter messages go through the rung as its callback takes them (frame_of, take):
+    seg_msgs are (arrival t, [(perception_class, score, box, instance_id), ...])."""
+
+    def deliver(self):
+        from test_segmenter_source import _msg, _obj
+
+        from box_opening.perception.segmenter_source import frame_of, stamp_ns
+
+        self.grab.color_stamp, self.grab.color_frame_id = _stamp(self.t), self.frame_id
+        while self.seg_msgs and self.seg_msgs[0][0] <= self.t:
+            t, objects = self.seg_msgs.pop(0)
+            r = self.rung
+            msg = _msg([_obj(cls=c, score=s, box=b, instance_id=i) for c, s, b, i in objects], frame_id=SCENE_FRAME)
+            frame = frame_of(msg, r.classes, t, r.instance_id, r.near, r.holder_id, r.alias)
+            r.take(frame._replace(stamp_ns=stamp_ns(_stamp(t - 0.075))))
+
+
+def test_a_selected_id_the_frames_no_longer_hold_is_found_as_the_one_container_of_its_kind(monkeypatch):
+    """RAMMP 1.5, 2026-11-20 13:42: the goal's food_container_2 was in none of the detections and the run ended
+    in 10 s. One container of the kind in every frame, under another id: after a second of that it is read as
+    the selected one, said once with both ids, and the look finds it."""
+    from box_opening.perception import scene_source as ss
+
+    holder = _holder()
+    one = [("food container", 0.88, holder, "food_container_5")]
+    world = _LiveWorld(seg_msgs=[(t, one) for t in np.arange(0.1, 6.0, 0.2)])
+    world.rung.instance_id = "food_container_2"
+    loc, gated = _locator(monkeypatch, world, {_band(holder): SEG_TOP}, instance_id="food_container_2")
+    said = []
+    monkeypatch.setattr(ss, "log", SimpleNamespace(info=said.append))
+    fix = loc.locate(3.0)
+    assert fix is not None, loc.last_why
+    assert world.rung.alias == "food_container_5" and gated[0][0] >= 1.3  # nothing is gated before it is read as it
+    seg = loc.look_record()["segmenter"]
+    assert seg["adopted"] == "food_container_5" and seg["containers"] == 1 and seg["selected"] == 2
+    told = [s for s in said if "is read for it" in s]
+    assert told == [
+        "[scene] the selected container (food_container_2) is in none of the segmenter's frames, and they hold "
+        "one container of its kind and no other, food_container_5: that one is read for it, for as long as it is "
+        "the only one in view"
+    ]
+    assert loc.only_one() is True
+    # from its fix on it is followed by where it was boxed, as any selected container is
+    assert world.rung.near == pytest.approx(holder)
+    assert loc.locate(1.0) is not None and loc.look_record()["segmenter"]["followed"] == "food_container_5"
+    # a line-up's end forgets both (the chair moved since): the one container in view is established again
+    world.rung.forget()
+    assert world.rung.near is None and world.rung.alias is None
+    assert loc.locate(3.0) is not None and world.rung.alias == "food_container_5"
+    assert len([s for s in said if "is read for it" in s]) == 1  # said once a run
+    json.dumps(loc.look_record())
+    # two containers of the kind and the selected id in none: nothing says which, as before
+    two = one + [("food container", 0.9, (420.0, 216.0, 500.0, 260.0), "food_container_3")]
+    world = _LiveWorld(seg_msgs=[(t, two) for t in np.arange(0.1, 6.0, 0.2)])
+    world.rung.instance_id = "food_container_2"
+    loc, gated = _locator(monkeypatch, world, {_band(holder): SEG_TOP}, instance_id="food_container_2")
+    assert loc.locate(3.0) is None and gated == [] and world.rung.alias is None
+    assert loc.last_why.startswith("scene segmenter: the selected container (food_container_2) was in none of its")
+    seg = loc.look_record()["segmenter"]
+    assert seg["selected"] == 0 and seg["containers"] == 2 and "adopted" not in seg
+    assert loc.only_one() is False
+    # a locator with no segmenter, or a stand-in that cannot count, never says "only one"
+    loc.seg = None
+    assert loc.only_one() is False
+
+
+def test_a_real_look_lifts_through_the_placement_the_cameras_check_has_in_force():
+    """The cameras' check (perception/camera_check) turns the placement a look lifts its cloud through. A real look
+    (the cloud, the gate, the vote: nothing stood in for but the camera and the segmenter's boxes) of the canister
+    through a mount that TF has 14 deg off about its lens, its link frame not its colour frame: the fix lands
+    14 deg round the lens from where the canister stands, 12 cm off. With the wrist's place for it measured
+    against that (adopt), the next look's fix lands on the canister, its sightings are told where that fix is,
+    its height is what it was, and the mount itself is as TF has it."""
+    import math
+
+    from box_opening.perception import camera_check as cc
+    from box_opening.perception import scene_source as ss
+
+    model = ContainerModel.load(PINK)
+    pts, uv, canister, _tall = _side_scene(
+        np.random.default_rng(4)
+    )  # the world as it is: the canister at (0.70, -0.55)
+    box = _pixel_box(_project(canister[canister[:, 2] > SIDE_TABLE + model.dims[2] - 0.025]))
+    seen = (uv[:, 0] >= 0) & (uv[:, 0] < 640) & (uv[:, 1] >= 0) & (uv[:, 1] < 400)
+    R_true = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])  # the camera as it stands: level, along +x
+    T_true = np.eye(4)
+    T_true[:3, :3], T_true[:3, 3] = R_true, SIDE_CAM
+    pc = (pts - SIDE_CAM) @ R_true  # its cloud, in its colour frame
+    T_lc = np.array([[0.0, 0.0, 1.0, 0.01], [-1.0, 0.0, 0.0, 0.02], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    off = math.radians(14.0)
+    T_mount = cc.rotation(SIDE_CAM[:2], off) @ T_true @ np.linalg.inv(T_lc)  # arm <- its link, as TF has it: 14 deg off
+    world = _World(seg_msgs=_every(0.1, 30.0, [("food container", 0.88, box)]))
+    world.grab.cloud_in_color_frame = lambda depth=None, stride=1: (pc[seen], uv[seen])
+    world.grab.link_frame = "scene_camera"
+    world.grab.lookup = lambda parent, child: T_mount
+    world.grab.link_to_color = lambda: T_lc
+    world.grab.depth_to_color = lambda: np.eye(4)
+    loc = ss.SceneLocator.__new__(ss.SceneLocator)
+    loc.spins, loc.model, loc.table_z, loc.base_frame, loc.tag_px, loc.T_base_link = (
+        False,
+        model,
+        None,
+        "arm",
+        None,
+        None,
+    )
+    loc.last_why, loc.last_timing, loc.last_boxes, loc.last_seg_state, loc.moved_note = None, {}, {}, None, None
+    loc.seg_box, loc.instance_id, loc.on_sighting = "as_is", None, None
+    loc.grab, loc.seg, loc._clock, loc._sleep = world.grab, world.rung, world.clock, world.sleep
+    loc.check = cc.CameraCheck(mode="run")
+    assert np.allclose(loc.base_to_color(), cc.rotation(SIDE_CAM[:2], off) @ T_true)  # (through the link frame)
+    stands = np.array([0.70, -0.55])
+    fix = loc.locate(3.0)
+    assert fix is not None, loc.last_why
+    wrong = np.array(cc.turn_xyz(SIDE_CAM[:2], off, (*stands, 0.0))[:2])  # 14 deg round the lens
+    assert np.hypot(*(np.array(fix.top_xyz[:2]) - wrong)) < 0.015
+    assert np.hypot(*(np.array(fix.top_xyz[:2]) - stands)) > 0.10
+    d = cc.adopt(None, loc, fix, (*stands, fix.top_xyz[2] - 0.04), paired=cc.BY_TIE)  # the wrist has it where it stands
+    assert d.turn_deg == pytest.approx(-14.0, abs=1.5) and cc.in_force(loc) == (d.turn_rad, d.along_m)
+    told = []
+    loc.on_sighting = lambda sighting, age_s: told.append(sighting)
+    again = loc.locate(3.0)
+    assert again is not None, loc.last_why
+    assert np.hypot(*(np.array(again.top_xyz[:2]) - stands)) < 0.015  # on the canister
+    assert again.top_xyz[2] == pytest.approx(fix.top_xyz[2], abs=0.003)  # heights are not moved
+    assert again.table_z_scene == pytest.approx(fix.table_z_scene, abs=0.003)
+    assert told and all(
+        np.hypot(*(np.array(s.top[:2]) - np.array(again.top_xyz[:2]))) < ss.VOTE_TOL_M for s in told[-2:]
+    )
+    assert np.allclose(loc.base_to_link(raw=True), T_mount)  # the mount itself: as TF has it
+    assert np.allclose(loc.base_to_link(), cc.rotation(SIDE_CAM[:2], off + d.turn_rad) @ T_true @ np.linalg.inv(T_lc))
+    assert loc.look_record()["camera_check"]["by"] == "run"
+    assert np.hypot(*(np.array(cc.raw_xyz(loc, again.top_xyz)[:2]) - wrong)) < 0.015  # what is kept for a refit

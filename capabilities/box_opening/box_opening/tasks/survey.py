@@ -99,8 +99,8 @@ REST_NEAR_LINKS = ("half_arm",)
 # [-0.5, -0.5, -0.5, 0.5] on arm_end_effector_link, the OAK's images turned 180 deg on the device),
 # looking along the tool, the image's long side along -x of the tool, its top toward +y
 OPTICAL_IN_TOOL = np.diag([-1.0, -1.0, 1.0])
-# the lens from tool_frame, where the camera config gives none (camera_oak_wrist.yaml
-# wrist_lens_in_hand_m: [0, 0.065, -0.105], the fitted mount)
+# the lens from tool_frame, where no camera config is named (camera_oak_wrist.yaml's own figure, the fitted
+# mount). A run's is camera_of's: the robot's own calibration, its axes too
 LENS_IN_TOOL_M = (0.0, 0.065, -0.105)
 # the wrist OAK's colour stream, where the camera has sent none yet: 640 x 400, fy 398 px
 NOMINAL_K = ((398.0, 0.0, 320.0), (0.0, 398.0, 200.0), (0.0, 0.0, 1.0))
@@ -208,31 +208,41 @@ class Camera:
         return R_tool, np.asarray(cam_xyz, float) - R_tool @ self.lens
 
 
-def camera(lens=None, k=None, size=None):
-    """The Camera: the lens from the camera config's wrist_lens_in_hand_m (`lens`), the
+def camera(lens=None, k=None, size=None, optical=None):
+    """The Camera: the lens from the camera config's wrist_lens_in_hand_m (`lens`), its optical axes
+    in the tool frame (`optical`: the robot's calibrated mount's, where it can be read), the
     intrinsics the camera sent (`k`, `size`), each nominal where not given."""
     return Camera(
         lens=np.asarray(LENS_IN_TOOL_M if lens is None else lens, float).reshape(3),
-        optical=OPTICAL_IN_TOOL.copy(),
+        optical=OPTICAL_IN_TOOL.copy() if optical is None else np.asarray(optical, float).reshape(3, 3),
         k=np.asarray(NOMINAL_K if k is None else k, float).reshape(3, 3),
         size=tuple(int(v) for v in (NOMINAL_SIZE if size is None else size)),
     )
 
 
 def camera_of(watcher, camera_cfg_name=None):
-    """The Camera for this run: the camera config's lens, the grabber's newest intrinsics."""
-    lens = None
+    """The Camera for this run: the lens and the optical axes where the robot's own calibration has
+    them (d405.wrist_camera_in_hand: gen_1_5's mount is 1.5 deg off square, 10 px at the frame's
+    edge against VIEW_MARGIN_PX's 8), else the camera config's lens and the square mount; the
+    grabber's newest intrinsics."""
+    lens = optical = None
     try:
-        from box_opening.perception.d405 import camera_config
+        from box_opening.perception.d405 import camera_config, wrist_camera_in_hand
 
-        lens = camera_config(camera_cfg_name).get("wrist_lens_in_hand_m") if camera_cfg_name else None
+        if camera_cfg_name:
+            lens, optical, _where = wrist_camera_in_hand(camera_config(camera_cfg_name))
     except Exception:  # noqa: BLE001 - a config without it: the fitted mount's
-        lens = None
+        lens = optical = None
     g = getattr(watcher, "grab", None)
     k = getattr(g, "k", None)
     color = getattr(g, "color", None)
     size = None if color is None or np.ndim(color) < 2 else np.shape(color)[:2]
-    return camera(lens=lens, k=k if k is not None and size is not None else None, size=size if k is not None else None)
+    return camera(
+        lens=lens,
+        k=k if k is not None and size is not None else None,
+        size=size if k is not None else None,
+        optical=optical,
+    )
 
 
 @dataclass(frozen=True)
@@ -1293,11 +1303,21 @@ def fly_view(ctx, runner, view, band, execute):
     to the counter band (Band.path_refusal), and flown as a look flies (core.as_look: slow, easing
     gently out of rest and into it, under the run's own gains; the owner, 2026-11-16: "we need to make
     the arm look more docile here because it looks snappy and scary"): ("flown" | "refused" |
-    "stopped", why)."""
+    "stopped", why). A view the arm already stands at is flown already: nothing is planned or sent."""
     from box_opening.constants import LOOK_SPEED
+    from box_opening.geometry import ang_diff
     from box_opening.primitives.core import PlanRefused, PlanState, _full_world, _plan_motion, as_look
+    from box_opening.runtime.client import PlannerClient
 
     q0 = ctx.client.joints()
+    # Already there: after a line-up's Open the run's first view is the pose the wrist holds (the same
+    # candidates from the same rest pose, no home in between). A plan from a pose to itself has no length,
+    # and the driver's gate refuses one ("non-monotonic time_from_start"), which read here as a look stopped
+    # part way and ended the run. As near as a plan's own end is held to its goal (PLAN_END_RAD) is there.
+    off = max(abs(ang_diff(a, b)) for a, b in zip(q0, view.joints, strict=False))
+    if off <= PlannerClient.PLAN_END_RAD:
+        log.info("[press_demo] %s: the arm already stands there (%.4f rad off): nothing to fly" % (view.name, off))
+        return "flown", None
     leg = None
     for _ask in range(SURVEY_PLAN_TRIES):
         try:
@@ -1314,6 +1334,11 @@ def fly_view(ctx, runner, view, band, execute):
         except PlanRefused as e:  # a plan that ends elsewhere than asked: asked again (SURVEY_PLAN_TRIES)
             why = str(e)
         except RuntimeError as e:
+            # A Ctrl+C asked for while the plan was waited on (no goal in flight: the handler raises) comes
+            # out of rclpy's message take as a RuntimeError (PlannerClient's own note): the client's abort
+            # flag says what it was. Read as a refusal, the line-up went on watching, deaf to the cancel.
+            if getattr(getattr(ctx.client, "_abort", None), "requested", False):
+                raise KeyboardInterrupt from e
             return "refused", str(e)
     if leg is None:
         return "refused", why
@@ -1330,6 +1355,18 @@ def fly_view(ctx, runner, view, band, execute):
 
 
 def run_survey(node, ctx, runner, watcher, execute, rest=None, camera_cfg_name=None, front=False, hint=None):
+    """The survey (_run_survey), and its finder's last answer left on ctx.wrist_find (None where it judged
+    no frame): what else the wrist's frames held beside a find is asked of it afterwards (whether the wrist's
+    find and the scene camera's fix are one container: press_demo.cameras_paired)."""
+    out = _run_survey(node, ctx, runner, watcher, execute, rest, camera_cfg_name, front, hint)
+    try:
+        ctx.wrist_find = out.find
+    except Exception:  # noqa: BLE001 - a context that cannot hold it: nothing is then known of other tops
+        pass
+    return out
+
+
+def _run_survey(node, ctx, runner, watcher, execute, rest=None, camera_cfg_name=None, front=False, hint=None):
     """The survey (the module's note) from where the arm stands, its rest pose `rest`: a Survey.
     Each step is noted ('wrist_survey'): the views chosen, and per view where it looked from and
     what the finder said.
@@ -1517,35 +1554,48 @@ LINE_UP_VIEW = "line-up:view"
 LINE_UP_REST = "line-up:rest"
 
 
-def _fix_line(fix, age_s):
+def _fix_line(fix, age_s, far=False):
     """A fix as the engine's line-up reads it (tasks/box_watch's line): the lid's top, the table it was read
-    on, how old the frame is, and `rough` for a lid the view cut (enough to say which way to move, never to
-    ask on)."""
+    on, how old the frame is, and `rough` for a lid the view cut or one out of the arm's reach (`far`:
+    WristFind.far): enough to say which way to move, never to ask on."""
     table_z = float(fix.table_z_scene)
     return {
         "fix": {
             "xyz": [round(float(v), 4) for v in fix.top_xyz],
             "table_z": round(table_z, 4) if math.isfinite(table_z) else None,
             "age_s": round(max(0.0, float(age_s)), 3),
-            "rough": bool(getattr(fix, "partial", "") or getattr(fix, "rough", False)),
+            "rough": bool(far or getattr(fix, "partial", "") or getattr(fix, "rough", False)),
             "by": "wrist",
         }
     }
 
 
-def watch_front(node, ctx, runner, watcher, execute, say, stop, rest=None, camera_cfg_name=None, hint=None, also=None):
+def watch_front(
+    node, ctx, runner, watcher, execute, say, stop, rest=None, camera_cfg_name=None, hint=None, also=None, judge=None
+):
     """The line-up's eyes, with the wrist (owner 2026-11-16: "keep the wrist look"): the wrist turned, as a
     look flies, to the front view that shows the most of where the arm presses (angled_views' first; the
     one at `hint`, where the scene camera has the box, before it), and from there every wrist frame judged
     as it comes until `stop()`, the user driving the chair the while. Each frame is judged alone (the box
-    moves between them), and with no test of reach: a box the arm cannot reach is the one the user is told
-    to bring nearer. `say(line)`: a fix for each frame that shows the container (_fix_line), "none" and why
+    moves between them). A lid-sized top out of the arm's reach is no rival of one within it, as in the run's
+    own survey (_within_reach); where none is within reach, the one nearest the arm alone is said roughly
+    (wrist_finder's far_nearest): a box the arm cannot reach is the one the user is told to bring nearer.
+    `say(line)`: {"view": {"joints": [7]}} once, the joints the arm stands at with its wrist at the view;
+    then a fix for each frame that shows the container (_fix_line), "none" and why
     at most every LINE_UP_NONE_S where one does not. `also()`: called on a frame that shows none (the scene
-    camera's own look, which may see what the wrist does not).
+    camera's own look, which may see what the wrist does not). `judge(fix, find)`: the caller's word on a find
+    (None: every find is said): why it is not one to say, said as that frame's "none" in the fix's place, or
+    None.
 
-    Only the three wrist joints move, once, and the arm then stands until the caller moves it on (the run)
-    or back (rest_wrist). ("watched", None) at `stop()`; ("none" | "refused" | "stopped", why) where the
-    wrist was not turned at all, or its turn stopped part way (the arm holds there)."""
+    The three wrist joints turn, once, and the arm then stands until the caller moves it on (the run) or
+    back (rest_wrist). The view is the rest pose itself with its wrist turned, as every front view of the
+    run's own survey is: the four joints above the wrist, which stand within the start's tolerance of rest
+    (the spring's hold after a run leaves them a few hundredths of a radian off), are brought onto it in the
+    same motion, a centimetre or two at the hand.
+
+    ("watched", None) at `stop()`; ("none" | "refused" | "stopped", why) where the wrist was not turned at
+    all (`stop()` already true before the turn among them), or its turn stopped part way (the arm holds
+    there)."""
     from box_opening.constants import HOME
     from box_opening.perception import wrist_finder as wf
     from box_opening.runtime import approach
@@ -1560,6 +1610,10 @@ def watch_front(node, ctx, runner, watcher, execute, say, stop, rest=None, camer
     if not views:
         return "none", why
     view = replace(views[0], name=LINE_UP_VIEW)
+    if stop():
+        # the engine's answer came while the views were chosen: a wrist turned out now would only be turned
+        # straight back
+        return "none", "stopped before the turn"
     state, why = fly_view(ctx, runner, view, FrontBand(check, rest), execute)
     if state != "flown":
         runner.note("line_up", stage=view.name, flown=False, why=why)
@@ -1567,29 +1621,39 @@ def watch_front(node, ctx, runner, watcher, execute, say, stop, rest=None, camer
     if not execute:
         return "none", "a preview ends at the line-up's view: its frames need --execute"
     runner.wait_still(view.name)
+    # where the arm stands with its wrist at the view, said once: the joints the run after the go starts its
+    # reach from, which the engine hands its proof of that reach (reach_probe's q_from)
+    say({"view": {"joints": [round(float(q), 4) for q in ctx.client.joints()]}})
     n = found = 0
     said_none = None
+    within = _within_reach(model)
     while not stop():
         frame, snap, _pose, why = grab_frame(node, watcher, None, view.name, n=1, timeout_s=LINE_UP_FRAME_S)
-        fix = None
+        fix, far = None, False
         if frame is not None:
             n += 1
-            find = wf.find_container([frame], model, check_buttons=False)
-            fix, why = find.fix, find.why
+            find = wf.find_container([frame], model, check_buttons=False, reachable=within, far_nearest=True)
+            fix, why, far = find.fix, find.why, find.far
+        # (the finder's own word already names the camera; "no frame" does not)
+        none = str(why)[:280] if str(why).startswith("wrist camera:") else "wrist camera: %s" % str(why)[:260]
+        if fix is not None and judge is not None:
+            refused = judge(fix, find)
+            if refused is not None:
+                fix, none = None, str(refused)[:300]
         if fix is not None:
             found += 1
             age = 0.0
             if node is not None and getattr(snap, "color_stamp", None) is not None:
                 stamp = snap.color_stamp
                 age = (node.get_clock().now().nanoseconds - (int(stamp.sec) * 10**9 + int(stamp.nanosec))) / 1e9
-            say(_fix_line(fix, age))
+            say(_fix_line(fix, age, far=far))
             continue
         if also is not None:
             also()
         now = time.monotonic()
         if said_none is None or now - said_none >= LINE_UP_NONE_S:
             said_none = now
-            say({"none": "wrist camera: %s" % str(why)[:260]})
+            say({"none": none})
     runner.note("line_up", stage="watched", frames=n, found=found)
     return "watched", None
 

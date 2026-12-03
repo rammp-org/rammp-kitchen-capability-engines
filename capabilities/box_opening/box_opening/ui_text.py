@@ -7,6 +7,8 @@ Text only: nothing here decides anything. No ROS imports (the UI tests load it).
 
 from capability_ui import wording as W
 
+from .guide import K_FAULT, K_NOT_CHOSEN, K_SEVERAL
+
 TITLE = "Opening the container"
 
 DONE = "The container is open. The lid is on the table beside it."
@@ -90,6 +92,28 @@ WORDS = {
     "line_up_unavailable": ("Lining up couldn't start.", "Nothing was pressed.", None),
 }
 
+# An end whose error code's words are not true of it says what it was instead: the error carries one of these keys
+# as its `says` (node.saying), and here is (what happened, what to do, None: its code's). Where the arm is stays its
+# code's: "Nothing was pressed." for every one. Box opening's own, each true of every case that shows it (the review
+# of 2026-11-19): a line-up's three ends that share not_lined_up with "not in place" and are not that, its fourth
+# request to be guided in one goal, and the three ends of a find or a line-up on what no moving of the chair cures
+# (not_found; guide.K_*). None of them tells the person to change what stands on the table.
+NO_ANSWER, UI_GONE, NOT_SEEN, DISAGREE = "no_answer", "ui_gone", "not_seen", "disagree"
+SAYS = {
+    # the person was in place and asked, and did not answer
+    NO_ANSWER: ("No answer came in time.", None),
+    # the bridge stopped showing the line-up's panel (it refused the goal's token, or its app went)
+    UI_GONE: ("The screen lost the arm's panel.", None),
+    NOT_SEEN: ("The arm never saw the container.", None),
+    DISAGREE: ("Ready three times, and the arm could not go on.", "Try again."),
+    # something in view that nothing ties to the selected container: it may be the very one chosen
+    K_NOT_CHOSEN: ("The arm cannot tell which container you chose.", "Choose it again, then try again."),
+    # two lid-sized tops: the second may be no container at all
+    K_SEVERAL: ("The arm cannot choose between two things that could be the container.", "Try again."),
+    # a camera, its pose or calibration, the scene segmenter, the watch: all that "vision" is here
+    K_FAULT: ("The arm's vision is not working.", "Try again."),
+}
+
 NOT_ALLOWED = (
     "Opening the container is switched off on this robot: it runs only when someone is at the emergency stop. "
     "Nothing moved."
@@ -109,16 +133,20 @@ def stopped(held=False, killed=False):
     return W.failure_text(STOPPED, HELD if held else None, HELD_TODO if held else None)
 
 
-def failure(error_code, message, killed=False):
+def failure(error_code, message, killed=False, says=None):
     """The failed notice for an EngineError (`error_code`, its `message`): the code's own words, else the shared
     rules' plain words for the raw message (an e-stop, a planner failure), and where the arm is. `killed`: the
-    run was killed (its stop's last resort), and no state is said."""
+    run was killed (its stop's last resort), and no state is said. `says`: the error's own key in SAYS, where its
+    code's words are not true of it (what happened and what to do; where the arm is stays the code's)."""
     held = "still in the fingers" in str(message)
     if error_code in WORDS:
         reason, state, todo = WORDS[error_code]
     else:
         reason, todo = W.explain(message)
         state = None if todo else CHECK_ARM
+    if says in SAYS:
+        reason, own_todo = SAYS[says]
+        todo = own_todo or todo
     if killed:
         reason = reason if reason == KILLED else f"{reason} {KILLED}"
         state, todo = None, CHECK_ARM

@@ -69,6 +69,7 @@ START_WAIT_TEST_S = 0.2  # START_WAIT_S in the never-started test
 FAST_SETTLE_ARGS = ["-p", "arm.goal_accept_s:=0.1", "-p", "arm.cancel_settle_s:=0.1"]
 FAST_SETTLE_ARGS += ["-p", "arm.close_stream_wait_s:=0.1", "-p", "arm.go_to_settle_s:=0.1"]
 EXECUTE_DELAY_S = 0.5  # how long the two-goal test holds back each goal's execute
+CANCEL_AHEAD_TEST_S = 0.2  # CANCEL_AHEAD_S in the test of a kept cancel that goes stale
 
 
 def wait_until(condition, timeout_s=WAIT_S):
@@ -979,6 +980,74 @@ def test_a_late_acceptance_does_not_take_over_the_next_run(env, monkeypatch):
     handle_b = SimpleNamespace(request=goal_b, execute=lambda: None)
     engine._on_accepted(handle_b)
     assert engine._current.goal is handle_b
+
+
+# -- a Control.CANCEL that overtakes its goal -------------------------------------------------
+
+
+def activate(engine):
+    """The orchestrator's activate: at a selection, and again right before each goal it sends."""
+    engine._on_activate(Activate.Request(instance_id="counter_1"), Activate.Response())
+
+
+def control(engine, command):
+    return engine._on_control(Control.Request(command=command), Control.Response())
+
+
+def test_a_cancel_that_overtakes_its_goal_cancels_that_goal_without_running_it(env):
+    """The orchestrator forwards a cancel from the moment it starts an execution, and sends the goal
+    only after pushing its token and activating the engine again. A CANCEL in between found no run,
+    was answered "ok" and dropped, and the action ran to its end after the user's cancel (box
+    opening's rig, 2026-11-12). It is kept for that goal, which ends cancelled without execute()
+    being called; once: the next goal runs."""
+    ran = []
+    engine = env.make(lambda engine, ctx: ran.append(1))
+    activate(engine)  # the selection
+    answer = control(engine, Control.Request.CANCEL)
+    assert answer.accepted and answer.message.endswith("the one about to start is cancelled)")
+    activate(engine)  # the one right before the goal
+    assert env.run(engine).status == Result.STATUS_CANCELLED and ran == []
+    activate(engine)
+    assert env.run(engine).status == Result.STATUS_SUCCESS and ran == [1]
+
+
+def test_a_cancel_that_comes_after_its_goal_ended_cancels_no_later_goal(env):
+    """The review of PR #87 (2026-12-03, REVIEW_RULES C4): box opening kept a CANCEL that came with
+    no action running for whatever goal started within 3 s. The orchestrator forwards a cancel until
+    it has the result, so one can come after the goal has ended: that goal's, and the next goal runs
+    however soon it comes."""
+    ran = []
+    engine = env.make(lambda engine, ctx: ran.append(1))
+    activate(engine)
+    assert env.run(engine).status == Result.STATUS_SUCCESS
+    assert control(engine, Control.Request.CANCEL).message == "ok (no action running)"
+    activate(engine)  # the orchestrator's selection again, then its activate before the next goal
+    activate(engine)
+    assert env.run(engine).status == Result.STATUS_SUCCESS and ran == [1, 1]
+
+
+def test_a_kept_cancel_goes_at_a_hibernate_or_in_time_and_nothing_else_is_kept(env, monkeypatch):
+    ran = []
+    engine = env.make(lambda engine, ctx: ran.append(1))
+    # standalone (never activated) no goal is due: a CANCEL with none running is dropped, as ever
+    assert control(engine, Control.Request.CANCEL).message == "ok (no action running)"
+    assert env.run(engine).status == Result.STATUS_SUCCESS
+    # the execution it was kept for never sent its goal: the orchestrator hibernates the engine
+    activate(engine)
+    control(engine, Control.Request.CANCEL)
+    engine._on_hibernate(Hibernate.Request(), Hibernate.Response())
+    activate(engine)
+    assert env.run(engine).status == Result.STATUS_SUCCESS
+    # a goal that comes CANCEL_AHEAD_S after it is not the one it was for
+    monkeypatch.setattr(engine_module, "CANCEL_AHEAD_S", CANCEL_AHEAD_TEST_S)
+    activate(engine)
+    control(engine, Control.Request.CANCEL)
+    time.sleep(2 * CANCEL_AHEAD_TEST_S)
+    assert env.run(engine).status == Result.STATUS_SUCCESS
+    # a pause with no action running is nothing to keep
+    activate(engine)
+    assert control(engine, Control.Request.PAUSE).message == "ok (no action running)"
+    assert env.run(engine).status == Result.STATUS_SUCCESS and ran == [1, 1, 1, 1]
 
 
 def test_the_stop_budget_follows_the_arm_parameters(env):

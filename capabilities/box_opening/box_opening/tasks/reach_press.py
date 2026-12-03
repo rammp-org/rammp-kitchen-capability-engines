@@ -101,12 +101,14 @@ from box_opening.constants import (
     COMPLIANT_RUN_GAINS,
     CONTACT_SPEED,
     DRIFT_REPLAN_RAD,
+    FINGERS_PAST_MODEL_M,
     FREE_LINE_SPEED,
     HOME_SPEED,
     IMPEDANCE_KQ,
     IMPEDANCE_NAMES,
     JOINT_VMAX,
     PLANNER_LIMIT_MARGIN_RAD,
+    TCP_OFFSET_M,
     TIP_TO_TOOL_M,
     TRANSIT_SPEED,
     CustomGains,
@@ -129,6 +131,11 @@ from box_opening.runtime.legs import Kind, Leg, can_merge, merge_groups
 from box_opening.runtime.retime import RetimeParams, positions_to_traj, retime_group
 
 REACH_TILTS_DEG = (30, 35, 40, 45)
+# run_reach_press's answer where no press plans from where the chair stands, nothing was pressed, and the
+# arm rests (or rests but for the wrist the run's own look turned): not the run's end where the engine can
+# guide the user's chair (press_demo --guide; no_way_in). press_demo then has the user move the chair,
+# finds the box again and comes back here; it never leaves the process as an exit code
+NO_WAY_IN = 7
 # How far the rest of the gripper stands above the flush lid when the
 # fingertip touches the button's centre, by tilt (URDF collision meshes with
 # the measured 131 mm fingers; 30 and 45 computed, 35 and 40 interpolated).
@@ -218,9 +225,11 @@ REACH_LOOK_RISE_M = 0.065
 AIM_FORWARD_M = 0.01
 # The closed 2F-85's lowest point at these tilts, in tool_frame, with the
 # reach attitude's roll (fingers side by side across the line to the box):
-# one fingertip's end, 11 mm past tool_frame like TCP_OFFSET_M straight down.
-CONTACT_TOOL = (0.0, -0.009, 0.011)
-TIP_MID_TOOL = (0.0, 0.0, -TIP_TO_TOOL_M)  # the finger-tip links' midpoint (client.contact_xyz)
+# one fingertip's end, past tool_frame like TCP_OFFSET_M straight down.
+CONTACT_TOOL = (0.0, -0.009, TCP_OFFSET_M)
+# the finger-tip links' midpoint (client.contact_xyz), with the gripper bolted on the flange (contact_from_tips
+# takes the run's own description's)
+TIP_MID_TOOL = (0.0, 0.0, -TIP_TO_TOOL_M)
 # Every guard below judges the gravity-compensated residual. On flatbot's
 # recording (kinematics.GravityModel) it stayed under 0.76 Nm on every wrist
 # joint through 22 s of motion; the reach lines' own model error is ~0.15.
@@ -280,8 +289,12 @@ def tool_for_contact(contact_xyz, quat):
 
 def contact_from_tips(tip_mid_xyz, quat):
     """Where the fingertip's contact point is, from the finger-tip links'
-    midpoint the arm measures at a trip (client.contact_xyz)."""
-    v = _rot(quat) @ (np.asarray(CONTACT_TOOL) - np.asarray(TIP_MID_TOOL))
+    midpoint the arm measures at a trip (client.contact_xyz). The tip links
+    ride the gripper: where the run's description has it further out of the
+    flange (the sensor puck) their midpoint is that much further along the
+    hand than TIP_MID_TOOL has it (fingers.tip_to_tool_m)."""
+    tip_mid = (0.0, 0.0, -fingers.tip_to_tool_m())
+    v = _rot(quat) @ (np.asarray(CONTACT_TOOL) - np.asarray(tip_mid))
     return [float(c) for c in np.asarray(tip_mid_xyz, float) + v]
 
 
@@ -445,7 +458,14 @@ def way_down(ctx, cfg, q_look, slide_pts, start_xyz, quat, top_z):
     if way is None:
         return None, None, why
     slide = slide_pts if way.slide is None else way.slide  # it turned lower down: the slide carries on to there
-    stroke, why = dp.compliant_stroke(chain, cfg, way.pts[-1] if way.pts else slide[-1], way.quat, top_z)
+    stroke, why = dp.compliant_stroke(
+        chain,
+        cfg,
+        way.pts[-1] if way.pts else slide[-1],
+        way.quat,
+        top_z,
+        **dp.low_top_kw(ctx),
+    )
     if stroke is None:
         return None, None, why
     # the walk or the turn passed the runner's gate in turn_walk; the slide
@@ -482,6 +502,44 @@ LOOK_PAST_REACH_M = 0.04
 # its user, lids at 0.316 and 0.357, three bearings): every lid a press reached had this at -27 mm or
 # under (0.92 m out at most), every one none reached at -24 or over.
 PRESS_PAST_REACH_M = -0.025
+
+
+def no_way_in(ctx, cfg, runner, args, why, home=False, at=None):
+    """No press plans from where the chair stands (`why`, with each tilt's reason): what the run says and
+    answers. Flatbot 2026-11-17 16:43: a box 0.79 m out, the slide in swinging the arm wide at two tilts
+    and the stroke crossing the user's padding at the two others, and the run "just ended" with the arm
+    where its look had left it. The owner: "it should NOT just fail EVER".
+
+    With the engine's guidance (`args.guide`: press_demo --guide) it is no STOP: the line says NO WAY IN,
+    the row says the run was guided, and the answer is NO_WAY_IN, on which press_demo has the user move
+    the chair and looks again. `home`: the arm stands at the look pose (the aimed button's press did not
+    plan): it goes home first, as it always has there, and only an arm that got home is guided from; one
+    that did not holds, which is the STOP it was. Without the guidance (a run by hand) everything is as
+    it was: the STOP line, the row, exit 1.
+    `at`: the lid's top (x, y, z) no press planned for, where that is NOT the place the run's find handed
+    this reach (a look again's lid: the wrist's, 16-19 cm from the scene camera's on 2026-11-20). Left
+    on ctx.no_way_in_at for press_demo, which hands the engine THAT place: the engine bars the cell
+    of the place it is handed, and handed the find's own it barred a cell the lid does not stand in
+    and asked "Ready?" with the chair unmoved (review of 2026-11-20). None: the find's own place."""
+    guided = bool(getattr(args, "guide", False))
+    word = "NO WAY IN" if guided else "STOP"
+    ctx.no_way_in = why  # press_demo hands the engine the reason with its request to guide
+    ctx.no_way_in_at = None if at is None else tuple(float(v) for v in at)
+    if not home:
+        log.info("[press_demo] %s: %s; nothing moved" % (word, why))
+        runner.note("reach_refused", why=why, **({"guided": True} if guided else {}))
+        return NO_WAY_IN if guided else 1
+    if guided:
+        # noted BEFORE the home: the engine reads a run's rows as they are written, and the home that follows
+        # is the arm going to rest for the chair's move, not the run's way home (node.Tracker)
+        runner.note("reach_refused", why=why, guided=True)
+    homed = _go_home(ctx, cfg, runner, "%s: %s — nothing was pressed" % (word, why))
+    if not guided:
+        return 1
+    if homed:
+        return NO_WAY_IN
+    log.info("[press_demo] STOP: %s, and the arm did not get home — the arm holds; nothing was pressed" % why[:200])
+    return 1
 
 
 def out_of_reach(model, top_xyz, travel_m=0.015, tilts=None):
@@ -1358,13 +1416,16 @@ class WayIn:
     the arm stands (solve_way_in): the MOVE to its look pose ([] when there),
     reach_from_here's ReachPlan, how the hand turns down (WayDown), the
     slide before the turn (None when the way down is walked) and the press
-    stroke (StrokePlan)."""
+    stroke (StrokePlan). Flown with the sight (fly_press_way_in), `stroke`
+    is the stroke that flew and `sighted` the button's xy the sight put it
+    at where it was followed; else None."""
 
     move: list
     plan: ReachPlan
     down: object
     slide: list
     stroke: object
+    sighted: tuple = None
 
 
 def solve_way_in(ctx, cfg, button, tilt, q_from):
@@ -1533,32 +1594,544 @@ def way_in_parts(legs):
     return None
 
 
+# With the free air in position, the hold that puts the driver in its joint impedance at the stroke's start
+# (client.prime_compliant) is asked for once more, this long after, where the client did not send it: no
+# /joint_states sample newer than its 0.2 s, or the driver's action server not answering within its 0.2 s.
+# 0.5 s is some 25 periods of the ~49 Hz joint stream and more than twice that wait on the server: a hiccup
+# of either is over by then, and the arm stands in position control meanwhile, which holds it. One the
+# second ask does not get past is no hiccup, and the stroke is not flown (fly_way_in).
+AIR_PRIME_RETRY_S = 0.5
+
+
 def fly_way_in(ctx, runner, legs, stroke, top_z, lookahead=None):
     """The way in flown: (results, the press's contact watch or None, the names of the legs of the
-    execution the last result is of).
+    execution the last result is of, whether the free air brought the arm over the box).
 
     One execution, as way_in_legs builds it in the joint impedance: watched from its lead (dp.watch_press)
     and flown, `lookahead` hosted in it. Its free air in position (air_position): that part first, then,
     where it arrived, the arm stood still, the driver put in its joint impedance there
     (client.prime_compliant) and AIR_SWITCH_S waited, and the stroke flown and watched as an execution of
-    its own. A free-air part that did not arrive is where it ends: no springs, no stroke, no watch."""
+    its own. A free-air part that did not arrive is where it ends: no springs, no stroke, no watch.
+    Nor is the stroke flown where that hold did not go out, asked twice (AIR_PRIME_RETRY_S apart): the
+    last result is then a refusal that says so, of a stroke that did not start.
+    `lookahead` is hosted by the one execution only, never by a stroke flown on its own: the runner's
+    lookahead_result is then None, and the caller plans after the hold (_fly_way_in).
+
+    Over the box (the last of the four): True where the free air flew as an execution of its own and
+    arrived, whatever the stroke did after. A stroke that then did not start leaves the arm at its start,
+    the hand turned down 35-60 mm over the lid — not at the look pose, where a way in of one execution
+    that did not start leaves it — and the callers bring it home from there (_home_from_over_box)."""
     from box_opening.tasks import depth_press as dp
 
     kw = {} if lookahead is None else {"lookahead": lookahead}
     parts = way_in_parts(legs) or [list(legs)]
     if len(parts) == 1:
         contact = dp.watch_press(ctx, legs, stroke, top_z)
-        return runner.run(legs, execute=True, **kw), contact, [lg.name for lg in legs]
+        return runner.run(legs, execute=True, **kw), contact, [lg.name for lg in legs], False
     air, press = parts
     res = runner.run(air, execute=True)
     if any(not r.ok for r in res):
-        return res, None, [lg.name for lg in air]
+        return res, None, [lg.name for lg in air], False
     runner.wait_still("the stroke's start, before its spring")
-    primed = bool(ctx.client.prime_compliant())
-    runner.note("air_switch", primed=primed, wait_s=AIR_SWITCH_S, at=[round(float(v), 4) for v in ctx.client.joints()])
+    primed, tries = bool(ctx.client.prime_compliant()), 1
+    if not primed:
+        time.sleep(AIR_PRIME_RETRY_S)  # at rest in position control, no goal in flight
+        primed, tries = bool(ctx.client.prime_compliant()), 2
+    runner.note(
+        "air_switch",
+        primed=primed,
+        tries=tries,
+        wait_s=AIR_SWITCH_S if primed else 0.0,
+        at=[round(float(v), 4) for v in ctx.client.joints()],
+    )
+    if not primed:
+        # No stroke on a spring the driver was never asked for. It would be the first impedance goal after
+        # a position one: the driver waits out its switch and fades the spring in under the descent, the
+        # arm flies behind its reference, and the press's contact watch reads that as a box met early — a
+        # refusal that blames the box for a hold that was not sent. Refused here instead, for what it is,
+        # as a result of a stroke that did not start (no flown_traj, no progress): the callers take the arm
+        # home from over the box
+        from box_opening.runtime.runner import LegResult
+
+        why = (
+            "the driver did not enter its joint impedance at the stroke's start: the client's request for it "
+            "did not go out, asked twice"
+        )
+        log.info("[press_demo] %s — the stroke is not flown" % why)
+        return res + [LegResult(press[0].name, "refused", False, why)], None, [lg.name for lg in press], True
     time.sleep(AIR_SWITCH_S)
     contact = dp.watch_press(ctx, press, stroke, top_z)
-    return res + runner.run(press, execute=True, **kw), contact, [lg.name for lg in press]
+    # No lookahead on this execution. The client runs what a goal hosts once the goal is accepted and only
+    # then starts to poll its stop_when (client.execute): the press's contact watch would not see the pads
+    # come down for as long as the planning took, and a planner call that outlasted the stroke would leave
+    # it never polled at all, "none seen". As one execution the same planning runs at the re-aim's start,
+    # seconds before the descent; here the execution is the descent
+    return res + runner.run(press, execute=True), contact, [lg.name for lg in press], True
+
+
+# THE SIGHT before the press (fly_press_way_in). The button is aimed once, from the look pose some 0.30 m off
+# and 25-45 deg oblique, and the hand flies to the press in one motion: the wrist mount at that range, the
+# arm's own error between two poses 15 cm and 45 deg apart, the wrist depth reading a top 20-35 mm low on an
+# oblique ray, AIM_FORWARD_M's 10 mm (fitted to another robot's mount) and the hand's lean (the real pads
+# FINGERS_PAST_MODEL_M past the point the heights go by: that times sin(lean) further out) stack to 2-3 cm
+# on a 44 mm button, and nothing checked the result before the pads came down. With the sight the way in
+# first stops with the hand turned down as the press turns it and the wrist lens over the aimed button,
+# measures the button's centre in colour frames there (perception/button_sight: no depth, which reads nothing
+# that close) and moves the real pad ends over it, level, before the stroke: what is left is the mount's
+# lens-to-pads vector. Not flown. False: the way in of 5eeecf0, as it was sent.
+SIGHT_BEFORE_PRESS = True
+# The point the heights go by this far over the top the press goes by, at the sight: the recorded tops have
+# read up to 45 mm low and the real pads end FINGERS_PAST_MODEL_M (20 mm) past it, which leaves them 15 mm
+# clear of the real lid in the worst recorded case, over its rim or outside it. The level line from there
+# and the stroke's start stand as high: nothing moves sideways lower than the sight
+SIGHT_ABOVE_M = 0.080
+# The sight: colour frames stamped after the arm stood still, until SIGHT_HITS of them place the button
+# within SIGHT_AGREE_M of each other, or SIGHT_S has passed (some 9 frames at the wrist OAK's 15 fps)
+SIGHT_HITS = 2
+SIGHT_AGREE_M = 0.002
+SIGHT_S = 0.6
+# A button sighted farther than this from the aim is not followed (the press goes by the aim): the aim's own
+# errors stack to 2-3 cm, and further than that the circle is more likely another than the button
+SIGHT_MAX_OFF_M = 0.030
+# The sight pose is solved for a stand-in target, moved by its lens's miss and solved again up to SIGHT_SOLVES
+# times, until the solved end's lens stands within SIGHT_LENS_TOL_M of over the aimed button by the arm's own
+# FK: the picture measures the rest
+SIGHT_LENS_TOL_M = 0.003
+SIGHT_SOLVES = 4
+SIGHT_VIEW_POINTS = 24  # the in-view check projects this many points round the circle it asks for
+# The real pad ends in tool_frame: FINGERS_PAST_MODEL_M past the point the heights go by
+# (depth_press.DOWN_CONTACT_TOOL). A followed sight puts THEM over the button's centre: a hand leaning by
+# `a` has them FINGERS_PAST_MODEL_M sin(a) further out than that point
+SIGHT_PADS_TOOL = (0.0, 0.0, TCP_OFFSET_M + FINGERS_PAST_MODEL_M)
+# Where the level line over the button sighted does not fly whole (a joint limit down it, near the edge of the
+# arm's reach), the pads go these parts of the way from the aim to it, the first whose line and stroke fly
+SIGHT_PARTS = (1.0, 0.75, 0.5, 0.25)
+
+
+@dataclass
+class SightWay:
+    """The way in with the sight (plan_sight): `legs`, the free air to the sight pose as one execution, the
+    hand there at joints `q` and attitude `quat`, its wrist lens over the aimed button; `tail`, the level line
+    from there to the stroke's start with the heights point (depth_press.DOWN_CONTACT_TOOL) over the aimed
+    xy `aim`, and `stroke`, the press stroke from its end: what flies where the sight is not followed (where
+    today's press comes down); `lens`, the lens in the hand it was planned by (depth_press.lens_in_hand's
+    pair); `short_deg`, how far short of straight down the hand stands there; `way_in`, the free air as a
+    WayIn (its move, plan, walk or turn and slide), for what the run reads of the way in after it flew
+    (_as_flown)."""
+
+    legs: list
+    q: list
+    quat: list
+    tail: list
+    stroke: object
+    aim: tuple
+    lens: tuple
+    short_deg: float = 0.0
+    way_in: object = None
+
+
+@dataclass
+class Sighted:
+    """What a sight measured (_sight): the button's centre in base xy (`xy`, the agreeing frames' median),
+    the last agreeing frame's button_sight.ButtonSight, how many frames agreed of how many were judged, the
+    lens in the hand it was placed by (m) and how far below the lens the arm expected the top (m)."""
+
+    xy: tuple
+    sight: object
+    hits: int
+    frames: int
+    lens_in_hand: list
+    expect_below: float
+
+
+def _sight_in_view(R_base_cam, lens_xyz, k, dist, shape, aim, top_z, model):
+    """Why the wrist camera at `lens_xyz` with axes `R_base_cam` would not have the aimed button whole in its
+    picture, or None: its seam's circle at the top `top_z`, grown by SIGHT_MAX_OFF_M, projected through `k`
+    and `dist` (frames `shape` (h, w)), must lie button_sight.EDGE_PX inside the frame's edge."""
+    import cv2
+
+    from box_opening.perception.button_sight import EDGE_PX
+
+    r = float(model.button_diameter_m) / 2.0 + SIGHT_MAX_OFF_M
+    a = np.linspace(0.0, 2.0 * math.pi, SIGHT_VIEW_POINTS, endpoint=False)
+    pts = np.c_[aim[0] + r * np.cos(a), aim[1] + r * np.sin(a), np.full(a.shape, float(top_z))]
+    pc = (pts - np.asarray(lens_xyz, float)) @ np.asarray(R_base_cam, float)
+    if (pc[:, 2] <= 0.0).any():
+        return "the button is behind the wrist camera from there"
+    d = np.zeros(5) if dist is None else np.asarray(dist, float).ravel()
+    uv = cv2.projectPoints(pc.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), np.asarray(k, float), d)[0].reshape(-1, 2)
+    h, w = shape
+    lo, hi = uv.min(axis=0), uv.max(axis=0)
+    if lo[0] < EDGE_PX or lo[1] < EDGE_PX or hi[0] > w - 1 - EDGE_PX or hi[1] > h - 1 - EDGE_PX:
+        return "the button %.0f mm round would show at u %.0f-%.0f, v %.0f-%.0f of a %dx%d frame" % (
+            2000 * r,
+            lo[0],
+            hi[0],
+            lo[1],
+            hi[1],
+            w,
+            h,
+        )
+    return None
+
+
+def plan_sight(ctx, cfg, way, top_z, grab, q_from):
+    """The sight's way in for `way` (solve_way_in's, the aimed button's top at `top_z`) from joints `q_from`
+    where it starts, before the arm moves: (SightWay, None) or (None, why).
+
+    Its end is the hand turned down as the press turns it (walk_or_turn, from the look pose
+    reach_from_here's lines go to) with the wrist lens (depth_press.lens_in_hand, on `grab`'s newest frame)
+    vertically over the aimed button and the heights point SIGHT_ABOVE_M over `top_z`: reach_from_here is
+    handed a stand-in button where the heights point is to stand, moved by the lens's miss by the arm's FK at
+    the solved end until within SIGHT_LENS_TOL_M. No turn lower down (TURN_LOW_ABOVE_M) is tried: the sight
+    is at its height or not at all. From there the level line holding that attitude to the heights point over
+    the aimed xy, and the press stroke from its end. Each a line the runner flies (depth_press.line_refusal),
+    the lines walk_or_turn re-plans round the chair held to the same guard, the aimed button whole in the
+    picture there (_sight_in_view), the free air one execution."""
+    from box_opening.runtime import approach
+    from box_opening.tasks import depth_press as dp
+
+    k, color = getattr(grab, "k", None), getattr(grab, "color", None)
+    if k is None or color is None:
+        return None, "no wrist frame yet"
+    pair = dp.lens_in_hand(ctx, grab)
+    if pair is None:
+        return None, "no camera pose for the wrist lens (TF)"
+    lens = np.asarray(pair[0], float)
+    r_hc = np.eye(3) if pair[1] is None else np.asarray(pair[1], float)
+    chain = approach._chain()
+    aim = np.asarray(way.plan.button[:2], float)
+    top = float(top_z)
+    target = aim.copy()  # where the heights point is asked to stand
+    for _ in range(SIGHT_SOLVES):
+        stand_in = (float(target[0]), float(target[1]), top + SIGHT_ABOVE_M - REACH_START_M)
+        move, plan, why = reach_from_here(ctx, cfg, stand_in, way.plan.tilt_deg, need_stroke=False, q=q_from)
+        if plan is None:
+            return None, why
+        down, why = walk_or_turn(ctx, move[-1] if move else q_from, plan.slide_pts, plan.start_xyz, plan.quat)
+        if down is None:
+            return None, "the way down to it (%s)" % why
+        q = [float(v) for v in (down.pts[-1] if down.pts else plan.slide_pts[-1])]
+        R, t = (np.asarray(v, float) for v in chain.fk(q))
+        miss = aim - (t + R @ lens)[:2]
+        if math.hypot(*miss) <= SIGHT_LENS_TOL_M:
+            break
+        target = target + miss
+    else:
+        return None, "its lens ends %.0f mm from over the button after %d solves" % (
+            1000 * math.hypot(*miss),
+            SIGHT_SOLVES,
+        )
+    why = _sight_in_view(R @ r_hc, t + R @ lens, k, getattr(grab, "dist", None), color.shape[:2], aim, top, ctx.model)
+    if why is not None:
+        return None, "the button is not in view from over it, the hand %.0f deg short of straight down: %s" % (
+            down.short_deg,
+            why,
+        )
+    tail, stroke, why = _level_and_stroke(
+        ctx,
+        cfg,
+        q,
+        down.quat,
+        dp.DOWN_CONTACT_TOOL,
+        aim,
+        top,
+        lambda goal, around: chain.straight_line(q, goal, down.quat, **around),
+    )
+    if tail is None:
+        return None, "from it over the aimed button, %s" % why
+    slide = None if down.walked else plan.slide_pts
+    for name, pts in [("the move to its look pose", move), ("the slide in", slide or [])]:
+        why = dp.line_refusal(chain, pts)
+        if why is not None:
+            return None, "%s: %s" % (name, why)
+    # the free air as way_in_legs builds it, no stroke: one execution in the joint impedance
+    air = WayIn(move, plan, down, slide, dataclasses.replace(stroke, legs=[]))
+    legs = way_in_legs(ctx, cfg, air, air=False)
+    if len(way_in_parts(legs) or []) != 1:
+        return None, "its free air does not fly as one execution"
+    aim = (float(aim[0]), float(aim[1]))
+    return SightWay(legs, q, list(down.quat), tail, stroke, aim, pair, down.short_deg, air), None
+
+
+def _sight_way(ctx, cfg, runner, way, legs, top_z, eyes):
+    """(SightWay, None, ms) for the press's way in `way` (flown today as `legs`), or (None, why there is
+    none, ms): with the free air in position (air_position) the stroke already flies on its own after it, and
+    there is no sight; nor without the run's wrist camera (`eyes`: the node and the watcher whose grab holds
+    its newest frame). The arm stands still first: the lens in the hand is read at rest (plan_sight). A plan
+    that raises is no sight: the way in as before. `ms`: how long plan_sight took (its solves are paid on
+    every press, a sight or not), None where it was not asked."""
+    if air_position():
+        return None, "the free air flies in position control (%s=position)" % AIR_CONTROL_ENV, None
+    grab = getattr(eyes[1], "grab", None) if eyes is not None and len(eyes) > 1 else None
+    if eyes is None or eyes[0] is None or grab is None:
+        return None, "no wrist camera on this run", None
+    if not legs:
+        return None, "no way in to fly", None
+    runner.wait_still("the sight's plan")
+    t0 = time.monotonic()
+    try:
+        sight, why = plan_sight(ctx, cfg, way, top_z, grab, [float(v) for v in legs[0].traj.points[0].positions])
+    except Exception as e:  # noqa: BLE001 - a sight that cannot be planned is no reason not to press
+        sight, why = None, "its plan raised %s: %s" % (type(e).__name__, e)
+    return sight, why, round(1000.0 * (time.monotonic() - t0), 1)
+
+
+def _sight(ctx, eyes, sight, top_z, q):
+    """Colour frames from the wrist camera stamped after the arm stood still at joints `q` (`eyes`: the node
+    to spin and the watcher whose grab holds the newest frame), each judged once (button_sight.sight_button,
+    the button expected at the aim and `top_z` from the lens), until SIGHT_HITS place the button within
+    SIGHT_AGREE_M of each other or SIGHT_S has passed: (Sighted, None) or (None, why). The lens and the
+    hand are placed by the same joints at the same rest (depth_press.lens_in_hand's mount, the arm's FK at
+    `q`). The agreeing frame is saved as the aim's frames are."""
+    from box_opening.perception.button_sight import sight_button
+    from box_opening.perception.d405 import frame_snapshot
+    from box_opening.runtime import approach
+    from box_opening.tasks import depth_press as dp
+    from box_opening.tasks.press_demo import _spin_detect, save_aim_frame
+
+    node, grab = eyes[0], eyes[1].grab
+    R, t = (np.asarray(v, float) for v in approach._chain().fk(q))
+    aim = np.asarray(sight.aim, float)
+    after = node.get_clock().now().nanoseconds
+    seen, last, frames, pair, why = [], None, 0, None, "no wrist frame"
+    end = time.monotonic() + SIGHT_S
+    while time.monotonic() < end:
+        _spin_detect(node)
+        f = frame_snapshot(grab)
+        if f.color is None or f.k is None or f.color_stamp is None:
+            continue
+        st = dp._stamp_ns(f.color_stamp)
+        if st <= after or (last is not None and st <= last):
+            continue  # shot while the arm was still moving, or not newer than the last judged
+        last, frames = st, frames + 1
+        if pair is None:
+            pair = dp.lens_in_hand(ctx, grab, still_since_ns=after)
+            if pair is None:
+                why = "no camera pose for the wrist lens (TF)"
+                continue
+        lens = t + R @ np.asarray(pair[0], float)
+        r_hc = np.eye(3) if pair[1] is None else np.asarray(pair[1], float)
+        s, why = sight_button(f.color, f.k, f.dist, R @ r_hc, ctx.model, aim - lens[:2], lens[2] - float(top_z))
+        if s is None:
+            continue
+        xy = lens[:2] + np.asarray(s.off_xy, float)
+        seen.append(xy)
+        near = [o for o in seen if math.hypot(*(o - xy)) <= SIGHT_AGREE_M]
+        if len(near) >= SIGHT_HITS:
+            save_aim_frame(grab, s, "sight", frame=(f, None, {}))
+            mid = np.median(near, axis=0)
+            below = float(lens[2]) - float(top_z)
+            lens_in_hand = [float(v) for v in pair[0]]
+            return Sighted((float(mid[0]), float(mid[1])), s, len(near), frames, lens_in_hand, below), None
+    return None, "%d frame(s) after the arm stood still, %s (last: %s)" % (
+        frames,
+        "none agreeing" if seen else "the button in none",
+        why,
+    )
+
+
+def _level_and_stroke(ctx, cfg, q, quat, point_tool, xy, top_z, solve):
+    """From the hand at joints `q` holding attitude `quat`: (the level line that puts the hand's `point_tool`
+    (tool_frame) over `xy` at its height, the press stroke from its end, None), or (None, None, why).
+    `solve(goal, around)`: the line's joint points to the tool frame's `goal` (the planned joints' straight
+    line, plan_sight; the live joints', _over), re-planned round the chair as the way in's are (`around`).
+    Each a line the runner flies (depth_press.line_refusal)."""
+    from box_opening.runtime import approach
+    from box_opening.runtime.kinematics import around_body
+    from box_opening.tasks import depth_press as dp
+
+    chain = approach._chain()
+    R, t = (np.asarray(v, float) for v in chain.fk(q))
+    p = t + R @ np.asarray(point_tool, float)
+    goal = [float(t[0] + xy[0] - p[0]), float(t[1] + xy[1] - p[1]), float(t[2])]
+    pts, why = solve(goal, around_body(chain, way_in_guard(ctx, chain, top_z)))
+    if pts is None:
+        return None, None, "the level line over it is not one the arm flies (%s)" % why
+    stroke, why = dp.compliant_stroke(chain, cfg, pts[-1] if pts else q, quat, top_z, **dp.low_top_kw(ctx))
+    if stroke is None:
+        return None, None, "the stroke from over it (%s)" % why
+    for name, line in [("the level line over it", pts)] + [(name, line) for name, line, _speed in stroke.legs]:
+        why = dp.line_refusal(chain, line)
+        if why is not None:
+            return None, None, "%s: %s" % (name, why)
+    return pts, stroke, None
+
+
+def _over(ctx, cfg, q, point_tool, xy, sight, top_z, planned=False):
+    """_level_and_stroke from the sight, the arm still at joints `q`, the line solved from the live joints
+    (_line); `planned`: the sight's own planned tail where the arm stands at its start (_line_from)."""
+
+    def solve(goal, around):
+        if planned:
+            return _line_from(ctx, sight.tail, goal, sight.quat, **around)
+        return _line(ctx, goal, sight.quat, **around)
+
+    return _level_and_stroke(ctx, cfg, q, sight.quat, point_tool, xy, top_z, solve)
+
+
+def _toward(ctx, cfg, q, sight, xy, top_z):
+    """The real pad ends (SIGHT_PADS_TOOL) over `xy`, the button sighted, or where that line or its stroke
+    does not fly, over the first point SIGHT_PARTS of the way from the aim to it whose do: (line, stroke,
+    the part, why the whole way does not fly or None), or (None, None, None, why the whole way does not)."""
+    aim = np.asarray(sight.aim, float)
+    off = np.asarray(xy, float) - aim
+    whole = None
+    for part in SIGHT_PARTS:
+        tail, stroke, why = _over(ctx, cfg, q, SIGHT_PADS_TOOL, aim + part * off, sight, top_z)
+        if tail is not None:
+            return tail, stroke, part, whole
+        whole = whole or why
+    return None, None, None, whole
+
+
+def _as_flown(way, sight, tail):
+    """`way` (a WayIn) as the sight flew it, so that every way back reverses lines that flew, from where the
+    stroke starts back to the look pose the aim was taken from (reach_lid_off._down_backwards, _look_joints):
+    its plan the sight way's; its walk or turn the sight way's with the level line flown after it as its last
+    stretch (the arm stood a few mrad off the walk or turn's end when that line was solved from where it
+    stood: that step is in it); and the sight way's move to its own look pose, which no way back reverses on
+    its own, put in front of what is reversed last (the slide, or the walk where the way down is walked), so
+    that `move` is empty and the way back ends where the move began: the aim's look pose, where the knob is
+    then judged from as the aim was."""
+    w = sight.way_in
+
+    def joints(path):
+        return [[float(v) for v in q] for q in (path or [])]
+
+    def joined(a, b):
+        if a and b and np.allclose(a[-1], b[0], atol=1e-9):
+            return a + b[1:]
+        return a + b
+
+    move = joints(w.move)
+    down = joints(w.down.pts) or [[float(v) for v in sight.q]]
+    down += joints(tail)
+    slide = joints(w.slide) if w.slide is not None else None
+    if w.down.walked:
+        down = joined(move, down)
+    elif move:
+        slide = joined(move, slide or [down[0]])
+    way.move, way.plan, way.slide = [], w.plan, slide
+    way.down = dataclasses.replace(w.down, pts=down)
+
+
+def _fly_sight(ctx, cfg, runner, way, sight, top_z, eyes, plan_ms=None):
+    """fly_press_way_in with the sight (`sight`, plan_sight's): the free air to the sight pose as one
+    execution; where it arrived, the arm at rest, the sight (_sight); then the level line and the stroke as
+    ONE execution, the press's contact watch on it (depth_press.watch_press), in the joint impedance
+    throughout. A sight within SIGHT_MAX_OFF_M of the aim is followed: the real pad ends (SIGHT_PADS_TOOL)
+    over the centre it measured, or part of the way there where the whole does not fly (_toward), and
+    `way.sighted` set. Any other (an arm that did not come to rest, no button, frames that never agree, too
+    far, none of its lines flown, an Exception on the way to the stroke's execution): the heights point over
+    the aimed xy, where today's press comes down. `way.stroke` is the stroke that flies, and `way`'s way down
+    what flew (_as_flown), whichever: written before the stroke's execution is known to have started (a
+    caller after a stroke that did not start reads nothing of it). `plan_ms`: plan_sight's time, noted;
+    `look_ms` beside it: from the arm at rest to the sight's answer, found or not (None where it was not
+    looked for)."""
+    from box_opening.tasks import depth_press as dp
+
+    log.info(
+        "[press_demo] SIGHT: the hand turns down %.0f deg short of straight down with the wrist lens over the "
+        "aimed button, %.0f mm over its top, and looks before the stroke" % (sight.short_deg, 1000 * SIGHT_ABOVE_M)
+    )
+    res = runner.run(sight.legs, execute=True)
+    if any(not r.ok for r in res):
+        return res, None, [lg.name for lg in sight.legs], False
+    still = runner.wait_still("the sight")
+    at_rest = time.monotonic()
+    q = [float(v) for v in ctx.client.joints()]
+
+    def legs_for(tail, stroke):
+        world = _full_world(ctx)
+        press = [dp.compliant_line(ctx, "sight:tail", tail, sight.quat, free_line_speed(ctx), world)] if tail else []
+        return press + [dp.compliant_line(ctx, n, pts, stroke.quat, speed, world) for n, pts, speed in stroke.legs]
+
+    seen = off = part = whole = look_ms = None
+    try:
+        if still is not None and still[1]:
+            why = "the arm did not come to rest at the sight in %.1f s" % still[0]
+        else:
+            try:
+                seen, why = _sight(ctx, eyes, sight, top_z, q)
+            finally:
+                look_ms = round(1000 * (time.monotonic() - at_rest), 1)
+        tail = stroke = None
+        if seen is not None:
+            off = np.asarray(seen.xy, float) - np.asarray(sight.aim, float)
+            if math.hypot(*off) > SIGHT_MAX_OFF_M:
+                why = "the button sighted %.0f mm from the aim, past %.0f mm" % (
+                    1000 * math.hypot(*off),
+                    1000 * SIGHT_MAX_OFF_M,
+                )
+            else:
+                tail, stroke, part, whole = _toward(ctx, cfg, q, sight, seen.xy, top_z)
+                why = whole
+        if tail is None:
+            tail, stroke, why_aim = _over(ctx, cfg, q, dp.DOWN_CONTACT_TOOL, sight.aim, sight, top_z, planned=True)
+            if tail is None:
+                # the plan's own: the runner flies it from where the arm stands within DRIFT_REPLAN_RAD of its
+                # start and refuses it past that, and the callers bring the arm home from over the box, as
+                # where a stroke does not start
+                tail, stroke = sight.tail, sight.stroke
+                why = "%s; from here %s" % (why, why_aim)
+        press = legs_for(tail, stroke)
+    except Exception as e:  # noqa: BLE001 - a sight that fails never stops a run: the press goes by the aim
+        part, tail, stroke = None, sight.tail, sight.stroke
+        why = "the sight raised %s: %s" % (type(e).__name__, e)
+        press = legs_for(tail, stroke)
+    followed = part is not None
+    fields = dict(planned=True, followed=followed, why=None if followed else why, plan_ms=plan_ms, look_ms=look_ms)
+    if followed:
+        fields.update(part=part, whole_why=whole)
+    if seen is not None:
+        s = seen.sight
+        fields.update(
+            dx_mm=round(1000 * off[0], 1),
+            dy_mm=round(1000 * off[1], 1),
+            how=s.how,
+            hits=seen.hits,
+            frames=seen.frames,
+            below_mm=round(1000 * s.below_m, 1),
+            expect_below_mm=round(1000 * seen.expect_below, 1),
+            r_px=round(s.r_px, 1),
+            lens_in_hand_mm=[round(1000 * v, 1) for v in seen.lens_in_hand],
+        )
+    runner.note("sight", **fields)
+    if followed:
+        over = (
+            "the pads come down over it"
+            if part == 1.0
+            else "the pads come down %.0f%% of the way to it (the whole way: %s)" % (100 * part, whole)
+        )
+        log.info(
+            "[press_demo] SIGHT: the button %+.0f mm in x, %+.0f mm in y from the aim (by its %s, %d of %d frames)"
+            " — %s" % (1000 * off[0], 1000 * off[1], seen.sight.how, seen.hits, seen.frames, over)
+        )
+        way.sighted = tuple(seen.xy)
+    else:
+        log.info("[press_demo] SIGHT: not followed (%s) — pressing by the aim" % why)
+    way.stroke = stroke
+    _as_flown(way, sight, tail)
+    contact = dp.watch_press(ctx, press, stroke, top_z)
+    return res + runner.run(press, execute=True), contact, [lg.name for lg in press], True
+
+
+def fly_press_way_in(ctx, cfg, runner, way, legs, top_z, eyes=None, lookahead=None):
+    """The press's way in (`way`, solve_way_in's, flown today as `legs`, way_in_legs') onto the button whose
+    top is at `top_z`: fly_way_in's four, whichever way it flies. The one place that decides between the
+    sight and today's way in (SIGHT_BEFORE_PRESS): the sight planned (plan_sight, `eyes` the node and the
+    wrist camera's watcher), its free air, the sight and the stroke flown (_fly_sight) with the air split's
+    return (over the box once its free air arrived; `lookahead` hosted by nothing); else fly_way_in, `legs`
+    exactly as today, the reason the run says."""
+    if not SIGHT_BEFORE_PRESS:
+        return fly_way_in(ctx, runner, legs, way.stroke, top_z, lookahead=lookahead)
+    sight, why, plan_ms = _sight_way(ctx, cfg, runner, way, legs, top_z, eyes)
+    if sight is None:
+        log.info("[press_demo] SIGHT: not planned (%s) — the way in as before" % why)
+        runner.note("sight", planned=False, why=why, plan_ms=plan_ms)
+        return fly_way_in(ctx, runner, legs, way.stroke, top_z, lookahead=lookahead)
+    return _fly_sight(ctx, cfg, runner, way, sight, top_z, eyes, plan_ms=plan_ms)
 
 
 def _wrist_gravity():
@@ -1744,11 +2317,13 @@ REACH_AIM_S = 4.0
 REACH_AIM_HITS = 2
 
 
-def _aim(node, watcher, yaw, lid_z, prior_xy, runner, tag, min_hits=None):
+def _aim(node, watcher, yaw, lid_z, prior_xy, runner, tag, min_hits=None, lid_by_view=False):
     """(got, status, the knob's height above its lid in mm, the press point
     as the wrist measured it) from aim_button_at_staging, within REACH_AIM_S
-    and on REACH_AIM_HITS agreeing hits (`min_hits` where given), got's point moved AIM_FORWARD_M
-    out from the arm (aim_forward). got's z is raised by the wrist's
+    and on REACH_AIM_HITS agreeing hits (`min_hits` where given), with
+    `lid_by_view` the lid judged against `lid_z` as a frame of this view
+    measured it (lid_under_look, _aim_heights), got's point moved
+    AIM_FORWARD_M out from the arm (aim_forward). got's z is raised by the wrist's
     table offset (button_aim.ButtonAimer.fix): the height the arm and the
     scene camera are compared with. The measured point is the one the
     wrist's own readings are judged against — the lid after the press, the
@@ -1780,6 +2355,7 @@ def _aim(node, watcher, yaw, lid_z, prior_xy, runner, tag, min_hits=None):
         lid_z=lid_z,
         prior_xy=prior_xy,
         min_hits=REACH_AIM_HITS if min_hits is None else int(min_hits),
+        lid_by_view=lid_by_view,
     )
     measured = seen.get("measured_xyz", None if got is None else got[0])
     if got is not None:
@@ -1787,12 +2363,21 @@ def _aim(node, watcher, yaw, lid_z, prior_xy, runner, tag, min_hits=None):
     return got, status, seen.get("button_up_mm"), measured
 
 
-def judge_knob(node, watcher, yaw, prior_button, runner, first):
+def _aim_heights(prior_button, look):
+    """(lid_z, the rest of _aim's arguments) for an aim at `prior_button`: its own top, or `look`
+    (lid_under_look's top) with the lid judged against it as it is. The table is the run's either way."""
+    if look is None:
+        return prior_button[2], {}
+    return look, {"lid_by_view": True}
+
+
+def judge_knob(node, watcher, yaw, prior_button, runner, first, look=None):
     """The open/shut call before the press (press_demo.knob_call) on
     `first`, the look's aim (_aim's got, status, knob mm, measured). A
     knob read neither flush nor up, or not read, is aimed at once more from
-    the same pose ('reach-recheck'), and that aim decides where it read the
-    knob: still in between, the box is taken for open (the wrist study's
+    the same pose ('reach-recheck'), judged against the lid top the first
+    was (`look`: lid_under_look's, _aim_heights), and that aim decides
+    where it read the knob: still in between, the box is taken for open (the wrist study's
     band, press_demo.KNOB_SHUT_BELOW_MM). Returns (the deciding aim, its
     call, every reading in order), the call noted ('knob_call')."""
     from box_opening.tasks.press_demo import knob_call
@@ -1801,7 +2386,8 @@ def judge_knob(node, watcher, yaw, prior_button, runner, first):
     call = knob_call(first[2])
     looks = 1
     if call in ("band", "unread"):
-        again = _aim(node, watcher, yaw, prior_button[2], prior_button[:2], runner, "reach-recheck")
+        lid_z, by_look = _aim_heights(prior_button, look)
+        again = _aim(node, watcher, yaw, lid_z, prior_button[:2], runner, "reach-recheck", **by_look)
         looks += 1
         if again[0] is not None:
             reads.append(again[2])
@@ -1987,7 +2573,9 @@ def _go_home(ctx, cfg, runner, why, ref=None, lets_go=True, ahead=None):
     2026-10-22), or INVALID_START_STATE_JOINT_LIMITS, which the same test
     takes — backs straight off toward the arm first (guarded against `ref`
     when given), the refusal printed. Every refusal is in the run log.
-    False — the arm holds — when the plan is refused or a move fails. A
+    False — the arm holds — when the plan is refused (a STOP of its own:
+    the run's last word, not the STOP that sent it home, whose class may
+    be recoverable) or a move fails. A
     compliant run's back-off or home that stopped part-way lets go there
     (let_go_part_way), unless `lets_go` is False: _home_from_over_box's
     callers let go of a home that did not get there themselves. `ahead`:
@@ -2002,13 +2590,17 @@ def _go_home(ctx, cfg, runner, why, ref=None, lets_go=True, ahead=None):
     except RuntimeError as e:
         runner.note("home_refused", why=str(e)[:300])
         if "INVALID_START" not in str(e) or not _back_off(ctx, runner, ref, why=str(e), lets_go=lets_go):
-            log.info("[press_demo] home plan refused (%s) — the arm holds; home it with sheppy's home_arm" % _short(e))
+            log.info(
+                "[press_demo] STOP: home plan refused (%s) — the arm holds; home it with sheppy's home_arm" % _short(e)
+            )
             return False
         try:
             legs = _home_legs(ctx, cfg)
         except RuntimeError as e2:
             runner.note("home_refused", why=str(e2)[:300], after="reach:back-off")
-            log.info("[press_demo] home plan refused (%s) — the arm holds; home it with sheppy's home_arm" % _short(e2))
+            log.info(
+                "[press_demo] STOP: home plan refused (%s) — the arm holds; home it with sheppy's home_arm" % _short(e2)
+            )
             return False
     res = runner.run(legs, execute=True)
     if lets_go:
@@ -2022,7 +2614,7 @@ def hand_lean(R):
     return math.acos(float(np.clip(-float(np.asarray(R, float)[2, 2]), -1.0, 1.0)))
 
 
-def clear_targets(ctx, R, t):
+def clear_targets(ctx, R, t, top_z=None):
     """Where a compliant run's clear takes the tool from (R, t) over the
     box, in the order they are tried: HOME_CLEAR_M + CLEAR_EXTRA_M over the
     box's padded cuboid, higher by what the hand's lean hangs the planner's
@@ -2030,11 +2622,15 @@ def clear_targets(ctx, R, t):
     they clear it by 17 mm or more at any lean — and never lower than the
     hand; and back toward the arm along the box's bearing, CLEAR_BACK_M,
     then REACH_PULLBACK_M: where 16:23's planner took home after its 15 cm
-    back-off."""
+    back-off. `top_z`: the box's top where the arm measured it (the lid's
+    top as the fingers took it: reach_lid_off.box_top_z), the cuboid that
+    much higher where it stands higher than the cameras' top."""
     from box_opening.worlds import planned_top_z
 
+    over = 0.0 if top_z is None else max(0.0, float(top_z) - float(ctx.cpose.xyz[2]) - float(ctx.model.dims[2]))
     want = (
         planned_top_z(ctx.model, ctx.cpose)
+        + over
         + HOME_CLEAR_M
         + HAND_SPHERE_OFF_AXIS_M * math.sin(hand_lean(R))
         + CLEAR_EXTRA_M
@@ -2514,17 +3110,23 @@ def _note_flight(runner, kind, names, last):
     return retimed
 
 
-def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator):
+def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator, eyes=None):
     """A compliant depth press's way in (`way`, flown as `legs`,
     way_in_legs') from the aimed look pose to the stroke's end below the
     button's bottom: ONE runner.run, re-timed into one execution, nothing
     read between its legs — the way home planned while it flies, from the
-    stroke's start (plan_way_out, the runner's lookahead). Then the hold on
+    stroke's start (plan_way_out, the runner's lookahead); with its free
+    air in position, or with the sight before the stroke (fly_press_way_in,
+    `eyes` the run's cameras: two executions) the stroke's own execution
+    hosts no planning, and the way home is planned after the hold. Then the hold on
     the button whose top is at `top_z` (depth_press.compliant_hold) and the
     way home from it (_way_home): the rise back up the stroke, the clear
     and home, one execution where they meet. A way in that did not start
-    goes home from the look pose; one that stopped part-way holds the arm
-    there, its STOP naming the leg in flight. From the way in's start to
+    goes home from the look pose — from over the box, the clear first,
+    where its free air flew in position and only the stroke did not start
+    (fly_way_in); one that stopped part-way holds the arm
+    there, its STOP naming the leg in flight, as does a hold whose push
+    stopped part-way (its DepthPress not free). From the way in's start to
     where the way home ends, a stop lets go (let_go): the way in stopped
     part-way, the way home stopped or did not get home (its fallback's
     clear or home, _home_from_over_box), anything raised. Returns the
@@ -2552,15 +3154,22 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator):
         # The end the lookahead is handed, the stroke's bottom inside the
         # padded box, is no start for it, and is left unused. Where the pads
         # meet the box ends the stroke past it (the contact watch)
-        res, contact, names = fly_way_in(
+        res, contact, names, over_box = fly_press_way_in(
             ctx,
+            cfg,
             runner,
+            way,
             legs,
-            way.stroke,
             top_z,
+            eyes,
             lookahead=lambda _end: plan_way_out(ctx, cfg, way.stroke.q0, way.stroke.quat),
         )
         ahead = runner.lookahead_result  # every run() resets it
+        if over_box:
+            # its free air in position, or the sight's: the stroke flew as an execution of its own, which hosts
+            # no planning (fly_way_in, fly_press_way_in), so no plan failed. The way home is planned after the
+            # hold (_way_home: the rise, then home from over the box)
+            ahead = (None, "the stroke flew on its own, after the free air, and hosts no planning")
         last = res[-1]
         flown = all(r.ok for r in res)
         # The runner's report of the group it re-timed (last_retime) is this
@@ -2578,17 +3187,18 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator):
             runner.note("reach_slid_in", turned_down=way.down.walked, residual_nm=None)
             seen = {}
             held = dp.compliant_hold(ctx, cfg, runner, way.stroke, top_z, seen, contact=contact)
-            result, homed = _way_home(
-                ctx,
-                cfg,
-                runner,
-                way.stroke,
-                held,
-                seen.get("held_joints") or ctx.client.joints(),
-                ahead,
-                scene_fix,
-                locator,
-            )
+            if held.free:
+                result, homed = _way_home(
+                    ctx,
+                    cfg,
+                    runner,
+                    way.stroke,
+                    held,
+                    seen.get("held_joints") or ctx.client.joints(),
+                    ahead,
+                    scene_fix,
+                    locator,
+                )
     except BaseException:
         # A Ctrl+C in the hold's read lands with no goal in flight (abort.py
         # raises at once) and press_demo exits 130: the springs would push on
@@ -2596,6 +3206,28 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator):
         # top, for as long as the driver runs
         let_go(ctx)
         raise
+    if not moved and over_box:
+        # Its free air flew in position and arrived, and the stroke's own execution did not start
+        # (fly_way_in): the hand stands turned down at the stroke's start, 35-60 mm over the lid, not at
+        # the look pose. Nothing was pressed, so there is no shove to pad the box for; and the arm leaves
+        # as every other stop over the box does, up and back clear of it before home is planned
+        # (_home_from_over_box) — as the press flown leg by leg does where its stroke does not start
+        # (depth_press.press_compliant), in its words
+        ctx.contact_pad = pad
+        result = dp.DepthPress(
+            free=True,
+            why="the press stroke did not start (%s) — nothing was pressed" % (last.detail or last.outcome),
+            judged=False,
+        )
+        # (the clear is solved in milliseconds and would be sent the instant the stroke was refused: a driver
+        # that refused the stroke for an arm still moving would refuse it too. At rest first, as any goal
+        # after a stop is)
+        runner.wait_still("the clear, after a stroke that did not start")
+        homed = _home_from_over_box(ctx, cfg, runner, result)
+        if not homed:
+            let_go(ctx)  # its clear or home stopped part-way, or a plan was refused: the arm holds
+        runner.finish()
+        return dp.finish(ctx, result, homed)
     if not moved:
         # from the look pose, in free air: nothing came near the box — no
         # shove to pad it for, and nothing to let go of but a home that
@@ -2614,6 +3246,11 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator):
             % (_phase_at(names, retimed.get("seg_start_fracs") or [0.0], last.progress), last.detail or last.outcome)
         )
         let_go(ctx)
+        return 1
+    if not held.free:
+        # the hold's push stopped part-way (depth_press.compliant_hold), its springs let go there: the
+        # run ends where the arm holds, as where the way in stopped part-way
+        log.info("[press_demo] STOP: %s" % held.why)
         return 1
     if not result.free or not homed:
         # the way home stopped (_way_home): the arm holds on the button — no
@@ -2799,6 +3436,499 @@ def _way_home(ctx, cfg, runner, stroke, held, q_held, ahead, scene_fix, locator)
     ), False
 
 
+# THE LOOK AGAIN, OVER THE LID THE WRIST SEES. The look goes where the find put the box, and the aim takes
+# a button only near there (button_aim.PRIOR_MAX_M, 150 mm). RAMMP 1.5, 2026-11-20 13:40-13:44: the scene
+# camera's place was 16-19 cm from the lid (its mount as TF has it turned ~14 deg from where it points),
+# four looks stood short and left of the box with the lid whole in the frame's corner, the aim's one
+# circle was "190 mm from the prior", and four runs ended "no button from the look pose". Where the aim
+# finds no button, the wrist's own container finder (the survey's: perception/wrist_finder, by the lid's
+# geometry) is asked of a frame from the look pose. What stands where the look was aimed is left out (no
+# button was found there); of the lid-sized tops elsewhere, the one the run's own rule takes for the
+# selected container, alone (press_demo.tie_refusal, alone_refusal; a run by hand: the one top there
+# is), becomes the run's box: the look for IT is planned as every look is (plan_reach: the press proven
+# from it, the planner's plan, the run's own checks with the counter's edges kept out) and flown, and the
+# aim asked again with its prior there.
+RELOOKS_MAX = 2  # looks again in one reach: the first over the lid, a second where that view placed it better
+# A look again is flown only where the run's time (reach_lid_off.RunClock; None: no engine times it)
+# still holds it and all a run does after its look. RELOOK_S: the frame, the finder, the proof and the
+# plan (1.3-1.6 s on 2026-11-20's first looks), the flight (1.2-1.6 s planned, ~6 s to the aim's first
+# frame with the arm standing still) and the aim (REACH_AIM_S at most). RELOOK_REST_S: node.RUN_LONGEST_S
+# (55 s, a whole run at its longest) less the ~15 s a find and a first look take of it.
+RELOOK_S = 8.0
+RELOOK_REST_S = 40.0
+RELOOK_TAG = "reach-look-again"
+# What a run has seen of the counter, by which camera from where: how each is named in the keep-out's line
+SEEN_SCENE, SEEN_SURVEY, SEEN_LOOK = "the scene camera", "the wrist survey", "the wrist from a look pose"
+
+
+@dataclass
+class LookAgain:
+    """A look flown over the lid the wrist found from the look before it: `fix` the wrist's (a SceneFix,
+    source "wrist"), the run's box from here on; `plan` its look's (plan_reach); `button` the aim's prior
+    there; `counter_z` the table the counter's edges were read on; `q_from` where the arm stood as the
+    frame was shot; `moved_m` how far the lid stands from where the look before was aimed; `seen` what
+    the run has seen of the counter up to and with this look ([(fix, the arm's joints then, which camera
+    from where)]: _seen), the newest last."""
+
+    fix: object
+    plan: object
+    button: tuple
+    counter_z: float
+    q_from: list
+    moved_m: float
+    seen: list
+
+
+def _selection(ctx, args, locator, scene_fix):
+    """(the selected id or None, its SelectionTie or None, the id where --wrist-alone takes the one
+    container or None): what a find of the wrist's is judged by, as the run's own look had it
+    (press_demo.wrist_look leaves it on ctx.selection, with the scene locator it asked), else asked now
+    of the scene camera's `locator`. A tie that has the one-container rule (SelectionTie.wide_deg) was
+    made when the scene camera held ONE container of the kind: where it holds two now, or cannot say,
+    the find is judged by the 75 mm alone."""
+    from box_opening.tasks import press_demo as pd
+
+    selected = getattr(args, "instance_id", None) or None
+    if not selected:
+        return None, None, None
+    kept = getattr(ctx, "selection", None)
+    if kept is not None and kept[0] == selected:
+        tie, alone = kept[1], kept[2]
+        asked = kept[3] if len(kept) > 3 and kept[3] is not None else locator
+    elif locator is None:
+        return selected, None, None
+    else:
+        by_scene = scene_fix if getattr(scene_fix, "source", None) != "wrist" else None
+        tie, alone = pd.selection_look(locator, by_scene, ctx.model, selected, getattr(args, "wrist_alone", False))
+        asked = locator
+    if tie is not None and getattr(tie, "wide_deg", 0.0) > 0.0:
+        one = getattr(asked, "only_one", None)
+        if not (callable(one) and one()):
+            tie = dataclasses.replace(tie, wide_deg=0.0)
+    return selected, tie, alone
+
+
+def _under_look(xy, aimed_xy, m):
+    """Whether a top at `xy` stands within half a lid of `aimed_xy`, where the look was aimed: the lid the
+    look stood over."""
+    lid_m = float(max(m.lid_dims[0], m.lid_dims[1]))
+    return math.hypot(float(xy[0]) - float(aimed_xy[0]), float(xy[1]) - float(aimed_xy[1])) < 0.5 * lid_m
+
+
+def _frame_from_here(node, watcher, runner, m, tag, timeout_s=None):
+    """One wrist frame shot from where the arm stands (survey.grab_frame, `tag` its wait for a still arm,
+    `timeout_s` how long it waits for frames, unset survey.SURVEY_FRAME_S) and the wrist's finder on it,
+    geometry alone (no button asked of it), the frame kept for inspection (survey.save_frame): (the frame,
+    its WristFind, None, (the frame's s, the finder's s)), or (None, None, why, (the s waited, None)) with
+    no frame."""
+    from box_opening.perception import wrist_finder as wf
+    from box_opening.tasks import survey as sv
+
+    t0 = time.monotonic()
+    wait = {} if timeout_s is None else {"timeout_s": float(timeout_s)}
+    frame, snap, pose, why = sv.grab_frame(node, watcher, runner, tag, **wait)
+    t1 = time.monotonic()
+    if frame is None:
+        return None, None, why, (t1 - t0, None)
+    find = wf.find_container([frame], m, check_buttons=False)
+    t2 = time.monotonic()
+    try:
+        sv.save_frame(watcher, snap, pose, frame, find.why)
+    except Exception as e:  # noqa: BLE001 - a frame kept for inspection only
+        log.info("[press_demo] (the look pose's frame was not kept: %s)" % e)
+    return frame, find, None, (t1 - t0, t2 - t1)
+
+
+# THE LID UNDER THE LOOK, BY THE LOOK'S OWN FRAME. The oblique aim expects the lid ring at the find's box
+# height (its top less its own counter) carried onto the table the look's frame sees
+# (button_aim.find_button_oblique), within LID_PRIOR_TOL_M (30 mm). Where the find is the wrist's survey
+# from the rest pose, far and tilted, its counter is no measure of the box: RAMMP 1.5, 2026-11-20, two runs
+# in a row ended "no button from the look pose" with the lid in plain view; the survey read the counter at
+# 0.252 where the run before read 0.271, the box 116 mm tall against 94.5, and at 22:09 the aim threw the
+# button's circle away, "lid ring -34 mm from its prior height" (the run before had passed by 18 mm). The
+# look's own frame, the finder on it (22:09's: the lid 4 mm from the aimed point, top 0.377 over a counter
+# at 0.282), has the lid where the aim sees it: the aim is judged against that top, nothing carried
+# (lid_by_view), and with it found the button within 2 mm of the lid's centre. That top is all that changes,
+# and only for the look's aims: the aim's table is the run's (its offset, and the fix's z raised by it, the
+# wrist against that table, as ever); the run's box, its table, its worlds and what the press starts from
+# are untouched. The frame waits no longer than the aim itself may (LOOK_LID_FRAME_S): with no wrist
+# frames the aim cannot aim either.
+LOOK_LID_TAG = "reach-look-lid"
+LOOK_LID_FRAME_S = REACH_AIM_S
+
+
+def lid_under_look(node, ctx, runner, watcher, aimed):
+    """The lid under the look by the look pose's own frame (the note above): its top z where the wrist's
+    finder has exactly one lid-sized top within half a lid of `aimed` (the look's prior button, its z the
+    find's top) in one frame shot from where the arm stands, else None: no frame, none there, two there,
+    one with no height over a counter, or a finder that raised. Says which in one LOOK line and a
+    'look_lid' row, the frame's top and counter beside the find's top and the run's table. Changes
+    nothing: the run's box, its table and its worlds stay what they are."""
+    m = ctx.model
+    given_top = float(aimed[2])
+    given_table = getattr(watcher, "table_z", None)
+    got, why, near_m, took = None, None, None, (None, None)
+    try:
+        frame, find, why, took = _frame_from_here(node, watcher, runner, m, LOOK_LID_TAG, LOOK_LID_FRAME_S)
+        if frame is None:
+            why = "no wrist frame from the look pose (%s)" % why
+        else:
+            tops = [q for q in find.places if q.button != "none"]
+            if tops:
+                near_m = min(math.hypot(q.xy[0] - aimed[0], q.xy[1] - aimed[1]) for q in tops)
+            under = [q for q in tops if _under_look(q.xy, aimed, m)]
+            if len(under) > 1:
+                why = "%d lid-sized tops within half a lid of the aimed point" % len(under)
+            elif not under:
+                why = "no lid-sized top within half a lid of the aimed point (%s)" % (
+                    "the nearest %.0f mm from it" % (1000 * near_m) if tops else find.why
+                )
+            elif not (math.isfinite(under[0].top_z) and math.isfinite(under[0].table_z)):
+                why = "the lid-sized top under the look has no height over a counter"
+            else:
+                got = (float(under[0].top_z), float(under[0].table_z))
+    except Exception as e:  # noqa: BLE001 - never the run's end: the look's aims go by the find's heights
+        why = "the look pose's frame or finder failed: %s" % e
+    table = float("nan") if given_table is None else float(given_table)
+    if got is None:
+        log.info(
+            "[press_demo] LOOK: no lid by the look pose's own frame (%s) — the aim goes by the find's top at %.3f "
+            "over the table at %.3f" % (why, given_top, table)
+        )
+    else:
+        log.info(
+            "[press_demo] LOOK: the look pose's own frame has the lid %.0f mm from the aimed point, its top at %.3f "
+            "over a counter at %.3f; the find had its top at %.3f over the table at %.3f (the frame's top %+.0f mm "
+            "from it, its counter %+.0f mm, the box %+.0f mm) — the aim judges the lid by this frame's top"
+            % (
+                1000 * near_m,
+                got[0],
+                got[1],
+                given_top,
+                table,
+                1000 * (got[0] - given_top),
+                1000 * (got[1] - table),
+                1000 * ((got[0] - got[1]) - (given_top - table)),
+            )
+        )
+    if runner is not None:
+        runner.note(
+            "look_lid",
+            found=got is not None,
+            why=why,
+            top_z=None if got is None else round(got[0], 4),
+            table_z=None if got is None else round(got[1], 4),
+            find_top_z=round(given_top, 4),
+            table_given=None if given_table is None else round(float(given_table), 4),
+            from_aimed_mm=None if near_m is None else round(1000 * near_m, 1),
+            frame_s=None if took[0] is None else round(took[0], 3),
+            finder_s=None if took[1] is None else round(took[1], 3),
+        )
+    return None if got is None else got[0]
+
+
+def lid_from_here(node, ctx, runner, watcher, args, locator, scene_fix, aimed_xy):
+    """The container the wrist's finder has in a frame shot from where the arm stands (the look pose, the
+    aim having found no button near `aimed_xy`): (its fix, None, how it was taken: press_demo.BY_*), or (None, why
+    there is no lid to look at again, None). Geometry alone (no button asked of this frame: the aim that
+    follows the look again asks).
+
+    A lid-sized top within half a lid of `aimed_xy` is left out of everything here: the look stood over
+    it and the aim found no button on it, so it is not the container and no rival of one. (The finder
+    is NOT told where the look was aimed: told, it named whatever lid-sized top stood nearest that place,
+    and the lid, in view elsewhere, was never looked at; review of 2026-11-20.) Of the tops elsewhere,
+    the lid is the one the run's own rule takes, alone: with a selection the one its tie takes
+    (press_demo.tie_refusal: two that it takes, a second top in its direction, or none, and there is
+    no lid), with --wrist-alone the one container in the frame, by hand (no selection) the one top
+    there is. A selection nothing ties a find to takes none."""
+    from types import SimpleNamespace
+
+    from box_opening.perception import wrist_finder as wf
+    from box_opening.tasks import press_demo as pd
+    from box_opening.tasks import survey as sv
+
+    m = ctx.model
+    frame, find, why, _took = _frame_from_here(node, watcher, runner, m, RELOOK_TAG)
+    if frame is None:
+        return None, "no wrist frame from the look pose (%s)" % why, None
+    lid_m = float(max(m.lid_dims[0], m.lid_dims[1]))
+    selected, tie, alone = _selection(ctx, args, locator, scene_fix)
+
+    def aimed_at(xy):
+        return _under_look(xy, aimed_xy, m)
+
+    here = "the wrist's frame from the look pose"
+    tops = [q for q in find.places if q.button != "none" and not aimed_at(q.xy)]
+    # what the tie's rival test and --wrist-alone's count read: the frame's tops but for what stands where
+    # the look was aimed
+    rest = SimpleNamespace(
+        places=tuple(tops), patches=tuple(p for p in find.patches if not aimed_at(p.xy)), fix=None, why=find.why
+    )
+    under_look = [q for q in find.places if q.button != "none" and aimed_at(q.xy)]
+    if under_look and tops:
+        # a lid-sized top stands where the look was aimed: the look stood over something lid-sized, and the aim
+        # merely found no button on it. Looking at another top from here could take a neighbour for the
+        # container (review of 2026-11-20); the STOP stands, as it did before the look again existed
+        return (
+            None,
+            "%s has a lid-sized top at [%.3f, %.3f], where the look was aimed: the look stood over it, and no "
+            "other is looked at" % (here, under_look[0].xy[0], under_look[0].xy[1]),
+            None,
+        )
+    if not tops:
+        under = [q for q in find.places if q.button != "none"]
+        if under:
+            return (
+                None,
+                "%s shows no lid but the lid-sized top at [%.3f, %.3f], where the look was aimed and the aim found "
+                "no button" % (here, under[0].xy[0], under[0].xy[1]),
+                None,
+            )
+        return None, "%s: %s" % (here, find.why), None
+    if tie is not None:
+        taken = [q for q in tops if tie.judge(q.xy)[0]]
+        if len(taken) != 1:
+            if not taken:
+                q = tops[0]
+                return (
+                    None,
+                    "%s: a container at [%.3f, %.3f], %s: not taken for the selected container %s"
+                    % (here, q.xy[0], q.xy[1], tie.judge(q.xy)[1], tie.instance_id),
+                    None,
+                )
+            return (
+                None,
+                "%s: lid-sized tops at [%.3f, %.3f] and [%.3f, %.3f], both where the scene camera has the selected "
+                "container %s: nothing says which it is"
+                % (here, taken[0].xy[0], taken[0].xy[1], taken[1].xy[0], taken[1].xy[1], tie.instance_id),
+                None,
+            )
+        lid = taken[0]
+        refused, _how = pd.tie_refusal(tie, rest, (lid.xy[0], lid.xy[1], lid.top_z))
+        asked = getattr(tie, "cameras_apart", None)
+        how = pd.BY_TIE_ONE if callable(asked) and asked(lid.xy) is not None else pd.BY_TIE
+    elif alone:
+        lid = tops[0]
+        refused = (
+            pd.alone_refusal(alone, rest, (lid.xy[0], lid.xy[1], lid.top_z), m)
+            if len(tops) == 1
+            else (
+                "lid-sized tops at [%.3f, %.3f] and [%.3f, %.3f]: two containers, and the selected one (%s) is in none "
+                "of the scene camera's detections, so nothing says which it is"
+                % (tops[0].xy[0], tops[0].xy[1], tops[1].xy[0], tops[1].xy[1], alone)
+            )
+        )
+        how = pd.BY_ALONE
+    elif selected:
+        lid, how = tops[0], None
+        refused = (
+            "a container at [%.3f, %.3f], and nothing the scene camera saw ties it to the selected container %s"
+            % (
+                lid.xy[0],
+                lid.xy[1],
+                selected,
+            )
+        )
+    else:
+        lid, how = tops[0], pd.BY_ONLY
+        refused = (
+            None
+            if len(tops) == 1
+            else (
+                "lid-sized tops at [%.3f, %.3f] and [%.3f, %.3f]: refusing to guess"
+                % (tops[0].xy[0], tops[0].xy[1], tops[1].xy[0], tops[1].xy[1])
+            )
+        )
+    if refused is not None:
+        return None, "%s: %s" % (here, refused), None
+    # the finder's own fix of THAT top (its points, its counter): named to it, as another camera's detector
+    # names one of several (wrist_finder's `seen_at`), and taken only where it is the one it then places
+    named = wf.find_container([frame], m, check_buttons=False, seen_at=(float(lid.xy[0]), float(lid.xy[1])))
+    fix = named.fix
+    if fix is None or math.hypot(fix.top_xyz[0] - lid.xy[0], fix.top_xyz[1] - lid.xy[1]) >= 0.5 * lid_m:
+        return (
+            None,
+            "%s: the lid-sized top at [%.3f, %.3f] is not placed (%s)" % (here, lid.xy[0], lid.xy[1], named.why),
+            None,
+        )
+    # this frame's points, kept with the wrist's others (what ctx.survey_clouds holds of a wrist look's frames)
+    try:
+        ctx.survey_clouds = [*(getattr(ctx, "survey_clouds", None) or ()), sv._cloud(frame)]
+    except Exception as e:  # noqa: BLE001 - kept for what else reads the counter: never the look's end
+        log.info("[press_demo] (the look pose's points were not kept: %s)" % e)
+    return fix, None, how
+
+
+def _seen(scene_fix):
+    """Which camera, from where, a run's first fix is of (SEEN_*): how its points are named."""
+    return SEEN_SURVEY if getattr(scene_fix, "source", None) == "wrist" else SEEN_SCENE
+
+
+def _seen_words(seen, aim=False):
+    """'the scene camera, the wrist from a look pose and the wrist at the look': whose points a counter
+    map pools, each named once, in the order they were seen."""
+    names = list(dict.fromkeys(label for _fix, _q, label in seen))
+    if aim:
+        names.append("the wrist at the look")
+    return names[0] if len(names) == 1 else "%s and %s" % (", ".join(names[:-1]), names[-1])
+
+
+def _pooled_extent(*extents):
+    """The table as far as any of `extents` ((x0, x1, y0, y1) or None) shows it, or None where none does."""
+    got = [tuple(float(v) for v in e) for e in extents if e is not None]
+    if not got:
+        return None
+    return (min(e[0] for e in got), max(e[1] for e in got), min(e[2] for e in got), max(e[3] for e in got))
+
+
+def look_again(node, ctx, cfg, runner, watcher, args, locator, scene_fix, aimed, proof, n, clock=None, seen=()):
+    """One look again (the note above), the aim having found no button near `aimed` (the look's prior
+    button) from where the arm stands: (a LookAgain, None, None) with the arm at the new look pose; or
+    (None, the run's answer, why) where the run ends or is guided from here (the lid's look does not plan:
+    no_way_in from the look pose, home first, the lid's own place handed on; the look stopped part way:
+    1); or (None, None, why) where there is no look again to fly and the aim's own STOP stands. `n`:
+    looks again flown before this one. `clock`: the run's (reach_lid_off.RunClock). `seen`: what the run
+    has seen of the counter so far ([(fix, the arm's joints then, SEEN_*)], the look before's fix last).
+
+    Where the look before was aimed by the SCENE camera's fix, the two cameras' places of one container
+    are measured against each other here, as soon as the lid is taken and whatever becomes of its look
+    (perception/camera_check.adopt). What the run goes on with: the wrist's lid as its box and the
+    wrist's own counter as its table (where the table is a fix's at all and not the world file's), as
+    for a box the wrist's look found before the reach; the scene camera's lid top kept for the press's
+    start height (ctx.scene_top_z); and the counter's edges and the table's extent POOLED from all the
+    run has seen: `seen`, a scene fix among it as the check now in force has it (camera_check.refix),
+    and this look's frame. One look-pose frame alone shows one to three edges and none of the near one
+    (the four frames of 2026-11-20), where the scene camera's cloud gave 14-20 boxes."""
+    from box_opening.models.container import from_container
+    from box_opening.perception import camera_check
+    from box_opening.tasks import press_demo as pd
+    from box_opening.tasks import reach_lid_off as rlo
+
+    if n >= RELOOKS_MAX:
+        return None, None, "a reach looks again no more than %d times" % RELOOKS_MAX
+    left = None if clock is None else clock.left_s()
+    if left is not None and left < RELOOK_S + RELOOK_REST_S:
+        return (
+            None,
+            None,
+            "no time left for a look again (the run has %.0f s, a look again and the rest of a run need %.0f)"
+            % (
+                max(left, 0.0),
+                RELOOK_S + RELOOK_REST_S,
+            ),
+        )
+    fix, why, how = lid_from_here(node, ctx, runner, watcher, args, locator, scene_fix, aimed[:2])
+    if fix is None:
+        return None, None, why
+    m = ctx.model
+    at = fix.top_xyz
+    moved = math.hypot(float(at[0]) - float(aimed[0]), float(at[1]) - float(aimed[1]))
+    by_scene = getattr(scene_fix, "source", None) != "wrist"
+    had = "the scene camera" if by_scene else "the wrist's own look"
+    prior = from_container(fix.pose, m.button_offset)
+    button = (float(prior[0]), float(prior[1]), float(at[2]))
+    log.info(
+        "[press_demo] LOOK AGAIN %d of %d: no button where %s had the box; the wrist sees the lid at [%.3f, %.3f, "
+        "%.3f], %.0f mm from there — the look moves over it"
+        % (n + 1, RELOOKS_MAX, had, at[0], at[1], at[2], 1000 * moved)
+    )
+    q_from = list(ctx.client.joints())
+    seen = list(seen)
+    if by_scene and locator is not None:
+        # THE TWO CAMERAS' PLACES OF ONE CONTAINER: the scene camera's fix the look before was aimed by, and
+        # the wrist's lid, taken for the same container by `how` (the selection's tie, by its 75 mm or by
+        # the one-container rule; --wrist-alone's one container; by hand the one top in the frame). Measured
+        # here, before the lid's look is planned: a look that does not plan must not lose the pair, and
+        # what is pooled below is the scene camera's as the check now in force has it.
+        # HOW THIS PAIR WAS ESTABLISHED is `how` (press_demo.BY_*), known here and nowhere else in this reach:
+        # what camera_check.adopt is to be told of it. (The run's own row has it: look_again's `by`.)
+        was = camera_check.in_force(locator)
+        if how in (pd.BY_TIE, pd.BY_TIE_ONE):
+            # the selection's tie took the lid for the container the scene camera has: the pairing itself
+            paired, why_not = camera_check.corroborated(locator, None, tied=True)
+        elif how == pd.BY_ONLY:
+            # no selection: lid_from_here took the one whole top its frame holds, but tops its view cut are not
+            # counted there, so "no other top" is not established: nothing is measured (the run still goes on
+            # with the wrist's lid)
+            paired, why_not = camera_check.corroborated(locator, None)
+        else:
+            paired, why_not = "", "--wrist-alone's one container is in none of the scene camera's detections"
+        camera_check.adopt(
+            ctx, locator, scene_fix, fix, runner, by=pd.runner_stamp(runner), paired=paired, why_not=why_not
+        )
+        counter_after = getattr(pd, "counter_after_adopt", None)
+        if counter_after is not None:
+            counter_after(ctx, runner)  # (keep-out boxes the old reading placed are not left standing unsaid)
+
+        def as_now(f):
+            try:
+                return camera_check.refix(locator, f, was)
+            except Exception as e:  # noqa: BLE001 - what cannot be re-expressed stays as it was measured
+                log.info("[press_demo] (the scene camera's points are pooled as it measured them: %s)" % e)
+                return f
+
+        seen = [(as_now(f), q, label) if label == SEEN_SCENE else (f, q, label) for f, q, label in seen]
+        if not getattr(scene_fix, "rough", False):
+            # the scene camera's own top of this lid: the press starts from the higher of the two cameras'
+            ctx.scene_top_z = float(scene_fix.top_xyz[2])
+    # the wrist's lid is the run's box from here, and its own counter the table, where the table is a fix's
+    # (as for a box the wrist's look found before the reach: main's adopt_scene_table); a table the world
+    # file names stays
+    before_z = getattr(scene_fix, "table_z_scene", None)
+    own_table = (
+        before_z is not None
+        and getattr(watcher, "table_z", None) is not None
+        and abs(float(watcher.table_z) - float(before_z)) < 1e-6
+    )
+    ctx.cpose = fix.pose
+    tz = getattr(fix, "table_z_scene", None)
+    if own_table and tz is not None and math.isfinite(float(tz)):
+        ctx.worlds.table_top_z = watcher.table_z = float(tz)
+        ctx.worlds.table_extent = _pooled_extent(
+            *(getattr(f, "table_extent", None) for f, _q, _label in seen), getattr(fix, "table_extent", None)
+        )
+        if ctx.mission_frames is not None:
+            ctx.mission_frames.note(table_z=float(tz))
+    counter_z = rlo._table_z(watcher, fix, ctx.cpose)
+    pooled = [*seen, (fix, q_from, SEEN_LOOK)]
+    pd.keep_out_counter(
+        ctx,
+        rlo.counter_map(ctx, watcher, fix, q_from, counter_z, more=[(f, q) for f, q, _label in seen]),
+        counter_z,
+        _seen_words(pooled),
+        runner,
+        "look",
+    )
+    plan, why = plan_reach(ctx, cfg, button, q_from, depth=proof)
+    if plan is None and getattr(getattr(ctx.client, "_abort", None), "requested", False):
+        # a Ctrl+C asked for while the plan was waited on comes out as a refusal (survey.fly_view's note):
+        # the cancel it was, never a lid no press plans for, a home and a guided chair
+        raise KeyboardInterrupt
+    runner.note(
+        "look_again",
+        n=n + 1,
+        lid_xyz=[round(float(v), 4) for v in at],
+        from_aimed_mm=round(1000 * moved),
+        had=had,
+        by=how,
+        planned=plan is not None,
+        why=None if plan is not None else str(why)[:300],
+        tilt_deg=None if plan is None else plan.tilt_deg,
+    )
+    if plan is None:
+        stop = "no reach-out press plans for the lid the wrist sees from the look pose, at [%.3f, %.3f] (%s)" % (
+            at[0],
+            at[1],
+            why,
+        )
+        return None, no_way_in(ctx, cfg, runner, args, stop, home=True, at=at), stop
+    res = runner.run([plan.look_leg], execute=True)
+    if any(not r.ok for r in res):
+        let_go_part_way(ctx, res)
+        return None, 1, "the look again stopped part way"
+    return LookAgain(fix, plan, button, counter_z, q_from, moved, pooled), None, None
+
+
 def run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     """The whole reach-out press from the scene camera's fix. Returns the
     process exit code: 0 pressed and the knob popped (--press-only: pressed),
@@ -2942,12 +4072,14 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     from box_opening.tasks import reach_lid_off as rlo
 
     counter_z = rlo._table_z(watcher, scene_fix, ctx.cpose)
-    seen_by = "the wrist survey" if getattr(scene_fix, "source", None) == "wrist" else "the scene camera"
+    # what this reach has seen of the counter, by which camera from where the arm stood: the fix it starts
+    # from, and each look again's frame after it (look_again pools them)
+    seen = [(scene_fix, list(q0), _seen(scene_fix))]
     pd.keep_out_counter(
         ctx,
         rlo.counter_map(ctx, watcher, scene_fix, list(q0), counter_z),
         counter_z,
-        seen_by,
+        _seen_words(seen),
         runner,
         "look",
     )
@@ -2964,9 +4096,7 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
                 "nor with the button %.0f mm nearer the arm or to either side (%s; %s)"
                 % (1000 * PROOF_SHIFT_M, why, why_near)
             )
-            log.info("[press_demo] STOP: %s; nothing moved" % stop)
-            runner.note("reach_refused", why=stop)
-            return 1
+            return no_way_in(ctx, cfg, runner, args, stop)
         proven = "shifted"
         log.info(
             "[press_demo] REACH-OUT: the press does not reach the scene camera's button itself (%s), but at %d deg "
@@ -2974,9 +4104,7 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             "button decides" % (why, plan.tilt_deg, 1000 * PROOF_SHIFT_M, near)
         )
     if plan is None:
-        log.info("[press_demo] STOP: no reach-out press plans for the scene camera's box (%s); nothing moved" % why)
-        runner.note("reach_refused", why="no reach-out press plans for the scene camera's box (%s)" % why)
-        return 1
+        return no_way_in(ctx, cfg, runner, args, "no reach-out press plans for the scene camera's box (%s)" % why)
     runner.note(
         "reach_plan",
         tilt_deg=plan.tilt_deg,
@@ -3059,14 +4187,50 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             )
             return 1
 
-    got, status, up_mm, measured = _aim(node, watcher, yaw, prior_button[2], prior_button[:2], runner, "reach-aim")
-    if got is None:
+    # the lid top by the look's own frame, where it shows one under the look: what the look's aims judge it by
+    look = lid_under_look(node, ctx, runner, watcher, prior_button)
+    lid_z, by_look = _aim_heights(prior_button, look)
+    got, status, up_mm, measured = _aim(node, watcher, yaw, lid_z, prior_button[:2], runner, "reach-aim", **by_look)
+    relooks, no_more = 0, None
+    # a compliant run only: a guarded one references its guards at the look pose it flew to (at_look)
+    clock = rlo.RunClock(runner) if got is None and soft else None
+    while got is None and soft:
         dump_wrist_frame(watcher, "reach-look")
-        _go_home(ctx, cfg, runner, "STOP: no button from the look pose (%s) — nothing was pressed" % status)
+        again, code, no_more = look_again(
+            node, ctx, cfg, runner, watcher, args, locator, scene_fix, prior_button, proof, relooks, clock, seen
+        )
+        if code is not None:
+            return code  # the lid's look did not plan (the chair is guided, or the run ends), or stopped part way
+        if again is None:
+            break
+        relooks += 1
+        # the wrist's lid is the run's box now: what follows goes by it, as for a box the wrist's look found
+        # before the reach. The scene camera, which had the box elsewhere, does not judge it after the press
+        # (the lid video still shows its view: ctx.scene_locator, its placement turned by the cameras' check)
+        scene_fix, plan, prior_button, locator = again.fix, again.plan, again.button, None
+        yaw, counter_z, seen = scene_fix.pose.yaw, again.counter_z, again.seen
+        eyes = (node, watcher, scene_fix, list(again.q_from))
+        look = None  # the frame's lid was under the look before: from here the aims go by the look again's lid
+        got, status, up_mm, measured = _aim(node, watcher, yaw, prior_button[2], prior_button[:2], runner, "reach-aim")
+    if got is None:
+        if not soft:
+            dump_wrist_frame(watcher, "reach-look")  # (a compliant run kept each look's frame as its aim failed)
+        looked = "" if not relooks else ", nor from %d look%s again" % (relooks, "" if relooks == 1 else "s")
+        said = [status]
+        if relooks:
+            said.append("each look again over the lid the wrist's frame showed")
+        if no_more:
+            said.append("no look again: %s" % no_more)
+        _go_home(
+            ctx,
+            cfg,
+            runner,
+            "STOP: no button from the look pose%s (%s) — nothing was pressed" % (looked, "; ".join(said)),
+        )
         return 2
     # pressed only with the knob read flush; in between, looked at once more (judge_knob)
     (got, status, up_mm, measured), call, reads = judge_knob(
-        node, watcher, yaw, prior_button, runner, (got, status, up_mm, measured)
+        node, watcher, yaw, prior_button, runner, (got, status, up_mm, measured), look
     )
     if call == "unread":
         _go_home(
@@ -3128,24 +4292,49 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     button = tuple(float(v) for v in got[0])
     measured = tuple(float(v) for v in measured)  # the wrist's own (_aim)
     lid_before = _lid_z(measured[2], up_mm)
+    by_wrist = getattr(scene_fix, "source", None) == "wrist"  # the find the look went by was the wrist's own
     log.info(
-        "[press_demo] AIMED from the look pose: button at [%.3f, %.3f, %.3f], %.0f mm from the scene camera's%s"
+        "[press_demo] AIMED from the look pose: button at [%.3f, %.3f, %.3f], %.0f mm from %s%s"
         % (
             button[0],
             button[1],
             button[2],
             1000 * judge_box_moved(prior_button, button),
+            "the wrist's own find" if by_wrist else "the scene camera's",
             " rough fix" if getattr(scene_fix, "rough", False) else "",
         )
     )
     rough = bool(getattr(scene_fix, "rough", False))  # a box the frame cut, placed roughly: its top is no measure
-    if soft and not rough and float(prior_button[2]) > button[2]:
-        # the press goes by the higher top, the stroke reaching on past it
+    # THE PRESS GOES BY THE HIGHER TOP, the stroke reaching on past it: the aim's, the top of the find the
+    # look went by, and, where that find was the wrist's and the scene camera had the same container
+    # (ctx.scene_top_z: press_demo.main after the wrist's look, look_again), the scene camera's too. The
+    # wrist camera is the one known to read low (flatbot: the press met the lid 40-45 mm over its top;
+    # RAMMP 1.5, 2026-11-20: its lid 39-58 mm under the scene camera's): with the wrist's find alone the
+    # guard compared the wrist with itself, and had the scene camera been right the way in would have
+    # ended 2-21 mm over the real lid (review of 2026-11-20). Nothing else goes by the scene camera's top.
+    tops = []
+    if not rough:
+        tops.append((float(prior_button[2]), "the wrist's own find" if by_wrist else "the scene camera"))
+    scene_top = getattr(ctx, "scene_top_z", None)
+    if by_wrist and scene_top is not None and math.isfinite(float(scene_top)):
+        tops.append((float(scene_top), "the scene camera"))
+    ctx.press_low_top_z = None  # (dp.LOW_TOP_REACH_MAX_M: the stroke and its watch reach on down to the aim's top)
+    if soft and tops and max(tops)[0] > button[2]:
+        top_z, whose = max(tops)
+        from box_opening.tasks import depth_press as dp  # imports this module: not at the top
+
+        reach_low = top_z - float(button[2]) <= dp.LOW_TOP_REACH_MAX_M
+        if reach_low:
+            ctx.press_low_top_z = float(button[2])
         log.info(
-            "[press_demo] the scene camera puts the lid %.0f mm higher than the wrist's aim: pressing from that "
-            "height" % (1000 * (float(prior_button[2]) - button[2]))
+            "[press_demo] %s puts the lid %.0f mm higher than the wrist's aim: pressing from that height%s"
+            % (
+                whose,
+                1000 * (top_z - button[2]),
+                ", on down to the aim's top before a press finds nothing" if reach_low else "",
+            )
         )
-        button = (button[0], button[1], float(prior_button[2]))
+        button = (button[0], button[1], top_z)
     # the box is where its button is, not where the scene camera put it: every
     # world from here on holds its cuboid there
     ctx.cpose = cpose_for_button(button, yaw, m.button_offset)
@@ -3153,9 +4342,11 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     # frame pooled in: every line of the way in is held out of the cabinet below them
     pd.keep_out_counter(
         ctx,
-        rlo.counter_map(ctx, watcher, scene_fix, list(q0), counter_z, aim=True),
+        rlo.counter_map(
+            ctx, watcher, seen[-1][0], seen[-1][1], counter_z, aim=True, more=[(f, q) for f, q, _label in seen[:-1]]
+        ),
         counter_z,
-        "%s and the wrist at the look" % seen_by,
+        _seen_words(seen, aim=True),
         runner,
         "look",
     )
@@ -3169,9 +4360,7 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
 
         # the lid by the higher of the scene camera's top and the aim's knob
         # less its height: an estimate the grip errs low from (grip_lid_z)
-        lid_z = float(got[0][2]) - float(up_mm) / 1000.0
-        if not rough:
-            lid_z = max(float(prior_button[2]), lid_z)
+        lid_z = max([float(got[0][2]) - float(up_mm) / 1000.0] + [z for z, _whose in tops])
         try:
             return reach_lid_off.take_lid_off(
                 ctx, cfg, runner, eyes, button, plan.tilt_deg, lid_z, "the open box's lid at %.3f" % lid_z, yaw=yaw
@@ -3224,8 +4413,12 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
         if way is None:
             # from the look pose, in free air: nothing slid into the box's
             # padded volume, so no clear and no back-off before home
-            _go_home(ctx, cfg, runner, "STOP: no press reaches the aimed button (%s) — nothing was pressed" % why_way)
-            return 1
+            # after a look again the run's box is the wrist's lid, not the place main handed the reach: the
+            # guidance is told where the press did not plan (review of 2026-11-20)
+            at = tuple(float(v) for v in scene_fix.top_xyz) if relooks else None
+            return no_way_in(
+                ctx, cfg, runner, args, "no press reaches the aimed button (%s)" % why_way, home=True, at=at
+            )
         move, plan2 = way.move, way.plan
         runner.note(
             "reach_way_in",
@@ -3258,7 +4451,7 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
                 from box_opening.tasks import reach_lid_off
 
                 return reach_lid_off.run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before)
-            return _fly_way_in(ctx, cfg, runner, way, legs, button[2], scene_fix, locator)
+            return _fly_way_in(ctx, cfg, runner, way, legs, button[2], scene_fix, locator, eyes=eyes)
         log.info(
             "[press_demo] the way in does not fly as one execution (%s) — leg by leg, each solved again from where "
             "the arm stands" % why_not

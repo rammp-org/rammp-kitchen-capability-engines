@@ -20,6 +20,13 @@ cm "below" the table.
 What the camera could not see (behind the microwave, past its frame) is not
 known to be clear, so nothing comes down there; past a table's edge it sees
 the floor, so no lid goes down there.
+
+And the map is what says where the table IS (off_table): the lid is let go
+only where the cells under the whole of it are table the cameras measured
+this run, whatever chose the spot. Flatbot 2026-11-17 16:40: nothing read
+clear, the spot with "the most room" was taken, and it lay 12 cm in front of
+the table's near edge, over cells no camera had seen; the lid was let go
+over the floor.
 """
 
 import math
@@ -27,6 +34,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from box_opening.constants import WRIST_NEAREST_M
 from box_opening.geometry import ang_diff, yaw_about_world_z
 from box_opening.perception.d405 import quat_to_mat
 from box_opening.perception.planes import fit_plane
@@ -304,6 +312,172 @@ def carry_clearance(tmap, start_xy, end_xy, lid_r, tips_h, lid_h):
                 if c < worst[0]:
                     worst = (c, name, (float(p[0]), float(p[1])))
     return worst
+
+
+# The lid is let go only on table the cameras measured this run (owner 2026-11-17: "the first run,
+# the arm dropped the lid off the table"). Run 16:40 that day: the wrist had measured the table over
+# x 0.64..1.15, y -0.64..0.21; the search for a clear spot looked in x 0.28..0.65 (press_demo's reach
+# band of the bench), found none, and the spot with "the most room" was [0.52, -0.42]: 12 cm in front
+# of the table's near edge, every cell under it unseen. A spot's ROOM says how near anything the hand
+# comes; whether there is a table under the lid at all is asked here, of every spot, whatever tier
+# chose it (reach_lid_off.spot_candidates):
+#  - the whole lid, its rim LID_CLEAR_M more, on cells the map saw at the table's height: none of
+#    them unseen, past the edge (TableMap.off) or under something that stands;
+#  - what the hand brings down (HAND_PARTS, each part's own rectangle) over cells the map saw and
+#    not past the edge, and on nothing taller than that part comes down to: the wrist camera never
+#    over the floor or a thing, whatever margin a tier gives up;
+#  - where the fix measured the table's extent, the lid's rim TABLE_EDGE_M inside it and the hand
+#    inside it (press_demo.DROP_EDGE_M's 30 mm: the extent is the fix's own, a rectangle round its
+#    table points, and may be one the scene camera assumed for want of points: never enough alone).
+# No map: no camera measured the table where the lid would lie, and nothing is let go there.
+TABLE_EDGE_M = 0.03
+
+
+def off_table(tmap, xy, quat, lid_r, tips_h, extent=None, hand_xy=None):
+    """Why the lid let go at `xy` would not rest on table the cameras measured this run, or None
+    where it would (the comment above): the lid's disc (`lid_r`) at `xy`, the hand at `quat` with
+    its tool over `hand_xy` (None: over `xy`; a leaning hand stands a little back from the lid's
+    middle), the fingertips `tips_h` above the table; `extent` (x0, x1, y0, y1) the table as the
+    fix measured it, or None. `tmap` None: no map, and that is why."""
+    sx, sy = float(xy[0]), float(xy[1])
+    px, py = (sx, sy) if hand_xy is None else (float(hand_xy[0]), float(hand_xy[1]))
+    if tmap is None:
+        return "no camera's map shows the table there"
+    ax, ay = _hand_axes(quat)
+    if extent is not None:
+        x0, x1, y0, y1 = (float(v) for v in extent)
+        inset = float(lid_r) + TABLE_EDGE_M
+        past = max(x0 + inset - sx, sx - (x1 - inset), y0 + inset - sy, sy - (y1 - inset))
+        if past > 1e-9:
+            return (
+                "the lid would lie %.0f mm past where it may on the table the cameras measured (x %.2f..%.2f, y "
+                "%.2f..%.2f, its rim %.0f mm inside)" % (1000 * past, x0, x1, y0, y1, 1000 * TABLE_EDGE_M)
+            )
+        for name, (xa, xb), (ya, yb), _bottom, _need in HAND_PARTS:
+            for hx, hy in ((xa, ya), (xa, yb), (xb, ya), (xb, yb)):
+                cx, cy = px + hx * ax[0] + hy * ay[0], py + hx * ax[1] + hy * ay[1]
+                if not (x0 - 1e-9 <= cx <= x1 + 1e-9 and y0 - 1e-9 <= cy <= y1 + 1e-9):
+                    return "%s would come down past the table the cameras measured (x %.2f..%.2f, y %.2f..%.2f)" % (
+                        name,
+                        x0,
+                        x1,
+                        y0,
+                        y1,
+                    )
+    c = tmap.cell
+    nx, ny = tmap.tall.shape
+    half = 0.5 * c
+    near = float(lid_r) + LID_CLEAR_M + 0.12  # past the lid's rim and the hand's farthest corner (99 mm)
+    i0 = max(0, int(math.floor((min(sx, px) - near - tmap.x0) / c)))
+    i1 = min(nx, int(math.floor((max(sx, px) + near - tmap.x0) / c)) + 1)
+    j0 = max(0, int(math.floor((min(sy, py) - near - tmap.y0) / c)))
+    j1 = min(ny, int(math.floor((max(sy, py) + near - tmap.y0) / c)) + 1)
+    xs = tmap.x0 + (np.arange(i0, i1) + 0.5) * c
+    ys = tmap.y0 + (np.arange(j0, j1) + 0.5) * c
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+    win = (slice(i0, i1), slice(j0, j1))
+    tall, seen, off = np.nan_to_num(tmap.tall[win], nan=-1.0), tmap.seen[win], tmap.off[win]
+    reach = float(lid_r) + LID_CLEAR_M
+    # the map's own end is the end of what it saw
+    if sx - reach < tmap.x0 or sx + reach > tmap.x0 + nx * c or sy - reach < tmap.y0 or sy + reach > tmap.y0 + ny * c:
+        return "the lid would lie past the end of the cameras' map of the table"
+    under = np.hypot(_to_square(X - sx, half), _to_square(Y - sy, half)) < reach
+    for bad, what in (
+        (~seen, "on %d cm2 the cameras did not see"),
+        (off, "past the table's edge (%d cm2 of what the cameras saw under it is below the table)"),
+        (tall > 0.0, "on what stands there (%d cm2 of it)"),
+    ):
+        n = int((under & bad).sum())
+        if n:
+            return "the lid would lie " + what % round(n * c * c * 1e4)
+    dx, dy = X - px, Y - py
+    hx, hy = dx * ax[0] + dy * ax[1], dx * ay[0] + dy * ay[1]
+    for name, (xa, xb), (ya, yb), bottom, _need in HAND_PARTS:
+        over = (np.maximum(xa - hx, hx - xb) < half) & (np.maximum(ya - hy, hy - yb) < half)
+        if (over & (~seen | off)).any():
+            return "%s would come down past the table the cameras measured (unseen, or past its edge)" % name
+        hit = over & (tall > float(tips_h) + bottom - UP_SLACK_M)
+        if hit.any():
+            return "%s would come down on what stands there (%.0f mm tall)" % (name, 1000 * float(tall[hit].max()))
+    return None
+
+
+def table_bounds(tmap):
+    """(x0, x1, y0, y1): the box round every cell `tmap` saw at the table's height or with
+    something standing in it (seen, not past the edge), or None where it saw none: how far the
+    table the cameras measured reaches, for where a spot is looked for (reach_lid_off.spot_zone)."""
+    if tmap is None:
+        return None
+    on = tmap.seen & ~tmap.off
+    if not on.any():
+        return None
+    i, j = np.nonzero(on)
+    c = tmap.cell
+    return (
+        float(tmap.x0 + i.min() * c),
+        float(tmap.x0 + (i.max() + 1) * c),
+        float(tmap.y0 + j.min() * c),
+        float(tmap.y0 + (j.max() + 1) * c),
+    )
+
+
+def spheres_clearance(tmap, centres, radii, table_z):
+    """(metres, (x, y), tall, k): the least room any of the spheres has from what `tmap` shows
+    standing, or None where nothing stands (or there is no sphere). Each sphere (`centres` (n, 3)
+    in the base frame, `radii` (n,)) against each standing thing as the map has it — its whole
+    cell, a column from the table at `table_z` up to its height: the distance from the sphere's
+    surface to that column, negative inside it. With it: where the thing stands, how tall, and
+    which sphere. For a body that is not a hand straight down (HAND_PARTS' rectangles are): the
+    leaning hand and wrist of a set-down, as the arm's own body model has them
+    (reach_lid_off.hand_into_standing)."""
+    st = tmap.standing()
+    C = np.asarray(centres, float).reshape(-1, 3)
+    r = np.asarray(radii, float).reshape(-1)
+    if not len(st) or not len(C):
+        return None
+    half = 0.5 * tmap.cell
+    dx = _to_square(st[None, :, 0] - C[:, None, 0], half)
+    dy = _to_square(st[None, :, 1] - C[:, None, 1], half)
+    dz = np.maximum((C[:, None, 2] - float(table_z)) - st[None, :, 2], 0.0)  # over the thing's top: how far
+    d = np.sqrt(dx * dx + dy * dy + dz * dz) - r[:, None]
+    k, j = np.unravel_index(int(np.argmin(d)), d.shape)
+    return float(d[k, j]), (float(st[j, 0]), float(st[j, 1])), float(st[j, 2]), int(k)
+
+
+def table_places(tmap, step, inset, within=None):
+    """[(x, y)]: every place on the table `tmap` measured, `step` apart — the points of a lattice over
+    table_bounds, `inset` inside it (and inside `within`, (x0, x1, y0, y1), where given), whose own
+    cell the map saw at the table's height with nothing standing in it. Where a lid may be looked for
+    once the spots round the box are used up (reach_lid_off.wider_candidates, owner 2026-11-19: "it
+    should keep trying spots, assume tere will always be a spot for the lid"): clear_spots looks no
+    further than SPOT_REACH_M past the nearest a spot may lie to the box. A place here is only where
+    to ask: whether the whole lid and the hand have measured table under them is off_table's, of each.
+    The lattice stands on the map's own cell centres, so the same map gives the same places."""
+    seen = table_bounds(tmap)
+    if seen is None:
+        return []
+    x0, x1, y0, y1 = seen[0] + inset, seen[1] - inset, seen[2] + inset, seen[3] - inset
+    if within is not None:
+        x0, x1, y0, y1 = (
+            max(x0, float(within[0])),
+            min(x1, float(within[1])),
+            max(y0, float(within[2])),
+            min(y1, float(within[3])),
+        )
+    c = tmap.cell
+    every = max(1, int(round(float(step) / c)))
+    nx, ny = tmap.tall.shape
+    bare = tmap.seen & ~tmap.off & ~np.isfinite(tmap.tall)
+    out = []
+    for i in range(0, nx, every):
+        x = tmap.x0 + (i + 0.5) * c
+        if not x0 - 1e-9 <= x <= x1 + 1e-9:
+            continue
+        for j in range(0, ny, every):
+            y = tmap.y0 + (j + 0.5) * c
+            if y0 - 1e-9 <= y <= y1 + 1e-9 and bare[i, j]:
+                out.append((float(x), float(y)))
+    return out
 
 
 # Whether clear_spots judges its spots in batches (clearance_batch): the
@@ -619,7 +793,8 @@ def _clear_spots(
     return picked, why
 
 
-WRIST_NEAREST_M = 0.15  # nearer the wrist lens than this is the hand itself: the fingertips are 123 mm out
+# WRIST_NEAREST_M (constants; read here and by wrist_finder under this module's name): nearer the wrist lens
+# than that is the hand itself. Worked out there from how far out of the flange the fingertips end.
 
 
 def depth_points(depth, k, rot_cam, trans_cam, stride=2):
@@ -867,12 +1042,39 @@ EDGE_BEYOND_FRAC = 0.25
 #  - "the counter": the solid behind it, as deep as the map saw the counter there, its padded top
 #    COUNTER_TOP_CLEAR_M from the counter's top: no part of the arm goes down into the counter. The
 #    hand comes down onto it, though: the robot file's 2F-85 spheres (locked open, 32 mm past the
-#    real 131 mm tips) stand ~1 mm over the table, buffered, where the set-down's plan ends (the tips
-#    33 mm up), and flatbot's 2026-11-03 16:32 set-down flight went 1 mm into a top padded to 5 mm
-#    over it. So the padded top stands 5 mm UNDER the counter's top; the set-down's own guard feels
-#    the table.
+#    real 131 mm tips) stand ~1 mm over the table, buffered, with the tips 33 mm up, and flatbot's
+#    2026-11-03 16:32 set-down flight went 1 mm into a top padded to 5 mm over it. The set-down's
+#    touch now ends reach_lid_off.SETDOWN_PAST_M (8 mm) UNDER where the plan has the lid meet the
+#    table, the tips 15 mm up (2026-11-17: its watch lets go only where it feels the table, and a
+#    reference that stops over the table never feels one): those spheres 17 mm under the table's top.
+#    So the padded top stands 25 mm UNDER the counter's top (it was 5); the set-down's own watch
+#    feels the table and stops there.
 COUNTER_SOLID_M = 1.2  # to the floor: a counter stands at most ~1 m tall, and nothing reaches under the floor
-COUNTER_TOP_CLEAR_M = -0.005
+COUNTER_TOP_CLEAR_M = -0.025
+# ... for the hand as flatbot's robot file had it when that was sized: its spheres, buffered, 37 mm past the
+# point the heights go by (0.168 m out of the flange). A description with the sensor puck has the gripper, and
+# the planner's spheres on it, 14 mm further out, the flange where it flew: at the set-down's touch end they
+# reach 36 mm under the plan's table, 11 mm into this top (2026-11-19). So the top goes down by what the run's
+# own robot file reaches further than it was sized for (Body.robot_hand_reach_m), and by nothing where it
+# reaches no further: -25 mm, to the last bit, on the description the runs were flown on.
+COUNTER_TOP_SIZED_REACH_M = 0.037
+
+
+def counter_top_clear_m():
+    """COUNTER_TOP_CLEAR_M for the hand as the run's body model has it (runtime/approach.body_check): lower
+    by how much further past the point the heights go by its robot file's hand spheres reach than
+    COUNTER_TOP_SIZED_REACH_M; COUNTER_TOP_CLEAR_M itself with no body model, or a hand that reaches no
+    further."""
+    from box_opening.constants import HEIGHTS_POINT_FROM_FLANGE_M
+    from box_opening.runtime import approach
+
+    reach = getattr(approach.body_check(), "robot_hand_reach_m", None)
+    if reach is None:
+        return COUNTER_TOP_CLEAR_M
+    further = round(float(reach) - HEIGHTS_POINT_FROM_FLANGE_M - COUNTER_TOP_SIZED_REACH_M, 6)
+    return COUNTER_TOP_CLEAR_M - max(further, 0.0)
+
+
 COUNTER_MAX_DEPTH_M = 0.8  # the solid behind an edge reaches back at most this far (the map's own reach)
 
 
@@ -1040,7 +1242,7 @@ def counter_keep_out(edges, table_z, cell=CELL_M, pad_m=PLANNER_PADDING_M):
     """The keep-out boxes of `edges` (counter_edges) for runtime/body Body.with_obstacles: per edge
     "cabinet/edge<k>" (where the edge may be, from the counter's top at `table_z` down
     COUNTER_SOLID_M) and "cabinet/counter<k>" (the solid behind it, its top lowered so that, padded
-    `pad_m` as with_obstacles pads it, it stands COUNTER_TOP_CLEAR_M from the counter's top: 5 mm
+    `pad_m` as with_obstacles pads it, it stands COUNTER_TOP_CLEAR_M from the counter's top: 25 mm
     under it), each a dict (name, centre, half, rotation: columns along, out, up)."""
     boxes = []
     top = float(table_z)
@@ -1064,7 +1266,7 @@ def counter_keep_out(edges, table_z, cell=CELL_M, pad_m=PLANNER_PADDING_M):
         depth = max(float(e.depth_m) - 0.5 * float(cell), 0.0)
         if depth <= 0.0:
             continue
-        under_top = top + COUNTER_TOP_CLEAR_M - float(pad_m)
+        under_top = top + counter_top_clear_m() - float(pad_m)
         c = p - n * (0.5 * float(cell) + 0.5 * depth)
         boxes.append(
             {

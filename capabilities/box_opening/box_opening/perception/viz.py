@@ -139,14 +139,18 @@ _LOWER_PHASES = (
 )
 # which console lines caption which image: the one it says after the item —
 # the wrist's, its AIM line, then the box already open (ALREADY OPEN, after
-# the first aim) or, after a press, the knob look's verdict (AFTER PRESS)
-CAPTION_PHASE = {"scene": ("SCENE",), "wrist": ("AIM", "ALREADY OPEN", "AFTER PRESS")}
+# the first aim) or, after a press, the knob look's verdict (AFTER PRESS; from
+# over the lid, HOVER AFTER PRESS: reach_lid_off._hover_check)
+CAPTION_PHASE = {"scene": ("SCENE",), "wrist": ("AIM", "ALREADY OPEN", "AFTER PRESS", "HOVER AFTER PRESS")}
 # whose button and lid an aim was given (press_demo.aim_button_at_staging's
 # prior_xy and lid_z), by its tag: the scene camera's, but a knob look after
-# a press (reach_press._aim's "reach-after") is given the button the press
-# was aimed at, its top the press's
+# a press (reach_press._aim's "reach-after", and "reach-hover" from over the
+# lid) is given the button the press was aimed at, its top the press's
 SCENE_PRIOR = ("the scene camera's button", "the scene camera's lid")
-PRIOR_WORDS = {"reach-after": ("where the press was aimed", "the press's top")}
+PRIOR_WORDS = {
+    "reach-after": ("where the press was aimed", "the press's top"),
+    "reach-hover": ("where the press was aimed", "the press's top"),
+}
 # what a failure is said of (Viz.failed)
 FAILED = {
     "scene": "the annotated scene",

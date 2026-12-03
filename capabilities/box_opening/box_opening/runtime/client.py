@@ -75,6 +75,18 @@ except ImportError:
 
 _GRIPPER_JOINT_HINTS = ("robotiq", "knuckle", "finger")
 
+# how PlannerClient.execute begins the message of a "failed" goal the driver never took: nothing sent,
+# or the driver rejected it. Every other "failed" went to the arm, which may have moved. Read by the
+# lift's back-out alone (reach_lid_off._never_taken): a lid in the air is put back on the box only after
+# the run's own refusal, never on these words (PR #87 review C5, 2026-12-03)
+NOT_TAKEN = (
+    "motion disabled",
+    "execute_joint_trajectory not available",
+    "no fresh /joint_states",
+    "refused before sending",
+    "goal rejected by the driver",
+)
+
 # the arm driver's contact monitor and its force estimate (kinova_gen3_ros2): the residual r
 # (sensor_msgs/JointState, effort = r in N·m, 50 Hz, published with contact_debug_topic on),
 # the tool's state with the driver's estimate of the external wrench (rammp_arm_interfaces/
@@ -87,7 +99,7 @@ CONTACT_THRESHOLDS_SERVICE = "/set_contact_thresholds"
 POSITION = 0
 IMPEDANCE = 1
 QUEUE = 0
-LATEST_WINS = 1  # replaces the goal running, and any queued behind it, at once (release only)
+LATEST_WINS = 1  # replaces the goal running, and any queued behind it, at once (release and hold only)
 # ImpedanceGains.profile: the driver's named joint-impedance tunings,
 # GAINS_SOFT / GAINS_MEDIUM / GAINS_STIFF (constants.py, with their Kq), or
 # GAINS_CUSTOM with the spec's own kq / zeta / torque_limit (GAINS_RIGID)
@@ -246,6 +258,7 @@ class PlannerClient:
         # Overridden to "arm_robotiq_*" on flatbot when joint prefix is detected.
         self._tip_frames = list(FINGERTIP_FRAMES)
         self._gripper_pos = None
+        self._gripper_at = 0.0  # monotonic stamp of the last joint_states message that carried the knuckle
         self._gripper_target = None  # driver setpoint (0..1) re-sent while pending
         self.world_held = None  # path of the world the planner holds
         self.compliant = False  # joint impedance, nothing read stops a leg (execute); a run sets it
@@ -353,6 +366,7 @@ class PlannerClient:
         for name in msg.name:
             if any(h in name for h in _GRIPPER_JOINT_HINTS):
                 self._gripper_pos = float(msg.position[idx[name]])
+                self._gripper_at = self._eff_at
                 break
 
     def motion_enabled(self):
@@ -535,6 +549,32 @@ class PlannerClient:
                 log.info("[client] the arm is not still after %.1f s (%s) — carrying on" % (waited, said))
                 return waited, True
 
+    def knuckle_after(self, after, timeout_s):
+        """The knuckle from the first /joint_states message carrying it that
+        arrived after `after` (a stamp this returned; None: one arriving from
+        this call on), waiting up to `timeout_s` for it: (position, its
+        arrival stamp), or None where none came. A new reading is told from
+        an old one by the arrival of the message it came in (a message with
+        the arm's joints and no knuckle is no reading of the fingers); the
+        arm need not stand still. Sends nothing; an abort asked for raises
+        KeyboardInterrupt, as a Ctrl+C here does (no goal is in flight)."""
+        t0 = time.monotonic()
+        since = t0 if after is None else float(after)
+        while True:
+            if self._abort is not None and self._abort.requested:
+                raise KeyboardInterrupt
+            if self._gripper_pos is not None and self._gripper_at > since:
+                return float(self._gripper_pos), self._gripper_at
+            left = float(timeout_s) - (time.monotonic() - t0)
+            if left <= 0.0:
+                return None
+            try:
+                rclpy.spin_once(self.node, timeout_sec=min(left, 0.02))
+            except RuntimeError as e:
+                if self._abort is not None and self._abort.requested:
+                    raise KeyboardInterrupt from e
+                raise
+
     def efforts_present(self):
         self.joints()  # ensure at least one message arrived
         return self._eff is not None
@@ -644,14 +684,21 @@ class PlannerClient:
             )
         return out or None
 
-    def ee_force(self, since=None, span_s=None):
+    def ee_force(self, since=None, span_s=None, until=None):
         """The driver's estimate of the force the world puts on the tool (/ee_state, arm_mount,
-        N), over the samples heard since `since` (time.monotonic()) or in the last `span_s`:
-        {"mean_n": [fx, fy, fz], "peak_up_n", "peak_n", "samples"}, or None. Pressing down, the
-        world pushes up: fz > 0. A held payload reads as force too; NaN while the arm faults."""
+        N), over the samples heard since `since` (time.monotonic()) or in the last `span_s`, and
+        no later than `until` where given: {"mean_n": [fx, fy, fz], "peak_up_n", "peak_n",
+        "samples"}, or None. Pressing down, the world pushes up: fz > 0. A held payload reads as
+        force too; NaN while the arm faults. Read from the newest back (the press's push polls
+        it as it flies, depth_press.PushWatch)."""
         now = time.monotonic()
         lo = since if since is not None else (now - float(span_s or 0.0))
-        w = [x for x in list(getattr(self, "_wrench", ())) if x[0] >= lo and all(math.isfinite(v) for v in x[1:])]
+        w = []
+        for x in reversed(list(getattr(self, "_wrench", ()))):
+            if x[0] < lo:
+                break
+            if (until is None or x[0] <= until) and all(math.isfinite(v) for v in x[1:]):
+                w.append(x)
         if not w:
             return None
         f = np.array([x[1:] for x in w], float)
@@ -709,6 +756,21 @@ class PlannerClient:
             if time.monotonic() - t0 > timeout_s:
                 return False
             rclpy.spin_once(self.node, timeout_sec=0.05)
+
+    def tf_lookup(self, target, source, timeout_s=2.0):
+        """(xyz, quat_xyzw) of frame `source` in frame `target` as TF has it now (the latest), or None where
+        TF cannot give it within `timeout_s`: what preflight puts beside the mounted robot config's fixed
+        mounts (tasks/preflight.mount_rows)."""
+        from rclpy.time import Time
+
+        if not self.tf_ready(target, source, timeout_s):
+            return None
+        try:
+            t = self._tf.lookup_transform(target, source, Time()).transform
+        except Exception:  # noqa: BLE001 - it could a moment ago: no answer is an answer
+            return None
+        tr, r = t.translation, t.rotation
+        return [float(tr.x), float(tr.y), float(tr.z)], [float(r.x), float(r.y), float(r.z), float(r.w)]
 
     # Programs that move this arm on their own: one of these running beside a
     # mission is two controllers on one arm.
@@ -901,7 +963,30 @@ class PlannerClient:
             )
         return res
 
+    def _planner_pose(self, xyz, quat_xyzw):
+        """The pose to hand the planner for box opening's tool frame at (xyz, quat_xyzw): its ee_link's
+        (kinematics.ArmChain.planner_pose). The planner plans the description's own tool frame, which a
+        description with the sensor puck has 14 mm further along the hand than the frame every height
+        here was tuned in; where the two are one frame, or the chain is a stand-in that knows no other,
+        the pose as it is. Raises where there is no chain at all: nothing says where the planner's frame
+        is then."""
+        from box_opening.runtime.approach import _chain
+
+        step = getattr(_chain(), "planner_pose", None)
+        return (xyz, quat_xyzw) if step is None else step(xyz, quat_xyzw)
+
     def _plan_pose_once(self, xyz, quat_xyzw, start_joints):
+        # the planner's frame from here on: asked there, and its plan's end judged there (_checked_pose)
+        try:
+            xyz, quat_xyzw = self._planner_pose(xyz, quat_xyzw)
+        except Exception as e:  # noqa: BLE001 - whatever keeps the chain from being had: the pose is not sent
+            # (it went as it was, and nothing checked its plan's end: on a description with the sensor puck a
+            # pose 14 mm short along the hand, flown as planned)
+            return self._refuse(
+                None,
+                "no arm chain to hand the planner this pose by (%s): its tool frame may not be box opening's, "
+                "and the plan's end could not be checked — the pose goal is not sent" % e,
+            )
         g = PlanToPose.Goal()
         g.target.position.x, g.target.position.y, g.target.position.z = (float(v) for v in xyz)
         (
@@ -916,9 +1001,10 @@ class PlannerClient:
         return self._checked_pose(self._call(self._plan_pose, g), xyz, quat_xyzw)
 
     def _checked_pose(self, res, xyz, quat_xyzw):
-        """`res`, the planner's plan to the tool pose (xyz, quat_xyzw), when
-        it ends there: within PLAN_END_M and PLAN_END_DEG by the arm's own
-        FK, which every plan that met cuRobo's success test for this pose
+        """`res`, the planner's plan to the pose (xyz, quat_xyzw) of ITS
+        tool frame (the description's, _planner_pose), when it ends there:
+        within PLAN_END_M and PLAN_END_DEG by the arm's own FK of that
+        frame, which every plan that met cuRobo's success test for this pose
         does. One that ends further off is another goal's plan, and refused,
         as is one with no finite end to measure. With no chain to measure
         by, it goes on as it always did (a kinematics problem never costs
@@ -928,7 +1014,7 @@ class PlannerClient:
             return res
         if planner.plan_end(getattr(res, "trajectory", None)) is None:
             return self._refuse(res, "the plan has no finite end to check against its pose — not flown")
-        err = planner.pose_end_error(res.trajectory, xyz, quat_xyzw)
+        err = planner.pose_end_error(res.trajectory, xyz, quat_xyzw, planner_frame=True)
         if err is None:
             return res
         off, turn = err
@@ -1137,41 +1223,87 @@ class PlannerClient:
                     "reference it was stopped at; check the arm"
                 )
                 return False
-            hold = JointTrajectory()
-            hold.joint_names = list(self.joint_names)
-            for t in self.RELEASE_TIMES_S:
-                p = JointTrajectoryPoint()
-                p.positions = list(live)
-                p.velocities = [0.0] * len(live)
-                p.accelerations = [0.0] * len(live)
-                set_stamp(p.time_from_start, t)
-                hold.points.append(p)
-            why = driver.refusal(hold, live, JOINT_VMAX)
-            if why:
-                log.info("[client] not released (%s) — check the arm" % why)
-                return False
-            if not self._execute.wait_for_server(timeout_sec=0.5):
-                log.info("[client] not released: execute_joint_trajectory does not answer — check the arm")
-                return False
-            goal = ExecuteJointTrajectory.Goal()
-            goal.trajectory = hold
-            goal.control_mode = IMPEDANCE
-            goal.gains = self._last_gains
-            goal.preemption = LATEST_WINS
-            goal.sender_id = "box_opening"
-            self._mark_sent()
-            # no abort: after a Ctrl+C the flag is already set
-            send = spin_until_done(self.node, self._execute.send_goal_async(goal), 2.0)
+            send, why = self._send_hold(live, live)
         except Exception as e:  # noqa: BLE001 - a release must never cost the unwinding it rides on
             log.info("[client] not released (%s) — check the arm" % e)
             return False
-        if send is None or not send.accepted:
-            log.info("[client] not released: the driver did not take the hold — check the arm")
+        if send is None:
+            log.info("[client] not released%s — check the arm" % why)
             return False
         self._release_goal = send
         self._released = True
         log.info("[client] released: the joint spring now holds where the arm stands")
         return True
+
+    def hold(self, q):
+        """Hold the joint spring's reference at the joints `q`, at rest: the driver's impedance reference
+        put there with no velocity or acceleration feed-forward, the spring still loaded toward it (not
+        let go: a release after it still lets go). True when the driver took it.
+
+        After a cancel the driver goes on commanding the cancelled goal's last reference with that
+        target's velocity and acceleration feed-forward (release's note; kinova-gen3-driver
+        supervisor.cpp's cancel, joint_impedance_mode.cpp's compute): on an arm held still, its damper
+        goes on pushing toward where the goal was going, Dq x the commanded speed, for as long as the
+        driver runs. A compliant leg stopped on purpose where its reference pushes as hard as it should
+        (depth_press.push_down's step stopped at the force ceiling) is held so, where it was stopped —
+        where release would take the push off.
+
+        Sent as release is (_send_hold: LATEST_WINS, the last goal's own gains, the start gate from a
+        fresh /joint_states sample: `q` within START_GATE_RAD of it), only by an armed client after an
+        IMPEDANCE goal, never to a driver that halted, nor with an abort requested (the run lets go
+        then)."""
+        if not self._armed or getattr(self, "_last_mode", None) != IMPEDANCE:
+            return False
+        if getattr(self, "halted", None) or (self._abort is not None and self._abort.requested):
+            return False
+        try:
+            live = self._fresh_joints(max_age=self.GUARD_STALE_S)
+            if live is None:
+                log.info("[client] no fresh /joint_states: not held — check the arm")
+                return False
+            send, why = self._send_hold(q, live)
+        except Exception as e:  # noqa: BLE001 - said; the caller lets go
+            log.info("[client] not held (%s) — check the arm" % e)
+            return False
+        if send is None:
+            log.info("[client] not held%s — check the arm" % why)
+            return False
+        self._hold_goal = send
+        self._released = False  # the spring still pushes toward `q`: a release after it lets go
+        return True
+
+    def _send_hold(self, q, live):
+        """A hold at the joints `q` at rest (RELEASE_TIMES_S's two points, no velocity, no
+        acceleration), sent LATEST_WINS under the last goal's own gains through the gates every goal
+        passes from the `live` joints (driver.refusal), the driver's acceptance waited for (2 s), no
+        abort asked (after a Ctrl+C the flag is already set). Returns (its goal handle, None), or
+        (None, why not, as the console's line goes on after "not released" or "not held"). Raises
+        what the send raises."""
+        hold = JointTrajectory()
+        hold.joint_names = list(self.joint_names)
+        for t in self.RELEASE_TIMES_S:
+            p = JointTrajectoryPoint()
+            p.positions = [float(v) for v in q]
+            p.velocities = [0.0] * len(p.positions)
+            p.accelerations = [0.0] * len(p.positions)
+            set_stamp(p.time_from_start, t)
+            hold.points.append(p)
+        why = driver.refusal(hold, live, JOINT_VMAX)
+        if why:
+            return None, " (%s)" % why
+        if not self._execute.wait_for_server(timeout_sec=0.5):
+            return None, ": execute_joint_trajectory does not answer"
+        goal = ExecuteJointTrajectory.Goal()
+        goal.trajectory = hold
+        goal.control_mode = IMPEDANCE
+        goal.gains = self._last_gains
+        goal.preemption = LATEST_WINS
+        goal.sender_id = "box_opening"
+        self._mark_sent()
+        send = spin_until_done(self.node, self._execute.send_goal_async(goal), 2.0)
+        if send is None or not send.accepted:
+            return None, ": the driver did not take the hold"
+        return send, None
 
     # The driver sends a feedback every sampler tick, 1 kHz by code, its
     # `actual` the measured joints (kinova-gen3-driver 94736cd

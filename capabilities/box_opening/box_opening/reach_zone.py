@@ -14,7 +14,8 @@ lid's height is the cameras' that run. What this module adds is only how the gri
     to_zone(xy)   from the box to the nearest place that is inside, for guide.instruction's words
     order(focus)  which cells to ask next: the box's own, the surroundings of every cell found to
                   work, and a coarse lattice outward from the box to find them (a proof takes about a
-                  second on the robot's computer; the whole grid would take a quarter of an hour)
+                  second on the robot's computer; the whole grid would take a quarter of an hour);
+                  none past the deployment's bound, where one is given: within() drops those anyway
 
 Unasked cells are not inside. A grid part way through says None of a place it cannot yet judge (reach):
 the panel says it is checking, never that the arm cannot.
@@ -41,8 +42,19 @@ STEP_M = 0.05  # a cell's side
 MARGIN_M = 0.03  # inside: nothing that does not work is nearer than this
 COARSE = 2  # the lattice asked first: every COARSE-th cell each way
 # a lid's height is read to the centimetre at best (the wrist camera read the lid 40-44 mm under the arm's
-# touch on 2026-11-12): one grid serves every lid within half this of the height it was asked at
+# touch on 2026-11-12): one grid serves every lid within half this of the height it was asked at (and
+# LID_Z_HOLD_M past that, below)
 LID_Z_BUCKET_M = 0.02
+# How far past its own bucket's edge a grid goes on serving a lid (Zone.serves). Every frame reads the lid's
+# height anew, and a lid that stands near an edge (the odd centimetres) reads either side of it from frame
+# to frame: by the bare buckets each such frame put another grid under the box, the engine's grid did not
+# serve the newest sighting, and the panel dropped "Ready" for "Hold still, checking". With this, a height
+# must pass the edge by 5 mm before the grid changes and come 5 mm back inside it before it changes back: a
+# centimetre between the two. 5 mm is a quarter of a bucket: a grid then serves lids up to 15 mm from the
+# height it was asked at, and never the height its neighbour was asked at, 20 mm away. How far a lid's
+# height scatters from frame to frame is not measured yet (2026-11-16); a scatter wider than a centimetre
+# would still swap grids.
+LID_Z_HOLD_M = 0.005
 _CHARS = {WORKS: "#", FAILS: ".", UNASKED: "?"}
 _STATES = {c: s for s, c in _CHARS.items()}
 
@@ -108,8 +120,14 @@ class Zone:
         return FAILS if ij is None else int(self.cells[ij])
 
     def serves(self, lid_z):
-        """Whether this grid is the one for a lid at `lid_z`: asked at that height's bucket."""
-        return self.lid_z is not None and abs(float(self.lid_z) - lid_bucket(lid_z)) < 1e-6
+        """Whether this grid goes on being the one for a lid at `lid_z`: the height is in the bucket the
+        grid was asked at, or past its edge by no more than LID_Z_HOLD_M. The probe keeps the grid it has
+        for as long as this holds and the engine reads the grid it was told by the same rule, so a height
+        read either side of an edge keeps one grid under the box. A lid with no grid yet gets its own
+        bucket's (lid_bucket)."""
+        if self.lid_z is None:
+            return False
+        return abs(float(self.lid_z) - float(lid_z)) <= LID_Z_BUCKET_M / 2.0 + LID_Z_HOLD_M + 1e-9
 
     def set(self, i, j, works):
         self.cells[i, j] = WORKS if works else FAILS
@@ -185,20 +203,32 @@ class Zone:
             return None
         return Reach(False, to, planned)
 
+    def _range(self):
+        """(nx, ny): how far each cell's centre is from the arm's base, the frame's origin."""
+        nx, ny = self.cells.shape
+        return np.hypot((self.x0 + np.arange(nx) * self.step)[:, None], (self.y0 + np.arange(ny) * self.step)[None, :])
+
+    def _past(self, far_m):
+        """(nx, ny) bool: the cells whose centre is further from the arm's base than `far_m` (None: none
+        is). A centre on the bound is within it."""
+        if far_m is None:
+            return np.zeros(self.cells.shape, bool)
+        return self._range() > float(far_m) + 1e-9
+
     def within(self, near_m=None, far_m=None):
         """A copy in which no cell works whose centre is nearer the arm's base than `near_m` or further
         than `far_m` (None: no bound): what a deployment trusts of what the proof finds. On 2026-11-12 the
         arm opened boxes 0.63 and 0.68 m out; the proof plans presses to about 0.90 m that have never
-        flown."""
+        flown. Past `far_m` a cell that is unasked fails too: the proof is not asked there (order's
+        `far_m`, reach_probe --far-m), so it is not an answer still to come, and done() and reach() must
+        not wait for it."""
         cells = self.cells.copy()
-        nx, ny = cells.shape
-        r = np.hypot((self.x0 + np.arange(nx) * self.step)[:, None], (self.y0 + np.arange(ny) * self.step)[None, :])
-        out = np.zeros(cells.shape, bool)
+        past = self._past(far_m)
+        out = past.copy()
         if near_m is not None:
-            out |= r < float(near_m) - 1e-9  # a centre on the bound is within it
-        if far_m is not None:
-            out |= r > float(far_m) + 1e-9
+            out |= self._range() < float(near_m) - 1e-9  # a centre on the bound is within it
         cells[out & (cells == WORKS)] = FAILS
+        cells[past] = FAILS
         return Zone(self.x0, self.y0, self.step, cells, self.lid_z, self.key)
 
     # -- filling it ----------------------------------------------------------------
@@ -213,18 +243,21 @@ class Zone:
                     near |= works[1 + di : 1 + di + nx, 1 + dj : 1 + dj + ny]
         return near & (self.cells == UNASKED)
 
-    def order(self, focus=None):
+    def order(self, focus=None, far_m=None):
         """The unasked cells worth asking, in the order to ask them: the cell that holds `focus` (the box),
         then the cells beside one that works, then the coarse lattice; each nearest `focus` first. So a box
         that stands where the arm opens it has its own surroundings asked at once (inside needs them), and
         from a box that does not, the lattice is asked outward until a cell works, and then that cell's
         surroundings: the nearest place inside is known a dozen proofs after the first that works. A cell
-        off the lattice with no working neighbour is never asked: it stays unasked, and so not inside."""
+        off the lattice with no working neighbour is never asked: it stays unasked, and so not inside.
+        `far_m`: the deployment's bound (None: none). No cell further from the arm's base is asked, the
+        box's own neither: the engine drops whatever works there (within), and from a box that is too far
+        the proofs would otherwise be spent in that band before the first cell the engine can use."""
         fx, fy = (self.x0, self.y0) if focus is None else (float(focus[0]), float(focus[1]))
         own = None if focus is None else self.index(focus)
         beside = self._beside_working()
         out = []
-        for i, j in np.argwhere(self.cells == UNASKED):
+        for i, j in np.argwhere((self.cells == UNASKED) & ~self._past(far_m)):
             i, j = int(i), int(j)
             if own == (i, j):
                 tier = 0
@@ -238,9 +271,10 @@ class Zone:
             out.append((tier, math.hypot(cx - fx, cy - fy), i, j))
         return [(i, j) for _tier, _d, i, j in sorted(out)]
 
-    def done(self):
-        """No cell is left worth asking, but perhaps the box's own (order()'s first)."""
-        unasked = self.cells == UNASKED
+    def done(self, far_m=None):
+        """No cell is left worth asking, but perhaps the box's own (order()'s first). `far_m`: the bound
+        the cells are asked under (order's)."""
+        unasked = (self.cells == UNASKED) & ~self._past(far_m)
         if not unasked.any():
             return True
         nx, ny = self.cells.shape
