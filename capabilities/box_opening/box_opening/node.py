@@ -34,7 +34,8 @@ the answer typed).
 
 SAFETY: the arm moves only on a node with allow_execute:=true, set for an attended run (someone
 at the e-stop). With it false, open_box is reported unavailable and a goal that comes anyway is
-refused before anything runs. The mock moves nothing and is always available.
+refused before anything runs. The mock moves nothing and is available whatever allow_execute says.
+Neither is offered with a setting its goal refuses (bad_config: Capability._config_refused).
 
     ros2 launch box_opening box_opening.launch.py use_orchestrator:=false
     make action CAP=box_opening ACTION=open_box
@@ -176,6 +177,7 @@ NOT_ALLOWED = "allow_execute is off: open_box moves the arm only on a node set f
 AIR_CONTROLS = ("impedance", "position")
 # ... and `camera_check` (perception/camera_check.MODES): the run reads anything it does not know as "run"
 CAMERA_CHECKS = ("run", "none")
+NOTHING_RAN = ". Nothing ran"  # the end of a goal's bad_config refusal, which availability's reason has not
 
 
 def check_params(params):
@@ -480,6 +482,11 @@ LINE_UP_NO_LOOK = "LINE-UP: the wrist does not look"
 # cancel; that press is then made again, which is the cheap mistake of the two
 CANCEL_EARLY_S = 3.0
 TAIL_LINES = 40
+# How many goals' console files (runs/console-<stamp>.log: Capability._lines_to_file) the runs folder keeps: the
+# newest, as many as it keeps run records (runtime/runner.RUNS_KEPT; its prune_runs removes only run-*). That
+# module is the run's, not imported by the engine: test_node holds the two equal. A goal's file was 5-25 KB on
+# 2026-11-20..12-02, so ~2.5 MB at most. Until review round 1 of 2026-12-02 (REVIEW_RULES R6) none was removed
+CONSOLES_KEPT = 100
 
 # a leg's row -> (phase, the fraction of the run done it ends, what the run is doing then, for
 # the user) (REVIEW_RULES U2: progress runs from 0 to 1, its message a person's words, not a leg's
@@ -596,6 +603,21 @@ def reap_writer(pid, log, poll_s=None):
     t = threading.Thread(target=wait, name="box-opening-video-writer", daemon=True)
     t.start()
     return t
+
+
+def prune_consoles(runs, kept=CONSOLES_KEPT):
+    """Keep the newest `kept` goals' console files of `runs` (console-<stamp>.log: the names sort as they were
+    made), older ones removed. A file that cannot be removed is left. Never raises: pruning must not change how a
+    goal goes."""
+    try:
+        olds = sorted(Path(runs).glob("console-*.log"))
+    except OSError:
+        return
+    for path in olds[: max(0, len(olds) - kept)]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 class Run:
@@ -894,14 +916,21 @@ class Asking:
     is told them all (line_up.BoxSource). As first written only the place of the request in hand was held,
     for that one line-up: a second guidance forgot the first place, and the carried line-up knew none, so
     either could ask "Ready?" on the very spot a run had refused (review of 2026-11-17).
-    `yeses`: how many of the goal's line-ups have ended on the person's yes so far (_line_up)."""
+    `yeses`: how many of the goal's line-ups have ended on the person's yes so far (_line_up).
+    `instance_id`: the selection the goal came with, which a line-up carried from it is for (_line_up_again).
+    `pct`: how far the goal's run had come (Tracker.pct) as its newest line-up began, which that line-up's
+    progress says: progress never goes back (REVIEW_RULES U2). 0 before the run's first move."""
 
-    def __init__(self, ui, timed, started, view=None, find=True, carried=False, refused=(), wait_s=None):
+    def __init__(
+        self, ui, timed, started, view=None, find=True, carried=False, refused=(), wait_s=None, instance_id=""
+    ):
         self.ui, self.timed, self.started, self.view, self.find = bool(ui), bool(timed), started, view, find
         self.wait_s = None if wait_s is None else float(wait_s)
         self.carried = bool(carried)
         self.refused = [list(place) for place in refused or ()]
         self.yeses = 0
+        self.instance_id = str(instance_id or "")
+        self.pct = 0.0
 
     def left_s(self, now=None):
         """How long a line-up that begins now may take."""
@@ -1389,7 +1418,7 @@ class Capability(CapabilityEngine):
         if value not in AIR_CONTROLS:
             raise EngineError(
                 "bad_config",
-                f'air_control is {value!r}: it must be "impedance" or "position". Nothing ran',
+                f'air_control is {value!r}: it must be "impedance" or "position"' + NOTHING_RAN,
                 recoverable=False,
             )
         return value
@@ -1406,12 +1435,24 @@ class Capability(CapabilityEngine):
                 "bad_config",
                 f'camera_check is {value!r}: it must be "run" or "none"'
                 + (f" ({NO_KEEP})" if value == KEEP else "")
-                + ". Nothing ran",
+                + NOTHING_RAN,
                 recoverable=False,
             )
         return value
 
-    def _lines_up(self):
+    def _config_refused(self):
+        """Why a goal would now be refused bad_config (_air_control, _camera_check), in that refusal's words but
+        its NOTHING_RAN; "" where neither param is refused. availability() reports open_box unavailable with it:
+        an action reported available must be runnable (REVIEW_RULES O1, review round 1 of 2026-12-02: it was
+        offered, and every goal then failed bad_config). Never raises."""
+        try:
+            self._air_control()
+            self._camera_check()
+        except EngineError as e:
+            return str(e).removesuffix(NOTHING_RAN)
+        return ""
+
+    def _lines_up(self, instance_id=""):
         """(whether this execution lines up before its first move, whether that is carried over, the places
         carried with it): the `line_up` param as its goal comes; or, carried, the open_box before it ended
         not_lined_up from a line-up in the middle of its run no longer than LINE_UP_FIRST_S ago, so that
@@ -1419,9 +1460,20 @@ class Capability(CapabilityEngine):
         places that goal's run refused (Asking.refused): the carried line-up does not ask "Ready?" on one of
         them, as the line-up it takes up would not have. Asked ONCE, by execute(), and handed down from
         there. A goal with no UI lines up too (owner 2026-11-17): on the console (Asking). Until then it was
-        refused, line_up_unavailable."""
+        refused, line_up_unavailable.
+
+        Carried only to a goal for the selection it was made for (`instance_id`, the goal's as it came): the
+        orchestrator hibernates this engine after every open_box, so the carry outlives a hibernate by design,
+        but another container's goal must not take up a line-up, and refused places, that were not its own
+        (REVIEW_RULES O2, review round 1 of 2026-12-02). Such a goal drops it, as any next goal does."""
         first, self._line_up_first = self._line_up_first, None
-        carried = first is not None and time.monotonic() - first[0] <= LINE_UP_FIRST_S
+        recent = first is not None and time.monotonic() - first[0] <= LINE_UP_FIRST_S
+        carried = recent and first[2] == instance_id
+        if recent and not carried:
+            self.get_logger().info(
+                "the open_box before this one ended in the middle of a line-up of another selection (%r, not "
+                "%r): this one does not take it up" % (first[2], instance_id)
+            )
         if carried and not self._param("line_up"):
             self.get_logger().info(
                 "the open_box before this one ended in the middle of a line-up: this one lines up first"
@@ -1429,8 +1481,9 @@ class Capability(CapabilityEngine):
         return bool(self._param("line_up")) or carried, carried, (list(first[1]) if carried else [])
 
     def _line_up_again(self, ask):
-        """The next open_box lines up first (_lines_up), and knows every place this goal's runs refused."""
-        self._line_up_first = (time.monotonic(), [list(place) for place in ask.refused])
+        """The next open_box for this goal's selection lines up first (_lines_up), and knows every place this
+        goal's runs refused."""
+        self._line_up_first = (time.monotonic(), [list(place) for place in ask.refused], ask.instance_id)
 
     def _logged(self, text, view=None, level=logging.INFO):
         """A line of this node's own about a line-up. Where the goal's flight view says the same thing on
@@ -1632,12 +1685,13 @@ class Capability(CapabilityEngine):
         wrist may stand part-turned. `ask`: the goal's Asking, whose flight view says the turn too; the
         person's n is the cancel here as the panel's is."""
         says = PANEL_TURNING_BACK if turned else PANEL_LINE_UP_OVER  # never "turning back" of a wrist that did not turn
+        pct = 0.0 if ask is None else ask.pct  # (as far as the run had come: progress never goes back, U2)
         panel = Panel(ctx, self._ui_live)
-        panel.say(line_up.PHASE, 0.0, says)
+        panel.say(line_up.PHASE, pct, says)
         told = time.monotonic()
         cancelled, late, sent = False, False, None
         if run_.alive():  # one that ended of itself already has nothing to turn back
-            ctx.progress(line_up.PHASE, 0.0, says, pausable=False)
+            ctx.progress(line_up.PHASE, pct, says, pausable=False)
             if turned and ask is not None and ask.view is not None:
                 ask.view.guide_say(says)
         while run_.proc.poll() is None:
@@ -1727,7 +1781,8 @@ class Capability(CapabilityEngine):
         def said(say):
             if not states or states[-1] != say.state:
                 states.append(say.state)
-            ctx.progress(line_up.PHASE, 0.0, say.message, pausable=False)
+            # (at as far as the run had come, in the middle of it: progress never goes back, REVIEW_RULES U2)
+            ctx.progress(line_up.PHASE, ask.pct, say.message, pausable=False)
             # on the console once: the flight view's line where the goal has one (its yes is the step's own
             # end: guide_end), and then this node's line is the goal's file's alone (_logged)
             self._logged(f"line-up: {say.message}", view)
@@ -1904,8 +1959,10 @@ class Capability(CapabilityEngine):
             why = f"the gripper holds {holding}: empty it, attended, before the next run"
         elif opened:
             why = "the container is already opened"
-        else:  # REVIEW_RULES O1: offered only where it will run. The mock moves nothing: always offered
-            why = "" if self.mock or self._allowed() else NOT_ALLOWED
+        else:
+            # REVIEW_RULES O1: offered only where it will run: not with a param its goal refuses (_execute, the
+            # mock's too), and not where allow_execute is off; the mock moves nothing, so it needs no allow_execute
+            why = self._config_refused() or ("" if self.mock or self._allowed() else NOT_ALLOWED)
         return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in self.actions]
 
     def execute(self, action_id, params, ctx):
@@ -1984,10 +2041,12 @@ class Capability(CapabilityEngine):
     def _lines_to_file(self, runs):
         """This goal's full lines go to runs/console-<stamp>.log from here until it ends (NodeLogHandler); the
         file's place as the flight view says it, or None where they stay on the console (full_console on, a
-        test's engine with no node log, a file that cannot be opened)."""
+        test's engine with no node log, a file that cannot be opened). The folder keeps the newest CONSOLES_KEPT
+        of them, this one made room for now (REVIEW_RULES R6), as the run makes room for its record."""
         lines = getattr(self, "lines", None)
         if lines is None or self._param("full_console"):
             return None
+        prune_consoles(runs, CONSOLES_KEPT - 1)
         name = time.strftime("console-%Y%m%d-%H%M%S.log", time.gmtime())
         return "runs/%s" % name if lines.to_file(Path(runs) / name) else None
 
@@ -2037,16 +2096,25 @@ class Capability(CapabilityEngine):
         # whether this goal lines up before its first move, decided once and before anything is started; where
         # it is asked (the UI's panel, or with no UI this node's console and ~/answer) and how long a line-up
         # may take (the orchestrator's goal: what its 120 s leave; one sent by hand: CONSOLE_LINE_UP_S)
-        lines_up, carried, refused = self._lines_up()
+        # the selection as the goal came: read once, used for the line-up (and whether one is carried to this
+        # goal), every write and the run's argv
+        instance_id = self.instance_id
+        lines_up, carried, refused = self._lines_up(instance_id)
         t0 = time.monotonic()
-        ask = Asking(ui, timed, t0, carried=carried, refused=refused, wait_s=wait_s if orchestrated else None)
+        ask = Asking(
+            ui,
+            timed,
+            t0,
+            carried=carried,
+            refused=refused,
+            wait_s=wait_s if orchestrated else None,
+            instance_id=instance_id,
+        )
         self._hear_answers()  # the person's y or n, from here to the action's end
         if self.mock:
             return self._mock(action_id, ctx, lines_up, ask)
         ctx.checkpoint()  # cancelled before it started: nothing runs
         env = self._env()  # this goal's params, read once (REVIEW_RULES: none is a start-up copy)
-        # the selection as the goal came: read once, used for the line-up, every write and the run's argv
-        instance_id = self.instance_id
         runs = state_dir(env) / "runs"
         log = RunLog(runs, RunLog.existing(runs))
         track = Tracker(action_id, instance_id)
@@ -2226,9 +2294,12 @@ class Capability(CapabilityEngine):
                 # why, to whoever follows the action's progress: a person at the terminal program has no
                 # console to read it on. The run asks only once its arm is at rest (press_demo.guide_chair),
                 # so this is the first word that the chair is to move. (Not of a request past GUIDES_MAX:
-                # that one ends the action, and nothing is to be moved for it)
+                # that one ends the action, and nothing is to be moved for it). Its line-up's progress stays
+                # where the run's was: until review round 1 of 2026-12-02 it said 0 after the run's 0.05-0.12
+                # (REVIEW_RULES U2: progress never goes back)
+                ask.pct = track.pct
                 if guide_rounds(asked) <= GUIDES_MAX:
-                    ctx.progress(line_up.PHASE, 0.0, why[:1].upper() + why[1:] + GUIDE_SAYS, pausable=False)
+                    ctx.progress(line_up.PHASE, ask.pct, why[:1].upper() + why[1:] + GUIDE_SAYS, pausable=False)
                 self._run_lines_up(ctx, env, run_, action_id, track.instance_id, ask, asked=asked)
                 # the person's yes, and the run has its go. The line-up had the screen: the run's panel is
                 # sent again at once, and what it and the progress say is where the run is NOW (Tracker.went),

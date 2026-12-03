@@ -1359,6 +1359,41 @@ def test_open_box_is_not_offered_while_the_gripper_holds_anything(engine):
         assert a.available is offered and (offered or holding in a.reason)
 
 
+def test_open_box_is_not_offered_with_a_setting_its_goal_refuses(engine, monkeypatch):
+    """REVIEW_RULES O1, review round 1 of 2026-12-02: an action reported available must be runnable. An
+    air_control or camera_check that is none of its values makes every goal fail bad_config before anything
+    runs, and open_box was offered all the same. It is reported unavailable then, with that refusal's words
+    (all but its "Nothing ran"); the mock's too, whose goal is refused alike."""
+    given(monkeypatch, FULL_RUN)
+    for name, value in (("air_control", "postion"), ("camera_check", "keep")):
+        engine.set_parameters([Parameter(name, value=value)])
+        (a,) = engine.availability("c1", {})
+        assert not a.available and repr(value) in a.reason and "Nothing ran" not in a.reason
+        with pytest.raises(EngineError) as e:
+            engine.execute("open_box", {}, FakeCtx())
+        assert e.value.error_code == "bad_config" and str(e.value) == a.reason + node.NOTHING_RAN
+        engine.set_parameters([Parameter(name, value=node.PARAMS[name])])
+        (a,) = engine.availability("c1", {})
+        assert a.available and a.reason == ""
+    handlers = list(LOGGER.handlers)
+    mock = node.Capability(
+        parameter_overrides=[
+            Parameter("mock", value=True),
+            Parameter("use_orchestrator", value=False),
+            Parameter("air_control", value="postion"),
+        ]
+    )
+    try:
+        (a,) = mock.availability("c1", {})
+        assert not a.available and "'postion'" in a.reason
+        with pytest.raises(EngineError) as e:
+            mock.execute("open_box", {}, FakeCtx())
+        assert e.value.error_code == "bad_config"
+    finally:
+        mock.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
 def test_the_mock_holds_every_topic_the_real_run_publishes_and_the_real_node_none(ros):
     """scripts/smoke.py checks the mock container publishes every topic its fragment declares;
     the fragments declare what the real RUN publishes (REVIEW_RULES M3). The mock holds an idle
@@ -2853,6 +2888,31 @@ def test_a_line_ups_instruction_is_on_the_console_once_and_in_the_goals_file(eng
         assert line in kept, line
 
 
+def test_the_runs_folder_keeps_the_newest_goals_console_files(engine, monkeypatch, tmp_path):
+    """REVIEW_RULES R6, review round 1 of 2026-12-02: every goal's full lines go to runs/console-<stamp>.log,
+    written line by line, and nothing ever removed one. A goal makes room for its own as it opens it: the
+    newest CONSOLES_KEPT are kept, as many as the run keeps run records (runtime/runner.RUNS_KEPT, whose
+    prune_runs touches only run-*), and nothing else in the folder is touched."""
+    from box_opening.runtime import runner
+
+    assert node.CONSOLES_KEPT == runner.RUNS_KEPT
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    olds = [runs / ("console-20261130-1755%02d.log" % i) for i in range(6)]
+    for path in olds:
+        path.write_text("12:00:00.000 INFO    an older goal's line\n")
+    (runs / "run-20261130-175511.jsonl").write_text("{}\n")
+    (runs / "notes.txt").write_text("kept")
+    monkeypatch.setattr(node, "CONSOLES_KEPT", 4)
+    given(monkeypatch, FULL_RUN)
+    assert engine.execute("open_box", {}, FakeCtx())["lid_off"]
+    left = {p.name for p in runs.glob("console-*.log")}
+    (new,) = left - {p.name for p in olds}  # this goal's, with its lines in it
+    assert left - {new} == {p.name for p in olds[-3:]} and "ARGV " in (runs / new).read_text()
+    assert (runs / "run-20261130-175511.jsonl").exists() and (runs / "notes.txt").read_text() == "kept"
+    node.prune_consoles(tmp_path / "no such folder")  # never raises
+
+
 def test_under_the_orchestrators_120_s_a_guidance_that_does_not_fit_ends_recoverable_and_the_next_goal_lines_up_first(
     engine, monkeypatch, capsys, tmp_path
 ):
@@ -2907,6 +2967,26 @@ def test_under_the_orchestrators_120_s_a_guidance_that_does_not_fit_ends_recover
     assert len(made) == 1 and engine._line_up_first is None
 
 
+def test_a_line_up_is_carried_only_to_the_next_open_box_for_the_same_selection(engine):
+    """REVIEW_RULES O2, review round 1 of 2026-12-02: the line-up first, and the places a run refused, that an
+    open_box which ended not_lined_up hands on, outlived the hibernate after it and a new selection: another
+    container's open_box within LINE_UP_FIRST_S lined up first, holding the first container's places against
+    its own. The orchestrator hibernates after every open_box, so the carry must outlive a hibernate ("press
+    open again" on the same container); it is carried only to a goal for the selection it was made for, and
+    another one's goal drops it, as any next goal does."""
+    refused = [[0.712, -0.331, 0.2945]]
+    ask = node.Asking(True, True, time.monotonic(), refused=refused, instance_id="c1")
+    engine._line_up_again(ask)
+    engine.instance_id = ""  # the hibernate after that open_box
+    assert engine._lines_up("c2") == (False, False, []) and engine._line_up_first is None
+    assert engine._lines_up("c1") == (False, False, [])  # (dropped by the goal for c2: once)
+    engine._line_up_again(ask)
+    assert engine._lines_up("c1") == (True, True, refused) and engine._line_up_first is None
+    standalone = node.Asking(False, False, time.monotonic())  # by hand, no selection: as it always was
+    engine._line_up_again(standalone)
+    assert engine._lines_up("") == (True, True, [])
+
+
 def test_a_guidance_that_runs_out_of_time_says_what_was_still_to_do_and_turns_the_wrist_back(
     engine, monkeypatch, capsys
 ):
@@ -2940,6 +3020,34 @@ def test_a_guidance_that_runs_out_of_time_says_what_was_still_to_do_and_turns_th
     assert "             say   Move closer, about 40 cm" in view
     assert "             say   The wrist is turning back to rest" in view
     assert "        box: not pressed    lid: on the box    arm: at rest, the wrist turned back" in view
+
+
+def test_a_guidance_in_the_middle_of_a_run_never_takes_its_progress_back(engine, monkeypatch):
+    """REVIEW_RULES U2, review round 1 of 2026-12-02: progress never goes backwards. A run that found the box
+    (0.05) and then no press asked to be guided, and its line-up said 0.0: the request's word, each thing the
+    line-up said, and the wrist's turn back (its progress and its panel's bar). Each stays where the run was."""
+    given(monkeypatch, FULL_RUN)
+    monkeypatch.setenv("GUIDE", "1")
+    monkeypatch.setenv("GUIDE_ROWS", "1")  # the box found (0.05) and the refusal, written before it asks
+    monkeypatch.setenv("GUIDE_BOX", "far")  # 1.2 m out, and it stays there: the line-up runs out of time
+    monkeypatch.setenv("TURN_BACK_S", "0.5")  # ... and its wrist takes this long to turn back
+    engine.set_parameters([Parameter("line_up_far_m", value=0.8), Parameter("wrist_first", value=True)])
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    monkeypatch.setattr(node, "LINE_UP_S", 2.5)
+    monkeypatch.setattr(node, "GUIDE_MIN_S", 0.5)
+    monkeypatch.setattr(node.line_up, "LINGER_S", 0.2)
+    _made, told, _runs = _guided(engine, monkeypatch, proven=False)
+    ctx = FakeCtx()
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, ctx)
+    assert e.value.error_code == "not_lined_up" and told == [{"stop": True}]
+    pcts = [pct for _p, pct, _m, _pausable in ctx.said]
+    assert pcts == sorted(pcts) and max(pcts) == 0.05, ctx.said
+    lining = [(pct, m) for p, pct, m, _pausable in ctx.said if p == "line_up"]
+    assert lining[0][1].endswith(node.GUIDE_SAYS) and "Move closer, about 40 cm" in [m for _pct, m in lining]
+    assert (0.05, node.PANEL_TURNING_BACK) in lining and {pct for pct, _m in lining} == {0.05}
+    turning = [p for p in ctx.panels if p["message"] == node.PANEL_TURNING_BACK]
+    assert turning and {p["progress"]["pct"] for p in turning} == {5.0}  # the run's bar, 0-100
 
 
 def test_a_goal_sent_by_hand_waits_for_its_person_and_the_wait_is_no_part_of_the_runs_budget(
@@ -3261,12 +3369,12 @@ def test_with_the_ui_an_unseen_container_is_said_on_the_panel_with_cancel_alone_
     said = [message for _t, message, _buttons in seen]
     wait = said.index("No container in view")
     assert seen[wait + 1][0] - seen[wait][0] >= 1.2 and said[wait + 1] == "Going to rest"
-    unseen = said.index(UNSEEN_SAYS)
+    unseen = said.index(node.wrap(UNSEEN_SAYS))  # (the line-up's panel is wrapped as the run's is)
     assert unseen > wait + 1 and seen[unseen][2] == ["cancel"]
     assert not [m for m in said[:unseen] if _tells_to_move(m)]
     assert "Looking for the container" not in said[wait:]  # (the run's own panel said it while it looked)
     # ... then, the moment its watch has the container, the ordinary guidance, to the question and Open
-    assert said[unseen + 1] == "Hold still, checking" and UNSEEN_SAYS not in said[unseen + 1 :]
+    assert said[unseen + 1] == "Hold still, checking" and node.wrap(UNSEEN_SAYS) not in said[unseen + 1 :]
     opened = said.index("Opening the container")
     assert seen[opened - 1][1:] == ("Ready. Open the container?", ["open", "cancel"])
     assert seen[opened + 1][1:] == ("Looking for the container again", ["cancel"])  # the run's own, after Open
@@ -3484,8 +3592,8 @@ def test_what_no_chair_move_cures_is_said_as_what_it_is_and_ends_the_guidance_in
     assert told == [{"stop": True}] and sent == [] and runs[0].proc.returncode == 5 and engine._run is None
     assert engine._line_up_first is None and ctx.world == [] and ctx.objects == {}
     said = [message for _t, message, _buttons in seen]
-    first = said.index(says)
-    assert seen[first][2] == ["cancel"] and seen[first + 1][1:] == (says, [])  # then its last, with no button
+    first = said.index(node.wrap(says))  # (the line-up's panel is wrapped as the run's is)
+    assert seen[first][2] == ["cancel"] and seen[first + 1][1:] == (node.wrap(says), [])  # its last, no button
     assert "Ready. Open the container?" not in said and not [m for m in said[first:] if _tells_to_move(m)]
     # from then on nothing says that the arm cannot see the container (before it, the run's own look had
     # found none in view, and that may have been said: this stand-in's watch speaks before the first panel)
@@ -3519,9 +3627,9 @@ def test_two_things_that_could_be_the_container_are_said_and_end_no_guidance_bef
     assert (e.value.error_code, e.value.recoverable) == ("not_lined_up", True)  # out of time, as ever
     assert str(e.value).startswith("no camera saw the container within") and told == [{"stop": True}]
     said = [message for _t, message, _buttons in seen]
-    two = said.index("The arm sees two things that could be the container")
+    two = said.index(node.wrap("The arm sees two things that could be the container"))  # (wrapped, as the run's)
     assert seen[two][2] == ["cancel"] and not [m for m in said[two:] if "cannot see" in m]
-    assert said[two + 1] == "Container not seen in time. Press open again in front of it"
+    assert said[two + 1] == node.wrap("Container not seen in time. Press open again in front of it")
 
 
 def test_a_line_up_before_a_run_whose_camera_gives_no_frame_never_says_to_move_the_chair(engine, monkeypatch):

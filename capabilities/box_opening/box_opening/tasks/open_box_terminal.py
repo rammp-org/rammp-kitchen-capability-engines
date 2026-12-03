@@ -69,21 +69,44 @@ class Session:
     "n" out to the node. Fed by main(): accepted(), progress() for each feedback, typed() for each line
     from the keyboard, result() once. `asking`: the node's newest word is the question."""
 
-    def __init__(self, write, answer):
-        self._write, self._answer = write, answer
+    def __init__(self, write, answer, node=NODE):
+        self._write, self._answer, self._node = write, answer, node
         self._said = None  # (phase, message) as last written
         self.asking = False
         self.done = False
 
     def accepted(self, ok):
-        """`ok`: the node took the goal; False, it refused it; None, it gave no answer in the time waited."""
+        """`ok`: the node took the goal; False, it refused it; None, it gave no answer in the time waited (it
+        is waited for still: answered)."""
         if ok is None:
-            self._write("the node did not answer the goal in time: its console says whether it runs it")
+            self._write(
+                "the node has not answered the goal in time: waiting for its answer, and a goal it takes now is "
+                "cancelled at once (Ctrl+C leaves without waiting)"
+            )
             return
         self._write(
             "open_box sent: the node runs it. Type n and Enter to cancel at any time."
             if ok
             else "the node refused the goal (another action is running, or it is shutting down)"
+        )
+
+    def took_late(self, ok):
+        """The node's answer, after the time waited (answered): a goal it took is being cancelled."""
+        if not ok:
+            self.accepted(False)
+            return
+        self._write(
+            "the node took the goal late: cancelling it, as said. Waiting for the node to stop the run and say how "
+            "it ended (Ctrl+C leaves without that)"
+        )
+
+    def left_unanswered(self):
+        """Ctrl+C while the node's late answer was awaited: a goal it takes after this is followed by nothing here."""
+        self.done = True
+        self._write(
+            "left without the node's answer: a goal it takes after this runs with nothing following it here. Its "
+            "console says whether it runs, and n on /%s/answer cancels it (`ros2 topic pub --once /%s/answer "
+            'std_msgs/msg/String "{data: n}"`)' % (self._node, self._node)
         )
 
     def progress(self, phase, pct, message):
@@ -196,7 +219,38 @@ class Stops:
         self.n += 1
 
 
-def follow(session, handle, spin, typed, stops, clock=time.monotonic, wait_s=RESULT_WAIT_S):
+def answered(session, sending, spin, stops, clock=time.monotonic, wait_s=SERVER_WAIT_S):
+    """The node's answer to the goal (`sending`: the future send_goal_async gave), said: (its goal handle, or
+    None where it refused the goal; whether the answer came after `wait_s`). An answer that has not come by
+    then is waited for still: the goal is out, and a node that takes it later runs it whether or not anything
+    here follows it. As first written this program left at the wait's end, saying only that the node had not
+    answered, and a goal the node took after that flew with no terminal following it, its line-up asking
+    nobody (review round 1 of 2026-12-02; the orchestrator's _cancel_late_accept does as this does). A goal
+    taken late is cancelled at once (follow's `cancel`): the person was told it would be. A Ctrl+C while the
+    late answer is awaited leaves without it, (None, True), saying how such a goal is stopped; one pressed
+    before the wait ran out is the cancel follow() sends, as it always was."""
+    t0 = clock()
+    while not sending.done() and clock() - t0 < wait_s:
+        spin(SPIN_S)
+    late = not sending.done()
+    if late:
+        session.accepted(None)
+        stops_then = stops.n
+        while not sending.done():
+            if stops.n > stops_then:
+                session.left_unanswered()
+                return None, True
+            spin(SPIN_S)
+    handle = sending.result()
+    ok = handle is not None and bool(handle.accepted)
+    if late:
+        session.took_late(ok)
+    else:
+        session.accepted(ok)
+    return (handle if ok else None), late
+
+
+def follow(session, handle, spin, typed, stops, clock=time.monotonic, wait_s=RESULT_WAIT_S, cancel=False):
     """An accepted goal followed to its end: what is typed goes to the session, and a Ctrl+C (`stops`)
     goes on as the action's own cancel, ONCE, after which this goes on waiting: the node stops the run its
     own way (the motion in flight cancelled, the driver's answer awaited), and how that ended is what the
@@ -204,9 +258,13 @@ def follow(session, handle, spin, typed, stops, clock=time.monotonic, wait_s=RES
     said by the session, where no result came within `wait_s` of the cancel or the person pressed Ctrl+C
     again after it was sent (one pressed twice before that is still the one cancel, waited for).
     `spin(seconds)`: one turn of ROS; `typed`: the keyboard's lines, a queue; `handle`: the accepted goal
-    (rclpy's ClientGoalHandle)."""
+    (rclpy's ClientGoalHandle). `cancel`: the goal is cancelled at once, as a Ctrl+C would (one the node took
+    late: answered), and its end waited for the same way."""
     ending = handle.get_result_async()
     cancelled_at = stops_then = None
+    if cancel:
+        handle.cancel_goal_async()  # answered in the turns of `spin` that follow
+        cancelled_at, stops_then = clock(), stops.n
     while not ending.done():
         spin(SPIN_S)
         while not typed.empty():
@@ -252,7 +310,7 @@ def main(argv=None):
     try:
         client = ActionClient(node, ExecuteAction, "/%s/execute_action" % args.node)
         answers = node.create_publisher(String, "/%s/answer" % args.node, 10)
-        session = Session(write, lambda word: answers.publish(String(data=word)))
+        session = Session(write, lambda word: answers.publish(String(data=word)), node=args.node)
 
         def spin(seconds):
             rclpy.spin_once(node, timeout_sec=seconds)
@@ -278,12 +336,8 @@ def main(argv=None):
 
         # from here a Ctrl+C is never just an exit: the goal is out, and what was sent is cancelled (follow)
         sending = client.send_goal_async(goal, feedback_callback=heard)
-        t0 = time.monotonic()
-        while not sending.done() and time.monotonic() - t0 < args.wait:
-            spin(SPIN_S)
-        handle = sending.result() if sending.done() else None
-        session.accepted(None if handle is None else bool(handle.accepted))
-        if handle is None or not handle.accepted:
+        handle, late = answered(session, sending, spin, stops, wait_s=args.wait)  # (a late one: cancelled)
+        if handle is None:
             return 1
         # the keyboard on a thread of its own, its lines handed to this one: everything that talks to ROS
         # (the answer's publish, the spin) stays on one thread
@@ -294,7 +348,7 @@ def main(argv=None):
                 typed.put(line)
 
         threading.Thread(target=keyboard, name="keyboard", daemon=True).start()
-        wrapped = follow(session, handle, spin, typed, stops)
+        wrapped = follow(session, handle, spin, typed, stops, cancel=late)
         if wrapped is None:
             return 1
         return session.result(*read_result(wrapped))

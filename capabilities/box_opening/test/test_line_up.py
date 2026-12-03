@@ -3,6 +3,8 @@
 import math
 
 import pytest
+from capability_ui import wrap
+from capability_ui.panels import UI_TEXT_STYLE
 
 from box_opening import guide, line_up
 from box_opening.line_up import CANCELLED, GO, TIMED_OUT, BoxSource, LineUp, MockApproach
@@ -25,6 +27,11 @@ class Clock:
         self.t += s
 
 
+def unwrapped(message):
+    """A panel's message as a person reads it: the lines capability_ui.wrap broke it into, one line again."""
+    return message.replace(f"</>\n<{UI_TEXT_STYLE}>", " ")
+
+
 class Ctx:
     def __init__(self, clock, presses=()):
         self.clock = clock
@@ -36,7 +43,11 @@ class Ctx:
 
     def update_user_panel(self, panel_json=None):
         if self.ui_sends:
-            self.panels.append((round(self.clock.t - self.t0, 2), panel_json))
+            # every panel goes out wrapped (the UI does not wrap: guide.Say.panel), and is kept as a person reads
+            # it, its lines one again, for the tests of what it says
+            words = unwrapped(panel_json["message"])
+            assert panel_json["message"] == wrap(words)
+            self.panels.append((round(self.clock.t - self.t0, 2), dict(panel_json, message=words)))
         return self.ui_sends
 
     def poll_ui_event(self):
