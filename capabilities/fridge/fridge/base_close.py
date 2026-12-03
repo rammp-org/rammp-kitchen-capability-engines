@@ -62,19 +62,19 @@ CLEAR_HAND_LAG_M = 0.02
 KQ = [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
 GAINS = {"kq": KQ, "zeta": 1.0, "torque_limit": [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]}
 LEAD_M = 0.014
-SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.08  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
+SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.15  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
 BACK_OFF_M = 0.06
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01
-HAND_ACCEL = 0.15  # m/s^2
+HAND_ACCEL = 0.3  # m/s^2
 BASE_ACCEL = 0.08  # m/s^2, the base's commanded trapezoid (0.04 never reached 10 cm/s in a 14 cm drive)
 MOVED_M = 0.005  # the base has started once odometry shows this
 TAU_POS, TAU_YAW = 0.25, 1.5  # s: the estimate's pull onto odometry (position, heading)
 TAU_PLANT = 0.25  # s: the base's lag behind its command
-KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.4, 0.04
+KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
 M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static, no rotation)
 
 # goal settings (the action's schema) -> default
@@ -83,7 +83,8 @@ SETTINGS = {
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
-    "arm_speed": 0.5,  # speed_scale of the reach-round, the back-off and home
+    "arm_speed": 0.8,  # speed_scale of the reach-round, the back-off and home
+    "push_z_m": 0.45,  # arm_mount height of the push on the door (12-03: 0.62 closed it; the plan reaches down to 0.30)
     "home": True,
     "look_back_max_m": 0.30,  # back up at most this far to see the whole door
 }
@@ -241,11 +242,11 @@ def ik(fk, T, q_seed, n_seeds=16, margin_deg=8.0):
     return None if best is None else best[1]
 
 
-def plan_prepush(door, fk, q0):
+def plan_prepush(door, fk, q0, z=CONTACT_Z_M):
     """The pre-push (the touch re-applied to this door, PRE_M off its back skin) and the reach-round waypoint past the
     free edge. Returns {pre (4x4), pre_q, waypoint (3,), quat} or None if the pre-push has no IK."""
     contact = door["F"] @ CONTACT_IN_DOOR
-    contact[2, 3] = CONTACT_Z_M
+    contact[2, 3] = z
     pre = contact.copy()
     pre[:3, 3] += door["F"][:3, 1] * PRE_M
     q = ik(fk, pre, np.asarray(q0, float))
@@ -514,7 +515,7 @@ class Close:
         room = float((lin + base_v) @ u_m)  # the hand's commanded room speed along the line: never back
         if room < 0:
             lin -= room * u_m
-        lin = np.clip(lin, -0.15, 0.15)
+        lin = np.clip(lin, -0.25, 0.25)
         ang = np.clip(KR * ((R.from_matrix(Rm.T) * self.rot_o) * R.from_quat(quat).inv()).as_rotvec(), -0.3, 0.3)
         Jq = self.fk.jacobian(q)[:6]
         qd = np.clip(Jq.T @ np.linalg.solve(Jq @ Jq.T + 1e-4 * np.eye(6), np.r_[lin, ang]), -QD_MAX, QD_MAX)
@@ -622,6 +623,7 @@ def run(
     arm_speed,
     home,
     look_back_max_m,
+    push_z_m,
 ):
     """Look, plan and optionally execute the coordinated close. Record the plan and the push trace."""
     # Keep the geometry and controller importable without the driver or ROS.
@@ -644,6 +646,7 @@ def run(
             base_max_m=base_max_m,
             force_stop_n=force_stop_n,
             hold_force_n=hold_force_n,
+            push_z_m=push_z_m,
             arm_speed=arm_speed,
             home=home,
             look_back_max_m=look_back_max_m,
@@ -686,15 +689,15 @@ def run(
 
         ctx.checkpoint()
         q0 = np.asarray(arm.joint_states().position, float)
-        pre = plan_prepush(door, fk, q0)
+        pre = plan_prepush(door, fk, q0, push_z_m)
         if pre is None and backed > 0.0:
             for forward in [*np.arange(0.02, backed, 0.02), backed]:
                 ctx.checkpoint()
-                if plan_prepush(shifted(door, forward), fk, q0) is not None:
+                if plan_prepush(shifted(door, forward), fk, q0, push_z_m) is not None:
                     moved = -move_chair(forward)
                     report["backed_m"] -= moved
                     door = shifted(door, moved)
-                    pre = plan_prepush(door, fk, q0)
+                    pre = plan_prepush(door, fk, q0, push_z_m)
                     break
         if pre is None:
             raise dc.Refused("move the chair closer")
