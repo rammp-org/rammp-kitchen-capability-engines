@@ -121,7 +121,8 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
-publishes: [/grab_container/status, /setpoint/twist, /setpoint/gripper]
+# self.arm opens /setpoint/twist and /setpoint/gripper only during an action, so they are not declared
+publishes: [/grab_container/status]
 subscribes:
   - /joint_states
   - /ee_state
