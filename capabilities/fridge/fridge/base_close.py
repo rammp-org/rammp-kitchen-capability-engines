@@ -79,7 +79,7 @@ M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static,
 
 # goal settings (the action's schema) -> default
 SETTINGS = {
-    "base_speed": 0.04,  # m/s cruise (12-02 look: 22 cm clear at 4 cm/s, 14 at 6: the base leads the hand less)
+    "base_speed": 0.06,  # m/s cruise (12-03: at 4 cm/s the base crept 1 cm in 2.5 s; 12-02 6 cm/s drove)
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
@@ -351,6 +351,7 @@ class Trapezoid:
     """The base's commanded speed: up at BASE_ACCEL to v, on, and down so it has covered dist."""
 
     def __init__(self, dist, v, accel=BASE_ACCEL):
+        self.dist = dist
         self.v = min(v, math.sqrt(dist * accel)) if dist > 0 else 0.0
         self.a = accel
         self.t_ramp = self.v / accel if self.v else 0.0
@@ -397,7 +398,7 @@ class BaseEstimate:
         dy = self.v * math.sin(self.h) * DT + (oy - self.y) * DT / TAU_POS
         self.x, self.y = self.x + dx, self.y + dy
         self.h += math.remainder(odom[2] - self.h, 2 * math.pi) * DT / TAU_YAW
-        return dx * math.cos(self.h) + dy * math.sin(self.h)
+        return (dx * math.cos(self.h) + dy * math.sin(self.h)) / DT
 
 
 def _rot_z(h):
@@ -415,7 +416,11 @@ class Close:
     def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None):
         self.fk, self.force_stop, self.goal = fk, force_stop, np.asarray(goal, float)
         self.hold_force = force_stop if hold_force is None else hold_force
-        self.hold, self.touch = None, 0  # why the hand holds its room position (contact or the line's end)
+        self.hold, self.touch, self.base_done = (
+            None,
+            0,
+            False,
+        )  # why the hand holds its room position (contact or the line's end)
         self.est = BaseEstimate(*odom)
         self.odom0 = odom
         self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
@@ -457,8 +462,10 @@ class Close:
             self.moving = True
             self.lag = now - self.t_cmd - self.base.time_to(MOVED_M)
             self.prog = (now, self.prog[1])
+        if self.base and sb >= self.base.dist:  # odometry shows the distance: zero, no correction after
+            self.base_done = True
         v_model = self.base.speed(now - self.t_cmd - self.lag) if (self.base and self.lag is not None) else 0.0
-        if self.why:
+        if self.why or self.base_done:
             v_model = 0.0
         vb = self.est.step(v_model, odom, odom_age)
         Rm, pm = self.mount_pose()
@@ -477,7 +484,7 @@ class Close:
                 self.hold = f"contact {fmag:.1f} N" if self.touch >= 3 else "line end"
                 self.s_cmd, self.t_hold = min(self.s_cmd, s), now
             elif self.hold is not None:
-                ended = self.base is None or now - self.t_cmd - self.lag >= self.base.t_end + 0.3
+                ended = self.base is None or self.base_done or now - self.t_cmd - self.lag >= self.base.t_end + 0.3
                 if (ended and abs(self.est.v) < 0.003) or now - self.t_hold > HOLD_MAX_S:
                     self.why = self.hold
             elif s > self.prog[1] + 0.005:
@@ -511,9 +518,10 @@ class Close:
         qd = np.clip(Jq.T @ np.linalg.solve(Jq @ Jq.T + 1e-4 * np.eye(6), np.r_[lin, ang]), -QD_MAX, QD_MAX)
         cmd = 0.0
         if self.base and not self.why:
-            cmd = self.base.speed(now - self.t_cmd)
-            if self.lag is None and now - self.t_cmd >= self.base.t_ramp:  # hold cruise until it has moved
-                cmd = self.base.v
+            if self.lag is None:  # ramp up and hold cruise until it has moved (12-03: ~1.2 s start-up)
+                cmd = min(self.base.v, self.base.a * (now - self.t_cmd))
+            elif not self.base_done:  # then the profile on the base's own clock, as the model has it
+                cmd = v_model
         self.trace.append(
             (now, s, self.s_cmd, fmag, sb, vb, self.est.x, self.est.y, self.est.h, *odom, cmd, *pos, *target, *lin)
         )
