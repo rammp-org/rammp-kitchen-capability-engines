@@ -182,6 +182,7 @@ def _full_flow(
     before_hold=None,
     met=None,
     hover=False,
+    check_open=True,
 ):
     """run_reach_press as a full run (compliant --depth-press, no
     --press-only), everything faked: `aims` the wrist's aims in order, each
@@ -220,7 +221,10 @@ def _full_flow(
     (HOVER_CHECK), the wrist's frame and its lens in the hand handed to its
     plan and the button taken for in view (the fake fk places no camera;
     None: as True, with no wrist frame for it), else off, as before it was
-    written. Returns (exit code, the record, the chain, the run log's rows)."""
+    written; `check_open` the run's (press_demo's --check-open): True, the
+    look after the press, as these tests were written; False, the node's
+    default since 2026-12-03. Returns (exit code, the record, the chain, the
+    run log's rows)."""
     from conftest import leg as make_leg
 
     from box_opening.runtime import approach
@@ -370,7 +374,7 @@ def _full_flow(
         prime=lambda: None,
         locate=lambda s: (rec.events.append("scene"), fix)[1],
     )
-    args = SimpleNamespace(execute=True, press_only=press_only, depth_press=True, compliant=True)
+    args = SimpleNamespace(execute=True, press_only=press_only, depth_press=True, compliant=True, check_open=check_open)
     watcher = SimpleNamespace(table_z=BUTTON[2] - 0.121)
     if hover:
         watcher.grab = SimpleNamespace(k=np.eye(3), color=np.zeros((400, 640, 3), np.uint8), dist=None)
@@ -6926,6 +6930,54 @@ def test_a_knob_not_up_after_the_grip_from_the_press_is_pressed_once_more_from_t
     ]
     assert rec.events.count("grip:rise") == 1
     assert "pressing once more — the same press, from the look pose" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "check_open, felt",
+    [(False, True), (False, False), (True, True)],
+    ids=["off, the grip from the hold missed", "off, no hold felt", "on, as flown"],
+)
+def test_check_open_off_takes_the_box_for_open_after_the_press_and_on_looks_and_presses_once_more(
+    ctx, monkeypatch, tmp_path, capsys, check_open, felt
+):
+    """Owner 2026-12-03: "after the press, assume the box opened" (check_open, off by default). The knob did not
+    pop, and every look would read it down. Off: one press, and where the grip straight from its hold closes on
+    air, or no hold felt the button to grip from, the arm is back at the look pose and the grip from there takes
+    the lid off — no look from over the lid (HOVER_CHECK on, as on the robot), none from the look pose, no press
+    once more. On: the run as flown to 2026-12-03, the look reading the knob down and the press once more."""
+    aims = [(BUTTON, 0.4), (BUTTON, 2.0), (BUTTON, 1.5), (UP, 8.0)]
+
+    def not_felt(*_a):  # 2026-12-03 20:48:13: NOTHING PRESSED (4 N), the push refused, nothing held
+        return dp.DepthPress(free=True, contact=True, felt=False, judged=False, press_n=4.0)
+
+    code, rec, _chain, rows = _full_flow(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        aims,
+        knuckle=[AIR, KNOB_ON] if felt else KNOB_ON,
+        from_press=True,
+        hover=not check_open,
+        before_hold=None if felt else not_felt,
+        check_open=check_open,
+    )
+    assert code == 0
+    press = [*WAY_IN, "hold"]
+    missed = [*FROM_PRESS, "grip:down", *LIFTED, *BACK]
+    lid_off = [*GRIP, *CLOSE, *CARRY, *HOME]
+    out = capsys.readouterr().out
+    if check_open:
+        looks = ["aim:reach-after", "aim:reach-after"]
+        assert rec.events == ["reach:look", "aim:reach-aim", *press, *missed, *looks, *press, *BACK, looks[0], *lid_off]
+        assert not [r for r in rows if r["leg"] == "check_open"]
+        return
+    assert rec.events == ["reach:look", "aim:reach-aim", *press, *(missed if felt else BACK), *lid_off]
+    assert not [r for r in rows if r["leg"] in ("hover", "reach_knob")]  # no look after the press, from anywhere
+    (note,) = (r for r in rows if r["leg"] == "check_open")
+    assert note["on"] is False and note["why"] == (rlo._MISSED if felt else "no hold felt the button to grip from")
+    results = [(r["attempt"], r["ok"]) for r in rows if r["leg"] == "reach_grip_result"]
+    assert results == ([(0, False), (1, True)] if felt else [(1, True)])
+    assert "the box is taken for open (check_open off)" in out and "pressing once more" not in out
 
 
 RIM = 0.147  # the knuckle closed on the box's rim: below the grip band, on something else

@@ -784,7 +784,7 @@ def test_a_full_run_with_the_sight_flies_its_way_back_and_its_second_press(ctx, 
     monkeypatch.setattr(dp, "refuse_press", lambda *a, **k: None)
     monkeypatch.setattr(dp, "compliant_hold", hold)
     runner = Runner(ctx.client, log_dir=tmp_path)
-    code = rlo.run_full(ctx, cfg, runner, eyes, way, legs, button, 0.0, None)
+    code = rlo.run_full(ctx, cfg, runner, eyes, way, legs, button, 0.0, None, check_open=True)  # the look: on
     out = capsys.readouterr().out
     assert code == 0, out[-3000:]
     assert "STOP" not in out
@@ -846,7 +846,7 @@ def test_a_full_run_with_the_sight_reads_the_knob_from_over_the_lid_and_grips_fr
     monkeypatch.setattr(dp, "refuse_press", lambda *a, **k: None)
     monkeypatch.setattr(dp, "compliant_hold", hold)
     runner = Runner(ctx.client, log_dir=tmp_path)
-    code = rlo.run_full(ctx, cfg, runner, eyes, way, legs, button, 0.0, None)
+    code = rlo.run_full(ctx, cfg, runner, eyes, way, legs, button, 0.0, None, check_open=True)  # the look: on
     out = capsys.readouterr().out
     assert code == 0, out[-3000:]
     assert "STOP" not in out and "back to the look pose" not in out

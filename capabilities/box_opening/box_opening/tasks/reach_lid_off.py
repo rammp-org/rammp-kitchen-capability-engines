@@ -49,6 +49,12 @@ after the press as before (reach_press._fly_way_in).
           Not up on a lid that rose (released, LID_POP_M): STOP, home, the
           box left open — a flush knob gives the fingers nothing to hold,
           and a released lid is not pressed again.
+  CHECK   HOVER, LOOK and AGAIN only with check_open (the node's param,
+          press_demo's --check-open). Off, the default since 2026-12-03
+          (owner: "after the press, assume the box opened"): one press,
+          then DIRECT; where that grip misses, or no hold felt the button
+          to grip from, back at the look pose, the GRIP from there with no
+          look (run_full). Not flown.
   DIRECT  first, straight from the first press's hold (GRIP_FROM_PRESS):
           up GRIP_RISE_M, the fingers opening to the knob's width once the
           pads have left the knob (GRIP_OPEN_ABOVE_HELD_M), down the stroke's
@@ -4606,7 +4612,7 @@ def _fingers_shut(ctx, cfg, runner):
     )
 
 
-def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
+def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_open=False):
     """The full reach-out run from the aimed look pose, its way in `way`
     proven and flown as `legs` (reach_press._reach_press's, one execution):
     the press and the way back (_press_and_back), the look (knob_look), the
@@ -4626,7 +4632,14 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
     the look pose, and the knob is read there (_hover_check): read up, the
     lid off from there (take_lid_off's `hover`), by the button and the lid
     the grip from the look pose would go by; anything else, on to the look
-    pose and the look and all after it as above.
+    pose and the look and all after it as above. All of that is with
+    `check_open` (the node's check_open, press_demo's --check-open). Without
+    it (the default; owner 2026-12-03: "after the press, assume the box
+    opened") nothing judges the knob after the press: one press, the grip
+    straight from its hold, no hover, no look, no press once more. Where no
+    hold felt the button (nothing to grip from), or the grip from it missed,
+    the arm is back at the look pose and the lid comes off from there as an
+    open box's (take_lid_off): the grip's own retry, not a look at the knob.
     `eyes` (node, watcher, scene_fix, the joints the scene camera looked
     at the arm in): the cameras. Returns the process exit code: 0 only with
     the lid set down and the arm home. From the way in's start on, anything raised lets go (as
@@ -4675,19 +4688,21 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
     try:
         if GRIP_FROM_PRESS:
             video = ctx.lid_video.start() if getattr(ctx, "lid_video", None) is not None else None
-        for press in range(1, PRESSES + 1):
+        knob = None  # the look after the last press (knob_look); none with check_open off
+        for press in range(1, (PRESSES if check_open else 1) + 1):
             if press > 1:
                 code = _fingers_shut(ctx, cfg, runner)
                 if code is not None:
                     return end(code)
-            direct = None
+            direct, gripped = None, []
             if GRIP_FROM_PRESS and press == 1:
 
-                def direct(hold, way=way):
+                def direct(hold, way=way, gripped=gripped):
+                    gripped.append(True)  # tried: back at the look pose after it, that grip missed
                     return _grip_from_hold(ctx, cfg, runner, eyes, way, hold, room)
 
             hover = None
-            if HOVER_CHECK:
+            if HOVER_CHECK and check_open:
 
                 def hover(q, held, z, met, way=way, press=press):
                     return from_hover(q, held, z, met, way, press)
@@ -4705,6 +4720,16 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
                 at = (way.sighted[0], way.sighted[1], at[2])
             held_z = z if z is not None else held_z
             met_z = met if met is not None else met_z
+            if not check_open:
+                # the box taken for open (owner 2026-12-03): the arm is at the look pose, and the lid comes off
+                # from there as an open box's, the grip's own retry (take_lid_off's regrip) its only one
+                why = _MISSED if gripped else "no hold felt the button to grip from"
+                runner.note("check_open", on=False, press=press, why=why)
+                log.info(
+                    "[press_demo] the box is taken for open (check_open off): %s, and the knob is not looked at "
+                    "nor pressed again — the grip from the look pose" % why
+                )
+                break
             knob = knob_look(node, ctx, runner, watcher, seen, yaw, lid_before, press)
             _note_frames(ctx, popped=bool(knob.popped) if knob.found else None)
             if knob.stop is not None:
@@ -4770,7 +4795,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before):
             )
         lid_z = grip_lid_z(top_z, held_z, met_z)
         rose = ""
-        if knob.lid_rose:
+        if knob is not None and knob.lid_rose:
             # the knob up on a released lid (with it flush, knob_look
             # stopped the run): the lid stands as much higher as the
             # wrist's two readings from the look pose differ (their bias

@@ -95,6 +95,12 @@ params:
   # the rest of that run; nothing is kept from run to run. "none": the scene camera as its mount
   # has it. The robot's TF is never changed
   camera_check: "run"
+  # after the press, whether the run looks at the knob. false (the default; owner 2026-12-03: "after the
+  # press, assume the box opened"): one press, then the grip straight from its hold — no look from over
+  # the lid, none from the look pose, no press once more; where no hold felt the button, or that grip
+  # missed, the grip from the look pose with no look, its own regrip its only retry. true: the look after
+  # the press, and the press once more where the knob reads flush, as flown to 2026-12-03
+  check_open: false
   # a run's full lines on the node's console too, between the flight view's (off: kept in
   # runs/console-<stamp>.log of the state folder, and the console is the flight view)
   full_console: false

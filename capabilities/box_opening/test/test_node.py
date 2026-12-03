@@ -1171,6 +1171,20 @@ def test_the_wrist_survey_param_asks_the_run_to_survey_and_its_looks_are_the_loc
     )
 
 
+def test_check_open_is_off_in_the_node_and_the_fragment_and_on_hands_the_run_its_look_after_the_press(engine):
+    """Owner 2026-12-03: "after the press, assume the box opened". Off by default, in the node and its fragment:
+    the run is handed no --check-open, and grips straight from the press's hold. On, it is
+    (tasks/reach_lid_off.run_full: the look after the press, as flown to 2026-12-03)."""
+    import yaml
+
+    real = node.Capability._argv.__get__(engine)
+    assert node.PARAMS["check_open"] is False and "--check-open" not in real("open_box")
+    fragment = yaml.safe_load(open(FRAGMENT_MOCK.with_name("rammp-alternative.yaml")))["params"]
+    assert fragment["check_open"] is False
+    engine.set_parameters([Parameter("check_open", value=True)])
+    assert "--check-open" in real("open_box") and "--check-open" in real("open_box", "food_container_2")
+
+
 def test_each_goal_reads_the_params_as_they_are_then(engine):
     """Review round 2: allow_execute was read per goal, but speed_scale, video and the rest once
     at start-up, so a change from the sheppy TUI was accepted and ignored."""
@@ -2639,7 +2653,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     (line,) = (ln for ln in log.said if ln.startswith("open_box goal:"))
     for setting in ("line_up=false", "ui=none", "line_up_far_m=0.0", "air_control=impedance"):
         assert setting in line
-    assert "wrist_first=false" in line and "wrist_alone=false" in line
+    assert "wrist_first=false" in line and "wrist_alone=false" in line and "check_open=false" in line
     log.said.clear()
     engine.set_parameters(
         [

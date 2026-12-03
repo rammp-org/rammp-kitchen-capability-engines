@@ -134,6 +134,13 @@ PARAMS = {
     # state folder, and the team's TF and files are never touched. "keep" (the measure carried to the next
     # run) is refused: withdrawn in review, it can confirm itself on the wrong container
     "camera_check": "run",
+    # whether the run looks at the knob after the press (press_demo's --check-open, tasks/reach_lid_off.run_full).
+    # Off (the default; owner 2026-12-03: "after the press, assume the box opened"): one press, then the grip
+    # straight from its hold (#109) — no look from over the lid, no way back to the look pose to look, no "AFTER
+    # PRESS" look, no press once more. Where no hold felt the button, or the grip from it missed, the arm is back
+    # at the look pose and the grip goes from there with no look, its own regrip its only retry. On: the look
+    # after the press, and the press once more where the knob reads flush, as flown to 2026-12-03
+    "check_open": False,
     # the folder box opening hands the planner worlds from (worlds.PlannerTable): the run's measured table,
     # while a way HOME is planned. `planner_worlds_as` is that folder as the PLANNER's container mounts it
     # (read-only); "" (the default) and box opening sends the planner no world. `planner_worlds_dir` is the
@@ -2352,10 +2359,11 @@ class Capability(CapabilityEngine):
         # the settings that decide how this goal flies, as they are now: a `ros2 param set` lives only in the
         # running node and a restart puts the deployment's values back, so every goal's are in the log
         self.get_logger().info(
-            "open_box goal: line_up=%s ui=%s orchestrated=%s line_up_waits=%s line_up_far_m=%s air_control=%s "
-            "wrist_first=%s wrist_alone=%s"
+            "open_box goal: line_up=%s check_open=%s ui=%s orchestrated=%s line_up_waits=%s line_up_far_m=%s "
+            "air_control=%s wrist_first=%s wrist_alone=%s"
             % (
                 str(bool(self._param("line_up"))).lower(),
+                str(bool(self._param("check_open"))).lower(),
                 "live" if ui else "none",
                 str(orchestrated).lower(),
                 # how long a line-up of this goal may take: what the orchestrator's 120 s leave, or the wait
@@ -2719,6 +2727,8 @@ class Capability(CapabilityEngine):
             argv += ["--wrist-first"]
         if self._param("wrist_alone"):  # read by the wrist look alone (--wrist-first), and only with a selection
             argv += ["--wrist-alone"]
+        if self._param("check_open"):  # the look after the press (tasks/reach_lid_off.run_full)
+            argv += ["--check-open"]
         return argv + ["--execute"]  # only ever run where allow_execute is on (execute())
 
     def _rest_param(self):

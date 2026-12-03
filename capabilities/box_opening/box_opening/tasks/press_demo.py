@@ -3006,6 +3006,13 @@ def main():
         help="where the scene camera finds no container, look for it with the wrist camera from one or two poses "
         "over the arm's side (a chair parked side-on to a counter; tasks/survey); not with --instance-id",
     )
+    ap.add_argument(
+        "--check-open",
+        action="store_true",
+        help="after the press, look at the knob before the grip (the look from over the lid, or from the look "
+        "pose), and press once more where it reads flush, as flown to 2026-12-03 (tasks/reach_lid_off.run_full). "
+        "Without it (owner 2026-12-03: assume the box opened) one press, and the grip straight from its hold",
+    )
     args = ap.parse_args()
     cli_common.say_rest_or_exit(args, "[press_demo]")  # first: which rest pose this run takes
     # the reach-out reads it (reach_press.run_reach_press): its depth press

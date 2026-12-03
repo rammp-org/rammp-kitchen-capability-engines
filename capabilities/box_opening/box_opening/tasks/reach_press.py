@@ -4450,7 +4450,18 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             if lid_off:
                 from box_opening.tasks import reach_lid_off
 
-                return reach_lid_off.run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before)
+                return reach_lid_off.run_full(
+                    ctx,
+                    cfg,
+                    runner,
+                    eyes,
+                    way,
+                    legs,
+                    button,
+                    yaw,
+                    lid_before,
+                    check_open=bool(getattr(args, "check_open", False)),  # press_demo's --check-open
+                )
             return _fly_way_in(ctx, cfg, runner, way, legs, button[2], scene_fix, locator, eyes=eyes)
         log.info(
             "[press_demo] the way in does not fly as one execution (%s) — leg by leg, each solved again from where "
