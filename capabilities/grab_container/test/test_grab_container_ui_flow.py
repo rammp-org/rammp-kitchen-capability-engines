@@ -11,11 +11,13 @@ import ast
 import importlib.util
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -31,9 +33,21 @@ _spec = importlib.util.spec_from_file_location(
 UI_TEXT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(UI_TEXT)
 
-GLOBALS = {"EXECUTE", "GRAB", "CONTAINER_CLASSES", "UI_GRAB", "UI_GRAB_PARAMS", "UI_RETRY_STEPS", "UI_PROMPT_TIMEOUT_S"}
-FUNCTIONS = {"_PhaseCtx"}
-METHODS = {"_ui_run", "availability", "execute", "_direct"}
+GLOBALS = {
+    "EXECUTE",
+    "GRAB",
+    "CONTAINER_CLASSES",
+    "UI_GRAB",
+    "UI_GRAB_PARAMS",
+    "UI_RETRY_STEPS",
+    "UI_PROMPT_TIMEOUT_S",
+    "MOCK_OUTCOME_CYCLE",
+    "MOCK_CONTAINER_POINT_M",
+    "MOCK_CONTAINER_OBJ",
+    "MOCK_TOOL_T_CAM",
+}
+FUNCTIONS = {"_PhaseCtx", "MockOutcome"}
+METHODS = {"_ui_run", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
 STOP = [{"button_id": "stop", "label": "Stop"}]
 DONE = [{"button_id": "done", "label": "Done"}]
 
@@ -62,8 +76,54 @@ Action = engine_class("Action", dataclass=dataclass, field=field)
 Base = engine_class(
     "CapabilityEngine",
     {"availability"},
-    ActionAvailability=lambda action_id, available: SimpleNamespace(action_id=action_id, available=available),
+    ActionAvailability=lambda action_id, available, reason="": SimpleNamespace(
+        action_id=action_id, available=available, reason=reason
+    ),
 )
+
+
+def _locate_container_unused(detections, camera):
+    raise NotImplementedError("mock mode never calls this; make()'s non-mock tests fake _grab directly")
+
+
+def _tool_T_cam_unused(arm, camera):
+    raise NotImplementedError("mock mode never calls this; make()'s non-mock tests fake _grab directly")
+
+
+def _fake_grasp_grab(
+    arm,
+    camera,
+    model,
+    execute,
+    log,
+    progress,
+    grasp_hold=0,
+    mock=False,
+    mock_outcome=None,
+    pace=lambda: None,
+    held=lambda: None,
+    **motion,
+):
+    """A stand-in for grasp.grab's own mock branch (detect, open, approach, close, raise): this offline
+    harness can't import the real grasp.py (it needs capability_engine.arm, which needs ROS message
+    packages not installed here -- see the session notes), so this mirrors grasp.grab's mock checks by
+    hand, kept in lock-step with it. Only exercises the _grab()/mock_outcome plumbing under test here;
+    grasp.grab's real (non-mock) detection math is NOT covered by this offline suite."""
+    progress("detect", 0.0)
+    if mock_outcome is not None and mock_outcome.step == "detect":
+        raise Abort(mock_outcome.message)
+    pace()
+    progress("grasp", 10.0, "opening")
+    pace()
+    progress("approach", 30.0, "view -> pre-grasp -> grasp, one motion")
+    if mock_outcome is not None and mock_outcome.step == "approach":
+        raise Abort(mock_outcome.message)
+    pace()
+    progress("grasp", 70.0, "closing")
+    held()
+    pace()
+    progress("raise", 85.0)
+    return {"executed": True, "raised": True, "grasp_point": [0.0, 0.0, 0.0], "approach": [0.0, 0.0, 1.0], "ring": {}}
 
 
 def load():
@@ -91,10 +151,22 @@ def load():
         "Action": Action,
         "EngineError": EngineError,
         "RunUI": RunUI,
+        "ActionAvailability": lambda action_id, available, reason="": SimpleNamespace(
+            action_id=action_id, available=available, reason=reason
+        ),
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "ui_text": UI_TEXT,
-        "grasp": SimpleNamespace(Abort=Abort),
+        "grasp": SimpleNamespace(Abort=Abort, grasp_orientation=lambda: np.eye(3), grab=_fake_grasp_grab),
+        "scene": SimpleNamespace(
+            locate_container=_locate_container_unused,
+            tool_T_cam=_tool_T_cam_unused,
+            view_pose=lambda c, R_grasp, tool_T_cam: (np.asarray(c, dtype=float), np.array([0.0, 0.0, 0.0, 1.0])),
+        ),
+        "np": np,
+        "SimpleNamespace": SimpleNamespace,
         "IMPEDANCE": "impedance",
+        "HOLD_LEVEL": 0,
+        "time": time,
     }
     exec(compile(module, str(NODE), "exec"), scope)
     return scope
@@ -109,6 +181,7 @@ class FakeCtx:
         self.answers = list(answers)
         self.sent = []
         self.phases = []
+        self.world_writes = []
         self._event = None
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -144,6 +217,9 @@ class FakeCtx:
     def progress(self, phase, pct, message="", pausable=True):
         self.phases.append(phase)
 
+    def write_world_state(self, **updates):
+        self.world_writes.append(updates)
+
 
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
@@ -164,6 +240,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
     node = scope["Capability"]()
     node.mock = False
     node.model = object()  # loaded
+    node.instance_id = "food_container_1"
     node.cfg = {"allow_execute": True, "impedance_gains": "default", **cfg}
     node.get_logger = Mock(return_value=Mock())
     node.fake_ctx = ctx
@@ -175,7 +252,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
         node.made.append(made)
         return made
 
-    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion):
+    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion, mock_outcome=None):
         node.grabs.append((wrist, scene_cam, detections))
         for phase, pct in steps:
             run_ctx.progress(phase, pct)
@@ -193,6 +270,47 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
         return real_direct(action_id, params, run_ctx, sensors)
 
     node._direct, node._grab, node._sensors = direct, grab, sensors
+    return node
+
+
+class _MockArm:
+    """A node.arm stand-in for mock tests: always succeeds, as ArmInterface itself does when it was built
+    with mock: true (see arm.py's own `if self._mock:` branches) -- the real thing this fakes, not a
+    separate scripted twin of it."""
+
+    last_error = "mock: no driver"
+
+    def not_ready(self):
+        return None
+
+    def go_to_joint_config(self, *a, **kw):
+        return True
+
+    def go_to_ee_pose(self, *a, **kw):
+        return True
+
+
+def make_mock(scope, ctx, **cfg):
+    """The node for mock_fail_repeat/mock_phase_s tests: unlike make(), `_grab` is left as the REAL method
+    loaded from node.py (METHODS) -- these tests are exactly the ones that must exercise _grab's own inline
+    mock branching (the thing make()'s fake _grab would otherwise silently bypass), with only self.arm (an
+    _MockArm) and the scene/grasp perception calls node.py can't make without hardware (the `scene`/`grasp`
+    fakes already in `scope`, see load()) standing in for what self.mock itself already substitutes."""
+    node = scope["Capability"]()
+    node.mock = True
+    node.model = None
+    node.arm = _MockArm()
+    node.instance_id = "food_container_1"
+    node.cfg = {
+        "allow_execute": True,
+        "impedance_gains": "default",
+        "home_joints": [0.0] * 7,
+        "mock_fail_repeat": 1,
+        "mock_phase_s": 0.0,
+        **cfg,
+    }
+    node.get_logger = Mock(return_value=Mock())
+    node.fake_ctx = ctx
     return node
 
 
@@ -439,11 +557,105 @@ def test_no_ui_session_returns_the_recoverable_error_without_waiting(scope):
 
 def test_mock_says_nothing_moved(scope):
     ctx = FakeCtx()
-    node = make(scope, ctx, steps=[("grab", 100.0)], result={"executed": False, "mock": True})
+    node = make(scope, ctx, mock_fail_repeat=0)  # 0: the cycle off, so this always succeeds (legacy behaviour)
     node.mock = True
     node.cfg["allow_execute"] = False  # a mock never moves: not refused
     run(scope, node, ctx)
     assert ctx.sent[-1]["message"] == f"Mock: {UI_TEXT.DONE} No arm motion."
+
+
+# -- mock_fail_repeat: the mock's own cycled failures, at the same steps/order the real grab would meet them ------
+
+
+def test_mock_fail_repeat_cycles_every_mock_failure_then_always_succeeds(scope):
+    """mock_fail_repeat (default 1): each of MOCK_OUTCOME_CYCLE's entries is raised once, in order, through
+    _direct()'s OWN conversion of a (mock-raised, same as real) grasp.Abort into EngineError("refused", ...)
+    -- or, for execution_disabled, the EngineError _direct raises directly, as _ui_run's own gate would --
+    then, every entry having had its turn, the mock always succeeds. Uses make_mock (the real _grab, not
+    make()'s fake double): this is exactly the inline mock branching _grab/grasp.grab now carry themselves."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx)
+    for outcome in scope["MOCK_OUTCOME_CYCLE"]:
+        with pytest.raises(EngineError) as e:
+            node.execute("grab", {"execute": True}, ctx)
+        if outcome.step == "execution_disabled":
+            assert e.value.error_code == "execution_disabled"
+            assert e.value.recoverable
+        else:
+            assert e.value.error_code == "refused"
+            assert outcome.message in str(e.value)
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert out["mock"] and out["executed"]
+    out2 = node.execute("grab", {"execute": True}, ctx)
+    assert out2["mock"] and out2["executed"]
+
+
+def test_mock_fail_repeat_fires_each_failure_that_many_attempts_before_the_next(scope):
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=2)
+    first = scope["MOCK_OUTCOME_CYCLE"][0]
+    second = scope["MOCK_OUTCOME_CYCLE"][1]
+    messages = []
+    for _ in range(3):
+        with pytest.raises(EngineError) as e:
+            node.execute("grab", {"execute": True}, ctx)
+        messages.append(str(e.value))
+    assert first.message in messages[0] and first.message in messages[1] and second.message in messages[2]
+
+
+def test_mock_fail_repeat_is_counted_per_action_id(scope):
+    """A different action_id starts its own count: one goal's attempts don't use up another's."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx)
+    first = scope["MOCK_OUTCOME_CYCLE"][0]
+    with pytest.raises(EngineError) as e1:
+        node.execute("goal-a", {"execute": True}, ctx)
+    with pytest.raises(EngineError) as e2:
+        node.execute("goal-b", {"execute": True}, ctx)
+    assert first.message in str(e1.value) and first.message in str(e2.value)
+
+
+def test_mock_fail_repeat_off_is_the_old_always_succeeds_mock(scope):
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    for _ in range(len(scope["MOCK_OUTCOME_CYCLE"]) + 1):
+        out = node.execute("grab", {"execute": True}, ctx)
+        assert out["mock"] and out["executed"]
+
+
+# -- mock_phase_s: paces the mock's steps so the UI's progress panel is actually visible between them ---------------
+
+
+def test_mock_phase_s_default_reports_every_step_at_once(scope):
+    """0.0 (the default): no pacing -- every step is reported back to back, as before mock_phase_s existed."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    t0 = time.monotonic()
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert out["mock"] and out["executed"]
+    assert time.monotonic() - t0 < 0.2  # no sleeping
+
+
+def test_mock_phase_s_paces_each_step_that_does_not_fail(scope):
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0, mock_phase_s=0.05)
+    t0 = time.monotonic()
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert out["mock"] and out["executed"]
+    # 8 reported steps, 7 of mock_phase_s's waits between them (none after the last)
+    assert time.monotonic() - t0 >= 7 * 0.05
+
+
+def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
+    """A cancel read during a mock_phase_s wait (ctx.checkpoint) ends the run there, as a real motion's own wait
+    would -- the mock does not have to finish its pacing before honouring Stop/an orchestrator cancel."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0, mock_phase_s=5.0)
+    threading.Timer(0.05, ctx.cancel).start()
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        node.execute("grab", {"execute": True}, ctx)
+    assert time.monotonic() - t0 < 1.0  # did not wait out the full 5 s phase
 
 
 # -- what the UI is offered ----------------------------------------------------------------------------------------
@@ -463,6 +675,44 @@ def test_availability_offers_only_the_ui_grab_on_the_tupperware(scope, tapped, o
     node = scope["Capability"]()
     objects = {} if tapped is None else {"obj": {"perception_class": tapped}}
     assert {a.action_id for a in node.availability("obj", {"objects": objects})} == offered
+
+
+def test_availability_refuses_grab_while_the_gripper_already_holds_something(scope):
+    """Not merely omitted (it still applies to this object) -- refused with a reason, box_opening's own gate,
+    so a second tupperware stays blocked until the first is let go elsewhere."""
+    node = scope["Capability"]()
+    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
+    offered = node.availability("obj", world_state)
+    assert [a.action_id for a in offered] == ["grab_by_brim"]
+    assert offered[0].available is False
+    assert "fd1" in offered[0].reason
+
+
+def test_availability_allows_grab_when_the_gripper_holds_nothing(scope):
+    node = scope["Capability"]()
+    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": None}}
+    offered = node.availability("obj", world_state)
+    assert offered[0].available is True
+
+
+def test_grab_writes_gripper_holding_as_the_gripper_closes(scope):
+    """make_mock's real _grab(), through the fake grasp.grab, calls held() right after the "closing" step and
+    before "raise" -- the same point a real run's grip physically takes hold, so a cancel right after still
+    leaves it written."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    node.execute("grab", {"execute": True}, ctx)
+    assert ctx.world_writes == [{"gripper": {"holding": "food_container_1"}}]
+
+
+def test_grab_does_not_write_world_state_without_a_selected_instance(scope):
+    """A standalone/direct goal (never activated: instance_id stays "") leaves world state untouched, same as
+    box_opening's own guard."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    node.instance_id = ""
+    node.execute("grab", {"execute": True}, ctx)
+    assert ctx.world_writes == []
 
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):

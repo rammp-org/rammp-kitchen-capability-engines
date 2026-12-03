@@ -194,8 +194,10 @@ def test_capability_records_mock_run_without_arm_access(tmp_path, action):
         wrist_topics=["/wrist/color", "/wrist/depth", "/wrist/info"],
         camera_info_topic="/scene/info",
         depth_topic="/scene/depth",
+        mock_fail_repeat=0,  # always succeed unconditionally, as this test expects
     )
     node.state_dir, node.mock = tmp_path, True
+    node._mock_outcome = lambda action_id: module.Capability._mock_outcome(node, action_id)
     node._execute_behavior = lambda *args: module.Capability._execute_behavior(node, *args)
     result = module.Capability.execute(node, action, {"execute": True}, Mock())
     assert result["mock"] and not result["executed"]
