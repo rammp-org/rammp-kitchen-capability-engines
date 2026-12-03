@@ -19,6 +19,25 @@ DONE_PICKED = "Holding the container outside the fridge."
 NOTHING_HELD = "Nothing has been grasped."
 
 
+def noun(perception_class) -> str:
+    """ "food"/"drink" for that exact class, else the generic "container" (an untracked one-shot
+    prompt, e.g. the default pick_prompt "food container", or any other custom label)."""
+    if perception_class in ("food", "drink"):
+        return perception_class
+    return "container"
+
+
+def _hint_word(message: str) -> str:
+    """The class noun() put in FoodPicker's own progress `message` ("taking the drink", etc.), or
+    "container" when the message does not name one (an untracked/generic pick)."""
+    text = str(message or "")
+    if "drink" in text:
+        return "drink"
+    if "food" in text:
+        return "food"
+    return "container"
+
+
 def phase_text(phase, pct=0.0, message=""):
     """The progress panel's message for a ctx.progress() of the run (`phase`, `pct`, its log
     `message`), or None to leave the panel as it is."""
@@ -46,11 +65,17 @@ def phase_text(phase, pct=0.0, message=""):
     if phase == "pick":
         if float(pct or 0.0) < 55.0:
             return "Finding the container and planning how to pick it up."
-        return "Taking the container: the arm is moving."
+        word = _hint_word(message)
+        if word == "container":
+            return "Taking the container: the arm is moving."
+        return f"Taking the {word}: the arm is moving."
     if phase in ("gripper", "approach", "reach", "close", "lift", "retract"):
         return "Taking the container: the arm is moving."
     if phase == "leave":
-        return "Backing out of the fridge with the container: the arm is moving."
+        word = _hint_word(message)
+        if word == "container":
+            return "Backing out of the fridge with the container: the arm is moving."
+        return f"Backing out of the fridge with the {word}: the arm is moving."
     return None
 
 
@@ -157,7 +182,10 @@ def done(result):
     """The Done notice for a successful run's result."""
     pick = result.get("pick") or {}
     if result.get("ended") == "picked" and pick.get("executed"):
-        return DONE_PICKED
+        word = noun((pick.get("plan") or {}).get("label"))
+        if word == "container":
+            return DONE_PICKED
+        return f"Holding the {word} outside the fridge."
     return DONE_LOOKING
 
 

@@ -23,7 +23,7 @@ for path in (
     sys.path.insert(0, str(ROOT / path))
 
 from capability_ui import panels  # noqa: E402
-from fridge_peering_mode import ui_flow, ui_text  # noqa: E402
+from fridge_peering_mode import food_pick, ui_flow, ui_text  # noqa: E402
 
 NODE = ROOT / "capabilities/fridge_peering_mode/fridge_peering_mode/node.py"
 STOP = {"button_id": "stop", "label": "Stop"}
@@ -172,6 +172,81 @@ def test_a_pick_ends_with_the_container_held():
     )
     ui_flow.run(engine, "look_in_fridge", ctx)
     assert unwrap(ctx.panels[-1]["message"]) == ui_text.DONE_PICKED
+
+
+@pytest.mark.parametrize(
+    "label, expected",
+    [
+        (None, ui_text.DONE_PICKED),
+        ("food container", ui_text.DONE_PICKED),  # the default one-shot pick_prompt: generic
+        ("food", "Holding the food outside the fridge."),
+        ("drink", "Holding the drink outside the fridge."),
+    ],
+)
+def test_done_is_class_aware_when_the_pick_s_plan_names_food_or_drink(label, expected):
+    result = {
+        "ended": "picked",
+        "pick": {"executed": True, "plan": {"label": label}},
+    }
+    assert ui_text.done(result) == expected
+
+
+@pytest.mark.parametrize(
+    "message, expected_word",
+    [
+        ("taking the food", "food"),
+        ("taking the drink", "drink"),
+        ("taking the container", "container"),
+    ],
+)
+def test_phase_text_pick_and_leave_name_the_class_foodpicker_put_in_the_message(
+    message, expected_word
+):
+    pick_text = ui_text.phase_text("pick", 55.0, message)
+    leave_text = ui_text.phase_text("leave", 80.0, message.replace("taking", "backing out"))
+    if expected_word == "container":
+        assert pick_text == "Taking the container: the arm is moving."
+        assert leave_text == "Backing out of the fridge with the container: the arm is moving."
+    else:
+        assert pick_text == f"Taking the {expected_word}: the arm is moving."
+        expected_leave = f"Backing out of the fridge with the {expected_word}: the arm is moving."
+        assert leave_text == expected_leave
+
+
+@pytest.mark.parametrize(
+    "prompt, look, tap, none_seen",
+    [
+        (
+            "food container",  # the default pick_prompt: neither class alone was requested
+            "Move the stick to look around. Hold still to find food or drink.",
+            "Tap a food or drink to pick it up.",
+            "No food or drink in view. Move the stick to look around.",
+        ),
+        (
+            "food",
+            "Move the stick to look around. Hold still to find food.",
+            "Tap a food container to pick it up.",
+            "No food container in view. Move the stick to look around.",
+        ),
+        (
+            "drink",
+            "Move the stick to look around. Hold still to find a drink.",
+            "Tap a drink to pick it up.",
+            "No drink in view. Move the stick to look around.",
+        ),
+    ],
+)
+def test_food_pick_panel_wording_is_class_aware(prompt, look, tap, none_seen):
+    assert food_pick._look_text(prompt) == look
+    assert food_pick._tap_text(prompt) == tap
+    assert food_pick._none_seen_text(prompt) == none_seen
+
+
+def test_ui_text_noun_falls_back_to_container_for_anything_else():
+    assert ui_text.noun("food") == "food"
+    assert ui_text.noun("drink") == "drink"
+    assert ui_text.noun("food container") == "container"
+    assert ui_text.noun(None) == "container"
 
 
 def test_one_look_ends_by_itself_before_the_orchestrator_timeout():

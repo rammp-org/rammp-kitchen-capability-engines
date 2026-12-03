@@ -471,9 +471,13 @@ class PeerSession:
     def _pick_tapped(self):
         """Pick the tapped container: the pick's result, or None when it was refused before
         anything moved (teleop resumes). Raises EngineError once the pick has moved and failed."""
+        from . import ui_text
+
         target, self._tapped = self._tapped, None
         food = self._food
-        food.say("Picking up the container...", objects=[])
+        word = ui_text.noun(target.get("prompt"))
+        the_it = "the container" if word == "container" else f"the {word}"
+        food.say(f"Picking up {the_it}...", objects=[])
         self.picking = True
         try:
             try:
@@ -487,7 +491,7 @@ class PeerSession:
                 food.say("Dry run: the pick is planned, nothing moved.")
                 return {"executed": False, "plan": plan["summary"]}
             out = self._picker.run(plan)
-            food.say("Holding the container outside the fridge.")
+            food.say(f"Holding {the_it} outside the fridge.")
             return out
         finally:
             self.picking = False

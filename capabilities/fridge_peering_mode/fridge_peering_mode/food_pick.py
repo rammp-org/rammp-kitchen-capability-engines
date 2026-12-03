@@ -63,9 +63,31 @@ MIN_SPEED_SCALE = 0.01  # the driver refuses a speed_scale below this
 STATE_VISIBLE = 0  # rammp_perception_interfaces/DetectedObject.STATE_VISIBLE
 TRACK_WAIT_S = 3.0  # the pick waits this long for a tracked frame taken with the arm still
 
-LOOK = "Move the stick to look around. Hold still to find food."
-TAP = "Tap a food container to pick it up."
-NONE_SEEN = "No food container in view. Move the stick to look around."
+
+def _look_text(prompt: str) -> str:
+    """The LOOK panel message, worded for `prompt` ("food"/"drink": that one only; anything else,
+    including the default pick_prompt "food container": both)."""
+    if prompt == "drink":
+        return "Move the stick to look around. Hold still to find a drink."
+    if prompt == "food":
+        return "Move the stick to look around. Hold still to find food."
+    return "Move the stick to look around. Hold still to find food or drink."
+
+
+def _tap_text(prompt: str) -> str:
+    if prompt == "drink":
+        return "Tap a drink to pick it up."
+    if prompt == "food":
+        return "Tap a food container to pick it up."
+    return "Tap a food or drink to pick it up."
+
+
+def _none_seen_text(prompt: str) -> str:
+    if prompt == "drink":
+        return "No drink in view. Move the stick to look around."
+    if prompt == "food":
+        return "No food container in view. Move the stick to look around."
+    return "No food or drink in view. Move the stick to look around."
 
 
 class PickRefused(Exception):
@@ -264,7 +286,8 @@ class FoodTargets:
         self._only = prompt if view is not None and prompt in view.prompts else None
         self._last_msg, self._shown_sig = None, None
         self._next_ui, self._next_debug = 0.0, 0.0
-        self._state = {"panel_json": self._panel(LOOK), "objects": []}  # what the UI is showing
+        # what the UI is showing
+        self._state = {"panel_json": self._panel(_look_text(self.prompt)), "objects": []}
         engine.create_action_subscription(String, "~/simulate_tap", self._on_sim_tap, 10)
         latched = QoSProfile(
             depth=1,
@@ -425,7 +448,10 @@ class FoodTargets:
         sig = tuple((o["instance_id"], *(round(v / 8) for v in o["box"])) for o in objects)
         if sig != self._shown_sig:
             self._shown_sig = sig
-            self.say(TAP if objects else NONE_SEEN, objects=objects)
+            self.say(
+                _tap_text(self.prompt) if objects else _none_seen_text(self.prompt),
+                objects=objects,
+            )
         if now >= self._next_debug:
             self._next_debug = now + 0.5
             self._draw(stamp_ns(msg), [(f"{o.instance_id} {o.score:.2f}", o.box) for o in objs])
@@ -453,7 +479,8 @@ class FoodTargets:
                     f"SAM3 gave no answer in {REQUEST_TIMEOUT_S:.0f} s", throttle_duration_sec=5.0
                 )
         if self._shown is not None and not self._settled(self._shown):
-            self.say(LOOK, objects=[])  # the camera moved: the boxes no longer match the view
+            # the camera moved: the boxes no longer match the view
+            self.say(_look_text(self.prompt), objects=[])
         if self._fut is None and now >= self._next_request and self._settled(self._now_ns()):
             self._fut, self._fut_t = self._camera.detect_async(self.prompt, self.threshold), now
 
@@ -489,7 +516,7 @@ class FoodTargets:
             }
             for k, o in enumerate(objs)
         ]
-        self.say(TAP if objs else NONE_SEEN, objects=objects)
+        self.say(_tap_text(self.prompt) if objs else _none_seen_text(self.prompt), objects=objects)
         self._shown = stamp
         self._draw(
             stamp_ns(dets),
@@ -656,14 +683,12 @@ class FoodPicker:
             )
             ctx.progress("pick", 40.0, "planning the pick")
             ctx.checkpoint()
-            cand = to.grasp_pose(
-                model,
-                q0,
-                rim["point"],
-                float(c["pick_reach_in"]),
-                float(c["pick_grasp_depth"]),
-                float(c["pick_grasp_up"]),
-            )
+            if prompt == "drink":
+                cand = self._plan_drink_grasp(model, q0, rim["point"])
+                grasp_strategy = "drink_placeholder"
+            else:
+                cand = self._plan_food_grasp(model, q0, rim["point"])
+                grasp_strategy = "food"
             legs = to.plan_take_out(self._arm, model, q0, cand, self.tcfg)
             corridor = self._check_corridor(model, q0, legs["approach"], cand["pre"])
             leave = self._plan_leave(model, legs["out"][-1], cand["heading"])
@@ -672,6 +697,7 @@ class FoodPicker:
         T_pre = model.fk(legs["approach"][-1])
         summary = dict(
             label=prompt,
+            grasp_strategy=grasp_strategy,
             tracked_instance=None if tracked is None else tracked["instance_id"],
             in_view=in_view,
             approach_world=world,
@@ -702,6 +728,24 @@ class FoodPicker:
         self._log.info(f"pick plan: {summary}")
         ctx.progress("pick", 50.0, "planned the pick")
         return dict(q0=q0, cand=cand, legs=legs, summary=jsonable(summary))
+
+    def _plan_food_grasp(self, model, q0, point):
+        """The grasp candidate for a food container: a pinch on the brim from above (unchanged
+        take_out.grasp_pose), reached from `point` (the container's detected point)."""
+        c = self.cfg
+        return self._to.grasp_pose(
+            model,
+            q0,
+            point,
+            float(c["pick_reach_in"]),
+            float(c["pick_grasp_depth"]),
+            float(c["pick_grasp_up"]),
+        )
+
+    def _plan_drink_grasp(self, model, q0, point):
+        """Placeholder: a drink (cup/bottle) is picked the same way as a food container for now.
+        TODO: drink-specific grasp (e.g. a side grip around the body, instead of a brim pinch)."""
+        return self._plan_food_grasp(model, q0, point)
 
     def _tracked_frame(self, still_ns):
         """The first tracked frame taken with the arm still (after still_ns). PickRefused when
@@ -809,18 +853,22 @@ class FoodPicker:
         """Run a plan from plan(): the take-out, then leave. EngineError once anything has moved."""
         from capability_engine import EngineError
 
+        from . import ui_text
+
         pm, to, ctx, c = self._pm, self._to, self._ctx, self.cfg
         log = self._log.info
         model, cand = self.model, plan["cand"]
+        word = ui_text.noun(plan["summary"].get("label"))
+        taking = "the container" if word == "container" else f"the {word}"
         try:
-            ctx.progress("pick", 55.0, "taking the container")
+            ctx.progress("pick", 55.0, f"taking {taking}")
             out = to.run_take_out(
                 self._arm, model, plan["q0"], cand, plan["legs"], self.tcfg, ctx, log
             )
             left_m = 0.0
             if float(c["pick_leave_back_m"]) > 0.0:
                 ctx.checkpoint()
-                ctx.progress("leave", 80.0, "backing out of the fridge")
+                ctx.progress("leave", 80.0, f"backing out of the fridge with {taking}")
                 q = np.asarray(self._arm.raw_joints(), dtype=float)
                 qs = self._plan_leave(model, q, cand["heading"])  # from where the arm really is
                 log(
@@ -854,7 +902,7 @@ class FoodPicker:
             raise EngineError("pick_failed", f"{exc} -- the arm holds where it is") from exc
         tool = model.fk(np.asarray(self._arm.raw_joints(), dtype=float))[:3, 3]
         log(f"pick done: holding the container, tool at {np.round(tool, 3).tolist()}")
-        ctx.progress("leave", 100.0, "holding the container outside the fridge")
+        ctx.progress("leave", 100.0, f"holding {taking} outside the fridge")
         return jsonable(
             {
                 **out,
