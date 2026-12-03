@@ -37,7 +37,11 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the UI action's panels (RunUI: Stop on every panel, bounded waits), shared with the
 # other capabilities; microwave_place depends on it too
 COPY shared/capability_ui/ src/capability_ui/
-# tap-to-pick imports microwave_place's take-out (an exec_depend): built here too, its deps by rosdep
+COPY shared/door_common/ src/door_common/
+# tap-to-pick imports microwave_place's take-out (an exec_depend): built here too, its deps by rosdep.
+# microwave_place itself exec_depends on microwave (and both exec_depend on door_common), so rosdep
+# can resolve them locally instead of looking for system packages named "microwave"/"door_common".
+COPY capabilities/microwave/ src/microwave/
 COPY capabilities/microwave_place/ src/microwave_place/
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
