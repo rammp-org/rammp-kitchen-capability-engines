@@ -42,8 +42,10 @@ someone stands at the e-stop whenever allow_execute is on.
 """
 
 import threading
+import time
 
 import rammp_arm
+
 from capability_engine import (
     Action,
     ArmError,
@@ -56,14 +58,39 @@ from capability_engine import (
 )
 from capability_engine.driver_state import Refused
 
-from . import food_pick
+from . import food_pick, ui_flow
 from . import geometry as geo
-from .handoff import hand_off
 from .food_pick import FoodPicker, PickRefused
+from .handoff import hand_off
 from .streaming import PeerSession, facing, follow_params
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
+
+# mock peer: how long (s) the made-up "looking" and "picking" stages hold the panel, so the UI
+# flow (overlay, ask-to-look, detect, ask-to-pick, picking, done) can be reviewed with no hardware.
+MOCK_LOOK_S = 3.0
+MOCK_PICK_S = 2.5
+# a heartbeat while waiting for a tap, so the orchestrator's execute_timeout (120 s with no
+# progress) does not end the run while the user is still deciding what to tap
+MOCK_TAP_HEARTBEAT_S = 20.0
+
+# the mock's two made-up tracked objects (one food, one drink), fixed boxes over the mock wrist
+# frame (640x480) so the overlay has something to draw and the panel something to tap
+MOCK_OBJECTS = [
+    {
+        "instance_id": "mock_food_1",
+        "perception_class": "food",
+        "box": [100.0, 140.0, 290.0, 340.0],
+        "source": "overlay",  # box is in the mock frame's own pixel space, not the scene camera's
+    },
+    {
+        "instance_id": "mock_drink_1",
+        "perception_class": "drink",
+        "box": [360.0, 110.0, 480.0, 380.0],
+        "source": "overlay",
+    },
+]
 SCENE_APPROACHES = ("robot_forward", "camera_ray", "from_arm")
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
@@ -268,14 +295,34 @@ PARAMS = {
 def _problems(cfg) -> list[str]:
     """Everything wrong with the parameters; the node refuses to start on any."""
     out = []
-    for name in ("rate_hz", "joy_timeout_s", "ee_state_timeout_s", "fridge_tf_wait_s",
-                 "static_tf_timeout_s", "max_lin", "max_ang", "max_lead_m", "expo",
-                 "follow_stale_s", "standoff_distance", "search_range_m", "scene_wait_s",
-                 "scene_standoff_m", "scene_window_frac", "unwind_max_rad"):
+    for name in (
+        "rate_hz",
+        "joy_timeout_s",
+        "ee_state_timeout_s",
+        "fridge_tf_wait_s",
+        "static_tf_timeout_s",
+        "max_lin",
+        "max_ang",
+        "max_lead_m",
+        "expo",
+        "follow_stale_s",
+        "standoff_distance",
+        "search_range_m",
+        "scene_wait_s",
+        "scene_standoff_m",
+        "scene_window_frac",
+        "unwind_max_rad",
+    ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
-    for name in ("max_speed", "standoff_speed", "kp_lin", "kp_ang", "follow_settle_s",
-                 "unwind_extra_rad"):
+    for name in (
+        "max_speed",
+        "standoff_speed",
+        "kp_lin",
+        "kp_ang",
+        "follow_settle_s",
+        "unwind_extra_rad",
+    ):
         if cfg[name] < 0.0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
     if cfg["rate_hz"] > 0.0 and not cfg["stream_timeout_s"] > 1.0 / cfg["rate_hz"]:
@@ -387,6 +434,11 @@ class Capability(CapabilityEngine):
                 },
             },
         ),
+        # the touchscreen's one-press buttons (ui_flow.py): peer, executing, under capability_ui
+        *(
+            Action(ui_id, label, perception_classes=list(classes))
+            for ui_id, (_, label, _, classes) in ui_flow.UI_ACTIONS.items()
+        ),
     ]
 
     def __init__(self):
@@ -411,6 +463,7 @@ class Capability(CapabilityEngine):
         self._handoff = threading.Event()
         self._session = None  # the running peer's PeerSession
         self._handoff_target = None  # (instance id, container or None, why) peer left for pick
+        self._mock_bridge = None  # CvBridge, made on first use (mock peer's overlay frames)
         # SAM3's tracking session, kept across peer's handoff to pick (sam3_tracking.py)
         self._tracking = None
         if self.cfg["track_enabled"] and not self.mock:
@@ -427,6 +480,8 @@ class Capability(CapabilityEngine):
         )
 
     def execute(self, action_id, params, ctx):
+        if action_id in ui_flow.UI_ACTIONS:
+            return ui_flow.run(self, action_id, ctx)
         speed = float(params.get("speed", 1.0))
         if not 0.0 < speed <= 1.0:
             raise EngineError("bad_params", "'speed' must be in (0, 1]", recoverable=True)
@@ -435,13 +490,16 @@ class Capability(CapabilityEngine):
             raise EngineError("bad_params", "'max_teleop_s' must be > 0 or null", recoverable=True)
         label = params.get("label") or ""
         if not isinstance(label, str) or len(label) > 120 or "\n" in label:
-            raise EngineError("bad_params", "'label' must be a one-line string (<= 120 chars)",
-                              recoverable=True)
+            raise EngineError(
+                "bad_params", "'label' must be a one-line string (<= 120 chars)", recoverable=True
+            )
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = ""
         if params.get("execute") and not execute:
             note = "allow_execute is false: ran as a DRY RUN"
         if self.mock:
+            if action_id == "peer":
+                return self._mock_peer(ctx)
             ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
 
@@ -460,14 +518,22 @@ class Capability(CapabilityEngine):
                 self._handoff_target = None
                 self._want_tracking(ctx)
                 # Its joystick subscription, tf buffer and debug publishers are this action's.
-                session = PeerSession(self, ctx, self.cfg, execute=execute, speed=speed,
-                                      pick=bool(params.get("pick", True)),
-                                      handoff=self._handoff, label=label.strip(),
-                                      tracking=self._tracking)
+                session = PeerSession(
+                    self,
+                    ctx,
+                    self.cfg,
+                    execute=execute,
+                    speed=speed,
+                    pick=bool(params.get("pick", True)),
+                    handoff=self._handoff,
+                    label=label.strip(),
+                    tracking=self._tracking,
+                )
                 self._session = session
                 try:
-                    out = session.run(teleop=bool(params.get("teleop", True)),
-                                      max_teleop_s=max_teleop_s)
+                    out = session.run(
+                        teleop=bool(params.get("teleop", True)), max_teleop_s=max_teleop_s
+                    )
                 finally:
                     self._session = None
                     if session.handoff_target is not None:
@@ -483,14 +549,143 @@ class Capability(CapabilityEngine):
             ) from e
         return {"executed": execute, "note": note, **out}
 
+    def availability(self, instance_id, world_state):
+        """The UI is offered only the one-press actions (ui_flow.UI_ACTIONS): `peer` and `pick`
+        from the UI would only dry-run (the orchestrator sends no `execute`). Both stay callable
+        directly. With arm motion off (not mock) they are offered unavailable, with the reason
+        (REVIEW_RULES O1: an action reported available must be runnable)."""
+        offered = super().availability(instance_id, world_state)
+        offered = [a for a in offered if a.action_id in ui_flow.UI_ACTIONS]
+        if not (self.mock or self.cfg["allow_execute"]):
+            for a in offered:
+                a.available = False
+                a.reason = ui_flow.DISABLED_REASON
+        return offered
+
     def _want_tracking(self, ctx) -> None:
         """This action wants SAM3 tracking food and drink (released when it ends)."""
         if self._tracking is None:
             return
         ctx.progress("tracking", 0.0, "starting SAM3 tracking")
         if not self._tracking.want(timeout_s=3.0):
-            self.get_logger().warning("SAM3 tracking did not start: one-shot detections for "
-                                      "now (it keeps retrying)")
+            self.get_logger().warning(
+                "SAM3 tracking did not start: one-shot detections for " "now (it keeps retrying)"
+            )
+
+    def _mock_peer(self, ctx) -> dict:
+        """peer, mocked: no camera, SAM3 or arm, but the same panel/overlay/tap-to-pick flow a
+        real run shows (overlay on, ask to look, made-up food+drink detections, ask to pick,
+        picking, Done), so the UI can be reviewed and tested with no hardware. Stop still ends it
+        at any point: every wait below calls ctx.checkpoint(), which raises Cancelled."""
+        ctx.set_overlay_visible(True)
+        ctx.publish_overlay_image(self._mock_frame())
+        ctx.progress("teleop", 0.0, "mock: move the joystick to look inside the fridge")
+        ctx.update_user_panel(
+            panel_json={
+                "title": "Fridge",
+                "message": "Use the joystick to look inside the fridge.",
+            },
+            objects=[],
+        )
+        self._mock_wait(ctx, MOCK_LOOK_S)
+
+        ctx.publish_overlay_image(self._mock_frame(MOCK_OBJECTS))
+        ctx.progress("teleop", 50.0, "mock: food and drink detected")
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": "Tap an object to pick it up."},
+            objects=MOCK_OBJECTS,
+        )
+        target = self._mock_wait_for_tap(ctx, MOCK_OBJECTS)
+
+        kind = "drink" if target["perception_class"] == "drink" else "food"
+        ctx.progress("pick", 60.0, f"mock: picking up the {kind}")
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": f"The arm is picking up the {kind}."},
+            objects=[],
+            selected_instance_id=target["instance_id"],
+        )
+        self._mock_wait(ctx, MOCK_PICK_S)
+
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": f"Done: picked up the {kind} (mock)."}
+        )
+        return {
+            "executed": False,
+            "mock": True,
+            "ended": "picked",
+            "pick": {"executed": True, "mock": True, "instance_id": target["instance_id"]},
+        }
+
+    @staticmethod
+    def _mock_wait(ctx, seconds: float) -> None:
+        """Sleep `seconds`, a bit at a time, cancellable throughout (Stop) rather than in one
+        uninterruptible block."""
+        deadline = time.monotonic() + seconds
+        while True:
+            ctx.checkpoint()
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return
+            time.sleep(min(0.2, left))
+
+    @staticmethod
+    def _mock_wait_for_tap(ctx, objects: list) -> dict:
+        """Poll poll_ui_event() for an object_tapped on one of `objects` until it comes (or Stop
+        cancels, through checkpoint()). A heartbeat progress keeps the run from going silent long
+        enough for the orchestrator's execute_timeout to end it."""
+        by_id = {o["instance_id"]: o for o in objects}
+        next_heartbeat = time.monotonic() + MOCK_TAP_HEARTBEAT_S
+        while True:
+            ctx.checkpoint()
+            event = ctx.poll_ui_event()
+            if event and event.get("type") == "object_tapped":
+                target = by_id.get(event.get("instance_id"))
+                if target is not None:
+                    return target
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                next_heartbeat = now + MOCK_TAP_HEARTBEAT_S
+                ctx.progress("teleop", 50.0, "mock: waiting for an object to be tapped")
+            time.sleep(0.1)
+
+    def _mock_frame(self, objects: list | None = None):
+        """A placeholder wrist-camera frame (640x480) for the mock's overlay, `objects`' boxes
+        drawn on it (food_pick._draw does the same on the real wrist frame). Must never fail the
+        action: the mock flow itself carries no image data to go wrong."""
+        import cv2
+        import numpy as np
+        from cv_bridge import CvBridge
+
+        img = np.full((480, 640, 3), 60, dtype=np.uint8)
+        cv2.putText(
+            img,
+            "MOCK: fridge_peering_mode",
+            (16, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+        for o in objects or []:
+            x0, y0, x1, y1 = (int(round(v)) for v in o["box"][:4])
+            cv2.rectangle(img, (x0, y0), (x1, y1), (0, 200, 255), 2)
+            cv2.putText(
+                img,
+                f"{o['perception_class']} ({o['instance_id']})",
+                (x0 + 2, max(12, y0 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                (255, 255, 0),
+                1,
+                cv2.LINE_AA,
+            )
+        if self._mock_bridge is None:
+            self._mock_bridge = CvBridge()
+        msg = self._mock_bridge.cv2_to_imgmsg(img, encoding="rgb8")
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "wrist_camera_color_optical_frame"
+        return msg
 
     def destroy_node(self):
         if getattr(self, "_tracking", None) is not None:
@@ -501,8 +696,14 @@ class Capability(CapabilityEngine):
         """A pick goal while peer runs: end peer first (handoff.py), then the engine's own
         acceptance (only when idle)."""
         if goal.action_id == "pick":
-            hand_off(self._lifecycle, lambda: self._current, self._session, goal.params_json,
-                     self._handoff, self.get_logger())
+            hand_off(
+                self._lifecycle,
+                lambda: self._current,
+                self._session,
+                goal.params_json,
+                self._handoff,
+                self.get_logger(),
+            )
         return super()._on_goal(goal)
 
     def _pick(self, ctx, execute: bool, speed: float, params: dict) -> dict:
