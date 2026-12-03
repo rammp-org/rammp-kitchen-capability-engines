@@ -3391,13 +3391,13 @@ class _Spatial(_Chain):
         return [list(q0), [float(v) for v in xyz] + [float(v) for v in q0[3:]]], None
 
 
-def _put_back(ctx, monkeypatch, here, search=None):
-    """put_lid_back from the joints `here` (the tool at their first three: _Spatial), the knob gripped at
-    [0.60, -0.10, 0.30] and lifted to 0.36; nothing flown, every run arrives. Returns (exit code, the
-    runner stand-in: its runs' leg names and notes, the chain, what was asked of the canister)."""
+def _put_back(ctx, monkeypatch, here, search=None, chain=None):
+    """put_lid_back from the joints `here` (the tool at their first three: _Spatial, or `chain`), the knob
+    gripped at [0.60, -0.10, 0.30] and lifted to 0.36; nothing flown, every run arrives. Returns (exit code,
+    the runner stand-in: its runs' leg names and notes, the chain, what was asked of the canister)."""
     from box_opening.runtime import approach
 
-    chain = _Spatial()
+    chain = chain or _Spatial()
     monkeypatch.setattr(approach, "_chain", lambda: chain)
     monkeypatch.setattr(dp, "line_refusal", lambda chain_, pts: None)
     monkeypatch.setattr(rp, "_go_home", lambda *a, **k: True)
@@ -3439,6 +3439,60 @@ def test_the_lid_goes_back_over_the_box_at_the_height_it_is_carried_at_and_down_
     assert [n for n, kw in runner.notes if n == "lid_put_back" and kw["ok"]] == ["lid_put_back"]
     _code, _runner, chain, _canister = _put_back(ctx, monkeypatch, [0.20, 0.40, 0.33, 0, 0, 0, 0])
     assert chain.lines[0][0] == pytest.approx([0.6, -0.1, 0.36])
+
+
+class _ShortReach(_Spatial):
+    """_Spatial whose straight lines do not solve where `refuses(start, target)` says so (the tool's xyz at the
+    line's start and its target): an arm at its reach over a far box."""
+
+    def __init__(self, refuses):
+        super().__init__()
+        self.refuses = refuses
+
+    def straight_line(self, q0, xyz, quat, max_step_rad=None):
+        if self.refuses([float(v) for v in q0[:3]], [float(v) for v in xyz]):
+            self.lines.append((list(xyz), list(quat)))
+            return None, "IK did not converge"
+        return super().straight_line(q0, xyz, quat, max_step_rad)
+
+
+@pytest.mark.parametrize(
+    "short",
+    ["over the box at the carry's height", "down from the carry's height"],
+)
+def test_where_the_way_back_at_the_carrys_height_does_not_solve_the_lid_goes_back_by_the_lifts_top(
+    ctx, monkeypatch, capsys, short
+):
+    """A far box: the hand goes straight up only 20-28 mm over it before the arm runs out of reach, and the carry's
+    height stands 76-105 mm over its top. Where the way back over the box at the height the arm stands at, or the
+    way down from there, does not solve, the lid goes back the way it came, by the lift's top, as before the review
+    of 2026-12-02 — its way back over the box asked what every carry is all the same — not held over the table
+    (review round 2 of 2026-12-02)."""
+    if short == "over the box at the carry's height":
+        chain = _ShortReach(lambda start, xyz: abs(xyz[2] - 0.45) < 1e-9 and abs(xyz[0] - 0.6) < 1e-9)
+    else:
+        chain = _ShortReach(lambda start, xyz: start[2] > 0.40 and xyz[2] < 0.35)
+    asked = []
+    search = SimpleNamespace(
+        way=lambda held: SimpleNamespace(held=held, path=lambda pts: asked.append([list(p[:3]) for p in pts]))
+    )
+    code, runner, chain, _canister = _put_back(
+        ctx, monkeypatch, [0.20, 0.40, 0.45, 0, 0, 0, 0], search=search, chain=chain
+    )
+    assert code == 1 and runner.runs[0] == ["lid:back-over", "lid:put-back"]  # flown: by the lift's top
+    targets = [xyz for xyz, _q in chain.lines]
+    if short == "over the box at the carry's height":
+        assert targets[:3] == [[0.6, -0.1, 0.45], [0.6, -0.1, 0.36], [0.6, -0.1, 0.30]]
+        assert asked[-1][-1] == pytest.approx([0.6, -0.1, 0.36])  # the back-over flown asked as a carry
+    else:
+        assert targets[:4] == [[0.6, -0.1, 0.45], [0.6, -0.1, 0.30], [0.6, -0.1, 0.36], [0.6, -0.1, 0.30]]
+        assert [a[-1] for a in asked] == [pytest.approx([0.6, -0.1, 0.45]), pytest.approx([0.6, -0.1, 0.36])]
+    notes = dict(runner.notes)
+    assert notes["lid_put_back_low"]["refused"].endswith("IK did not converge") and notes["lid_put_back"]["ok"]
+    out = capsys.readouterr().out
+    assert "the way back over the box at the height the arm stands at does not solve (" in out
+    assert "by the lift's top, the way the lid came" in out
+    assert out.rstrip().endswith("the lid is back on the box, and the arm is home")
 
 
 def test_the_way_back_over_the_box_is_asked_what_every_carry_is_and_refused_holds_the_lid(ctx, monkeypatch, capsys):

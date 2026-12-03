@@ -7096,8 +7096,9 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     crosses the table as a carry does: with `search` (the SpotSearch the lid's spots came from) it
     is asked what every carry is asked of its path (_back_over_refusal). Until the review of
     2026-12-02 it went straight to the lift's top, sinking from the carry's height toward the box
-    as it came, and was asked nothing of what stands on the table. Refused, the arm holds the lid
-    where it stands, said.
+    as it came, and was asked nothing of what stands on the table. Where a line of the way at the
+    arm's height does not solve, the way by the lift's top as before, its back-over asked the same.
+    Refused by what a carry is asked, the arm holds the lid where it stands, said.
 
     Never after a cancel, an e-stop or a motion stopped part way: those leave the arm where it
     stopped (the caller's STOP says it holds the lid). Returns 1: the lid did not come off. Its
@@ -7117,46 +7118,38 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     quat = lifted.quat
     top_xyz = [float(v) for v in chain.fk(lifted.q_top)[1]]
     grip_xyz = [float(v) for v in chain.fk(lifted.q_grip)[1]]
-    lines, q = [], [float(v) for v in ctx.client.joints()]
+    q = [float(v) for v in ctx.client.joints()]
     # over the box at the height the arm stands at with the lid — a spot's hover after carry_back's way up, the
-    # clear's end — and down from there: never lower on the way back than where it stands, nor under the lift's top
+    # clear's end — and down from there: never lower on the way back than where it stands, nor under the lift's top.
+    # Where a line of that does not solve, by the lift's top as before, the way the lid came: flatbot's hand goes
+    # straight up only 60-140 mm over boxes 0.60-0.78 m out (LIFT_OFF_CLEAR_M's note), 20-28 mm over the one 0.71 m
+    # out on 2026-11-12 (LIFT_LEAN_DEG's), and the carry's height stands 76-105 mm over the box's top: the way down
+    # from there may not solve where the lift's own did (review round 2 of 2026-12-02)
     over_xyz = [top_xyz[0], top_xyz[1], max(float(chain.fk(q)[1][2]), top_xyz[2])]
-    for name, target, speed in (
-        ("lid:back-over", over_xyz, rp.free_line_speed(ctx)),
-        ("lid:put-back", grip_xyz, cfg.lift_speed),
-    ):
-        pts, refusal = chain.straight_line(q, target, quat)
-        if pts is None and name == "lid:back-over" and hasattr(chain, "walk") and _turned_from(chain, q, quat):
-            # from the set-down's own attitude (the hand turned to the spot, or leaning: carry_back), no line
-            # holds the grip's: the arm's own walk, turning back as it goes
-            from box_opening.runtime import kinematics as kin
-
-            pts, walked = chain.walk(
-                q, target, quat, step_m=CARRY_WALK_STEP_M, step_rad=CARRY_WALK_STEP_RAD, max_step_rad=kin.MAX_STEP_RAD
-            )
-            refusal = refusal if pts is None else None
-            if pts is None:
-                refusal = "%s; walked: %s" % (refusal, walked)
-        if pts is not None:
-            refusal = dp.line_refusal(chain, pts)
-        asked = None  # what a carry is asked of its path, refused
-        if pts is not None and refusal is None and name == "lid:back-over" and search is not None:
-            refusal = asked = _back_over_refusal(ctx, search, lifted, pts)
-        if pts is None or refusal is not None:
-            runner.note("lid_put_back", ok=False, why=why, refused="%s: %s" % (name, refusal))
+    routes = [over_xyz] + ([top_xyz] if over_xyz[2] > top_xyz[2] + 1e-6 else [])
+    for k, over in enumerate(routes):
+        lines, failed = _put_back_lines(ctx, cfg, chain, q, over, grip_xyz, quat, world, lifted, search)
+        if lines is not None:
+            break
+        name, refusal, asked = failed
+        if not asked and k + 1 < len(routes):
+            runner.note("lid_put_back_low", refused="%s: %s" % (name, refusal))
             log.info(
-                "[press_demo] STOP: %s, and the lid's way back onto the box %s (%s: %s) — the arm holds the lid"
-                % (
-                    why,
-                    "is no way for the lid" if asked is not None else "is not a straight line the arm can fly",
-                    name,
-                    refusal,
-                )
+                "[press_demo] the way back over the box at the height the arm stands at does not solve (%s: %s): "
+                "by the lift's top, the way the lid came" % (name, refusal)
             )
-            return 1
-        pts = [[float(v) for v in p] for p in pts]
-        lines.append(dp.compliant_line(ctx, name, pts, quat, speed, world))
-        q = pts[-1]
+            continue
+        runner.note("lid_put_back", ok=False, why=why, refused="%s: %s" % (name, refusal))
+        log.info(
+            "[press_demo] STOP: %s, and the lid's way back onto the box %s (%s: %s) — the arm holds the lid"
+            % (
+                why,
+                "is no way for the lid" if asked else "is not a straight line the arm can fly",
+                name,
+                refusal,
+            )
+        )
+        return 1
     res = runner.run(lines, execute=True)
     if not all(r.ok for r in res):
         runner.note("lid_put_back", ok=False, why=why, stopped=res[-1].leg_name)
@@ -7206,6 +7199,43 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     runner.finish()
     log.info("[press_demo] STOP: %s — the lid is back on the box, and the arm is home" % why)
     return 1
+
+
+def _put_back_lines(ctx, cfg, chain, q, over_xyz, grip_xyz, quat, world, lifted, search):
+    """put_lid_back's two lines from joints `q`: 'lid:back-over' to `over_xyz` over the box (the arm's
+    own walk where the hand stands turned from `quat` and no line holds it), asked what a carry is
+    asked with `search` (_back_over_refusal), and 'lid:put-back' straight down to `grip_xyz`, where the
+    knob was held. Returns (the legs, None) or (None, (the leg's name, why, whether it was the carry's
+    question that refused it rather than a line that does not solve))."""
+    lines = []
+    for name, target, speed in (
+        ("lid:back-over", over_xyz, rp.free_line_speed(ctx)),
+        ("lid:put-back", grip_xyz, cfg.lift_speed),
+    ):
+        pts, refusal = chain.straight_line(q, target, quat)
+        if pts is None and name == "lid:back-over" and hasattr(chain, "walk") and _turned_from(chain, q, quat):
+            # from the set-down's own attitude (the hand turned to the spot, or leaning: carry_back), no line
+            # holds the grip's: the arm's own walk, turning back as it goes
+            from box_opening.runtime import kinematics as kin
+
+            pts, walked = chain.walk(
+                q, target, quat, step_m=CARRY_WALK_STEP_M, step_rad=CARRY_WALK_STEP_RAD, max_step_rad=kin.MAX_STEP_RAD
+            )
+            refusal = refusal if pts is None else None
+            if pts is None:
+                refusal = "%s; walked: %s" % (refusal, walked)
+        if pts is not None:
+            refusal = dp.line_refusal(chain, pts)
+        if pts is None or refusal is not None:
+            return None, (name, refusal, False)
+        if name == "lid:back-over" and search is not None:
+            asked = _back_over_refusal(ctx, search, lifted, pts)
+            if asked is not None:
+                return None, (name, asked, True)
+        pts = [[float(v) for v in p] for p in pts]
+        lines.append(dp.compliant_line(ctx, name, pts, quat, speed, world))
+        q = pts[-1]
+    return lines, None
 
 
 def _back_over_refusal(ctx, search, lifted, pts):
