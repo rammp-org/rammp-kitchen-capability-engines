@@ -328,6 +328,7 @@ class Capability(CapabilityEngine):
                     "base_speed": {**_schema(base_close.SETTINGS["base_speed"]), "exclusiveMinimum": 0},
                     "base_max_m": {**_schema(base_close.SETTINGS["base_max_m"]), "minimum": 0},
                     "force_stop_n": {**_schema(base_close.SETTINGS["force_stop_n"]), "exclusiveMinimum": 0},
+                    "hold_force_n": {**_schema(base_close.SETTINGS["hold_force_n"]), "exclusiveMinimum": 0},
                     "arm_speed": {**_schema(base_close.SETTINGS["arm_speed"]), "exclusiveMinimum": 0, "maximum": 1},
                     "look_back_max_m": {**_schema(base_close.SETTINGS["look_back_max_m"]), "minimum": 0},
                 },
@@ -670,6 +671,8 @@ class Capability(CapabilityEngine):
                 raise EngineError("bad_params", f"'{key}' must be finite and nonnegative", recoverable=True)
         if not math.isfinite(settings["force_stop_n"]) or settings["force_stop_n"] <= 0:
             raise EngineError("bad_params", "'force_stop_n' must be finite and positive", recoverable=True)
+        if not 0.0 < settings["hold_force_n"] <= settings["force_stop_n"]:
+            raise EngineError("bad_params", "'hold_force_n' must be in (0, force_stop_n]", recoverable=True)
         if not 0.0 < settings["arm_speed"] <= 1.0:
             raise EngineError("bad_params", "'arm_speed' must be in (0, 1]", recoverable=True)
         if self.mock:

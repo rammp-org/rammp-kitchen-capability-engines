@@ -11,7 +11,9 @@ taken from a smooth estimate (BaseEstimate: the commanded base profile, delayed 
 forward and pulled slowly onto odometry), not from raw odometry: the 12-02 runs, on raw odometry, swung the hand's room
 speed between -5 and +15 cm/s and lurched it when the base stopped. The base drives a trapezoid (BASE_ACCEL) to its
 distance and is not corrected after. The hand's room speed along the line never goes negative (the correction may only
-slow it), so it never backs off the door. Stops: force over force_stop_n for 50 ms (the door seated), the line's end,
+slow it), so it never backs off the door. Once the force passes hold_force_n (the door seating) or the line ends, the
+hand stops advancing and holds its room position while the base finishes its ramp, then the push ends. Stops: force over
+force_stop_n for 50 ms,
 no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseError).
 """
 
@@ -63,6 +65,7 @@ LEAD_M = 0.014
 SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.08  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
 BACK_OFF_M = 0.06
+HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01
@@ -79,6 +82,7 @@ SETTINGS = {
     "base_speed": 0.04,  # m/s cruise (12-02 look: 22 cm clear at 4 cm/s, 14 at 6: the base leads the hand less)
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
+    "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
     "arm_speed": 0.5,  # speed_scale of the reach-round, the back-off and home
     "home": True,
     "look_back_max_m": 0.30,  # back up at most this far to see the whole door
@@ -408,8 +412,10 @@ class Close:
     base's pose when made. With base_m the base drives that far at base_speed (a Trapezoid); the hand waits until
     odometry shows the base moving (MOVED_M), then goes at the speed that reaches the seat as the base ends."""
 
-    def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop):
+    def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None):
         self.fk, self.force_stop, self.goal = fk, force_stop, np.asarray(goal, float)
+        self.hold_force = force_stop if hold_force is None else hold_force
+        self.hold, self.touch = None, 0  # why the hand holds its room position (contact or the line's end)
         self.est = BaseEstimate(*odom)
         self.odom0 = odom
         self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
@@ -463,10 +469,17 @@ class Close:
         s = float((Rm @ pos + pm - self.start_o) @ self.u_o)
         if not self.why:
             self.over = self.over + 1 if fmag > self.force_stop else 0
+            self.touch = self.touch + 1 if fmag > self.hold_force else 0
             if self.over >= 5:
                 self.why = f"force {fmag:.1f} N"
-            elif s >= self.L - 0.005:
-                self.why = "line end"
+            elif self.hold is None and self.moving and (self.touch >= 3 or s >= self.L - 0.005):
+                # contact: stop pushing at once and hold where the hand is, in the room, while the base finishes
+                self.hold = f"contact {fmag:.1f} N" if self.touch >= 3 else "line end"
+                self.s_cmd, self.t_hold = min(self.s_cmd, s), now
+            elif self.hold is not None:
+                ended = self.base is None or now - self.t_cmd - self.lag >= self.base.t_end + 0.3
+                if (ended and abs(self.est.v) < 0.003) or now - self.t_hold > HOLD_MAX_S:
+                    self.why = self.hold
             elif s > self.prog[1] + 0.005:
                 self.prog = (now, s)
             elif self.moving and now - self.prog[0] > 3.0:
@@ -475,7 +488,7 @@ class Close:
                 self.why = "the base did not move in 6 s"
             if self.why:
                 self.s_cmd = min(self.s_cmd, s)
-        if self.moving and not self.why:
+        if self.moving and not self.why and self.hold is None:
             v_to = self.v_hand if s < self.L_seat else min(self.v_hand, V_SEAT)
             self.v = min(v_to, self.v + HAND_ACCEL * DT)
             self.s_cmd = min(self.s_cmd + self.v * DT, s + LEAD_M, self.L)
@@ -563,7 +576,21 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
     return close.why
 
 
-def run(node, ctx, fk, camera, execute, *, base_speed, base_max_m, force_stop_n, arm_speed, home, look_back_max_m):
+def run(
+    node,
+    ctx,
+    fk,
+    camera,
+    execute,
+    *,
+    base_speed,
+    base_max_m,
+    force_stop_n,
+    hold_force_n,
+    arm_speed,
+    home,
+    look_back_max_m,
+):
     """Look, plan and optionally execute the coordinated close. Record the plan and the push trace."""
     # Keep the geometry and controller importable without the driver or ROS.
     from capability_engine.arm import PoseTarget
@@ -584,6 +611,7 @@ def run(node, ctx, fk, camera, execute, *, base_speed, base_max_m, force_stop_n,
             base_speed=base_speed,
             base_max_m=base_max_m,
             force_stop_n=force_stop_n,
+            hold_force_n=hold_force_n,
             arm_speed=arm_speed,
             home=home,
             look_back_max_m=look_back_max_m,
@@ -676,11 +704,13 @@ def run(node, ctx, fk, camera, execute, *, base_speed, base_max_m, force_stop_n,
             if not chair_clear(door, actual, goal, distance, base_speed):
                 raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
             base.request_mode("autonomous", profile=node.cfg["base_profile"])
-            close = Close(fk, actual, goal, quat, odom_pose(base.odometry()), distance, base_speed, force_stop_n)
+            close = Close(
+                fk, actual, goal, quat, odom_pose(base.odometry()), distance, base_speed, force_stop_n, hold_force_n
+            )
             why = stream_close(arm, base, close, paused=ctx.paused)
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
-            if home and why.startswith(("force", "line end", "no progress")):
+            if home and why.startswith(("contact", "force", "line end", "no progress")):
                 ctx.checkpoint()
                 pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
                 mount_rot, _ = close.mount_pose()
