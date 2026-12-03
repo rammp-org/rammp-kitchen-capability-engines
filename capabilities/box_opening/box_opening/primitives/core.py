@@ -1187,17 +1187,20 @@ PLANNER_START_IN_WORLD = "INVALID_START_STATE"
 
 class StepOutStopped(RuntimeError):
     """The step out of the padding, flown as it was planned (home_any's `fly`), did not leave the arm standing
-    clear by ESCAPE_STAND_M, or a step of it did not fly to its end. Unlike every other refusal of a home,
-    the arm HAS moved, and holds where it stands: a caller says that, not "nothing moved"."""
+    clear by ESCAPE_STAND_M, or a step of it did not fly to its end, or (press_demo.home_first) it flew and no
+    way home then planned. Unlike every other refusal of a home, the arm HAS moved, and holds where it stands:
+    a caller says that, not "nothing moved"."""
 
 
 def flown_then_measured(ctx, runner, what="the step out of the padding"):
     """home_any's `fly` for a caller that flies as it plans: fly(legs) runs `legs` now (runner.run, executing),
     waits until the arm stands still (runner.wait_still, once more where the first wait ran out) and returns
     its joints as the arm reports them: where it IS, not where the legs end. StepOutStopped where a leg does
-    not fly to its end: the arm holds where it stopped."""
+    not fly to its end: the arm holds where it stopped. fly.flown counts the steps sent to fly: after the first,
+    the arm has moved, and a home refused after it is no refusal with nothing moved (press_demo.home_first)."""
 
     def fly(legs):
+        fly.flown += 1
         res = runner.run(legs, execute=True)
         bad = [r for r in res if not r.ok]
         if bad or not res:
@@ -1210,6 +1213,7 @@ def flown_then_measured(ctx, runner, what="the step out of the padding"):
             runner.wait_still(what)
         return [float(v) for v in ctx.client.joints()]
 
+    fly.flown = 0
     return fly
 
 

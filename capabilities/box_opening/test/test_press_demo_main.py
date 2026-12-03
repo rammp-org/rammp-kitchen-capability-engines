@@ -264,6 +264,13 @@ def test_a_step_out_of_the_padding_that_stops_short_ends_the_run_as_an_arm_that_
     code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute"], _at_staging(), home_first=lambda *a, **k: False)
     assert code == 3  # a first home refused before anything moved: as before
 
+    # ... and a first home that stopped part way after the arm moved (review of 2026-12-02): the arm holds, exit 1
+    def part_way(*a, **k):
+        raise press_demo.HomeFirstHolds("home: driver fault")
+
+    code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute"], _at_staging(), home_first=part_way)
+    assert code == 1 and REACH_OUTS == []
+
 
 def test_a_run_whose_scene_camera_finds_no_box_says_so_in_its_record(monkeypatch, tmp_path):
     """NO BOX is printed and the arm goes home: the record now says why the
@@ -1711,6 +1718,27 @@ def test_the_scene_cameras_lid_top_goes_with_a_wrist_find_taken_for_its_containe
 
     _guided_by(monkeypatch)
     code, _c, _rows = run_main(monkeypatch, tmp_path / "d", ["--execute", "--wrist-first", "--guide"], round_)
+    assert code == 0 and seen == [None, None]
+
+
+def test_the_lower_cameras_top_a_round_pressed_down_to_is_not_the_next_rounds(monkeypatch, tmp_path):
+    """Review of 2026-12-02: reach_press sets ctx.press_low_top_z at its aim (the lower camera's top the stroke
+    reaches on down to), and the next round's proof plans its stroke with it (depth_press.low_top_kw) before
+    that round's aim sets its own. Kept across a guided round, the proof from the chair's new place stroked
+    down to the last place's lid: each round starts with none."""
+    from types import SimpleNamespace
+
+    from box_opening.tasks.reach_press import NO_WAY_IN
+
+    seen, codes = [], [NO_WAY_IN, 0]
+
+    def round_(ctx):
+        seen.append(getattr(ctx, "press_low_top_z", None))
+        ctx.press_low_top_z = 0.385  # (as an aim leaves one where the wrist's top is the lower)
+        return SimpleNamespace(code=codes.pop(0))
+
+    _guided_by(monkeypatch)  # (guide_chair stood in for: what clears it here is the round's own start)
+    code, _c, _rows = run_main(monkeypatch, tmp_path, ["--execute", "--guide"], round_)
     assert code == 0 and seen == [None, None]
 
 

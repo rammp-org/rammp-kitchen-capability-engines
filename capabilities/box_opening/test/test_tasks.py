@@ -1211,6 +1211,35 @@ def test_a_home_refused_once_and_planned_on_the_next_ask_flies(ctx, tmp_path, ca
     assert "home_arm --execute" not in capsys.readouterr().out
 
 
+def test_a_first_home_that_stops_part_way_ends_with_the_arm_holding_and_one_never_started_does_not(
+    ctx, tmp_path, capsys
+):
+    """Review of 2026-12-02: a first home that flew and stopped part way returned False, which main ends exit 3
+    (not_home, recoverable: a start refused with nothing moved), though the arm had moved. It ends as an arm
+    that holds: its STOP line, then HomeFirstHolds (main's exit 1, the node's arm_holds). A home the driver
+    rejected before it moved is still the start refused (False: exit 3)."""
+    from conftest import runner as make_runner
+
+    from box_opening import node
+    from box_opening.constants import HOME
+    from box_opening.tasks import press_demo
+
+    ctx.client.live = [v + 0.3 for v in HOME]
+    ctx.client.exec_script = [("failed", {"message": "driver fault", "progress": 0.4, "torque_peak": 0.0})]
+    with pytest.raises(press_demo.HomeFirstHolds):
+        press_demo.home_first(ctx, make_runner(ctx.client, tmp_path), True, list(HOME))
+    out = capsys.readouterr().out
+    last = [ln for ln in out.splitlines() if "STOP" in ln][-1]
+    assert "[press_demo] STOP: the move to the rest pose stopped part way (home: driver fault)" in last
+    assert "the arm holds where it stands" in last and "not starting" not in out
+    err = node.error_for("open_box", 1, out.splitlines())
+    assert err.error_code == "arm_holds" and err.recoverable is False
+    # rejected before it moved (no progress): nothing moved, and the start is refused as before
+    ctx.client.exec_script = [("failed", {"message": "goal rejected by the driver", "progress": 0.0})]
+    assert not press_demo.home_first(ctx, make_runner(ctx.client, tmp_path), True, list(HOME))
+    assert "stopped part way" not in capsys.readouterr().out and len(ctx.client.executed) == 2
+
+
 def test_detect_only_reports_the_scene_cameras_fixes_with_nothing_moving(monkeypatch, capsys):
     """--detect-only is the scene camera's answer, repeated: the wrist does
     not find the box (owner, 2026-10-22), and nothing is flown to ask."""

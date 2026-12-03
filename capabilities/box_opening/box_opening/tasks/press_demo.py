@@ -1915,6 +1915,9 @@ def forget_scene(ctx, worlds, watcher):
     ctx.wrist_far = None
     ctx.wrist_seen = ctx.side_seen = None
     ctx.scene_top_z = ctx.no_way_in_at = None
+    # (... and the lower camera's top the press stroke reaches on down to, which reach_press sets at its aim:
+    # left, the next place's proof planned its stroke down to this place's lid. Review of 2026-12-02)
+    ctx.press_low_top_z = None
     ctx.home_ahead = None
     worlds.table_top_z = None  # the world file's own again, where it names a table; else none until measured
     worlds.table_extent = None
@@ -2018,6 +2021,12 @@ def guide_chair(node, ctx, cfg, runner, watcher, args, locator, rest_tol, place,
     return turned, held
 
 
+class HomeFirstHolds(RuntimeError):
+    """home_first's move to the rest pose stopped part way after the arm had moved (review of 2026-12-02): it
+    holds where it stands, said on a STOP line, and main ends the run as for StepOutStopped (exit 1: the node's
+    arm_holds), never as a start refused with nothing moved (exit 3: not_home, recoverable)."""
+
+
 def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
     """The mission's first motion: the arm to its exact rest pose (`rest`,
     HOME) unless it already stands within `tol` of it, so every run starts
@@ -2030,7 +2039,11 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
     parked inside the chair and user's padding steps out of it first, and
     with `execute` that step is flown here and judged where the arm then
     stands (core.home_any's `fly`); where it cannot be brought clear by the
-    margin, StepOutStopped is raised after its STOP line: the arm has moved.
+    margin, or where it flew and no way home then plans from where it
+    stands, StepOutStopped is raised after its STOP line: the arm has moved.
+    A home that flies and stops part way after the arm has moved raises
+    HomeFirstHolds after its STOP line; one that never started (the
+    runner's or the driver's refusal, no step out flown) returns False.
 
     main passes tol=REST_TOL_RAD for a compliant run, which relaxes "the
     same place" from 0.01 to 0.05 rad for that run alone. An impedance hold
@@ -2085,6 +2098,17 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
         )
         raise
     except RuntimeError as e:
+        if fly is not None and fly.flown:
+            # the step out flew, and no way home planned from where the arm then stands: it has moved, and this
+            # is no start refused with nothing moved, nor an arm "probably down at the table". Ended as the
+            # StepOutStopped above (exit 1: arm_holds); as first written it said "not starting" and main ended it
+            # exit 3 (not_home, recoverable: a start a caller may simply ask for again). Review of 2026-12-02
+            log.info(
+                "[press_demo] STOP: the step out of the chair and user's padding flew, and no way to the rest pose "
+                "plans from where the arm now stands — %s. The arm holds where it stands; nothing else moves in "
+                "this run." % e
+            )
+            raise StepOutStopped("home refused after the step out of the padding flew: %s" % e) from e
         log.info(
             "[press_demo] not starting: the move home was refused in the bench world (%s) — the arm is "
             "probably down at the table, and this run does not start from there. Home the arm on its own first:\n"
@@ -2092,7 +2116,20 @@ def home_first(ctx, runner, execute, rest, tol=AT_REST_RAD):
         )
         return False
     res = runner.run(legs, execute=execute)
-    return all(r.ok for r in res)
+    if all(r.ok for r in res):
+        return True
+    last = res[-1]
+    # the arm has moved where a leg before the one that failed flew (the runner stops at the first that fails),
+    # where the failed one was sent and the driver reported it under way (reach_press's "moved"), or where the
+    # step out flew. Else it never started: the runner's gates, the client's or the driver's refused it
+    started = last.flown_traj is not None and bool(last.progress)
+    if any(r.ok for r in res) or started or (fly is not None and fly.flown):
+        log.info(
+            "[press_demo] STOP: the move to the rest pose stopped part way (%s: %s) — the arm holds where it "
+            "stands; nothing else moves in this run." % (last.leg_name, last.detail or last.outcome)
+        )
+        raise HomeFirstHolds("%s: %s" % (last.leg_name, last.detail or last.outcome))
+    return False
 
 
 def _home_first_legs(ctx, live, rest, world, fly=None):
@@ -3140,7 +3177,7 @@ def main():
         if not wrist_turned:
             try:
                 homed = home_first(ctx, runner, args.execute, rest_joints(cfg), tol=start_tol)
-            except StepOutStopped:
+            except (StepOutStopped, HomeFirstHolds):
                 sys.exit(1)  # said by home_first (STOP ... the arm holds where it stands): it has moved
             if not homed:
                 sys.exit(3)
@@ -3225,6 +3262,7 @@ def main():
             ctx.wrist_far = None  # (wrist_first says what it saw out of the arm's reach)
             ctx.wrist_seen = ctx.side_seen = None  # (... and each wrist look, what it saw where it found none)
             ctx.scene_top_z = ctx.no_way_in_at = None  # (... and what the round before left of its lid and its refusal)
+            ctx.press_low_top_z = None  # (... and of the lower camera's top its stroke reached down to: reach_press)
             if getattr(args, "wrist_first", False):
                 # THE WRIST CAMERA FINDS THE BOX (--wrist-first; owner, 2026-11-11: "having the wrist
                 # cam just find the box ... the arm would just need to angle itself so it can see the
