@@ -15,13 +15,13 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from capability_engine import Cancelled, EngineError
 from capability_ui import DONE, STOP, STOPPED_MESSAGE, panel_open
 from door_common import common as dc
-from fridge_fake import door_is_open, fridge  # noqa: F401 -- fridge: the fake-planner fixture
-
 from fridge import close_door, constants, open_door, push_open, ui_text
 from fridge import constants as F
+from fridge_fake import door_is_open, fridge  # noqa: F401 -- fridge: the fake-planner fixture
+
+from capability_engine import Cancelled, EngineError
 
 fridge_node = None  # fridge.node, imported by the fixture below
 
@@ -203,6 +203,16 @@ def test_the_ui_is_offered_only_its_buttons(_fridge_node):
     cap = engine()
     offered = {a.action_id for a in cap.availability("fridge_1", {})}
     assert offered == set(fridge_node.UI_ACTIONS)
+
+
+def test_close_base_action_schema(_fridge_node):
+    action = next(a for a in fridge_node.Capability.actions if a.action_id == "close_base")
+    schema = action.params_schema
+    assert schema["type"] == "object"
+    props = schema["properties"]
+    assert props["execute"] == {"type": "boolean", "default": False}
+    assert {k: v["default"] for k, v in props.items() if k != "execute"} == fridge_node.base_close.SETTINGS
+    assert props["base_speed"]["exclusiveMinimum"] == 0
 
 
 def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
@@ -604,7 +614,7 @@ def test_an_executed_close_refuses_naming_its_move_and_continue_closes(fridge): 
 
 def test_an_executed_open_that_needs_a_move_reports_it_in_next_move(fridge):  # noqa: F811
     arm, planner, _ = fridge
-    arm.unreachable = lambda pos, quat, obstacles: (isinstance(obstacles, list) and door_is_open(obstacles))
+    arm.unreachable = lambda pos, quat, obstacles: isinstance(obstacles, list) and door_is_open(obstacles)
     assert open_door.run(arm, planner, True)  # the pull, off the handle, then it asks
     move = open_door.LAST_PLAN["after"].chair_move
     assert move and push_open.NEXT_MOVE == pytest.approx(move)
