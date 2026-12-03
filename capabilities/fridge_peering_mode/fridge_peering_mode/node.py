@@ -42,6 +42,7 @@ someone stands at the e-stop whenever allow_execute is on.
 """
 
 import threading
+import time
 
 import rammp_arm
 
@@ -65,6 +66,31 @@ from .streaming import PeerSession, facing, follow_params
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
+
+# mock peer: how long (s) the made-up "looking" and "picking" stages hold the panel, so the UI
+# flow (overlay, ask-to-look, detect, ask-to-pick, picking, done) can be reviewed with no hardware.
+MOCK_LOOK_S = 3.0
+MOCK_PICK_S = 2.5
+# a heartbeat while waiting for a tap, so the orchestrator's execute_timeout (120 s with no
+# progress) does not end the run while the user is still deciding what to tap
+MOCK_TAP_HEARTBEAT_S = 20.0
+
+# the mock's two made-up tracked objects (one food, one drink), fixed boxes over the mock wrist
+# frame (640x480) so the overlay has something to draw and the panel something to tap
+MOCK_OBJECTS = [
+    {
+        "instance_id": "mock_food_1",
+        "perception_class": "food",
+        "box": [100.0, 140.0, 290.0, 340.0],
+        "source": "overlay",  # box is in the mock frame's own pixel space, not the scene camera's
+    },
+    {
+        "instance_id": "mock_drink_1",
+        "perception_class": "drink",
+        "box": [360.0, 110.0, 480.0, 380.0],
+        "source": "overlay",
+    },
+]
 SCENE_APPROACHES = ("robot_forward", "camera_ray", "from_arm")
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
@@ -437,6 +463,7 @@ class Capability(CapabilityEngine):
         self._handoff = threading.Event()
         self._session = None  # the running peer's PeerSession
         self._handoff_target = None  # (instance id, container or None, why) peer left for pick
+        self._mock_bridge = None  # CvBridge, made on first use (mock peer's overlay frames)
         # SAM3's tracking session, kept across peer's handoff to pick (sam3_tracking.py)
         self._tracking = None
         if self.cfg["track_enabled"] and not self.mock:
@@ -471,6 +498,8 @@ class Capability(CapabilityEngine):
         if params.get("execute") and not execute:
             note = "allow_execute is false: ran as a DRY RUN"
         if self.mock:
+            if action_id == "peer":
+                return self._mock_peer(ctx)
             ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
 
@@ -542,6 +571,121 @@ class Capability(CapabilityEngine):
             self.get_logger().warning(
                 "SAM3 tracking did not start: one-shot detections for " "now (it keeps retrying)"
             )
+
+    def _mock_peer(self, ctx) -> dict:
+        """peer, mocked: no camera, SAM3 or arm, but the same panel/overlay/tap-to-pick flow a
+        real run shows (overlay on, ask to look, made-up food+drink detections, ask to pick,
+        picking, Done), so the UI can be reviewed and tested with no hardware. Stop still ends it
+        at any point: every wait below calls ctx.checkpoint(), which raises Cancelled."""
+        ctx.set_overlay_visible(True)
+        ctx.publish_overlay_image(self._mock_frame())
+        ctx.progress("teleop", 0.0, "mock: move the joystick to look inside the fridge")
+        ctx.update_user_panel(
+            panel_json={
+                "title": "Fridge",
+                "message": "Use the joystick to look inside the fridge.",
+            },
+            objects=[],
+        )
+        self._mock_wait(ctx, MOCK_LOOK_S)
+
+        ctx.publish_overlay_image(self._mock_frame(MOCK_OBJECTS))
+        ctx.progress("teleop", 50.0, "mock: food and drink detected")
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": "Tap an object to pick it up."},
+            objects=MOCK_OBJECTS,
+        )
+        target = self._mock_wait_for_tap(ctx, MOCK_OBJECTS)
+
+        kind = "drink" if target["perception_class"] == "drink" else "food"
+        ctx.progress("pick", 60.0, f"mock: picking up the {kind}")
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": f"The arm is picking up the {kind}."},
+            objects=[],
+            selected_instance_id=target["instance_id"],
+        )
+        self._mock_wait(ctx, MOCK_PICK_S)
+
+        ctx.update_user_panel(
+            panel_json={"title": "Fridge", "message": f"Done: picked up the {kind} (mock)."}
+        )
+        return {
+            "executed": False,
+            "mock": True,
+            "ended": "picked",
+            "pick": {"executed": True, "mock": True, "instance_id": target["instance_id"]},
+        }
+
+    @staticmethod
+    def _mock_wait(ctx, seconds: float) -> None:
+        """Sleep `seconds`, a bit at a time, cancellable throughout (Stop) rather than in one
+        uninterruptible block."""
+        deadline = time.monotonic() + seconds
+        while True:
+            ctx.checkpoint()
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return
+            time.sleep(min(0.2, left))
+
+    @staticmethod
+    def _mock_wait_for_tap(ctx, objects: list) -> dict:
+        """Poll poll_ui_event() for an object_tapped on one of `objects` until it comes (or Stop
+        cancels, through checkpoint()). A heartbeat progress keeps the run from going silent long
+        enough for the orchestrator's execute_timeout to end it."""
+        by_id = {o["instance_id"]: o for o in objects}
+        next_heartbeat = time.monotonic() + MOCK_TAP_HEARTBEAT_S
+        while True:
+            ctx.checkpoint()
+            event = ctx.poll_ui_event()
+            if event and event.get("type") == "object_tapped":
+                target = by_id.get(event.get("instance_id"))
+                if target is not None:
+                    return target
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                next_heartbeat = now + MOCK_TAP_HEARTBEAT_S
+                ctx.progress("teleop", 50.0, "mock: waiting for an object to be tapped")
+            time.sleep(0.1)
+
+    def _mock_frame(self, objects: list | None = None):
+        """A placeholder wrist-camera frame (640x480) for the mock's overlay, `objects`' boxes
+        drawn on it (food_pick._draw does the same on the real wrist frame). Must never fail the
+        action: the mock flow itself carries no image data to go wrong."""
+        import cv2
+        import numpy as np
+        from cv_bridge import CvBridge
+
+        img = np.full((480, 640, 3), 60, dtype=np.uint8)
+        cv2.putText(
+            img,
+            "MOCK: fridge_peering_mode",
+            (16, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+        for o in objects or []:
+            x0, y0, x1, y1 = (int(round(v)) for v in o["box"][:4])
+            cv2.rectangle(img, (x0, y0), (x1, y1), (0, 200, 255), 2)
+            cv2.putText(
+                img,
+                f"{o['perception_class']} ({o['instance_id']})",
+                (x0 + 2, max(12, y0 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                (255, 255, 0),
+                1,
+                cv2.LINE_AA,
+            )
+        if self._mock_bridge is None:
+            self._mock_bridge = CvBridge()
+        msg = self._mock_bridge.cv2_to_imgmsg(img, encoding="rgb8")
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "wrist_camera_color_optical_frame"
+        return msg
 
     def destroy_node(self):
         if getattr(self, "_tracking", None) is not None:
