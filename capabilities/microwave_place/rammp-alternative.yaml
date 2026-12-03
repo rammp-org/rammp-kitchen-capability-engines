@@ -27,7 +27,12 @@ container:
   # mounted at the SAME path here and in the planner's container.
   volumes:
     - /config/microwave_place:/config/microwave_place
+    - /tmp/microwave_data:/microwave_data
     - /home/snorlax/.ros/rammp_box_opening/worlds:/home/snorlax/.ros/rammp_box_opening/worlds
+  # door_common writes the temporary door world here; the planner must see the same directory.
+  environment:
+    RAMMP_DOOR_WORLD_DIR: /home/snorlax/.ros/rammp_box_opening/worlds
+    RAMMP_DOOR_WORLD_PLANNER_DIR: /home/snorlax/.ros/rammp_box_opening/worlds
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
@@ -39,8 +44,10 @@ params:
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # flange face to the closed fingertips (m)
-  flange_to_tip: 0.17955
+  # Test the touchscreen route without planning or commanding hardware. Keep false for placement runs.
+  ui_test_mode: false
+  # closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck does not change it
+  tip_past_tool: 0.05955
   # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
   vz_stop: -0.01
   # the hold after contact, this far (m) below the contact point, while the gripper opens
@@ -58,6 +65,8 @@ params:
   lower_speed: 0.12
   # the plans (plans/, last_plan.json), the start position and the descent recordings (descents/)
   state_dir: /config/microwave_place
+  # Must match the microwave capability's data_dir so door_common reads its door.json.
+  door_data_dir: /microwave_data
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw
   camera_info_topic: /scene_camera/color/camera_info
@@ -71,7 +80,10 @@ params:
   # SAM3's prompt for the whole oven (its outside, for the obstacles)
   microwave_prompt: microwave
   # the tool this far (m) over the turntable glass at the end of the line in, then lowered from there
-  above: 0.055
+  # (0.075: the box's bottom 2.5 cm over the glass, its top 5 cm under the ceiling)
+  above: 0.075
+  # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to 2 cm over the glass)
+  descent_m: 0.20
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
   closer: 0.02
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
@@ -133,7 +145,6 @@ params:
   # after closing: straight up this far (m), then the level line back out
   take_lift: 0.03
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
-  "arm.tool_z": 0.12
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
   "arm.cart_speed": 0.16
@@ -154,8 +165,6 @@ params:
   "arm.go_to_track_deg": 2.0
   "arm.max_ik_err": 0.02
   "arm.max_step_jump_deg": 20.0
-  "arm.j6_guard_deg": 115.0
-  "arm.j4_guard_deg": 144.0
   "arm.max_continuous_delta_deg": 170.0
   "arm.keep_out_err": 9.0
   "arm.ik_max_iterations": 200

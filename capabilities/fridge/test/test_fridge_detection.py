@@ -1,7 +1,7 @@
 """The fridge's detection: the handle from SAM 3's masks and the depth, the door from it, the run's
 logs and bag.
 
-The planning is tests/arm/test_fridge_curobo.py's.
+The planning is test_fridge_curobo.py's.
 """
 
 import sys
@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from door_common import common as dc
 from door_common import open_door as shared
+
 from fridge import constants, open_door
 
 
@@ -21,6 +22,7 @@ def perception(monkeypatch):
     for name in ("open3d", "message_filters"):
         monkeypatch.setitem(sys.modules, name, MagicMock())
     import door_common.perception
+
     from fridge import perception as fridge_perception
 
     return door_common.perception, fridge_perception
@@ -76,14 +78,10 @@ def _plane(door_m):
         ([1.05, 1.06], None),  # only the reflection: no door plane, and the look says why
     ],
 )
-def test_a_door_plane_must_be_where_the_handle_can_stand_on_it(
-    perception, monkeypatch, planes, picked
-):
+def test_a_door_plane_must_be_where_the_handle_can_stand_on_it(perception, monkeypatch, planes, picked):
     dp, fp = perception
     queue = [_plane(d) for d in planes]
-    monkeypatch.setattr(
-        dp.HandleDetector, "_door_plane", lambda self, *a: queue.pop(0) if queue else None
-    )
+    monkeypatch.setattr(dp.HandleDetector, "_door_plane", lambda self, *a: queue.pop(0) if queue else None)
     det = fp.HandleDetector(0.0381)
     depth, mask = _door_scene(planes[0])
     det._mask, det._base_T_cam, det._exclude = mask, CAM_T, None
@@ -100,9 +98,7 @@ def test_a_door_plane_facing_sideways_is_not_the_door(perception, monkeypatch):
     dp, fp = perception
     side = (None, None, np.array([1.0, 0.0, 0.0]), -0.43, CAM_T[2, :3], CAM_T[:3, :3], CAM_T[:3, 3])
     queue = [side, _plane(0.55)]  # 11-04: a plane at the handle's standoff, facing sideways
-    monkeypatch.setattr(
-        dp.HandleDetector, "_door_plane", lambda self, *a: queue.pop(0) if queue else None
-    )
+    monkeypatch.setattr(dp.HandleDetector, "_door_plane", lambda self, *a: queue.pop(0) if queue else None)
     det = fp.HandleDetector()
     depth, mask = _door_scene(0.55)
     det._mask, det._base_T_cam, det._exclude = mask, CAM_T, None
@@ -110,9 +106,7 @@ def test_a_door_plane_facing_sideways_is_not_the_door(perception, monkeypatch):
     assert det._door_plane(None, CAM_K, depth, CAM_T, None, None)[3] == 0.55
 
 
-def test_door_square_to_arm_takes_the_door_as_facing_the_arm_and_fits_no_plane(
-    perception, monkeypatch, tmp_path
-):
+def test_door_square_to_arm_takes_the_door_as_facing_the_arm_and_fits_no_plane(perception, monkeypatch, tmp_path):
     dp, fp = perception
 
     def no_plane(self, *a):
@@ -120,13 +114,9 @@ def test_door_square_to_arm_takes_the_door_as_facing_the_arm_and_fits_no_plane(
 
     monkeypatch.setattr(dp.HandleDetector, "_door_plane", no_plane)
     depth, mask = _door_scene(1.05)  # the door's depth only its reflection
-    det = fp.HandleDetector(door_square_to_arm=True).detect(
-        None, CAM_K, depth, CAM_T, handle_mask=mask
-    )
+    det = fp.HandleDetector(door_square_to_arm=True).detect(None, CAM_K, depth, CAM_T, handle_mask=mask)
     assert det["normal"] == pytest.approx([-1.0, 0.0, 0.0])
-    assert det["handle"][0] == pytest.approx(
-        0.50, abs=0.005
-    )  # the bar's front, 0.5 m ahead of the camera
+    assert det["handle"][0] == pytest.approx(0.50, abs=0.005)  # the bar's front, 0.5 m ahead of the camera
     assert det["hinge"] is None
     saved = dict(vars(dc)), dict(vars(shared)), dict(vars(constants))  # configure sets all three
     try:  # the node's parameter reaches the detector
@@ -182,9 +172,7 @@ def test_the_detector_picks_again_after_a_detection(perception, monkeypatch):
     _, fp = perception
     frame, sign, wide, bar = _instances_scene()
     det = fp.HandleDetector()
-    monkeypatch.setattr(
-        fp.door_common.perception.HandleDetector, "detect", lambda *a, **k: {"hinge": 1}
-    )
+    monkeypatch.setattr(fp.door_common.perception.HandleDetector, "detect", lambda *a, **k: {"hinge": 1})
     det.detect(None, CAM_K, frame["depth_mm"], CAM_T, handle_mask=bar)
     assert det.pick_handle_mask([(0.8, sign, "handle"), (0.45, bar, "handle")], frame) is bar
 
@@ -284,9 +272,7 @@ def test_the_fridge_detector_reports_no_hinge(perception, monkeypatch):
     assert fp.HandleDetector().detect(None, CAM_K, None, CAM_T) is None  # a miss stays a miss
 
 
-def test_a_look_uses_the_detectors_pick_keeps_the_mask_and_says_why_it_missed(
-    tmp_path, monkeypatch
-):
+def test_a_look_uses_the_detectors_pick_keeps_the_mask_and_says_why_it_missed(tmp_path, monkeypatch):
     saved_state = (
         dict(vars(dc)),
         dict(vars(shared)),
@@ -338,6 +324,7 @@ def test_a_look_uses_the_detectors_pick_keeps_the_mask_and_says_why_it_missed(
 
 def test_the_tee_logs_as_its_callers_lines(perception, tmp_path):
     import rclpy.logging
+
     from fridge import motion, node
 
     tee = node.TeeLogger(rclpy.logging.get_logger("fridge_tee_test"))
@@ -473,12 +460,8 @@ def _yawed_handle(yaw_deg, reflection_m=1.05, noise_mm=1.0, seed=0):
     front = np.array([0.55, 0.0, 0.5])
     face = front - 0.079 * n
     vv, uu = np.mgrid[0:400, 0:640]
-    rays = np.stack(
-        [(uu - CAM_K[0, 2]) / CAM_K[0, 0], (vv - CAM_K[1, 2]) / CAM_K[1, 1], np.ones(uu.shape)], -1
-    )
-    rays = (
-        rays @ CAM_T[:3, :3].T
-    )  # base frame; the camera's depth is a hit's base x (it looks along +x)
+    rays = np.stack([(uu - CAM_K[0, 2]) / CAM_K[0, 0], (vv - CAM_K[1, 2]) / CAM_K[1, 1], np.ones(uu.shape)], -1)
+    rays = rays @ CAM_T[:3, :3].T  # base frame; the camera's depth is a hit's base x (it looks along +x)
     cam = CAM_T[:3, 3]
     depth = np.full(uu.shape, reflection_m * 1000.0)
     hit = {}
@@ -497,9 +480,7 @@ def _yawed_handle(yaw_deg, reflection_m=1.05, noise_mm=1.0, seed=0):
 
 
 @pytest.mark.parametrize("yaw_deg", [0.0, 15.0, -20.0, 30.0])
-def test_door_normal_from_handle_finds_the_doors_yaw_from_the_bar_and_its_plate(
-    perception, monkeypatch, yaw_deg
-):
+def test_door_normal_from_handle_finds_the_doors_yaw_from_the_bar_and_its_plate(perception, monkeypatch, yaw_deg):
     dp, fp = perception
 
     def no_plane(self, *a):
@@ -517,9 +498,7 @@ def test_door_normal_from_handle_finds_the_doors_yaw_from_the_bar_and_its_plate(
 
 
 @pytest.mark.parametrize("door_normal_from_handle", [True, False])
-def test_sam3_giving_the_bar_and_plate_apart_places_the_handle_on_the_bar(
-    perception, door_normal_from_handle
-):
+def test_sam3_giving_the_bar_and_plate_apart_places_the_handle_on_the_bar(perception, door_normal_from_handle):
     # the plate is the larger handle-like instance: from it, the grasp aimed ~6 cm too deep
     _, fp = perception
     depth, bar, plate = _yawed_handle(15.0)
@@ -533,9 +512,7 @@ def test_sam3_giving_the_bar_and_plate_apart_places_the_handle_on_the_bar(
     got = det.detect(None, CAM_K, depth, CAM_T, handle_mask=picked)
     assert got["handle"][0] == pytest.approx(0.55, abs=0.01)  # the bar's front
     if door_normal_from_handle:  # the plate still in the fit
-        assert np.degrees(np.arctan2(-got["normal"][1], -got["normal"][0])) == pytest.approx(
-            15.0, abs=1.0
-        )
+        assert np.degrees(np.arctan2(-got["normal"][1], -got["normal"][0])) == pytest.approx(15.0, abs=1.0)
 
 
 def test_door_normal_from_handle_merges_the_bar_and_plate_and_misses_without_depth(perception):
@@ -567,18 +544,10 @@ def test_door_normal_picks_how_each_look_measures_the_door(perception, tmp_path)
         assert shared.NORMAL_AGREE_DEG == 3.0
         open_door.configure(tmp_path, 30, door_normal="handle")
         det = shared.MAKE_DETECTOR()
-        assert (
-            type(det) is fp.HandleDetector
-            and det.door_normal_from_handle
-            and shared.NORMAL_AGREE_DEG == 5.0
-        )
+        assert type(det) is fp.HandleDetector and det.door_normal_from_handle and shared.NORMAL_AGREE_DEG == 5.0
         open_door.configure(tmp_path, 30, door_normal="plane")
         det = shared.MAKE_DETECTOR()
-        assert (
-            not det.door_normal_from_handle
-            and not det.door_square_to_arm
-            and shared.NORMAL_AGREE_DEG == 10.0
-        )
+        assert not det.door_normal_from_handle and not det.door_square_to_arm and shared.NORMAL_AGREE_DEG == 10.0
         with pytest.raises(ValueError, match="door_normal must be one of"):
             open_door.configure(tmp_path, 30, door_normal="wall")
     finally:
@@ -591,9 +560,10 @@ def test_the_run_bag_records_the_wrist_and_scene_cameras_and_extra_topics(tmp_pa
     rosbag2_py = pytest.importorskip("rosbag2_py")
     pytest.importorskip("message_filters")
     from builtin_interfaces.msg import Time
-    from fridge.bag import RunBag
     from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String
+
+    from fridge.bag import RunBag
 
     clock = {"t": 0}
     subs = {}
@@ -608,9 +578,7 @@ def test_the_run_bag_records_the_wrist_and_scene_cameras_and_extra_topics(tmp_pa
     wrist = ("/w/color", "/w/info", "/w/depth")
     scene = ("/s/color", "/s/info", "/s/depth")
     stereo = ("/w/infra1/image", "/w/infra1/info", "/w/infra2/image", "/w/infra2/info")
-    bag = RunBag(
-        Node(), tmp_path, [wrist, scene], 1.0, [("/boxes", "std_msgs/msg/String", String)], [stereo]
-    )
+    bag = RunBag(Node(), tmp_path, [wrist, scene], 1.0, [("/boxes", "std_msgs/msg/String", String)], [stereo])
     for i in range(30):  # 2 s at 15 Hz: 2 frames a camera at 1 Hz
         clock["t"] = int(i * 1e9 / 15)
         stamp = Time(sec=i // 15, nanosec=int((i % 15) * 1e9 / 15))
@@ -681,9 +649,7 @@ def _render_handle(yaw_deg, at, K, T, shape=(400, 640), samples=60000):
         for dv in (0, 1):
             uu, vv = u + du, v + dv
             ok = (uu >= 0) & (uu < shape[1]) & (vv >= 0) & (vv < shape[0])
-            np.minimum.at(
-                depth, (vv[ok], uu[ok]), (cam[ok, 2] * 1000.0).astype(np.float32)
-            )  # the nearest wins
+            np.minimum.at(depth, (vv[ok], uu[ok]), (cam[ok, 2] * 1000.0).astype(np.float32))  # the nearest wins
     depth[~np.isfinite(depth)] = 0.0
     return depth, depth > 0
 
