@@ -1,0 +1,162 @@
+"""Offline tests of mock_fail_repeat (box_opening/microwave's convention, applied here): in the mock, _mock()
+cycles through MOCK_FAILURE_CYCLE["place"] before ever letting a goal succeed, so a live UI run's every
+retry panel gets rehearsed, one press at a time, in the order a real run would meet them. mock_fail (the
+older, manual one-shot phase picker) still wins over the cycle. No ROS or hardware: node._mock and
+node._mock_outcome are loaded through `ast`, as test_place_container_ui_flow.py does for _place_here.
+
+    python3 -m pytest -q capabilities/place_container/test/test_mock_fail_repeat.py
+"""
+
+import ast
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+NODE = ROOT / "capabilities/place_container/place_container/node.py"
+sys.path.insert(0, str(ROOT / "shared/capability_ui"))
+
+from place_container import ui  # noqa: E402
+
+
+def load(path, names, methods, **scope):
+    tree = ast.parse(path.read_text())
+    body = [n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in names for t in n.targets)]
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
+    cls.bases = []
+    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
+    body.append(cls)
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), scope)
+    return scope
+
+
+def engine_classes():
+    tree = ast.parse((ROOT / "capability_engine/capability_engine/engine.py").read_text())
+    classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("EngineError", "Cancelled")]
+    scope = {}
+    exec(compile(ast.Module(body=classes, type_ignores=[]), "engine.py", "exec"), scope)
+    return scope["EngineError"], scope["Cancelled"]
+
+
+EngineError, Cancelled = engine_classes()
+
+
+class FakeCtx:
+    def __init__(self):
+        self.progressed = []
+
+    def checkpoint(self):
+        pass
+
+    def progress(self, phase, pct, message="", pausable=True):
+        self.progressed.append((phase, pct, message, pausable))
+
+
+@pytest.fixture
+def scope():
+    fake_time = Mock(sleep=lambda s: None)  # ui.MOCK_PHASE_S (1.0 s) a phase: no real waiting in a test
+    return load(
+        NODE,
+        {"MOCK_FAILURE_CYCLE"},
+        {"_mock", "_mock_outcome"},
+        EngineError=EngineError,
+        ui=ui,
+        time=fake_time,
+    )
+
+
+def node(scope, mock_fail_repeat=1, mock_fail=""):
+    n = scope["Capability"]()
+    n.cfg = {"mock_fail_repeat": mock_fail_repeat, "mock_fail": mock_fail}
+    n._mock_attempts = {}
+    return n
+
+
+def run(n, ctx, action_id="place", mock_fail=None):
+    params = {} if mock_fail is None else {"mock_fail": mock_fail}
+    return n._mock(action_id, params, ctx)
+
+
+def test_cycles_through_every_failure_then_always_succeeds(scope):
+    n, ctx = node(scope), FakeCtx()
+    cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
+    for _phase, message in cycle:
+        with pytest.raises(EngineError) as raised:
+            run(n, ctx)
+        assert raised.value.error_code == "refused"
+        assert message in str(raised.value)
+    # every entry has had its turn: the mock succeeds unconditionally (no real planner to ask here)
+    result = run(n, ctx)
+    assert result == {"executed": False, "mock": True}
+
+
+def test_place_here_shares_the_same_cycle_as_place(scope):
+    n, ctx = node(scope), FakeCtx()
+    message = scope["MOCK_FAILURE_CYCLE"]["place"][0][1]
+    with pytest.raises(EngineError) as raised:
+        run(n, ctx, action_id="place_here")
+    assert message in str(raised.value)
+    # the count advanced regardless of which of the two action_ids made the call
+    with pytest.raises(EngineError) as raised:
+        run(n, ctx, action_id="place")
+    assert scope["MOCK_FAILURE_CYCLE"]["place"][1][1] in str(raised.value)
+
+
+def test_a_none_phase_fires_before_any_progress_is_reported(scope):
+    n, ctx = node(scope), FakeCtx()
+    phase, message = scope["MOCK_FAILURE_CYCLE"]["place"][0]
+    assert phase is None
+    with pytest.raises(EngineError) as raised:
+        run(n, ctx)
+    assert message in str(raised.value)
+    assert ctx.progressed == []  # the gate fires before the phase loop ever reports progress
+
+
+def test_a_phase_entry_fires_once_progress_reaches_it(scope):
+    n, ctx = node(scope, mock_fail_repeat=1), FakeCtx()
+    cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
+    # advance the cycle to the first "carry"-tagged entry
+    carry_index = next(i for i, (phase, _m) in enumerate(cycle) if phase == "carry")
+    for _ in range(carry_index):
+        with pytest.raises(EngineError):
+            run(n, ctx)
+    with pytest.raises(EngineError):
+        run(n, ctx)
+    assert ctx.progressed[-1][0] == "carry" and ctx.progressed[-1][1] == 0.0
+
+
+def test_repeat_2_fires_each_failure_twice_before_the_next(scope):
+    n, ctx = node(scope, mock_fail_repeat=2), FakeCtx()
+    cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
+    for _phase, message in cycle:
+        for _ in range(2):
+            with pytest.raises(EngineError) as raised:
+                run(n, ctx)
+            assert message in str(raised.value)
+    assert run(n, ctx)["executed"] is False
+
+
+def test_repeat_0_disables_the_cycle_always_succeeds(scope):
+    n, ctx = node(scope, mock_fail_repeat=0), FakeCtx()
+    assert run(n, ctx) == {"executed": False, "mock": True}
+    assert run(n, ctx) == {"executed": False, "mock": True}  # still succeeds every time, as before mock_fail_repeat
+
+
+def test_mock_fail_still_wins_over_the_cycle(scope):
+    n, ctx = node(scope), FakeCtx()
+    with pytest.raises(EngineError) as raised:
+        run(n, ctx, mock_fail="lower")
+    assert "a failure at 'lower', as asked (mock_fail)" in str(raised.value)
+    # the cycle's own count did not advance: the next call with no mock_fail still gets the cycle's first entry
+    message = scope["MOCK_FAILURE_CYCLE"]["place"][0][1]
+    with pytest.raises(EngineError) as raised:
+        run(n, ctx)
+    assert message in str(raised.value)
+
+
+def test_mark_retreat_reset_always_succeed_in_mock(scope):
+    n, ctx = node(scope), FakeCtx()
+    for action_id in ("mark", "retreat", "reset"):
+        assert run(n, ctx, action_id=action_id) == {"executed": False, "mock": True}

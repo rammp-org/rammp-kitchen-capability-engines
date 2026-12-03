@@ -115,7 +115,7 @@ params:
   # the UI bridge's node: the base class's panel calls (ctx.update_user_panel) go to its
   # request_user_input, with the token each execution's goal carries
   ui_bridge_node_name: ui_bridge_node
-  # the mock only (mock: true): how long each of its seven phases lasts, in seconds. 0: its run
+  # the mock only (mock: true): how long each of its phases (its run's rows) lasts, in seconds. 0: its run
   # is over at once. A second or two and the UI can be rehearsed on it with no arm: the run's
   # panel, its bar, Stop, its final notice
   mock_phase_s: 0.0
@@ -139,6 +139,11 @@ params:
   # 0.0: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s).
   # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs
   ui_line_up_s: 300.0
+  # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
+  # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --
+  # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default).
+  # 0 turns the cycle off: the mock always succeeds, as it did before this parameter existed
+  mock_fail_repeat: 1
 publishes:
   - /box_opening/status
   # the run's gripper commands (runtime/client.py), to the arm driver

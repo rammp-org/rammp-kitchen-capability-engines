@@ -101,9 +101,12 @@ the orchestrator is up.
 ## UI
 
 The UI is offered a single one-press action (`availability()` returns only it;
-the orchestrator sends no params). It runs `grab` with fixed params under
-`capability_ui.RunUI` (`shared/capability_ui`); the panels' words are in
-`grab_container/ui_text.py`.
+the orchestrator sends no params), and only while the world state's gripper
+holds nothing (`gripper.holding`, box_opening's own gate): refused, with a
+reason, where it already holds a container, until that one is let go
+elsewhere (`place_container`, `microwave_place`). It runs `grab` with fixed
+params under `capability_ui.RunUI` (`shared/capability_ui`); the panels'
+words are in `grab_container/ui_text.py`.
 
 | Action id      | Button                    | Offered on a tap of                                 | Runs                       |
 | -------------- | ------------------------- | --------------------------------------------------- | -------------------------- |
@@ -134,6 +137,14 @@ In `execute()`:
 - Success: a Done notice ("The gripper closed on the tupperware's brim and
   lifted it a little. Check by eye ..."; `grab` doesn't check the grip, and the
   notice says so when the lift didn't run). Mock: "Mock: ... No arm motion."
+
+While the brim is in the fingers the world state's gripper says so: `holding`
+is the selected `instance_id` from the grip that closed on it (mock and real
+alike) until some other capability lets it go; a cancel or a stop right after
+leaves it said, since it is written as the grip closes, not at the run's end.
+A standalone/direct goal (never activated by the orchestrator: no selected
+instance) writes nothing.
+
 - Every final notice is waited on for at most 60 s before `execute()` returns
   or raises. Before each wait for a tap, a `ctx.progress` (phase `ui`) tells
   the orchestrator the action is alive: `feat/orchestrator` cancels an action

@@ -193,6 +193,15 @@ def _make_detector():
     return HandleDetector()
 
 
+# mock (mock: true) only: a stand-in for the scene camera's door-face read (_box_face / _detected_face) at exactly
+# the point plan_view calls one of them; VIEW_JOINTS_DEG being set here, the view pose itself is a fixed joint
+# config checked against the real URDF either way -- these two only feed the wrist detection's crop box and the log
+# line, so a rough value is fine.
+MOCK_DOOR_FACE = np.array([0.55, 0.05, 0.25])  # matches door_common.open_door.MOCK_HANDLE's door, for one consistent
+# mock geometry across the view and the grasp
+MOCK_DOOR_NORMAL = np.array([-1.0, 0.0, 0.0])
+
+
 # no arm link or the tool lower than this on a cuRobo path (door_common.common.FREE_MOVE_MIN_Z): the table top is
 # ~0.19 in the arm's frame (11-10), + 5 cm
 FREE_MOVE_MIN_Z = 0.24
@@ -550,25 +559,30 @@ def _why_kind(text):
     return text.strip()[:80] or "unknown"
 
 
-def plan_view(ai, scene, rb):
+def plan_view(ai, scene, rb, mock=False):
     """The view pose in front of the microwave: the wrist camera VIEW_DISTS out from its front face, VIEW_SIDES along it
     away from the user, VIEW_HEIGHTS above the face's middle, looking square at the face (tilted down). The face comes
     from boxer's box (box_topic) or, without boxer, from a first detection made from where the arm is. The hand pose
     comes from where the camera sits on it now (TF), its joints from IK seeded at VIEW_SEED_DEG (then
     VIEW_MORE_SEEDS_DEG), checked like any cuRobo goal and then asked of cuRobo itself (plan_to_joints, nothing moves):
     the first that cuRobo plans too. Returns the goal joints (to go_to_joint_config, so the arm arrives on that branch)
-    and the hand's goal position; raises Refused."""
-    cam = dc.camera()
+    and the hand's goal position; raises Refused. `mock`: MOCK_DOOR_FACE/MOCK_DOOR_NORMAL instead of the scene
+    camera -- only this read is swapped, everything after (the IK search, cuRobo, the sim gates) runs unchanged."""
     global SCENE_DOOR
-    boxer = bool(getattr(cam, "box_topic", ""))
+    cam = None if mock else dc.camera()  # mock: no camera is set (the node skips it) -- never touched below
+    boxer = bool(getattr(cam, "box_topic", "")) if cam is not None else False
     hand = np.asarray(ai.get_state()["ee_pos"][:3], dtype=float)
     reuse = (
-        not boxer
+        not mock
+        and not boxer
         and SCENE_DOOR is not None
         and time.time() - SCENE_DOOR["t"] <= SCENE_DOOR_REUSE_S
         and float(np.linalg.norm(hand - SCENE_DOOR["p_view"])) <= VIEW_AT_TOL_M
     )
-    if reuse:  # the arm is at the view pose, in the scene camera's way: the door as seen before it came here
+    if mock:
+        say("mock: using MOCK_DOOR_FACE/MOCK_DOOR_NORMAL in place of the scene camera's door detection")
+        face, n = MOCK_DOOR_FACE.copy(), MOCK_DOOR_NORMAL.copy()
+    elif reuse:  # the arm is at the view pose, in the scene camera's way: the door as seen before it came here
         face, n = SCENE_DOOR["face"], SCENE_DOOR["n"]
         cam.fixed_box = SCENE_DOOR["box"]
         say(
@@ -578,7 +592,9 @@ def plan_view(ai, scene, rb):
     else:
         face, n = _box_face(cam) if boxer else _detected_face()
     if VIEW_JOINTS_DEG is not None:
-        return _fixed_view(ai, scene, rb, face, n, hand, remember=not boxer and not reuse)
+        return _fixed_view(ai, scene, rb, face, n, hand, remember=not boxer and not reuse and not mock)
+    if mock:
+        raise Refused("mock: VIEW_JOINTS_DEG must be set for a mock run (no hand-off for the dynamic view search).")
     f = cam.grab()
     if f["base_T_cam"] is None:
         raise Refused("No arm base <- camera transform -- can't place the camera for the view pose.")
@@ -681,13 +697,13 @@ def _fixed_view(ai, scene, rb, face, n, hand, remember):
 VIEW_STOP = None  # why the last open ended at the view pose (_view_step), or None: it went on past it
 
 
-def _view_step(view_only, ai, scene, rb, execute):
+def _view_step(view_only, mock, ai, scene, rb, execute):
     """Go to the view pose, so the handle is always detected from the same place. Already there (VIEW_AT_TOL_M), a dry
     run goes on to detect and plan from it; elsewhere it stops, since it can't detect from where the arm isn't.
     Returns True when the open ends here, saying why in VIEW_STOP."""
     global VIEW_STOP
     VIEW_STOP = None
-    q_view, p_view = plan_view(ai, scene, rb)
+    q_view, p_view = plan_view(ai, scene, rb, mock=mock)
     st = ai.get_state()
     off = float(np.linalg.norm(np.asarray(st["ee_pos"][:3]) - p_view))
     joints_off = float(np.degrees(np.max(np.abs(short_delta(st["position"], q_view)))))
@@ -773,10 +789,12 @@ def open_task(
     view_only=False,
     push=False,
     on_grasp=None,
+    mock=False,
 ):
     """Go to the view pose, then detect, plan, grasp, swing. `view_only`: stop at the view pose.
     `push`: the push-open follows, so each candidate's push-open is planned too before any motion. `on_grasp()`: called
-    once the gripper has closed on the handle.
+    once the gripper has closed on the handle. `mock`: MOCK_DOOR_FACE/MOCK_HANDLE in place of both cameras; the
+    planning, motion and sim gates after them run unchanged (already mock-aware of their own, arm.py-side).
     Returns True when the swing finished (or the dry run passed); raises Refused on any refusal."""
     return shared.open_task(
         ai,
@@ -784,8 +802,9 @@ def open_task(
         max_swing,
         min_swing,
         after_swing=PushOpen(ai) if push else None,
-        before_detect=partial(_view_step, view_only),
+        before_detect=partial(_view_step, view_only, mock),
         on_grasp=on_grasp,
+        mock=mock,
     )
 
 
@@ -980,12 +999,14 @@ def push_open(ai, execute, on_release=None):
     return True
 
 
-def run(ai, execute, swing_deg=None, push=True, speed=1.0, log_args=None, view_only=False, on_hold=None):
+def run(ai, execute, swing_deg=None, push=True, speed=1.0, log_args=None, view_only=False, on_hold=None, mock=False):
     """The open task as the node runs it (was door_task.py `open`): to the view pose, grasp + swing, then
     (`push`) let go and push the door further open, all logged to RUNS_DIR/<time>_open (RunLog), with what the
     node logs in its console.log and (recording.BAG) a rosbag in its bag/. `speed` (0..1] scales every arm motion
     for this run only. `view_only`: stop at the view pose. `on_hold(True)` once the gripper
-    closes on the handle, `on_hold(False)` once the push-open has let go of it. Returns True when it finished
+    closes on the handle, `on_hold(False)` once the push-open has let go of it. `mock`: the wrist/scene cameras'
+    detections swapped for MOCK_* geometry -- the view pose, grasp, swing and push-open all still plan and run
+    (ai.*, make_sim()) exactly as a real run would. Returns True when it finished
     (or the dry run passed); raises Refused."""
     import rammp_arm
 
@@ -1004,7 +1025,9 @@ def run(ai, execute, swing_deg=None, push=True, speed=1.0, log_args=None, view_o
         say("\n===== OPEN: grasp + swing =====")
         on_grasp = partial(on_hold, True) if on_hold else None
         shared.LAST_PLAN = None  # open_task sets it once it has a plan
-        ok = open_task(ai, execute, swing, view_only=view_only, push=push and not view_only, on_grasp=on_grasp)
+        ok = open_task(
+            ai, execute, swing, view_only=view_only, push=push and not view_only, on_grasp=on_grasp, mock=mock
+        )
         if ok and VIEW_STOP:  # ended at the view pose: no grasp, swing or push-open was planned or checked
             log.event("open", ok=ok, stopped_at_view_pose=VIEW_STOP)
             say(f"\nSTOPPED AT THE VIEW POSE ({VIEW_STOP}) -- nothing past it was planned or checked")

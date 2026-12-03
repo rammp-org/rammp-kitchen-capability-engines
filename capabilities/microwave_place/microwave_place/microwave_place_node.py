@@ -14,9 +14,8 @@ Action:
   place    the tupperware, gripped by its side (after grab_container), into the open microwave:
              1. locate (microwave_detection.locate): the opening's known size fitted to SAM3's cavity mask,
                 frame after frame until `frames` consecutive detected frames agree (agree_m / agree_deg);
-             2. obstacle (place_motion.microwave_obstacles): the microwave as one box, from the depth of SAM3's
-                "microwave" mask; only the first motion (side shift, transit to in front of the door) avoids it,
-                nothing after it is collision-checked;
+             2. obstacles: the microwave box from SAM3's "microwave" mask and the shared open-door/body model
+                from the microwave's door.json; only the side shift and transit are collision-checked;
              3. plan (place_motion.search_place): for each of side_shifts_cm (the hand moved level to its
                 left first) and each of heading_offsets_deg: the side shift, the target and pre-insert pose
                 reachable, the straight line in, cuRobo's level transit to the pre-insert pose (refused if it
@@ -73,6 +72,8 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
+from door_common import common as door_common
+from microwave import constants as microwave_constants
 
 from . import microwave_detection, place_motion, rim_detection, take_out, ui_text
 
@@ -93,6 +94,12 @@ FRIDGE_DOOR_GAP = (
 # ROS parameter -> default.
 PARAMS = {
     "allow_execute": False,
+    # Routes the touchscreen's place action to a test-only result without planning or commanding hardware.
+    "ui_test_mode": False,
+    # in mock mode: the mock cycles through MOCK_FAILURE_CYCLE[action_id] (place/take_out), holding each entry for
+    # this many attempts before moving on; once every entry has had its turn (or this is 0), the mock always
+    # succeeds. A per-goal override is not offered (there's no goal-level equivalent in the other engines either).
+    "mock_fail_repeat": 1,
     "record_bag": True,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
@@ -115,6 +122,10 @@ PARAMS = {
     "lower_speed": 0.12,
     # the plans (plans/, last_plan.json) and the descent recordings (descents/)
     "state_dir": "/config/microwave_place",
+    # microwave/open_door's shared door.json; must use the same persistent directory.
+    "door_data_dir": "/microwave_data",
+    # false: plan the side shift and transit against the scene's microwave box only, without door.json's door model
+    "use_door_model": True,
     # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
     "depth_topic": "/scene_camera/depth/image_rect_raw",
     "camera_info_topic": "/scene_camera/color/camera_info",
@@ -128,8 +139,11 @@ PARAMS = {
     # SAM3's prompt for the whole oven (its outside, for the obstacles)
     "microwave_prompt": "microwave",
     # the tool this far (m) over the turntable glass at the end of the line in (the box's bottom
-    # place_motion.BOX_ABOVE lower), then lowered from there
-    "above": 0.055,
+    # place_motion.BOX_ABOVE lower), then lowered from there; 0.075 keeps the box 2.5 cm over the
+    # glass on the way in
+    "above": 0.075,
+    # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to line_floor, ~5 cm)
+    "descent_m": 0.20,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
     "closer": 0.02,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
@@ -247,13 +261,118 @@ UI_MOVING = {
     "retrieve": "Grabbing the tupperware: the arm is moving.",
     "place_in_microwave": "Placing the tupperware in the microwave: the arm is moving.",
 }
+UI_TEST_MOVING = "Touchscreen route test running. No robot motion will be commanded."
 UI_DONE = {
     "retrieve": "Holding the tupperware.",
     "place_in_microwave": "Tupperware placed in the microwave.",
 }
+UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
 UI_RETRY = {"retrieve": "Grab Tupperware", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
+
+# mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (error_code,
+# message), copied verbatim/near-verbatim from place_motion.py/microwave_detection.py/rim_detection.py/take_out.py's
+# own Refused/NotLocated/NotDetected text. Unlike fridge/microwave, every real failure here is error_code "refused"
+# (or "home_failed" for take_out's own home-motion failures) -- whether it's retryable is decided purely by the
+# message starting with "STOPPED" (added by _started()/the real code once the arm has actually been commanded), so
+# that's reproduced here directly in the message text rather than as a separate flag.
+#
+# Why both "place" and "take_out" stay a fully-separated canned branch here, unlike grab_container/microwave's
+# woven mock (real pipeline run with only perception/camera swapped): both of this engine's actions plan transit
+# moves with cuRobo (arm.plan_to_pose/plan_to_joints, via search_place()/take_out.plan_take_out()), and
+# capability_engine.arm's mock stub for those planner actions (_plan_goal) always returns a "successful" Plan with
+# NO trajectory samples ("mock: not sent"). Every real caller here checks len(plan.q) >= 2 right after planning, so
+# running the real planning code under mock would deterministically hit "cuRobo returned no executable trajectory"
+# every time, not a usable weave. "place" also has a second, independent blocker: run_place's descent
+# (place_motion.lower()) stops on a live contact-detection monitor (a velocity reversal on /ee_state) -- the mock
+# arm backend has no simulated force/contact physics at all, so that check could never pass either. Fixing this for
+# real would mean teaching capability_engine/arm.py's shared mock stub to synthesize trajectory samples (and, for
+# "place", simulated contact) -- a cross-engine change with a much bigger blast radius than this one capability,
+# deliberately left out of scope here.
+MOCK_FAILURE_CYCLE = {
+    "place": (
+        ("refused", "no SAM3 'microwave' mask on the scene frame"),
+        ("refused", "12 depth points on SAM3's 'microwave' mask (need 40)"),
+        (
+            "refused",
+            "cuRobo's set_world(/config/microwave_place/worlds/microwave_place_20261129_000000.yaml) "
+            "failed: world rejected",
+        ),
+        ("refused", "nothing passed: shift +3 heading +0 cuRobo: no plan; shift -3 heading +0 cuRobo: no plan"),
+        ("refused", "the arm is 3.4 deg from where the plan starts (max 2): re-plan"),
+        ("refused", "STOPPED, nothing moved: the arm is e-stopped (fault)"),
+        ("refused", "STOPPED: the approach did not complete (driver fault)"),
+        (
+            "refused",
+            "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- "
+            "not lowering",
+        ),
+        (
+            "refused",
+            "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on " "anything",
+        ),
+        (
+            "refused",
+            "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it "
+            "hit something else; NOT letting go (holding in impedance)",
+        ),
+        ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.03 (asked 0.08)"),
+        ("refused", "STOPPED, gripper open, in the oven (position control): the tilt failed (driver fault)"),
+        (
+            "refused",
+            "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm " "of 8 cm",
+        ),
+        ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
+    ),
+    "take_out": (
+        ("home_failed", "take-out home failed: driver fault"),
+        ("home_failed", "take-out home ended 3.1 deg off target -- not detecting"),
+        ("refused", "SAM3 service /sam3/segment not available within 20 s"),
+        ("refused", "wrist depth (480, 640) px, SAM3's masks (480, 480) px"),
+        ("refused", "no wrist camera_info"),
+        ("refused", "take-out: set_world(/config/robot/curobo/world.yaml) failed: world rejected"),
+        ("refused", "take-out: planner did not confirm config layer platform: config layers: seat 1 person 1"),
+        ("refused", "pre-grasp is 2.4 cm / 3.0 deg off target -- not inserting"),
+        ("refused", "take-out exit: cuRobo refused: no collision-free plan"),
+        ("refused", "STOPPED before insertion: cuRobo approach failed (driver fault)"),
+        ("refused", "STOPPED at the opening: the impedance hold ended early stop"),
+        ("refused", "STOPPED in the oven, gripper open: 2.0 cm off the grasp -- not closing"),
+        ("refused", "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting"),
+        ("refused", "STOPPED in the oven: the fingers are still moving (0.400 -> 0.450) -- not lifting"),
+        ("refused", "STOPPED holding the container: local retreat endpoint tracking error"),
+    ),
+}
+
+
+def _shared_door_model(door_file, common):
+    """The recorded microwave door's shared collision boxes at its recorded open angle."""
+    try:
+        door = json.loads(door_file.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise place_motion.Refused(f"can't read microwave door record {door_file}: {error}") from error
+    if not isinstance(door, dict) or "door_open_deg" not in door:
+        raise place_motion.Refused(f"microwave door record {door_file} has no door_open_deg")
+    try:
+        frame = common.DoorFrame(door, float(door.get("open_sign", 1.0)))
+        open_grasp_pos = frame.bodies_point(float(door["door_open_deg"]))
+        boxes, info = common.door_model_boxes(door, open_grasp_pos)
+    except (KeyError, TypeError, ValueError) as error:
+        raise place_motion.Refused(f"microwave door record {door_file} is invalid: {error}") from error
+    return door, open_grasp_pos, boxes, info
+
+
+def _shared_curobo_boxes(scene_boxes, door_boxes):
+    """Convert the existing scene boxes to door_common's box format and append its door model."""
+    return [
+        (
+            box["name"],
+            box["position"],
+            [float(dimension) / 2 for dimension in box["dims"]],
+            np.radians(float(box["rpy_deg"][2])),
+        )
+        for box in scene_boxes
+    ] + list(door_boxes)
 
 
 def _site_words(text, site):
@@ -357,6 +476,8 @@ class Capability(CapabilityEngine):
             Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        microwave_constants.configure(self.cfg["door_data_dir"])
+        self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -374,6 +495,18 @@ class Capability(CapabilityEngine):
         )
 
     def execute(self, action_id, params, ctx):
+        if self.cfg.get("ui_test_mode", False):
+            if action_id in UI_ACTIONS:
+                return self._ui_run(action_id, ctx)
+            if action_id != "place":
+                raise EngineError(
+                    "ui_test_only",
+                    f"{action_id} is disabled in ui_test_mode; only the no-motion place UI test is available.",
+                    recoverable=True,
+                )
+            message = "UI test only: place handler reached; no robot motion commanded and no placement performed."
+            ctx.progress("ui_test", 100.0, message, pausable=False)
+            return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
             return self._ui_run(action_id, ctx)
         if not self.cfg["record_bag"]:
@@ -420,7 +553,12 @@ class Capability(CapabilityEngine):
         site = params.get("site", "any" if action_id == "take_out" else "microwave")
         title = UI_TITLE[ui_id]
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
-        if not self.mock and not self.cfg["allow_execute"]:
+        test_place_route = self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
+        if self.cfg.get("ui_test_mode", False) and not test_place_route:
+            message = "UI test mode only supports the Place Tupperware in Microwave no-motion test."
+            ui.refuse(message)
+            raise EngineError("ui_test_only", message, recoverable=True)
+        if not self.mock and not self.cfg["allow_execute"] and not test_place_route:
             message = f"{title} is disabled: launch with allow_execute:=true for an attended run."
             ui.refuse(ui_text.disabled(title))
             raise EngineError("execution_disabled", message, recoverable=True)
@@ -433,7 +571,9 @@ class Capability(CapabilityEngine):
             run_ctx = _PhaseCtx(ctx)
             try:
                 result = ui.motion(
-                    UI_MOVING[ui_id],
+                    UI_TEST_MOVING
+                    if self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
+                    else UI_MOVING[ui_id],
                     lambda run_ctx=run_ctx: self.execute(action_id, dict(params), run_ctx),
                     stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase, site),
                 )
@@ -454,7 +594,8 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
                 raise
-            ui.done(UI_DONE[ui_id], mock=bool(result.get("mock")))
+            done_message = UI_TEST_DONE if result.get("ui_test_only") else UI_DONE[ui_id]
+            ui.done(done_message, mock=bool(result.get("mock")))
             return result
 
     def availability(self, instance_id, world_state):
@@ -463,10 +604,28 @@ class Capability(CapabilityEngine):
         (their params need setting: from the UI they would only dry-run)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
+    def _mock_outcome(self, action_id):
+        """mock_fail_repeat's own cycle (microwave's/fridge's convention): this action_id's next MOCK_FAILURE_CYCLE
+        entry, each one taken `mock_fail_repeat` attempts in a row before the next takes its turn; once every entry
+        has had its turn, None forever after (the mock succeeds unconditionally, as it did before this parameter
+        existed). 0 (or an empty cycle) means always None."""
+        repeat = int(self.cfg["mock_fail_repeat"])
+        cycle = MOCK_FAILURE_CYCLE.get(action_id, ())
+        if repeat <= 0 or not cycle:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        return cycle[index] if index < len(cycle) else None
+
     def _execute_behavior(self, action_id, params, ctx):
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
+            outcome = self._mock_outcome(action_id)
+            if outcome is not None:
+                error_code, message = outcome
+                raise EngineError(error_code, message, recoverable=True)
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
@@ -487,9 +646,25 @@ class Capability(CapabilityEngine):
         oven, loc, boxes, world, world_info, stamp = self._oven_world(ctx, log)
         checker = place_motion.Checker(model, boxes)
         try:
-            # 4-5. the first heading that passes every stage
-            ctx.progress("plan", 0.0)
-            cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
+            if c["use_door_model"]:
+                door, open_grasp_pos, door_boxes, door_info = _shared_door_model(door_common.DOOR_FILE, door_common)
+                world_info["door_open_deg"] = door_info["open_deg"]
+                world_info["door_boxes"] = [box[0] for box in door_boxes]
+                bodies, _ = door_common.add_door_model(model.scene, model.rb, door, open_grasp_pos)
+                checker.bodies.extend(bodies)
+                # 4-5. the first heading that passes every stage
+                ctx.progress("plan", 0.0)
+                with door_common.door_in_curobo(
+                    self.arm, _shared_curobo_boxes(boxes, door_boxes), "microwave place transit"
+                ) as door_world_loaded:
+                    if not door_world_loaded:
+                        raise place_motion.Refused("the shared microwave door model could not be loaded into cuRobo")
+                    cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
+            else:
+                world_info["door_model"] = "off"
+                log("door model OFF (use_door_model false): side shift and transit checked against the scene box only")
+                ctx.progress("plan", 0.0)
+                cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
             summary, record = place_motion.summarize(
                 model, q0, loc, oven, world, world_info, boxes, cand, plan, res, attempts, c
             )

@@ -57,6 +57,15 @@ params:
   home_joints: [0.067, -1.8971, -3.137, -2.2691, -0.211, -0.6831, 1.725]
   # The driver's impedance profile for `impedance` goals: default, soft, medium or stiff.
   impedance_gains: default
+  # the mock only (mock: true): every failure grab can really report, cycled through once each (in the order
+  # the real grab would meet them), this many attempts apiece, before the mock always succeeds -- so the UI's
+  # every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default). 0 turns the
+  # cycle off: the mock always succeeds, as it did before this parameter existed
+  mock_fail_repeat: 1
+  # the mock only (mock: true): how long each of its steps lasts, in seconds. 0.0 (the default): the whole
+  # run is over at once. A second or two and the UI's progress panel can actually be seen (and Stop tried
+  # on it) between steps, with no arm -- see box_opening's own mock_phase_s for the same idea
+  mock_phase_s: 0.0
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85

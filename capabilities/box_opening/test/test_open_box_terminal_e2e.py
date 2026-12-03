@@ -97,7 +97,10 @@ def graph():
 
     def start(phase_s):
         argv = [sys.executable, "-c", "from box_opening.node import main; main()", "--ros-args"]
-        for param in ("mock:=true", "use_orchestrator:=false", "line_up:=true", "mock_phase_s:=%s" % phase_s):
+        # (mock_fail_repeat off: these are the terminal's tests, not the mock's failure cycle, #76, whose first
+        # goals end on each real failure in turn)
+        params = ("mock:=true", "use_orchestrator:=false", "line_up:=true", "mock_phase_s:=%s" % phase_s)
+        for param in params + ("mock_fail_repeat:=0",):
             argv += ["-p", param]
         node = Proc(argv)
         procs.append(node)

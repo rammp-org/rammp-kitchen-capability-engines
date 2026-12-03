@@ -1447,7 +1447,11 @@ def test_the_mock_holds_every_topic_the_real_run_publishes_and_the_real_node_non
 def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
     handlers = list(LOGGER.handlers)
     cap = node.Capability(
-        parameter_overrides=[Parameter("mock", value=True), Parameter("use_orchestrator", value=False)]
+        parameter_overrides=[
+            Parameter("mock", value=True),
+            Parameter("use_orchestrator", value=False),
+            Parameter("mock_fail_repeat", value=0),  # this test is about the happy path, not mock_fail_repeat
+        ]
     )
     try:
         ctx = FakeCtx()
@@ -1455,8 +1459,18 @@ def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
         assert a.available
         cap.instance_id = "c1"
         out = cap.execute("open_box", {}, ctx)
-        assert [p for p, *_ in ctx.said] == [p for p, *_ in node.MOCK_PHASES["open_box"]]
+        # MOCK_RUN_SCRIPT's rows, through the SAME LEG_PHASES/Tracker a real run's rows go through (not a
+        # curated phase table of its own): every named phase appears, in the real run's own order
+        phases = [p for p, *_ in ctx.said]
+        order = ["locate", "look", "press", "grip", "carry", "release", "home"]
+        assert phases[0] == "locate" and phases[-1] == "home"
+        assert [p for p in order if p in phases] == order
+        pcts = [pct for _, pct, *_ in ctx.said]
+        assert pcts == sorted(pcts) and pcts[-1] == 1.0
         assert not any(pausable for *_, pausable in ctx.said)  # the real run cannot pause: neither can it
+        messages = [m for _, _, m, _ in ctx.said]
+        assert "pressing the button" in messages and messages[-1] == "going home"
+        assert not any(":" in m or "_" in m for m in messages)  # REVIEW_RULES U2
         # review round 2: a successful real run at the interface — its result, and its writes
         assert out["mock"] and out["executed"] and out["lid_off"] and out["lid_xyz"] == node.MOCK_LID_XYZ
         assert (out["presses"], out["grips"], out["world_state"]) == (1, 1, "opened")
@@ -1474,11 +1488,173 @@ def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
         LOGGER.handlers[:] = handlers
 
 
+def test_mock_fail_repeat_cycles_every_mock_failure_then_always_succeeds(ros):
+    """mock_fail_repeat (default 1): each of MOCK_OUTCOME_CYCLE's failures is raised once, in order -- the
+    SAME EngineError (error_code, recoverable) a real run with that exit code/console line (and that much
+    of MOCK_RUN_SCRIPT behind it) would report, through error_for() and execute()'s unchanged except
+    blocks -- then (every one having had its turn) the mock always succeeds."""
+    handlers = list(LOGGER.handlers)
+    cap = node.Capability(
+        parameter_overrides=[Parameter("mock", value=True), Parameter("use_orchestrator", value=False)]
+    )
+    try:
+        cap.instance_id = "c1"
+        for outcome in node.MOCK_OUTCOME_CYCLE:
+            ctx = FakeCtx()
+            if outcome.kind == "raise":
+                if outcome.code == "_bug":
+                    with pytest.raises(ValueError):
+                        cap.execute("open_box", {}, ctx)
+                else:
+                    with pytest.raises(EngineError) as e:
+                        cap.execute("open_box", {}, ctx)
+                    assert e.value.error_code == outcome.code and e.value.recoverable is outcome.recoverable
+                continue
+            # the expected (code, recoverable) comes from error_for() itself, read the same way _open_box()
+            # reads a real run's -- not a second hand-written table that could drift from it
+            track = node.Tracker("open_box")
+            for row in outcome.script():  # MOCK_RUN_SCRIPT's first `prefix`, and the outcome's own rows
+                track.add(row)
+            expected = node.error_for("open_box", outcome.exit_code, list(outcome.lines))
+            exp_code, exp_recoverable = expected.error_code, expected.recoverable
+            if track.held:  # the lid still in the fingers overrides recoverable, as a real run's does
+                exp_recoverable = False
+            with pytest.raises(EngineError) as e:
+                cap.execute("open_box", {}, ctx)
+            assert e.value.error_code == exp_code and e.value.recoverable is exp_recoverable
+            assert e.value.error_code == outcome.code  # (the entry's name is what error_for makes of it)
+            # a find on what no moving of the chair cures carries its own words (ui_text.SAYS), as a real one
+            assert getattr(e.value, "says", None) == (track.no_box if track.no_box in node.guide.NO_CURE else None)
+        # every failure has had its turn: the mock succeeds from here on, as it always did before
+        ctx = FakeCtx()
+        out = cap.execute("open_box", {}, ctx)
+        assert out["mock"] and out["executed"] and out["lid_off"]
+        out2 = cap.execute("open_box", {}, ctx)
+        assert out2["mock"] and out2["executed"]
+    finally:
+        cap.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
+def test_mock_fail_repeat_rehearses_box_openings_own_ends_through_the_real_path(ros, monkeypatch):
+    """The merge of 2026-12-03 (#76 into box opening's branch): the cycle also rehearses the ends this branch's
+    run and engine have that dev's had not, each through the same Tracker, error_for and final notice a real
+    run's end goes through: bad_config (first: the real gate is), the line-up's wrist turn held part way, a find
+    on what no moving of the chair cures (in its own words, ui_text.SAYS), the arm held out after a NO BOX, a
+    no_button as the real run says it (exit 2), and a put-back that leaves nothing in the fingers."""
+    from box_opening import guide
+
+    handlers = list(LOGGER.handlers)
+    cap = node.Capability(
+        parameter_overrides=[Parameter("mock", value=True), Parameter("use_orchestrator", value=False)]
+    )
+    monkeypatch.setattr(cap, "_ui_live", lambda: True)
+    try:
+        cap.instance_id = "c1"
+        ends = []
+        for outcome in node.MOCK_OUTCOME_CYCLE:
+            ctx = FakeCtx()
+            with pytest.raises((EngineError, ValueError)) as e:
+                cap.execute("open_box", {}, ctx)
+            ends.append((outcome, e.value, ctx))
+        codes = [getattr(error, "error_code", "_bug") for _o, error, _ctx in ends]
+        assert codes[:2] == ["bad_config", "not_allowed"] and codes[-1] == "_bug"
+        # every code a real open_box ends on, but those no run can be made to end on at once (bad_params: the
+        # request's; line_up_unavailable: a watch that dies; timeout: 90 s; failed: a run with no last word)
+        assert set(codes) >= {c for _p, c, _r in node.STOP_CODES} | {"bad_config", "not_allowed", "not_home"}
+        assert set(codes) >= {"arm_halted", "stopped", "not_lined_up"}
+        said = {getattr(error, "says", None) for _o, error, _ctx in ends}
+        assert said >= set(guide.NO_CURE)
+        for _o, error, ctx in ends:
+            if getattr(error, "says", None) in guide.NO_CURE:
+                (notice,) = _notices(ctx)
+                reason = ui_text.SAYS[error.says][0]
+                assert error.error_code == "not_found" and error.recoverable
+                assert notice["message"] == node.wrap(ui_text.failure("not_found", str(error), says=error.says))
+                assert notice["message"].startswith(node.wrap(reason)[:30])
+        holds = [str(error) for _o, error, _ctx in ends if getattr(error, "error_code", "") == "arm_holds"]
+        assert any("line-up's wrist turn" in h for h in holds) and any("did not get home" in h for h in holds)
+        (no_button,) = (error for _o, error, _ctx in ends if getattr(error, "error_code", "") == "no_button")
+        assert no_button.recoverable and "look pose" in str(no_button)
+        # the put-back: the lid was in the fingers and is back on the box, so the end is recoverable, the
+        # gripper said empty again, and its notice says nothing of a lid still held
+        ((_o, put_back, ctx),) = (end for end in ends if getattr(end[1], "error_code", "") == "lid_put_back")
+        assert put_back.recoverable and "still in the fingers" not in str(put_back)
+        assert ctx.world[-2:] == [{"gripper": {"holding": "c1:lid"}}, {"gripper": {"holding": None}}]
+        assert ui_text.HELD not in _notices(ctx)[-1]["message"]
+    finally:
+        cap.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
+def test_mock_fail_repeat_fires_each_failure_that_many_attempts_before_the_next(ros):
+    handlers = list(LOGGER.handlers)
+    cap = node.Capability(
+        parameter_overrides=[
+            Parameter("mock", value=True),
+            Parameter("use_orchestrator", value=False),
+            Parameter("mock_fail_repeat", value=2),
+        ]
+    )
+    try:
+        cap.instance_id = "c1"
+        first_code = node.MOCK_OUTCOME_CYCLE[0].code
+        second_code = node.MOCK_OUTCOME_CYCLE[1].code
+        codes = []
+        for _ in range(3):
+            with pytest.raises(EngineError) as e:
+                cap.execute("open_box", {}, FakeCtx())
+            codes.append(e.value.error_code)
+        assert codes == [first_code, first_code, second_code]
+    finally:
+        cap.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
+def test_mock_fail_repeat_is_counted_per_action_id(ros):
+    """A different action_id (a different goal/instance) starts its own count: one action's Retry taps
+    do not use up another's."""
+    handlers = list(LOGGER.handlers)
+    cap = node.Capability(
+        parameter_overrides=[Parameter("mock", value=True), Parameter("use_orchestrator", value=False)]
+    )
+    try:
+        cap.instance_id = "c1"
+        first_code = node.MOCK_OUTCOME_CYCLE[0].code
+        with pytest.raises(EngineError) as e1:
+            cap.execute("goal-a", {}, FakeCtx())
+        with pytest.raises(EngineError) as e2:
+            cap.execute("goal-b", {}, FakeCtx())
+        assert e1.value.error_code == first_code and e2.value.error_code == first_code
+    finally:
+        cap.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
+def test_mock_fail_repeat_off_is_the_old_always_succeeds_mock(ros):
+    handlers = list(LOGGER.handlers)
+    cap = node.Capability(
+        parameter_overrides=[
+            Parameter("mock", value=True),
+            Parameter("use_orchestrator", value=False),
+            Parameter("mock_fail_repeat", value=0),
+        ]
+    )
+    try:
+        cap.instance_id = "c1"
+        for _ in range(len(node.MOCK_OUTCOME_CYCLE) + 1):
+            out = cap.execute("open_box", {}, FakeCtx())
+            assert out["mock"] and out["executed"]
+    finally:
+        cap.destroy_node()
+        LOGGER.handlers[:] = handlers
+
+
 def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
     """mock_phase_s: each of the mock's phases lasts that long, its panel on the UI as the real run's, and
     Cancel on it ends it cancelled with nothing opened. 0 (the default): over at once, as it always was."""
     handlers = list(LOGGER.handlers)
-    overrides = {"mock": True, "use_orchestrator": False, "mock_phase_s": 0.3}
+    overrides = {"mock": True, "use_orchestrator": False, "mock_phase_s": 0.3, "mock_fail_repeat": 0}
     cap = node.Capability(parameter_overrides=[Parameter(k, value=v) for k, v in overrides.items()])
     try:
         monkeypatch.setattr(cap, "_ui_live", lambda: True)
@@ -1486,25 +1662,27 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
         ctx = FakeCtx()
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
-        phases = node.MOCK_PHASES["open_box"]
-        assert len(phases) * 0.3 <= time.monotonic() - t0 < len(phases) * 0.3 + 2.0
+        nrows = len(node.MOCK_RUN_SCRIPT)
+        assert nrows * 0.3 <= time.monotonic() - t0 < nrows * 0.3 + 3.0
         assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
         run = [p for p in ctx.panels if "progress" in p]  # the run's panels, then its Done notice
-        shown = [p["message"] for p in run]
-        assert [m for m in dict.fromkeys(shown) if m != "Starting"] == [d[:1].upper() + d[1:] for _, _, d in phases]
+        order = ["locate", "look", "press", "grip", "carry", "release", "home"]
+        phases_shown = [p["progress"]["phase"] for p in run]
+        assert [p for p in order if p in phases_shown] == order
         assert [p["progress"]["pct"] for p in run] == sorted(p["progress"]["pct"] for p in run)
         assert run[-1]["progress"]["pct"] == 100.0
         assert all([b["button_id"] for b in p["buttons"]] == ["cancel"] for p in run)
         assert ctx.panels[-1]["message"] == node.wrap("Mock: " + ui_text.DONE + " No arm motion.")
         assert [b["button_id"] for b in ctx.panels[-1]["buttons"]] == ["done"]
-        # Cancel pressed while it "presses": cancelled, nothing held, nothing opened
+        # Cancel pressed partway through: cancelled, nothing held, nothing opened
         ctx = FakeCtx()
         import threading
 
         threading.Timer(0.75, ctx.events.append, args=(CANCEL_PRESS,)).start()
         with pytest.raises(Cancelled):
             cap.execute("open_box", {}, ctx)
-        assert [p for p, *_ in ctx.said] == ["locate", "look", "press"]
+        phases = [p for p, *_ in ctx.said]
+        assert phases and phases[0] == "locate" and "home" not in phases  # cancelled before it ever finished
         assert ctx.objects == {} and ctx.world == []
         assert ctx.panels[-2]["message"] == node.wrap(node.PANEL_CANCELLED) and ctx.panels[-2]["buttons"] == []
         assert ctx.panels[-1]["title"] == "Opening the container: stopped"  # then the Stopped notice
@@ -1513,8 +1691,22 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
         LOGGER.handlers[:] = handlers
 
 
+MOCK_ORDER = ["locate", "look", "press", "grip", "carry", "release", "home"]
+
+
+def _walks_the_mock_run(phases):
+    """Whether `phases` (the progress's, in order) are the mock's whole run: MOCK_RUN_SCRIPT's rows through the
+    real run's Tracker (#76), from locate to home, every phase of it in the real run's order."""
+    return (
+        bool(phases)
+        and phases[0] == "locate"
+        and phases[-1] == "home"
+        and [p for p in MOCK_ORDER if p in phases] == MOCK_ORDER
+    )
+
+
 def _mock_lining_up(monkeypatch, ui=True, **params):
-    overrides = dict({"mock": True, "use_orchestrator": False, "line_up": True}, **params)
+    overrides = dict({"mock": True, "use_orchestrator": False, "line_up": True, "mock_fail_repeat": 0}, **params)
     cap = node.Capability(parameter_overrides=[Parameter(k, value=v) for k, v in overrides.items()])
     monkeypatch.setattr(cap, "_ui_live", lambda: ui)
     cap.instance_id = "c1"
@@ -1533,13 +1725,17 @@ def test_the_mock_lines_up_first_and_runs_only_on_open(ros, monkeypatch):
         threading.Timer(3.2, ctx.events.append, args=({"type": "button", "button_id": "open"},)).start()
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
-        assert 3.2 <= time.monotonic() - t0 < 3.2 + 7 * 0.2 + 2.0
+        nrows = len(node.MOCK_RUN_SCRIPT)
+        assert 3.2 <= time.monotonic() - t0 < 3.2 + (nrows + 1) * 0.2 + 2.0
         assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
         assert lining[-3:] == ["Hold still, checking", "Ready. Open the container?", "Opening the container"]
         phases = [p for p, *_ in ctx.said]
-        assert phases[len(lining) :] == [p for p, *_ in node.MOCK_PHASES["open_box"]]  # the run, after its Open
+        run_phases = phases[len(lining) :]  # the run, after its Open
+        order = ["locate", "look", "press", "grip", "carry", "release", "home"]
+        assert run_phases[0] == "locate" and run_phases[-1] == "home"
+        assert [p for p in order if p in run_phases] == order
         assert all(pct == 0.0 and not pausable for p, pct, _m, pausable in ctx.said if p == "line_up")
         asked = [p for p in ctx.panels if p["message"] == "Ready. Open the container?"]
         assert asked and [b["button_id"] for b in asked[0]["buttons"]] == ["open", "cancel"]
@@ -1634,14 +1830,14 @@ def test_with_no_ui_the_mock_lines_up_on_the_console_and_runs_only_on_a_y(ros, m
         threading.Timer(3.2, cap._answers.put, args=("y",)).start()
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
-        assert 3.2 <= time.monotonic() - t0 < 3.2 + 7 * 0.2 + 2.0
+        assert 3.2 <= time.monotonic() - t0 < 3.2 + (len(node.MOCK_RUN_SCRIPT) + 1) * 0.2 + 2.0  # (its rows: #76)
         assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
         assert ctx.panels == []  # no UI: nothing was sent to one
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
         assert lining[-3:] == ["Hold still, checking", "Ready. Open the container?", "Opening the container"]
         phases = [p for p, *_ in ctx.said]
-        assert phases[len(lining) :] == [p for p, *_ in node.MOCK_PHASES["open_box"]]  # the run, after its y
+        assert _walks_the_mock_run(phases[len(lining) :])  # the run, after its y
         view = capsys.readouterr().out.splitlines()
         assert view[0].startswith("BOX OPENING   ") and view[1].startswith("   line up   ...   lining the chair up")
         said = [ln[19:] for ln in view if ln.startswith("             say   ")]
@@ -1692,7 +1888,7 @@ def test_with_no_ui_an_n_is_cancel_and_nobody_answering_ends_it_recoverable_and_
         cap.set_parameters([Parameter("line_up", value=False)])
         ctx = FakeCtx()
         out = cap.execute("open_box", {}, ctx)
-        assert out["lid_off"] and [p for p, *_ in ctx.said] == [p for p, *_ in node.MOCK_PHASES["open_box"]]
+        assert out["lid_off"] and _walks_the_mock_run([p for p, *_ in ctx.said])
         assert ctx.panels == [] and capsys.readouterr().out == ""
     finally:
         cap.destroy_node()

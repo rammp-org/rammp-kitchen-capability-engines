@@ -167,9 +167,17 @@ PARAMS = {
     # A deployment's own: on flatbot the proof plans presses to about 0.90 m, and the arm has opened boxes
     # at 0.63 and 0.68 m (2026-11-12)
     "line_up_far_m": 0.0,
-    # the mock only: how long each of its phases lasts (s). 0, the default, and its run is over at once, as it
-    # always was; a second or two and the UI can be rehearsed on it (the panel, its bar, Stop) with no arm
+    # the mock only: how long each of its phases lasts (s), and each of its run's rows (MOCK_RUN_SCRIPT). 0, the
+    # default, and its run is over in about a second (a row each POLL_S: #76); a second or two and the UI can be
+    # rehearsed on it (the panel, its bar, Stop) with no arm
     "mock_phase_s": 0.0,
+    # the mock only: every failure this node can really report (MOCK_OUTCOME_CYCLE), each raised for this
+    # many consecutive mock attempts before the next one takes its turn -- so the UI's every wait/fail/retry
+    # state can be rehearsed with no arm, with no params to set. 1 (the default): each shows once, in order,
+    # then (every one having had its turn) the mock always succeeds from there. 0 turns the cycle off: the
+    # mock always succeeds, as it did before this parameter existed. Counted per action_id, kept across
+    # separate goals (a Retry tap is a new goal): only a node restart starts the count over
+    "mock_fail_repeat": 1,
 }
 NOT_ALLOWED = "allow_execute is off: open_box moves the arm only on a node set for an attended run"
 # what `air_control` may be. The run reads anything but "position" as impedance (tasks/reach_press), so a
@@ -532,6 +540,151 @@ MOCK_APPROACH_PHASES = 6  # the mock's line-up: its box comes into reach over th
 # where the mock says it set the lid down (arm_mount, m): a stand-in, the mock sees nothing.
 # flatbot's 2026-10-30 13:28 run set it down here, beside the box
 MOCK_LID_XYZ = [0.597, -0.071, 0.209]
+# The mock runs through the SAME code the real run does (_execute's line-up, Panel, _follow(), _sync_world(),
+# error_for()) behind a MockRun/MockRunLog standing in for Run/RunLog (Run's own interface, the only seam), the
+# same "one shared method, a swapped source" pattern _line_up() uses for BoxSource vs. line_up.MockApproach (#76):
+# a hand-coded copy of the real run's phases and errors (the _mock() and MOCK_FAILURE_CYCLE #76 left unused, gone
+# in the merge of 2026-12-03) drifts from LEG_PHASES/error_for() whenever those change. MOCK_PHASES above names
+# the actions and their first phase, nothing more.
+
+# the mock's canned run log, in the real run's own row shapes (leg/kind/ok, exactly RunLog.rows() would
+# read from a real run's run-*.jsonl): every row LEG_PHASES/Tracker.add() would see on a full, successful
+# run, so the mock's progress/phases/percentages and its held/released/opened world-state come from the
+# identical Tracker this capability runs on a real run, not a separate mock-only phase table.
+MOCK_RUN_SCRIPT = (
+    {"leg": "scene_fix", "kind": "note", "origin_xyz": MOCK_LID_XYZ},
+    {"leg": "reach:look", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "press:close", "kind": "gripper", "ok": True, "outcome": "arrived"},
+    {"leg": "reach:slide-in", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "depth:press", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "grip:open", "kind": "gripper", "ok": True, "outcome": "arrived"},
+    {"leg": "lid_spot", "kind": "note", "xyz": MOCK_LID_XYZ},
+    {"leg": "grip:close", "kind": "gripper", "ok": True, "outcome": "arrived"},
+    {"leg": "lid:carry", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "place:touch", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "reach_grip_result", "kind": "note", "ok": True, "detail": "mock"},
+    {"leg": "reach_setdown", "kind": "note"},
+    {"leg": "place:retreat", "kind": "motion", "ok": True, "outcome": "arrived"},
+    {"leg": "place:open", "kind": "gripper", "ok": True, "outcome": "arrived"},
+    {"leg": "home", "kind": "motion", "ok": True, "outcome": "arrived"},
+)
+
+
+class MockOutcome:
+    """One MOCK_OUTCOME_CYCLE entry: `kind` "raise" (bad_config, not_allowed, _bug -- none is a run's own failure,
+    so none goes through Run/error_for(): the first two are refused before a run would start, as the real gates
+    refuse them; _bug is a bare exception, which error_for() never produces) or "run" (every other failure: ends
+    MOCK_RUN_SCRIPT after `prefix` of its rows, then the `rows` of its own a real run would write at that point,
+    with `exit_code` and `lines`, read by the same Tracker and error_for() a real run's rows, exit code and
+    console lines are)."""
+
+    def __init__(self, code, kind, recoverable=None, message=None, prefix=None, exit_code=None, lines=(), rows=()):
+        self.code = code
+        self.kind = kind
+        self.recoverable = recoverable
+        self.message = message
+        self.prefix = prefix
+        self.exit_code = exit_code
+        self.lines = lines
+        self.rows = tuple(rows)
+
+    def script(self):
+        """The run's rows: MOCK_RUN_SCRIPT's first `prefix`, then its own."""
+        return tuple(MOCK_RUN_SCRIPT[: self.prefix or 0]) + self.rows
+
+
+def _refused(what, why):
+    """The row a real run writes as its find ends on NO BOX (press_demo: reach_refused, its `what` the kind of
+    find that no moving of the chair cures: guide.K_*), for a mock outcome."""
+    return {"leg": "reach_refused", "kind": "note", "why": why, "what": what}
+
+
+# every failure mock_fail_repeat cycles through, in the order the real run would meet them. For "run" entries
+# the error_code/recoverable the UI's notice gets come from error_for() itself (code+lines below), exactly as
+# a real run's do; only the "raise" entries (bad_config, not_allowed, _bug) name them directly, since none is a
+# run's own outcome. prefix: how many of MOCK_RUN_SCRIPT's rows run first (so the failure's progress/world-state,
+# held/released/opened, are whatever a real run that far along would have shown), and `rows` what the real run
+# writes at that point of its own. The entries marked (box opening's) are the merge of 2026-12-03's: ends this
+# branch's run and engine have that dev's had not (bad_config; exit 2's no_button and arm_holds; the line-up's
+# wrist turn held part way; a find on what no moving of the chair cures, said in its own words: ui_text.SAYS),
+# and the real put-back's own row, without which a put-back read as a lid still in the fingers
+MOCK_NO_BOX = "[press_demo] NO BOX — the scene camera: no container (mock) — returning home"
+MOCK_OUTCOME_CYCLE = (
+    # (box opening's) _air_control/_camera_check: a setting it cannot have, refused before anything runs
+    MockOutcome(
+        "bad_config",
+        "raise",
+        recoverable=False,
+        message='mock: air_control is not "impedance" or "position"' + NOTHING_RAN,
+    ),
+    MockOutcome("not_allowed", "raise", recoverable=False, message=NOT_ALLOWED + ": nothing ran (mock)"),
+    MockOutcome(
+        "not_lined_up",
+        "run",
+        prefix=0,
+        exit_code=EXIT_NOT_LINED_UP,
+        lines=("STOP: not lined up before the run would have started",),
+    ),
+    # (box opening's) the line-up's own wrist turn stopped part way, out or back: the arm holds
+    MockOutcome(
+        "arm_holds",
+        "run",
+        prefix=0,
+        exit_code=EXIT_LINE_UP_HOLDS,
+        lines=(
+            "[press_demo] STOP: the line-up's wrist turn: stopped part way (mock) — the arm holds; nothing was pressed",
+        ),
+    ),
+    MockOutcome("not_ready", "run", prefix=0, exit_code=1, lines=("not starting: the robot wasn't ready",)),
+    MockOutcome("not_found", "run", prefix=0, exit_code=2, lines=("NO BOX: the container wasn't found",)),
+    # (box opening's) a find on what no moving of the chair cures: the run's row says which (guide.K_*), and the
+    # notice says that in its own words (Tracker.no_box, saying, ui_text.SAYS)
+    *(
+        MockOutcome(
+            "not_found", "run", prefix=0, exit_code=2, lines=(MOCK_NO_BOX,), rows=(_refused(what, MOCK_NO_BOX),)
+        )
+        for what in (guide.K_NOT_CHOSEN, guide.K_SEVERAL, guide.K_FAULT)
+    ),
+    # (box opening's) the arm sent home from a NO BOX, and the way home stopped short of it: it holds out there
+    MockOutcome(
+        "arm_holds",
+        "run",
+        prefix=0,
+        exit_code=2,
+        lines=(MOCK_NO_BOX, "[press_demo] STOP: the way home did not get home (mock) — the arm holds"),
+    ),
+    # (box opening's) as the real run says it since 2026-11-19: exit 2, its words from the look pose
+    MockOutcome(
+        "no_button",
+        "run",
+        prefix=2,
+        exit_code=2,
+        lines=("[press_demo] STOP: no button from the look pose (mock) — nothing was pressed",),
+    ),
+    MockOutcome("not_home", "run", prefix=0, exit_code=3, lines=("STOP: the arm did not get home before the press",)),
+    MockOutcome(
+        "contact_early", "run", prefix=2, exit_code=1, lines=("STOP: something else is in the way of the press",)
+    ),
+    MockOutcome("contact_late", "run", prefix=3, exit_code=1, lines=("STOP: the box is not where it was seen",)),
+    MockOutcome("watch_failed", "run", prefix=4, exit_code=1, lines=("STOP: contact watch failed",)),
+    MockOutcome("box_moved", "run", prefix=4, exit_code=1, lines=("STOP: the press MOVED the box",)),
+    MockOutcome("no_press", "run", prefix=4, exit_code=1, lines=("STOP: nothing was pressed",)),
+    MockOutcome("not_popped", "run", prefix=4, exit_code=1, lines=("STOP: pressed, but the knob is not up",)),
+    MockOutcome("arm_holds", "run", prefix=5, exit_code=1, lines=("STOP: the arm holds where it stopped",)),
+    MockOutcome("lid_dropped", "run", prefix=11, exit_code=1, lines=("STOP: the lid slipped out of the fingers",)),
+    MockOutcome(
+        "lid_put_back",
+        "run",
+        prefix=11,
+        exit_code=1,
+        lines=("STOP: the lid is back on the box",),
+        # (box opening's) the real put-back writes its row as the lid is back on the box (Tracker: no longer held)
+        rows=({"leg": "lid_put_back", "kind": "note", "ok": True},),
+    ),
+    MockOutcome("arm_halted", "run", prefix=5, exit_code=EXIT_HALTED, lines=()),
+    MockOutcome("stopped", "run", prefix=8, exit_code=-signal.SIGTERM, lines=("mid-grip: contact lost",)),
+    MockOutcome("_bug", "raise", message="a bug during open_box (ValueError)"),
+)
 VIDEO_LINE = re.compile(r"\] VIDEO: .*: (\S+)$")
 # ... and the process its MP4 is written by once the run has ended (camera_video.write_apart): the run hands
 # it the pictures and ends, its result not held back by the writing (2026-11-30 17:56: 5.9 s, then a Cancel)
@@ -770,6 +923,108 @@ class RunLog:
         return out
 
 
+class MockProc:
+    """`Run.proc`'s interface for a MockRun: no child process, so `.poll()` delivers one of its rows'
+    worth of "elapsed time" per call -- the same one-row-per-loop-iteration pace `_follow()` drains a
+    real run's log file at -- returning None until every row has had its iteration, then the outcome's
+    exit code. `.send_signal()`/`.kill()` end it at once (killed by that signal): `_follow()`'s cancel
+    and escalation paths call them unconditionally and must never block or raise. `phase_s` (mock_phase_s):
+    each row (and the exit itself) is held back until that long has passed since the last one, so the
+    panel shows each phase that long; 0 (the default) and a row is delivered on every call, over at once,
+    as the mock always was."""
+
+    def __init__(self, nrows, exit_code, phase_s=0.0):
+        self._nrows = nrows
+        self._exit_code = exit_code
+        self._phase_s = phase_s
+        self._last = time.monotonic()
+        self.ticks = 0
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        now = time.monotonic()
+        if self._phase_s > 0.0 and now - self._last < self._phase_s:
+            return None
+        self._last = now
+        if self.ticks < self._nrows:
+            self.ticks += 1
+            return None
+        self.returncode = self._exit_code
+        return self.returncode
+
+    def send_signal(self, _sig):
+        if self.returncode is None:
+            self.returncode = -signal.SIGINT
+
+    def kill(self):
+        if self.returncode is None or self.returncode >= 0:
+            self.returncode = -signal.SIGKILL
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class MockRun:
+    """Run's interface for the mock: MOCK_RUN_SCRIPT's rows (or a failing prefix of them), a MockProc
+    standing in for the child process, and `lines` seeded with the console line(s) a real run like
+    this would have said last -- so error_for() reads the mock's outcome exactly as a real run's."""
+
+    def __init__(self, rows, exit_code, lines, phase_s=0.0):
+        self.lines = deque(lines, maxlen=TAIL_LINES)
+        self.video = None
+        self.started = time.monotonic()
+        self.timed_out = False
+        self.proc = MockProc(len(rows), exit_code, phase_s=phase_s)
+
+    def take_guide(self):
+        """Run's: the mock's run never asks to be guided (its line-up, where it has one, comes first)."""
+        return None
+
+    def messages(self):
+        """Run's: nothing for a line-up."""
+        return []
+
+    def send(self, msg):
+        """Run's: a line on its stdin; the mock's run reads none."""
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def interrupt(self):
+        self.proc.send_signal(signal.SIGINT)
+
+    def stop(self, wait_s, interrupt=True):
+        if interrupt:
+            self.interrupt()
+        if self.proc.returncode is None:
+            self.proc.kill()  # (its Ctrl+C was sent already) nothing to wait for: the mock's run ends at once
+        self.proc.wait(wait_s)
+
+    def finish(self):
+        return self.proc.returncode
+
+
+class MockRunLog:
+    """RunLog's interface for a MockRun: its rows, delivered one per `proc` tick (MockProc) instead of
+    read from a run-*.jsonl file. `.path` stays None, as the real log before a run's file exists: the
+    mock's `run_log` result is None, as it always was, and Tracker.up()'s "looking for the container"
+    is never said (the mock's own first row, scene_fix, carries that progress instead)."""
+
+    def __init__(self, proc, rows):
+        self.path = None
+        self._proc = proc
+        self._rows = rows
+        self._sent = 0
+
+    def rows(self):
+        n = min(self._proc.ticks, len(self._rows))
+        out = self._rows[self._sent : n]
+        self._sent = n
+        return out
+
+
 class WorldWriter:
     """A run's world-state writes, made in order on a thread of their own (REVIEW_RULES R4): an
     orchestrator call waits up to 10 s for its service and 10 s for the answer, and the poll loop
@@ -892,7 +1147,9 @@ class Panel:
         due = self._tried_at is None or now - self._tried_at >= PANEL_REFRESH_S
         if due or (self._sent is not None and panel != self._sent):
             self._tried_at = now
-            self._sent = panel if self._live() and self._ctx.update_user_panel(panel_json=panel) else None
+            live = self._live()
+            ok = live and self._ctx.update_user_panel(panel_json=panel)
+            self._sent = panel if ok else None
         return pressed
 
 
@@ -1225,6 +1482,7 @@ class Capability(CapabilityEngine):
         self._ui_stopped = False
         self._ui_held = False  # this execution's run ended with the lid in the fingers (for its notice)
         self._ui_killed = False  # ... and was killed, not ended by its Ctrl+C: its notice says no arm state
+        self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         self._mock_pubs = self._mock_interface() if self.mock else []
         use_node_logger(self)
         self.context.on_shutdown(self._on_shutdown)
@@ -2101,7 +2359,17 @@ class Capability(CapabilityEngine):
         )
         self._air_control()  # a value it cannot be: refused here, before anything runs
         self._camera_check()  # ... and this one
-        if not self.mock and not self._allowed():  # the mock moves nothing: it is always allowed
+        outcome = None  # the mock's: what this attempt rehearses (mock_fail_repeat), None where it succeeds
+        if self.mock:
+            # the mock moves nothing: always allowed (availability). mock_fail_repeat's "raise" entries are no
+            # run's outcome (error_for() never produces them): raised here, where the real gates above and
+            # below raise theirs, before anything is started
+            outcome = self._mock_outcome(action_id)
+            if outcome is not None and outcome.kind == "raise":
+                if outcome.code == "_bug":
+                    raise ValueError(outcome.message)
+                raise EngineError(outcome.code, outcome.message, recoverable=outcome.recoverable)
+        elif not self._allowed():
             raise EngineError("not_allowed", NOT_ALLOWED + ": nothing ran", recoverable=False)
         if not self.mock:
             # a rest pose file that cannot be read: refused here too (not_ready), nothing started; and said, so
@@ -2126,22 +2394,29 @@ class Capability(CapabilityEngine):
             instance_id=instance_id,
         )
         self._hear_answers()  # the person's y or n, from here to the action's end
-        if self.mock:
-            return self._mock(action_id, ctx, lines_up, ask)
-        ctx.checkpoint()  # cancelled before it started: nothing runs
-        env = self._env()  # this goal's params, read once (REVIEW_RULES: none is a start-up copy)
-        runs = state_dir(env) / "runs"
-        log = RunLog(runs, RunLog.existing(runs))
+        ctx.checkpoint()  # cancelled before it started: nothing runs (mock or real)
+        # The mock (#76) goes the real run's way from here: the same line-up, panel, world-state writes,
+        # _follow, Tracker and error_for, its run a MockRun and its log a MockRunLog (_mock_run) where the real
+        # one starts press_demo. Only what it has none of is left out: a rest pose, a run's env and console
+        # file, a wrist that looks while lining up (its line-up is line_up.MockApproach's), and a flight view of
+        # its run (ask.find: no find follows its yes)
+        env = runs = log = None
+        phase_s = max(0.0, float(self._param("mock_phase_s")))  # (the mock's pace)
+        if not self.mock:
+            env = self._env()  # this goal's params, read once (REVIEW_RULES: none is a start-up copy)
+            runs = state_dir(env) / "runs"
+            log = RunLog(runs, RunLog.existing(runs))
+        ask.find = not self.mock
         track = Tracker(action_id, instance_id)
         # the flight view (flight_view): the run's lines read as they are logged, one short line a step
         # on this node's stdout. It only reads, and nothing it meets stops the run or its reader. A line-up's
         # lines are the engine's own on it (Asking.view)
         view = ask.view = FlightView()
-        view.log = self._lines_to_file(runs)
+        view.log = None if self.mock else self._lines_to_file(runs)  # (the mock has no console of its run)
         lined_up_s, run_, went_at = 0.0, None, None
         if lines_up:
             view.start(action_id, instance_id, find=False)  # the find comes after the line-up's yes
-        if lines_up and self._param("wrist_first"):
+        if lines_up and self._param("wrist_first") and not self.mock:
             # the wrist looks while the user lines up (owner 2026-11-16: "keep the wrist look"): the run's own
             # process is the line-up's eyes, started now and held at its line-up until the yes, so that one
             # process alone ever commands the arm. Its budget runs from here, the line-up inside it (for a
@@ -2149,15 +2424,19 @@ class Capability(CapabilityEngine):
             run_ = self._lined_up_run(ctx, env, action_id, instance_id, ask)
             went_at = time.monotonic()
         elif lines_up:
-            # nothing moves, and nothing runs but on the line-up's yes
+            # nothing moves, and nothing runs but on the line-up's yes. The mock's box comes into reach over a few
+            # of its phases (line_up.MockApproach)
+            def source():
+                if self.mock:
+                    return line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m())
+                return self._box_source(env, instance_id, refused=[list(p) for p in ask.refused])
+
             try:
-                lined_up_s = self._line_up(
-                    ctx, lambda: self._box_source(env, instance_id, refused=[list(p) for p in ask.refused]), ask
-                )
+                lined_up_s = self._line_up(ctx, source, ask)
                 if self._cancelled_before_go(ctx):
                     raise Cancelled()  # nothing ran
             except BaseException as e:
-                view.arm = "at rest (nothing moved)"
+                view.arm = "the mock moves nothing" if self.mock else "at rest (nothing moved)"
                 view.finish(None, cancelled=isinstance(e, Cancelled), timed_out=False, held=False)
                 raise
         first = MOCK_PHASES[action_id][0][0]  # the first phase's name
@@ -2180,15 +2459,19 @@ class Capability(CapabilityEngine):
                 self.get_logger().error("the run was stopped (Ctrl+C): the engine failed before it could follow it")
             raise
         if run_ is None:
-            if not lines_up:
-                view.start(action_id, track.instance_id)
-            # --guide: where it finds no press from where the chair stands it asks to be guided and waits on
-            # its stdin, as a run that lines up first does (_follow)
-            # (told the time it has, as it is counted below: what a line-up before it left of the budget)
-            run_env = budget_env(env, RUN_BUDGET_S - lined_up_s if timed else RUN_BUDGET_S, timed)
-            run_ = Run(
-                self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
-            )
+            if self.mock:
+                # MOCK_RUN_SCRIPT's rows, or the failing part of them that this attempt rehearses (_mock_run)
+                run_, log = self._mock_run(outcome, phase_s=phase_s)
+            else:
+                if not lines_up:
+                    view.start(action_id, track.instance_id)
+                # --guide: where it finds no press from where the chair stands it asks to be guided and waits on
+                # its stdin, as a run that lines up first does (_follow)
+                # (told the time it has, as it is counted below: what a line-up before it left of the budget)
+                run_env = budget_env(env, RUN_BUDGET_S - lined_up_s if timed else RUN_BUDGET_S, timed)
+                run_ = Run(
+                    self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
+                )
         self._run = run_
         # The run's own time. Under the orchestrator's 120 s: RUN_BUDGET_S from the goal's start, the line-up
         # inside it. A goal sent by hand has no such bound, and the time its person took is none of the run's:
@@ -2211,9 +2494,10 @@ class Capability(CapabilityEngine):
             self._progress(log, track, ctx, panel)  # the last rows, written as it ended
             if not (ctx.cancelled() or panel.pressed):
                 self._sync_world(track, ctx, world)  # the last rows' word: a release, a put-back
-            view.finish(
-                code, cancelled=ctx.cancelled() or panel.pressed, timed_out=run_.timed_out, held=bool(track.held)
-            )
+            if not self.mock:  # the mock has no flight view to close either (it never opened one)
+                view.finish(
+                    code, cancelled=ctx.cancelled() or panel.pressed, timed_out=run_.timed_out, held=bool(track.held)
+                )
             self._ui_held = bool(track.held)  # for its notice (execute)
             self._ui_killed = run_.proc.returncode == -signal.SIGKILL
             if code is None:
@@ -2233,6 +2517,8 @@ class Capability(CapabilityEngine):
             "video": run_.video,
             "run_log": str(log.path) if log.path else None,
         }
+        if self.mock:
+            result["mock"] = True
         error = None
         if run_.timed_out:
             error = EngineError(
@@ -2458,73 +2744,36 @@ class Capability(CapabilityEngine):
                 env[var] = str(self._param(name))
         return env
 
-    def _mock(self, action_id, ctx, lines_up=False, ask=None):
-        """A successful real run at the interface, nothing moved (review round 2): its phases in
-        its words (each `mock_phase_s` long), the gripper's `holding` from the grip to the release and
-        the container `opened` at the release, written as the real run writes them, its panel on the UI
-        and its result. Like the real run it cannot pause; a cancel ends it. `lines_up`: execute()'s
-        decision for this goal (_lines_up), as the real run takes it; `ask`: where its line-up is said and
-        asked (Asking): with no UI on this node's console and ~/answer, as the real run's is, so that the
-        console's side and the terminal program can be rehearsed on the mock too."""
-        track = Tracker(action_id, self.instance_id)
-        phase_s = max(0.0, float(self._param("mock_phase_s")))
-        t0 = time.monotonic()
-        ask = Asking(self._ui_live(), self._timed(self._ui_live()), t0) if ask is None else ask
-        if lines_up:
-            # the real run's line-up, of a box that comes into reach over a few of the mock's phases. Its lines
-            # are the flight view's (the mock's run itself has none)
-            ask.view, ask.find = FlightView(), False
-            ask.view.start(action_id, track.instance_id, find=False)
-            try:
-                self._line_up(
-                    ctx, lambda: line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m()), ask
-                )
-            except BaseException as e:
-                ask.view.arm = "the mock moves nothing"
-                ask.view.finish(None, cancelled=isinstance(e, Cancelled), timed_out=False, held=False)
-                raise
-        world = WorldWriter(self.get_logger())
-        panel = Panel(ctx, self._ui_live)  # the real run's, Stop included
+    def _mock_outcome(self, action_id):
+        """The outcome (if any) this mock attempt at `action_id` simulates: None (it succeeds), or one of
+        MOCK_OUTCOME_CYCLE's entries. mock_fail_repeat attempts show each entry before the next one takes
+        its turn, in order; every entry having had its turn, every further attempt succeeds. The count is
+        kept per action_id (not globally): a Retry tap starts a new goal/action_id, so this is what makes
+        the SAME retried action show its next failure (or, finally, succeed) rather than repeating the
+        first one forever. 0 (or less) turns the whole cycle off."""
+        repeat = int(self._param("mock_fail_repeat"))
+        if repeat <= 0:
+            return None
+        attempt = self._mock_attempts.get(action_id, 0)
+        self._mock_attempts[action_id] = attempt + 1
+        index = attempt // repeat
+        outcome = MOCK_OUTCOME_CYCLE[index] if index < len(MOCK_OUTCOME_CYCLE) else None
+        return outcome
 
-        def cancel_point():
-            """A cancel (the orchestrator's, the panel's Stop, or the person's n) ends the mock here, as
-            the real run."""
-            if panel.tick():
-                self._cancel_from_ui()
-            self._said_no(panel)
-            if ctx.cancelled() or panel.pressed:
-                world.wait(WORLD_WAIT_S)
-                raise Cancelled()
-
-        for phase, pct, doing in MOCK_PHASES[action_id]:
-            cancel_point()
-            ctx.progress(phase, pct, doing, pausable=False)
-            panel.say(phase, pct, doing)
-            if phase == "grip":
-                track.held = True
-            elif phase == "release":
-                track.held, track.set_down, track.released = False, True, True
-                track.lid_spot = list(MOCK_LID_XYZ)
-            self._sync_world(track, ctx, world)
-            until = time.monotonic() + phase_s  # the phase's length, a cancel read all through it
-            while time.monotonic() < until:
-                cancel_point()
-                time.sleep(POLL_S)
-        world.wait(WORLD_WAIT_S)
-        result = {
-            "executed": True,
-            "mock": True,
-            "lid_off": True,
-            "lid_xyz": track.lid_spot,
-            "presses": 1,
-            "grips": 1,
-            "duration_s": round(time.monotonic() - t0, 1),
-            "video": None,
-            "run_log": None,
-        }
-        if track.instance_id:
-            result["world_state"] = "opened" if track.opened else "not updated"
-        return result
+    @staticmethod
+    def _mock_run(outcome, phase_s=0.0):
+        """The mock's Run/RunLog (MockRun/MockRunLog): MOCK_RUN_SCRIPT in full where `outcome` is None (it
+        succeeds, exit code 0, as a real run's happy path ends), or cut to `outcome.prefix` of its rows (and the
+        outcome's own: MockOutcome.script) and ended with `outcome.exit_code`/`outcome.lines` -- read by
+        _follow()/error_for() exactly as a real run's rows/exit code/console lines are, so the UI's notice for a
+        rehearsed failure is the one the real failure gets too. `phase_s` (mock_phase_s) paces each row/the final
+        exit the same length apart the mock's line-up already rehearses its own phases at."""
+        if outcome is None:
+            rows, exit_code, lines = MOCK_RUN_SCRIPT, 0, ()
+        else:
+            rows, exit_code, lines = outcome.script(), outcome.exit_code, outcome.lines
+        run_ = MockRun(rows, exit_code, lines, phase_s=phase_s)
+        return run_, MockRunLog(run_.proc, rows)
 
     def _on_shutdown(self):
         """SIGTERM (docker stop) or Ctrl+C: a run under way stops its own way first."""

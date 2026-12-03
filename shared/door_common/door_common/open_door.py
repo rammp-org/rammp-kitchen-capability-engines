@@ -69,6 +69,33 @@ PLAUSIBLE_Z = (
 )  # was 0.15 (rchi-cpu-5); Jetson+sheppy 10-07: handle z 0.142, microwave ~4 cm above the arm base
 MAX_FACE_YAW_DEG = 70.0  # beyond this the plane fit is more likely wrong than the door
 
+# mock (mock: true) only: a stand-in for detect_handle's real wrist-camera + depth read (neither is mock-aware of
+# its own, as arm.* is). Plausible for a front-loading door -- within PLAUSIBLE_X/Y/Z and HINGE_RADIUS_RANGE -- so
+# plan_open's sim gates (reach, IK, the swing arc) still run for real on the real URDF (make_sim() -- with
+# mock_urdf set, per capability's launch file). Tune per rig if they don't reach here; geometry past this point
+# (plan_open, grasp, swing) runs completely unchanged, same as a real detection would
+MOCK_HANDLE = np.array([0.45, 0.0, 0.4])  # handle position, arm frame (m)
+MOCK_HANDLE_QUAT = np.array([0.0, 0.0, 0.0, 1.0])  # handle orientation (grasp_pose reads it; identity: level)
+MOCK_NORMAL = np.array([-1.0, 0.0, 0.0])  # door normal, pointing back out at the arm
+MOCK_DOOR_Z = np.array([0.20, 0.60])  # door's vertical extent (door_z): 40 cm tall, the handle inside it
+MOCK_DOOR_MID = np.array([0.45, 0.0])  # door face's (x, y) middle
+MOCK_HINGE = np.array([0.45, 0.4, 0.4])  # hinge position: 40 cm to the handle's side (within HINGE_RADIUS_RANGE)
+# 11-25: moved near the view pose's hand height (z~0.60) and closer to the arm's reach (x=0.45, not 0.55) so the
+# view->line-up free move (door_common.common.FREE_MOVE_MAX_JOINT_DEG) doesn't need a big single-joint swing --
+# the old [0.55, 0.05, 0.25]/[0.55, 0.45, 0.25] passed the swing search but every candidate's line-up needed 70-184
+# deg of reconfiguration from VIEW_JOINTS_DEG, refusing before any motion
+
+# mock (mock: true) only: force what follows the swing-feasibility search (the candidate's reconfiguration check AND
+# whatever the capability chains after it, e.g. microwave's push-open plannability) to pass or fail, instead of
+# asking cuRobo for real against a test URDF that wasn't built to agree with it. Both outcomes still land on the
+# same UI panel (door_common.open_door's "-- refusing before any motion" message, or the capability's success
+# panel) regardless of which of those checks would have been the one to say no for real -- so one pass/fail knob
+# here is enough to exercise the UI both ways; it doesn't need the real geometry to satisfy every check.
+# None (default): not forced -- the checks run for real, same as without this. A real candidate (swing-feasible,
+# from the search above) is still required either way: this only skips what runs *after* that candidate is found.
+MOCK_AFTER_SWING = None  # True / False / None
+
+
 # --- grasp ---
 # the capability's corrections from the detected handle to the grasp (grasp_pose); no defaults, see `configure`
 GRIP_EXT = None  # along the approach axis (negative = past the detected handle)
@@ -348,8 +375,20 @@ def _looks_agree(a, b):
     return NORMAL_AGREE_DEG is None or _normal_angle_deg(a[2], b[2]) <= NORMAL_AGREE_DEG
 
 
-def detect_handle():
-    """Two agreeing looks. Returns (handle position, handle orientation, door normal, door_z, door_mid, hinge)."""
+def detect_handle(mock=False):
+    """Two agreeing looks. Returns (handle position, handle orientation, door normal, door_z, door_mid, hinge).
+    `mock`: skip the camera + detector entirely, returning the MOCK_* geometry above -- open_task's grasp, swing
+    and door-file save all run on it exactly as on a real detection."""
+    if mock:
+        say("mock: using MOCK_HANDLE/MOCK_NORMAL/MOCK_HINGE in place of the wrist camera's detection")
+        return (
+            MOCK_HANDLE.copy(),
+            MOCK_HANDLE_QUAT.copy(),
+            MOCK_NORMAL.copy(),
+            MOCK_DOOR_Z.copy(),
+            MOCK_DOOR_MID.copy(),
+            MOCK_HINGE.copy(),
+        )
     cam = dc.camera()
     if not cam.wait_for_frames(30.0):
         raise Refused("No RGB-D frames")
@@ -775,11 +814,22 @@ def _curobo_grasp_shapes(ai, scene, rb, grasp, q0):
     return shapes
 
 
-def plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, quick=False):
+def _after_swing_result(after_swing, scene, rb, geom, cand, explain, force):
+    """A candidate's (ok, message) from `after_swing.check(...)`, or MOCK_AFTER_SWING's forced result when `force`
+    (mock and not quick) and MOCK_AFTER_SWING is set -- the real check (cuRobo reconfiguration, push-open, ...) is
+    skipped entirely, not just its answer substituted, so this never touches `scene`/`rb` in that case."""
+    if force and MOCK_AFTER_SWING is not None:
+        return MOCK_AFTER_SWING, "mock: after-swing forced to " + ("pass" if MOCK_AFTER_SWING else "fail")
+    return after_swing.check(scene, rb, geom, cand, explain)
+
+
+def plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, quick=False, mock=False):
     """Plan the whole open before any motion, searching the arm's configurations: for each nose-down tilt
     (GRASP_PITCHES_DEG), each distinct grasp configuration from _config_seeds, its approach and the largest swing that
     fits; then, best first (largest swing, then most margin to the J4/J6 guards over the whole path), what follows the
-    swing (`after_swing`). `geom`: the detection (h_raw, orient, n, hinge, hinge_seen, door_z). Prints a
+    swing (`after_swing`). `geom`: the detection (h_raw, orient, n, hinge, hinge_seen, door_z). `mock`: honors
+    MOCK_AFTER_SWING (forces `after_swing`'s result instead of asking it for real) when set and `quick` is False --
+    `quick`'s own re-plans (_placement_advice) are never forced, so the advice they give stays real. Prints a
     line per tilt. Returns (plan dict, or None; the reason when None)."""
     h_raw, orient, n, hinge = geom["h_raw"], geom["orient"], geom["n"], geom["hinge"]
     swings = list(range(max_swing, min(min_swing, max_swing) - 1, -10 if quick else -5))
@@ -882,7 +932,7 @@ def plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, quick=Fals
         cands.sort(key=lambda c: (c["swing"], -c["side"], c["margin"]), reverse=True)  # the least turn wins a tie
     reason = None
     for c in cands[: 3 if quick else SEARCH_AFTER_SWING_MAX]:
-        ok, m = after_swing.check(scene, rb, geom, c, reason is None and not quick)
+        ok, m = _after_swing_result(after_swing, scene, rb, geom, c, reason is None and not quick, mock and not quick)
         c["after"] = m
         if ok:
             return c, None
@@ -927,10 +977,13 @@ def open_task(
     after_swing=None,
     before_detect=None,
     on_grasp=None,
+    mock=False,
 ):
     """Detect, plan, grasp, swing. `before_detect` `(ai, scene, rb, execute)`: runs first; returning True ends the task
     there. `after_swing`: what follows the swing (AfterSwing), planned with it before any motion. `on_grasp()`: called
-    once the gripper has closed on the handle -- from then on a stop leaves the hand holding it.
+    once the gripper has closed on the handle -- from then on a stop leaves the hand holding it. `mock`: detect_handle's
+    MOCK_* geometry instead of the wrist camera; everything from there (ai.* motion, the sim gates) runs unchanged,
+    already mock-aware of its own.
     Returns True when the swing finished (or the dry run passed); raises Refused on any refusal."""
     scene, rb = make_sim()
     after_swing = after_swing or AfterSwing()
@@ -953,7 +1006,7 @@ def open_task(
     global FRAME_ARM
     if KEEP_ARM_IN_FRAMES:
         FRAME_ARM = ai
-    h_raw, orient, n, door_z, door_mid, hinge_seen = detect_handle()
+    h_raw, orient, n, door_z, door_mid, hinge_seen = detect_handle(mock=mock)
     advice = ""
     if PLACEMENT_NOTE is not None:
         advice = "\n" + PLACEMENT_NOTE(h_raw, n, q0)
@@ -969,7 +1022,7 @@ def open_task(
 
     # --- plan everything before any motion: tilts x arm configurations x swings, then what follows the swing ---
     geom = dict(h_raw=h_raw, orient=orient, n=n, hinge=hinge, hinge_seen=hinge_seen, door_z=door_z)
-    plan, why = plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing)
+    plan, why = plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, mock=mock)
     if plan is None:
         say(f"  (refused -- looking for a {dc.APPLIANCE} placement that works ...)")
         advice += _placement_advice(scene, rb, geom, q0, max_swing, min_swing, plain_after_swing)

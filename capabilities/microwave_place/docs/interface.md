@@ -8,10 +8,12 @@
 
 Puts the container the gripper is already holding (after `grab_container`) into the open microwave. It
 finds the microwave's opening with the scene camera (the known-size opening fitted to SAM3's cavity mask,
-checked with depth), models the microwave's body as one obstacle box, tries side shifts and hand headings
-until one the arm can reach passes, plans a side shift and cuRobo's level transit to in front of the
-opening (both checked against the box on the arm model) and a straight line in, and runs the three as one
-position-control motion. It lowers the container onto the turntable glass in impedance until the glass
+checked with depth), models its body from the scene mask and uses the shared `door_common` collision model
+from the microwave's `door.json` for its open door and body. It tries side shifts and hand headings until
+one the arm can reach passes, plans a side shift and cuRobo's level transit to in front of the opening
+(checked against those boxes) and a straight line in, and runs the three as one position-control motion.
+The solid body box is not used to check the cavity insertion, and this model does not check the turntable or
+interior clearance. It lowers the container onto the turntable glass in impedance until the glass
 stops it, opens the gripper part way in place, pitches the hand 10 deg nose-down so the container slides
 off the fingers, and backs out level with the hand tilted. Nothing from the line in on is
 collision-checked. Without it the microwave demo has no way to put the food in.
@@ -73,6 +75,12 @@ The grab runs `take_out` from `take_home_joints`, wherever that viewing pose loo
 `place` and `take_out` (including `"site": "fridge"`) stay callable directly (dry runs, CLI) but are not offered
 to the UI.
 
+`ui_test_mode` is an explicit no-motion test switch, not a placement dry-run. It permits only the mapped
+`place_in_microwave` UI action when `allow_execute` is false, and that action returns before recording, detection,
+planning or hardware commands with `executed: false`, `placed: false`, and `ui_test_only: true`. The UI shows
+test-only progress and completion text. Other UI actions, including retrieval, remain disabled; never use this mode
+for placement.
+
 Every UI action, in `execute()`:
 
 - `allow_execute` false (not mock): a "not started" notice with Done, then `execution_disabled` (recoverable).
@@ -127,13 +135,15 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | Name                                                       | Default                                       | Meaning                                                                                                                                                                                     |
 | ---------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                                                                               |
+| `ui_test_mode`                                             | `false`                                       | Only tests the `place_in_microwave` UI route; reports no placement and sends no hardware commands                                                                                           |
 | `state_dir`                                                | `/config/microwave_place`                     | Plans and the descent recordings                                                                                                                                                            |
 | `worlds_dir`                                               | `/home/snorlax/.ros/rammp_box_opening/worlds` | cuRobo's world files; the planner's container sees it at the same path                                                                                                                      |
 | `frames`                                                   | `3`                                           | Locate: this many consecutive detected frames must agree                                                                                                                                    |
 | `agree_m`, `agree_deg`                                     | `0.01`, `2.0`                                 | ... within this of their median                                                                                                                                                             |
 | `timeout_s`                                                | `20.0`                                        | Locate (with the "microwave" frame): give up after this (s)                                                                                                                                 |
 | `microwave_prompt`                                         | `"microwave"`                                 | SAM3's prompt for the oven's outside (the obstacle)                                                                                                                                         |
-| `above`                                                    | `0.055`                                       | The tool over the glass at the end of the line in (m)                                                                                                                                       |
+| `above`                                                    | `0.075`                                       | The tool over the glass at the end of the line in (m)                                                                                                                                       |
+| `descent_m`                                                | `0.20`                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                              |
 | `closer`                                                   | `0.02`                                        | The spot this far back from the turntable's middle toward the opening, along the oven's axis (m); the pre-insert pose moves with it                                                         |
 | `side_shifts_cm`                                           | `[3, -3, 6, -6, 9, -9]`                       | The hand moved this far level to its left (- = right) before the transit, tried in order                                                                                                    |
 | `heading_offsets_deg`                                      | `[0.0]`                                       | The hand's headings off the oven's axis (+ = left), tried in order with each side shift                                                                                                     |
@@ -144,6 +154,8 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | `-0.01`, `0.003`, `0.2`, `0.03`               | The lowering's contact test and hold                                                                                                                                                        |
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`            | Joint impedance for the lowering, the gripper opening and the release tilt                                                                                                                  |
 | `tip_past_tool`                                            | `0.05955`                                     | Closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck (which moves the tool frame) doesn't change it. Was `flange_to_tip` 0.17955 = 0.120 + this, without the puck |
+| `door_data_dir`                                            | `/microwave_data`                             | Shared with the microwave capability; contains its `door.json` record                                                                                                                       |
+| `use_door_model`                                           | `true`                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                   |
 | `depth_topic`, `camera_info_topic`, `detections_topic`     | the scene camera's                            | Locate's topics (the 3D detections are not used)                                                                                                                                            |
 | `take_approach_world`                                      | `/config/robot/curobo/world.yaml`             | take_out: world path inside the planner container; must confirm flatbot layers and floor                                                                                                    |
 | `take_approach_speed_scale`                                | `0.3`                                         | take_out: fraction of planned approach speed, finite and in (0, 1\]                                                                                                                         |
