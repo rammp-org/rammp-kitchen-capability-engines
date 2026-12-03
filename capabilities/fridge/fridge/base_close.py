@@ -84,7 +84,7 @@ SETTINGS = {
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
-    "arm_speed": 0.8,  # speed_scale of the reach-round, the back-off and home
+    "arm_speed": 0.7,  # speed_scale of the reach-round, the back-off and home
     "push_z_m": 0.45,  # arm_mount height of the push on the door (12-03: 0.62 closed it; the plan reaches down to 0.30)
     "home": True,
     "look_back_max_m": 0.30,  # back up at most this far to see the whole door
