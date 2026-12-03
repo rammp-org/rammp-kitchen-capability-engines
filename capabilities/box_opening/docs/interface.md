@@ -424,7 +424,9 @@ reported unavailable (with why), and a goal that comes anyway fails with
 and is offered whatever `allow_execute` says. A setting a goal would refuse
 (`bad_config`: an `air_control` or `camera_check` that is none of its values)
 makes `open_box` unavailable too, the mock's included, with the refusal's words
-(review round 1 of 2026-12-02: it was offered, and every goal failed).
+(review round 1 of 2026-12-02: it was offered, and every goal failed). So does a
+`rest_pose` file named that cannot be read or holds no pose (review round 2),
+the real node's only: the mock rests nowhere.
 
 ### Watching a run fly
 
@@ -1607,7 +1609,7 @@ blocks that give different poses: neither is taken.
 - A file named (by the parameter, the flag or the environment, not the default)
   that is not there or gives no pose, and any `presets.home` that is malformed:
   the run stops before it moves. `open_box` fails `not_ready` before a line-up or
-  a run is started.
+  a run is started, and is reported unavailable with the same words meanwhile.
 
 **Every pose is judged before anything moves**, the built-in one included,
 wherever a chair model is loaded (`body_layers`). Refused, with the link, the
@@ -1692,7 +1694,7 @@ environment), against the versions that took the built-in pose everywhere:
 | a config with no `arm_presets.yaml`, or none the driver takes | the built-in pose | the built-in pose, judged against the chair model, with a WARNING; refused where it stands inside that chair's padding                                         |
 | flatbot's (its `presets.home` is the built-in pose's numbers) | the built-in pose | the same numbers, read from the file and judged against flatbot's chair: taken, with the warning (11 mm outside its padding, inside the planner's 30 mm)       |
 | dojo's (its `presets.home` is the arm's factory Home)         | the built-in pose | the factory Home, judged on its joints alone with `body_layers ""` (dojo's planner config names no chair layers); `rest_pose: ""` gives the built-in pose back |
-| gen_1_5's (its `presets.home` is inside the chair's padding)  | the built-in pose | refused, `not_ready`, until `rest_pose` names a pose clear of the chair; the built-in pose (`""`) is refused there too                                         |
+| gen_1_5's (its `presets.home`, rammp-deployments #206)        | the built-in pose | taken, judged against gen_1_5's chair as measured by touch (#216, 2026-12-01): with the warning (18 mm outside its padding, inside the planner's 30 mm)        |
 
 `home_arm` with a pose from a file and no arm description heard now refuses
 ("cannot be judged") where it used to fly to the built-in pose: a pose that
