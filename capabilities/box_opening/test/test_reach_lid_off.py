@@ -2242,12 +2242,21 @@ def test_fingers_that_cannot_be_read_at_the_lift_s_top_are_taken_as_holding_the_
 def test_what_flies_from_the_lift_s_top_refused_before_it_starts_puts_the_lid_back_on_the_box(
     ctx, monkeypatch, tmp_path, capsys, one_motion
 ):
-    """The lid held at the lift's top, 40 mm over the box, and the next goal (the 7th: the clear, and the
-    carry with it where the spot was chosen ahead) turned down by the driver before it started: the lid goes
-    back on the box the way it came off (put_lid_back) — never left in the air with nothing tried."""
-    code, rec, _chain, rows = _full_flow(
-        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={7: trp.REJECTED}, one_motion=one_motion
-    )
+    """The lid held at the lift's top, 40 mm over the box, and what flies next (the clear, and the carry
+    with it where the spot was chosen ahead) refused by the run's own checks before it started (here its
+    start gate, once the lift, the 6th goal, has gone: the gate before the close passes): the lid goes back
+    on the box the way it came off (put_lid_back) — never left in the air with nothing tried."""
+    from box_opening.runtime.runner import Runner
+
+    real = Runner._refusal
+
+    def refusal(self, leg):
+        if leg.name == "lid:clear" and len(ctx.client.executed) >= 6:
+            return "the arm is 0.06 rad from the start"
+        return real(self, leg)
+
+    monkeypatch.setattr(Runner, "_refusal", refusal)
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], one_motion=one_motion)
     assert code == 1 and "place:open" not in rec.events and "spot-look" not in rec.events
     after = rec.events[rec.events.index("lid:clear") + (1 + len(CARRY) if one_motion else 1) :]
     assert after[:4] == ["lid:back-over", "lid:put-back", "lid:release", "lid:rise-off"] and after[-1] == "home"
@@ -2259,16 +2268,26 @@ def test_what_flies_from_the_lift_s_top_refused_before_it_starts_puts_the_lid_ba
     assert ctx.client.lets_go == []
 
 
-def test_what_flies_from_the_lift_s_top_that_may_have_moved_without_starting_holds_the_lid(
-    ctx, monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize(
+    "end",
+    [("failed", {"message": "no result", "progress": 0.0}), trp.REJECTED],
+    ids=["no result: it may have moved", "turned down by the driver"],
+)
+def test_what_flies_from_the_lift_s_top_that_failed_without_starting_holds_the_lid(
+    ctx, monkeypatch, tmp_path, capsys, end
 ):
     """No progress from a goal the driver may have taken (no result): the arm may be moving, and no line is
-    sent from joints read then — the run stops, the arm holding the lid, as a carry that ended so does."""
-    ends = {7: ("failed", {"message": "no result", "progress": 0.0})}
-    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends=ends)
+    sent from joints read then. One the driver turned down moved nothing, but the way back is not sent
+    unasked to that driver with the lid in the air (PR #87 review C5): either way the run stops, the arm
+    holding the lid, as a carry that ended so does."""
+    from box_opening import node
+
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={7: end})
     assert code == 1 and rec.events[-1] == "place:touch" and not [r for r in rows if r["leg"] == "lid_put_back"]
-    assert ctx.client.lets_go == []  # nothing said it moved: the springs are not let go
-    assert "STOP: the lid's way to the table from the lift's top did not start" in capsys.readouterr().out
+    assert len(ctx.client.executed) == 7 and ctx.client.lets_go == []  # nothing said it moved: no let-go
+    out = capsys.readouterr().out
+    assert "STOP: the lid's way to the table from the lift's top did not start" in out and "PUT BACK" not in out
+    assert node.error_for("open_box", code, out.splitlines()).error_code == "arm_holds"
 
 
 def test_a_lift_that_may_have_moved_without_starting_holds_the_lid_and_never_opens_the_fingers(
@@ -4735,16 +4754,15 @@ def test_a_carry_the_run_refuses_before_it_starts_puts_the_lid_back(ctx, monkeyp
     assert "PUT BACK: the lid's way to the table was refused before it started" in capsys.readouterr().out
 
 
-def _carry_ends(ctx, monkeypatch, progress, message="goal rejected by the driver", moved=0.0):
+def _carry_ends(ctx, monkeypatch, progress, message="goal rejected by the driver"):
     """The carry after the spot look (the first goal sent after it) ends "failed" at `progress` with the
     client's `message`, as for a goal the driver rejected (0.0: nothing went out) or one it stopped part
-    way. The arm stays where it stood, or `moved` rad (joint 4) off it."""
+    way. The arm stays where it stood."""
     looked, real = [], ctx.client.execute
 
     def execute(traj_, *a, **k):
         if looked == [True]:
             looked.append(False)
-            ctx.client.live[3] += moved
             return "failed", {"message": message, "progress": progress, "torque_peak": 0.0}
         return real(traj_, *a, **k)
 
@@ -4752,43 +4770,54 @@ def _carry_ends(ctx, monkeypatch, progress, message="goal rejected by the driver
     return lambda: looked.append(True)
 
 
-def test_a_carry_the_driver_rejects_before_it_starts_puts_the_lid_back(ctx, monkeypatch, tmp_path, capsys):
-    """Not started is not started, whatever the word for it: a carry the driver rejected (failed, no
-    progress) left the arm standing at the clear holding the lid, which goes back on the box, as a carry
-    the run's own checks refused does."""
-    code, rec, _chain, _rows = _full_flow(
+@pytest.mark.parametrize(
+    "message",
+    [
+        "goal rejected by the driver (its link to the arm down, a contact stop latched, a stream session open)",
+        "no fresh /joint_states — refusing to send a trajectory",
+    ],
+    ids=["turned down by the driver", "never sent by the client"],
+)
+def test_a_carry_the_driver_turns_down_or_the_client_never_sends_stops_the_run_with_the_arm_holding_the_lid(
+    ctx, monkeypatch, tmp_path, capsys, message
+):
+    """PR #87 review C5: only a carry the run's own checks refused puts the lid back on the box. One the
+    driver turned down (failed, no progress), or the client gave up before sending, moved nothing, but the
+    way back is not sent unasked with the lid in the air: the run stops, the arm standing at the clear
+    holding the lid, the springs not let go, as on dev."""
+    from box_opening import node
+
+    code, rec, _chain, rows = _full_flow(
         ctx,
         monkeypatch,
         tmp_path,
         [(BUTTON, 0.4), (UP, 9.0)],
         extent=ROOMY,
         one_motion=False,
-        at_spot_look=_carry_ends(ctx, monkeypatch, 0.0),
+        at_spot_look=_carry_ends(ctx, monkeypatch, 0.0, message),
     )
-    assert code == 1 and "place:open" not in rec.events
-    after = rec.events[rec.events.index("place:touch") + 1 :]
-    assert after[:4] == ["lid:back-over", "lid:put-back", "lid:release", "lid:rise-off"] and after[-1] == "home"
-    assert "PUT BACK: the lid's way to the table was refused before it started" in capsys.readouterr().out
-    assert ctx.client.lets_go == []  # nothing stopped part way
+    assert code == 1 and rec.events[-1] == "place:touch"  # nothing after the carry's legs
+    assert not [r for r in rows if r["leg"] == "lid_put_back"] and ctx.client.lets_go == []
+    out = capsys.readouterr().out
+    assert "STOP: the lid's way to the table did not start during" in out and "PUT BACK" not in out
+    assert node.error_for("open_box", code, out.splitlines()).error_code == "arm_holds"
 
 
 @pytest.mark.parametrize(
-    "message, moved",
+    "message",
     [
-        ("stop_when: the driver did not confirm the stop — check the arm", 0.0),
-        ("execution watchdog timeout (240 s)", 0.0),
-        ("no result", 0.0),
-        ("goal rejected by the driver", 0.05),
+        "stop_when: the driver did not confirm the stop — check the arm",
+        "execution watchdog timeout (240 s)",
+        "no result",
     ],
-    ids=["a stop not confirmed", "the watchdog", "no result", "rejected, the arm off the carry's start"],
+    ids=["a stop not confirmed", "the watchdog", "no result"],
 )
 def test_a_carry_that_failed_with_no_progress_but_may_have_moved_stops_the_run_and_flies_nothing_more(
-    ctx, monkeypatch, tmp_path, capsys, message, moved
+    ctx, monkeypatch, tmp_path, capsys, message
 ):
     """No progress is not proof that nothing moved: a goal the driver took and then lost word of (a stop it
-    did not confirm, the watchdog, no result), or the arm standing off where the carry starts, may be an arm
-    still moving. No line is sent from joints read then: the run stops as it did before, the arm holding the
-    lid."""
+    did not confirm, the watchdog, no result) may be an arm still moving. No line is sent from joints read
+    then: the run stops as it did before, the arm holding the lid."""
     code, rec, _chain, _rows = _full_flow(
         ctx,
         monkeypatch,
@@ -4796,7 +4825,7 @@ def test_a_carry_that_failed_with_no_progress_but_may_have_moved_stops_the_run_a
         [(BUTTON, 0.4), (UP, 9.0)],
         extent=ROOMY,
         one_motion=False,
-        at_spot_look=_carry_ends(ctx, monkeypatch, 0.0, message, moved),
+        at_spot_look=_carry_ends(ctx, monkeypatch, 0.0, message),
     )
     assert code == 1 and rec.events[-1] == "place:touch"  # nothing after the carry's legs
     out = capsys.readouterr().out
@@ -4804,7 +4833,7 @@ def test_a_carry_that_failed_with_no_progress_but_may_have_moved_stops_the_run_a
 
 
 def test_the_client_starts_every_failure_before_the_driver_takes_a_goal_and_none_after_with_not_taken():
-    """The carry's put-back reads the client's words (client.NOT_TAKEN) for a goal the driver never took:
+    """The lift's back-out reads the client's words (client.NOT_TAKEN) for a goal the driver never took:
     each "failed" the client gives before the driver accepts a goal starts with one of them, and none it gives
     after does, so a rewording cannot send lines to an arm that may be moving."""
     import inspect

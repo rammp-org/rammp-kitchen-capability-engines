@@ -76,7 +76,9 @@ except ImportError:
 _GRIPPER_JOINT_HINTS = ("robotiq", "knuckle", "finger")
 
 # how PlannerClient.execute begins the message of a "failed" goal the driver never took: nothing sent,
-# or the driver rejected it. Every other "failed" went to the arm, which may have moved
+# or the driver rejected it. Every other "failed" went to the arm, which may have moved. Read by the
+# lift's back-out alone (reach_lid_off._never_taken): a lid in the air is put back on the box only after
+# the run's own refusal, never on these words (PR #87 review C5, 2026-12-03)
 NOT_TAKEN = (
     "motion disabled",
     "execute_joint_trajectory not available",

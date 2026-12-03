@@ -5838,9 +5838,11 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         last = res[-1]
         if not all(r.ok for r in res):
             way = "lid's way to the table" if one else "clear"
-            if len(res) == 1 and not _started(last) and _never_taken(ctx, from_top, last):
-                # refused before anything went out, by the run's own checks or by the driver: the arm stands at
-                # the lift's top, holding the lid over the box, which goes back on it the way it came off
+            if len(res) == 1 and not _started(last) and last.outcome == "refused":
+                # refused by the run's own checks before anything went out (the driver never saw it): the arm
+                # stands at the lift's top, holding the lid over the box, which goes back on it the way it came
+                # off. A goal the driver turned down stops below, the arm holding the lid, as a carry it turns
+                # down does (_fly_carry)
                 return put_lid_back(
                     ctx,
                     cfg,
@@ -6987,10 +6989,15 @@ def _fly_carry(ctx, cfg, runner, carry, drop, tier, search):
     if len(res) == 1 and last.flown_traj is not None:
         rp._note_flight(runner, "reach_carry_flight", [lg.name for lg in merge_groups(carry.legs)[0]], last)
     if not all(r.ok for r in res):
-        if len(res) == 1 and not _started(last) and _never_taken(ctx, carry.legs, last):
-            # refused before anything went out, by the run's own checks or by the driver: the arm
-            # stands where the clear left it, holding the lid, which goes back on the box the way
-            # it came off
+        if len(res) == 1 and not _started(last) and last.outcome == "refused":
+            # refused by the run's own checks before anything went out (the driver never saw it):
+            # the arm stands where the clear left it, holding the lid, which goes back on the box
+            # the way it came off. Only then: a goal the client gave up before sending, or the
+            # driver turned down (client.NOT_TAKEN: its link to the arm down, a contact stop
+            # latched, a stream session open, gains refused; or no answer in 10 s, said the same,
+            # and the goal may yet be taken), stops the run with the arm holding the lid, as on
+            # dev: the way back would be sent unasked to that driver with the lid in the air
+            # (PR #87 review C5, 2026-12-03; a2847e2 had put those back too)
             return put_lid_back(
                 ctx,
                 cfg,
@@ -7013,12 +7020,15 @@ def _fly_carry(ctx, cfg, runner, carry, drop, tier, search):
 
 
 def _never_taken(ctx, legs, last):
-    """Whether the execution of `legs` (a carry's, or what flies from the lift's top) that ended `last`
+    """Whether the execution of `legs` (the lift's, the lid still on the box) that ended `last`
     (one execution, no progress) never went to the arm: the run's own
     checks refused it, or the client gave it up before the driver took it (client.NOT_TAKEN: not sent,
     or rejected by the driver), the arm standing where its first leg starts by the runner's own measure
     (driver.start_gap_rad within DRIFT_REPLAN_RAD). A goal the driver took and then lost word of (a stop
-    it did not confirm, the watchdog, no result) is not: the arm may be moving."""
+    it did not confirm, the watchdog, no result) is not: the arm may be moving. The lift's alone: its
+    back-out lets go of a lid that never left the box, as dev's does of every lift that did not start. A
+    lid in the air goes back on the box only where the run's own checks refused what was to fly
+    (_fly_carry)."""
     if last.outcome == "refused":
         return True
     from box_opening.runtime.client import NOT_TAKEN

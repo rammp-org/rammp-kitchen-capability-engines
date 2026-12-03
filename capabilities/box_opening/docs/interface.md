@@ -179,15 +179,16 @@ beside the container, and goes home. It has one action, `open_box`:
    (`reach_grip_result`, `LID GRIPPED`) once the lift's top reads the lid
    in the fingers, or where the lift stops part way (the knob was held at
    the close). Should the move on from the
-   lift's top not start (refused, or turned down by the driver before it
-   went out), the lid goes back on the container the way it came off, and
+   lift's top be refused by the run's own checks before it starts, the lid
+   goes back on the container the way it came off, and
    the run ends `lid_put_back`, recoverable. That includes a refusal by the
    run's own drift gate (40 mrad from where the clear was planned to start):
    a free 40 mm lift hangs well under that on its stiff legs (4-8 mm, under
    20 mrad at any joint), so an arm that far off its top has something
    holding the lid or the arm, and it is not planned again from there. One
-   that stopped part way, or may have moved without starting, stops the run
-   with the arm holding the lid (`arm_holds`). The lift itself as well: one
+   that stopped part way, or may have moved without starting, or that the
+   driver turned down or the client never sent, stops the run with the arm
+   holding the lid (`arm_holds`), as a carry so ended does. The lift itself as well: one
    the driver rejected, or that never went out, lets the lid go on the
    container and the hand backs out, as from a lift that has no way off the
    box; one that may have moved without saying it started stops the run
@@ -390,7 +391,8 @@ gripped, the fingers open, the hand rises off the knob, and the arm goes home.
 The action still fails (`lid_put_back`, recoverable), and its message says
 which of these it was. Where a line of that way back does not fly, the arm
 holds the lid where it stands (`arm_holds`).
-After a cancel, an e-stop or a motion the driver stopped part way, nothing more
+After a cancel, an e-stop, a motion the driver stopped part way, or a carry the
+driver turned down (or the client never sent) with the lid in the fingers, nothing more
 moves: the arm holds where it stopped (`arm_holds`, or the cancel). After the
 e-stop (the driver's `HALTED`) or lost control (`NOT_AUTHORIZED`), the run ends
 at once and sends nothing more, no let-go, no home and no gripper command
