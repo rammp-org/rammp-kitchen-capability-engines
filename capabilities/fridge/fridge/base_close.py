@@ -20,6 +20,7 @@ no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseErro
 import csv
 import json
 import math
+import threading
 import time
 from datetime import datetime
 
@@ -465,7 +466,7 @@ class Close:
             self.prog = (now, self.prog[1])
         if self.base and (
             sb >= self.base.dist or (self.lag is not None and now - self.t_cmd - self.lag >= self.base.t_end)
-        ):  # odometry shows the distance, or the profile has run out: zero and IDLE, no correction after
+        ):  # odometry shows the distance, or the profile has run out: zero twists, no correction after
             self.base_done = True
         v_model = self.base.speed(now - self.t_cmd - self.lag) if (self.base and self.lag is not None) else 0.0
         if self.why or self.base_done:
@@ -542,19 +543,6 @@ def odom_pose(msg):
     return p.x, p.y, math.atan2(2.0 * (o.w * o.z + o.x * o.y), 1.0 - 2.0 * (o.y * o.y + o.z * o.z))
 
 
-def _disable(base):
-    """Ask the MIB for DISABLE (IDLE) now, without waiting: left in AUTONOMOUS on zero twists it drove the chair back
-    ~10 cm (12-03, 20261203_185807); 12-02's runs, which sent DISABLE at once, stayed put. BaseInterface has no call
-    for it (end_action() sends the same DISABLE when the action ends), so this publishes on its command publisher."""
-    from capability_engine import base as B
-    from rammp_base_interfaces.msg import DriveCommand
-
-    with base._lock:
-        pub, status = base._cmd_pub, base._latest.get(B.MIB_STATUS_TOPIC, (None,))[0]
-    if pub is not None and status is not None:
-        pub.publish(DriveCommand(request=DriveCommand.REQUEST_DISABLE, profile=status.active_profile))
-
-
 def stream_close(arm, base, close, clock=time, paused=lambda: False):
     """Run `close` on a joint_velocity_impedance stream: a tick every DT until it stops, then hold while the base
     stops (up to 3 s). The base is commanded every 5th tick (20 Hz) and zeroed at the end. Returns close.why."""
@@ -565,7 +553,7 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
             stream.send(np.zeros(7))
             clock.sleep(DT)
         close.anchor(*close.fk.pose(np.asarray(arm.joint_states().position, float)))
-        k, stopping, last_stamp, odom_t, disabled = 0, None, None, clock.monotonic(), 0
+        k, stopping, last_stamp, odom_t = 0, None, None, clock.monotonic()
         try:
             while True:
                 if paused():
@@ -584,19 +572,13 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
                 if close.why:
                     stopping = stopping or now
                     base.stop()
-                    if disabled < 3 and k % 5 == 0:
-                        _disable(base)
-                        disabled += 1
                     if (abs(close.est.v) < 0.003 and now - stopping > 0.5) or now - stopping > 3.0:
                         break
                 elif k % 5 == 0:
                     if arm.control_status().estopped:
                         raise BaseError("the arm is e-stopped: base stopped")
                     if close.base_done:
-                        base.stop()
-                        if disabled < 3:
-                            _disable(base)
-                            disabled += 1
+                        base.stop()  # zero twists in AUTONOMOUS until the task ends (keep_still), not DISABLE
                     else:
                         base.send_twist(vb, 0.0)  # BaseError once the MIB left AUTONOMOUS (a joystick touch)
                 k += 1
@@ -653,6 +635,16 @@ def run(
         )
     }
     close = None
+    still = threading.Event()
+
+    def keep_still():
+        """Zero twists at 20 Hz from the push to the end of the task (back-off and home included); end_action()
+        DISABLEs after. 12-03: DISABLE right after the push still let the chair roll back 0.3-4 cm."""
+        while not still.wait(0.05):
+            try:
+                base.stop()
+            except Exception:
+                return
 
     def move_chair(distance):
         return base_drive.move_chair(base, arm, ctx, distance, speed=base_speed, cfg=base_cfg, execute=execute)
@@ -743,6 +735,7 @@ def run(
                 fk, actual, goal, quat, odom_pose(base.odometry()), distance, base_speed, force_stop_n, hold_force_n
             )
             why = stream_close(arm, base, close, paused=ctx.paused)
+            threading.Thread(target=keep_still, daemon=True).start()
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
             if home and why.startswith(("contact", "force", "line end", "no progress")):
@@ -761,6 +754,7 @@ def run(
         plan["error"] = str(error)
         raise
     finally:
+        still.set()
         try:
             plan.update(report)
             (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
