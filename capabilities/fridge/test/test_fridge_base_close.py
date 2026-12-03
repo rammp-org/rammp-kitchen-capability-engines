@@ -72,11 +72,11 @@ def test_close_stops_base_on_force_and_commands_forward_room_motion():
         commands.append(cmd)
     assert close.moving
     assert close.why == "force 13.0 N"
-    assert commands[133] > 0.0
-    assert commands[134:] == [0.0] * len(commands[134:])
+    assert commands[132] > 0.0  # the hold (at the force stop's level by default) stops the base on its 3rd tick
+    assert commands[133:] == [0.0] * len(commands[133:])
 
 
-def test_contact_holds_the_hand_in_the_room_while_the_base_finishes():
+def test_contact_holds_the_hand_in_the_room_and_stops_the_base():
     fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
     q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
     start, quat = fk.pose(q)
@@ -97,5 +97,27 @@ def test_contact_holds_the_hand_in_the_room_while_the_base_finishes():
             break
     assert close.hold == close.why == "contact 9.0 N"
     assert close.s_cmd == held  # the target stopped advancing at contact
-    assert commands[200] > 0.0  # the base went on with its ramp after contact
-    assert x == pytest.approx(0.25, abs=0.01)
+    assert commands[132] > 0.0 and commands[133:] == [0.0] * len(commands[133:])  # the base stops at contact
+    assert x < 0.25  # short of its planned distance
+
+
+def test_base_cruises_past_its_distance_until_the_hand_shuts_the_door():
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    goal = start + [0.0, 0.30, 0.0]
+    close = bc.Close(fk, start, goal, quat, (0.0, 0.0, 0.0), 0.05, 0.06, 12.0, hold_force=8.0, base_cap=0.40)
+    x = vb = 0.0
+    for tick in range(3000):
+        contact = close.s_cmd > 0.20
+        qd, cmd = close.tick(tick * bc.DT, (x, 0.0, 0.0), 0.0, q, [9.0, 0.0, 0.0] if contact else [0.0, 0.0, 0.0])
+        if not contact:
+            x_before = x
+        vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
+        x += vb * bc.DT
+        q += qd * bc.DT
+        if close.why:
+            break
+    assert close.why == "contact 9.0 N"
+    assert 0.05 < x_before < 0.40  # it drove on past base_m to the contact
+    assert close.base_done

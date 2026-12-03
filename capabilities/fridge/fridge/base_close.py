@@ -415,8 +415,11 @@ class Close:
     base's pose when made. With base_m the base drives that far at base_speed (a Trapezoid); the hand waits until
     odometry shows the base moving (MOVED_M), then goes at the speed that reaches the seat as the base ends."""
 
-    def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None):
+    def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None, base_cap=None):
         self.fk, self.force_stop, self.goal = fk, force_stop, np.asarray(goal, float)
+        # The base cruises on past base_m (which only times the hand) until contact or the line's end; base_cap stops it
+        # if neither comes.
+        self.base_cap = base_m if base_cap is None else max(base_cap, base_m)
         self.hold_force = force_stop if hold_force is None else hold_force
         self.hold, self.touch, self.base_done = (
             None,
@@ -464,11 +467,13 @@ class Close:
             self.moving = True
             self.lag = now - self.t_cmd - self.base.time_to(MOVED_M)
             self.prog = (now, self.prog[1])
-        if self.base and (
-            sb >= self.base.dist or (self.lag is not None and now - self.t_cmd - self.lag >= self.base.t_end)
-        ):  # odometry shows the distance, or the profile has run out: zero twists, no correction after
-            self.base_done = True
-        v_model = self.base.speed(now - self.t_cmd - self.lag) if (self.base and self.lag is not None) else 0.0
+        if self.base and (self.hold is not None or sb >= self.base_cap):
+            self.base_done = True  # the arm has the door shut (contact or line end), or the cap: zero twists from now
+        v_model = (
+            min(self.base.v, self.base.a * (now - self.t_cmd - self.lag))
+            if (self.base and self.lag is not None)
+            else 0.0
+        )
         if self.why or self.base_done:
             v_model = 0.0
         vb = self.est.step(v_model, odom, odom_age)
@@ -488,7 +493,7 @@ class Close:
                 self.hold = f"contact {fmag:.1f} N" if self.touch >= 3 else "line end"
                 self.s_cmd, self.t_hold = min(self.s_cmd, s), now
             elif self.hold is not None:
-                ended = self.base is None or self.base_done or now - self.t_cmd - self.lag >= self.base.t_end + 0.3
+                ended = self.base is None or self.base_done
                 if (ended and abs(self.est.v) < 0.003) or now - self.t_hold > HOLD_MAX_S:
                     self.why = self.hold
             elif s > self.prog[1] + 0.005:
@@ -524,7 +529,7 @@ class Close:
         if self.base and not self.why:
             if self.lag is None:  # ramp up and hold cruise until it has moved (12-03: ~1.2 s start-up)
                 cmd = min(self.base.v, self.base.a * (now - self.t_cmd))
-            elif not self.base_done:  # then the profile on the base's own clock, as the model has it
+            elif not self.base_done:  # then cruise on until the arm has the door shut
                 cmd = v_model
         self.trace.append(
             (now, s, self.s_cmd, fmag, sb, vb, self.est.x, self.est.y, self.est.h, *odom, cmd, *pos, *target, *lin)
@@ -732,7 +737,16 @@ def run(
                 raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
             base.request_mode("autonomous", profile=node.cfg["base_profile"])
             close = Close(
-                fk, actual, goal, quat, odom_pose(base.odometry()), distance, base_speed, force_stop_n, hold_force_n
+                fk,
+                actual,
+                goal,
+                quat,
+                odom_pose(base.odometry()),
+                distance,
+                base_speed,
+                force_stop_n,
+                hold_force_n,
+                base_cap=base_max_m,
             )
             why = stream_close(arm, base, close, paused=ctx.paused)
             threading.Thread(target=keep_still, daemon=True).start()
