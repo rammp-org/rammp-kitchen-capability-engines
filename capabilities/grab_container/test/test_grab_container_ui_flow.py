@@ -97,7 +97,10 @@ def _fake_grasp_grab(
     execute,
     log,
     progress,
-    grasp_hold=0,
+    view,
+    route="streamed",
+    radius=0.1,
+    yaw_deg=0.0,
     mock=False,
     mock_outcome=None,
     pace=lambda: None,
@@ -156,7 +159,15 @@ def load():
         ),
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "ui_text": UI_TEXT,
-        "grasp": SimpleNamespace(Abort=Abort, grasp_orientation=lambda: np.eye(3), grab=_fake_grasp_grab),
+        "grasp": SimpleNamespace(
+            Abort=Abort,
+            ROUTES=("streamed", "planned"),
+            APPROACH_RADIUS_M=0.1,
+            approach_yaw=lambda c: 30.0,
+            grasp_orientation=lambda yaw_deg=0.0: np.eye(3),
+            view_joints=lambda *a: None,  # no seed: the view by pose, on the mock arm
+            grab=_fake_grasp_grab,
+        ),
         "scene": SimpleNamespace(
             locate_container=_locate_container_unused,
             tool_T_cam=_tool_T_cam_unused,
@@ -252,7 +263,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
         node.made.append(made)
         return made
 
-    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion, mock_outcome=None):
+    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion, route, radius, mock_outcome=None):
         node.grabs.append((wrist, scene_cam, detections))
         for phase, pct in steps:
             run_ctx.progress(phase, pct)
@@ -288,6 +299,9 @@ class _MockArm:
 
     def go_to_ee_pose(self, *a, **kw):
         return True
+
+    def raw_joints(self):  # arm.py's MOCK_JOINTS
+        return [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
 
 
 def make_mock(scope, ctx, **cfg):

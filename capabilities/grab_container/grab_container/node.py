@@ -6,11 +6,15 @@ Action `grab`:
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
   3. grasp (grasp.grab): the students' YOLO brim detector and a circle fit find the grasp point,
-     then open, approach (view -> pre-grasp -> grasp in one motion, self.arm.go_to_ee_poses), close and
-     raise a little with the gripper turned level, holding it.
-The detector loads in the background from the node's start. Every move is a cuRobo move
-(self.arm.go_to_*); the goal's `impedance` runs them all on the driver's joint
-impedance controller (`impedance_gains`) instead of stiff position control. Action `park`: the scan
+     then open part way, go into the grasp by the goal's `route`, close and raise a little, holding it:
+     planned: cuRobo, view -> pre-grasp -> grasp in one motion (self.arm.go_to_ee_poses), the last leg
+              HOLD_FIXED, and a planned raise with the gripper turned level. Needs a world without the
+              counter.
+     streamed (default): one streamed move (grasp.stream) from the view into the grasp, through the
+              pre-grasp corner rounded to `approach_radius_m`, and a streamed raise straight up.
+The detector loads in the background from the node's start. Every other move is a cuRobo move
+(self.arm.go_to_*); the goal's `impedance` runs those on the driver's joint impedance controller
+(`impedance_gains`) instead of stiff position control. Action `park`: the scan
 pose by a direct joint move, for when cuRobo refuses the start state. A failed check stops the run
 with the arm holding where it is (EngineError "refused").
 
@@ -33,7 +37,7 @@ from types import SimpleNamespace
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.arm import HOLD_LEVEL, IMPEDANCE
+from capability_engine.arm import IMPEDANCE
 from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
@@ -53,6 +57,14 @@ PARAMS = {
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     # the tool point along the approach from the brim's outer edge (m; negative: short of it)
     "grasp_depth_m": grasp.GRASP_DEPTH_M,
+    # the grasp target's nudge off the detected brim edge (m, arm frame x, y, z): the wrist camera's
+    # calibration error at the view (gen_1_5 2026-12-02: the edge read ~2 cm high, ~1 cm far)
+    "grasp_offset_m": [0.0, 0.0, 0.0],
+    # where round the brim to grasp (deg from the point nearest the arm's base, counter-clockwise from
+    # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
+    "grasp_around_deg": 30.0,
+    # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)
+    "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
     "detect_frames": grasp.N_FRAMES,
     # where grab starts (rad, arm_joint_1..7, as /joint_states reports them): the flatbot's, read
@@ -71,7 +83,15 @@ PARAMS = {
     "mock_phase_s": 1.0,
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
-GRAB = {"type": "object", "properties": {**EXECUTE["properties"], "impedance": {"type": "boolean", "default": False}}}
+GRAB = {
+    "type": "object",
+    "properties": {
+        **EXECUTE["properties"],
+        "impedance": {"type": "boolean", "default": False},
+        "route": {"type": "string", "enum": list(grasp.ROUTES), "default": grasp.ROUTES[0]},
+        "approach_radius_m": {"type": "number", "minimum": 0.0, "default": grasp.APPROACH_RADIUS_M},
+    },
+}
 
 # The tupperware's perception classes: "food container" is the scene segmenter's class (scene.CONTAINER_CLASS);
 # "food_container" the same without its space, for a selection typed by hand (as microwave_place's)
@@ -164,6 +184,11 @@ class Capability(CapabilityEngine):
         self._mock_attempts = {}
         grasp.GRASP_DEPTH_M = self.cfg["grasp_depth_m"]
         grasp.N_FRAMES = self.cfg["detect_frames"]
+        grasp.GRASP_OFFSET_BASE = np.asarray(self.cfg["grasp_offset_m"], dtype=float)
+        grasp.GRASP_AROUND_DEG = float(self.cfg["grasp_around_deg"])
+        grasp.STREAM_SPEED_SCALE = float(self.cfg["stream_speed_scale"])
+        if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
+            raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -223,11 +248,17 @@ class Capability(CapabilityEngine):
                 self.model = ThreadPoolExecutor(1).submit(self._load_model)
             gains = self.cfg["impedance_gains"]
             motion = {"control_mode": IMPEDANCE, "gains": gains} if params.get("impedance") else {}
+            route = params.get("route", grasp.ROUTES[0])
+            radius = params.get("approach_radius_m", grasp.APPROACH_RADIUS_M)
+            if route not in grasp.ROUTES or not isinstance(radius, int | float) or radius < 0:  # dry runs too
+                raise EngineError(
+                    "bad_params", f"route {route!r} / approach_radius_m {radius!r}: route is one of {grasp.ROUTES}"
+                )
             if self.mock:  # no real camera/tf/detections subscriptions to make
                 wrist, scene_cam, detections = None, None, None
             else:
                 wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
-            result = self._grab(wrist, scene_cam, detections, execute, log, ctx, motion, mock_outcome)
+            result = self._grab(wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome)
             extra = {"mock": True} if self.mock else {}
             return {**result, **extra, "note": note}
         except grasp.Abort as e:
@@ -352,7 +383,7 @@ class Capability(CapabilityEngine):
                 ui.done(ui_text.DONE if result.get("raised", True) else ui_text.DONE_NOT_RAISED)
             return result
 
-    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, mock_outcome=None):
+    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome=None):
         """mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
         mock_outcome immediately beside its real check, raising grasp.Abort just as the real one would -- a
         change to this order, or to what a step checks, is automatically the mock's too. self.arm's calls are
@@ -394,21 +425,29 @@ class Capability(CapabilityEngine):
         else:
             c, obj = scene.locate_container(detections, scene_cam)
             t_T_c = scene.tool_T_cam(self.arm, wrist)
-        pos, quat = scene.view_pose(c, grasp.grasp_orientation(), t_T_c)
-        log(f"{obj.instance_id} ({obj.score:.2f}) at {np.round(c, 3)}; view from {np.round(pos, 3)}")
+        yaw = grasp.approach_yaw(c)
+        pos, quat = scene.view_pose(c, grasp.grasp_orientation(yaw), t_T_c)
+        log(f"{obj.instance_id} ({obj.score:.2f}) at {np.round(c, 3)}; yaw {yaw:.0f} deg; view {np.round(pos, 3)}")
         located = {"container": obj.instance_id, "container_point": c.tolist(), "view_pose": pos.tolist()}
         pace()
         if not execute:
             plan = self.arm.plan_to_pose(pos, quat, home)  # from home, where the run will start
             if not plan.success:
                 raise grasp.Abort(f"view: cuRobo found no path ({plan.message}) -- arm not commanded")
-            log(f"view             cuRobo {len(plan.t):3d} pts  {plan.t[-1]:.1f} s")
+            q = np.round(np.degrees(plan.q[-1])).astype(int).tolist()
+            log(f"view             cuRobo {len(plan.t):3d} pts  {plan.t[-1]:.1f} s  joints by pose (deg): {q}")
+            grasp.view_joints(self.arm, pos, quat, c, yaw, home, log)
             log("DRY: located and planned the view only (the grasp is detected from the view)")
             return {"executed": False, **located}
         ctx.progress("view", 5.0)
         if mock_outcome is not None and mock_outcome.step == "view":
             raise grasp.Abort(mock_outcome.message)
-        if not self.arm.go_to_ee_pose(pos, quat, "view", **motion):
+        q_view = grasp.view_joints(self.arm, pos, quat, c, yaw, self.arm.raw_joints(), log)
+        if q_view is not None:
+            ok = self.arm.go_to_joint_config(q_view, "view", **motion)
+        else:
+            ok = self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+        if not ok:
             raise grasp.Abort(f"view: {self.arm.last_error} -- HOLDING HERE")
         if self.mock:
             log("wrist image turned 0 deg for the detector (mock: no real camera)")
@@ -416,23 +455,24 @@ class Capability(CapabilityEngine):
             log(f"wrist image turned {90 * wrist.set_upright()} deg for the detector (world up = image up)")
         pace()
         model = None if self.mock else self._model()
-        return {
-            **located,
-            **grasp.grab(
-                self.arm,
-                wrist,
-                model,
-                True,
-                log,
-                ctx.progress,
-                HOLD_LEVEL,
-                mock=self.mock,
-                mock_outcome=mock_outcome,
-                pace=pace,
-                held=held,
-                **motion,
-            ),
-        }
+        grabbed = grasp.grab(
+            self.arm,
+            wrist,
+            model,
+            True,
+            log,
+            ctx.progress,
+            pos,
+            route,
+            radius,
+            yaw,
+            mock=self.mock,
+            mock_outcome=mock_outcome,
+            pace=pace,
+            held=held,
+            **motion,
+        )
+        return {**located, **grabbed}
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):
         from .camera import Camera
