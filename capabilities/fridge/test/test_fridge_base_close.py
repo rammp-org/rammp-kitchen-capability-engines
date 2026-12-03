@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
 from fridge import base_close as bc
 from fridge.kinematics import Chain
 

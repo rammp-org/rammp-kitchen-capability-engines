@@ -38,11 +38,10 @@ from functools import partial
 
 import numpy as np
 import rammp_arm
+from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
 from door_common import open_door as shared_open
-
-from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 
 from . import base_close, base_drive, close_door, constants, motion, open_door, push_open, ui_text
 from .kinematics import Chain
@@ -242,12 +241,11 @@ def _base_topics():
     (DriveCommand, and TwistSetpoint: this node's own twists, token included), and its odometry. Names from
     capability_engine.base, so they are the ones self.base uses. QoS as their publishers': best-effort, except
     ControlStatus (reliable, latched: transient_local, depth 1)."""
+    from capability_engine import base as B
     from nav_msgs.msg import Odometry
     from rammp_base_interfaces.msg import DriveCommand, MibStatus, TwistSetpoint
     from rammp_common_interfaces.msg import ControlStatus
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-
-    from capability_engine import base as B
 
     latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     return [
@@ -661,7 +659,7 @@ class Capability(CapabilityEngine):
         if not isinstance(params.get("execute", False), bool) or not isinstance(settings["home"], bool):
             raise EngineError("bad_params", "'execute' and 'home' must be booleans", recoverable=True)
         for key, value in settings.items():
-            if key != "home" and (isinstance(value, bool) or not isinstance(value, (float, int))):
+            if key != "home" and (isinstance(value, bool) or not isinstance(value, float | int)):
                 raise EngineError("bad_params", f"'{key}' must be a number", recoverable=True)
         if not 0.0 < settings["base_speed"] <= self.cfg["base_max_speed"]:
             raise EngineError(

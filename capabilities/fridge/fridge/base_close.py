@@ -43,8 +43,14 @@ WAYPOINT_PAST_M = 0.12  # the reach-round passes this far beyond the free edge
 WAYPOINT_BLEND_M = 0.06
 # the chair's outline in arm_mount (x forward, y left), from the twin's chair boxes (casters, footrest), and the
 # clearance kept from it to the door and the cabinet while the base drives
-CHAIR_X = (-0.97, 0.27)
-CHAIR_Y = (-0.64, 0.06)
+# boxes (x0, x1, y0, y1, z0, z1) from door_common/chair's layers (gen_1_5; the floor is at z -0.50): the body back to
+# the left drive wheel and seat (y to 0.06, x to 0.09); in front of it the casters and footrest, low (y to -0.04, z to
+# -0.33); and the legs, lap and armrest (y to -0.17). The open door is checked against the boxes at its height only
+CHAIR_BOXES = (
+    (-0.97, 0.09, -0.64, 0.06, -0.51, 1.10),
+    (0.09, 0.27, -0.64, -0.04, -0.51, -0.33),
+    (0.09, 0.27, -0.64, -0.17, -0.52, 0.41),
+)
 CHAIR_MARGIN_M = 0.08
 # Pad the clearance timeline for odometry sampling/transport and for detecting the start through the plant lag.
 CLEAR_ODOM_PAD_S = 0.15
@@ -57,6 +63,7 @@ LEAD_M = 0.014
 SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.08  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
 BACK_OFF_M = 0.06
+SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01
 HAND_ACCEL = 0.15  # m/s^2
@@ -69,7 +76,7 @@ M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static,
 
 # goal settings (the action's schema) -> default
 SETTINGS = {
-    "base_speed": 0.06,  # m/s, the base's cruise
+    "base_speed": 0.04,  # m/s cruise (12-02 look: 22 cm clear at 4 cm/s, 14 at 6: the base leads the hand less)
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
     "arm_speed": 0.5,  # speed_scale of the reach-round, the back-off and home
@@ -293,14 +300,18 @@ def chair_clear(door, start, goal, base_m, base_speed=SETTINGS["base_speed"]):
 
 
 def _chair_clear_at(door, hand, dx):
-    x0, x1 = CHAIR_X[0] - CHAIR_MARGIN_M + dx, CHAIR_X[1] + CHAIR_MARGIN_M + dx
-    y0, y1 = CHAIR_Y[0] - CHAIR_MARGIN_M, CHAIR_Y[1] + CHAIR_MARGIN_M
     pts = door_points(door, hand_angle_deg(door, hand))
-    if np.any((pts[:, 0] > x0) & (pts[:, 0] < x1) & (pts[:, 1] > y0) & (pts[:, 1] < y1)):
-        return False
-    corners = np.array([[x1, y0, 0.0], [x1, y1, 0.0]])
-    distance = (corners - door["front_c"]) @ door["front_n"]
-    return bool(np.all(distance >= 0 if door["front_n"][0] < 0 else distance <= 0))
+    m = CHAIR_MARGIN_M
+    for x0, x1, y0, y1, z0, z1 in CHAIR_BOXES:
+        x0, x1, y0, y1 = x0 - m + dx, x1 + m + dx, y0 - m, y1 + m
+        level = z1 + m > door["z"][0] and z0 - m < door["z"][1]
+        if level and np.any((pts[:, 0] > x0) & (pts[:, 0] < x1) & (pts[:, 1] > y0) & (pts[:, 1] < y1)):
+            return False
+        corners = np.array([[x1, y0, 0.0], [x1, y1, 0.0]])
+        distance = (corners - door["front_c"]) @ door["front_n"]
+        if not np.all(distance >= 0 if door["front_n"][0] < 0 else distance <= 0):
+            return False
+    return True
 
 
 def base_distance(door, start, goal, base_max, base_speed=SETTINGS["base_speed"]):
@@ -398,24 +409,30 @@ class Close:
     odometry shows the base moving (MOVED_M), then goes at the speed that reaches the seat as the base ends."""
 
     def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop):
-        self.fk, self.quat_o, self.force_stop = fk, R.from_quat(quat), force_stop
+        self.fk, self.force_stop, self.goal = fk, force_stop, np.asarray(goal, float)
         self.est = BaseEstimate(*odom)
-        x0, y0, h0 = odom
-        R0 = _rot_z(h0)
-        self.p0 = np.array([x0, y0, 0.0]) + R0 @ M_IN_BASE
-        self.start_o, self.u_o = R0 @ start + self.p0, R0 @ ((goal - start) / np.linalg.norm(goal - start))
-        self.rot_o = R.from_matrix(R0) * self.quat_o
-        self.L_seat = float(np.linalg.norm(goal - start)) - SEAT_M
-        self.L = self.L_seat + SEAT_M + EXT_M
-        self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
         self.odom0 = odom
-        self.v_hand = _hand_cruise(self.L_seat, self.base) if self.base else V_CAP
+        self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
+        self.anchor(start, quat)
         self.t_cmd = None  # when the base was first commanded
         self.lag = None  # the base's start-up lag (s), once it moved
         self.moving = self.base is None
         self.s_cmd = self.v = 0.0
         self.f0, self.over, self.prog, self.why = None, 0, None, None
         self.trace = []
+
+    def anchor(self, start, quat):
+        """The line from `start` (arm_mount, the base where odom0 has it) to the goal, the tool's orientation `quat`
+        held, both fixed in the room. stream_close calls it again once the impedance has settled the arm."""
+        x0, y0, h0 = self.odom0
+        R0 = _rot_z(h0)
+        self.quat_o = R.from_quat(quat)
+        self.p0 = np.array([x0, y0, 0.0]) + R0 @ M_IN_BASE
+        self.start_o, self.u_o = R0 @ start + self.p0, R0 @ ((self.goal - start) / np.linalg.norm(self.goal - start))
+        self.rot_o = R.from_matrix(R0) * self.quat_o
+        self.L_seat = float(np.linalg.norm(self.goal - start)) - SEAT_M
+        self.L = self.L_seat + SEAT_M + EXT_M
+        self.v_hand = _hand_cruise(self.L_seat, self.base) if self.base else V_CAP
 
     def mount_pose(self):
         R_ = _rot_z(self.est.h)
@@ -507,6 +524,10 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
     from capability_engine import BaseError
 
     with arm.stream("joint_velocity_impedance", gains=GAINS, timeout_s=0.2) as stream:
+        for _ in range(round(SETTLE_S / DT)):  # the impedance takes the arm's weight (it sags ~15 mm): then anchor
+            stream.send(np.zeros(7))
+            clock.sleep(DT)
+        close.anchor(*close.fk.pose(np.asarray(arm.joint_states().position, float)))
         k, stopping, last_stamp, odom_t = 0, None, None, clock.monotonic()
         try:
             while True:
