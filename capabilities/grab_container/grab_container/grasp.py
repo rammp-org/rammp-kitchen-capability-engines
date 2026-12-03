@@ -24,8 +24,10 @@ from collections import Counter
 
 import cv2
 import numpy as np
-from capability_engine.arm import PoseTarget
+from capability_engine.arm import HOLD_FIXED, PoseTarget
 from scipy.spatial.transform import Rotation
+
+from . import stream
 
 GRAB_CLASS = "grabber"
 
@@ -34,20 +36,26 @@ GRAB_CLASS = "grabber"
 # ============================================================
 # ---- SIDE PINCH of the flat black brim: reach in horizontally, one finger above
 #      the brim, one below. Tune these three while watching a dry/slow run. ----
-APPROACH_YAW_DEG = 0.0  # which horizontal direction (base frame, about +z) the gripper
-#   reaches ALONG. 0 = +x. Rotate if it comes from a blocked side.
-APPROACH_TILT_DEG = 75.0  # 0 = straight top-down pinch, 90 = pure horizontal side approach.
-#   she wants ~horizontal; back off toward 75-80 for a slight down-tilt.
+GRASP_AROUND_DEG = 30.0  # where round the brim to grasp: this far from the point nearest the arm's
+#   base, counter-clockwise seen from above. The gripper reaches radially, so its approach yaw is the
+#   base -> container direction plus this. At 0 the elbow folds to joint 4's limit for a container
+#   ~0.8 m out (gen_1_5 2026-12-02, cuRobo: no IK at 0, 0.10 rad margin at -15, ~0.5 rad at +30).
+APPROACH_TILT_DEG = 80.0  # 0 = straight top-down pinch, 90 = pure horizontal side approach.
+#   Was 75; 80 is the hand-placed grasp that held the brim on gen_1_5 (2026-12-02, 79.8).
 FINGER_ROLL_DEG = 90.0  # roll the fingers about the approach axis. If they come out stacked
 #   the WRONG way (side-by-side instead of top/bottom), set this to 90.
 # Fine-nudge the grasp target off the detected point, BASE frame [dx, dy, dz] meters (z up).
 GRASP_OFFSET_BASE = np.array([0.0, 0.0, 0.0])
 # The tool point along the approach from the brim's outer edge (negative: short of it). On the
 # flatbot 2026-10-28, -0.003 grasped cleanly and +0.003 went too deep; on 2026-10-29 -0.003
-# still bumped the container's inside.
-GRASP_DEPTH_M = -0.008
+# still bumped the container's inside. gen_1_5 2026-12-02 (tilt 80, GRIP_OPEN 0.35): -0.005 held,
+# a centimetre deeper than a hand-placed grasp that held too shallow.
+GRASP_DEPTH_M = -0.005
 
 STANDOFF_M = 0.10
+# the planned route's pre-grasp is closer: 10 cm back along the near-horizontal approach the flange is
+# ~48 cm out and cuRobo finds no IK for a container ~0.75 m out (gen_1_5 2026-12-02: 8 cm none, 6 cm 3/3)
+PLANNED_STANDOFF_M = 0.06
 RAISE_M = 0.06
 
 N_FRAMES = 5
@@ -68,13 +76,28 @@ MOCK_EDGE_M = np.array([0.42, 0.0, 0.08])
 MOCK_RING = {"radius": RING_RADIUS_M, "spread_m": 0.001, "fit_rms_m": 0.0015, "conf": 0.95, "rejected": "none"}
 
 # gripper
-GRIP_OPEN = 0.0
+GRIP_OPEN = 0.35  # part open. Fully open (0.0) the lower finger hangs ~6.8 cm below the tool, below the
+#   counter with the brim 5.5 cm up (gen_1_5 2026-12-02); 0.35 clears it and still spans the brim
 GRIP_CLOSE = 1.0  # CLOSE stalls on the ring at the force ceiling
 GRIP_SPEED = 1.0
 GRIP_FORCE = 0.5  # force = motor-current ceiling, not a force setpoint
 GRIP_SETTLE_S = 2.0
 BLEND_M = 0.02  # view -> pre-grasp -> grasp is one motion (go_to_ee_poses): the pre-grasp corner cut
 APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves run at arm.go_to_speed_scale
+# ---- grab's routes from the view into the grasp:
+#   planned: cuRobo, view -> pre-grasp -> grasp blended (go_to_ee_poses), the last leg HOLD_FIXED, then a
+#            planned raise. Needs a world without the counter: with it, cuRobo refuses the grasp (the
+#            open fingers are inside its padding).
+#   streamed: one streamed move (stream.stream_move) from the view along view -> pre-grasp -> grasp with
+#            the pre-grasp corner rounded by a fillet of `approach_radius_m` (shrunk to fit), the last
+#            APPROACH_STRAIGHT_M at least straight in; then a streamed raise. Nothing near the counter
+#            is planned, so it works with the counter in the world too.
+ROUTES = ("streamed", "planned")
+APPROACH_RADIUS_M = 0.10  # the fillet: large, so the default is as near one arc as the lines allow
+APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to the brim
+STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
+STREAM_RAISE_SPEED_MPS = 0.015
+STREAM_SPEED_SCALE = 1.0  # scales both streamed speeds above and stream.ROT_SPEED_RADPS
 
 # Custom scan pose, captured from /joint_states (already in RADIANS — no np.radians()).
 # Camera looks at the box; joints are mid-range (joint 4 off its limit). To change it:
@@ -131,10 +154,10 @@ def ring_in_frame(m, dm, K, R, t):
     return c, r, h, rms
 
 
-def detect_ring(camera, model):
-    """The brim's outer edge facing the approach (base frame), agreed by N_FRAMES new frames, and the
+def detect_ring(camera, model, yaw_deg):
+    """The brim's outer edge facing the approach at `yaw_deg` (base frame), agreed by N_FRAMES new frames, and the
     numbers behind it. Abort when the ring is not seen, fits badly, or the frames disagree."""
-    a = grasp_orientation()[:2, 2]
+    a = grasp_orientation(yaw_deg)[:2, 2]
     a /= np.linalg.norm(a)  # the approach, horizontal
     rings, confs, rejected = [], [], Counter()
     after = None
@@ -176,11 +199,17 @@ def detect_ring(camera, model):
     }
 
 
-def grasp_orientation():
-    """Build the grasp rotation for a SIDE pinch of the flat brim.
+def approach_yaw(c):
+    """The approach's yaw (deg, base frame) for a container at `c`: GRASP_AROUND_DEG round the brim
+    from the point nearest the base."""
+    return float(np.degrees(np.arctan2(c[1], c[0]))) + GRASP_AROUND_DEG
+
+
+def grasp_orientation(yaw_deg):
+    """Build the grasp rotation for a SIDE pinch of the flat brim, reaching along `yaw_deg`.
     Tool axes: z = approach (into object), y = finger separation, x = the third.
     yaw/tilt aim the approach; roll spins the fingers about it."""
-    yaw, tilt, roll = np.radians([APPROACH_YAW_DEG, APPROACH_TILT_DEG, FINGER_ROLL_DEG])
+    yaw, tilt, roll = np.radians([yaw_deg, APPROACH_TILT_DEG, FINGER_ROLL_DEG])
     a = np.array(
         [np.sin(tilt) * np.cos(yaw), np.sin(tilt) * np.sin(yaw), -np.cos(tilt)]
     )  # approach: tilt=0 -> straight down, 90 -> horizontal
@@ -196,15 +225,37 @@ def grasp_orientation():
     return np.column_stack([t, s, a])  # columns = world dirs of tool x, y(sep), z(approach)
 
 
-def grasp_targets(p_detected):
+def grasp_targets(p_detected, yaw_deg):
     """(pre-grasp, grasp, raise) tool positions and the grasp rotation, from the detected
     outer edge of the brim (detect_ring) in the base frame."""
     p_base = np.asarray(p_detected, dtype=float) + GRASP_OFFSET_BASE
-    R = grasp_orientation()
+    R = grasp_orientation(yaw_deg)
     approach = R @ np.array([0, 0, 1.0])
     p_base = p_base + GRASP_DEPTH_M * approach
     pre = p_base - STANDOFF_M * approach
     return pre, p_base, p_base + np.array([0, 0, RAISE_M]), R
+
+
+def view_joints(arm, view_pos, view_quat, c, yaw_deg, start, log):
+    """The view pose's joints on the grasp's IK branch, or None: cuRobo's IK for the grasp at the
+    scene's container point `c` (planned from `start`), then a plan from there back to the view; its
+    last point. The approach (streamed: the driver's local IK from wherever the view left the arm)
+    then starts on the branch it ends on, and the wrist need not swing through q6 = 0 on the way
+    (gen_1_5 2026-12-02: a view on another branch tripped the force stop mid-turn, twice). `c` is a
+    few cm off the brim edge the wrist camera finds later; near enough to pick the branch."""
+    _, p_grasp, _, R = grasp_targets(c, yaw_deg)
+    to_grasp = arm.plan_to_pose(p_grasp, Rotation.from_matrix(R).as_quat(), start)
+    if not to_grasp.success or not len(to_grasp.q):  # no samples: the mock arm's plans
+        log(f"view joints: no grasp IK from the scene point ({to_grasp.message}) -- the view by pose")
+        return None
+    back = arm.plan_to_pose(view_pos, view_quat, to_grasp.q[-1])
+    if not back.success or not len(back.q):
+        log(f"view joints: no plan grasp -> view ({back.message}) -- the view by pose")
+        return None
+    q = back.q[-1]
+    deg = [np.round(np.degrees(x)).astype(int).tolist() for x in (q, to_grasp.q[-1])]
+    log(f"view joints from the grasp's branch (deg): {deg[0]} at the view, {deg[1]} at the grasp")
+    return [float(x) for x in q]
 
 
 def level(R):
@@ -225,52 +276,80 @@ def grab(
     execute,
     log,
     progress,
-    grasp_hold=0,
+    view,
+    route="streamed",
+    radius=APPROACH_RADIUS_M,
+    yaw_deg=0.0,
     mock=False,
     mock_outcome=None,
     pace=lambda: None,
     held=lambda: None,
     **motion,
 ):
-    """Detect the ring, then open, approach (view -> pre-grasp -> grasp as one motion, the
-    pre-grasp corner blended), close, and raise with the gripper turned level. Dry run (`execute`
-    False): detect and plan the approach and the raise with cuRobo, nothing moves. `motion`: the
-    moves' keyword arguments (control_mode, gains). `grasp_hold`: the grasp waypoint's hold
-    (HOLD_*), the pre-grasp -> rim leg (default 0, HOLD_NONE). Returns the result payload.
+    """Detect the ring from the view (the arm at tool position `view`), open to GRIP_OPEN, go into the
+    grasp by `route` (ROUTES), close, and raise RAISE_M. planned: cuRobo blends view -> pre-grasp ->
+    grasp (the last leg HOLD_FIXED) and plans the raise, the gripper turned level. streamed: one
+    streamed move from the view through the pre-grasp corner (a fillet of `radius`) into the grasp,
+    and a streamed raise straight up. Dry run (`execute` False): detect and plan (planned) or lay out
+    (streamed) the moves, nothing moves. `motion`: the planned moves' keyword arguments (control_mode,
+    gains); the streams use ee_twist. Returns the result payload.
 
     mock (mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry from node.py, or None): the SAME checks
     run, in the SAME order, as a real call -- `arm`'s own calls stay unconditional (ArmInterface is itself
     mock-aware), only detect_ring's real camera + model read is swapped for MOCK_EDGE_M/MOCK_RING at
-    exactly the point the real one would be read, and mock_outcome's check sits immediately beside each
-    step's real one, raising Abort just as it would. `pace` (node.py's mock_phase_s wait): called after
-    every step that doesn't fail; a no-op by default, so a real (non-mock) call need not pass one.
-    `held` (node.py's world-state write): called once, right after the gripper closes on the brim --
-    before that step's own `pace()`, so a cancel right after the grip still leaves it written; a
-    no-op by default, so a real (non-mock) call, or a dry run, need not pass one."""
+    exactly the point the real one would be read, and the streamed moves are skipped (the mock arm does
+    not move under a stream, so its /ee_state never reaches the path's end). mock_outcome's check sits
+    immediately beside each step's real one, raising Abort just as it would. `pace` (node.py's
+    mock_phase_s wait): called after every step that doesn't fail; a no-op by default, so a real
+    (non-mock) call need not pass one. `held` (node.py's world-state write): called once, right after the
+    gripper closes on the brim -- before that step's own `pace()`, so a cancel right after the grip still
+    leaves it written; a no-op by default, so a real (non-mock) call, or a dry run, need not pass one."""
+    if route not in ROUTES:
+        raise Abort(f"route {route!r}: not one of {ROUTES}")
     why = arm.not_ready()
     if why is not None:
         raise Abort(why)
     progress("detect", 0.0)
     if mock_outcome is not None and mock_outcome.step == "detect":
         raise Abort(mock_outcome.message)
-    edge, ring = (MOCK_EDGE_M, MOCK_RING) if mock else detect_ring(camera, model)
+    edge, ring = (MOCK_EDGE_M, MOCK_RING) if mock else detect_ring(camera, model, yaw_deg)
     log(
         f"ring: radius {ring['radius'] * 100:.2f} cm, {N_FRAMES} frames agree to {ring['spread_m'] * 1000:.1f} mm, "
         f"fit rms <= {ring['fit_rms_m'] * 1000:.1f} mm, conf >= {ring['conf']:.2f} (rejected: {ring['rejected']})"
     )
-    pre, p_grasp, p_raise, R = grasp_targets(edge)
+    pre, p_grasp, p_raise, R = grasp_targets(edge, yaw_deg)
     quat = Rotation.from_matrix(R).as_quat()
-    log(f"grab point base xyz {np.round(p_grasp, 3)}  approach {np.round(R[:, 2], 2)}")
+    log(f"grab point base xyz {np.round(p_grasp, 3)}  approach {np.round(R[:, 2], 2)}  route {route}")
     result = {
         "executed": execute,
+        "route": route,
         "grasp_point": p_grasp.tolist(),
         "approach": R[:, 2].tolist(),
         "ring": ring,
     }
+    if route == "streamed":
+        return _grab_streamed(
+            arm,
+            execute,
+            log,
+            progress,
+            result,
+            view,
+            pre,
+            p_grasp,
+            p_raise,
+            quat,
+            radius,
+            mock,
+            mock_outcome,
+            pace,
+            held,
+        )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
+    pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
     through = [
         PoseTarget(tuple(pre), tuple(quat), blend_radius=BLEND_M, speed_scale=APPROACH_SPEED_SCALE),
-        PoseTarget(tuple(p_grasp), tuple(quat), hold=grasp_hold, speed_scale=APPROACH_SPEED_SCALE),
+        PoseTarget(tuple(p_grasp), tuple(quat), hold=HOLD_FIXED, speed_scale=APPROACH_SPEED_SCALE),
     ]
     pace()
 
@@ -310,6 +389,59 @@ def grab(
     progress("raise", 85.0)
     result["raised"] = arm.go_to_ee_pose(p_raise, quat_raise, "raise", **motion)
     log("raised + holding" if result["raised"] else f"raise skipped ({arm.last_error}) -- holding in place")
+    return result
+
+
+def _grab_streamed(
+    arm, execute, log, progress, result, view, pre, p_grasp, p_raise, quat, radius, mock, mock_outcome, pace, held
+):
+    """grab's streamed route from the view: one move view -> (pre-grasp, rounded) -> grasp, close, and a
+    straight raise, both on the driver's ee_twist stream (stream.stream_move). mock, mock_outcome, pace,
+    held: grab's."""
+    approach = stream.FilletPath(view, pre, p_grasp, radius, APPROACH_STRAIGHT_M)
+    lift = stream.FilletPath(p_grasp, None, p_raise)
+    result["approach_path"] = {"length_m": approach.length, "radius_m": approach.radius}
+    if not execute:
+        log(
+            f"DRY: streamed approach {approach.length * 100:.1f} cm (fillet r {approach.radius * 100:.1f} cm), "
+            f"raise {lift.length * 100:.1f} cm -- streamed moves are not planned"
+        )
+        return result
+    pace()
+    progress("grasp", 10.0, "opening")
+    arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    pace()
+    progress("approach", 30.0, "view -> grasp, one streamed arc", pausable=False)  # a stream runs to its end or stops
+    if mock_outcome is not None and mock_outcome.step == "approach":
+        raise Abort(mock_outcome.message)
+    try:
+        k = STREAM_SPEED_SCALE
+        result["approach_stream"] = (
+            {"mock": True}
+            if mock
+            else stream.stream_move(
+                arm, approach, quat, k * STREAM_APPROACH_SPEED_MPS, "approach", log, k * stream.ROT_SPEED_RADPS
+            )
+        )
+    except stream.Abort as e:
+        raise Abort(str(e)) from e
+    pace()
+    progress("grasp", 70.0, "closing")
+    arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    held()
+    pace()
+    progress("raise", 85.0, pausable=False)
+    try:  # a stop on the raise (a heavy container trips the force stop) holds the grip where it is
+        result["raise_stream"] = (
+            {"mock": True}
+            if mock
+            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+        )
+        result["raised"] = True
+        log("raised + holding")
+    except stream.Abort as e:
+        result["raised"] = False
+        log(f"raise stopped ({e}) -- holding in place")
     return result
 
 

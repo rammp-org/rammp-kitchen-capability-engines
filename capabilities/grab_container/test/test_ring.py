@@ -6,6 +6,7 @@ import types
 
 import numpy as np
 import pytest
+from capability_engine.arm import HOLD_FIXED, Plan
 from scipy.spatial.transform import Rotation
 
 from grab_container import grasp
@@ -105,26 +106,40 @@ def frames(centres):
     return out
 
 
-def test_detect_ring_returns_the_edge_facing_the_approach():
+@pytest.mark.parametrize("yaw", [0.0, 30.0])
+def test_detect_ring_returns_the_edge_facing_the_approach(yaw):
     cam = FakeCamera(frames([CENTRE] * grasp.N_FRAMES))
-    edge, ring = grasp.detect_ring(cam, FakeModel(cam))
-    a = grasp.grasp_orientation()[:2, 2]
-    a /= np.linalg.norm(a)
+    edge, ring = grasp.detect_ring(cam, FakeModel(cam), yaw)
+    a = np.array([np.cos(np.radians(yaw)), np.sin(np.radians(yaw))])  # the approach, horizontal
+    assert np.allclose(grasp.grasp_orientation(yaw)[:2, 2] / np.linalg.norm(grasp.grasp_orientation(yaw)[:2, 2]), a)
     assert np.linalg.norm(edge - [*(CENTRE - grasp.RING_RADIUS_M * a), HEIGHT]) < 1e-3
     assert ring["spread_m"] < 1e-3 and ring["conf"] == 0.9
+
+
+def test_approach_yaw_is_round_the_brim_from_the_base(monkeypatch):
+    monkeypatch.setattr(grasp, "GRASP_AROUND_DEG", 30.0)
+    c = np.array([0.79, -0.14])  # 10 deg clockwise of +x
+    assert grasp.approach_yaw(c) == pytest.approx(np.degrees(np.arctan2(-0.14, 0.79)) + 30.0)
+    # the grasp point is 30 deg counter-clockwise (from above) round the brim from the base-facing one
+    edge = c - grasp.RING_RADIUS_M * np.array(
+        [np.cos(np.radians(grasp.approach_yaw(c))), np.sin(np.radians(grasp.approach_yaw(c)))]
+    )
+    nearest = c - grasp.RING_RADIUS_M * c / np.linalg.norm(c)
+    u, v = nearest - c, edge - c
+    assert np.degrees(np.arctan2(u[0] * v[1] - u[1] * v[0], u @ v)) == pytest.approx(30.0)
 
 
 def test_detect_ring_refuses_too_few_frames():
     cam = FakeCamera(frames([CENTRE] * (grasp.N_FRAMES - 1)))
     with pytest.raises(grasp.Abort, match="not seen stably"):
-        grasp.detect_ring(cam, FakeModel(cam))
+        grasp.detect_ring(cam, FakeModel(cam), 0.0)
 
 
 def test_detect_ring_refuses_frames_that_disagree():
     centres = [CENTRE] * (grasp.N_FRAMES - 1) + [CENTRE + [0.0, 3 * grasp.AGREE_M]]
     cam = FakeCamera(frames(centres))
     with pytest.raises(grasp.Abort, match="disagree"):
-        grasp.detect_ring(cam, FakeModel(cam))
+        grasp.detect_ring(cam, FakeModel(cam), 0.0)
 
 
 class FakeArm:
@@ -133,12 +148,13 @@ class FakeArm:
     last_error = ""
 
     def __init__(self):
-        self.moves = []
+        self.moves, self.grips = [], []
 
     def not_ready(self):
         return None
 
-    def gripper(self, *a, **kw):
+    def gripper(self, position, *a, **kw):
+        self.grips.append(position)
         return True
 
     def go_to_ee_poses(self, targets, label, **kw):
@@ -150,16 +166,123 @@ class FakeArm:
         return True
 
 
-def test_grab_approaches_in_one_motion_and_raises_level():
+VIEW_POS = np.array([0.83, -0.01, 0.52])
+
+
+def test_grab_planned_approaches_in_one_motion_held_fixed_and_raises_level():
     cam, arm = FakeCamera(frames([CENTRE] * grasp.N_FRAMES)), FakeArm()
     motion = {"control_mode": 1, "gains": "medium"}
-    out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a: None, 1, **motion)
-    assert out["raised"]
+    out = grasp.grab(
+        arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "planned", **motion
+    )
+    assert out["raised"] and out["route"] == "planned"
+    assert arm.grips == [grasp.GRIP_OPEN, grasp.GRIP_CLOSE]
     (label, (pre, at), kw), (raise_label, quat, raise_kw) = arm.moves
     assert (label, kw) == ("approach", motion)
     assert pre.speed_scale == at.speed_scale == grasp.APPROACH_SPEED_SCALE
     assert (pre.blend_radius, at.blend_radius) == (grasp.BLEND_M, 0.0)  # cut the pre-grasp corner
-    assert (pre.hold, at.hold) == (0, 1)  # the hold on the pre-grasp -> rim leg only
+    assert (pre.hold, at.hold) == (0, HOLD_FIXED)  # the hold on the pre-grasp -> rim leg only
+    back = np.subtract(at.pos, pre.pos)
+    assert np.linalg.norm(back) == pytest.approx(grasp.PLANNED_STANDOFF_M)  # on the approach, 6 cm back
     assert (raise_label, raise_kw) == ("raise", motion)
     approach = Rotation.from_quat(quat).as_matrix()[:, 2]
     assert approach[2] == pytest.approx(0.0, abs=1e-9)  # level with the world
+
+
+def test_grab_streamed_arcs_from_the_view_and_raises_straight(monkeypatch):
+    cam, arm = FakeCamera(frames([CENTRE] * grasp.N_FRAMES)), FakeArm()
+    streamed = []
+    monkeypatch.setattr(grasp, "STREAM_SPEED_SCALE", 2.0)
+    monkeypatch.setattr(
+        grasp.stream,
+        "stream_move",
+        lambda arm, path, quat, speed, label, log, rot=None: streamed.append((label, path, quat, speed, rot)) or {},
+    )
+    out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "streamed", 0.05)
+    assert out["raised"] and arm.moves == []  # nothing planned after the view
+    assert arm.grips == [grasp.GRIP_OPEN, grasp.GRIP_CLOSE]
+    (a_label, approach, a_quat, a_speed, a_rot), (r_label, lift, r_quat, r_speed, _) = streamed
+    assert (a_label, a_speed, a_rot, r_label, r_speed) == (  # every streamed speed x STREAM_SPEED_SCALE
+        "approach",
+        2 * grasp.STREAM_APPROACH_SPEED_MPS,
+        2 * grasp.stream.ROT_SPEED_RADPS,
+        "raise",
+        2 * grasp.STREAM_RAISE_SPEED_MPS,
+    )
+    assert np.allclose(approach.p0, VIEW_POS) and np.allclose(approach.p1, out["grasp_point"])
+    assert approach.radius == pytest.approx(0.05)
+    assert np.allclose(lift.p1 - lift.p0, [0, 0, grasp.RAISE_M]) and np.allclose(r_quat, a_quat)
+
+
+def test_grab_streamed_stop_on_the_raise_holds_the_grip(monkeypatch):
+    cam, arm = FakeCamera(frames([CENTRE] * grasp.N_FRAMES)), FakeArm()
+
+    def fake(arm, path, quat, speed, label, log, rot=None):
+        if label == "raise":
+            raise grasp.stream.Abort("raise: force 14.0 N off its start -- stopped, HOLDING HERE")
+        return {}
+
+    monkeypatch.setattr(grasp.stream, "stream_move", fake)
+    out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "streamed")
+    assert out["raised"] is False and arm.grips == [grasp.GRIP_OPEN, grasp.GRIP_CLOSE]
+
+
+def test_grab_streamed_mock_skips_the_streams_and_says_held(monkeypatch):
+    """mock: the mock arm doesn't move under a stream, so the streamed moves are skipped; the rest runs."""
+    arm, steps = FakeArm(), []
+
+    def no_stream(*a, **k):
+        raise AssertionError("a mock grab opened a stream")
+
+    monkeypatch.setattr(grasp.stream, "stream_move", no_stream)
+    out = grasp.grab(
+        arm,
+        None,
+        None,
+        True,
+        lambda s: None,
+        lambda *a, **k: None,
+        VIEW_POS,
+        "streamed",
+        mock=True,
+        held=lambda: steps.append("held"),
+    )
+    assert out["raised"] and out["approach_stream"] == {"mock": True} and steps == ["held"]
+    assert arm.grips == [grasp.GRIP_OPEN, grasp.GRIP_CLOSE]
+
+
+def test_grab_refuses_an_unknown_route():
+    cam, arm = FakeCamera(frames([CENTRE] * grasp.N_FRAMES)), FakeArm()
+    with pytest.raises(grasp.Abort, match="route"):
+        grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "teleport")
+
+
+class PlanArm:
+    """plan_to_pose for grasp.view_joints: each call's (pos, start) recorded; plans end at `ends`."""
+
+    def __init__(self, ends):
+        self.ends, self.calls = list(ends), []
+
+    def plan_to_pose(self, pos, quat, start, hold=0):
+        self.calls.append((np.asarray(pos), list(start)))
+        end = self.ends.pop(0)
+        if end is None:
+            return Plan(False, "IK_FAIL")
+        return Plan(True, "ok", np.array([0.0, 1.0]), np.array([list(start), end]))
+
+
+def test_view_joints_come_from_the_grasp_branch():
+    q_grasp, q_view = [0.1] * 7, [0.2] * 7
+    arm = PlanArm([q_grasp, q_view])
+    c = np.array([0.75, -0.16, 0.2])
+    out = grasp.view_joints(arm, VIEW_POS, [0, 0, 0, 1], c, 30.0, [0.0] * 7, lambda s: None)
+    assert out == q_view
+    (p_grasp, start1), (p_view, start2) = arm.calls
+    assert np.allclose(p_grasp, grasp.grasp_targets(c, 30.0)[1]) and start1 == [0.0] * 7
+    assert np.allclose(p_view, VIEW_POS) and start2 == q_grasp  # back to the view from the grasp
+
+
+@pytest.mark.parametrize("ends", [[None], [[0.1] * 7, None]])
+def test_view_joints_fall_back_to_the_pose(ends):
+    out = grasp.view_joints(PlanArm(ends), VIEW_POS, [0, 0, 0, 1], np.array([0.75, -0.16, 0.2]), 30.0, [0.0] * 7, print)
+    assert out is None

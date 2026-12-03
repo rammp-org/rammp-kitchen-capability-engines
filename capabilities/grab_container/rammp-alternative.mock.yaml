@@ -11,8 +11,12 @@ container:
   # To give make_sim() a model, append "mock_urdf:=/path/to/robot.urdf" (arm.mock_urdf).
   command: ["ros2", "launch", "grab_container", "grab_container.launch.py", "mock:=true"]
 # No `params:` here: they would need `ros2 run`, and this fragment uses `ros2 launch` for mock:=true.
-publishes: [/grab_container/status]
+publishes: [/grab_container/status, /setpoint/twist, /setpoint/gripper]
 subscribes:
+  - /joint_states
+  - /ee_state
+  - /gripper_state
+  - /stream_status
   - /tf
   - /tf_static
   - /wrist_camera/color/image_raw
