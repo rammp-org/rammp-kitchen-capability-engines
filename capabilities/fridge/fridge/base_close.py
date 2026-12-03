@@ -70,7 +70,7 @@ SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anch
 
 DT = 0.01
 HAND_ACCEL = 0.15  # m/s^2
-BASE_ACCEL = 0.04  # m/s^2, the base's commanded trapezoid
+BASE_ACCEL = 0.08  # m/s^2, the base's commanded trapezoid (0.04 never reached 10 cm/s in a 14 cm drive)
 MOVED_M = 0.005  # the base has started once odometry shows this
 TAU_POS, TAU_YAW = 0.25, 1.5  # s: the estimate's pull onto odometry (position, heading)
 TAU_PLANT = 0.25  # s: the base's lag behind its command
@@ -79,7 +79,7 @@ M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static,
 
 # goal settings (the action's schema) -> default
 SETTINGS = {
-    "base_speed": 0.06,  # m/s cruise (12-03: at 4 cm/s the base crept 1 cm in 2.5 s; 12-02 6 cm/s drove)
+    "base_speed": 0.10,  # m/s cruise (12-03: at 4 cm/s it crept 1 cm in 2.5 s; at 6 it reached ~4 cm/s)
     "base_max_m": 0.40,  # the base never drives further than this in the push
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
@@ -462,7 +462,9 @@ class Close:
             self.moving = True
             self.lag = now - self.t_cmd - self.base.time_to(MOVED_M)
             self.prog = (now, self.prog[1])
-        if self.base and sb >= self.base.dist:  # odometry shows the distance: zero, no correction after
+        if self.base and (
+            sb >= self.base.dist or (self.lag is not None and now - self.t_cmd - self.lag >= self.base.t_end)
+        ):  # odometry shows the distance, or the profile has run out: zero and IDLE, no correction after
             self.base_done = True
         v_model = self.base.speed(now - self.t_cmd - self.lag) if (self.base and self.lag is not None) else 0.0
         if self.why or self.base_done:
@@ -539,6 +541,19 @@ def odom_pose(msg):
     return p.x, p.y, math.atan2(2.0 * (o.w * o.z + o.x * o.y), 1.0 - 2.0 * (o.y * o.y + o.z * o.z))
 
 
+def _disable(base):
+    """Ask the MIB for DISABLE (IDLE) now, without waiting: left in AUTONOMOUS on zero twists it drove the chair back
+    ~10 cm (12-03, 20261203_185807); 12-02's runs, which sent DISABLE at once, stayed put. BaseInterface has no call
+    for it (end_action() sends the same DISABLE when the action ends), so this publishes on its command publisher."""
+    from capability_engine import base as B
+    from rammp_base_interfaces.msg import DriveCommand
+
+    with base._lock:
+        pub, status = base._cmd_pub, base._latest.get(B.MIB_STATUS_TOPIC, (None,))[0]
+    if pub is not None and status is not None:
+        pub.publish(DriveCommand(request=DriveCommand.REQUEST_DISABLE, profile=status.active_profile))
+
+
 def stream_close(arm, base, close, clock=time, paused=lambda: False):
     """Run `close` on a joint_velocity_impedance stream: a tick every DT until it stops, then hold while the base
     stops (up to 3 s). The base is commanded every 5th tick (20 Hz) and zeroed at the end. Returns close.why."""
@@ -549,7 +564,7 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
             stream.send(np.zeros(7))
             clock.sleep(DT)
         close.anchor(*close.fk.pose(np.asarray(arm.joint_states().position, float)))
-        k, stopping, last_stamp, odom_t = 0, None, None, clock.monotonic()
+        k, stopping, last_stamp, odom_t, disabled = 0, None, None, clock.monotonic(), 0
         try:
             while True:
                 if paused():
@@ -568,12 +583,21 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
                 if close.why:
                     stopping = stopping or now
                     base.stop()
+                    if disabled < 3 and k % 5 == 0:
+                        _disable(base)
+                        disabled += 1
                     if (abs(close.est.v) < 0.003 and now - stopping > 0.5) or now - stopping > 3.0:
                         break
                 elif k % 5 == 0:
                     if arm.control_status().estopped:
                         raise BaseError("the arm is e-stopped: base stopped")
-                    base.send_twist(vb, 0.0)  # BaseError once the MIB left AUTONOMOUS (a joystick touch)
+                    if close.base_done:
+                        base.stop()
+                        if disabled < 3:
+                            _disable(base)
+                            disabled += 1
+                    else:
+                        base.send_twist(vb, 0.0)  # BaseError once the MIB left AUTONOMOUS (a joystick touch)
                 k += 1
                 clock.sleep(max(0.0, DT - (clock.monotonic() - now)))
         finally:
