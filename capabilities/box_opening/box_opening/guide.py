@@ -59,6 +59,8 @@ until what watches has had no container for LOST_S, as long as a lost one is giv
 import math
 from dataclasses import dataclass, field
 
+from capability_ui import wrap
+
 LOOKING, MOVE, HOLD, READY, GO, TIMED_OUT = "looking", "move", "hold", "ready", "go", "timed_out"
 
 OPEN, CANCEL = "open", "cancel"  # the panel's button ids (CANCEL's label is Stop, as on every capability's panel)
@@ -253,7 +255,9 @@ class Say:
         """The UI bridge's panel (docs/UI_JSON_SCHEMA.md), as the base class's example sends one."""
         return {
             "title": TITLE,
-            "message": self.message,
+            # the UI does not wrap: a long line runs off its screen (capability_ui.wrap, as node.Panel's message).
+            # Unwrapped until review round 1 of 2026-12-02, for messages of up to 63 characters
+            "message": wrap(self.message),
             "progress": {"phase": self.state, "pct": round(float(self.pct), 1), "pausable": False},
             # each with its style, as the bridge's schema asks of every button and the orchestrator's own
             # progress panel sends them (Cancel "warning"): USER_INPUT_JSON_SCHEMA.md 6.3

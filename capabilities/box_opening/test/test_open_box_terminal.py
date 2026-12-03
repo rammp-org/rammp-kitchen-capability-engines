@@ -262,3 +262,60 @@ def test_only_a_node_that_gives_no_result_in_time_or_a_second_ctrl_c_ends_the_wa
 
     assert term.follow(session, handle, spin, queue.Queue(), stops, clock=lambda: 0.0) == "the node's result"
     assert handle.cancels == 1 and not any("left without" in line for line in shown)
+
+
+class _Accepted(_Handle):
+    accepted = True
+
+
+def _answering(answer_at, ctrl_c_at=(), accepted=True, wait_s=10.0):
+    """answered() on a stand-in of send_goal_async's future, answered (`accepted`, or refused) at turn
+    `answer_at` (None: never), one turn of `spin` a tenth of a second on its clock; then, where it returned a
+    goal, follow() as main() calls it, the node's result coming 20 turns after its answer. Returns (what
+    answered returned, what follow returned or None, the handle, what was shown, the turns taken)."""
+    session, shown, _sent = _session()
+    sending, handle, stops, turns, now = _Future(), _Accepted(), term.Stops(), [0], [0.0]
+    handle.accepted = accepted
+
+    def spin(seconds):
+        turns[0] += 1
+        now[0] += seconds
+        if turns[0] in ctrl_c_at:
+            stops()
+        if answer_at is not None and turns[0] == answer_at:
+            sending.set(handle)
+        if answer_at is not None and turns[0] >= answer_at + 20:
+            handle.ending.set("the node's result")
+
+    got = term.answered(session, sending, spin, stops, clock=lambda: now[0], wait_s=wait_s)
+    followed = None
+    if got[0] is not None:
+        followed = term.follow(session, got[0], spin, queue.Queue(), stops, clock=lambda: now[0], cancel=got[1])
+    return got, followed, handle, shown, turns[0]
+
+
+def test_a_goal_the_node_takes_after_the_wait_is_cancelled_not_left_flying():
+    """Review round 1 of 2026-12-02: the terminal waited SERVER_WAIT_S for the node's answer to the goal, then
+    said "the node did not answer the goal in time" and left; a goal the node took after that flew with
+    nothing following it, its line-up asking nobody. The answer is waited for still, and a goal taken late is
+    cancelled at once (the person was told it would be), its end waited for as after a Ctrl+C."""
+    got, followed, handle, shown, _turns = _answering(answer_at=150)  # 15 s: after the 10 s wait
+    assert got == (handle, True) and handle.cancels == 1 and followed == "the node's result"
+    assert shown[0].startswith("the node has not answered the goal in time: waiting for its answer")
+    assert shown[1].startswith("the node took the goal late: cancelling it")
+    # ... refused late: said, nothing to cancel
+    got, followed, handle, shown, _turns = _answering(answer_at=150, accepted=False)
+    assert got == (None, True) and handle.cancels == 0 and followed is None
+    assert shown[-1].startswith("the node refused the goal")
+    # ... answered in time: followed as it always was, nothing cancelled unasked
+    got, _followed, handle, shown, _turns = _answering(answer_at=50)
+    assert got == (handle, False) and shown == [
+        "open_box sent: the node runs it. Type n and Enter to cancel at any time."
+    ]
+    # a Ctrl+C while the late answer is awaited leaves, saying how a goal taken after that is stopped; one
+    # pressed before the wait ran out is the cancel follow() sends, as it always was
+    got, followed, handle, shown, turns = _answering(answer_at=None, ctrl_c_at=(120,))
+    assert got == (None, True) and turns == 120 and handle.cancels == 0
+    assert shown[-1].startswith("left without the node's answer") and "/box_opening/answer" in shown[-1]
+    got, followed, handle, _shown, _turns = _answering(answer_at=150, ctrl_c_at=(50,))
+    assert got == (handle, True) and handle.cancels == 1 and followed == "the node's result"

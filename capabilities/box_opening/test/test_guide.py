@@ -562,6 +562,22 @@ def test_what_the_panel_is_given_to_show_is_one_short_message_and_never_tells_th
     assert "chair" in g.UNSEEN.lower()
 
 
+def test_the_line_ups_panel_is_wrapped_as_the_runs_panel_is():
+    """The UI does not wrap: a long line runs off its screen. The run's panel was wrapped (node.Panel,
+    capability_ui.wrap); the line-up's went out as it was said, up to 63 characters (review round 1 of
+    2026-12-02). Its message is wrapped now, every line within WRAP_CHARS; one that fits is as it was."""
+    from capability_ui import WRAP_CHARS, wrap
+    from capability_ui.panels import UI_TEXT_STYLE
+
+    for words in (g.UNSEEN, g.unable(g.ARM_NOT_AT_REST).message, g.AGAIN_UNSEEN, *g.NO_CURE.values()):
+        sent = g.Say(g.LOOKING, words, ((g.CANCEL, "Stop"),)).panel()["message"]
+        assert sent == wrap(words)
+        lines = sent.split(f"</>\n<{UI_TEXT_STYLE}>")
+        assert all(len(line) <= WRAP_CHARS for line in lines) and " ".join(lines) == words
+        assert (len(lines) > 1) == (len(words) > WRAP_CHARS)
+    assert g.Say(g.READY, g.ASK).panel()["message"] == g.ASK == "Ready. Open the container?"
+
+
 # ------------------------------------------------------------------ steady words (RAMMP 1.5, 2026-11-20 13:40)
 TEN_OUT = g.Reach(False, (-0.10, 0.0))  # the box 10 cm beyond the boundary
 
