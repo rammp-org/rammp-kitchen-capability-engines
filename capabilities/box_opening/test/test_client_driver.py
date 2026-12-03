@@ -1245,6 +1245,43 @@ def test_a_release_the_driver_did_not_take_is_tried_again(monkeypatch, capsys):
     assert capsys.readouterr().out.count("not released: the driver did not take the hold") == 2
 
 
+def test_a_hold_puts_the_spring_at_rest_where_it_is_told_and_a_release_still_lets_go(monkeypatch, capsys):
+    """PR #87 review [C7]: a push step stopped at the force ceiling is cancelled, and the cancel leaves the
+    driver on the step's last reference with its velocity and acceleration feed-forward still on. A hold
+    sends one goal: the joints it is given (where the step was stopped, not where the arm stands, as a
+    release's), at rest, LATEST_WINS, under the last goal's own gains. The spring is still loaded toward
+    them: a release after it still goes out. None goes out to joints the start gate refuses, from an
+    unarmed client, to a driver that halted, or with an abort requested."""
+    from box_opening.constants import START_GATE_RAD
+
+    d = _Driver()
+    c = _client(d)
+    c.compliant = True
+    _flowing(monkeypatch, c)
+    assert c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, gains=client_mod.GAINS_STIFF)[0] == "arrived"
+    at = [v - 0.01 for v in LIVE]
+    assert c.hold(at) is True
+    leg, held = d.goals
+    assert held.control_mode == client_mod.IMPEDANCE and held.preemption == client_mod.LATEST_WINS
+    assert held.gains == leg.gains and held.gains is not leg.gains and held.sender_id == "box_opening"
+    points = held.trajectory.points
+    assert [list(p.positions) for p in points] == [at, at]
+    for p in points:
+        assert list(p.velocities) == [0.0] * 7 and list(p.accelerations) == [0.0] * 7
+    assert [_secs(p) for p in points] == pytest.approx(list(client_mod.PlannerClient.RELEASE_TIMES_S))
+    assert c.release() is True and len(d.goals) == 3  # still loaded: the release lets go
+    assert c.hold([v + START_GATE_RAD + 0.01 for v in LIVE]) is False and len(d.goals) == 3
+    assert "[client] not held (trajectory starts 0.060 rad from the live arm" in capsys.readouterr().out
+    c._abort = SimpleNamespace(requested=True)
+    assert c.hold(at) is False
+    c._abort, c.halted = None, "HALTED"
+    assert c.hold(at) is False
+    c.halted, c._armed = None, False
+    assert c.hold(at) is False and len(d.goals) == 3
+    c._armed = True  # the gates were all that held it
+    assert c.hold(at) is True and len(d.goals) == 4
+
+
 # -- the flight log: what the arm said, kept at the price of an append ------------
 
 

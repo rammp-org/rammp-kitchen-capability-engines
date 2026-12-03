@@ -97,7 +97,7 @@ CONTACT_THRESHOLDS_SERVICE = "/set_contact_thresholds"
 POSITION = 0
 IMPEDANCE = 1
 QUEUE = 0
-LATEST_WINS = 1  # replaces the goal running, and any queued behind it, at once (release only)
+LATEST_WINS = 1  # replaces the goal running, and any queued behind it, at once (release and hold only)
 # ImpedanceGains.profile: the driver's named joint-impedance tunings,
 # GAINS_SOFT / GAINS_MEDIUM / GAINS_STIFF (constants.py, with their Kq), or
 # GAINS_CUSTOM with the spec's own kq / zeta / torque_limit (GAINS_RIGID)
@@ -1221,41 +1221,87 @@ class PlannerClient:
                     "reference it was stopped at; check the arm"
                 )
                 return False
-            hold = JointTrajectory()
-            hold.joint_names = list(self.joint_names)
-            for t in self.RELEASE_TIMES_S:
-                p = JointTrajectoryPoint()
-                p.positions = list(live)
-                p.velocities = [0.0] * len(live)
-                p.accelerations = [0.0] * len(live)
-                set_stamp(p.time_from_start, t)
-                hold.points.append(p)
-            why = driver.refusal(hold, live, JOINT_VMAX)
-            if why:
-                log.info("[client] not released (%s) — check the arm" % why)
-                return False
-            if not self._execute.wait_for_server(timeout_sec=0.5):
-                log.info("[client] not released: execute_joint_trajectory does not answer — check the arm")
-                return False
-            goal = ExecuteJointTrajectory.Goal()
-            goal.trajectory = hold
-            goal.control_mode = IMPEDANCE
-            goal.gains = self._last_gains
-            goal.preemption = LATEST_WINS
-            goal.sender_id = "box_opening"
-            self._mark_sent()
-            # no abort: after a Ctrl+C the flag is already set
-            send = spin_until_done(self.node, self._execute.send_goal_async(goal), 2.0)
+            send, why = self._send_hold(live, live)
         except Exception as e:  # noqa: BLE001 - a release must never cost the unwinding it rides on
             log.info("[client] not released (%s) — check the arm" % e)
             return False
-        if send is None or not send.accepted:
-            log.info("[client] not released: the driver did not take the hold — check the arm")
+        if send is None:
+            log.info("[client] not released%s — check the arm" % why)
             return False
         self._release_goal = send
         self._released = True
         log.info("[client] released: the joint spring now holds where the arm stands")
         return True
+
+    def hold(self, q):
+        """Hold the joint spring's reference at the joints `q`, at rest: the driver's impedance reference
+        put there with no velocity or acceleration feed-forward, the spring still loaded toward it (not
+        let go: a release after it still lets go). True when the driver took it.
+
+        After a cancel the driver goes on commanding the cancelled goal's last reference with that
+        target's velocity and acceleration feed-forward (release's note; kinova-gen3-driver
+        supervisor.cpp's cancel, joint_impedance_mode.cpp's compute): on an arm held still, its damper
+        goes on pushing toward where the goal was going, Dq x the commanded speed, for as long as the
+        driver runs. A compliant leg stopped on purpose where its reference pushes as hard as it should
+        (depth_press.push_down's step stopped at the force ceiling) is held so, where it was stopped —
+        where release would take the push off.
+
+        Sent as release is (_send_hold: LATEST_WINS, the last goal's own gains, the start gate from a
+        fresh /joint_states sample: `q` within START_GATE_RAD of it), only by an armed client after an
+        IMPEDANCE goal, never to a driver that halted, nor with an abort requested (the run lets go
+        then)."""
+        if not self._armed or getattr(self, "_last_mode", None) != IMPEDANCE:
+            return False
+        if getattr(self, "halted", None) or (self._abort is not None and self._abort.requested):
+            return False
+        try:
+            live = self._fresh_joints(max_age=self.GUARD_STALE_S)
+            if live is None:
+                log.info("[client] no fresh /joint_states: not held — check the arm")
+                return False
+            send, why = self._send_hold(q, live)
+        except Exception as e:  # noqa: BLE001 - said; the caller lets go
+            log.info("[client] not held (%s) — check the arm" % e)
+            return False
+        if send is None:
+            log.info("[client] not held%s — check the arm" % why)
+            return False
+        self._hold_goal = send
+        self._released = False  # the spring still pushes toward `q`: a release after it lets go
+        return True
+
+    def _send_hold(self, q, live):
+        """A hold at the joints `q` at rest (RELEASE_TIMES_S's two points, no velocity, no
+        acceleration), sent LATEST_WINS under the last goal's own gains through the gates every goal
+        passes from the `live` joints (driver.refusal), the driver's acceptance waited for (2 s), no
+        abort asked (after a Ctrl+C the flag is already set). Returns (its goal handle, None), or
+        (None, why not, as the console's line goes on after "not released" or "not held"). Raises
+        what the send raises."""
+        hold = JointTrajectory()
+        hold.joint_names = list(self.joint_names)
+        for t in self.RELEASE_TIMES_S:
+            p = JointTrajectoryPoint()
+            p.positions = [float(v) for v in q]
+            p.velocities = [0.0] * len(p.positions)
+            p.accelerations = [0.0] * len(p.positions)
+            set_stamp(p.time_from_start, t)
+            hold.points.append(p)
+        why = driver.refusal(hold, live, JOINT_VMAX)
+        if why:
+            return None, " (%s)" % why
+        if not self._execute.wait_for_server(timeout_sec=0.5):
+            return None, ": execute_joint_trajectory does not answer"
+        goal = ExecuteJointTrajectory.Goal()
+        goal.trajectory = hold
+        goal.control_mode = IMPEDANCE
+        goal.gains = self._last_gains
+        goal.preemption = LATEST_WINS
+        goal.sender_id = "box_opening"
+        self._mark_sent()
+        send = spin_until_done(self.node, self._execute.send_goal_async(goal), 2.0)
+        if send is None or not send.accepted:
+            return None, ": the driver did not take the hold"
+        return send, None
 
     # The driver sends a feedback every sampler tick, 1 kHz by code, its
     # `actual` the measured joints (kinova-gen3-driver 94736cd

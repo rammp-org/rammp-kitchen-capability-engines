@@ -2553,7 +2553,12 @@ class _Button:
         return q
 
 
-def _flies_on(ctx, button, hz=90.0, driver=None):
+# the driver's own estimate of the force on the tool (_flies_on's `driver`) as the button's push exactly: the real
+# client always hears /ee_state, and a push step that asks the force up goes out only with its reading (2026-12-03)
+DRIVER_TRUE = (1.0, (0.0, 0.0, 0.0))
+
+
+def _flies_on(ctx, button, hz=90.0, driver=DRIVER_TRUE):
     """ctx.client flies every execution, watched or not, onto `button` (_Button): a watched one as the
     driver reports it (_flies_onto's kept samples, stop_when polled after each), an unwatched one to its
     end, or to where a scripted outcome (exec_script) left it, the button pushed (_Button.pushing). A push
@@ -2563,9 +2568,12 @@ def _flies_on(ctx, button, hz=90.0, driver=None):
     offset): the client has the driver's own
     estimate of the force on the tool (ee_force), the button's push on the pads `gain` times over plus
     the offset, heard at each kept sample of the execution flying (.wrench) and, for a span, as the button
-    stands now. Its
+    stands now (DRIVER_TRUE: the push exactly; None: no estimate, a client with no /ee_state). Its
     readings are wrapped (_wrapped); a release (rp.let_go) puts the springs' reference where the arm
-    stands. It hears as the real client does (the brief's "Hearing"): joints() gives what it last
+    stands. A hold (client.hold, a push step stopped at the ceiling) is kept in .holds: how many
+    executions and how many wait_stills had gone out, and the joints it holds; the springs' reference
+    already stands there (the harness's cancel is instant: no feed-forward to stop); it is taken unless
+    .hold_ok is False. It hears as the real client does (the brief's "Hearing"): joints() gives what it last
     heard (.heard), and it hears only during an execution, a wait_still and a settled_efforts. An
     unwatched execution returns hearing the arm before the button gave (_Button.moving); the arm
     stands (.live) where the button let it sink, and only a wait_still or a settled_efforts hears it.
@@ -2578,6 +2586,7 @@ def _flies_on(ctx, button, hz=90.0, driver=None):
 
     c = ctx.client
     c.push_starts, c.sent, c.ends, c.releases, c.wrench, c.carried = [], [], [], [], [], []
+    c.holds, c.hold_ok = [], True
 
     def stand(q_ref):
         c.live = _wrapped(button.stand(q_ref))
@@ -2672,7 +2681,11 @@ def _flies_on(ctx, button, hz=90.0, driver=None):
         c.releases.append(list(c.live))
         stand(on_branch(c.live, button.ref))
 
-    c.execute, c.settled_efforts, c.release, c.wait_still = execute, settled, release, wait_still
+    def hold(q):
+        c.holds.append((len(c.executed), len(c.stills), [float(v) for v in q]))
+        return c.hold_ok
+
+    c.execute, c.settled_efforts, c.release, c.wait_still, c.hold = execute, settled, release, wait_still, hold
     c.joints = lambda: list(c.heard)
 
 
@@ -2686,7 +2699,7 @@ def _on_gen3(
     travel=None,
     from_contact=True,
     hz=90.0,
-    driver=None,
+    driver=DRIVER_TRUE,
     **button,
 ):
     """ctx on the Gen3 (`gen3`) at its stroke's start, every execution flown onto a _Button whose top
@@ -2791,7 +2804,7 @@ def test_a_press_pushes_its_force_straight_down_on_a_button_met_anywhere_up_to_6
     assert f[2] == pytest.approx(_pushed_n(gen3[0], *pressed.reads[-1]), abs=0.01)
     assert np.hypot(f[0], f[1]) < 0.01
     assert result.felt and result.press_n == pytest.approx(f[2], abs=0.05) and note["sideways_n"] < 0.5
-    assert {k: v for k, v in note["push"].items() if k != "peak_n"} == {
+    assert {k: v for k, v in note["push"].items() if k not in ("peak_n", "driver_peak_n")} == {
         "steps": 1,
         "force_n": PUSH_F,
         "down_mm": 0.0,
@@ -2800,11 +2813,12 @@ def test_a_press_pushes_its_force_straight_down_on_a_button_met_anywhere_up_to_6
         "why": "the button held",
         "let_go": False,
         "stopped_part_way": False,
-        "driver_peak_n": None,  # (no driver estimate in this harness)
         "cuts": [],
     }
-    # the most the push read: the stroke's cut's, as the push began, or its own step's
+    # the most the push read: the stroke's cut's, as the push began, or its own step's; the driver's estimate
+    # (the harness's reads the button's push exactly: DRIVER_TRUE) no more than that
     assert note["push"]["peak_n"] == pytest.approx(max(pressed.settles[0][2], f[2]), abs=0.05)
+    assert note["push"]["driver_peak_n"] <= note["push"]["peak_n"] + 0.05
     assert note["free_air"] is None  # (the harness's hand is as heavy as the model has it: nothing held up)
     assert note["contact"]["met"] and note["contact"]["cut"] and note["contact"]["past_mm"] == 0.0
     assert seen["touch_xyz"] == pytest.approx(list(pressed.reads[-1][1]), abs=1e-4)
@@ -3184,7 +3198,9 @@ def test_a_button_that_springs_back_as_the_push_eases_is_pushed_again_until_it_s
     the pads stand more than PUSH_BACK_M above where it was set for takes another from where they stand;
     held, the force the button feels is within [F - K x (PUSH_GIVE_M + PUSH_BACK_M), F], never over F
     (to the rule's second order, 0.02 N). On a stiff stop that is one or two steps (each
-    leaves K / (K + k) of the last excess), on a softer one more."""
+    leaves K / (K + k) of the last excess), on a softer one more. (The stroke's own ceiling, which would stop
+    it short of the cap, out of the way: _cut_over_the_cap.)"""
+    _cut_over_the_cap(monkeypatch)
     result, pressed, note, flown, _s = _push_press(ctx, monkeypatch, tmp_path, gen3, 0.02, k=k, hz=30.0)
     assert pressed.settles[0][2] > PUSH_F + 3.0  # what the cut left: over the cap
     steps = _pushes(flown)
@@ -3204,7 +3220,8 @@ def test_a_button_whose_stop_is_much_softer_than_the_arm_keeps_coming_back_up_an
     K / (K + k), ~0.78, of the excess the cut left: after PUSH_STEPS the pads still come back up by more
     than PUSH_BACK_M. The push ends "steps" and says which way the pads went, in the record and on the
     console; the springs are let go, and the verdict is what the button carried before: the cut's, over
-    the cap, a press past the ceiling (its WARNING)."""
+    the cap, a press past the ceiling (its WARNING). (The stroke's own ceiling out of the way: _cut_over_the_cap.)"""
+    _cut_over_the_cap(monkeypatch)
     result, pressed, note, flown, _s = _push_press(ctx, monkeypatch, tmp_path, gen3, 0.02, k=800.0, hz=30.0)
     assert pressed.settles[0][2] > PUSH_F + 3.0  # what the cut left: over the cap
     assert _pushes(flown) == note["push"]["steps"] == dp.PUSH_STEPS and note["push"]["end"] == "steps"
@@ -3229,7 +3246,9 @@ def test_no_push_the_button_held_pushes_more_than_the_force(ctx, monkeypatch, tm
     pushed the force at the most. Over the F1 tests' stops (rigid, 20000, 5000 and 800 N/m) and the
     excesses the stroke's cut leaves (the arm sampled at 90, 30 and 15 Hz), a push that ends held never
     leaves the button pushed more than COMPLIANT_PRESS_N, to the rule's second order (0.02 N); the
-    softest stop ends "steps", its springs let go, and is not held."""
+    softest stop ends "steps", its springs let go, and is not held. (The stroke's own ceiling out of the way:
+    _cut_over_the_cap, the excesses the watch alone leaves.)"""
+    _cut_over_the_cap(monkeypatch)
     _r, pressed, note, _flown, _s = _push_press(ctx, monkeypatch, tmp_path, gen3, 0.02, k=k, hz=hz)
     if k == 800.0:
         assert note["push"]["end"] == "steps" and note["push"]["let_go"]
@@ -3392,7 +3411,7 @@ def test_the_push_takes_out_what_the_springs_hold_of_the_hand_in_free_air(ctx, m
     otherwise), the springs' whole pull beside it (springs_n), and the record keeps the free air."""
     result, pressed, note, _flown, _s = _push_press(ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, weight=HAND_N)
     assert note["free_air"]["pull_n"][2] == pytest.approx(HAND_N, abs=0.05) and note["free_air"]["samples"] >= 3
-    assert note["free_air"]["driver_z_n"] is None  # (no driver estimate in this harness)
+    assert note["free_air"]["driver_z_n"] == 0.0  # (the harness's driver reads the button: nothing in free air)
     f = _held_force(pressed)
     stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.PUSH_STOP_MARGIN_N
     assert stop_n - 0.1 <= f[2] <= dp.COMPLIANT_PRESS_MAX_N and _pushed_most(ctx) <= dp.COMPLIANT_PRESS_MAX_N
@@ -3491,24 +3510,34 @@ def _late_contact(monkeypatch):
     monkeypatch.setattr(pc, "CONTACT_SLOW_RISE_M", 0.02)
 
 
+def _cut_over_the_cap(monkeypatch):
+    """The stroke's own force ceiling (StrokeForce, 2026-12-03) out of the way: its cut leaves the springs'
+    reference over the cap, as the contact watch alone left it before (a rise seen late, an arm sampled slowly),
+    and as the ceiling still may where its readings read low or late. What the push does from there."""
+    monkeypatch.setattr(dp, "STROKE_STOP_MARGIN_N", -1000.0)
+
+
 @pytest.mark.parametrize(
-    "late, kw, margin, by",
+    "late, kw, margins, by",
     [
-        (True, dict(), dp.PUSH_STOP_MARGIN_N, "the springs during the push"),  # the stroke's cut
-        (False, dict(driver=(1.5, (0.0, 0.0, 0.0))), -5.0, "the driver "),
+        # the stroke's cut, read by the springs alone (no driver estimate here)
+        (True, dict(driver=None), dict(STROKE_STOP_MARGIN_N=-1000.0), "the springs during the push"),
+        (False, dict(driver=(1.5, (0.0, 0.0, 0.0))), dict(PUSH_STOP_MARGIN_N=-5.0), "the driver "),
     ],
     ids=["the cut's", "a step's"],
 )
 def test_the_warning_still_fires_where_a_press_does_pass_the_ceiling(
-    ctx, monkeypatch, tmp_path, today, capsys, late, kw, margin, by
+    ctx, monkeypatch, tmp_path, today, capsys, late, kw, margins, by
 ):
     """A press whose button carried more than COMPLIANT_PRESS_MAX_N + PRESS_OVER_SAID_N by any reading is said
-    as a WARNING that names the reading: the stroke's cut over the cap (_late_contact), read by the springs as
-    the push began; and a step whose watch does not stop it (here its threshold moved past 15 N) while the
-    driver reads 1.5 times the springs' ~9.8 N, ~14.7 N."""
+    as a WARNING that names the reading: the stroke's cut over the cap (_late_contact, the stroke's own ceiling
+    out of the way: _cut_over_the_cap), read by the springs as the push began; and a step whose
+    watch does not stop it (here its threshold moved past 15 N) while the driver reads 1.5 times the springs'
+    ~9.8 N, ~14.7 N."""
     if late:
         _late_contact(monkeypatch)
-    monkeypatch.setattr(dp, "PUSH_STOP_MARGIN_N", margin)
+    for name, margin in margins.items():
+        monkeypatch.setattr(dp, name, margin)
     _push_press(ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, **kw)
     said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[press_demo] WARNING: the press")]
     assert len(said) == 1 and (" N by %s" % by) in said[0] and "past its 10 N ceiling: bring this run back" in said[0]
@@ -3516,11 +3545,12 @@ def test_the_warning_still_fires_where_a_press_does_pass_the_ceiling(
 
 @pytest.mark.parametrize("kw", [dict(), dict(k=20000.0)], ids=["rigid", "stiff stop"])
 def test_a_step_that_takes_force_off_is_never_stopped_at_the_ceiling(ctx, monkeypatch, tmp_path, today, kw):
-    """The stroke's cut leaves the springs' reference over the cap (_late_contact: the button carries more than
-    13 N there), and the first step takes that force off: it is not stopped where the force still reads over
-    the ceiling, or it would hold it there. It flies to its end, and the push ends held with the button under
-    the ceiling, as without the watch."""
+    """The stroke's cut leaves the springs' reference over the cap (_late_contact, _cut_over_the_cap: the button
+    carries more than 13 N there), and the first step takes that force off: it is not stopped where the force
+    still reads over the ceiling, or it would hold it there. It flies to its end, and the push ends held with the
+    button under the ceiling, as without the watch."""
     _late_contact(monkeypatch)
+    _cut_over_the_cap(monkeypatch)
     result, pressed, note, flown, _s = _push_press(ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, **kw)
     assert pressed.settles[0][2] > dp.COMPLIANT_PRESS_MAX_N + dp.PRESS_OVER_SAID_N  # what the cut left
     assert note["push"]["peak_n"] == pytest.approx(pressed.settles[0][2], abs=0.05)  # its first reading
@@ -3555,6 +3585,132 @@ def test_the_free_air_is_the_median_of_the_descent_not_a_swing_in_it(today):
     free = dp.free_air(chain, contact, SimpleNamespace(ee_force=ee_force))
     assert free.samples == 20 and free.pull_n[2] == pytest.approx(HAND_N, abs=0.05)
     assert heard == [(pytest.approx(10.0), pytest.approx(10.38))] and free.driver_z_n == 1.5
+
+
+# ---- PR #87 review (2026-12-03): the 10 N ceiling on the stroke, the hold at a watched stop, the free air's bound
+
+
+def test_a_push_step_stopped_at_the_ceiling_is_held_at_rest_there_before_the_arm_is_waited_still(
+    ctx, monkeypatch, tmp_path, today
+):
+    """[C7] The step the driver's estimate stops at the ceiling (as in
+    test_a_push_whose_force_reading_rises_past_the_ceiling_stops_at_or_under_it) is cancelled, and a cancel leaves
+    the driver on the step's last reference with its velocity feed-forward on (client.release's note): its damper
+    would push on down at the step's speed on pads held still. The push holds it (client.hold, at rest) at the
+    reference the step was stopped at, once the step's execution is over and before the arm is waited still and
+    read: one hold, for the one step stopped."""
+    result, pressed, note, flown, _s = _push_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, driver=(1.3, (0.0, 0.0, 0.0)), hz=900.0
+    )
+    c = ctx.client
+    assert len(note["push"]["cuts"]) == 1 and note["push"]["end"] == "held" and result.felt
+    n = flown.index(["depth:push"]) + 1  # the executions out by the end of the push's step
+    ((executed, stills, q),) = c.holds
+    assert executed == n and c.stills[stills] == n  # after the step's execution, before its wait_still
+    assert q == pytest.approx(list(c.ends[n - 1]), abs=1e-7)  # the reference the step was stopped at
+
+
+def test_a_push_step_stopped_at_the_ceiling_that_the_driver_will_not_hold_lets_go_and_the_arm_holds(
+    ctx, monkeypatch, tmp_path, today
+):
+    """[C7] A hold the driver does not take leaves its feed-forward pushing on: the springs are let go, the push
+    ends "stopped", and the press ends there with the arm holding, as for a step stopped part-way: no wait, no
+    further step, no rise."""
+    real = dp.push_down
+
+    def push(ctx_, *a, **k):
+        ctx_.client.hold_ok = False
+        return real(ctx_, *a, **k)
+
+    monkeypatch.setattr(dp, "push_down", push)
+    result, pressed, note, flown, _s = _push_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, driver=(1.3, (0.0, 0.0, 0.0)), hz=900.0
+    )
+    c = ctx.client
+    assert len(c.holds) == 1 and len(c.releases) == 1 and c.stills == [] and flown[-1] == ["depth:push"]
+    push_ = note["push"]
+    assert push_["end"] == "stopped" and push_["let_go"] and push_["stopped_part_way"] and push_["steps"] == 1
+    assert not result.free and result.why == (
+        "the push stopped (step 1: stopped at the ceiling, and the driver did not take the hold there) — the arm holds"
+    )
+
+
+@pytest.mark.parametrize(
+    "driver, by, gain",
+    [((0.8, (0.0, 0.0, 0.0)), "the springs read ", 1.0), ((1.5, (0.0, 0.0, 0.0)), "the driver read ", 1.5)],
+    ids=["the springs", "the driver"],
+)
+def test_a_stroke_whose_contact_is_seen_late_stops_at_its_force_ceiling(
+    ctx, monkeypatch, tmp_path, today, capsys, driver, by, gain
+):
+    """PR #87 review: only the push kept to the ceiling; the stroke stopped only where the contact watch saw the
+    gap rise, and a rise seen late (_late_contact: 20 mm of it) let the button carry ~43 N here (1f41286).
+    The stroke reads the force as the push does (StrokeForce): the springs' pull less what they held the hand up
+    in free air (17:55's 4.5 N here), and the driver's own estimate, and stops where either reads
+    COMPLIANT_PRESS_MAX_N less STROKE_STOP_MARGIN_N — met where the pads met the button, though no rise was seen.
+    The button never carried more than that on the stroke (a 900 Hz sample past it at most); the record and the
+    console say what stopped it, and the push sets the force from there."""
+    _late_contact(monkeypatch)
+    result, pressed, note, _flown, _s = _push_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, weight=HAND_N, driver=driver, hz=900.0
+    )
+    on_the_stroke = [n for push, n in ctx.client.carried if not push]
+    assert max(on_the_stroke) <= dp.COMPLIANT_PRESS_MAX_N  # (the owner's rule; 42.7 N with the watch alone)
+    stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.STROKE_STOP_MARGIN_N
+    assert stop_n / gain - 0.3 <= max(on_the_stroke) <= stop_n / gain + 0.3
+    met = note["contact"]
+    assert met["met"] and met["cut"] and met["how"] == "force" and met["ceiling"]["stopped"].startswith(by)
+    assert met["z"] == pytest.approx(pressed.z, abs=0.002)  # where the pads met the button
+    assert note["push"]["end"] == "held" and result.felt and _pushed_most(ctx) <= dp.COMPLIANT_PRESS_MAX_N
+    out = capsys.readouterr().out
+    assert "; the stroke stopped at the force ceiling (%s" % by in out
+
+
+def test_a_free_air_read_heavier_than_any_hand_has_weighed_is_taken_as_the_most_one_has(today, capsys):
+    """PR #87 review: the free-air pull had no upper bound, and every newton read over what the hand weighs is a
+    newton more on the button that the springs' reading, which takes the same out, never sees. Read at twice
+    17:55's hand (9 N), it is taken as FREE_AIR_MAX_N, the most measured: its deflection scaled down with it (the
+    springs' pull is linear in it), what was read kept in the record, and the console says so. 17:55's own hand
+    is taken as read."""
+    chain, q0, _quat = today
+    ref = np.asarray(q0, float)
+
+    def read(weight):
+        q = _Button(chain, -1.0, weight=weight).hang(ref)
+        met = float(_pads_at(chain, q)[2]) - 0.02
+        samples = [(10.0 + 0.02 * i, 0.5, list(q), None) for i in range(10)]
+        contact = SimpleNamespace(
+            contact=(10.6, met, 0.0), traj=SimpleNamespace(at=lambda frac: ref), _sent={"feedback_q": samples}
+        )
+        return dp.free_air(chain, contact, SimpleNamespace()), ref - q
+
+    free, d = read(2.0 * HAND_N)
+    assert free.capped_from_n == pytest.approx(2.0 * HAND_N, abs=0.05)
+    assert free.pull_n[2] == pytest.approx(dp.FREE_AIR_MAX_N, abs=1e-9)
+    assert free.d_q == pytest.approx(list(d * (dp.FREE_AIR_MAX_N / free.capped_from_n)), abs=1e-12)
+    assert free.record()["capped_from_n"] == 9.0
+    said = "[press_demo] the springs held the hand up 9.0 N in free air, more than the 5 N a hand has weighed"
+    assert said in capsys.readouterr().out
+    free, _d = read(HAND_N)
+    assert free.pull_n[2] == pytest.approx(HAND_N, abs=0.05) and free.capped_from_n is None
+
+
+def test_a_push_with_no_force_reading_from_the_driver_pushes_no_harder_and_lets_go(ctx, monkeypatch, tmp_path, today):
+    """PR #87 review: the springs' reading takes out the free air it read, so it never sees one read high, nor a
+    hand heavier than its model where none was read; only the driver's own estimate (/ee_state) would. With no
+    reading from it (a client with no /ee_state here), no step that asks the force up goes out: the push ends
+    "refused" before the first, the springs let go, and the verdict is what the stroke's cut left on the button."""
+    result, pressed, note, flown, _s = _push_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, weight=HAND_N, driver=None
+    )
+    push = note["push"]
+    assert _pushes(flown) == 0 and push["steps"] == 0 and push["end"] == "refused" and push["let_go"]
+    assert push["why"] == (
+        "no force reading from the driver (/ee_state) for step 1, which pushes harder; the springs let go"
+    )
+    assert len(ctx.client.releases) == 1 and flown[-1] == ["depth:rise"] and push["driver_peak_n"] is None
+    assert push["peak_n"] == pytest.approx(pressed.settles[0][2], abs=0.3)  # what the cut left
+    assert result.press_n == pytest.approx(push["peak_n"], abs=0.05) and result.let_go == push["why"]
 
 
 # ---- a compliant reach-out's way in: one execution from the aimed look pose ----------------
