@@ -509,8 +509,8 @@ With `viz: true` the run also draws what it sees on `/box_opening/viz/*`
 
 While an action runs (its run subscribes; the node itself reads only
 `/box_opening/answer` and the UI bridge's `/ui_bridge_node/ue_connection`,
-`std_msgs/Bool`, whether the Unreal app is connected, which a run's end notice
-waits on).
+`std_msgs/Bool`, whether the Unreal app is connected: a line-up waiting for
+the person ends when the screen no longer shows its question).
 
 | Topic                                | Type                                           | Required | Meaning                                                                                                                                                                                                            |
 | ------------------------------------ | ---------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1263,7 +1263,9 @@ answer said before the action began is not kept.
 
 ```bash
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=$ROS_DOMAIN_ID \
-  -e CYCLONEDDS_URI=<the robot's, as its other nodes have it> \
+  -v <the robot's cyclonedds.xml>:/etc/cyclonedds/robot.xml:ro \
+  -v <the fleet's cyclonedds-fleet.xml>:/etc/cyclonedds/fleet.xml:ro \
+  -e CYCLONEDDS_URI=file:///etc/cyclonedds/fleet.xml,file:///etc/cyclonedds/robot.xml \
   <the image the node runs> ros2 run box_opening open_box_terminal
 ```
 

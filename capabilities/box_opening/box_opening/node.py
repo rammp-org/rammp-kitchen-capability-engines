@@ -1452,6 +1452,17 @@ class Capability(CapabilityEngine):
             return str(e).removesuffix(NOTHING_RAN)
         return ""
 
+    def _rest_refused(self):
+        """Why a goal would now be refused not_ready for its rest pose (_rest_args: a rest_pose file named that
+        cannot be read, or whose pose is malformed), without its ": nothing ran"; "" where the pose reads.
+        availability() reports open_box unavailable with it (REVIEW_RULES O1, review round 2 of 2026-12-03: it
+        was offered, and every goal then failed not_ready). The mock rests nowhere: never asked. Never raises."""
+        try:
+            self._rest_args()
+        except EngineError as e:
+            return str(e).removesuffix(": nothing ran")
+        return ""
+
     def _lines_up(self, instance_id=""):
         """(whether this execution lines up before its first move, whether that is carried over, the places
         carried with it): the `line_up` param as its goal comes; or, carried, the open_box before it ended
@@ -1962,7 +1973,11 @@ class Capability(CapabilityEngine):
         else:
             # REVIEW_RULES O1: offered only where it will run: not with a param its goal refuses (_execute, the
             # mock's too), and not where allow_execute is off; the mock moves nothing, so it needs no allow_execute
-            why = self._config_refused() or ("" if self.mock or self._allowed() else NOT_ALLOWED)
+            why = (
+                self._config_refused()
+                or ("" if self.mock else self._rest_refused())
+                or ("" if self.mock or self._allowed() else NOT_ALLOWED)
+            )
         return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in self.actions]
 
     def execute(self, action_id, params, ctx):

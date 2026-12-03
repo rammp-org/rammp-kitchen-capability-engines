@@ -1359,6 +1359,26 @@ def test_open_box_is_not_offered_while_the_gripper_holds_anything(engine):
         assert a.available is offered and (offered or holding in a.reason)
 
 
+def test_open_box_is_not_offered_with_a_rest_pose_its_goal_refuses(engine, monkeypatch, tmp_path):
+    """REVIEW_RULES O1, review round 2 of 2026-12-03: a rest_pose file that cannot be read (or holds no pose)
+    makes every goal fail not_ready before anything runs (_rest_args): open_box is reported unavailable then,
+    with that refusal's words, and offered again once the pose reads."""
+    given(monkeypatch, FULL_RUN)
+    monkeypatch.delenv("BOX_OPENING_REST_POSE", raising=False)
+    missing = tmp_path / "no_such_presets.yaml"
+    engine.set_parameters([Parameter("rest_pose", value=str(missing))])
+    (a,) = engine.availability("c1", {})
+    assert not a.available and str(missing) in a.reason and "nothing ran" not in a.reason
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, FakeCtx())
+    assert e.value.error_code == "not_ready"
+    good = tmp_path / "arm_presets.yaml"
+    good.write_text("/**:\n  ros__parameters:\n    presets.home: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]\n")
+    engine.set_parameters([Parameter("rest_pose", value=str(good))])
+    (a,) = engine.availability("c1", {})
+    assert a.available and a.reason == ""
+
+
 def test_open_box_is_not_offered_with_a_setting_its_goal_refuses(engine, monkeypatch):
     """REVIEW_RULES O1, review round 1 of 2026-12-02: an action reported available must be runnable. An
     air_control or camera_check that is none of its values makes every goal fail bad_config before anything

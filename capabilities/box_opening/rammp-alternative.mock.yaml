@@ -43,6 +43,7 @@ subscribes:
   # the person's y or n for a goal with no UI to press on (std_msgs/String): y answers a line-up's
   # question, n cancels the action. The node's own subscription, held only while an action runs
   - /box_opening/answer
-  # the UI bridge's word on whether the Unreal app is connected (std_msgs/Bool; /<ui_bridge_node_name>/...):
-  # a run's end notice waits on a UI that is there. The node's own subscription, held only while an action runs
+  # the UI bridge's word on whether the Unreal app is connected (std_msgs/Bool; /<ui_bridge_node_name>/...): a
+  # line-up waiting for the person ends when the screen no longer shows its question. The node's own
+  # subscription, held only while an action runs
   - /ui_bridge_node/ue_connection
