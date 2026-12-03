@@ -689,8 +689,8 @@ class PlannerClient:
         N), over the samples heard since `since` (time.monotonic()) or in the last `span_s`, and
         no later than `until` where given: {"mean_n": [fx, fy, fz], "peak_up_n", "peak_n",
         "samples"}, or None. Pressing down, the world pushes up: fz > 0. A held payload reads as
-        force too; NaN while the arm faults. Read from the newest back (the press's push polls
-        it as it flies, depth_press.PushWatch)."""
+        force too; NaN while the arm faults. Read from the newest back (the press's stroke polls
+        it as it flies, depth_press.StrokeForce)."""
         now = time.monotonic()
         lo = since if since is not None else (now - float(span_s or 0.0))
         w = []
@@ -1245,8 +1245,8 @@ class PlannerClient:
         supervisor.cpp's cancel, joint_impedance_mode.cpp's compute): on an arm held still, its damper
         goes on pushing toward where the goal was going, Dq x the commanded speed, for as long as the
         driver runs. A compliant leg stopped on purpose where its reference pushes as hard as it should
-        (depth_press.push_down's step stopped at the force ceiling) is held so, where it was stopped —
-        where release would take the push off.
+        (the press's stroke stopped at the touch's force: depth_press.compliant_hold) is held so, where it
+        was stopped — where release would take the press off.
 
         Sent as release is (_send_hold: LATEST_WINS, the last goal's own gains, the start gate from a
         fresh /joint_states sample: `q` within START_GATE_RAD of it), only by an armed client after an

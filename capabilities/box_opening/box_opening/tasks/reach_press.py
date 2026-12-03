@@ -3125,8 +3125,8 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator, eyes=Non
     goes home from the look pose — from over the box, the clear first,
     where its free air flew in position and only the stroke did not start
     (fly_way_in); one that stopped part-way holds the arm
-    there, its STOP naming the leg in flight, as does a hold whose push
-    stopped part-way (its DepthPress not free). From the way in's start to
+    there, its STOP naming the leg in flight, as does a hold the driver
+    did not take at the touch (its DepthPress not free). From the way in's start to
     where the way home ends, a stop lets go (let_go): the way in stopped
     part-way, the way home stopped or did not get home (its fallback's
     clear or home, _home_from_over_box), anything raised. Returns the
@@ -3248,8 +3248,8 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator, eyes=Non
         let_go(ctx)
         return 1
     if not held.free:
-        # the hold's push stopped part-way (depth_press.compliant_hold), its springs let go there: the
-        # run ends where the arm holds, as where the way in stopped part-way
+        # the driver did not take the hold at the touch (depth_press.compliant_hold), its springs let go
+        # there: the run ends where the arm holds, as where the way in stopped part-way
         log.info("[press_demo] STOP: %s" % held.why)
         return 1
     if not result.free or not homed:

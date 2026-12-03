@@ -64,31 +64,30 @@ beside the container, and goes home. It has one action, `open_box`:
 1. **Press:** the fingers, closed, press the button in joint impedance. Where
    it can, the hand first stops over the button with the wrist camera looking
    straight down at it, and the pads are moved over the button it sees there
-   before they come down (see "The sight before the press"). The arm
-   feels where the pads meet the lid, watching its whole way down, and the
-   stroke stops there. From where the arm then stands it pushes straight
-   down on the pads, about 9.4 N (the joint springs' reference set for a
-   force, not a depth: 10 N less what 0.2 mm takes off it), and pushes again
-   where the button gives, or where what is under the pads comes back up as
-   a push eases the force the stroke's stop left (more than 0.2 mm up, the
-   springs would push more than 10 N), up to eight short pushes: held, the
-   force is about 8.0 to 10.0 N, never over 10 N. No
-   height from a camera, no button travel and no stiffness model sets the
-   force. A push that stops part-way ends the run there, the arm let go and
-   holding, as a stroke that stops part-way does. Any other push that does
-   not end with the button held (the arm cannot fly or start it, the pads
-   slide more than 4 mm sideways, the button still gives, or still comes
-   back up, after eight pushes, or goes past its travel) lets the springs
-   go, and the press counts as not felt: the grip then has no hold to go by
-   and goes by where the stroke's watch had the pads meet the button, as the
-   cameras measure a top (`reach_lid_off.met_top_z`: 20 mm under it, the
-   fingers reaching past the arm's model of them), the cameras' top only
-   where the watch met nothing; its watched way down meets the lid where it
-   is (with `reach_lid_off.GRIP_TOUCH` off there is no such net: the grip's
-   way down is planned to that height; 2026-11-30 17:56, by the cameras'
-   top, the touch came 34 mm over the way down's end). Not flown: the press as
-   flown to 2026-11-20, the stroke ending the button's travel past the
-   contact, is one switch away (`depth_press.PRESS_BY_FORCE`; not
+   before they come down (see "The sight before the press"). The press is a
+   touch (owner 2026-12-03: "touch to 7 N, then lift"): the pads come
+   straight down until they meet the button and it carries about 7 N, read
+   as the stroke flies by the joint springs' pull (less what they hold of the
+   hand in free air) or by the driver's own force estimate, whichever gets
+   there first; the stroke stops there, the arm holds it there at rest for a
+   moment (`push_hold_s`) and lifts. Nothing pushes after the touch, and the
+   stroke's overshoot past 7 N keeps within 10 N. Where the pads meet the
+   button (the arm lagging its path) stops nothing: a stop there, short of the
+   force, would leave the button unpressed. No height from a camera, no
+   button travel and no stiffness model sets the force. A touch the driver
+   will not hold at rest ends the run there, the arm let go and holding, as a
+   stroke that stops part-way does. Where the hold felt the button the grip
+   goes from there; where it did not, the grip goes by where the stroke's
+   watch had the pads meet the button, as the cameras measure a top
+   (`reach_lid_off.met_top_z`: 20 mm under it, the fingers reaching past the
+   arm's model of them), the cameras' top only where the watch met nothing;
+   its watched way down meets the lid where it is (with
+   `reach_lid_off.GRIP_TOUCH` off there is no such net: the grip's way down is
+   planned to that height; 2026-11-30 17:56, by the cameras' top, the touch
+   came 34 mm over the way down's end). Flown once, 2026-12-03 20:48, as the
+   stroke before a push that was then refused (7.1 N; the box opened). The
+   press as flown to 2026-11-20, the stroke ending the button's travel past
+   the contact, is one switch away (`depth_press.PRESS_BY_FORCE`; not
    `press_contact.PRESS_FROM_CONTACT`, which also turns off the grip's and
    the set-down's touch cuts). A press that
    meets something
@@ -1460,7 +1459,7 @@ flies in position control instead:
 - the arm then stands at the stroke's start while the driver is put in its
   joint impedance there and its spring fades in (0.8 s, run-log row
   `air_switch`);
-- the stroke (`depth:approach`, `depth:press`), its push (`depth:push`), the hold, the grip and
+- the stroke (`depth:approach`, `depth:press`), the hold, the grip and
   everything after fly as they did. The grip's own way down to the knob stays
   in the impedance: one motion to over the knob, then its watched last stretch
   (see "Grip" above).

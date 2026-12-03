@@ -871,7 +871,7 @@ def grip_lid_z(top_z, held_z=None, met_z=None):
     """The lid's height the grip goes by: GRIP_LID_ABOVE_HELD_M above where
     the compliant hold held the pads on the button (`held_z`), the arm's own
     touch; without a hold, where the press's pads met the button (`met_z`,
-    met_top_z's), the arm's own touch too, whatever the push did after it;
+    met_top_z's), the arm's own touch too, held or not;
     without either, the press's top (`top_z`, the higher of the aim's and
     the scene camera's)."""
     if held_z is not None:
@@ -4091,12 +4091,11 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     look pose where the way in did not start (from over the box, the clear
     first, where its free air flew in position and only the stroke did not
     start: rp.fly_way_in), the arm let go and held where
-    a move stopped part-way (the hold's push too), up off the button and home from over the box
+    a move stopped part-way (a hold the driver did not take too), up off the button and home from over the box
     where the way back did not start. Home is planned from the look pose
     while the way back flies: ctx.home_ahead, for a stop there (_stop_home).
     `direct(seen)` (the first press's, GRIP_FROM_PRESS): after a hold that
-    felt the button, its push holding it to the end (not let go: the way
-    back and the look after it judge one that was), the grip straight from
+    felt the button, the grip straight from
     it (_grip_from_hold) in place of
     the way back — its exit code where it ended the run, else (_MISSED) the
     arm back at the look pose, as after the way back. `hover(q_held, held,
@@ -4174,8 +4173,8 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     seen = {}
     held = dp.compliant_hold(ctx, cfg, runner, way.stroke, top_z, seen, contact=contact)
     if not held.free:
-        # the hold's push stopped part-way (dp.compliant_hold), its springs let go there: the run ends where
-        # the arm holds, as where the way in stopped part-way — no rise, no grip, no second press
+        # the driver did not take the hold at the touch (dp.compliant_hold), its springs let go there: the run
+        # ends where the arm holds, as where the way in stopped part-way — no rise, no grip, no second press
         log.info("[press_demo] STOP: %s" % held.why)
         return 1, None, None
     if held.felt:
@@ -4183,10 +4182,8 @@ def _press_and_back(ctx, cfg, runner, way, legs, top_z, press, direct=None, eyes
     held_z = float(seen["touch_xyz"][2]) if held.felt and seen.get("touch_xyz") else None
     if held_z is not None:
         ctx.held_xy = (float(seen["touch_xyz"][0]), float(seen["touch_xyz"][1]))  # where the button was held
-    # (a push that let the springs go pressed, but the pads were not held there: the box moved, they slid or
-    # went through, and the after-press look from the look pose judges the knob and where the box is)
     met_z = None if seen.get("met_z") is None else met_top_z(seen["met_z"], getattr(way.stroke, "quat", None))
-    if direct is not None and held_z is not None and seen.get("held_joints") and not held.let_go:
+    if direct is not None and held_z is not None and seen.get("held_joints"):
         got = direct(seen)
         return (None, held_z, met_z) if got == _MISSED else (got, None, None)
     q_held = seen.get("held_joints") or ctx.client.joints()

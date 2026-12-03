@@ -121,10 +121,11 @@ TURN = re.compile(r"^TURN: (\d+) deg short")
 PRESS_START = re.compile(r"^(?:PRESS (\d+) of \d+: )?ONE MOTION from the look pose to below the button")
 PRESS_LEAN = re.compile(r"^PRESS \(compliant\), the hand leaning (\d+) deg")
 CONTACT = re.compile(r"^CONTACT: the pads met the box at [\d.]+, ([-+]?\d+) mm from the top")
-PRESSED = re.compile(r"^PRESSED with ~(\d+) N")
-# the push after the stroke stopped where the pads met the button (tasks/depth_press.push_down): its steps,
-# the force, how far the pads went down or came back up ("lower", "higher"; an older log's lower is signed),
-# and why it ended
+# a press felt: by what its hold read, or (since 2026-12-03) the touch's force that stopped its stroke
+PRESSED = re.compile(r"^PRESSED (?:with|at the touch,) ~(\d+) N")
+# the push after the stroke stopped where the pads met the button, in logs of 2026-11-23 to 12-03 (taken out
+# since: depth_press's touch): its steps, the force, how far the pads went down or came back up ("lower",
+# "higher"; an older log's lower is signed), and why it ended
 PUSH = re.compile(
     r"^PUSH: (\d+) steps? straight down to ~(\d+) N .*?, the pads (-?[\d.]+ mm (?:lower|higher)) .*?: (.*)$"
 )

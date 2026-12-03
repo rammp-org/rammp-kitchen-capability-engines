@@ -1727,16 +1727,14 @@ def test_1755s_press_that_let_go_is_read_from_over_the_lid_and_gripped_down_to_w
     ctx, monkeypatch, tmp_path, capsys, hover
 ):
     """Review of 2026-12-01 (S4), the merged code's default for 17:55's case: the cameras' top at 0.2476, the press's
-    watch met the button with the pads at 0.297 (+49.4 mm), the push slid and let go — nothing held, so no grip
-    straight from the press (GRIP_FROM_PRESS on, as on the robot). Up over the lid (HOVER_CHECK), the knob read up
-    there, and the grip comes down from there to where the pads met the button (grip_lid_z's met top: met_top_z,
-    0.277 that day; here the same 49.4 mm over the fake's top), not to the cameras' top. With no hover planned, the
-    look pose's grip goes to the same lid."""
+    watch met the button with the pads at 0.297 (+49.4 mm), the push then slid and let go — nothing held (here a
+    hold that felt nothing), so no grip straight from the press (GRIP_FROM_PRESS on, as on the robot). Up over
+    the lid (HOVER_CHECK), the knob read up there, and the grip comes down from there to where the pads met the
+    button (grip_lid_z's met top: met_top_z, 0.277 that day; here the same 49.4 mm over the fake's top), not to
+    the cameras' top. With no hover planned, the look pose's grip goes to the same lid."""
 
     def let_go(*_a):
-        return dp.DepthPress(
-            free=True, contact=True, felt=False, judged=False, press_n=2.0, let_go="the pads went 5.2 mm sideways"
-        )
+        return dp.DepthPress(free=True, contact=True, felt=False, judged=False, press_n=2.0)
 
     met = BUTTON[2] + (0.297 - 0.2476)
     code, rec, _chain, rows = _full_flow(
@@ -3799,10 +3797,10 @@ def test_a_set_down_that_would_not_fly_in_the_execution_its_watch_rides_does_not
     assert "PUT BACK: the lid's way to the table would not fly as one execution" in out
 
 
-def test_every_press_is_cut_at_its_contact_and_watched_all_the_way_down(ctx, monkeypatch, tmp_path):
-    """Contact detection rides each press's way in (its lead's stop_when). Review round 2: every
-    press's stroke is cut where the pads meet the box (dp.PRESS_BY_FORCE: past it by nothing, the push
-    sets the force from there), a press once more (the knob not up after the first) too; each watches
+def test_every_press_is_stopped_at_its_touchs_force_and_watched_all_the_way_down(ctx, monkeypatch, tmp_path):
+    """Contact detection rides each press's way in (its lead's stop_when). Every press's stroke, a press
+    once more (the knob not up after the first) too, is stopped by the force on the button (dp.PRESS_BY_FORCE:
+    the touch, owner 2026-12-03), not where the pads meet it (its cut off, past it by nothing); each watches
     its whole descent
     (final, from where its stroke begins), refuses a contact off the band, and stops on a watch
     that fails."""
@@ -3818,8 +3816,9 @@ def test_every_press_is_cut_at_its_contact_and_watched_all_the_way_down(ctx, mon
     monkeypatch.setattr(dp, "watch_press", watch)
     code, rec, _chain, _rows = _full_flow(ctx, monkeypatch, tmp_path, NOT_UP_TWICE)
     assert code == 1
-    assert [(lead, on, got.cut) for lead, on, got in watched] == [("reach:re-aim", True, True)] * 2
+    assert [(lead, on, got.cut) for lead, on, got in watched] == [("reach:re-aim", True, False)] * 2
     assert [got.past_m for _lead, _on, got in watched] == [0.0, 0.0]
+    assert all(isinstance(got.ceiling, dp.StrokeForce) for _lead, _on, got in watched)
     for _lead, _on, got in watched:
         assert isinstance(got, pc.PressContact) and got.final and got.abort_on_failure
         # the band, both ends up by what flatbot's fingers reach past the pads it measures (constants, 2026-11-17)
@@ -3828,51 +3827,14 @@ def test_every_press_is_cut_at_its_contact_and_watched_all_the_way_down(ctx, mon
         assert got.slow_z == pytest.approx(got.top_z + dp.TOUCH_SLOW_M) and got.arm_z >= got.slow_z
 
 
-@pytest.mark.parametrize("press_only", [False, True], ids=["the full run's two presses", "the press alone"])
-def test_every_way_into_the_hold_pushes_from_where_its_stroke_was_cut(ctx, monkeypatch, tmp_path, press_only):
-    """The push lives in the hold (dp.compliant_hold), so every way into it pushes: the full run's first
-    press and its second (_press_and_back), and the press-only run (reach_press._fly_way_in), each from
-    the reference its stroke's cut left the driver holding. The fake client flies every execution to
-    its end and feeds the watch nothing: here each watch is cut at its first poll, the reference held
-    at its stroke's last point."""
-    real_watch, real_push, real_hold, pushed = dp.watch_press, dp.push_down, dp.compliant_hold, []
-
-    def watch(ctx_, legs, stroke, top_z, cut=True):
-        got = real_watch(ctx_, legs, stroke, top_z, cut=cut)
-
-        def stop(progress):
-            got.held_ref, got.stop_z = [float(v) for v in stroke.legs[-1][1][-1]], float(stroke.end_z)
-            return True
-
-        legs[0].stop_when = stop
-        return got
-
-    def push(ctx_, cfg, runner, stroke, held_ref, free=None):
-        pushed.append(([float(v) for v in stroke.legs[-1][1][-1]], list(held_ref)))
-        return real_push(ctx_, cfg, runner, stroke, held_ref, free)
-
-    monkeypatch.setattr(dp, "watch_press", watch)
-    monkeypatch.setattr(dp, "push_down", push)
-    aims = [(BUTTON, 0.4)] if press_only else NOT_UP_TWICE
-
-    def real(ctx_, cfg_, runner_, stroke, top_z, contact):
-        # the real hold beside the flow's stand-in (_full_flow), which goes on as the flow's tests have it
-        real_hold(ctx_, cfg_, runner_, stroke, top_z, {}, contact=contact)
-
-    _code, _rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, press_only=press_only, before_hold=real)
-    held = [r for r in rows if r["leg"] == "depth_compliant_press"]
-    assert len(pushed) == len(held) == (1 if press_only else 2)
-    assert all(end == ref for end, ref in pushed) and all("push" in r for r in held)
-
-
 @pytest.mark.parametrize("press_only", [False, True], ids=["the full run", "the press alone"])
-def test_a_push_that_stopped_part_way_ends_the_run_where_the_arm_holds(ctx, monkeypatch, tmp_path, capsys, press_only):
-    """Gate ruling G1: a push step that stopped part-way lets go (dp.push_down), and the hold comes back
-    not free, "the push stopped (...) — the arm holds". The full run's press (_press_and_back) and the
+def test_a_touch_not_held_ends_the_run_where_the_arm_holds(ctx, monkeypatch, tmp_path, capsys, press_only):
+    """A touch the driver did not take the hold at lets go (dp.compliant_hold), and the hold comes back
+    not free, "... — the arm holds". The full run's press (_press_and_back) and the
     press-only run (reach_press._fly_way_in) end there as for a way in that stopped part-way: a STOP that
     says it, exit code 1, and nothing flown after the hold — no rise, no grip, no second press."""
     monkeypatch.setattr(rp.time, "sleep", lambda s: None)
-    why = "the push stopped (step 2: PATH_TOLERANCE_VIOLATED) — the arm holds"
+    why = "the driver did not take the hold where the touch stopped the stroke; the springs let go — the arm holds"
 
     def stopped(*_a):
         return dp.DepthPress(free=False, why=why, judged=False)
@@ -5722,37 +5684,6 @@ def test_the_grip_straight_from_the_press_takes_the_lid_off_with_no_way_back_and
     assert result["ok"] is True and result["attempt"] == 0
     out = capsys.readouterr().out
     assert "GRIP STRAIGHT FROM THE PRESS" in out and out.rstrip().endswith("arm home")
-
-
-def test_a_press_whose_push_let_go_after_pressing_is_judged_from_the_look_pose_not_gripped_from_the_hold(
-    ctx, monkeypatch, tmp_path
-):
-    """2026-11-30 17:55: the push pressed the button with force, then the pads went 5.2 mm sideways and the
-    springs let go. The hold says it pressed (felt, with the force the push reached: depth_press.compliant_hold),
-    but the grip is not straight from that hold (GRIP_FROM_PRESS), even where the hold says where the pads
-    stand: the box moved, or the pads slid or went through, and the way back to the look pose and the look
-    there judge the knob and where the box is, as for a run that does not grip from the press."""
-
-    def let_go(ctx_, cfg_, runner_, stroke, top_z, contact):
-        why = "the pads went 5.2 mm sideways; the springs let go"
-        return dp.DepthPress(free=True, contact=True, felt=True, judged=False, press_n=9.8, let_go=why)
-
-    code, rec, _chain, _rows = _full_flow(
-        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], from_press=True, before_hold=let_go
-    )
-    assert code == 0
-    assert rec.events == [
-        "reach:look",
-        "aim:reach-aim",
-        *WAY_IN,
-        "hold",
-        *BACK,
-        "aim:reach-after",
-        *GRIP,
-        *CLOSE,
-        *CARRY,
-        *HOME,
-    ]
 
 
 def test_the_grip_from_the_press_is_up_and_down_the_strokes_line(ctx, monkeypatch):

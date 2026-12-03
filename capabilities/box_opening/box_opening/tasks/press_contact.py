@@ -221,10 +221,10 @@ class PressContact:
     `rise_samples` set its fast rule (None: CONTACT_RISE_M, CONTACT_WINDOW_S,
     CONTACT_SAMPLES, read as it judges). A change of the driver's applied
     speed scale while it watches re-settles it (_scale, SCALE_*). Its
-    `ceiling` (depth_press.StrokeForce, which watch_press sets with the push
-    on; None: none) reads the force on what the pads press at each sample
-    it judges, and stops the stroke where that reads its stop
-    (_at_ceiling)."""
+    `ceiling` (depth_press.StrokeForce, which watch_press sets for the
+    press's touch, its `cut` off; None: none) reads the force on what the
+    pads press at each sample it judges, and stops the stroke where that
+    reads its stop (_at_ceiling), `cut` or not."""
 
     def __init__(
         self,
@@ -658,8 +658,9 @@ class PressContact:
             out["why"] = refused[1]
         elif self.stop_z is None:
             out["why"] = "the planned end is no deeper than that past the contact"
-        elif not self.cut:
-            out["why"] = "watched only"
+        elif not self.cut and self.stopped_frac is None:
+            # (with a ceiling, the force on the button stops it, not where the pads met it: never read here)
+            out["why"] = "watched only" if self.ceiling is None else "its force never read the ceiling"
         elif self.stopped_frac is None:
             out["why"] = "the stroke ended before its reference got there"
         return out
