@@ -102,6 +102,40 @@ def test_speckle_is_not_a_thing_and_a_thing_is():
     assert ((st[:, 0] > 0.54) & (st[:, 0] < 0.62) & (st[:, 1] > -0.01) & (st[:, 1] < 0.07)).sum() >= 4
 
 
+def _near_segment(xy, a, b):
+    """How far each of the points `xy` lies from the segment a-b."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    t = np.clip(((xy - a) @ (b - a)) / ((b - a) @ (b - a)), 0.0, 1.0)
+    return np.hypot(*(xy - (a + t[:, None] * (b - a))).T)
+
+
+def test_a_cameras_shadow_beside_the_box_is_not_the_tables_edge():
+    """2026-12-03, run 20261203-204746: the scene camera's depth shadow of the open box read "below the table"
+    in a streak beside it, where the held lid hid the table from the wrist's look, and every spot on that side
+    was refused as past the table's edge. A patch the measured table encloses, narrower than a lid, is a
+    shadow (SHADOW_EROSIONS): the map has no edge there."""
+    a, b = (BOX[0] + 0.02, BOX[1] - 0.08), (BOX[0] + 0.12, BOX[1] - 0.26)
+    t = _table(holes=[BOX_AT])
+    near = _near_segment(t[:, :2], a, b) < 0.025
+    shadow = t[near].copy()
+    shadow[:, 2] = TABLE_Z - 0.06
+    tmap = ct.table_map([(np.concatenate([t[~near], shadow, _block(*BOX_AT, TABLE_Z + 0.121)]), TABLE_Z)], BOX)
+    assert near.sum() > 100 and not tmap.off.any()
+
+
+def test_the_tables_edge_and_a_sink_stay_below_the_table():
+    """What the shadow rule must not take: the table's edge (the floor past it runs out to what was not seen)
+    and a sink inside the table (16 cm across: far wider than a lid's slot)."""
+    sink_at = (0.55, 0.71, -0.05, 0.11)
+    t = _table(y0=-0.45, holes=[sink_at])
+    floor = _flat(0.25, 0.75, -0.70, -0.47, TABLE_Z - 0.70)
+    sink = _flat(*sink_at, TABLE_Z - 0.20)
+    tmap = ct.table_map([(np.concatenate([t, floor, sink]), TABLE_Z)], BOX)
+    X, Y = tmap.centres()
+    assert tmap.off[(Y < -0.49) & (Y > -0.68) & (X > 0.3) & (X < 0.7)].mean() > 0.9
+    assert tmap.off[(X > 0.58) & (X < 0.68) & (Y > -0.02) & (Y < 0.08)].all()
+
+
 def test_the_1757_spot_had_no_room_and_the_spot_it_finds_does(pink):
     """Flatbot 2026-10-23 17:57, the scene camera's and the wrist's points
     (test/data/table_room_flatbot_20261023_1757.npz): the box at [0.394,

@@ -61,6 +61,14 @@ STANDING_FRAC = 0.25
 # door, 15 cm in front of it), the microwave covered 34
 MIN_THING_CELLS = 3
 MIN_SEEN_POINTS = 2
+# A patch "below the table" that measured table (or what stands on it) encloses all round, and that is gone
+# after this many 8-neighbour erosions (2: at most ~4 cells, 8 cm, across), is a camera's depth shadow behind
+# what stands on the table, not its edge: an edge runs out to what the cameras did not see (the floor, past
+# the map), and a lid laid across a slot that narrow rests on the table both sides of it. 2026-12-03, run
+# 20261203-204746: the scene camera's shadow of the open box (19 cells, 2 erosions) beside it, which the held
+# lid hid from the wrist's look, refused every spot on that side as "past the table's edge"; the real edges of
+# that map all ran out to unseen cells. A sink is far wider than this.
+SHADOW_EROSIONS = 2
 
 # What comes down with the lid, in the HAND frame (x the fingers' closing
 # axis, y toward the wrist camera): each part a rectangle, the lowest it
@@ -141,9 +149,8 @@ def _neighbours(mask):
     return n
 
 
-def _small_things(mask, min_cells):
-    """The 8-connected groups of `mask` smaller than min_cells, as a mask."""
-    out = np.zeros_like(mask)
+def _groups(mask):
+    """The 8-connected groups of `mask`, each a list of its (i, j) cells."""
     todo = mask.copy()
     for i, j in zip(*np.nonzero(mask), strict=False):
         if not todo[i, j]:
@@ -158,8 +165,38 @@ def _small_things(mask, min_cells):
                     if 0 <= u < mask.shape[0] and 0 <= v < mask.shape[1] and todo[u, v]:
                         todo[u, v] = False
                         stack.append((u, v))
+        yield group
+
+
+def _small_things(mask, min_cells):
+    """The 8-connected groups of `mask` smaller than min_cells, as a mask."""
+    out = np.zeros_like(mask)
+    for group in _groups(mask):
         if len(group) < min_cells:
             out[tuple(np.array(group).T)] = True
+    return out
+
+
+def _shadows(off, around, erosions=SHADOW_EROSIONS):
+    """The 8-connected groups of `off` (below the table) that `around` (measured table, or what stands on it)
+    encloses (no cell on the map's border, every cell round them in `around`) and that `erosions` 8-neighbour
+    erosions take away: a camera's depth shadow inside the table, not its edge (SHADOW_EROSIONS), as a mask."""
+    out = np.zeros_like(off)
+    n0, n1 = off.shape
+    for group in _groups(off):
+        g = np.zeros_like(off)
+        g[tuple(np.array(group).T)] = True
+        rows, cols = np.nonzero(g)
+        if rows.min() == 0 or cols.min() == 0 or rows.max() == n0 - 1 or cols.max() == n1 - 1:
+            continue
+        ring = (_neighbours(g) > 0) & ~g
+        if not around[ring].all():
+            continue
+        left = g
+        for _ in range(erosions):
+            left = left & (_neighbours(left) == 8)
+        if not left.any():
+            out |= g
     return out
 
 
@@ -222,6 +259,7 @@ def table_map(clouds, box_xy, radius=MAP_R_M, cell=CELL_M, why=None):
     seen |= _neighbours(seen) >= 5  # a hole in what it saw, not a place it could not see
     off = ~stands & (2 * n_off > count) & (count >= MIN_SEEN_POINTS)
     off &= ~_small_things(off, MIN_THING_CELLS)  # an edge runs along the table, it is not a speck
+    off &= ~_shadows(off, seen | stands)  # ... and runs out to what was not seen: a shadow inside it is not one
     return TableMap(
         x0=x0, y0=y0, cell=cell, tall=np.where(stands, top, np.nan), seen=seen | stands, off=off, box_xy=(cx, cy)
     )
