@@ -128,10 +128,13 @@ class Cancelled(Exception):
 class EngineError(Exception):
     """Raise from `execute()` to fail the action with an error code."""
 
-    def __init__(self, error_code: str, message: str = "", recoverable: bool = False):
+    def __init__(
+        self, error_code: str, message: str = "", recoverable: bool = False, *, payload=None
+    ):
         super().__init__(message or error_code)
         self.error_code = error_code
         self.recoverable = recoverable
+        self.payload = payload
 
 
 class _Run:
@@ -311,6 +314,7 @@ class CapabilityEngine(Node):
     state_writes: list[str] = []
     intents_handled: list[str] = []
     actions: list[Action] = []
+    _action_subscription_default_callbacks = True
 
     def __init__(self, engine_id: str, **node_kwargs):
         # The orchestrator addresses an engine as /<engine_id>/..., so the
@@ -969,7 +973,9 @@ class CapabilityEngine(Node):
             )
         result = Result()
         try:
-            run.scope = ActionScope(self, self._group)
+            run.scope = ActionScope(
+                self, self._group, default_callbacks=self._action_subscription_default_callbacks
+            )
             self._publish_status()
             ctx = Context(self, goal_handle, run)
             try:
@@ -993,6 +999,11 @@ class CapabilityEngine(Node):
                 result.status = Result.STATUS_FAILED
                 result.error_code = error.error_code
                 result.recoverable = error.recoverable
+                if error.payload is not None:
+                    try:
+                        result.payload_json = json.dumps(error.payload)
+                    except (TypeError, ValueError):  # unserializable: keep the handler alive
+                        result.payload_json = "{}"
                 self.get_logger().error(f"{goal.action_id} failed: {error}")
             except Exception as error:  # a bug in execute() must not kill the node
                 result.status = Result.STATUS_FAILED

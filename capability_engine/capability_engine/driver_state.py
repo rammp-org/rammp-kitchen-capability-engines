@@ -33,6 +33,10 @@ class Refused(ArmError):
     for it; every other ArmError propagates from them."""
 
 
+class GoalRejected(Refused):
+    """The action server declined the goal at acceptance."""
+
+
 class EStopped(Refused):
     """The arm is e-stopped."""
 
