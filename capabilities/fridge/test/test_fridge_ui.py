@@ -205,6 +205,16 @@ def test_the_ui_is_offered_only_its_buttons(_fridge_node):
     assert offered == set(fridge_node.UI_ACTIONS)
 
 
+def test_close_base_action_schema(_fridge_node):
+    action = next(a for a in fridge_node.Capability.actions if a.action_id == "close_base")
+    schema = action.params_schema
+    assert schema["type"] == "object"
+    props = schema["properties"]
+    assert props["execute"] == {"type": "boolean", "default": False}
+    assert {k: v["default"] for k, v in props.items() if k != "execute"} == fridge_node.base_close.SETTINGS
+    assert props["base_speed"]["exclusiveMinimum"] == 0
+
+
 def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
     ui = fridge_node.UI_ACTIONS
     # the start pose: the node's start_joints_deg (constants.START_JOINTS_DEG, or a profile's)
