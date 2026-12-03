@@ -15,8 +15,11 @@ slow it), so it never backs off the door. Stops: force over force_stop_n for 50 
 no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseError).
 """
 
+import csv
+import json
 import math
 import time
+from datetime import datetime
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -43,6 +46,10 @@ WAYPOINT_BLEND_M = 0.06
 CHAIR_X = (-0.97, 0.27)
 CHAIR_Y = (-0.64, 0.06)
 CHAIR_MARGIN_M = 0.08
+# Pad the clearance timeline for odometry sampling/transport and for detecting the start through the plant lag.
+CLEAR_ODOM_PAD_S = 0.15
+# Allow the actual hand to trail its nominal room-frame progress.
+CLEAR_HAND_LAG_M = 0.02
 # the push's joint impedance (the 12-01 chair pull's stiff set) and its lead cap
 KQ = [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
 GAINS = {"kq": KQ, "zeta": 1.0, "torque_limit": [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]}
@@ -55,9 +62,9 @@ DT = 0.01
 HAND_ACCEL = 0.15  # m/s^2
 BASE_ACCEL = 0.04  # m/s^2, the base's commanded trapezoid
 MOVED_M = 0.005  # the base has started once odometry shows this
-TAU_POS, TAU_YAW = 0.5, 1.5  # s: the estimate's pull onto odometry (position, heading)
+TAU_POS, TAU_YAW = 0.25, 1.5  # s: the estimate's pull onto odometry (position, heading)
 TAU_PLANT = 0.25  # s: the base's lag behind its command
-KP, KR, QD_MAX, EMAX = 2.0, 1.5, 0.4, 0.04
+KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.4, 0.04
 M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static, no rotation)
 
 # goal settings (the action's schema) -> default
@@ -98,7 +105,9 @@ def fit_planes(P, cam_pos, n_planes=6, seed=0):
             nl = np.linalg.norm(nn)
             if nl < 1e-9 or abs(nn[2]) / nl > math.sin(math.radians(8)):
                 continue
-            inl = left & (np.abs((P - s3[0]) @ (nn / nl)) < 0.012)
+            nn /= nl
+            # This dot product is too narrow to benefit from a threaded BLAS call.
+            inl = left & (np.abs(np.einsum("ij,j->i", P, nn) - s3[0] @ nn) < 0.012)
             if best is None or inl.sum() > best.sum():
                 best = inl
         if best is None or best.sum() < 800:
@@ -106,21 +115,19 @@ def fit_planes(P, cam_pos, n_planes=6, seed=0):
         ids = np.flatnonzero(best)
         Q = P[ids]
         c0 = Q.mean(0)
-        nn = _facing(np.linalg.svd(Q - c0)[2][2], cam_pos - c0)
+        nn = _facing(np.linalg.svd(Q - c0, full_matrices=False)[2][2], cam_pos - c0)
         ax = _across(nn)
         a = (Q - c0) @ ax
         o = np.argsort(a)
         ids = ids[max(np.split(o, np.flatnonzero(np.diff(a[o]) > 0.08) + 1), key=len)]
         Q = P[ids]
         c0 = Q.mean(0)
-        nn = _facing(np.linalg.svd(Q - c0)[2][2], cam_pos - c0)
+        nn = _facing(np.linalg.svd(Q - c0, full_matrices=False)[2][2], cam_pos - c0)
         ax = _across(nn)
         a0, a1 = np.percentile((Q - c0) @ ax, [1, 99])
         z0, z1 = np.percentile(Q[:, 2], [1, 99])
         rect = [[*(c0 + ax * a)[:2], z] for a, z in ((a0, z0), (a1, z0), (a1, z1), (a0, z1))]
-        planes.append(
-            {"normal": nn, "centre": c0, "width": a1 - a0, "z": (z0, z1), "rect": np.array(rect), "idx": ids}
-        )
+        planes.append({"normal": nn, "centre": c0, "width": a1 - a0, "z": (z0, z1), "rect": np.array(rect), "idx": ids})
         d = P - c0
         left &= ~(
             (np.abs(d @ nn) < 0.02)
@@ -253,7 +260,10 @@ def door_points(door, alpha_deg):
     c, s = math.cos(-th), math.sin(-th)
     d = np.array([[c, -s], [s, c]]) @ door["shut"]
     perp = np.array([-d[1], d[0]])
-    t, w = np.meshgrid(np.linspace(0, DOOR_WIDTH_M + 0.02, 24), np.linspace(-0.08, 0.08, 5))
+    opened = door["E"] - door["H"]
+    front_side = math.copysign(1.0, np.array([-opened[1], opened[0]]) @ door["n"][:2])
+    # The hinge is on the back skin. The measured thickness extends toward the front skin.
+    t, w = np.meshgrid(np.linspace(0, DOOR_WIDTH_M + 0.02, 24), front_side * np.linspace(-0.01, -DOOR_BACK_M + 0.01, 5))
     return door["hinge"] + t.reshape(-1, 1) * d + w.reshape(-1, 1) * perp
 
 
@@ -265,31 +275,44 @@ def hand_angle_deg(door, p):
     return float(np.clip(a, 0.0, abs(door["open_deg"])))
 
 
-def chair_clear(door, start, goal, base_m):
-    """Whether the chair, driving base_m forward while the hand pushes from start to goal (both in step: base f*base_m
-    when the hand is at f of the line), keeps CHAIR_MARGIN_M from the door (no more open than the hand lets it be) and
-    from the cabinet front."""
-    x0, x1 = CHAIR_X[0] - CHAIR_MARGIN_M, CHAIR_X[1] + CHAIR_MARGIN_M
-    y0, y1 = CHAIR_Y[0] - CHAIR_MARGIN_M, CHAIR_Y[1] + CHAIR_MARGIN_M
-    corners = np.array([[x1, y0], [x1, y1]])
-    for f in np.linspace(0, 1, 26):
-        dx = f * base_m
-        pts = door_points(door, hand_angle_deg(door, start + f * (goal - start)))
-        if np.any((pts[:, 0] > x0 + dx) & (pts[:, 0] < x1 + dx) & (pts[:, 1] > y0) & (pts[:, 1] < y1)):
-            return False
-        inside = (np.c_[corners + [dx, 0.0], np.zeros(2)] - door["front_c"]) @ door["front_n"]
-        if np.any(inside > 0 if door["front_n"][0] > 0 else inside < 0):  # past the cabinet front
+def chair_clear(door, start, goal, base_m, base_speed=SETTINGS["base_speed"]):
+    """Check the chair against the door and cabinet as the base runs ahead of the hand during ramp-up."""
+    profile = Trapezoid(base_m, base_speed)
+    length = float(np.linalg.norm(goal - start))
+    seat = length - SEAT_M
+    cruise = _hand_cruise(seat, profile) if seat > 0 and base_m else V_CAP
+    head_start = profile.time_to(MOVED_M) + TAU_PLANT + CLEAR_ODOM_PAD_S
+    for f in np.linspace(0, 1, 51):
+        progress = f * length
+        # The straight-line cruise with half a ramp added bounds the time to any progress in the ramp.
+        elapsed = head_start + (progress + CLEAR_HAND_LAG_M) / cruise + cruise / (2 * HAND_ACCEL)
+        dx = base_m if progress >= seat else profile.travel(elapsed)
+        if not _chair_clear_at(door, start + f * (goal - start), dx):
             return False
     return True
 
 
-def base_distance(door, start, goal, base_max):
+def _chair_clear_at(door, hand, dx):
+    x0, x1 = CHAIR_X[0] - CHAIR_MARGIN_M + dx, CHAIR_X[1] + CHAIR_MARGIN_M + dx
+    y0, y1 = CHAIR_Y[0] - CHAIR_MARGIN_M, CHAIR_Y[1] + CHAIR_MARGIN_M
+    pts = door_points(door, hand_angle_deg(door, hand))
+    if np.any((pts[:, 0] > x0) & (pts[:, 0] < x1) & (pts[:, 1] > y0) & (pts[:, 1] < y1)):
+        return False
+    corners = np.array([[x1, y0, 0.0], [x1, y1, 0.0]])
+    distance = (corners - door["front_c"]) @ door["front_n"]
+    return bool(np.all(distance >= 0 if door["front_n"][0] < 0 else distance <= 0))
+
+
+def base_distance(door, start, goal, base_max, base_speed=SETTINGS["base_speed"]):
     """The furthest the base may drive (2 cm steps, up to base_max) with chair_clear."""
+    if not chair_clear(door, start, goal, 0.0, base_speed):
+        return 0.0
     best = 0.0
-    for d in np.arange(0.0, base_max + 1e-9, 0.02):
-        if not chair_clear(door, start, goal, d):
+    while best < base_max:
+        distance = min(best + 0.02, base_max)
+        if not chair_clear(door, start, goal, distance, base_speed):
             break
-        best = float(d)
+        best = distance
     return best
 
 
@@ -323,9 +346,23 @@ class Trapezoid:
             return 0.0
         return min(self.v, self.a * t, self.a * (self.t_end - t))
 
+    def travel(self, t):
+        """Distance consumed by the commanded profile through time t."""
+        t = min(max(t, 0.0), self.t_end)
+        if t <= self.t_ramp:
+            return 0.5 * self.a * t**2
+        distance = self.v * (t - 0.5 * self.t_ramp)
+        return distance - 0.5 * self.a * max(0.0, t - (self.t_end - self.t_ramp)) ** 2
+
     def time_to(self, dist):
         """When the profile has covered dist (in its ramp)."""
         return math.sqrt(2 * dist / self.a)
+
+
+def _hand_cruise(seat, profile):
+    """Cruise speed that brings the hand to the seat near the end of the profile."""
+    left = profile.t_end - profile.time_to(MOVED_M)
+    return min(V_CAP, seat / max(left, 1e-3))
 
 
 class BaseEstimate:
@@ -372,10 +409,7 @@ class Close:
         self.L = self.L_seat + SEAT_M + EXT_M
         self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
         self.odom0 = odom
-        self.v_hand = V_CAP
-        if self.base:  # the hand's run from the base's first MOVED_M to the seat takes what the base has left
-            left = self.base.t_end - self.base.time_to(MOVED_M)
-            self.v_hand = min(V_CAP, self.L_seat / max(left, 1e-3))
+        self.v_hand = _hand_cruise(self.L_seat, self.base) if self.base else V_CAP
         self.t_cmd = None  # when the base was first commanded
         self.lag = None  # the base's start-up lag (s), once it moved
         self.moving = self.base is None
@@ -396,7 +430,7 @@ class Close:
             self.prog = (now, 0.0)
         x0, y0, h0 = self.odom0
         sb = (odom[0] - x0) * math.cos(h0) + (odom[1] - y0) * math.sin(h0)
-        if not self.moving and abs(sb) > MOVED_M:
+        if not self.moving and sb > MOVED_M:
             self.moving = True
             self.lag = now - self.t_cmd - self.base.time_to(MOVED_M)
             self.prog = (now, self.prog[1])
@@ -467,13 +501,18 @@ def odom_pose(msg):
     return p.x, p.y, math.atan2(2.0 * (o.w * o.z + o.x * o.y), 1.0 - 2.0 * (o.y * o.y + o.z * o.z))
 
 
-def stream_close(arm, base, close, clock=time):
+def stream_close(arm, base, close, clock=time, paused=lambda: False):
     """Run `close` on a joint_velocity_impedance stream: a tick every DT until it stops, then hold while the base
     stops (up to 3 s). The base is commanded every 5th tick (20 Hz) and zeroed at the end. Returns close.why."""
+    from capability_engine import BaseError
+
     with arm.stream("joint_velocity_impedance", gains=GAINS, timeout_s=0.2) as stream:
         k, stopping, last_stamp, odom_t = 0, None, None, clock.monotonic()
         try:
             while True:
+                if paused():
+                    # A resumed stream would have skipped part of the time-based base profile.
+                    raise BaseError("the coordinated close was paused")
                 now = clock.monotonic()
                 msg = base.odometry()
                 stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
@@ -490,6 +529,8 @@ def stream_close(arm, base, close, clock=time):
                     if (abs(close.est.v) < 0.003 and now - stopping > 0.5) or now - stopping > 3.0:
                         break
                 elif k % 5 == 0:
+                    if arm.control_status().estopped:
+                        raise BaseError("the arm is e-stopped: base stopped")
                     base.send_twist(vb, 0.0)  # BaseError once the MIB left AUTONOMOUS (a joystick touch)
                 k += 1
                 clock.sleep(max(0.0, DT - (clock.monotonic() - now)))
@@ -499,3 +540,147 @@ def stream_close(arm, base, close, clock=time):
             stream.send(np.zeros(7))
             clock.sleep(DT)
     return close.why
+
+
+def run(node, ctx, fk, camera, execute, *, base_speed, base_max_m, force_stop_n, arm_speed, home, look_back_max_m):
+    """Look, plan and optionally execute the coordinated close. Record the plan and the push trace."""
+    # Keep the geometry and controller importable without the driver or ROS.
+    from capability_engine.arm import PoseTarget
+    from door_common import common as dc
+
+    from . import base_drive, motion
+
+    arm, base = node.arm, node.base
+    base_drive.check(base, arm)
+    base_cfg = {k: node.cfg[k] for k in base_drive.PARAMS}
+    run_dir = dc.RUNS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_close_base"
+    if run_dir.exists():
+        run_dir = run_dir.with_name(f"{datetime.now():%Y%m%d_%H%M%S_%f}_close_base")
+    run_dir.mkdir(parents=True)
+    report = {"executed": execute, "backed_m": 0.0, "runs_dir": str(dc.RUNS_DIR), "run_dir": str(run_dir)}
+    plan = {
+        "settings": dict(
+            base_speed=base_speed,
+            base_max_m=base_max_m,
+            force_stop_n=force_stop_n,
+            arm_speed=arm_speed,
+            home=home,
+            look_back_max_m=look_back_max_m,
+        )
+    }
+    close = None
+
+    def move_chair(distance):
+        return base_drive.move_chair(base, arm, ctx, distance, speed=base_speed, cfg=base_cfg, execute=execute)
+
+    bag = motion._start_bag(run_dir)
+    try:
+        backed = 0.0
+        back_budget = look_back_max_m
+        while True:
+            ctx.checkpoint()
+            try:
+                frame = camera.grab()
+            except RuntimeError as e:
+                raise dc.Refused(str(e)) from e
+            transform = frame["base_T_cam"]
+            if transform is None:
+                raise dc.Refused("no transform from the scene camera to the arm mount")
+            points, pixels = cloud(frame)
+            door = find_door(fit_planes(points, transform[:3, 3]))
+            if door is None:
+                raise dc.Refused("could not find the fridge door and cabinet front in the scene camera")
+            cut = door_cut_off(pixels, door["idx"], frame["depth_mm"].shape)
+            step = min(LOOK_BACK_STEP_M, look_back_max_m - backed, back_budget)
+            plan.update(door={k: v for k, v in door.items() if k != "idx"}, cut_off=cut)
+            if not cut or step < base_cfg["base_tolerance"]:
+                break
+            if not execute:
+                report["would_back_m"] = step
+                ctx.progress("close_base", 25.0, f"Would back up {100 * step:.0f} cm to see the full door")
+                break
+            backed += move_chair(step)
+            back_budget -= step
+            report["backed_m"] = backed
+
+        ctx.checkpoint()
+        q0 = np.asarray(arm.joint_states().position, float)
+        pre = plan_prepush(door, fk, q0)
+        if pre is None and backed > 0.0:
+            for forward in [*np.arange(0.02, backed, 0.02), backed]:
+                ctx.checkpoint()
+                if plan_prepush(shifted(door, forward), fk, q0) is not None:
+                    moved = -move_chair(forward)
+                    report["backed_m"] -= moved
+                    door = shifted(door, moved)
+                    pre = plan_prepush(door, fk, q0)
+                    break
+        if pre is None:
+            raise dc.Refused("move the chair closer")
+
+        ctx.checkpoint()
+        start = fk.pose(pre["pre_q"])[0]
+        goal, length = plan_line(door, start)
+        if length <= SEAT_M:
+            raise dc.Refused(f"the planned close line is only {100 * length:.1f} cm")
+        if not chair_clear(door, start, goal, 0.0):
+            raise dc.Refused("the chair is inside the planned door clearance; move the chair back")
+        distance = base_distance(door, start, goal, base_max_m, base_speed)
+        reachable = reach(fk, pre["pre_q"], start, goal, pre["quat"], distance)
+        plan.update(door={k: v for k, v in door.items() if k != "idx"}, **pre, start=start, goal=goal)
+        report.update(base_m=distance, line_m=length, reach_m=reachable)
+        if reachable < length:
+            raise dc.Refused(f"reach {100 * reachable:.1f} cm is short of the {100 * length:.1f} cm close line")
+        summary = f"Close line {100 * length:.1f} cm with {100 * distance:.1f} cm of forward base travel"
+        if not execute:
+            report["why"] = "dry run"
+            ctx.progress("close_base", 100.0, summary)
+            return report
+
+        ctx.progress("close_base", 50.0, summary)
+        with node._contact_expected(execute):
+            ctx.checkpoint()
+            if not arm.go_to_ee_poses(
+                [
+                    PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
+                    PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
+                ]
+            ):
+                raise dc.Refused("the arm stopped during the reach around the door")
+            ctx.checkpoint()
+            actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+            offset = np.linalg.norm(actual - pre["pre"][:3, 3])
+            if offset > 0.02:
+                raise dc.Refused(f"the tool is {100 * offset:.1f} cm from the planned pre-push pose")
+            if not chair_clear(door, actual, goal, distance, base_speed):
+                raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
+            base.request_mode("autonomous", profile=node.cfg["base_profile"])
+            close = Close(fk, actual, goal, quat, odom_pose(base.odometry()), distance, base_speed, force_stop_n)
+            why = stream_close(arm, base, close, paused=ctx.paused)
+            report["why"] = why
+            report["base_travel_m"] = close.trace[-1][4]
+            if home and why.startswith(("force", "line end", "no progress")):
+                ctx.checkpoint()
+                pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+                mount_rot, _ = close.mount_pose()
+                back = pos - BACK_OFF_M * (mount_rot.T @ close.u_o)
+                if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed):
+                    raise dc.Refused("the arm stopped during the back-off")
+                ctx.checkpoint()
+                if not arm.go_to_preset("home", speed_scale=arm_speed):
+                    raise dc.Refused("the arm stopped on the way home")
+        ctx.progress("close_base", 100.0, why)
+        return report
+    except Exception as error:
+        plan["error"] = str(error)
+        raise
+    finally:
+        try:
+            plan.update(report)
+            (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
+            with (run_dir / "close.csv").open("w") as trace:
+                trace.write(TRACE_HEADER + "\n")
+                if close is not None:
+                    csv.writer(trace).writerows(close.trace)
+        finally:
+            motion._stop_bag(bag)
