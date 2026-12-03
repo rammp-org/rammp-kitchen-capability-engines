@@ -1006,7 +1006,7 @@ def _lid_along(ctx, pts, held):
     return np.asarray(xy, float).reshape(-1, 2), np.asarray(low, float)
 
 
-def lid_low_over_box(ctx, pts, held, q_grip=None):
+def lid_low_over_box(ctx, pts, held, q_grip=None, floor_z=None):
     """Why the joint path `pts` would bring the held lid too low over the canister, or None:
     somewhere along it (between its waypoints too: _path_states) the lid's disc — level as the grip
     took it, the hand then at joints `held`, hanging LID_HANG_M lower than the model's cap
@@ -1017,12 +1017,16 @@ def lid_low_over_box(ctx, pts, held, q_grip=None):
     has none of this grip's there yet: CarrySearch). The
     hover of every spot holds the lid CARRY_CLEAR_M over that top (Place.hover_for, _lean_setdown_poses);
     this asks it of the way between two hovers, and of a hand that leans further than any flown
-    (SETDOWN_LEAN_MAX_DEG's note: the canister stands open under it)."""
+    (SETDOWN_LEAN_MAX_DEG's note: the canister stands open under it). `floor_z`: a height the lid has
+    passed over the canister at already, as this check has it (the lift's top, the way it came up:
+    put_lid_back's way back by it) — the top is taken no higher than that."""
     from box_opening.tasks.press_demo import container_half
 
     m = ctx.model
     over = container_half(m) + 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1]))
     floor = box_top_z(ctx, q_grip)
+    if floor_z is not None:
+        floor = min(floor, float(floor_z))
     centres = box_centres(ctx)
     xy, low = _lid_along(ctx, _path_states(pts), held)
     under = 0.0  # the most the lid passes under that top, anywhere over the box (not the first state that does)
@@ -7128,7 +7132,9 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     over_xyz = [top_xyz[0], top_xyz[1], max(float(chain.fk(q)[1][2]), top_xyz[2])]
     routes = [over_xyz] + ([top_xyz] if over_xyz[2] > top_xyz[2] + 1e-6 else [])
     for k, over in enumerate(routes):
-        lines, failed = _put_back_lines(ctx, cfg, chain, q, over, grip_xyz, quat, world, lifted, search)
+        # by the lift's top, the lid comes back down to where it came up: as low over the canister as it was there
+        came_up = lifted.q_top if over is top_xyz else None
+        lines, failed = _put_back_lines(ctx, cfg, chain, q, over, grip_xyz, quat, world, lifted, search, came_up)
         if lines is not None:
             break
         name, refusal, asked = failed
@@ -7201,12 +7207,13 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     return 1
 
 
-def _put_back_lines(ctx, cfg, chain, q, over_xyz, grip_xyz, quat, world, lifted, search):
+def _put_back_lines(ctx, cfg, chain, q, over_xyz, grip_xyz, quat, world, lifted, search, came_up=None):
     """put_lid_back's two lines from joints `q`: 'lid:back-over' to `over_xyz` over the box (the arm's
     own walk where the hand stands turned from `quat` and no line holds it), asked what a carry is
-    asked with `search` (_back_over_refusal), and 'lid:put-back' straight down to `grip_xyz`, where the
-    knob was held. Returns (the legs, None) or (None, (the leg's name, why, whether it was the carry's
-    question that refused it rather than a line that does not solve))."""
+    asked with `search` (_back_over_refusal; `came_up`, the joints of the lift's top where the way
+    ends there), and 'lid:put-back' straight down to `grip_xyz`, where the knob was held. Returns (the
+    legs, None) or (None, (the leg's name, why, whether it was the carry's question that refused it
+    rather than a line that does not solve))."""
     lines = []
     for name, target, speed in (
         ("lid:back-over", over_xyz, rp.free_line_speed(ctx)),
@@ -7229,7 +7236,7 @@ def _put_back_lines(ctx, cfg, chain, q, over_xyz, grip_xyz, quat, world, lifted,
         if pts is None or refusal is not None:
             return None, (name, refusal, False)
         if name == "lid:back-over" and search is not None:
-            asked = _back_over_refusal(ctx, search, lifted, pts)
+            asked = _back_over_refusal(ctx, search, lifted, pts, came_up)
             if asked is not None:
                 return None, (name, asked, True)
         pts = [[float(v) for v in p] for p in pts]
@@ -7238,14 +7245,22 @@ def _put_back_lines(ctx, cfg, chain, q, over_xyz, grip_xyz, quat, world, lifted,
     return lines, None
 
 
-def _back_over_refusal(ctx, search, lifted, pts):
+def _back_over_refusal(ctx, search, lifted, pts, came_up=None):
     """Why put_lid_back's way back over the box, the joint points `pts`, is no way for the lid, or
     None: what every carry is asked of its own path (plan_carry's), off the canister
     (lid_low_over_box) and, on `search`'s map, at carry height over the table and over nothing
     that stands there, the lid's disc and the hand's body (SpotSearch.way: LaterWay.path) — the lid
-    as the hand holds it where the search's carries began (the grip's, `lifted`, where it has none)."""
+    as the hand holds it where the search's carries began (the grip's, `lifted`, where it has none).
+    `came_up`: the joints of the lift's top, where the way ends there — the lid came up over the
+    canister to there, and the canister's floor is taken no higher than its lowest point at them as
+    this check has it. Asked of the lift's top itself, the check's LID_HANG_M (13 mm) refused the way
+    the lid came up after the short lift (LIFT_OFF_MIN_CLEAR_M, 10 mm) and passed it by 2 mm after the
+    full one, 15 mm: the far box the way by the lift's top is for (review round 3 of 2026-12-02)."""
     way = search.way(lifted.q_grip)
-    why = lid_low_over_box(ctx, pts, way.held)
+    floor = (
+        {} if came_up is None else {"floor_z": float(_lid_along(ctx, [[float(v) for v in came_up]], way.held)[1][0])}
+    )
+    why = lid_low_over_box(ctx, pts, way.held, **floor)
     return why if why is not None else way.path(pts)
 
 

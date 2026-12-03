@@ -3391,20 +3391,29 @@ class _Spatial(_Chain):
         return [list(q0), [float(v) for v in xyz] + [float(v) for v in q0[3:]]], None
 
 
-def _put_back(ctx, monkeypatch, here, search=None, chain=None):
+def _put_back(ctx, monkeypatch, here, search=None, chain=None, lift_m=0.06, canister=True):
     """put_lid_back from the joints `here` (the tool at their first three: _Spatial, or `chain`), the knob
-    gripped at [0.60, -0.10, 0.30] and lifted to 0.36; nothing flown, every run arrives. Returns (exit code,
-    the runner stand-in: its runs' leg names and notes, the chain, what was asked of the canister)."""
+    gripped at [0.60, -0.10, 0.30] and lifted `lift_m` straight up (0.36); nothing flown, every run arrives.
+    `canister` False: lid_low_over_box itself, else a stand-in that records what it is asked and passes.
+    Returns (exit code, the runner stand-in: its runs' leg names and notes, the chain, what was asked of the
+    canister)."""
     from box_opening.runtime import approach
 
     chain = chain or _Spatial()
     monkeypatch.setattr(approach, "_chain", lambda: chain)
     monkeypatch.setattr(dp, "line_refusal", lambda chain_, pts: None)
     monkeypatch.setattr(rp, "_go_home", lambda *a, **k: True)
-    canister = []
-    monkeypatch.setattr(rlo, "lid_low_over_box", lambda ctx_, pts, held, q_grip=None: canister.append((pts, held)))
+    asked = []
+    if canister:
+        monkeypatch.setattr(
+            rlo, "lid_low_over_box", lambda ctx_, pts, held, q_grip=None, **kw: asked.append((pts, held))
+        )
     ctx.lid_lifted = rlo.LiftOff(
-        [], q_grip=[0.6, -0.1, 0.30, 0, 0, 0, 0], q_top=[0.6, -0.1, 0.36, 0, 0, 0, 0], quat=[0, 0, 0, 1], lift_m=0.06
+        [],
+        q_grip=[0.6, -0.1, 0.30, 0, 0, 0, 0],
+        q_top=[0.6, -0.1, 0.30 + lift_m, 0, 0, 0, 0],
+        quat=[0, 0, 0, 1],
+        lift_m=lift_m,
     )
     ctx.client.live = [float(v) for v in here]
 
@@ -3424,7 +3433,7 @@ def _put_back(ctx, monkeypatch, here, search=None, chain=None):
 
     runner = Flies()
     code = rlo.put_lid_back(ctx, load_press_demo(PINK), runner, "no other spot is tried", search=search)
-    return code, runner, chain, canister
+    return code, runner, chain, asked
 
 
 def test_the_lid_goes_back_over_the_box_at_the_height_it_is_carried_at_and_down_from_there(ctx, monkeypatch):
@@ -3493,6 +3502,55 @@ def test_where_the_way_back_at_the_carrys_height_does_not_solve_the_lid_goes_bac
     assert "the way back over the box at the height the arm stands at does not solve (" in out
     assert "by the lift's top, the way the lid came" in out
     assert out.rstrip().endswith("the lid is back on the box, and the arm is home")
+
+
+class _StraightDown(_ShortReach):
+    """_ShortReach with the hand straight down (trp.STRAIGHT_DOWN), as lid_low_over_box's lid hangs from it."""
+
+    def fk(self, q):
+        return np.array(trp.STRAIGHT_DOWN, float), np.array([float(q[0]), float(q[1]), float(q[2])])
+
+
+@pytest.mark.parametrize("clear_mm", [10, 15], ids=["the short lift", "the full lift"])
+def test_the_way_back_by_the_lifts_top_is_off_the_canister_as_the_lid_came_up(ctx, monkeypatch, capsys, clear_mm):
+    """The way back by the lift's top (a far box, where the way at the carry's height does not solve) ends where
+    the lid came up to, over the open canister. lid_low_over_box itself, the hand straight down over the box: it
+    hangs the lid LID_HANG_M (13 mm) lower than the model does, and asked of the lift's top by the top the lid came
+    off it refused the way the lid came up after the short lift (LIFT_OFF_MIN_CLEAR_M, 10 mm: 3 mm under) and
+    passed it by 2 mm after the full one (LIFT_OFF_CLEAR_M, 15 mm). The canister's floor on that way is taken no
+    higher than the lid's lowest point at the lift's top: both fly, the lid back on the box (review round 3 of
+    2026-12-02)."""
+    from box_opening.models.container import ContainerPose as Pose
+    from box_opening.tasks.press_contact import pads_z
+
+    chain = _StraightDown(lambda start, xyz: abs(xyz[2] - 0.45) < 1e-9 and abs(xyz[0] - 0.6) < 1e-9)
+    clear = {10: rlo.LIFT_OFF_MIN_CLEAR_M, 15: rlo.LIFT_OFF_CLEAR_M}[clear_mm]
+    assert 1000 * clear == pytest.approx(clear_mm) and rlo.LID_HANG_M == pytest.approx(0.013)
+    lift = rlo.lift_off_m(ctx.model, clear)
+    # the box under the knob, its top (the cameras') 5 mm under the lid's top as the fingers took it
+    top = pads_z(chain, [0.6, -0.1, 0.30, 0, 0, 0, 0]) + rlo.GRIP_BELOW_LID_M
+    ctx.cpose = Pose(xyz=(0.6, -0.1, top - 0.005 - float(ctx.model.dims[2])), yaw=0.0)
+    asked = []
+    search = SimpleNamespace(way=lambda held: SimpleNamespace(held=held, path=lambda pts: asked.append(1)))
+    code, runner, chain, _asked = _put_back(
+        ctx, monkeypatch, [0.20, 0.40, 0.45, 0, 0, 0, 0], search=search, chain=chain, lift_m=lift, canister=False
+    )
+    # (asked here with the grip's joints: the put-back has taken the lid off ctx.lid_lifted, back on the box)
+    q_grip, q_top = [0.6, -0.1, 0.30, 0, 0, 0, 0], [0.6, -0.1, 0.30 + lift, 0, 0, 0, 0]
+    under = rlo.box_top_z(ctx, q_grip) - float(rlo._lid_along(ctx, [q_top], q_top)[1][0])
+    assert 1000 * under == pytest.approx(13.0 - clear_mm, abs=0.1)  # the lift's top by the top it came off: 3, -2
+    assert rlo.lid_low_over_box(ctx, [q_top, q_top], q_top, q_grip=q_grip) == (
+        "the lid's lowest point would pass 3 mm under the top it came off, over the open canister"
+        if clear_mm == 10
+        else None
+    )
+    assert code == 1 and runner.runs[0] == ["lid:back-over", "lid:put-back"] and asked == [1]
+    assert [xyz for xyz, _q in chain.lines][:3] == [
+        [0.6, -0.1, 0.45],
+        pytest.approx([0.6, -0.1, 0.30 + lift]),
+        [0.6, -0.1, 0.30],
+    ]
+    assert capsys.readouterr().out.rstrip().endswith("the lid is back on the box, and the arm is home")
 
 
 def test_the_way_back_over_the_box_is_asked_what_every_carry_is_and_refused_holds_the_lid(ctx, monkeypatch, capsys):
