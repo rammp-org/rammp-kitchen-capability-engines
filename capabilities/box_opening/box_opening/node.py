@@ -671,7 +671,19 @@ MOCK_OUTCOME_CYCLE = (
     MockOutcome("no_press", "run", prefix=4, exit_code=1, lines=("STOP: nothing was pressed",)),
     MockOutcome("not_popped", "run", prefix=4, exit_code=1, lines=("STOP: pressed, but the knob is not up",)),
     MockOutcome("arm_holds", "run", prefix=5, exit_code=1, lines=("STOP: the arm holds where it stopped",)),
-    MockOutcome("lid_dropped", "run", prefix=11, exit_code=1, lines=("STOP: the lid slipped out of the fingers",)),
+    MockOutcome(
+        "lid_dropped",
+        "run",
+        prefix=12,
+        exit_code=1,
+        lines=("STOP: the lid slipped out of the fingers",),
+        # (box opening's) as a real slip ends: the fingers opened and the arm home before its STOP line
+        # (reach_lid_off's set-down: reach_setdown, place:open, home), so the lid is no longer held (review round 5)
+        rows=(
+            {"leg": "place:open", "kind": "gripper", "ok": True, "outcome": "arrived"},
+            {"leg": "home", "kind": "motion", "ok": True, "outcome": "arrived"},
+        ),
+    ),
     MockOutcome(
         "lid_put_back",
         "run",
