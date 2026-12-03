@@ -137,7 +137,8 @@ params:
   # the while: 5 minutes (the owner, 2026-11-19). It needs rammp-orchestrator e17c625 (2026-11-16) or later,
   # whose 120 s restart at every progress item: box opening then sends its newest progress again every 30 s.
   # 0.0: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s).
-  # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs
+  # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs. All the
+  # line-ups of one goal wait 10 minutes at most together (node.UI_LINE_UPS_MAX_S, review of 2026-12-03)
   ui_line_up_s: 300.0
   # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
   # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --

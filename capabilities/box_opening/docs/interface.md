@@ -1296,7 +1296,7 @@ result).
 | ------------------------------------------------------------------------------------------------------------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
 | with the orchestrator's token (from the UI, or the UI bridge down)                                           | ends 35 s after the goal began | ends 35 s after the goal began: what the run's look and proof left of them (run 2 of 2026-11-17 said "no press plans" 16 s in: about 19 s). With under 8 s left it is not given: `not_lined_up` at once | 90 s from the goal's start, the line-up inside it |
 | no token (sent by hand, `open_box_terminal`)                                                                 | 10 minutes                     | 10 minutes, each time                                                                                                                                                                                   | 90 s from the last yes                            |
-| with the orchestrator's token, its 120 s restarting at every progress item (`ui_line_up_s` 300, the default) | 5 minutes                      | 5 minutes, each time                                                                                                                                                                                    | 90 s from the last yes                            |
+| with the orchestrator's token, its 120 s restarting at every progress item (`ui_line_up_s` 300, the default) | 5 minutes                      | 5 minutes, each time, and the goal's line-ups 10 minutes in all (see below)                                                                                                                             | 90 s from the last yes                            |
 
 Whether a goal from the UI gets the first row or the third is the deployment's
 word about its orchestrator. rammp-orchestrator before e17c625 (2026-11-16) ends
@@ -1324,7 +1324,18 @@ is taken only where nothing speaks against it. It is the first row:
   node is started again. That first goal has still been cut; it does not happen
   twice.
 
-A `ui_line_up_s` over 600 is taken as 600. Each goal's log line says which row
+A `ui_line_up_s` over 600 is taken as 600. Under the third row the line-ups of
+one goal (the one before its run and up to three in the middle of it) wait no
+longer than 10 minutes together (`UI_LINE_UPS_MAX_S` in `node.py`, review of
+PR #87, 2026-12-03, REVIEW_RULES O3): each line-up waits `ui_line_up_s` or what
+is left of those 10 minutes, whichever is less, counted from each line-up's
+start to its yes. A guidance in the middle of the run that would have under 8 s
+of them (`GUIDE_MIN_S`) is not given: the run is told to stop, its wrist back
+to rest, the action ends `not_lined_up`, recoverable, saying the goal's
+line-ups had their time, and the next `open_box` lines up first with its whole
+time, as where the 120 s rule leaves no time to guide. With the fragment's 300 s
+the first two line-ups of a goal are never cut. A goal sent by hand has no such
+cap. Each goal's log line says which row
 it has (`line_up_waits=300s`, or `35s-of-the-goal`). Proved against the real
 orchestrator and UI bridge with the app stood in for (2026-11-19); not yet
 with the app. Before the first use on a robot the deployment's word should be
@@ -1369,11 +1380,15 @@ while, and then ends as a timed one does (the wrist back to rest,
 `not_lined_up`, recoverable). The time a person takes is no part of such a
 run's budget: its 90 s start again at each yes.
 
-A `CANCEL` on `/box_opening/control` that comes with no action running is
-taken for the action about to start (the user's cancel overtook the goal): a
-goal that starts within 3 s of it ends cancelled before anything runs, once.
-With the token pushed ahead of the goal (the protocol before 2026-11-16) it is
-kept for that token's execution instead.
+A `CANCEL` on `/box_opening/control` that comes with no action running is the
+base class's to keep (`capability_engine`, `CANCEL_AHEAD_S`; until the review of
+PR #87, 2026-12-03, box opening kept it itself, for any goal within 3 s). Where
+a goal is due (the engine was activated, and no goal has ended nor hibernate
+come since: the orchestrator activates the engine right before every goal) it
+is taken for that goal (the user's cancel overtook it): the goal ends cancelled
+if it comes within 3 s, and `execute` never runs. One that comes after a goal
+has ended, before the next activate, is that goal's cancel come late and is
+kept for no other; a hibernate drops one kept; only the next goal takes it.
 
 ## Parameters
 

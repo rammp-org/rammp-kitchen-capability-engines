@@ -8,7 +8,8 @@ contract (rammp_orchestrator_interfaces) once, for every capability:
 - registers with /rammp_orchestrator/register_engine, retrying until the
   orchestrator appears, and never exiting because it is absent
 - publishes /<id>/status (JSON in std_msgs/String) at 1 Hz and on every change
-- accepts cancel from Control.CANCEL and from an action cancel alike
+- accepts cancel from Control.CANCEL and from an action cancel alike, and keeps a
+  Control.CANCEL that overtakes its goal for that goal alone (CANCEL_AHEAD_S)
 - holds the per-execution control token the orchestrator embeds directly in
   each execute_action goal's own token field, and passes it on to self.arm so
   its commands carry the same token as the arm driver's own grant for that
@@ -87,6 +88,18 @@ INTENT_TIMEOUT_S = 120.0
 STOP_MARGIN_S = 1.0  # on a stop, past self.arm's and self.base's worst settle: the action's code
 START_WAIT_S = 1.0  # an accepted goal not handed to execute within this was lost by rclpy
 SPIN_STEP_S = 0.1  # run() spins in steps this long, to notice a stop between them
+# A Control.CANCEL can overtake its goal: the orchestrator forwards a cancel to the engine from
+# the moment it starts an execution (select_action), then pushes that execution's token to the
+# UI bridge and the drivers (up to 0.5 s for each one not there), activates the engine again,
+# and only then sends the goal. A CANCEL that comes with no goal running, while one is due
+# (activated, and no goal ended nor hibernate since: _on_control), is kept for the next goal if
+# that goal comes within this long; it ends cancelled and execute() is never called. 3 s: what
+# box opening kept such a cancel for from 2026-11-12 (its rig: the action ran to its end after
+# the user's cancel), moved here in the review of PR #87 (2026-12-03, REVIEW_RULES C4) and kept
+# from cancelling a later goal: a CANCEL that comes after a goal has ended and before the next
+# activate is that goal's, late, and is not kept; a hibernate drops one kept; and only the next
+# goal takes it.
+CANCEL_AHEAD_S = 3.0
 
 
 @dataclass
@@ -322,6 +335,11 @@ class CapabilityEngine(Node):
         self._lifecycle = threading.Condition()
         self._current = None
         self._stopping = None  # time.monotonic() stop() was first called
+        # A goal may be on its way: activated, and no goal has ended nor hibernate come since. The
+        # orchestrator activates an engine right before every goal it sends (select_action, and an
+        # intent's delegation), and hibernates it after every non-sticky action and every failure.
+        self._goal_due = False
+        self._cancel_ahead = None  # time.monotonic() of a CANCEL kept for it (CANCEL_AHEAD_S)
         self._registered = False
         self._registering = False
         self._register_sent = 0.0  # time.monotonic() the pending RegisterEngine call was sent
@@ -846,6 +864,8 @@ class CapabilityEngine(Node):
 
     def _on_activate(self, request, response):
         self.instance_id = request.instance_id
+        with self._lifecycle:
+            self._goal_due = True
         try:
             world = json.loads(request.world_state_snapshot_json or "{}")
             response.availability = self.availability(request.instance_id, world)
@@ -855,6 +875,9 @@ class CapabilityEngine(Node):
 
     def _on_hibernate(self, request, response):
         self.instance_id = ""
+        with self._lifecycle:  # no goal of the selection is coming: drop a cancel kept for one
+            self._goal_due = False
+            self._cancel_ahead = None
         try:
             self.hibernate()
             response.success = True
@@ -863,8 +886,6 @@ class CapabilityEngine(Node):
         return response
 
     def _on_control(self, request, response):
-        with self._lifecycle:
-            run = self._current  # pause and cancel belong to the goal running, if any
         if request.command not in (
             Control.Request.PAUSE,
             Control.Request.RESUME,
@@ -872,6 +893,13 @@ class CapabilityEngine(Node):
         ):
             response.message = f"unknown command {request.command}"
             return response
+        with self._lifecycle:
+            run = self._current  # pause and cancel belong to the goal running, if any
+            # ... and, none running, a CANCEL to the goal due, if one is (CANCEL_AHEAD_S): decided
+            # under the lock _on_goal makes a run under, so never kept past the goal it was for
+            ahead = run is None and request.command == Control.Request.CANCEL and self._goal_due
+            if ahead:
+                self._cancel_ahead = time.monotonic()
         if run is not None:
             if request.command == Control.Request.PAUSE:
                 run.paused.set()
@@ -880,7 +908,14 @@ class CapabilityEngine(Node):
             else:
                 run.cancelled.set()
         response.accepted = True
-        response.message = "ok" if run is not None else "ok (no action running)"
+        if ahead:
+            response.message = "ok (no action running: the one about to start is cancelled)"
+            self.get_logger().warning(
+                "cancelled with no action running: the goal about to start (within "
+                f"{CANCEL_AHEAD_S:g} s) ends cancelled without running"
+            )
+        else:
+            response.message = "ok" if run is not None else "ok (no action running)"
         self._publish_status()
         return response
 
@@ -902,7 +937,16 @@ class CapabilityEngine(Node):
                 run = self._current = None
             if run is not None or self._stopping is not None:
                 return GoalResponse.REJECT
-            self._current = _Run(goal.action_id, goal)
+            self._current = run = _Run(goal.action_id, goal)
+            # a CANCEL that came for this goal before it (_on_control): this goal's, no later one's
+            ahead, self._cancel_ahead = self._cancel_ahead, None
+            ahead = ahead is not None and time.monotonic() - ahead <= CANCEL_AHEAD_S
+            if ahead:
+                run.cancelled.set()
+        if ahead:
+            self.get_logger().warning(
+                f"{goal.action_id}: its cancel came before it: it ends cancelled without running"
+            )
         return GoalResponse.ACCEPT
 
     def _on_accepted(self, goal_handle):
@@ -937,6 +981,8 @@ class CapabilityEngine(Node):
                 token = self._assigned_token if self._assigned_token != bytes(16) else None
                 self.arm.begin_action(ctx, token=token)
                 self.base.begin_action(ctx)
+                if ctx.cancelled():  # its CANCEL came before it (_on_goal): nothing runs
+                    raise Cancelled()
                 params = json.loads(goal.params_json or "{}")
                 payload = self.execute(goal.action_id, params, ctx)
                 result.status = Result.STATUS_SUCCESS
@@ -988,6 +1034,9 @@ class CapabilityEngine(Node):
         finally:
             with self._lifecycle:  # idle again only once the result is reported: stop() waits
                 self._current = None
+                # a CANCEL from here to the next activate is this goal's, come late (the
+                # orchestrator forwards one until it has this result): kept for no other goal
+                self._goal_due = False
                 self._lifecycle.notify_all()
             self._publish_status()
         return ExecuteAction.Result(result=result)

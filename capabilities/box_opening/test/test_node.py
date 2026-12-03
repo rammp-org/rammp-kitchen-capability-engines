@@ -935,63 +935,47 @@ def test_the_panels_cancel_is_the_base_classs_own(engine):
         engine._current = None
 
 
-def test_a_cancel_between_the_token_and_the_goal_is_kept_for_that_execution(engine, monkeypatch):
-    """The orchestrator pushes its token for an execution, then (up to seconds later) sends the goal. A
-    CANCEL in between had no run to cancel and was lost: the action ran to its end (uirig, 11-12)."""
-    from rammp_orchestrator_interfaces.srv import Control
+def through_the_base(engine, action_id="open_box"):
+    """One goal through the base class's own path, as rclpy hands it on (_on_goal, _on_accepted, _on_execute):
+    its Result."""
+    from types import SimpleNamespace
 
+    from rammp_orchestrator_interfaces.action import ExecuteAction
+    from rclpy.action import GoalResponse
+
+    request = ExecuteAction.Goal(action_id=action_id)
+    assert engine._on_goal(request) == GoalResponse.ACCEPT
+    handle = SimpleNamespace(request=request, is_cancel_requested=False, execute=lambda: None)
+    handle.publish_feedback = handle.succeed = handle.abort = handle.canceled = lambda *a: None
+    engine._on_accepted(handle)
+    return engine._on_execute(handle).result
+
+
+def test_a_cancel_before_its_goal_is_the_base_classs_and_cancels_no_later_goal(engine, monkeypatch):
+    """REVIEW_RULES C4, the review of PR #87 (2026-12-03): box opening kept a CANCEL that came with no action
+    running in an _on_control of its own, for whatever goal started within 3 s of it; one that came after its
+    goal had ended (the orchestrator forwards a cancel until it has the result) cancelled the next press. The
+    base class keeps such a cancel now, for the goal it came for alone (capability_engine CANCEL_AHEAD_S): one
+    that overtakes its goal still ends that goal cancelled with nothing run, one that comes after a goal has
+    ended cancels no later goal."""
+    from capability_engine.engine import CapabilityEngine
+    from rammp_orchestrator_interfaces.msg import Result
+    from rammp_orchestrator_interfaces.srv import Activate, Control
+
+    assert node.Capability._on_control is CapabilityEngine._on_control  # no cancel handling of its own
     given(monkeypatch, FULL_RUN)
     lines = []
     monkeypatch.setattr(LOGGER, "log", lambda level, msg, *a: lines.append(msg))
     cancel = Control.Request(command=Control.Request.CANCEL)
-    # no token and no goal for longer than CANCEL_EARLY_S: no execution was coming, and the next one runs
-    monkeypatch.setattr(node, "CANCEL_EARLY_S", 0.2)
-    assert engine._on_control(cancel, Control.Response()).accepted
-    time.sleep(0.3)
+    engine._on_activate(Activate.Request(instance_id="food_container_1"), Activate.Response())
+    # the user's cancel overtakes the goal (the orchestrator pushes its token and activates the engine again
+    # before it sends the goal): that goal ends cancelled, and nothing of it ran
+    assert engine._on_control(cancel, Control.Response()).message.endswith("the one about to start is cancelled)")
+    assert through_the_base(engine).status == Result.STATUS_CANCELLED
+    assert not any(ln.startswith("ARGV ") for ln in lines)
+    # a cancel that comes once a goal has ended is that goal's: the next press runs, however soon it comes
+    assert engine._on_control(cancel, Control.Response()).message == "ok (no action running)"
     engine.execute("open_box", {}, FakeCtx())
-    assert sum(ln.startswith("ARGV ") for ln in lines) == 1
-    monkeypatch.setattr(node, "CANCEL_EARLY_S", 3.0)
-    # the token is here, the goal is not: the execution it is for ends cancelled, and nothing runs
-    engine._assigned_token = bytes(range(1, 17))
-    answer = engine._on_control(cancel, Control.Response())
-    assert answer.accepted and "starts now is cancelled" in answer.message
-    ctx = FakeCtx()
-    with pytest.raises(Cancelled):
-        engine.execute("open_box", {}, ctx)
-    assert ctx.said == [] and sum(ln.startswith("ARGV ") for ln in lines) == 1
-    # once: the next goal under the same token runs
-    engine.execute("open_box", {}, FakeCtx())
-    assert sum(ln.startswith("ARGV ") for ln in lines) == 2
-    # kept for ITS execution only: another token's runs
-    engine._on_control(cancel, Control.Response())
-    engine._assigned_token = bytes(range(2, 18))
-    engine.execute("open_box", {}, FakeCtx())
-    assert sum(ln.startswith("ARGV ") for ln in lines) == 3
-    # a pause before the goal is nothing to keep
-    engine._on_control(Control.Request(command=Control.Request.PAUSE), Control.Response())
-    engine.execute("open_box", {}, FakeCtx())
-    assert sum(ln.startswith("ARGV ") for ln in lines) == 4
-    engine._assigned_token = bytes(16)
-
-
-def test_a_cancel_that_overtakes_its_goal_is_kept_where_the_goal_itself_brings_the_token(engine, monkeypatch):
-    """Since the engine update (2026-11-16) the execution's token comes in the goal: a CANCEL that arrives
-    before the goal finds no token to be kept by, was answered "ok" and dropped, and the goal then ran (with
-    line_up off, the whole run, after the user's cancel). It is kept by when it came: a goal that starts
-    within CANCEL_EARLY_S of it does not run. Once: the press made after it does."""
-    from rammp_orchestrator_interfaces.srv import Control
-
-    given(monkeypatch, FULL_RUN)
-    lines = []
-    monkeypatch.setattr(LOGGER, "log", lambda level, msg, *a: lines.append(msg))
-    assert engine._assigned_token == bytes(16)  # idle: the goal has not come, and nothing else brings a token
-    answer = engine._on_control(Control.Request(command=Control.Request.CANCEL), Control.Response())
-    assert answer.accepted and "starts now is cancelled" in answer.message
-    ctx = FakeCtx()
-    with pytest.raises(Cancelled):
-        engine.execute("open_box", {}, ctx)  # the goal, a moment after its cancel
-    assert ctx.said == [] and not any(ln.startswith("ARGV ") for ln in lines)  # nothing ran
-    engine.execute("open_box", {}, FakeCtx())  # the next press runs
     assert sum(ln.startswith("ARGV ") for ln in lines) == 1
 
 
@@ -3996,6 +3980,44 @@ def test_three_guidances_in_one_goal_and_the_next_request_ends_it_saying_the_two
     assert "        box: not pressed    lid: on the box    arm: at rest" in view
 
 
+def test_the_line_ups_of_one_goal_from_the_ui_end_where_they_have_had_their_time_in_all(engine, monkeypatch):
+    """REVIEW_RULES O3, the review of PR #87 (2026-12-03): under an orchestrator that restarts its 120 s at each
+    progress item every line-up of a goal waited `ui_line_up_s` whole, and a goal has up to four (one before the
+    run, GUIDES_MAX in it): 20 minutes at the fragment's 300 s, one execution. They have UI_LINE_UPS_MAX_S
+    between them now. A guidance with under GUIDE_MIN_S of that left is not given: the run is told to stop (its
+    wrist back to rest), the action ends not_lined_up, recoverable, and the next open_box lines up first."""
+    import threading
+
+    given(monkeypatch, FULL_RUN)
+    monkeypatch.setenv("GUIDE", "2")  # it finds no press twice, wherever the person stops
+    monkeypatch.setattr(node, "goal_brings_token", lambda: True)  # the orchestrator whose 120 s restart ...
+    engine.set_parameters([Parameter("ui_line_up_s", value=300.0)])  # ... as the deployment says
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)  # the goal from the UI
+    monkeypatch.setattr(node, "UI_LINE_UPS_MAX_S", 10.0)
+    monkeypatch.setattr(node, "GUIDE_MIN_S", 9.9)  # the first guidance has its 10 s, the second what it left
+    made, told, runs = _guided(engine, monkeypatch)
+    ctx = FakeCtx()
+    stop = threading.Event()
+
+    def answer():  # a person who says yes to every "Ready"
+        while not stop.wait(0.4):
+            engine._answers.put("y")
+
+    threading.Thread(target=answer, daemon=True).start()
+    try:
+        with pytest.raises(EngineError) as e:
+            engine.execute("open_box", {}, ctx)
+    finally:
+        stop.set()
+    assert (e.value.error_code, e.value.recoverable) == ("not_lined_up", True)
+    assert "this goal's line-ups had waited" in str(e.value) and "of the 10 s one goal may wait" in str(e.value)
+    assert "Press open again: it lines up first" in str(e.value) and "the slide in swings" in str(e.value)
+    assert told == [{"go": True}, {"stop": True}] and len(made) == 1 and len(runs) == 1
+    assert runs[0].proc.returncode == 5 and engine._run is None  # press_demo's EXIT_NOT_LINED_UP: at rest
+    assert engine._line_up_first is not None  # the next open_box lines up first, with its whole time
+    assert ctx.world == [] and ctx.objects == {}
+
+
 def test_after_a_yes_a_run_that_then_sees_no_container_is_looked_for_before_anyone_is_told_to_move(engine, monkeypatch):
     """The first guidance of a goal for a container no camera saw says so at once: the run has looked. After a
     yes it is otherwise: the watch HAD the container a moment ago where the person now stands, and "The arm
@@ -4191,6 +4213,25 @@ def test_the_uis_goal_waits_five_minutes_only_where_the_deployment_says_its_orch
     assert node.Asking(True, False, t0, wait_s=300.0).left_s(t0 + 200.0) == 300.0  # each line-up, whole
     assert node.Asking(True, True, t0).left_s(t0 + 10.0) == node.LINE_UP_S - 10.0  # the 120 s rule, as it was
     assert node.Asking(False, False, t0).left_s() == node.CONSOLE_LINE_UP_S  # a goal sent by hand, as it was
+
+
+def test_the_line_ups_of_one_goal_from_the_ui_wait_ten_minutes_in_all():
+    """REVIEW_RULES O3, the review of PR #87 (2026-12-03): each line-up waits `ui_line_up_s`, and what is left of
+    UI_LINE_UPS_MAX_S once the goal's line-ups before it have had theirs, whichever is less. Neither a goal under
+    the 120 s rule nor one sent by hand has that bound: theirs are as they were."""
+    assert node.UI_LINE_UPS_MAX_S == 600.0  # as docs/interface.md states it
+    ask = node.Asking(True, False, 0.0, wait_s=300.0)
+    assert (ask.left_s(), ask.in_all_s()) == (300.0, 600.0)
+    ask.waited_s = 450.0  # its line-ups have taken seven and a half minutes so far
+    assert (ask.left_s(), ask.in_all_s()) == (150.0, 150.0)
+    ask.waited_s = 700.0
+    assert (ask.left_s(), ask.in_all_s()) == (0.0, 0.0)
+    timed = node.Asking(True, True, 0.0)
+    timed.waited_s = 700.0
+    assert timed.in_all_s() is None and timed.left_s(10.0) == node.LINE_UP_S - 10.0
+    by_hand = node.Asking(False, False, 0.0)
+    by_hand.waited_s = 5000.0
+    assert by_hand.in_all_s() is None and by_hand.left_s() == node.CONSOLE_LINE_UP_S
 
 
 def test_under_such_an_orchestrator_a_line_up_outlasts_the_120_s_rule_and_the_end_is_said_on_the_panel(

@@ -269,6 +269,14 @@ UI_LINE_UP_S = 300.0
 # ... and no deployment's typing slip makes it for ever: a wait longer than a goal sent by hand has
 # (CONSOLE_LINE_UP_S, where nobody is there to cancel) is cut to this
 UI_LINE_UP_MAX_S = 600.0
+# ... and all the line-ups of one such goal wait no longer than this together (Asking.left_s): one before
+# the run and up to GUIDES_MAX in the middle of it each waited `ui_line_up_s` whole, 20 minutes at the
+# fragment's 300 s, all of it one execution the orchestrator holds the arm and the UI for (review of PR #87,
+# 2026-12-03, REVIEW_RULES O3: cap the total line-up time per goal). Ten minutes: two of the owner's five,
+# and as long as one line-up may wait. A guidance in the middle of the run with under GUIDE_MIN_S of it
+# left is not given: the action ends not_lined_up, recoverable, and the next open_box lines up first with
+# its whole time, as under the 120 s rule. A goal sent by hand is not capped (CONSOLE_LINE_UP_S each)
+UI_LINE_UPS_MAX_S = 600.0
 # The orchestrator that does NOT restart its clock cancels a goal 120 s after it came, whatever progress it
 # was sent. A cancel this node did not ask for, this close to that moment, of a goal whose progress was
 # being kept alive, is taken for that: `ui_line_up_s` is 0 from then until the node is started again, and
@@ -402,6 +410,11 @@ NO_TIME_TO_GUIDE = (
     "%s, and this run had no time left to guide the chair (%.0f s of the %.0f s a line-up has were left, under "
     "%.0f): nothing was pressed. Press open again: it lines up first"
 )
+# ... and where the goal's line-ups had their UI_LINE_UPS_MAX_S between them
+LINE_UPS_SPENT = (
+    "%s, and this goal's line-ups had waited %.0f s of the %.0f s one goal may wait for its person: nothing was "
+    "pressed. Press open again: it lines up first"
+)
 # the y or n of a person with no panel to press on: std_msgs/String, heard only while an action runs
 ANSWER_TOPIC = "~/answer"
 CONSOLE_ASK = "y / n"  # after the question on the console
@@ -484,11 +497,6 @@ LINE_UP_ENDED = "LINE-UP: ended without a go"
 # ... its word as its wrist starts to turn to the view, and where the wrist then does not look after all
 LINE_UP_TURNS = "LINE-UP: the wrist turns to look"
 LINE_UP_NO_LOOK = "LINE-UP: the wrist does not look"
-# A CANCEL that comes with no action running is for the action about to start (the user's cancel overtook
-# the goal: the orchestrator answers the press at once and takes a moment to send the goal). A goal that
-# starts within this long of it does not run. Longer would cancel a deliberate press that follows a stale
-# cancel; that press is then made again, which is the cheap mistake of the two
-CANCEL_EARLY_S = 3.0
 TAIL_LINES = 40
 # How many goals' console files (runs/console-<stamp>.log: Capability._lines_to_file) the runs folder keeps: the
 # newest, as many as it keeps run records (runtime/runner.RUNS_KEPT; its prune_runs removes only run-*). That
@@ -1188,7 +1196,9 @@ class Asking:
     `yeses`: how many of the goal's line-ups have ended on the person's yes so far (_line_up).
     `instance_id`: the selection the goal came with, which a line-up carried from it is for (_line_up_again).
     `pct`: how far the goal's run had come (Tracker.pct) as its newest line-up began, which that line-up's
-    progress says: progress never goes back (REVIEW_RULES U2). 0 before the run's first move."""
+    progress says: progress never goes back (REVIEW_RULES U2). 0 before the run's first move.
+    `waited_s`: how long the goal's line-ups have taken so far, each to its yes (_line_up): where they wait
+    `wait_s`, together never past UI_LINE_UPS_MAX_S (left_s, in_all_s)."""
 
     def __init__(
         self, ui, timed, started, view=None, find=True, carried=False, refused=(), wait_s=None, instance_id=""
@@ -1200,12 +1210,22 @@ class Asking:
         self.yeses = 0
         self.instance_id = str(instance_id or "")
         self.pct = 0.0
+        self.waited_s = 0.0
 
     def left_s(self, now=None):
         """How long a line-up that begins now may take."""
         if not self.timed:
-            return CONSOLE_LINE_UP_S if self.wait_s is None else self.wait_s
+            if self.wait_s is None:
+                return CONSOLE_LINE_UP_S
+            return min(self.wait_s, self.in_all_s())
         return LINE_UP_S - ((time.monotonic() if now is None else now) - self.started)
+
+    def in_all_s(self):
+        """What is left of UI_LINE_UPS_MAX_S, the time the line-ups of a goal that waits `wait_s` for its person
+        have together; None for any other goal (the 120 s rule bounds its line-ups, or it was sent by hand)."""
+        if self.timed or self.wait_s is None:
+            return None
+        return max(0.0, UI_LINE_UPS_MAX_S - self.waited_s)
 
 
 class Tracker:
@@ -1484,8 +1504,6 @@ class Capability(CapabilityEngine):
         self._ue_heard = None  # the bridge's newest word on its app in this action (_hear_bridge)
         self._clock_from_goal = False  # this node's orchestrator was seen not to restart its 120 s (execute)
         self._shutting_down = False
-        self._cancelled_token = None  # the execution a CANCEL came for before its goal did (_on_control)
-        self._cancelled_at = None  # ... and when it came (the clock's), where it came with no token to keep it by
         self._answers = line_up.Answers()  # the y or n heard on ~/answer while an action runs (_hear_answers)
         # (when an open_box ended not_lined_up in the middle of its run, the places its runs refused): _lines_up
         self._line_up_first = None
@@ -1644,38 +1662,6 @@ class Capability(CapabilityEngine):
                 self._cancel_from_ui("n answered")
                 return True
 
-    def _on_control(self, request, response):
-        """The base class's, and one case it loses: a CANCEL that comes after the orchestrator has pushed its
-        token for an execution and before that execution's goal (it pushes the token to the engine first, then
-        to the bridge and the drivers, waiting 2 s for each that is not there, then activates and sends the
-        goal). The base class has no run to cancel then, answers "ok", and the action ran to its end. It is
-        kept for the execution that token is for, which ends cancelled before anything runs (execute)."""
-        with self._lifecycle:
-            idle = self._current is None
-        response = super()._on_control(request, response)
-        token = self._assigned_token
-        if idle and request.command == Control.Request.CANCEL:
-            # With the token pushed ahead of the goal the cancel is kept for that token's execution. With
-            # the token in the goal itself (the engine update, 2026-11-16) there is none yet to keep it by:
-            # it is kept by when it came, for a goal that starts within CANCEL_EARLY_S of it
-            self._cancelled_token = token if token != bytes(16) else None
-            self._cancelled_at = time.monotonic()
-            response.message = "ok (an action that starts now is cancelled)"
-            self.get_logger().warning(
-                f"cancelled with no action running: one that starts within {CANCEL_EARLY_S:.0f} s will not run"
-            )
-        return response
-
-    def _cancelled_early(self):
-        """Whether a CANCEL came for THIS execution before its goal did (_on_control); asked once, as it
-        starts: one kept for the token this execution has, or, kept with no token, one that came no longer
-        than CANCEL_EARLY_S ago."""
-        token, self._cancelled_token = self._cancelled_token, None
-        at, self._cancelled_at = self._cancelled_at, None
-        if token is not None:
-            return token == self._assigned_token
-        return at is not None and time.monotonic() - at <= CANCEL_EARLY_S
-
     def _far_m(self):
         """line_up_far_m as it is now, None where it sets no bound (0 or less)."""
         far = float(self._param("line_up_far_m") or 0.0)
@@ -1809,7 +1795,8 @@ class Capability(CapabilityEngine):
         In the middle of a run under the orchestrator's 120 s the line-up has only what the goal's first
         LINE_UP_S leave (Asking.left_s). With less than GUIDE_MIN_S of them nothing is guided: the run is
         told to stop at once and the action ends not_lined_up, recoverable, saying why no press planned,
-        and the next open_box lines up first (_lines_up)."""
+        and the next open_box lines up first (_lines_up). A goal whose line-ups wait for the person on the UI
+        ends so too where its line-ups have had all but GUIDE_MIN_S of UI_LINE_UPS_MAX_S between them."""
         view = ask.view
         stopped = []  # a cancel's Ctrl+C was sent
 
@@ -1876,6 +1863,17 @@ class Capability(CapabilityEngine):
                     "not_lined_up",
                     NO_TIME_TO_GUIDE % (why, max(0.0, left), LINE_UP_S, ORCHESTRATOR_TIMEOUT_S),
                     recoverable=True,
+                )
+            in_all = ask.in_all_s()
+            if asked is not None and in_all is not None and in_all < GUIDE_MIN_S:
+                # the goal's line-ups have had their time between them (UI_LINE_UPS_MAX_S): ended as one the
+                # 120 s rule left no time is, and the next open_box lines up first with its whole time
+                why = guide_reason(asked, "no press plans from where the chair stands")
+                self._line_up_again(ask)
+                if view is not None:
+                    view.guide_end(False, "no time left to guide the chair (%.0f s): open again" % in_all)
+                raise EngineError(
+                    "not_lined_up", LINE_UPS_SPENT % (why, ask.waited_s, UI_LINE_UPS_MAX_S), recoverable=True
                 )
             self._line_up(ctx, source, ask, on_cancel=stop_first, asked=asked)
             if self._cancelled_before_go(ctx):
@@ -2225,9 +2223,11 @@ class Capability(CapabilityEngine):
             ended(f"ended {outcome!r}")
             raise EngineError("line_up_unavailable", f"the line-up ended {outcome!r}: nothing ran", recoverable=False)
         ask.yeses += 1
+        took = time.monotonic() - t0
+        ask.waited_s += took  # what the goal's later line-ups then have left between them (UI_LINE_UPS_MAX_S)
         if view is not None:
             view.guide_end(True, "yes" if lining.said_yes else "Open pressed", again=asked is not None, find=ask.find)
-        return time.monotonic() - t0
+        return took
 
     def availability(self, instance_id, world_state):
         """open_box for a container the world state does not already hold opened (its object
@@ -2336,8 +2336,7 @@ class Capability(CapabilityEngine):
         return "runs/%s" % name if lines.to_file(Path(runs) / name) else None
 
     def _execute(self, action_id, params, ctx):
-        if self._cancelled_early():
-            raise Cancelled()  # nothing ran
+        # (a CANCEL that came before this goal is the base class's: such a goal never gets here, CANCEL_AHEAD_S)
         check_params(params)
         ui = self._ui_live()  # asked once for this goal: what the log says is what is decided on
         orchestrated = self._timed(ui)  # ... and whether it is the orchestrator's (its token came with it)
