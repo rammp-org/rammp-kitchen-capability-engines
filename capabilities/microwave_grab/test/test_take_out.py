@@ -499,3 +499,64 @@ def test_explicit_motion_scale_uses_driver_trajectory_without_legacy_move(motion
     assert execute.call_args.args[2] is plan
     assert execute.call_args.args[4] == 0.3
     arm.move_joints.assert_not_called()
+
+
+@pytest.mark.parametrize("pitch", [0.0, 15.0, 20.0])
+def test_cavity_pitch_tilts_nose_down_and_keeps_the_line_in_level(motion, pitch):
+    take, _ = motion
+    model = Mock()
+    pose = np.eye(4)
+    pose[:3, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]  # heading +x, fingers along y
+    model.fk.return_value = pose
+    cand = take.grasp_pose(model, np.zeros(7), np.array([1.0, 0.0, 0.3]), 0.3, -0.015, 0.0, pitch)
+    R = take.Rotation.from_quat(cand["quat"]).as_matrix()
+    # the approach (tool z) points down by the pitch, the fingers' line (tool x) stays in the vertical plane of the
+    # heading, and the pre-grasp is level behind the target
+    np.testing.assert_allclose(R[2, 2], -np.sin(np.radians(pitch)), atol=1e-9)
+    assert abs(R[:, 0] @ np.cross([0, 0, 1], cand["heading"])) < 1e-9
+    assert R[2, 0] > 0
+    np.testing.assert_allclose(cand["pre"][2], cand["target"][2])
+    np.testing.assert_allclose(cand["target"], [1.0 - 0.015, 0.0, 0.3])
+
+
+def test_cavity_heading_follows_the_given_axis(motion):
+    take, _ = motion
+    model = Mock()
+    pose = np.eye(4)
+    pose[:3, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    model.fk.return_value = pose
+    axis = np.array([np.cos(0.3), np.sin(0.3), 0.0])
+    cand = take.grasp_pose(model, np.zeros(7), np.array([1.0, 0.0, 0.3]), 0.3, 0.0, 0.0, 20.0, axis)
+    np.testing.assert_allclose(cand["heading"], axis, atol=1e-9)
+    np.testing.assert_allclose(cand["pre"], cand["target"] - 0.3 * axis, atol=1e-9)
+
+
+def test_cavity_rechecks_the_planned_paths_at_the_reported_opening_before_moving(motion, monkeypatch):
+    take, pm = motion
+    q = np.zeros(7)
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.38))
+    measured, checked = Mock(), []
+
+    def check(phase, qs):
+        checked.append(phase)
+        if phase.startswith("line"):
+            raise ValueError("line: 3.2 mm < 5.0 mm (finger vs microwave_glass)")
+
+    legs = dict(approach_t=[0, 1], approach=[q, q], approach_qd=[q, q], line=[q, q], lift=[q, q], out=[q, q])
+    cfg = dict(grip_open=0.5, take_approach_speed_scale=0.3, collision_check=check, grip_measured=measured)
+    with pytest.raises(pm.Refused, match=r"^STOPPED before the approach: the gripper stopped at 0\.38 for 0\.50"):
+        take.run_take_out(arm, Mock(), q, {}, legs, cfg, Mock(), Mock())
+    measured.assert_called_once_with(0.38)
+    assert checked == ["approach, gripper at 0.38", "line, gripper at 0.38"]
+    arm.execute_joint_trajectory.assert_not_called()
+
+
+def test_set_gripper_returns_the_reported_position(motion, monkeypatch):
+    take, pm = motion
+    pm.OPEN_WAIT_S = 1.0
+    monkeypatch.setattr(take, "STILL_CHECK_S", 0.0)
+    arm = Mock()
+    arm.gripper_state.return_value = SimpleNamespace(position=0.47)
+    assert take.set_gripper(arm, 0.5, Mock(), "opened") == 0.47

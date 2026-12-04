@@ -1,23 +1,35 @@
-"""Per-action sqlite3 rosbag, using the fridge's synchronized-frame recording pattern.
+"""Per-action sqlite3 rosbag plus the run's side files, using the fridge's synchronized-frame recording pattern.
 
 Only action-owned subscriptions are created. No arm commands, subprocesses or idle
 subscriptions. Camera sets are sampled together; state and TF are sampled separately.
+
+A run directory (state_dir/runs/<action>_<UTC>_<id>/):
+  run.json        params, config, status, result or error + traceback, message counts, files, recording errors
+  bag/            the sqlite3 bag (topics in RunBag._subscribe)
+  inputs/         files the run read, copied at its start (door.json, the planner's config directory)
+  files/NN_*      every state file the run saved (plans, clearance records) and its detections (JSON, arrays as
+                  .npz), numbered in the order they were saved
 """
 
 import json
 import math
+import shutil
 import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 import message_filters
+import numpy as np
 import rosbag2_py
 import yaml
+from action_msgs.msg import GoalStatusArray
 from diagnostic_msgs.msg import DiagnosticArray
-from rammp_arm_interfaces.msg import EeState, GripperState
+from rammp_arm_interfaces.msg import EeState, GripperSetpoint, GripperState, StreamStatus
+from rammp_common_interfaces.msg import ControlStatus
 from rcl_interfaces.msg import Log
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.serialization import serialize_message
@@ -37,7 +49,16 @@ def _level(value):
 SYNC_SLOP_S = 0.05
 EVENT_TOPIC = "/microwave_grab/run_event"  # bag-only JSON events, not a live publisher
 STATIC_QOS = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+LATCHED_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+SETPOINT_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 LOG_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT)
+# The driver's actions a run's motions go through (capability_engine.arm.ACTIONS): their goal status changes mark
+# when each motion was accepted, ran and ended
+ACTION_STATUS = ("/execute_joint_trajectory", "/go_to_joint_config", "/go_to_joint_configs")
+SAM3_KEEP = 32  # primary-camera sets kept to find the one SAM3 segmented (~2 s at 15 Hz, a SAM3 call is 0.4-0.9 s)
+SAM3_MATCH_NS = 1_000_000  # the overlay carries its colour frame's own stamp
+ARRAY_INLINE = 64  # save(): arrays with more elements go to the .npz
+INPUT_MAX_BYTES = 1_000_000  # copy_dir(): larger files are skipped
 
 
 class RecordingError(Exception):
@@ -72,23 +93,73 @@ def _qos_yaml(qos):
     )
 
 
-class RunBag:
-    """One action's bag and run.json; close on success, failure, cancellation or exception.
+def _stamp_ns(msg):
+    return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
 
-    `camera`: (color, color camera_info, depth), matching the camera used by the
-    action. Start failures raise; later I/O errors are reported without interrupting
-    arm cleanup. Subscriptions are destroyed by the engine's action scope, not here.
+
+def _plain(value, key, arrays):
+    """`value` as JSON-able data; numpy arrays of more than ARRAY_INLINE elements moved to `arrays[key]` (named in
+    the JSON as "npz:<key>")."""
+    if isinstance(value, np.ndarray) and value.size > ARRAY_INLINE:
+        arrays[key] = value
+        return f"npz:{key}"
+    if isinstance(value, dict):
+        return {str(k): _plain(v, f"{key}.{k}" if key else str(k), arrays) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v, f"{key}.{i}", arrays) for i, v in enumerate(value)]
+    if isinstance(value, np.ndarray | np.generic):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    return repr(value)
+
+
+class RunBag:
+    """One action's bag, run.json and side files; close on success, failure, cancellation or exception.
+
+    `camera`: (color, color camera_info, depth), matching the camera used by the action; `cameras`: more such sets
+    recorded the same way (take-out: the scene camera its cavity fit uses). `sam3_overlay`: a topic whose every
+    message is recorded and whose stamp names the `camera` frame SAM3 segmented: that frame's set is recorded too,
+    whatever `frame_hz`. `max_mb`: once the bag holds this much, no more camera sets or overlays go in (state, TF,
+    logs and events still do). Start failures raise; later I/O errors are reported without interrupting arm
+    cleanup. Subscriptions are destroyed by the engine's action scope, not here.
     """
 
-    def __init__(self, node, state_dir, action, params, config, camera, frame_hz=1.0, state_hz=25.0):
+    def __init__(
+        self,
+        node,
+        state_dir,
+        action,
+        params,
+        config,
+        camera,
+        frame_hz=1.0,
+        state_hz=25.0,
+        cameras=(),
+        sam3_overlay=None,
+        max_mb=None,
+    ):
         for name, value in (("bag_frame_hz", frame_hz), ("bag_state_hz", state_hz)):
             if not math.isfinite(value) or value <= 0:
                 raise RecordingError(f"{name} must be finite and positive")
-        self.node, self.camera = node, tuple(camera)
+        if max_mb is not None and (not math.isfinite(max_mb) or max_mb <= 0):
+            raise RecordingError("bag_max_mb must be finite and positive")
+        self.node = node
+        self.cameras = list(dict.fromkeys([tuple(camera), *(tuple(c) for c in cameras)]))
+        self.camera = self.cameras[0]
         self.frame_period, self.state_period = 1 / frame_hz, 1 / state_hz
+        self.sam3_overlay = sam3_overlay
+        self.max_bytes = None if max_mb is None else int(max_mb * 1e6)
         self._lock, self._last, self.counts = threading.Lock(), {}, {}
         self._writer, self._closed, self.result = None, False, None
-        self.errors = []
+        self._failed = False  # a bag write failed: nothing more goes in
+        self.errors, self.file_errors, self.files = [], [], []
+        self.bytes, self.capped, self.sam3_frames, self.sam3_missed = 0, False, 0, 0
+        self._recent, self._written = deque(maxlen=SAM3_KEEP), deque(maxlen=4 * SAM3_KEEP)
+        self._file_lock, self._seq, self._syncs = threading.Lock(), 0, []
+        self._wall_start_ns = time.time_ns()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = Path(state_dir) / "runs" / f"{action}_{stamp}_{uuid.uuid4().hex[:8]}"
         self.path = self.run_dir / "bag"
@@ -96,10 +167,13 @@ class RunBag:
             action=action,
             params=params,
             config=config,
-            camera=list(camera),
+            camera=list(self.camera),
+            cameras=[list(c) for c in self.cameras],
+            sam3_overlay=sam3_overlay,
             started_ns=self._now(),
             frame_hz=frame_hz,
             state_hz=state_hz,
+            max_mb=max_mb,
         )
         try:
             self.run_dir.mkdir(parents=True, exist_ok=False)
@@ -129,22 +203,28 @@ class RunBag:
         self.counts[topic] = 0
 
     def _subscribe(self):
-        for topic, name in zip(self.camera, ("Image", "CameraInfo", "Image"), strict=True):
-            self._topic(topic, f"sensor_msgs/msg/{name}", qos_profile_sensor_data)
-        inputs = [
-            _Input(self.node, cls, topic) for cls, topic in zip((Image, CameraInfo, Image), self.camera, strict=True)
-        ]
-        self._sync = message_filters.ApproximateTimeSynchronizer(inputs, 10, SYNC_SLOP_S)
-        self._sync.registerCallback(self._on_frame)
+        for index, camera in enumerate(self.cameras):
+            for topic, name in zip(camera, ("Image", "CameraInfo", "Image"), strict=True):
+                self._topic(topic, f"sensor_msgs/msg/{name}", qos_profile_sensor_data)
+            inputs = [
+                _Input(self.node, cls, topic) for cls, topic in zip((Image, CameraInfo, Image), camera, strict=True)
+            ]
+            sync = message_filters.ApproximateTimeSynchronizer(inputs, 10, SYNC_SLOP_S)
+            sync.registerCallback(lambda color, info, depth, index=index: self._on_frame(index, color, info, depth))
+            self._syncs.append(sync)
+        state = self.state_period
         streams = [
-            ("/joint_states", "sensor_msgs/msg/JointState", JointState, qos_profile_sensor_data, self.state_period),
-            ("/ee_state", "rammp_arm_interfaces/msg/EeState", EeState, qos_profile_sensor_data, self.state_period),
-            (
-                "/gripper_state",
-                "rammp_arm_interfaces/msg/GripperState",
-                GripperState,
-                qos_profile_sensor_data,
-                self.state_period,
+            ("/joint_states", "sensor_msgs/msg/JointState", JointState, qos_profile_sensor_data, state),
+            ("/ee_state", "rammp_arm_interfaces/msg/EeState", EeState, qos_profile_sensor_data, state),
+            ("/gripper_state", "rammp_arm_interfaces/msg/GripperState", GripperState, qos_profile_sensor_data, state),
+            # what this node commanded the gripper (50 Hz while it moves)
+            ("/setpoint/gripper", "rammp_arm_interfaces/msg/GripperSetpoint", GripperSetpoint, SETPOINT_QOS, state),
+            # who holds the arm, e-stop; which streaming controller is open: every change
+            ("/control_status", "rammp_common_interfaces/msg/ControlStatus", ControlStatus, LATCHED_QOS, 0),
+            ("/stream_status", "rammp_arm_interfaces/msg/StreamStatus", StreamStatus, LATCHED_QOS, 0),
+            *(
+                (f"{action}/_action/status", "action_msgs/msg/GoalStatusArray", GoalStatusArray, LATCHED_QOS, 0)
+                for action in ACTION_STATUS
             ),
             ("/tf", "tf2_msgs/msg/TFMessage", TFMessage, QoSProfile(depth=100), 0.1),
             ("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, STATIC_QOS, 0),
@@ -152,10 +232,12 @@ class RunBag:
             ("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", DiagnosticArray, LOG_QOS, 1.0),
             ("/rosout", "rcl_interfaces/msg/Log", Log, LOG_QOS, 0),
         ]
-        if self.metadata["action"] == "take_out":
-            streams.append(
-                ("/microwave_grab/sam3_overlay", "sensor_msgs/msg/Image", Image, STATIC_QOS, self.frame_period)
-            )
+        get_name = getattr(self.node, "get_name", None)
+        if get_name is not None:  # the engine's own status JSON (1 Hz and every progress change): the run's phases
+            streams.append((f"/{get_name()}/status", "std_msgs/msg/String", String, QoSProfile(depth=10), 0))
+        if self.sam3_overlay:
+            # volatile: not the last run's latched overlay
+            streams.append((self.sam3_overlay, "sensor_msgs/msg/Image", Image, QoSProfile(depth=10), 0))
         for topic, type_name, cls, qos, period in streams:
             self._topic(topic, type_name, qos)
             self.node.create_action_subscription(
@@ -172,21 +254,53 @@ class RunBag:
 
     def _write(self, topic, message, stamp):
         # Caller holds the lock. A late callback after close must never touch the writer.
-        if self._closed or self._writer is None or self.errors:
+        if self._closed or self._writer is None or self._failed:
             return
         try:
-            self._writer.write(topic, serialize_message(message), stamp)
+            data = serialize_message(message)
+            self._writer.write(topic, data, stamp)
             self.counts[topic] += 1
+            self.bytes += len(data)
         except Exception as exc:
+            self._failed = True
             self.errors.append(f"write {topic}: {exc}")
 
-    def _on_frame(self, color, info, depth):
+    def _full(self):
+        """Caller holds the lock: whether max_mb stops camera sets and overlays (noted once, as an event)."""
+        if self.max_bytes is not None and self.bytes >= self.max_bytes and not self.capped:
+            self.capped = True
+            note = dict(status="frames_capped", detail=dict(bytes=self.bytes, max_mb=self.metadata["max_mb"]))
+            self._write(EVENT_TOPIC, String(data=json.dumps(note)), self._now())
+        return self.capped
+
+    def _write_set(self, index, msgs):
+        stamp = self._now()
+        for topic, msg in zip(self.cameras[index], msgs, strict=True):
+            self._write(topic, msg, stamp)
+        if index == 0:
+            self._written.append(_stamp_ns(msgs[0]))
+
+    def _on_frame(self, index, color, info, depth):
         with self._lock:
-            if self._closed or not self._due("camera", self.frame_period):
+            if self._closed:
                 return
-            stamp = self._now()
-            for topic, msg in zip(self.camera, (color, info, depth), strict=True):
-                self._write(topic, msg, stamp)
+            if index == 0 and self.sam3_overlay:
+                self._recent.append((_stamp_ns(color), (color, info, depth)))
+            if self._full() or not self._due(("camera", index), self.frame_period):
+                return
+            self._write_set(index, (color, info, depth))
+
+    def _on_sam3(self, overlay):
+        """Caller holds the lock: the primary camera's set SAM3 segmented (the overlay's stamp), if not in yet."""
+        target = _stamp_ns(overlay)
+        if target in self._written:
+            return
+        match = min(self._recent, key=lambda item: abs(item[0] - target), default=None)
+        if match is None or abs(match[0] - target) > SAM3_MATCH_NS:
+            self.sam3_missed += 1
+            return
+        self._write_set(0, match[1])
+        self.sam3_frames += 1
 
     def _on_message(self, topic, msg, period):
         # Keep this node's full log and all nodes' warnings/errors, without thinning.
@@ -201,11 +315,76 @@ class RunBag:
         with self._lock:
             if self._closed or not self._due(key, period):
                 return
+            if topic == self.sam3_overlay:
+                if self._full():
+                    return
+                self._on_sam3(msg)
             self._write(topic, msg, self._now())
 
     def event(self, status, detail):
         with self._lock:
             self._write(EVENT_TOPIC, String(data=json.dumps(dict(status=status, detail=detail))), self._now())
+
+    # -- side files: never raise (a recording problem must not stop the run or its cleanup) -------------------------
+
+    def _file(self, relative, write):
+        """Write run_dir/`relative` with write(path); listed in run.json's files, or its error in recording_errors."""
+        try:
+            if self._closed:
+                raise RuntimeError("the run is closed")
+            path = self.run_dir / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write(path)
+            self.files.append(str(relative))
+            return path
+        except Exception as exc:  # noqa: BLE001 -- reported, never raised
+            self.file_errors.append(f"{relative}: {exc}")
+            return None
+
+    def _numbered(self, name):
+        with self._file_lock:
+            self._seq += 1
+            return f"files/{self._seq:02d}_{str(name).strip('/').replace('/', '_')}"
+
+    def save_text(self, name, text):
+        """`text` (a state file the node saved, e.g. plans/x.json) as files/NN_<name>, in save order."""
+        relative = self._numbered(name)
+        if self._file(relative, lambda path: path.write_text(text)) is not None:
+            self.event("file", dict(file=relative))
+
+    def save(self, name, data):
+        """`data` (dicts, lists, numbers, numpy) as files/NN_<name>.json; arrays of more than ARRAY_INLINE elements
+        (images, masks, depth) go to files/NN_<name>.npz, named in the JSON as "npz:<key>"."""
+        relative = self._numbered(name)
+        arrays = {}
+        try:
+            text = json.dumps(_plain(data, "", arrays), indent=1)
+        except Exception as exc:  # noqa: BLE001 -- reported, never raised
+            self.file_errors.append(f"{relative}.json: {exc}")
+            return
+        if arrays:
+            self._file(f"{relative}.npz", lambda path: np.savez_compressed(path, **arrays))
+        if self._file(f"{relative}.json", lambda path: path.write_text(text)) is not None:
+            self.event("file", dict(file=f"{relative}.json"))
+
+    def copy_file(self, source, relative):
+        """A file the run reads (e.g. door.json) as run_dir/`relative`; a missing file is noted, not an error."""
+        source = Path(source)
+        if not source.is_file():
+            self.metadata.setdefault("inputs_missing", []).append(str(source))
+            return None
+        return self._file(relative, lambda path: shutil.copy2(source, path))
+
+    def copy_dir(self, source, relative):
+        """The regular files of directory `source` (not its subdirectories; each at most INPUT_MAX_BYTES) into
+        run_dir/`relative`."""
+        source = Path(source)
+        if not source.is_dir():
+            self.metadata.setdefault("inputs_missing", []).append(str(source))
+            return
+        for path in sorted(source.iterdir()):
+            if path.is_file() and path.stat().st_size <= INPUT_MAX_BYTES:
+                self.copy_file(path, f"{relative}/{path.name}")
 
     def _save_metadata(self, metadata):
         temporary = self.run_dir / "run.json.tmp"
@@ -213,6 +392,8 @@ class RunBag:
         temporary.replace(self.run_dir / "run.json")
 
     def close(self, error=None):
+        if self._closed:
+            return
         with self._lock:
             if self._closed:
                 return
@@ -246,13 +427,29 @@ class RunBag:
                     self.errors.append(f"close: {exc}")
                 finally:
                     self._writer = None
-            metadata = dict(self.metadata, **outcome, counts=dict(self.counts), recording_errors=list(self.errors))
+            metadata = dict(
+                self.metadata,
+                **outcome,
+                counts=dict(self.counts),
+                bag_mb=round(self.bytes / 1e6, 1),
+                frames_capped=self.capped,
+                sam3_frames=self.sam3_frames,
+                sam3_frames_missed=self.sam3_missed,
+                files=list(self.files),
+                recording_errors=self.recording_errors,
+            )
             try:
                 self._save_metadata(metadata)
             except Exception as exc:
                 self.errors.append(f"run.json: {exc}")
-        if self.errors:
-            self.node.get_logger().error(f"Run recording incomplete at {self.path}: {'; '.join(self.errors)}")
+        if self.recording_errors:
+            self.node.get_logger().error(
+                f"Run recording incomplete at {self.run_dir}: {'; '.join(self.recording_errors)}"
+            )
+
+    @property
+    def recording_errors(self):
+        return self.errors + self.file_errors
 
     def __enter__(self):
         return self
