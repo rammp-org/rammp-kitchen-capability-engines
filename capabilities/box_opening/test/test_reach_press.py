@@ -2168,7 +2168,8 @@ def test_on_flatbot_1623s_scene_button_is_proven_turning_short_after_the_slide(c
     assert plan.stroke.q0 == pytest.approx([float(v) for v in plan.down.pts[-1]])
     assert [name for name, _pts, _speed in plan.stroke.legs] == ["depth:approach", "depth:press"]
     assert plan.stroke.k == pytest.approx(1270.0, abs=20.0) and plan.stroke.end_z < SCENE_1623[2] - cfg.button_travel_m
-    # the springs' reference 10 N / k past the bottom (the ceiling, under the 15 mm floor), bent ~3 mm aside
+    # the springs' reference 15 N / k past the bottom (the ceiling, owner 2026-12-04; under the 15 mm floor), bent
+    # ~4-5 mm aside
     assert plan.stroke.k * plan.stroke.over == pytest.approx(dp.COMPLIANT_PRESS_MAX_N, abs=0.1)
     assert plan.stroke.over < dp.COMPLIANT_OVERSHOOT_M[0]
     assert plan.stroke.bent and 0.0 < plan.stroke.bend_m < 0.006

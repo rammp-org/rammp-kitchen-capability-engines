@@ -326,6 +326,19 @@ def lined(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sv, "rest_wrist", lambda ctx, runner, execute, rest=None: w.rested.append(rest) or ("flown", None)
     )
+    # home_first, stood in for (2026-12-04: a line-up homes an arm off rest first): `w.home` True flies the arm
+    # to `rest`, False is a refusal with nothing moved, an exception is raised as its stops are
+    w.home, w.homed = True, []
+
+    def home_first(ctx, runner, execute, rest, tol=press_demo.AT_REST_RAD):
+        w.homed.append((list(rest), tol))
+        if isinstance(w.home, BaseException):
+            raise w.home
+        if w.home:
+            ctx.client.live = list(rest)
+        return w.home
+
+    monkeypatch.setattr(press_demo, "home_first", home_first)
     client = FakeClient()
     client.live = list(HOME)
     client.gripper_cmd = lambda position: (True, 0.79, 0.0)  # shut already
@@ -388,20 +401,23 @@ def test_open_fingers_close_first_as_at_every_runs_start(lined):
     assert [g[0] for g in runner.gripper] == ["press:close"] and lined.watched
 
 
-def test_an_arm_that_is_not_at_rest_is_not_moved_before_the_go(lined):
-    """The wrist's turn is the one motion a line-up makes of its own: no home first, no wrist, the scene
-    camera alone; and after the go the run homes as every run does (wrist_turned False)."""
+def test_an_arm_that_is_not_at_rest_goes_there_first_and_the_wrist_then_looks(lined, capsys):
+    """The owner, 2026-12-04: "Automatically move the arm to start pose if not there already". Until then an
+    arm off rest was not moved, the engine was told to have it homed, and the goal ended not_home. Now it goes
+    to rest first as a run's first motion does (home_first, with the line-up's own tolerance), and the line-up
+    goes on as for an arm at rest: the wrist looks, and the engine never hears the arm is not at rest.
+    Without --execute nothing moves, as before."""
     lined.ctx.client.live = [v + 0.3 for v in HOME]
-    scene = Scene(tops=[(0.9, 0.0, 0.315)])
-    (went, turned), lines, runner = _line_up(lined, Ear(3, go=True), locator=scene)
-    assert (went, turned) == (True, False) and lined.watched == [] and runner.gripper == []
-    assert lines[1] == {"fix": {"xyz": [0.9, 0.0, 0.315], "table_z": 0.216, "age_s": 0.1, "rough": False, "score": 0.9}}
-    # (what its "none" is of goes with it: the scene camera delivers, and has nothing that could be it)
-    assert {"none": "scene segmenter: saw none", "kind": "unseen"} in lines
-    assert scene.on_sighting is None  # unhooked as it ends
-    # ... and the engine is told why the wrist does not look, as the last word on why there is no container
-    nones = [ln for ln in lines if "none" in ln]
-    assert nones[-1] == {"none": "the arm is not at its rest pose: home it, then press open again"}
+    (went, turned), lines, _runner = _line_up(lined, Ear(3, go=True))
+    assert lined.homed == [(list(HOME), 0.05)]
+    assert (went, turned) == (True, True) and lined.watched == [list(HOME)] and lined.rested == []
+    assert [ln["fix"]["by"] for ln in lines[1:]] == ["wrist"] * 3
+    assert not any(ln.get("none") == press_demo.LINE_UP_NOT_AT_REST for ln in lines)
+    assert "[press_demo] LINE-UP: the arm is not at its rest pose — going there first" in capsys.readouterr().out
+    lined.ctx.client.live = [v + 0.3 for v in HOME]
+    lined.homed.clear(), lined.watched.clear()
+    (went, turned), _lines, _runner = _line_up(lined, Ear(2, go=False), execute=False, locator=Scene())
+    assert (went, turned) == (False, False) and lined.homed == [] and lined.watched == []
 
 
 def test_a_wrist_left_turned_looks_on_from_where_it_stands(lined):
@@ -421,13 +437,41 @@ def test_a_wrist_left_turned_looks_on_from_where_it_stands(lined):
 
 
 @pytest.mark.parametrize("joint, off", [(5, sv.FRONT_MAX_RAD + 0.1), (1, 0.1), (3, -0.1)])
-def test_an_arm_off_rest_by_more_than_its_wrists_own_turn_is_not_looked_from(lined, joint, off):
+def test_an_arm_off_rest_by_more_than_its_wrists_own_turn_whose_home_is_refused_ends_as_before(lined, joint, off):
     """A wrist joint further from rest than the front look ever turns it, or any joint the look does not turn off
-    rest: not a line-up's leftover. Nothing turns, and the engine is told to have the arm homed."""
+    rest: not a line-up's leftover, so it is homed first (2026-12-04). Where that home is refused with nothing
+    moved, nothing turns and the engine is told to have the arm homed, as before; where it stops after the arm
+    has moved, the run ends as home_first's stops end it in main (exit 1: the arm holds), nothing more moved."""
     lined.ctx.client.live = [v + (off if j == joint else 0.0) for j, v in enumerate(HOME)]
+    lined.home = False
     (went, turned), lines, runner = _line_up(lined, Ear(3, go=False), locator=Scene())
+    assert len(lined.homed) == 1
     assert (went, turned) == (False, False) and lined.watched == [] and lined.rested == [] and runner.gripper == []
     assert lines[-1] == {"none": "the arm is not at its rest pose: home it, then press open again"}
+    lined.home = press_demo.HomeFirstHolds("home: aborted")
+    scene = Scene()
+    with pytest.raises(SystemExit) as e:
+        _line_up(lined, Ear(3, go=False), locator=scene)
+    assert e.value.code == 1 and len(lined.homed) == 2 and lined.watched == [] and lined.rested == []
+    assert scene.on_sighting is None  # unhooked as it ends
+
+
+def test_without_wrist_first_an_arm_off_rest_goes_there_before_the_scene_camera_looks(lined, capsys):
+    """2026-12-04: the scene camera alone locates the container (wrist_first off since 2026-12-03), and an arm
+    off rest goes there first all the same (until then only after the user's yes): one left out over the table
+    may hide the container from the scene camera. The wrist does not look; a home refused with nothing moved
+    ends the line-up as for wrist_first."""
+    lined.ctx.client.live = [v + 0.3 for v in HOME]
+    scene = Scene()
+    (went, turned), lines, _runner = _line_up(lined, Ear(2, go=False), locator=scene, wrist_first=False)
+    assert lined.homed == [(list(HOME), 0.05)] and lined.watched == [] and scene.looks >= 2
+    assert not any(ln.get("none") == press_demo.LINE_UP_NOT_AT_REST for ln in lines)
+    assert "[press_demo] LINE-UP: the arm is not at its rest pose — going there first" in capsys.readouterr().out
+    lined.ctx.client.live = [v + 0.3 for v in HOME]
+    lined.homed.clear()
+    lined.home = False
+    (went, turned), lines, _runner = _line_up(lined, Ear(3, go=False), locator=Scene(), wrist_first=False)
+    assert len(lined.homed) == 1 and lined.watched == [] and lines[-1] == {"none": press_demo.LINE_UP_NOT_AT_REST}
 
 
 def test_without_wrist_first_or_execute_only_the_scene_camera_looks(lined):

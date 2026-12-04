@@ -3125,8 +3125,8 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator, eyes=Non
     goes home from the look pose — from over the box, the clear first,
     where its free air flew in position and only the stroke did not start
     (fly_way_in); one that stopped part-way holds the arm
-    there, its STOP naming the leg in flight, as does a hold whose push
-    stopped part-way (its DepthPress not free). From the way in's start to
+    there, its STOP naming the leg in flight, as does a hold the driver
+    did not take at the touch (its DepthPress not free). From the way in's start to
     where the way home ends, a stop lets go (let_go): the way in stopped
     part-way, the way home stopped or did not get home (its fallback's
     clear or home, _home_from_over_box), anything raised. Returns the
@@ -3248,8 +3248,8 @@ def _fly_way_in(ctx, cfg, runner, way, legs, top_z, scene_fix, locator, eyes=Non
         let_go(ctx)
         return 1
     if not held.free:
-        # the hold's push stopped part-way (depth_press.compliant_hold), its springs let go there: the
-        # run ends where the arm holds, as where the way in stopped part-way
+        # the driver did not take the hold at the touch (depth_press.compliant_hold), its springs let go
+        # there: the run ends where the arm holds, as where the way in stopped part-way
         log.info("[press_demo] STOP: %s" % held.why)
         return 1
     if not result.free or not homed:
@@ -3937,9 +3937,10 @@ def run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     THE FULL RUN (a compliant run without --press-only, the default since
     2026-10-28): from the one-execution way in and the hold
     on, tasks/reach_lid_off.run_full — back to the look pose, the knob
-    judged there, the press once more where it reads flush, the lid off, its
-    spot chosen with the lid lifted (the owner: never at the start, never a
-    failure), set down, home: 0 only with the lid set down and the arm home.
+    judged there, the press once more where it reads flush, the lid off, set
+    down at the spot chosen before the arm reached out (owner 2026-12-03:
+    reach_lid_off.choose_spot_before_press; none, and the run ends there,
+    nothing pressed), home: 0 only with the lid set down and the arm home.
     A box the aim sees already open, or does not call shut (judge_knob),
     has its lid taken off unpressed.
 
@@ -4036,9 +4037,10 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     proof = soft and depth
     # The full run (owner 2026-10-28): a compliant depth press goes on to
     # take the lid off (tasks/reach_lid_off); --press-only stops at the
-    # press. Where the lid goes is chosen only once it is lifted, from what
-    # the wrist camera sees then — never here, never a refusal (owner
-    # 2026-10-28: "it should go no matter what").
+    # press. Where the lid goes is chosen and checked here, before the arm
+    # reaches out, from the scene camera's map (owner 2026-12-03; it was
+    # chosen once the lid was lifted, from what the wrist camera saw then):
+    # no spot, no press.
     lid_off = proof and not bool(getattr(args, "press_only", False))
     # the looks no tilt presses from, kept for the shifted proof: none with PROOF_SHIFT_M 0
     shift = proof and PROOF_SHIFT_M > 0
@@ -4163,6 +4165,17 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             why="no steady joint efforts at the rest pose — the reach-out's guards cannot be referenced",
         )
         return 1
+    if lid_off:
+        # the lid's spot, mapped and checked on the scene camera's map before the arm reaches out (owner
+        # 2026-12-03): none, and the run ends here, the box shut
+        none = rlo.choose_spot_before_press(ctx, cfg, runner, eyes, plan.stroke, float(prior_button[2]))
+        if none is not None:
+            log.info(
+                "[press_demo] STOP: no spot for the lid on the table the scene camera measured (%s) — the arm has "
+                "not reached out, nothing was pressed" % none
+            )
+            runner.note("reach_refused", why="no spot for the lid — %s" % none)
+            return 1
     res = runner.run([plan.look_leg], execute=True)
     if any(not r.ok for r in res):
         let_go_part_way(ctx, res)
@@ -4450,7 +4463,18 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             if lid_off:
                 from box_opening.tasks import reach_lid_off
 
-                return reach_lid_off.run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before)
+                return reach_lid_off.run_full(
+                    ctx,
+                    cfg,
+                    runner,
+                    eyes,
+                    way,
+                    legs,
+                    button,
+                    yaw,
+                    lid_before,
+                    check_open=bool(getattr(args, "check_open", False)),  # press_demo's --check-open
+                )
             return _fly_way_in(ctx, cfg, runner, way, legs, button[2], scene_fix, locator, eyes=eyes)
         log.info(
             "[press_demo] the way in does not fly as one execution (%s) — leg by leg, each solved again from where "

@@ -64,31 +64,34 @@ beside the container, and goes home. It has one action, `open_box`:
 1. **Press:** the fingers, closed, press the button in joint impedance. Where
    it can, the hand first stops over the button with the wrist camera looking
    straight down at it, and the pads are moved over the button it sees there
-   before they come down (see "The sight before the press"). The arm
-   feels where the pads meet the lid, watching its whole way down, and the
-   stroke stops there. From where the arm then stands it pushes straight
-   down on the pads, about 9.4 N (the joint springs' reference set for a
-   force, not a depth: 10 N less what 0.2 mm takes off it), and pushes again
-   where the button gives, or where what is under the pads comes back up as
-   a push eases the force the stroke's stop left (more than 0.2 mm up, the
-   springs would push more than 10 N), up to eight short pushes: held, the
-   force is about 8.0 to 10.0 N, never over 10 N. No
-   height from a camera, no button travel and no stiffness model sets the
-   force. A push that stops part-way ends the run there, the arm let go and
-   holding, as a stroke that stops part-way does. Any other push that does
-   not end with the button held (the arm cannot fly or start it, the pads
-   slide more than 4 mm sideways, the button still gives, or still comes
-   back up, after eight pushes, or goes past its travel) lets the springs
-   go, and the press counts as not felt: the grip then has no hold to go by
-   and goes by where the stroke's watch had the pads meet the button, as the
-   cameras measure a top (`reach_lid_off.met_top_z`: 20 mm under it, the
-   fingers reaching past the arm's model of them), the cameras' top only
-   where the watch met nothing; its watched way down meets the lid where it
-   is (with `reach_lid_off.GRIP_TOUCH` off there is no such net: the grip's
-   way down is planned to that height; 2026-11-30 17:56, by the cameras'
-   top, the touch came 34 mm over the way down's end). Not flown: the press as
-   flown to 2026-11-20, the stroke ending the button's travel past the
-   contact, is one switch away (`depth_press.PRESS_BY_FORCE`; not
+   before they come down (see "The sight before the press"). The press is a
+   touch (owner 2026-12-03: "touch to 7 N, then lift"; owner 2026-12-04:
+   press to 12 N, never past 15 N): the pads come
+   straight down until they meet the button and it carries about 12 N, read
+   as the stroke flies by the joint springs' pull (less what they hold of the
+   hand in free air) or by the driver's own force estimate, whichever gets
+   there first; the stroke stops there, the arm holds it there at rest for a
+   moment (`push_hold_s`) and lifts. Nothing pushes after the touch, and the
+   stroke's overshoot past 12 N keeps within 15 N. Where the pads meet the
+   button (the arm lagging its path) stops nothing: a stop there, short of the
+   force, would leave the button unpressed; but from there the stroke goes
+   on down no more than about 14 N's worth at the pads' stiffness (~12 mm,
+   `depth_press.BACKSTOP_MARGIN_N`) and stops there, held and lifted the
+   same way, whatever the force readings say. No height from a camera, no
+   button travel and no stiffness model sets the force. A touch the driver
+   will not hold at rest ends the run there, the arm let go and holding, as a
+   stroke that stops part-way does. Where the hold felt the button the grip
+   goes from there; where it did not, the grip goes by where the stroke's
+   watch had the pads meet the button, as the cameras measure a top
+   (`reach_lid_off.met_top_z`: 20 mm under it, the fingers reaching past the
+   arm's model of them), the cameras' top only where the watch met nothing;
+   its watched way down meets the lid where it is (with
+   `reach_lid_off.GRIP_TOUCH` off there is no such net: the grip's way down is
+   planned to that height; 2026-11-30 17:56, by the cameras' top, the touch
+   came 34 mm over the way down's end). Flown once, 2026-12-03 20:48, as the
+   stroke before a push that was then refused (7.1 N; the box opened). The
+   press as flown to 2026-11-20, the stroke ending the button's travel past
+   the contact, is one switch away (`depth_press.PRESS_BY_FORCE`; not
    `press_contact.PRESS_FROM_CONTACT`, which also turns off the grip's and
    the set-down's touch cuts). A press that
    meets something
@@ -215,7 +218,28 @@ beside the container, and goes home. It has one action, `open_box`:
    the clear's end for it (estimated from the carry plan's 1.64 s against
    the clear's flight): about 0.9-1.0 s there. Not flown.
 1. **Carry:** the lid is carried and set down beside the container in
-   one motion from the lift's top, at a spot the cameras see is clear. Never inside the
+   one motion from the lift's top, at a spot the cameras see is clear. The
+   spot is chosen and checked before the arm reaches out (owner 2026-12-03),
+   on the scene camera's map of the table, with no wrist look at all: on
+   table it measured, clear of what stands, off the container, the set-down
+   reached, and the carry from where the lift will end (the grip estimated
+   from the press's proven stroke over the camera's button) and home after
+   the set-down both planned, as every carry is asked (below). No such spot:
+   the run ends there, nothing pressed (`no_spot`). After the lift the carry
+   goes to that spot, planned again from where the arm stands; another spot
+   is looked for on the same map only where that carry does not plan. From
+   the grip to the set-down the hand is turned so its wrist camera heads from
+   the spot to the container's centre: it trails the lid and never leads
+   into table the camera did not map. The grip turns the hand so about the
+   knob (it is round), as far as the arm turns it there with the hand and
+   the wrist clear of what the map shows standing beside the container (the
+   whole turn, half of it, or none); the set-down comes down so turned at
+   every spot straight down (a leaning set-down faces its spot from the arm,
+   as before). The camera's own room on a carry is asked where it really is,
+   by the arm's body model along the path, not as the disc a hand that may
+   turn any way would sweep (that disc refused every carry of 2026-12-03's
+   first run: over the container's middle, 100 mm from a cabinet beside it).
+   Not flown. Never inside the
    no-land radius: the lid's rim at least 50 mm off the container's (0.155 m
    centre to centre for the pink canister), round both where the press held
    the button and where the cameras put the container. And only on table the
@@ -245,9 +269,8 @@ beside the container, and goes home. It has one action, `open_box`:
    both are kept: a hand leaning 30 deg is taken only where the lid still
    lands tilted 20 deg at most (where the grip itself leaned), and its carry
    is refused where the lid's lowest point would pass under the top it came
-   off, over the canister. Still none, and the map was not made with the
-   wrist's frame from where the arm stands: the wrist looks at the table from
-   there, its frame is pooled into the map, and the search goes once more.
+   off, over the canister. Still none: before the press the run ends
+   (`no_spot`); after the lift the lid goes back on the container.
    The carry to any of these further spots, and to every spot after the
    first (below), is asked what every carry is, because the
    planner knows no table and a path of its own between two places over the
@@ -270,9 +293,8 @@ beside the container, and goes home. It has one action, `open_box`:
    sphere (the run says so once), no such leaning set-down is taken, and a
    carry is asked of the lid and a hand straight down over it alone. The
    first spot's own carry is asked the same of its path (the canister, its
-   height all the way, what stands under it and the hand's own body; ahead
-   of the lift on the map its spot was chosen on, after it on the spot
-   look's), but it is the planner's path first, as it has been flown: where
+   height all the way, what stands under it and the hand's own body, on the
+   map its spot was chosen on), but it is the planner's path first, as it has been flown: where
    that passes it flies as before, where it does not the walk is tried, and
    where neither passes the spot is refused with both reasons and the next
    one tried (ahead of the lift, where no spot's passes, no carry is planned
@@ -318,14 +340,11 @@ beside the container, and goes home. It has one action, `open_box`:
    aside for the run with the footprint that was left there. Where nothing
    was felt down to the touch's end, that is the lid's own: any spot whose
    centre is nearer than the lid is wide. Where something held the lid up,
-   something stands there that the map did not show: the wrist looks at the
-   table from where the arm stands before anything is chosen, and no part of
-   the next lid or hand comes down over where this lid or hand did (two
-   hands straight down stand 20 cm apart at the least). That look cannot
-   show what held the lid: it stands under the lid in the fingers, and the
-   wrist's frame leaves out everything within the lid's radius and 30 mm of
-   the pads. It shows the table round it; what keeps the next spot off what
-   held this lid is the footprint set aside, not the map. The next spot is
+   something stands there that the map did not show: no part of the next
+   lid or hand comes down over where this lid or hand did (two hands
+   straight down stand 20 cm apart at the least). No wrist look (owner
+   2026-12-03): what keeps the next spot off what held this lid is the
+   footprint set aside, not the map. The next spot is
    chosen by the same rules in the same order, its carry asked what every
    carry after the first is (above: the walk first, at the carry's height
    over the table and what stands on it, off the open canister); and the lid
@@ -640,6 +659,7 @@ still in the fingers, no code is recoverable.
 | `not_popped`          | yes         | Pressed, but the knob did not come up (or the stroke pressed nothing); the arm went home                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `no_button`           | yes         | The container was found and the look from above it found no button on its lid, nor did a look again over a lid the wrist's own frame showed elsewhere (at most two; see "The look again"); nothing was pressed, the arm went home. (The run ends this with exit 2, as it ends a find with no container: until 2026-11-19 the engine read every exit 2 as `not_found`, and this code was never reported)                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `no_press`            | yes         | A stop before the press that names no other code (the container's config has no reach-out press, the fingers did not shut, the knob's height unread): nothing was pressed. A container no press plans to from where the chair stands is not this: the chair is guided (see "Lining up in the middle of a run")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `no_spot`             | yes         | The lid's spot is chosen and checked on the scene camera's map before the arm reaches out (on table it measured, clear of what stands, off the box, the set-down reached, the carry from where the lift will end and home after it planned): none, and the run ends there, the box shut, nothing pressed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `lid_put_back`        | yes         | No spot for the lid on the table the cameras measured (or no carry to one), or no table felt at the spots it was taken to and no other tried (none left, 6 tried, no time for another, held up at the same height twice, or a set-down that could not be watched): the lid was let go nowhere, it is back on the box and the arm home                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `lid_dropped`         | no          | The arm got home, but the lid slipped out of the fingers on the way, or on the lift of the last grip it was given                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `arm_holds`           | no          | A motion stopped part of the way: the arm holds there until cleared                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -760,8 +780,8 @@ refused (`line_up_unavailable`). `line_up: true` means "line up before the
 first move"; `false`, "guide only when needed" (see "Lining up in the middle of
 a run"). Every goal's settings (`line_up`, whether it has the UI, whether it
 came with the orchestrator's token (`orchestrated`), `line_up_far_m`,
-`air_control`, `wrist_first`, `wrist_alone`) are in the node's log as it
-starts: a `ros2 param set` lives only in the running node, and a restart puts
+`air_control`, `wrist_first`, `wrist_alone`, `check_open`) are in the node's
+log as it starts: a `ros2 param set` lives only in the running node, and a restart puts
 the deployment's values back.
 
 | Panel message                                                     | Buttons         | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -776,7 +796,7 @@ the deployment's values back.
 | `Ready. Open the container?`                                      | Open, Stop      | Inside, still, and the run plans for it there                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `Press open again when you are in place`                          | none            | The line-up's time passed (see "How long a line-up may take": 35 s from the goal's start, or `ui_line_up_s`; for a goal sent by hand, `Out of time. Start open_box again when you are in place` after 10 minutes): shown 3 s, then the action fails `not_lined_up`                                                                                                                                                                                                                                                       |
 | `Container not seen in time. Press open again in front of it`     | none            | ... and no camera saw the container in all that time (with no UI, `Out of time: the container was never seen. Start open_box again in front of it`): the same end                                                                                                                                                                                                                                                                                                                                                        |
-| `The arm is not at its rest pose: home it, then press open again` | none            | The arm stands off rest (more than a wrist a line-up left turned): shown 3 s, then the action fails `not_home`                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `The arm is not at its rest pose: home it, then press open again` | none            | The arm stands off rest (more than a wrist a line-up left turned) and its move to rest was refused: shown 3 s, then the action fails `not_home`                                                                                                                                                                                                                                                                                                                                                                          |
 | `The wrist is turning back to rest`                               | Stop            | The line-up is over and the wrist that looked turns back                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `Ending`                                                          | Stop            | The line-up is over and no wrist turned: the run is ending                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `The screen is not showing this any more`                         | none            | The UI stopped showing the line-up's panel for 20 s (see "How long a line-up may take"): the line-up ends `not_lined_up` and the wrist turns back. Nobody may see it: it is what the panel is sent while that ends                                                                                                                                                                                                                                                                                                       |
@@ -886,9 +906,12 @@ What follows the container while the panel is up depends on `wrist_first`:
   process runs on from that view. The four joints above the wrist, which
   rest within a few hundredths of a radian of the rest pose, are brought onto
   it in the same turn (a centimetre or two at the hand), as in the run's own
-  wrist look. An arm that stands anywhere else is not moved by a line-up, and
-  no waiting brings its **Ready**: the panel says to home it and the action
-  ends at once, `not_home`, recoverable.
+  wrist look. An arm that stands anywhere else is first brought to its rest
+  pose as a run's first motion brings it (around the chair and user's body,
+  slow), and the line-up goes on from there. Only where that move is refused
+  with nothing moved does no waiting bring its **Ready**: the panel says to
+  home it and the action ends at once, `not_home`, recoverable; one that stops
+  after the arm has moved ends `arm_holds`.
 - **`wrist_first` off:** `box_watch` follows the container by the scene camera
   alone and holds no client for the arm or the gripper; nothing moves before
   **Open**, and the run starts after it.
@@ -1409,6 +1432,7 @@ passes them as a params file.
 | `ui_line_up_s`        | `0.0`                  | How long (s) a line-up of a goal from the UI waits for the person. Above `0` it is the deployment's word that its orchestrator restarts its 120 s at every progress item (rammp-orchestrator e17c625 and later); the package's fragment says `300.0`. `0.0`: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s of the goal). See "How long a line-up may take" for where it is `0.0` whatever is set                                                                                                                                                                                         |
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `air_control`         | `"impedance"`          | How the arm flies the free air before the press: `impedance`, every leg in the driver's joint impedance, one motion to under the button (as flown 2026-11-12); `position`, the look and the way in's free-air lines in position control and slower, about a second's stand while the springs come in, then the press on them as ever (see "The free air before the press"). `position` is not flown                                                                                                                                                                                                                                          |
+| `check_open`          | `false`                | After the press, whether the run looks at the knob: `false` (owner 2026-12-03: "after the press, assume the box opened"), one press, then the grip straight from its hold, with no look from over the lid or from the look pose and no press once more; where no hold felt the button, or that grip missed, the grip from the look pose with no look, its own regrip its only retry. `true`: the look after the press, and the press once more where the knob reads flush, as flown to 2026-12-03. `false` is not flown                                                                                                                      |
 | `allow_execute`       | `false`                | `true` only for attended runs; `false`: `open_box` unavailable, nothing runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `container`           | `"ankou_pink.yaml"`    | The container's config, in the image's `config/containers`, or a path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `world`               | `"world_flatbot.yaml"` | The robot's planning frame, cameras and fixed body, in the image's `config`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -1442,7 +1466,7 @@ flies in position control instead:
 - the arm then stands at the stroke's start while the driver is put in its
   joint impedance there and its spring fades in (0.8 s, run-log row
   `air_switch`);
-- the stroke (`depth:approach`, `depth:press`), its push (`depth:push`), the hold, the grip and
+- the stroke (`depth:approach`, `depth:press`), the hold, the grip and
   everything after fly as they did. The grip's own way down to the knob stays
   in the impedance: one motion to over the knob, then its watched last stretch
   (see "Grip" above).

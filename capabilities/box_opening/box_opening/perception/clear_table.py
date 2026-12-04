@@ -61,6 +61,14 @@ STANDING_FRAC = 0.25
 # door, 15 cm in front of it), the microwave covered 34
 MIN_THING_CELLS = 3
 MIN_SEEN_POINTS = 2
+# A patch "below the table" that measured table (or what stands on it) encloses all round, and that is gone
+# after this many 8-neighbour erosions (2: at most ~4 cells, 8 cm, across), is a camera's depth shadow behind
+# what stands on the table, not its edge: an edge runs out to what the cameras did not see (the floor, past
+# the map), and a lid laid across a slot that narrow rests on the table both sides of it. 2026-12-03, run
+# 20261203-204746: the scene camera's shadow of the open box (19 cells, 2 erosions) beside it, which the held
+# lid hid from the wrist's look, refused every spot on that side as "past the table's edge"; the real edges of
+# that map all ran out to unseen cells. A sink is far wider than this.
+SHADOW_EROSIONS = 2
 
 # What comes down with the lid, in the HAND frame (x the fingers' closing
 # axis, y toward the wrist camera): each part a rectangle, the lowest it
@@ -77,6 +85,7 @@ HAND_PARTS = (
     ("the fingers", (-0.055, 0.055), (-0.035, 0.035), 0.0, 0.02),  # the 2F-85 shut on the knob, and its body
     ("the wrist camera", (-0.05, 0.05), (0.0, 0.085), 0.10, 0.04),
 )
+CAMERA_PART = HAND_PARTS[1][0]  # (carry_clearance's `camera`)
 UP_SLACK_M = 0.02  # a part clears a thing only by this much more than their heights say
 ROOM_STEP_M = 0.01  # rooms this close are the same room ...
 # ... and past this much, a spot the hand turns less to, nearer the box, is
@@ -141,9 +150,8 @@ def _neighbours(mask):
     return n
 
 
-def _small_things(mask, min_cells):
-    """The 8-connected groups of `mask` smaller than min_cells, as a mask."""
-    out = np.zeros_like(mask)
+def _groups(mask):
+    """The 8-connected groups of `mask`, each a list of its (i, j) cells."""
     todo = mask.copy()
     for i, j in zip(*np.nonzero(mask), strict=False):
         if not todo[i, j]:
@@ -158,8 +166,38 @@ def _small_things(mask, min_cells):
                     if 0 <= u < mask.shape[0] and 0 <= v < mask.shape[1] and todo[u, v]:
                         todo[u, v] = False
                         stack.append((u, v))
+        yield group
+
+
+def _small_things(mask, min_cells):
+    """The 8-connected groups of `mask` smaller than min_cells, as a mask."""
+    out = np.zeros_like(mask)
+    for group in _groups(mask):
         if len(group) < min_cells:
             out[tuple(np.array(group).T)] = True
+    return out
+
+
+def _shadows(off, around, erosions=SHADOW_EROSIONS):
+    """The 8-connected groups of `off` (below the table) that `around` (measured table, or what stands on it)
+    encloses (no cell on the map's border, every cell round them in `around`) and that `erosions` 8-neighbour
+    erosions take away: a camera's depth shadow inside the table, not its edge (SHADOW_EROSIONS), as a mask."""
+    out = np.zeros_like(off)
+    n0, n1 = off.shape
+    for group in _groups(off):
+        g = np.zeros_like(off)
+        g[tuple(np.array(group).T)] = True
+        rows, cols = np.nonzero(g)
+        if rows.min() == 0 or cols.min() == 0 or rows.max() == n0 - 1 or cols.max() == n1 - 1:
+            continue
+        ring = (_neighbours(g) > 0) & ~g
+        if not around[ring].all():
+            continue
+        left = g
+        for _ in range(erosions):
+            left = left & (_neighbours(left) == 8)
+        if not left.any():
+            out |= g
     return out
 
 
@@ -222,6 +260,7 @@ def table_map(clouds, box_xy, radius=MAP_R_M, cell=CELL_M, why=None):
     seen |= _neighbours(seen) >= 5  # a hole in what it saw, not a place it could not see
     off = ~stands & (2 * n_off > count) & (count >= MIN_SEEN_POINTS)
     off &= ~_small_things(off, MIN_THING_CELLS)  # an edge runs along the table, it is not a speck
+    off &= ~_shadows(off, seen | stands)  # ... and runs out to what was not seen: a shadow inside it is not one
     return TableMap(
         x0=x0, y0=y0, cell=cell, tall=np.where(stands, top, np.nan), seen=seen | stands, off=off, box_xy=(cx, cy)
     )
@@ -285,22 +324,35 @@ def clearance(tmap, xy, quat, lid_r, tips_h, near_m=0.25):
     return best, what
 
 
-def carry_clearance(tmap, start_xy, end_xy, lid_r, tips_h, lid_h):
+def _carry_parts(lid_r, tips_h, lid_h, camera=True):
+    """carry_clearance's parts: (name, the disc's radius, its bottom over the table) — the lid's, then
+    HAND_PARTS' each turned every way. `camera` False: the wrist camera left out — its caller asks it at
+    its real place along the real path (reach_lid_off.camera_on_path: the body model's own spheres of it),
+    and the disc of a hand that may turn any way is no measure of a hand whose turn is held (owner
+    2026-12-03: the wrist camera toward the bowl; run 20261203-204746 refused every carry with that disc
+    100 mm from a 0.6 m cabinet beside the box, the camera over the box's middle)."""
+    parts = [("the lid", float(lid_r) + LID_CLEAR_M, float(tips_h) - float(lid_h))]
+    for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
+        if camera or name != CAMERA_PART:
+            parts.append((name, math.hypot(max(-xa, xb), max(-ya, yb)) + need, float(tips_h) + bottom))
+    return parts
+
+
+def carry_clearance(tmap, start_xy, end_xy, lid_r, tips_h, lid_h, camera=True):
     """(metres, what, where): the room, as clearance() says it, the hand
     carrying the lid from above the box to above the spot has — the
     fingertips `tips_h` up, the lid hanging `lid_h` below them — from what
     stands taller than it flies. The hand may turn on the way, so each part
-    is the disc it sweeps turning. Only what stands is in its way up there:
-    an unseen cell is the far side of something seen."""
+    is the disc it sweeps turning (`camera` False: the wrist camera's left
+    out, _carry_parts). Only what stands is in its way up there: an unseen
+    cell is the far side of something seen."""
     st = tmap.standing()
     a, b = np.asarray(start_xy, float)[:2], np.asarray(end_xy, float)[:2]
     worst = (float("inf"), None, None)
     if not len(st):
         return worst
     half = 0.5 * tmap.cell
-    parts = [("the lid", float(lid_r) + LID_CLEAR_M, float(tips_h) - float(lid_h))]
-    for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
-        parts.append((name, math.hypot(max(-xa, xb), max(-ya, yb)) + need, float(tips_h) + bottom))
+    parts = _carry_parts(lid_r, tips_h, lid_h, camera)
     steps = max(1, int(math.ceil(np.linalg.norm(b - a) / tmap.cell)))
     for t in np.linspace(0.0, 1.0, steps + 1):
         p = a + t * (b - a)
@@ -553,7 +605,7 @@ def clearance_batch(tmap, xys, quats, lid_r, tips_h, near_m=0.25, batch=None):
     return out
 
 
-def carry_clearance_fast(tmap, start_xy, end_xy, lid_r, tips_h, lid_h):
+def carry_clearance_fast(tmap, start_xy, end_xy, lid_r, tips_h, lid_h, camera=True):
     """carry_clearance, every step of the carry at once: the same floats,
     the first of the least kept as its loop keeps it."""
     st = tmap.standing()
@@ -562,9 +614,7 @@ def carry_clearance_fast(tmap, start_xy, end_xy, lid_r, tips_h, lid_h):
     if not len(st):
         return worst
     half = 0.5 * tmap.cell
-    parts = [("the lid", float(lid_r) + LID_CLEAR_M, float(tips_h) - float(lid_h))]
-    for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
-        parts.append((name, math.hypot(max(-xa, xb), max(-ya, yb)) + need, float(tips_h) + bottom))
+    parts = _carry_parts(lid_r, tips_h, lid_h, camera)
     steps = max(1, int(math.ceil(np.linalg.norm(b - a) / tmap.cell)))
     ts = np.linspace(0.0, 1.0, steps + 1)
     p = np.stack([a + t * (b - a) for t in ts])  # as the loop's a + t * (b - a), step by step
@@ -613,6 +663,8 @@ def clear_spots(
     judged_out=None,
     hand_at=None,
     cache=None,
+    turn_at=None,
+    carry_camera=True,
 ):
     """_clear_spots_loop's spots and why, judged in batches (clearance_batch,
     carry_clearance_fast): the same spots, rooms, turns, rotations, why,
@@ -621,7 +673,9 @@ def clear_spots(
     4.9-8.2 s on the robot, late for the grip's lookahead in 4 of 7 runs).
     The loop itself, should the batches fail."""
     args = (tmap, box_xy, zone, min_from_box, quat_at, lid_r, tips_h, carry_tips_h, lid_h)
-    kw = dict(step=step, judged_out=judged_out, hand_at=hand_at, cache=cache)
+    kw = dict(
+        step=step, judged_out=judged_out, hand_at=hand_at, cache=cache, turn_at=turn_at, carry_camera=carry_camera
+    )
     if BATCHED_SPOTS:
         mark = None if judged_out is None else len(judged_out)
         try:
@@ -656,6 +710,8 @@ def _clear_spots(
     hand_at=None,
     cache=None,
     batched=False,
+    turn_at=None,
+    carry_camera=True,
 ):
     """(spots, why): every spot in `zone` (x0, x1, y0, y1) at least
     `min_from_box` from the box, and at most SPOT_REACH_M more, where the
@@ -676,11 +732,19 @@ def _clear_spots(
     (tasks/lid_room_view draws them). `cache`, a dict, keeps each spot's
     room at each turn and on the carry (clearance, carry_clearance): the
     same map judged again — the hand facing another way (`hand_at`) — takes
-    them from it, only the ranking left to do (reach_lid_off.room_ahead)."""
+    them from it, only the ranking left to do.
+
+    `turn_at(xy)`: the one turn the hand comes down at there, judged alone
+    in place of TURNS (reach_lid_off.bowl_turn: the wrist camera toward the
+    bowl, owner 2026-12-03); `carry_camera` False: the carry's room is the
+    lid's and the fingers' alone (carry_clearance's `camera`)."""
     bx, by = float(box_xy[0]), float(box_xy[1])
     x0, x1, y0, y1 = zone
     held = hand_yaw(quat_at((bx, by))) if hand_at is None else float(hand_at)
     judged = {}
+
+    def turns_at(sx, sy):
+        return TURNS if turn_at is None else (float(turn_at((sx, sy))),)
 
     def inside(sx, sy):
         return (x0 - 1e-9 <= sx <= x1 + 1e-9 and y0 - 1e-9 <= sy <= y1 + 1e-9) and (
@@ -702,7 +766,7 @@ def _clear_spots(
         if batched:
             ask = []
             for sx, sy, key in todo:
-                turns = [t for t in TURNS if cache is None or (key, t) not in cache]
+                turns = [t for t in turns_at(sx, sy) if cache is None or (key, t) not in cache]
                 if not turns or not inside(sx, sy):
                     continue  # judged from the cache (a re-rank), or not a spot at all
                 q0 = quat_at((sx, sy))
@@ -722,7 +786,7 @@ def _clear_spots(
             return None
         q0 = quat_at((sx, sy))
         turned = []
-        for t in TURNS:
+        for t in turns_at(sx, sy):
             q = yaw_about_world_z(q0, t)
             if cache is not None and (key, t) in cache:
                 room, what = cache[key, t]
@@ -748,7 +812,7 @@ def _clear_spots(
             carry, c_what = cache[key, "carry"]
         else:
             way = carry_clearance_fast if batched else carry_clearance
-            carry, c_what, _at = way(tmap, (bx, by), (sx, sy), lid_r, carry_tips_h, lid_h)
+            carry, c_what, _at = way(tmap, (bx, by), (sx, sy), lid_r, carry_tips_h, lid_h, camera=carry_camera)
             if cache is not None:
                 cache[key, "carry"] = carry, c_what
         clear = [replace(s, room_m=carry, what="%s on the carry" % c_what) if carry < s.room_m else s for s in clear]

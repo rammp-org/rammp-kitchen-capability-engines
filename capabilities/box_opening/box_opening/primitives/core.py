@@ -100,6 +100,10 @@ class Ctx:
     # it: the counter round the box as the wrist saw it, for what else needs the counter (the
     # cabinet edge's keep-out); the lid's spot gets the same points through the fix's table_points
     survey_clouds: list = None
+    # the lid's spot, chosen and checked from the scene camera's map before the press (owner 2026-12-03:
+    # reach_lid_off.choose_spot_before_press, a PressSpot): where the carry after the lift goes, and which
+    # way the grip turns the hand for its wrist camera to head toward the box from there
+    lid_spot: object = None
 
 
 @dataclass

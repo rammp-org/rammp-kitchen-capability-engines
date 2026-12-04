@@ -1502,9 +1502,10 @@ UNTIED = (
     "the selected container %s is in none of the scene camera's detections: nothing says that what the wrist "
     "sees is the one selected, and the run would not take it"
 )
-# what the engine is told where the arm stands off rest by more than its wrist's own turn: nothing of a line-up
-# homes it (the wrist's turn is the one motion made before the go). The engine's line-up ends on these words
-# at once and its panel says them (guide.ARM_NOT_AT_REST: the one sentence, both sides')
+# what the engine is told where the arm stands off rest by more than its wrist's own turn and its move to rest
+# (home_first, made first since the owner's 2026-12-04 "Automatically move the arm to start pose if not there
+# already") was refused with nothing moved. The engine's line-up ends on these words at once and its panel says
+# them (guide.ARM_NOT_AT_REST: the one sentence, both sides')
 LINE_UP_NOT_AT_REST = guide.ARM_NOT_AT_REST
 # the wrist's watch held the container as the go came where its last fix is no older than this: the guide's own
 # "seen" (guide.LOST_S). One frame without a find between the user's Open and the go's arrival is not the
@@ -1587,13 +1588,15 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
     (SceneLocator.on_sighting). With --wrist-first, --execute and the arm at rest (within `rest_tol`) or at
     rest but for a wrist an earlier line-up left turned (wrist_looks_from), the fingers close as at every
     run's start and the wrist turns to look from where it stands (survey.watch_front, flown as a look), its
-    frames' fixes said too. The wrist's turn is the only motion a line-up makes of its own: an arm that
-    stands anywhere else is not brought home before the go, nothing turns, and the engine is told so
-    (LINE_UP_NOT_AT_REST). With the orchestrator's selection (--instance-id) a wrist fix is said only where
-    the run after the go would look for that container (selection_look, wrist_look's own rule); where it
-    would not, why is said in the fix's place. On a go the run goes on from there, the wrist where it
-    looked. On a stop the wrist is turned back to rest, as gently, and nothing was pressed (went False:
-    main's EXIT_NOT_LINED_UP).
+    frames' fixes said too. An arm that stands anywhere else is first brought to its rest pose (home_first:
+    the chair and user's body layers, the step out of their padding, slow; owner 2026-12-04), and the
+    line-up goes on as for an arm at rest. Only where that home is refused with nothing moved does nothing
+    turn, the engine told so (LINE_UP_NOT_AT_REST); one that stops after the arm has moved ends the run
+    here as home_first's stops end it in main (exit 1: the arm holds). With the orchestrator's selection
+    (--instance-id) a wrist fix is said only where the run after the go would look for that container
+    (selection_look, wrist_look's own rule); where it would not, why is said in the fix's place. On a go
+    the run goes on from there, the wrist where it looked. On a stop the wrist is turned back to rest, as
+    gently, and nothing was pressed (went False: main's EXIT_NOT_LINED_UP).
     A turn stopped part way, out or back: the arm holds where it stopped, the wrist turned, and the run ends
     here with the exit that says so (EXIT_LINE_UP_HOLDS), as a wrist look stopped part way ends a run."""
     import json
@@ -1720,10 +1723,26 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
             return why
 
     asked = bool(getattr(args, "wrist_first", False)) and bool(args.execute)
-    wrist = asked and wrist_looks_from(ctx.client.joints(), rest, rest_tol)
-    not_at_rest = asked and not wrist
+    live = ctx.client.joints()
+    wrist = asked and wrist_looks_from(live, rest, rest_tol)
+    # wrist_first or not, an arm off rest goes there before the line-up watches (below): without the wrist's
+    # look (the scene camera alone locates the container, owner 2026-12-03) an arm left out over the table
+    # may hide the container from the scene camera, and until then it went home only after the user's yes
+    off_rest = bool(args.execute) and not (wrist if asked else rest_distance(live, rest) <= rest_tol)
+    not_at_rest = False
     turned = False
     try:
+        if off_rest:
+            # The owner, 2026-12-04: "Automatically move the arm to start pose if not there already". Until then
+            # an arm off rest only had the engine say to home it, and the goal ended not_home with nothing
+            # moved. It goes to rest as a run's first motion does (home_first), and the line-up goes on from
+            # there as for an arm at rest. A home refused with nothing moved ends the line-up as before
+            log.info("[press_demo] LINE-UP: the arm is not at its rest pose — going there first")
+            try:
+                homed = home_first(ctx, runner, args.execute, rest, tol=rest_tol)
+            except (StepOutStopped, HomeFirstHolds):
+                sys.exit(1)  # said by home_first (STOP ... the arm holds where it stands): it has moved
+            wrist, not_at_rest = asked and homed, not homed
         if wrist:
             _ok, finger_pos, _s = ctx.client.gripper_cmd(None)  # a query: nothing moves
             if not fingers.already_closed(finger_pos) and not runner.start_gripper(
@@ -3005,6 +3024,13 @@ def main():
         action="store_true",
         help="where the scene camera finds no container, look for it with the wrist camera from one or two poses "
         "over the arm's side (a chair parked side-on to a counter; tasks/survey); not with --instance-id",
+    )
+    ap.add_argument(
+        "--check-open",
+        action="store_true",
+        help="after the press, look at the knob before the grip (the look from over the lid, or from the look "
+        "pose), and press once more where it reads flush, as flown to 2026-12-03 (tasks/reach_lid_off.run_full). "
+        "Without it (owner 2026-12-03: assume the box opened) one press, and the grip straight from its hold",
     )
     args = ap.parse_args()
     cli_common.say_rest_or_exit(args, "[press_demo]")  # first: which rest pose this run takes
