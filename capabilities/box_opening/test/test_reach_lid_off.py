@@ -183,6 +183,7 @@ def _full_flow(
     hover=False,
     check_open=True,
     spot_before=False,
+    microwave=None,
 ):
     """run_reach_press as a full run (compliant --depth-press, no
     --press-only), everything faked: `aims` the wrist's aims in order, each
@@ -225,8 +226,8 @@ def _full_flow(
     look after the press, as these tests were written; False, the node's
     default since 2026-12-03. `spot_before` True: the lid's spot chosen before the press, as the run chooses it
     (rlo.choose_spot_before_press); else none is (it chooses None: the search after the lift on the
-    scene camera's map, as these runs were written). Returns (exit code, the record, the chain, the
-    run log's rows)."""
+    scene camera's map, as these runs were written); `microwave` the scene fix's (scene_source.MicrowaveSeen;
+    None: the segmenter boxed none). Returns (exit code, the record, the chain, the run log's rows)."""
     from conftest import leg as make_leg
 
     from box_opening.runtime import approach
@@ -377,6 +378,7 @@ def _full_flow(
         top_xyz=BUTTON,
         table_points=scene,
         table_z_scene=BUTTON[2] - 0.121,
+        microwave=microwave,
     )
     if spot_before:
         ctx.cpose = fix.pose  # press_demo.main's: the box every plan from here is built around
@@ -4000,7 +4002,12 @@ def test_a_small_table_no_longer_stops_the_run_before_anything_moves(ctx, monkey
     before any motion. Nothing is resolved at the start now: the lid comes
     off, and with no spot beside the box in the set-down zone and no camera
     data, it goes to the nearest table point the hand reaches, off the box —
-    placed, exit 0, and said once, as information."""
+    placed, exit 0, and said once, as information. As before 2026-12-04 (LIBERAL_SPOTS and
+    clear_table.UNSEEN_REFUSES off): with them on, this small table's map has a 'clear' spot behind the box."""
+    from box_opening.perception import clear_table
+
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=SMALL)
     assert code == 0 and rec.events[:2] == ["reach:look", "aim:reach-aim"] and rec.events[-3:] == HOME
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
@@ -4017,9 +4024,14 @@ def test_the_nearest_spot_keeps_the_lid_off_the_box_s_holder(ctx, monkeypatch, t
     """Sweep lid_spot-g-3: 2026-10-30 13:35 set the lid down 0.120 m from
     the box, on the blue holder's flange, and the holder tipped. The
     'nearest' rings now start with the lid's rim NEAREST_CLEAR_M off the
-    box, centred on the box where the press held its button."""
+    box, centred on the box where the press held its button. As before 2026-12-04 (LIBERAL_SPOTS and
+    clear_table.UNSEEN_REFUSES off): with them on, this small table's map has a 'clear' spot behind the box,
+    over what the camera did not see, and the 'nearest' tier is not reached."""
+    from box_opening.perception import clear_table
     from box_opening.tasks.press_demo import container_half
 
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=SMALL)
     assert code == 0
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
@@ -4044,14 +4056,15 @@ def test_no_spot_of_any_tier_lands_the_lid_inside_the_no_land_radius(ctx, monkey
 
     r = rlo.no_land_radius(ctx.model)
     assert r == pytest.approx(container_half(ctx.model) + 0.5 * max(ctx.model.lid_dims[:2]) + rlo.NO_LAND_CLEAR_M)
-    assert rlo.no_land_radius(ContainerModel.load(PINK)) == pytest.approx(0.155)  # the pink canister: 50 mm rim to rim
+    # the pink canister: 20 mm rim to rim (owner 2026-12-04, "very liberal": it was 50)
+    assert rlo.no_land_radius(ContainerModel.load(PINK)) == pytest.approx(0.125)
     bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
     button = from_container(ctx.cpose, ctx.model.button_offset)
     ctx.held_xy = (float(button[0]), float(button[1]) - 0.040)  # the aim 40 mm off where the press held it
     cx, cy = rlo.box_centres(ctx)[1]
     assert (cx, cy) == pytest.approx((bx, by - 0.040))
     rim = ContainerPose(xyz=(cx, cy - 0.114, -0.07), yaw=0.0)  # 12:40's: 114 mm from the held button
-    aimed = ContainerPose(xyz=(bx, by - 0.180, -0.07), yaw=0.0)  # 180 mm from the aim, 140 from the held one
+    aimed = ContainerPose(xyz=(bx, by + 0.110, -0.07), yaw=0.0)  # 110 mm from the aim, 150 from the held one
     clear = ContainerPose(xyz=(bx, by + 0.200, -0.07), yaw=0.0)  # outside both
     assert rlo.box_clearance(ctx, rim) < 0 and rlo.box_clearance(ctx, aimed) < 0 < rlo.box_clearance(ctx, clear)
     from box_opening.perception.clear_table import Spot
@@ -7404,11 +7417,13 @@ def test_run_1s_spot_in_front_of_the_tables_edge_is_no_longer_a_spot(monkeypatch
     lid_r = 0.5 * m.lid_dims[0]
     old = ContainerPose(xyz=(*flown.RUN1_SPOT, flown.RUN1_TABLE_Z), yaw=0.0)
     assert "past where it may on the table the cameras measured (x 0.64..1.15" in rlo.spot_off_table(ctx, tmap, old)
-    ctx.worlds.table_extent = None  # ... and by the map alone
-    assert "did not see" in rlo.spot_off_table(ctx, tmap, old)
+    ctx.worlds.table_extent = None  # ... and by the map alone: past where it saw the table end (2026-12-04: an
+    # unseen cell refuses nothing, clear_table.UNSEEN_REFUSES)
+    assert "past where it may on the table the cameras measured" in rlo.spot_off_table(ctx, tmap, old)
     ctx.worlds.table_extent = flown.RUN1_EXTENT
     x0, x1, y0, y1 = rlo.spot_zone(m, ctx.cpose, ctx.worlds, tmap)
-    assert x0 >= 0.64 + lid_r + 0.03 - 0.02 and x1 == pytest.approx(flown.RUN1_BOX_XY[0])  # it was 0.28..0.65
+    # it was 0.28..0.65; behind the box too since 2026-12-04 (LIBERAL_SPOTS), as far as the measured table
+    assert x0 >= 0.64 + lid_r + 0.03 - 0.02 and x1 > flown.RUN1_BOX_XY[0]
     passed = rlo.SpotsPassed()
     offered = list(
         rlo.spot_candidates(ctx, tmap, flown.RUN1_TABLE_Z, flown.RUN1_Q_CLEAR, reach=lambda *a: None, passed=passed)
@@ -7477,14 +7492,17 @@ def test_a_box_inside_the_bench_s_reach_band_is_searched_round_as_before():
     bare = _standing_ring((0.45, -0.25), 5.0, 6.0)
     x0, x1, y0, y1 = rlo.spot_zone(m, cpose, SimpleNamespace(table_extent=None), bare)
     reach = pd.lid_place_min_clear(m) + 0.20
-    assert (x0, x1) == pytest.approx(pd.DROP_X_M) and y1 == pytest.approx(-0.25 + reach)
+    # behind the box too since 2026-12-04 (LIBERAL_SPOTS: as far as its reach ring; it was DROP_X_M's 0.65)
+    assert (x0, x1) == pytest.approx((pd.DROP_X_M[0], 0.45 + reach)) and y1 == pytest.approx(-0.25 + reach)
     assert ((x0 - pd.DROP_X_M[0]) / 0.02) % 1.0 == pytest.approx(0.0, abs=1e-6)
     assert (((y0 - (-0.25 - pd.CLEAR_SPOTS_Y_M)) / 0.02 + 0.5) % 1.0) - 0.5 == pytest.approx(0.0, abs=1e-6)
     # a box past the band: as far out as the box itself, on the table the fix measured
     far = ContainerPose(xyz=(0.78, -0.13, 0.0), yaw=0.0)
     bare = _standing_ring((0.78, -0.13), 5.0, 6.0)
     zone = rlo.spot_zone(m, far, SimpleNamespace(table_extent=(0.64, 1.15, -0.64, 0.21)), bare)
-    assert zone[0] >= 0.64 + 0.0525 + 0.03 - 0.02 and zone[1] == pytest.approx(0.78) and zone[3] <= 0.21 - 0.0825
+    assert (
+        zone[0] >= 0.64 + 0.0525 + 0.03 - 0.02 and zone[1] == pytest.approx(1.15 - 0.0825) and zone[3] <= 0.21 - 0.0825
+    )
 
 
 def test_the_table_the_set_down_goes_by_is_the_cameras_moved_by_where_the_fingers_hold_the_lid(monkeypatch, capsys):
@@ -9074,7 +9092,9 @@ def test_past_every_tier_the_whole_measured_table_is_gone_through_nearest_the_ha
         isinstance(d, rlo.LeanSpot) and d.lean_deg == rlo.SETDOWN_LEAN_DEG for d in leaning
     )
     assert "past every spot straight down: the hand leaning 20 deg" in wide[48][2] and passed.tilted > 0
-    # a table with no more places than a pass asks the reach of: every one of them that passes, in order
+    # a table with no more places than a pass asks the reach of: every one of them that passes, in order — its
+    # room asked as before 2026-12-04, unseen cells refusing (clear_table.UNSEEN_REFUSES): the 'tight' count
+    monkeypatch.setattr(rlo.clear_table, "UNSEEN_REFUSES", True)
     small = _standing_ring((bx, by), 5.0, 6.0)
     X, Y = small.centres()
     seen = (np.abs(X - (bx + 0.35)) < 0.18) & (np.abs(Y - by) < 0.18)  # a patch of table 0.36 m across
@@ -11176,3 +11196,134 @@ def test_after_a_look_again_the_aims_go_by_the_look_agains_lid_not_the_first_loo
         ("reach-aim", again[2], again[:2], {}),
         ("reach-recheck", again[2], again[:2], {}),
     ]
+
+
+# ---- 2026-12-04: liberal spots, the microwave's top ---------------------------------------------------------
+
+
+def test_a_spot_right_beside_the_box_is_taken_over_the_counters_depth_holes(ctx, monkeypatch):
+    """Owner 2026-12-04: "we need to be very liberal with where we can place the lid. it can be placed right next
+    to, behind, or to the side of the box, as long as the arm doesn't collide with anything." Runs
+    20261204-212019 and -212440 ended before the press with every spot near the box "on N cm2 the cameras did not
+    see": the white glossy counter's depth holes. A hole beside the box (on its left, seen from the arm) refuses
+    nothing now (clear_table.UNSEEN_REFUSES off): the first spot offered is the nearest the box on that side, over
+    the hole, outside the 20 mm no-land ring, with room for the hand from the box. Where unseen cells refuse, as
+    before, no spot over the hole is offered."""
+    from box_opening.perception import clear_table as ct
+    from box_opening.runtime import approach
+
+    monkeypatch.setattr(approach, "_chain", lambda: _Chain())
+    ctx.model = ContainerModel.load(PINK)
+    bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
+    n, cell = 70, 0.02
+    x0, y0 = bx - n * cell / 2, by - n * cell / 2
+    X, Y = np.meshgrid(x0 + (np.arange(n) + 0.5) * cell, y0 + (np.arange(n) + 0.5) * cell, indexing="ij")
+    tall = np.where(np.hypot(X - bx, Y - by) <= 0.0525, 0.121, np.nan)  # the box
+    hole = np.hypot(X - bx, Y - (by + 0.20)) < 0.08  # beside it, on its left: no depth
+    tmap = ct.TableMap(x0, y0, cell, tall, ~hole, np.zeros((n, n), bool), (bx, by))
+
+    def first():
+        return next(rlo.spot_candidates(ctx, tmap, -0.07, [0.0] * 7, reach=lambda *a: None))
+
+    drop, tier, _says = first()
+    lid_r = 0.5 * max(ctx.model.lid_dims[:2])
+    under = np.hypot(X - drop.xyz[0], Y - drop.xyz[1]) < lid_r
+    assert tier == "clear" and rlo.SIDES[rlo.spot_side(ctx.cpose, drop.xyz)] == "beside the box"
+    assert (under & hole).sum() >= 3  # over the hole
+    assert 0.0 < rlo.box_clearance(ctx, drop) and math.hypot(drop.xyz[0] - bx, drop.xyz[1] - by) < 0.25
+    monkeypatch.setattr(ct, "UNSEEN_REFUSES", True)  # as before 2026-12-04: no spot over the hole
+    drop, _tier, _says = first()
+    assert not (np.hypot(X - drop.xyz[0], Y - drop.xyz[1]) < lid_r + 0.015)[hole].any()
+
+
+def _microwave_seen(front_x=0.60, y0=-1.20, y1=-0.90, rise=0.26, table_z=TABLE_Z):
+    """A MicrowaveSeen as the scene fix keeps it: a microwave whose front stands at `front_x` from y `y0` to `y1`,
+    its top `rise` over the counter, outlined (its mask's columns) by a scene camera 0.21 m over the counter in
+    front of it, looking along +x (the demo kitchen's, under the top)."""
+    from box_opening.perception.scene_source import MicrowaveSeen
+
+    cam = np.array([0.20, 0.5 * (y0 + y1), table_z + 0.21])
+    R = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])  # columns: image right, down, forward
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, cam
+    k = np.array([[300.0, 0.0, 320.0], [0.0, 300.0, 200.0], [0.0, 0.0, 1.0]])
+
+    def pixel(p):
+        c = R.T @ (np.asarray(p, float) - cam)
+        return k[0, 0] * c[0] / c[2] + k[0, 2], k[1, 1] * c[1] / c[2] + k[1, 2]
+
+    cols = []
+    for y in np.linspace(y1, y0, 40):
+        u, vb = pixel((front_x, y, table_z))
+        _u, vt = pixel((front_x, y, table_z + rise))
+        cols.append((u, vt, vb))
+    return MicrowaveSeen(np.array(cols), k, T, np.zeros((0, 3), np.float32), True, 0.9, (0.0, 0.0, 640.0, 400.0))
+
+
+def test_where_the_counter_has_no_spot_the_lid_goes_on_top_of_the_microwave(ctx, monkeypatch, tmp_path, capsys):
+    """Owner 2026-12-04: "if it fails to find a spot for the lid, we need to just make it set the lid on top of
+    the microwave. the microwave will ALWAYS be to the right of the box and will always be open. the scene camera
+    will always see it too." No spot on the counter has a carry that plans (here: none offered at all): the top of
+    the microwave the scene segmenter boxed, found from its outline over the counter the camera measured
+    (clear_table.microwave_top), is the lid's spot, chosen before the press; the carry goes there, and the set-down
+    goes by the top's height as a counter spot's goes by the table (chosen_spot: the top as far over the table the
+    set-down goes by as the cameras put it)."""
+    monkeypatch.setattr(rlo, "spot_candidates", lambda *a, **k: iter(()))
+    monkeypatch.setattr(rlo, "wider_candidates", lambda *a, **k: iter(()))
+    code, rec, _chain, rows = _full_flow(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        [(BUTTON, 0.4), (UP, 9.0)],
+        extent=ROOMY,
+        scene=_table(),
+        spot_before=True,
+        microwave=_microwave_seen(),
+    )
+    out = capsys.readouterr().out
+    assert code == 0, out[-2000:]
+    (before,) = (r for r in rows if r["leg"] == "lid_spot_before")
+    (spot,) = (r for r in rows if r["leg"] == "lid_spot")
+    top_z = TABLE_Z + 0.26
+    assert before["why"] is None and before["tier"] == "the microwave"
+    assert before["xyz"][2] == pytest.approx(top_z, abs=0.005) and spot["xyz"] == pytest.approx(before["xyz"], abs=1e-3)
+    x, y = before["xyz"][:2]
+    lid_r = 0.5 * max(ctx.model.lid_dims[:2])
+    assert x >= 0.60 + lid_r + 0.04 - 0.005 and -1.20 + lid_r < y < -0.90 - lid_r  # on its top, behind its front
+    assert (
+        "LID SPOT: none on the counter — on top of the microwave at [%.2f, %.2f], its top at %.3f"
+        % (
+            x,
+            y,
+            before["xyz"][2],
+        )
+        in out
+    )
+    _kind, hover, _quat = rec.legs["lid:carry"].target
+    assert hover[2] > top_z + ctx.model.lid_dims[2]  # the carry comes over the top, not into it
+    assert [r for r in rows if r["leg"] == "spot_map"]  # the map it judged, kept for a replay
+
+
+def test_with_no_microwave_seen_and_no_spot_on_the_counter_the_run_ends_before_the_press(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The fallback's own end: no spot on the counter and no microwave boxed by the scene segmenter — the run ends
+    before the arm reaches out (no_spot), nothing pressed, the line saying why for both."""
+    from box_opening import node
+
+    monkeypatch.setattr(rlo, "spot_candidates", lambda *a, **k: iter(()))
+    monkeypatch.setattr(rlo, "wider_candidates", lambda *a, **k: iter(()))
+    sent = len(ctx.client.executed)
+    code, rec, _chain, rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), spot_before=True
+    )
+    assert code == 1 and rec.events == [] and len(ctx.client.executed) == sent and ctx.lid_spot is None
+    (before,) = (r for r in rows if r["leg"] == "lid_spot_before")
+    assert before["xyz"] is None and before["why"].endswith(
+        "on top of the microwave: the scene segmenter boxed no microwave"
+    )
+    out = capsys.readouterr().out
+    assert "STOP: no spot for the lid on the table the scene camera measured (" in out
+    assert "on top of the microwave: the scene segmenter boxed no microwave" in out
+    err = node.error_for("open_box", code, out.splitlines())
+    assert (err.error_code, err.recoverable) == ("no_spot", True)

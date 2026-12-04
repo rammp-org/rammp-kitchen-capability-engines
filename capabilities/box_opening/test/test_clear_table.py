@@ -281,7 +281,9 @@ def test_the_room_judged_once_is_ranked_again_for_another_hand_without_judging_i
 
 def test_no_lid_goes_past_the_tables_edge_or_where_the_camera_could_not_see(pink):
     """Past the table's far edge the camera sees the floor: no lid goes
-    down there, and none where it saw nothing at all."""
+    down there, and none past where it saw the table end. Since the owner's
+    2026-12-04 (UNSEEN_REFUSES off) a cell it did not see refuses nothing,
+    but the table it saw still bounds the spots (off_table, table_bounds)."""
     t = _table(x1=0.50, holes=[BOX_AT])
     floor = _flat(0.50, 0.80, -0.70, 0.20, TABLE_Z - 0.70)
     pts = np.concatenate([t, floor, _block(*BOX_AT, TABLE_Z + 0.121)])
@@ -293,7 +295,11 @@ def test_no_lid_goes_past_the_tables_edge_or_where_the_camera_could_not_see(pink
         [(np.concatenate([_table(y0=-0.70, y1=-0.10, holes=[BOX_AT]), _block(*BOX_AT, TABLE_Z + 0.121)]), TABLE_Z)], BOX
     )
     spots, _why = _spots(pink, unseen, BOX)
-    assert spots and all(s.xy[1] + lid_r <= -0.10 for s in spots)
+    quat = pink.press_quat((0.0, 0.0, TABLE_Z))
+    assert spots and all(
+        ct.off_table(unseen, s.xy, quat, lid_r, pink.lid_dims[2]) is not None or s.xy[1] + lid_r <= -0.10 for s in spots
+    )
+    assert "past where it may on the table" in ct.off_table(unseen, (BOX[0], 0.0), quat, lid_r, pink.lid_dims[2])
 
 
 def test_the_carry_clears_what_stands_between_the_box_and_the_spot(pink):
@@ -580,12 +586,14 @@ def test_a_spot_in_front_of_the_tables_edge_is_not_on_the_table_whatever_room_it
             tmap, xy, yaw_about_world_z(pink.press_quat((xy[0], xy[1], TABLE_Z)), turn), lid_r, lid_h, ext
         )
 
-    # the spot of 16:40: by the map (the floor under it) and by the extent the fix measured
-    assert "past the table's edge" in off((0.52, -0.42))
+    # the spot of 16:40: by the map (where it saw the table end, table_bounds, since 2026-12-04 the first asked
+    # with no extent; the floor under it) and by the extent the fix measured
+    assert "past where it may on the table the cameras measured (x 0.63..1.15" in off((0.52, -0.42))
     assert "past where it may on the table the cameras measured (x 0.64..1.15" in off((0.52, -0.42), extent)
-    # where the cameras saw nothing, and half over the edge
-    assert "did not see" in off((0.30, -0.42))
-    assert "past the table's edge" in off((0.61, -0.20)) and off((0.68, -0.20)) is not None
+    # where the cameras saw nothing: past where they saw the table end (UNSEEN_REFUSES off since 2026-12-04;
+    # refused as unseen where it is on), and half over the edge
+    assert "past where it may on the table the cameras measured" in off((0.30, -0.42))
+    assert "past where it may" in off((0.61, -0.20)) and off((0.68, -0.20)) is not None
     # on what stands
     assert "on what stands there" in off((0.85, -0.54))
     # the lid on bare table, but the wrist camera (85 mm out along the hand's y: world +x at the press

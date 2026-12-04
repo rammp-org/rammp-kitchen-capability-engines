@@ -806,6 +806,20 @@ class LeanSpot(ContainerPose):
     lean_deg: float = SETDOWN_LEAN_DEG
 
 
+@dataclass(frozen=True)
+class TopSpot(ContainerPose):
+    """A spot for the lid on the microwave's top (microwave_spot): its xyz on the top, `rise` the top over the
+    counter it was found on (chosen_spot sets it that far over the table the set-down goes by: the touch feels
+    the top where it feels the table), `surface` the map of the top (clear_table.top_map) the lid and the hand
+    are asked on (spot_off_table) and `top` the clear_table.MicrowaveTop; `lean_deg` the hand's lean, as a
+    LeanSpot's (0: straight down; the lid level where it is the grip's own: landing_tilt_deg)."""
+
+    lean_deg: float = 0.0
+    rise: float = 0.0
+    surface: object = field(default=None, compare=False, repr=False)
+    top: object = field(default=None, compare=False, repr=False)
+
+
 def lift_off_m(model, clear_m=None):
     """How far the knob is lifted straight up: the cap off the rim,
     LIFT_OFF_CLEAR_M (else `clear_m`) past it."""
@@ -1351,8 +1365,12 @@ NEAREST_DEG = 20
 # disc within NO_LAND_CLEAR_M of the box's footprint (no_land_radius: 0.155 m centre to centre
 # for the pink canister, the first nearest ring's), round every place the run has the box: where
 # the press held its button and where ctx.cpose puts it (box_centres). The tiers measured from
-# one of them only, and the cameras put them 37-57 mm apart on 11-04 (the aims' lines)
-NO_LAND_CLEAR_M = NEAREST_CLEAR_M
+# one of them only, and the cameras put them 37-57 mm apart on 11-04 (the aims' lines).
+# 20 mm since the owner's 2026-12-04 ("very liberal ... it can be placed right next to, behind, or to the side
+# of the box"): the box's own footprint and ~20 mm round it are the no-land ring (0.125 m centre to centre for
+# the pink canister; 0.155 m with the 50 mm it was). Runs 20261204-212019 and -212440 passed 30 and 42 spots
+# over inside the 50 mm ring. Both box centres are still asked (box_centres): the aim and the press's hold
+NO_LAND_CLEAR_M = 0.02
 
 
 def _table_z(watcher, scene_fix, cpose):
@@ -1725,7 +1743,8 @@ def spot_zone(m, cpose, worlds, tmap):
     bx, by = float(cpose.xyz[0]), float(cpose.xyz[1])
     lid_r = 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1]))
     reach = pd.lid_place_min_clear(m) + clear_table.SPOT_REACH_M
-    zone = [max(bx - reach, pd.DROP_X_M[0]), min(bx + reach, max(pd.DROP_X_M[1], bx)), by - reach, by + reach]
+    far = bx + reach if LIBERAL_SPOTS else min(bx + reach, max(pd.DROP_X_M[1], bx))  # behind the box too: the reach's
+    zone = [max(bx - reach, pd.DROP_X_M[0]), far, by - reach, by + reach]
     seen = clear_table.table_bounds(tmap)
     measured = []
     if seen is not None:
@@ -1765,7 +1784,7 @@ def lid_spots(m, cpose, worlds, tmap, table_z, judged_out=None, hand_at=None, ca
         tmap,
         (float(cpose.xyz[0]), float(cpose.xyz[1])),
         spot_zone(m, cpose, worlds, tmap),
-        pd.lid_place_min_clear(m),
+        no_land_radius(m) if LIBERAL_SPOTS else pd.lid_place_min_clear(m),
         lambda xy: m.press_quat((xy[0], xy[1], float(table_z))),
         0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1])),
         lid_h,  # the fingertips at the release: the lid's height up, at the least
@@ -1785,7 +1804,8 @@ def _clear_first(m, cpose, judged):
     ranks them (the roomiest, the least turn, the nearest the box: the order every run before
     2026-11-17 tried them in, where the band was all that was searched); then the rest of the
     measured table, ranked alike, the nearest the arm first — the hand reaches nearer in, and each
-    spot tried costs an IK. SPOT_APART_M apart."""
+    spot tried costs an IK. SPOT_APART_M apart. With LIBERAL_SPOTS: beside the box first, then behind
+    it, then its other side, then in front of it (spot_side), the nearest the box first on each."""
     from box_opening.tasks import press_demo as pd
 
     bx, by = float(cpose.xyz[0]), float(cpose.xyz[1])
@@ -1795,11 +1815,50 @@ def _clear_first(m, cpose, judged):
         how_far = math.hypot(s.xy[0], s.xy[1]) if beyond else math.hypot(s.xy[0] - bx, s.xy[1] - by)
         return (beyond, *clear_table._rank(s), how_far)
 
+    if LIBERAL_SPOTS:
+        key = lambda s: (spot_side(cpose, s.xy), math.hypot(s.xy[0] - bx, s.xy[1] - by))  # noqa: E731
     picked = []
     for s in sorted((s for s in judged if s.room_m >= 0.0), key=key):
         if all(math.hypot(s.xy[0] - p.xy[0], s.xy[1] - p.xy[1]) >= clear_table.SPOT_APART_M for p in picked):
             picked.append(s)
     return picked
+
+
+# LIBERAL SPOTS (owner 2026-12-04: "we need to be very liberal with where we can place the lid. it can be placed
+# right next to, behind, or to the side of the box, as long as the arm doesn't collide with anything. the arm will
+# always have room to place the lid"). Runs 20261204-212019 and -212440 ended before the press with no spot: 370
+# and 244 spots "not on the table the cameras measured" (the white glossy counter's depth holes), 30 and 42 inside
+# the 0.155 m no-land ring, and 212121's few seen spots all beside the knife block. A spot is refused only for
+#  - the lid or the hand over a drop the cameras saw (the map's `off`; its shadows inside the counter are not
+#    one, clear_table._shadows), or past where they measured the counter to end (clear_table.off_table: the
+#    fix's extent, else the map's own table_bounds) — no longer for a cell they did not see
+#    (clear_table.UNSEEN_REFUSES);
+#  - the lid's footprint on something standing (off_table, clearance);
+#  - the lid on the box: its footprint and NO_LAND_CLEAR_M (20 mm) round it (no_land_radius);
+#  - the arm colliding: the hand's parts at the set-down (clearance), the carry and the set-down against what
+#    stands (the map), the chair and user (body layers) and the planner — as they were.
+# The clear spots are looked for from the no-land ring out (lid_spots), behind the box too (spot_zone: as far as
+# the box's own reach ring, the arm's IK the judge), and tried beside the box first, then behind it, then its
+# other side, then in front of it (toward the arm and the user), the nearest the box first in each (spot_side).
+# The leaning set-downs keep their 20 deg landing bound (SETDOWN_LEAN_DEG): a lid landing tilted more rolls.
+# False: as before
+LIBERAL_SPOTS = True
+SIDES = ("beside the box", "behind the box", "its other side", "in front of the box")
+
+
+def spot_side(cpose, xy):
+    """Which of SIDES the spot at `xy` lies on, seen from the arm's base (the base frame's origin, the arm's
+    mount) looking at the box (`cpose`), as an index: 0 its left — the side beside it the lid tries first: the
+    owner's microwave always stands to the box's right —, 1 behind it, 2 its right, 3 in front of it. Each
+    quarter round the box is 90 deg."""
+    bx, by = float(cpose.xyz[0]), float(cpose.xyz[1])
+    n = math.hypot(bx, by) or 1.0
+    ux, uy = bx / n, by / n
+    dx, dy = float(xy[0]) - bx, float(xy[1]) - by
+    out, left = dx * ux + dy * uy, ux * dy - uy * dx
+    if abs(left) >= abs(out):
+        return 0 if left > 0.0 else 2
+    return 1 if out > 0.0 else 3
 
 
 def spot_off_table(ctx, tmap, drop, held=None):
@@ -1809,13 +1868,16 @@ def spot_off_table(ctx, tmap, drop, held=None):
     LeanSpot's leaning, the lid as gripped at joints `held`)."""
     m = ctx.model
     quat, contact, _hover = setdown_poses(ctx, drop, held=held)
+    extent = getattr(ctx.worlds, "table_extent", None)
+    if isinstance(drop, TopSpot):
+        tmap, extent = drop.surface, None  # on the microwave's top: its own map, its own extent (top_map)
     return clear_table.off_table(
         tmap,
         drop.xyz[:2],
         quat,
         0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1])),
         float(m.lid_dims[2]),
-        extent=getattr(ctx.worlds, "table_extent", None),
+        extent=extent,
         hand_xy=contact[:2],
     )
 
@@ -1899,7 +1961,7 @@ def _nearest_points(ctx, table_z, tmap=None):
     bx, by = nearest_centre(ctx)
     ext = getattr(ctx.worlds, "table_extent", None)
     stands = np.zeros((0, 3)) if tmap is None else tmap.standing()
-    first = container_half(m) + lid_r + NEAREST_CLEAR_M
+    first = max(no_land_radius(m), container_half(m) + lid_r + NEAREST_CLEAR_M * (not LIBERAL_SPOTS))
     out = []
     for r in np.arange(first, NEAREST_MAX_M + 1e-9, NEAREST_STEP_M):
         ring = []
@@ -6003,7 +6065,8 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
 
     if stroke is None:
         return end("no press stroke was proven to grip from")
-    tmap = spot_map(ctx, scene_fix, scene_q, table_z)
+    tmap = microwave_in_map(ctx, spot_map(ctx, scene_fix, scene_q, table_z), scene_fix, table_z)
+    runner.note("spot_map", path=save_spot_map(ctx, runner, tmap, table_z, scene_fix))  # (a failed run replayed)
     plain, q_grip, why = lift_before_press(ctx, cfg, stroke, top_z)
     if plain is None:
         return end("the lid would have no way off the box from where the press will hold the knob (%s)" % why)
@@ -6054,14 +6117,201 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
                 return end(None, drop, tier, says, turn, tmap)
             tries += 1
             refused.append("[%.2f, %.2f]: %s" % (drop.xyz[0], drop.xyz[1], why))
-    return end("; ".join(refused) or passed.says(), tmap=tmap)
+    on_counter = "; ".join(refused) or passed.says()
+    drop, says, carried, why = microwave_spot(
+        ctx,
+        scene_fix,
+        tmap,
+        table_z,
+        q,
+        seeds,
+        _Reach(q_grip=q_grip),
+        lambda d: _carry_before_press(ctx, cfg, stroke, d, tmap, table_z, (plain, q_grip)),
+        late=lambda: _spot_before_late(clock),
+    )
+    if drop is None:
+        return end("%s; on top of the microwave: %s" % (on_counter, why), tmap=tmap)
+    log.info(
+        "[press_demo] LID SPOT: none on the counter — on top of the microwave at [%.2f, %.2f], its top at %.3f "
+        "(%s; on the counter: %s)" % (drop.xyz[0], drop.xyz[1], drop.xyz[2], says, on_counter)
+    )
+    return end(None, drop, "the microwave", says, carried[0], tmap)  # (carried: _carry_before_press's turn, why)
+
+
+# MICROWAVE FALLBACK (owner 2026-12-04: "if it fails to find a spot for the lid, we need to just make it set the
+# lid on top of the microwave. the microwave will ALWAYS be to the right of the box and will always be open. the
+# scene camera will always see it too"). Where no spot on the counter has a carry and home that plan before the
+# press, the lid's place is the microwave's TOP: found this run from the scene segmenter's microwave and the
+# counter the scene camera measured (clear_table.microwave_top; the scene fix's MicrowaveSeen). Its spots
+# (clear_table.top_spots: clear of its front, the open door, and its edges by the lid's radius and a margin,
+# nearest the hand first) are asked what every spot is: off the box (box_clearance), the lid and the hand on the
+# top (spot_off_table on its own map, clear_table.top_map: past its edges is a drop, and what the counter map has
+# standing taller than it still stands), the hand reaching it straight down with the lid level (drop_reachable),
+# the carry there and home after it (choose_spot_before_press's own: the map's standing things — the microwave
+# itself and its door among them —, the body model's chair and user, the planner). Its set-down feels the top
+# where a counter spot's feels the table: the spot stands TopSpot.rise over the table the set-down goes by
+# (chosen_spot). "To the right of the box" is only asked (spot_side): a microwave elsewhere is said, and used.
+# No microwave, no top, no spot on it the hand reaches, or no carry that plans: the run ends before the press
+# (no_spot), the line saying why.
+
+
+def seen_microwave_top(ctx, scene_fix, table_z):
+    """(the clear_table.MicrowaveTop of the microwave the scene segmenter boxed in `scene_fix`'s look, None) or
+    (None, why there is none)."""
+    seen = getattr(scene_fix, "microwave", None)
+    if seen is None:
+        return None, "the scene segmenter boxed no microwave"
+    m = ctx.model
+    why = []
+    top = clear_table.microwave_top(
+        seen.outline,
+        seen.k,
+        seen.T_base_color,
+        table_z,
+        0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1])),
+        points=seen.points,
+        masked=seen.masked,
+        why=why,
+    )
+    if top is None:
+        return None, "the microwave the scene segmenter boxed shows no top (%s)" % "; ".join(why)
+    return top, None
+
+
+def microwave_in_map(ctx, tmap, scene_fix, table_z):
+    """`tmap` with the microwave the scene segmenter boxed standing in it (clear_table.with_footprint), where
+    one was boxed and shows a top; else `tmap` as it is."""
+    top, _why = seen_microwave_top(ctx, scene_fix, table_z)
+    return tmap if top is None or tmap is None else clear_table.with_footprint(tmap, top)
+
+
+def microwave_spot(ctx, scene_fix, tmap, table_z, q, seeds, reach, carry, late=None):
+    """The MICROWAVE FALLBACK (the comment above): (TopSpot, what it says, what `carry(spot)` returned for it,
+    None) — `carry` plans the carry and home to a spot, its last item why not (None: they plan) —, or (None,
+    None, None, why). `q`: where the lift will end (the
+    spots nearest the hand there first; each one's reach, `reach(ctx, spot, q, seeds)`, judged from it); `late()`:
+    why no further spot is tried (the run's clock), or None."""
+    from box_opening.runtime import approach
+
+    top, why = seen_microwave_top(ctx, scene_fix, table_z)
+    if top is None:
+        return None, None, None, why
+    if tmap is None:
+        return None, None, None, "no map of the counter round it"
+    m = ctx.model
+    lid_r = 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1]))
+    side = spot_side(ctx.cpose, top.centre())
+    if side != 2:
+        log.info(
+            "[press_demo] the microwave stands %s, not to its right where the owner has it: its top is used all "
+            "the same" % ("to the box's left", "behind the box", "", "in front of the box")[side]
+        )
+    hand = approach._chain().fk([float(v) for v in q])[1]
+    places = clear_table.top_spots(top, lid_r, hand[:2])
+    if not places:
+        return None, None, None, "the microwave's top is too small for the lid (%s)" % top.says()
+    surface = clear_table.top_map(tmap, top)
+    refused, passed = [], {"on the box": 0, "off its top": 0, "unreached": 0, "the lid landing tilted": 0}
+    first_off = None
+    # straight down first, then leaning as the counter's spots may (SETDOWN_LEAN_DEG; SETDOWN_LEAN_MAX_DEG only
+    # where the lid lands no more tilted than that: landing_tilt_deg). A top ~0.26 m over the counter and
+    # ~0.85 m out from the arm's mount is past the straight-down hand's reach (gen_1_5, 2026-12-04's frames):
+    # the hand leaning as the press's grip leaned carries the lid level there
+    tries = [(lean, xy) for lean in (0.0, SETDOWN_LEAN_DEG, SETDOWN_LEAN_MAX_DEG) for xy in places]
+    for lean, (x, y) in tries:
+        if late is not None and late() is not None:
+            refused.append(late())
+            break
+        d = toward_bowl(ctx, TopSpot(xyz=(x, y, top.z), yaw=0.0, rise=top.rise, surface=surface, top=top))
+        if lean:
+            d = dataclasses.replace(d, lean_deg=lean)
+            if lean > SETDOWN_LEAN_DEG and landing_tilt_deg(ctx, d, q) > SETDOWN_LEAN_DEG + 0.5:
+                passed["the lid landing tilted"] += 1
+                continue
+        if box_clearance(ctx, d) < 0.0:
+            passed["on the box"] += 1
+            continue
+        off = spot_off_table(ctx, surface, d, q)
+        if off is not None:
+            passed["off its top"] += 1
+            first_off = first_off or "[%.2f, %.2f]: %s" % (x, y, off)
+            continue
+        _abort_check(ctx)
+        if reach(ctx, d, q, seeds) is not None:
+            passed["unreached"] += 1
+            continue
+        carried = carry(d)
+        if carried[-1] is None:
+            how = "straight down" if not lean else "the hand leaning %.0f deg" % lean
+            return d, "on top of the microwave (%s; %s)" % (top.says(), how), carried, None
+        refused.append("[%.2f, %.2f]%s: %s" % (x, y, " leaning %.0f deg" % lean if lean else "", carried[-1]))
+        if len(refused) >= CARRY_TRIES:
+            break
+    said = ", ".join("%d %s" % (n, k) for k, n in passed.items() if n)
+    return (
+        None,
+        None,
+        None,
+        "no spot on the microwave's top (%s) has a carry that plans: %s"
+        % (
+            top.says(),
+            "; ".join([*refused[-CARRY_TRIES:], *([said] if said else []), *([first_off] if first_off else [])])
+            or "none to try",
+        ),
+    )
+
+
+def save_spot_map(ctx, runner, tmap, table_z, scene_fix):
+    """The map the spot before the press is judged on, beside the run record (<record>.side/spot-map.npz), with
+    the box, the table's height and the microwave the scene segmenter boxed (its outline, the camera, its depth
+    points: clear_table.microwave_top again from them): a failed run's choice can be replayed. Written off the
+    run's way (press_demo.wait_capture_writes waits for it). The path, relative to the run's folder, or None."""
+    from box_opening.tasks import press_demo as pd
+
+    if tmap is None or not hasattr(runner, "side_file"):
+        return None
+    arrays = dict(
+        tall=tmap.tall.astype(np.float32),
+        seen=tmap.seen,
+        off=tmap.off,
+        origin=np.array([tmap.x0, tmap.y0, tmap.cell]),
+        box_xy=np.asarray(ctx.cpose.xyz[:2], float),
+        table_z=np.array(float(table_z)),
+    )
+    seen = getattr(scene_fix, "microwave", None)
+    if seen is not None:
+        arrays.update(
+            microwave_outline=np.asarray(seen.outline, float),
+            microwave_k=np.asarray(seen.k, float),
+            microwave_T_base_color=np.asarray(seen.T_base_color, float),
+            microwave_points=np.asarray(seen.points, np.float32),
+            microwave_masked=np.array(bool(seen.masked)),
+        )
+    path = runner.side_file("spot-map.npz")
+    if path is None:
+        return None
+
+    def write():
+        try:
+            np.savez_compressed(path, **arrays)
+        except Exception as e:  # noqa: BLE001 - a side file must never cost the run
+            log.info("[press_demo] (the spot map is not kept: %s)" % e)
+
+    writer = threading.Thread(target=write, name="spot-map", daemon=False)
+    pd._PENDING_WRITES[:] = [t for t in pd._PENDING_WRITES if t.is_alive()] + [writer]
+    writer.start()
+    try:
+        return str(path.relative_to(runner.log_dir))
+    except ValueError:
+        return str(path)
 
 
 def chosen_spot(ctx, spot, spot_z):
     """The spot chosen before the press (`spot`, a PressSpot) as the set-down goes to it now: on the table at
     `spot_z` (setdown_table_z's), the hand turned toward the box where the run has it now (toward_bowl)."""
     d = spot.drop
-    return toward_bowl(ctx, dataclasses.replace(d, xyz=(float(d.xyz[0]), float(d.xyz[1]), float(spot_z))))
+    z = float(spot_z) + float(getattr(d, "rise", 0.0))  # a TopSpot: the microwave's top, as far over that table
+    return toward_bowl(ctx, dataclasses.replace(d, xyz=(float(d.xyz[0]), float(d.xyz[1]), z)))
 
 
 def still_a_spot(ctx, tmap, drop, held):
