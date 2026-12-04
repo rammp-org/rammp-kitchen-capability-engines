@@ -58,7 +58,7 @@ Served under `/microwave/`, types from `rammp_orchestrator_interfaces`:
 | Action  | Params                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Result payload                                                             |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `open`  | `execute` (bool, default false), `swing_deg` (45–75; default 50 with the push-open, else 75), `push_open` (bool, default true), `speed` ((0, 1\], default 1.0: scales every arm motion), `view_only` (bool, default false: stop at the view pose). The open always goes to the view pose in front of the microwave first -- placed by boxer's box, or without boxer by the scene camera's view of the door -- and detects the handle from there; a dry run stops before it unless the arm is already there (`view_only` with `execute` first) | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
-| `close` | `execute`, `speed` as above, plus the push-close settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                              | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
+| `close` | `execute`, `speed` as above, plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
 
 From the moment `open` closes the gripper on the handle until the push-open lets go of it, its progress is
 reported `pausable: false`: a pause or cancel there would leave the hand holding the door. If the open stops in
@@ -66,27 +66,19 @@ that stretch, the error says the hand is still on the handle and `holding_handle
 move the arm, so the node logs it); release it with `python3 -m microwave.open_door --release --execute`. An open
 with `push_open: false` ends holding the handle by design.
 
-`close` pushes the open door shut with the side of the hand: no grasp, the gripper never touched (it
-may hold a container). It needs the door file the open saved, and the door not moved since. Its
-settings, by default the plain close (hand empty, fingers pointing left):
+`close` reaches over the open door's top to its outer side, the gripper closed and pointing down (tilted so the
+wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
+seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
+(as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked
+on the arm's model before anything moves (`close_door.py`). It needs the door file the open saved, and the door not
+moved since. Its settings:
 
-| Setting                           | Default                        | Meaning                                                                                          |
-| --------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------ |
-| `door_deg`                        | 90                             | How far the door is open now (deg)                                                               |
-| `route_over`                      | `false`                        | Reach the swing start over the open door's top (keeps J4 off its limit)                          |
-| `over_above` / `over_past`        | `0.08` / `0.05`                | `route_over`: height above the door top / overshoot past the swing start (m)                     |
-| `side_past_hinge`                 | `0.08`                         | Swing start, sideways past the hinge (m)                                                         |
-| `push_radius` / `push_radius_end` | `0.28` / `0.26`                | Swing radius about the hinge, start / end (m)                                                    |
-| `push_z`                          | hand height                    | Height of the swing and push (m)                                                                 |
-| `keep_orientation` / `face_door`  | `false` / `false`              | Keep the hand as it is (holding a container) / face the closed door; neither: fingers point left |
-| `push_stop_short`                 | `0.03`                         | The swing stops this short of the modelled closed door (m)                                       |
-| `push_preload` / `push_max`       | `0.005` / stop_short + preload | The final push: past the closed door / at most (m)                                               |
-| `push_contact_nm`                 | `3.0`                          | Joint-torque change (J1–J4, Nm) whose double stops the push: door shut                           |
-| `hold_offset_x`                   | `0.0`                          | Plan with the door shifted in x (m); `-0.152` holding a container                                |
-| `retreat_dist`                    | `0.20`                         | Back straight out up to this far after the push (m)                                              |
-| `smooth`                          | `false`                        | The swing as one blended Cartesian trajectory                                                    |
-
-The close that latched on 2026-10-21, holding a container: `{"route_over": true, "keep_orientation": true, "door_deg": 90, "hold_offset_x": -0.152, "push_radius": 0.17, "push_radius_end": 0.15, "over_above": 0.18, "push_z": 0.22, "push_contact_nm": 6}`.
+| Setting        | Default  | Meaning                                                                          |
+| -------------- | -------- | -------------------------------------------------------------------------------- |
+| `push_force_n` | `10.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
+| `force_stop_n` | `25.0`   | Any line stops at once past this                                                 |
+| `push_z`       | searched | Height of the push (m, arm_mount)                                                |
+| `door_deg`     | the file | How far the door is open now (deg)                                               |
 
 Failures: `refused` (a check failed; the message says which and the arm holds), `stopped`
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
@@ -95,8 +87,7 @@ Failures: `refused` (a check failed; the message says which and the arm holds), 
 `open_door_ui` and `close_door_ui` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
-with `execute` and the settings that closed the door on 11-12 (`face_door`, `route_over`, `over_above` 0.10, `side_past_hinge` 0.12, `push_radius` 0.31 to 0.25,
-`push_z` 0.46; the node's `UI_ACTIONS`), starting from the view pose. It requests execution;
+with `execute` (the node's `UI_ACTIONS`), starting from the view pose. It requests execution;
 `allow_execute` must be true on hardware. Panels come from the shared `capability_ui.RunUI`, their wording from
 `microwave/ui_text.py`. While the arm moves the panel has **Stop**; during an open its text follows the hand: "the arm
 is moving", then "the hand has the handle and is swinging the door open" once the gripper has closed on the handle,

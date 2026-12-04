@@ -297,6 +297,9 @@ class _MockArm:
     def go_to_joint_config(self, *a, **kw):
         return True
 
+    def go_to_preset(self, *a, **kw):
+        return True
+
     def go_to_ee_pose(self, *a, **kw):
         return True
 
@@ -318,7 +321,6 @@ def make_mock(scope, ctx, **cfg):
     node.cfg = {
         "allow_execute": True,
         "impedance_gains": "default",
-        "home_joints": [0.0] * 7,
         "mock_fail_repeat": 1,
         "mock_phase_s": 0.0,
         **cfg,

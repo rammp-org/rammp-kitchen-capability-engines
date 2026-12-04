@@ -197,7 +197,7 @@ def test_one_press_close_uses_the_settings_that_closed_it(flow):
     action, params, _ = node.execute.call_args.args
     assert action == "close"
     assert params == scope["UI_ACTIONS"]["close_door_ui"][2]
-    assert params["execute"] and params["face_door"] and params["route_over"]
+    assert params["execute"]
 
 
 def test_stop_while_opening_with_the_hand_on_the_handle(flow):
