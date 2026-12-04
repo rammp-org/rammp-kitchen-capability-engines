@@ -92,7 +92,7 @@ class ActionAvailability:
 def load(**scope):
     """_PanelContext and the Capability class with only METHODS (plus actions/perception_classes), on Base."""
     tree = ast.parse(NODE.read_text())
-    body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_PanelContext"]
+    body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("_PanelContext", "_Overlay")]
     body += [
         n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in GLOBALS for t in n.targets)
     ]
@@ -532,6 +532,8 @@ def test_world_state_checking_bypass_defaults_true_and_ignores_the_gate():
     got = node.availability("table_1", {"gripper": {}})  # empty gripper, bypass defaults on
     assert [a.action_id for a in got] == ["place_here"]
     assert got[0].available is True
+
+
 # -- the picture picker (picker_view): the table as a picture, the container's outline at the spot with the most room
 
 
