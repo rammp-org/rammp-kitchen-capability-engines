@@ -2235,8 +2235,8 @@ class Capability(CapabilityEngine):
             ended("the UI stopped showing it")
             raise saying(EngineError("not_lined_up", UI_WENT % UI_GONE_S, recoverable=True), ui_text.UI_GONE)
         if outcome == line_up.UNABLE:
-            # what no waiting and no driving the chair cures (the arm not at its rest pose: a line-up moves
-            # nothing but the wrist of an arm at rest). Said on the panel, and ended at once: the user is not
+            # what no waiting and no driving the chair cures (the arm not at its rest pose, and the run's move
+            # there refused with nothing moved). Said on the panel, and ended at once: the user is not
             # left "Looking for the container" for the whole line-up, to be told to press open again
             ended(str(source.unable))
             raise EngineError("not_home", f"{source.unable}: nothing moved", recoverable=True)

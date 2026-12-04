@@ -65,8 +65,9 @@ LOOKING, MOVE, HOLD, READY, GO, TIMED_OUT = "looking", "move", "hold", "ready", 
 
 OPEN, CANCEL = "open", "cancel"  # the panel's button ids (CANCEL's label is Stop, as on every capability's panel)
 # What the run's line-up says, in the place of where the container is, of an arm that does not stand at its rest
-# pose (press_demo.line_up_watch): a line-up moves nothing but the wrist of an arm at rest, so no waiting and no
-# driving the chair brings its Ready. The engine ends the line-up on it at once, the panel saying it (UNABLE)
+# pose and whose move there was refused, nothing moved (press_demo.line_up_watch: it homes an arm off rest first
+# since 2026-12-04): no waiting and no driving the chair brings its Ready. The engine ends the line-up on it at
+# once, the panel saying it (UNABLE)
 ARM_NOT_AT_REST = "the arm is not at its rest pose: home it, then press open again"
 UNABLE = "unable"  # the panel's state where the line-up cannot go on and says why: no button
 TITLE = "Opening the container"
