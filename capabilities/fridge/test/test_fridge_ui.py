@@ -205,6 +205,36 @@ def test_the_ui_is_offered_only_its_buttons(_fridge_node):
     assert offered == set(fridge_node.UI_ACTIONS)
 
 
+def test_open_and_close_buttons_are_gated_by_gripper_and_opened_once_world_state_checking_bypass_is_off():
+    """rammp-kitchen-capability-engines#86: open* only while the gripper is empty and the fridge is not
+    already opened; close* only while the gripper is empty and the fridge is opened; go_to_start* is never
+    gated. world_state_checking_bypass defaults true (rammp-orchestrator#15), so this gating only bites
+    once a caller opts out of the default."""
+    cap = engine()
+
+    def available(world):
+        world = dict(world, world_state_checking_bypass=False)
+        return {a.action_id: a.available for a in cap.availability("fridge_1", world)}
+
+    closed = available({})  # no opened field yet: counts as not opened
+    assert closed["open_door_ui"] and closed["open_door_drive_ui"] and closed["go_to_start_ui"]
+    assert not closed["close_door_ui"] and not closed["close_door_drive_ui"]
+
+    opened = available({"objects": {"fridge_1": {"opened": True}}})
+    assert opened["close_door_ui"] and opened["close_door_drive_ui"] and opened["go_to_start_ui"]
+    assert not opened["open_door_ui"] and not opened["open_door_drive_ui"]
+
+    held = available({"gripper": {"holding": "spoon_2"}, "objects": {"fridge_1": {"opened": True}}})
+    assert held["go_to_start_ui"]
+    assert not any(held[a] for a in fridge_node.UI_ACTIONS if a != "go_to_start_ui")
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_opened():
+    cap = engine()
+    world = {"gripper": {"holding": "spoon_2"}, "objects": {"fridge_1": {"opened": True}}}
+    assert all(a.available for a in cap.availability("fridge_1", world))
+
+
 def test_close_base_action_schema(_fridge_node):
     action = next(a for a in fridge_node.Capability.actions if a.action_id == "close_base")
     schema = action.params_schema

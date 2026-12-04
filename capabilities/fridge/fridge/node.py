@@ -42,6 +42,7 @@ from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, En
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
 from door_common import open_door as shared_open
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import base_close, base_drive, close_door, constants, motion, open_door, push_open, ui_text
 from .kinematics import Chain
@@ -414,8 +415,34 @@ class Capability(CapabilityEngine):
 
     def availability(self, instance_id, world_state):
         """The UI is offered only its buttons (UI_ACTIONS); go_to_start / open / close stay callable directly (their
-        settings need choosing: from the UI, with none, they would only dry-run)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        settings need choosing: from the UI, with none, they would only dry-run).
+
+        rammp-kitchen-capability-engines#86: a door button (open*/close*) is offered only while the gripper
+        holds nothing, and open* only while the fridge (`instance_id`) is not already `opened`
+        (missing/unknown counts as not opened), close* only while it is. go_to_start* is never gated here --
+        it only repositions the arm. `world_state_checking_bypass` (rammp-orchestrator#15), true by default,
+        skips these checks -- a dev/debug convenience for iterating on world-state criteria one capability at
+        a time."""
+        actions = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        if world_state.get("world_state_checking_bypass", True):
+            return actions
+        holding = (world_state.get("gripper") or {}).get("holding")
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        out = []
+        for a in actions:
+            op = UI_ACTIONS[a.action_id][0]
+            if op == "go_to_start":
+                why = ""
+            elif holding:
+                why = f"the gripper holds {holding}: empty it before the next run"
+            elif op == "open" and opened:
+                why = "the fridge door is already open"
+            elif op == "close" and not opened:
+                why = "the fridge door is not open"
+            else:
+                why = ""
+            out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
+        return out
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
