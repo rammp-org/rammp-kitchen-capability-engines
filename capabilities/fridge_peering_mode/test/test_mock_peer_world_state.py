@@ -9,7 +9,6 @@ loaded, since the mock flow's own frame content is not under test here.
 """
 
 import ast
-import sys
 import threading
 import time
 from pathlib import Path

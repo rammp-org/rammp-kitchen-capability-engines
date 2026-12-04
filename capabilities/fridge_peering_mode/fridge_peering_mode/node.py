@@ -566,7 +566,9 @@ class Capability(CapabilityEngine):
         why = ""
         if not world_state.get("world_state_checking_bypass", True):
             holding = (world_state.get("gripper") or {}).get("holding")
-            opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+            opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get(
+                "opened"
+            ) is True
             if holding:
                 why = f"the gripper holds {holding}: empty it before peering into the fridge"
             elif not opened:

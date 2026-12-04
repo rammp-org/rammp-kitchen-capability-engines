@@ -89,9 +89,7 @@ def load(**scope):
     tree = ast.parse(NODE.read_text())
     body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_PanelContext"]
     body += [
-        n
-        for n in tree.body
-        if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in GLOBALS for t in n.targets)
+        n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in GLOBALS for t in n.targets)
     ]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
     cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
@@ -494,4 +492,3 @@ def test_world_state_checking_bypass_defaults_true_and_ignores_the_gate():
     got = node.availability("table_1", {"gripper": {}})  # empty gripper, bypass defaults on
     assert [a.action_id for a in got] == ["place_here"]
     assert got[0].available is True
-

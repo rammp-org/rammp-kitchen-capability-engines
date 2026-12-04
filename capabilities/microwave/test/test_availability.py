@@ -113,7 +113,9 @@ def test_open_is_refused_while_the_gripper_holds_anything_but_close_never_checks
     """rammp-kitchen-capability-engines#86: closing with food already placed inside is fine, so close has no
     gripper check; open does."""
     node = _node(scope)
-    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=False, holding="fd1"))}
+    offered = {
+        a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=False, holding="fd1"))
+    }
     assert offered["open_door_ui"] == (False, "the gripper holds fd1: empty it before opening the door")
     offered = {a.action_id: a.available for a in node.availability("obj", _world(opened=True, holding="fd1"))}
     assert offered["close_door_ui"] is True

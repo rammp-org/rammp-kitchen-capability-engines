@@ -689,7 +689,10 @@ def test_peer_is_gated_by_gripper_and_opened_once_world_state_checking_bypass_is
 
 def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_opened():
     cap = node_instance(mock=True)
-    world = {"gripper": {"holding": "spoon_2"}, "objects": {"fridge_1": {"perception_class": "fridge"}}}
+    world = {
+        "gripper": {"holding": "spoon_2"},
+        "objects": {"fridge_1": {"perception_class": "fridge"}},
+    }
     (offered,) = cap.availability("fridge_1", world)
     assert offered.available and offered.reason == ""
 
