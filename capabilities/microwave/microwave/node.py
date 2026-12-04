@@ -2,10 +2,10 @@
 
 Action `open` (open_door.run): detect the handle from the wrist camera, grasp it, swing the door
 open, let go and push it further open (the user's 10-07 push-open demo, replayed relative to the
-door). Action `close` (close_door.run): push the door shut with the side of the hand -- no grasp,
-the gripper untouched (it may hold a container) -- against the door the open saved. Every leg is
-planned and sim-gated before it moves; any failed check stops the run with the arm holding where
-it is (EngineError "refused").
+door). Action `close` (close_door.run): reach over the open door's top to its outer side, the
+gripper closed and pointing down, and push the door shut on straight lines streamed under joint
+impedance, against the door the open saved. Each is planned and checked before it moves; a failed
+check stops the run with the arm holding where it is (EngineError "refused").
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets
 `execute`. Otherwise the goal is a dry run (detect, plan and gate every leg; nothing moves) and the
@@ -13,18 +13,18 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
 
     ros2 launch microwave microwave.launch.py use_orchestrator:=false
     make action CAP=microwave ACTION=open PARAMS='{"execute": false}'
-    make action CAP=microwave ACTION=close PARAMS='{"execute": false, "route_over": true}'
+    make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
 import rammp_arm
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
-from door_common import close_door
 from door_common import common as dc
 from door_common import open_door as shared_open
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import open_door, recording, ui_text
+from . import close_door, open_door, recording, ui_text
+from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
 
@@ -106,26 +106,12 @@ PARAMS = {
 }
 
 
-# The UI actions (one press each, no settings): what they run. The close's settings are the ones that closed the
-# door on 11-12 (hand pointing forward, over the door's top, swing high and spiralling in clear of the handle).
+# The UI actions (one press each, no settings): what they run.
 UI_ACTIONS = {
     # the push-open on explicitly: off by default on this branch (d7b1b43), and without it the open ends holding the
     # handle, so the close couldn't follow
     "open_door_ui": ("open", "Open Microwave Door", {"execute": True, "push_open": True}),
-    "close_door_ui": (
-        "close",
-        "Close Microwave Door",
-        {
-            "execute": True,
-            "face_door": True,
-            "route_over": True,
-            "over_above": 0.10,
-            "side_past_hinge": 0.12,
-            "push_radius": 0.31,
-            "push_radius_end": 0.25,
-            "push_z": 0.46,
-        },
-    ),
+    "close_door_ui": ("close", "Close Microwave Door", {"execute": True}),
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
@@ -269,6 +255,7 @@ class Capability(CapabilityEngine):
         shared_open.MOCK_AFTER_SWING = mock_plan
         if mock_plan is not None:
             self.get_logger().info(f"mock_plan={self.cfg['mock_plan']}: the plan/gate stage is forced, not real")
+        self._fk = None  # the arm's forward kinematics, from its model (read in the first close)
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         if self.cfg["record_bag"] and not self.mock:
             self._set_up_bag()
@@ -500,7 +487,11 @@ class Capability(CapabilityEngine):
                 if stop:  # a dry run away from the view pose: nothing planned or commanded
                     ok, note = True, stop
                 else:
-                    ok = close_door.run(self.arm, execute, speed=speed, log_args=log_args, **settings)
+                    if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
+                        self._fk = Chain(self.arm.robot_description())
+                    ok = close_door.run(
+                        self.arm, self._fk, execute, speed=speed, log_args=log_args, mock=self.mock, **settings
+                    )
         except dc.Refused as e:
             raise EngineError(
                 "refused", f"{e} -- the arm holds where it is{held if holding else ''}", recoverable=True
