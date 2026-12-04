@@ -91,13 +91,23 @@ params:
   offset_y: 0.0
   search_when_no_fridge: true
   search_range_m: 0.15
+  front_detections_topic: "/perception/object_detections"
+  front_class: "fridge"
+  front_min_score: 0.3
+  front_normal: "robot_forward"
+  front_offset_m: 0.0
+  front_frame: "fridge_front_frame"
+  front_tf_hz: 10.0
+  front_max_age_s: 5.0
   scene_homing: true
+  scene_source: "auto"
+  scene_front_standoff_m: 0.1
+  scene_box_point: [0.75, 0.5]
   scene_detections_topic: "/perception/object_detections"
   scene_depth_topic: "/scene_camera/depth/image_rect_raw"
   scene_camera_info_topic: "/scene_camera/color/camera_info"
   scene_class: "fridge"
   scene_min_score: 0.5
-  scene_box_point: [0.75, 0.5]
   scene_window_frac: 0.1
   scene_depth_percentile: 50.0
   scene_depth_range_m: [0.3, 3.0]
@@ -172,6 +182,7 @@ params:
   ee_state_timeout_s: 0.2
 publishes:
   - /fridge_peering_mode/status
+  - /tf
   - /fridge_peering_mode/goal_pose
   - /fridge_peering_mode/commanded_twist
   - /fridge_peering_mode/servo_target

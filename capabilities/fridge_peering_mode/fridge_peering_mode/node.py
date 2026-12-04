@@ -41,10 +41,12 @@ from capability_engine.driver_state import Refused
 
 from . import geometry as geo
 from .streaming import PeerSession, facing, follow_params
+from .fridge_front import FRONT_NORMALS, FrontTracker
 from .take_out import TakeOutSession
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
+SCENE_SOURCES = ("auto", "front", "box_depth")
 SCENE_APPROACHES = ("robot_forward", "camera_ray", "from_arm")
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
@@ -93,22 +95,43 @@ PARAMS = {
     # always does)
     "search_when_no_fridge": True,
     "search_range_m": 0.15,
-    # scene homing, first: the scene camera's scene_class box (scene_detections_topic) and depth
-    # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (fractions across /
-    # down the box: 0.75 = 1/4 from its right border), its depth the scene_depth_percentile of the
-    # fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at
-    # least scene_min_samples), the median of scene_frames detections within scene_wait_s.
-    # ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level):
-    # "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera
-    # through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when
-    # it finds nothing or cannot plan
+    # the fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the
+    # best front_class object (has_pose, score >= front_min_score) on front_detections_topic,
+    # its front plane: level normal front_normal ("robot_forward": scene_forward_axis of
+    # base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near
+    # extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame
+    # (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s
+    # (s) old; scene homing and take_out's corridor use it while it is that fresh
+    "front_detections_topic": "/perception/object_detections",
+    "front_class": "fridge",
+    "front_min_score": 0.3,
+    "front_normal": "robot_forward",
+    "front_offset_m": 0.0,
+    "front_frame": "fridge_front_frame",
+    "front_tf_hz": 10.0,
+    "front_max_age_s": 5.0,
+    # scene homing, first (scene_homing). scene_source: "front" (the fridge front: ee_link
+    # scene_front_standoff_m in front of it, at scene_box_point -- fractions across from the left /
+    # down from the top as seen from the robot -- on its face), "box_depth" (below) or "auto" (the
+    # front when there is one within scene_wait_s, else the box + depth)
     "scene_homing": True,
+    "scene_source": "auto",
+    "scene_front_standoff_m": 0.10,
+    "scene_box_point": [0.75, 0.5],
+    # box_depth: the scene camera's scene_class box (scene_detections_topic) and depth
+    # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the
+    # box's right border), its depth the scene_depth_percentile of the fridge's mask pixels within
+    # scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples; with
+    # odom3d there are no masks: the whole window), the median of scene_frames detections within
+    # scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along
+    # scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray"
+    # (from the scene camera through the point) or "from_arm" (from the arm base through it).
+    # Skipped, with a warning, when it finds nothing or cannot plan
     "scene_detections_topic": "/perception/object_detections",
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
     "scene_class": "fridge",
     "scene_min_score": 0.5,
-    "scene_box_point": [0.75, 0.5],
     "scene_window_frac": 0.1,
     "scene_depth_percentile": 50.0,
     "scene_depth_range_m": [0.3, 3.0],
@@ -148,7 +171,7 @@ PARAMS = {
     # take_fridge_tf_wait_s (s), else the last peer's (up to take_fridge_plane_max_age_s old), else
     # (warned) corridor_back_m (m) behind the start pose. MEASURE fridge_depth_m on the fridge
     "fridge_depth_m": 0.45,
-    "corridor_clearance_m": 0.05,
+    "corridor_clearance_m": 0.05,  # also: the corridor this far in front of the fridge front
     "corridor_back_m": 0.15,
     "take_fridge_tf_wait_s": 1.0,
     "take_fridge_plane_max_age_s": 300.0,
@@ -229,7 +252,7 @@ def _problems(cfg) -> list[str]:
                  "follow_stale_s", "standoff_distance", "search_range_m", "scene_wait_s",
                  "scene_standoff_m", "scene_window_frac", "unwind_max_rad", "take_agree_m",
                  "take_timeout_s", "pregrasp_m", "take_speed", "take_max_reach_m",
-                 "grip_max_width_m", "fridge_depth_m"):
+                 "grip_max_width_m", "fridge_depth_m", "front_tf_hz", "front_max_age_s"):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
     for name in ("max_speed", "standoff_speed", "kp_lin", "kp_ang", "follow_settle_s",
@@ -254,6 +277,12 @@ def _problems(cfg) -> list[str]:
             f"standoff_distance {cfg['standoff_distance']} lies outside standoff_limits "
             f"[{lo}, {hi}]: teleop would start outside its own limits"
         )
+    if cfg["front_normal"] not in FRONT_NORMALS:
+        out.append(f"front_normal must be one of {FRONT_NORMALS}, got {cfg['front_normal']!r}")
+    if cfg["scene_source"] not in SCENE_SOURCES:
+        out.append(f"scene_source must be one of {SCENE_SOURCES}, got {cfg['scene_source']!r}")
+    if not 0.0 <= cfg["front_min_score"] <= 1.0:
+        out.append("front_min_score must be in [0, 1]")
     if cfg["scene_approach"] not in SCENE_APPROACHES:
         out.append(
             f"scene_approach must be one of {SCENE_APPROACHES}, got {cfg['scene_approach']!r}"
@@ -374,6 +403,8 @@ class Capability(CapabilityEngine):
         self.sam3 = self.create_client(
             Detect, self.cfg["sam3_service"], callback_group=ReentrantCallbackGroup()
         )
+        # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
+        self.front = None if self.mock else FrontTracker(self, self.cfg)
         moves = self.cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "

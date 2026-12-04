@@ -13,6 +13,7 @@ container:
 # `ros2 launch` for mock:=true.
 publishes:
   - /fridge_peering_mode/status
+  - /tf
   - /fridge_peering_mode/goal_pose
   - /fridge_peering_mode/commanded_twist
   - /fridge_peering_mode/servo_target

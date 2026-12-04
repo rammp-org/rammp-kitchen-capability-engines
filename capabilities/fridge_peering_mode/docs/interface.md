@@ -11,9 +11,10 @@ Looks inside an open fridge with the wrist camera and takes objects out of it.
 `peer` gets the wrist camera in front of the fridge in up to three steps, then hands the camera to
 the user's joystick:
 
-1. **Scene homing.** The scene camera's fridge box and depth place a point in the fridge (1/4 from
-   the box's right border, halfway down, by default), and the arm moves the wrist camera
-   `scene_standoff_m` in front of it.
+1. **Scene homing.** With odom3d running, the arm moves the wrist camera `scene_front_standoff_m`
+   in front of the fridge's front plane (`fridge_front_frame`), at `scene_box_point` across its
+   face (1/4 from the right, halfway down, by default). Without it, the scene camera's fridge box
+   and depth place a point in the fridge, and the camera goes `scene_standoff_m` in front of that.
 2. **Fridge TF.** It waits for the plane detector's `fridge_frame` (the back wall, +z into it).
    Found: it homes again on the wall, then joystick teleop slides the camera over the wall.
    Not found: a search teleop lets the user nudge the camera until the detector finds the wall,
@@ -23,8 +24,17 @@ the user's joystick:
 
 `take_out` takes the object a label names (SAM 3 on the wrist camera) out of the fridge and brings
 the arm back to where it started. Inside the fridge every motion is level, parallel to the
-shelves: height and hand orientation change only in a corridor in front of them, from the back
-wall (`fridge_frame`, else the last `peer`'s) plus `fridge_depth_m` + `corridor_clearance_m`.
+shelves: height and hand orientation change only in a corridor `corridor_clearance_m` in front of
+the fridge's front plane (without one: the back wall, `fridge_frame` or the last `peer`'s, plus
+`fridge_depth_m` + `corridor_clearance_m`).
+
+**The fridge front.** odom3d (`ghcr.io/rammp-org/rammp-perception/odom3d`) republishes the scene
+segmenter's objects with a tracked 3D box each, axis-aligned in `odom`. From the fridge's box this
+node computes the fridge's front plane: level, its normal along `front_normal` (by default the
+robot's forward axis: the fridge faces the robot), at the box's near extent. It publishes it as TF
+`fridge_front_frame` (parent `arm.frame`; z into the fridge, y down, x to the right as seen from
+the robot) while the estimate is at most `front_max_age_s` old. An open door the segmenter counts
+as fridge moves the plane toward the robot: the safe side.
 Every line is planned on the arm model before anything moves.
 
 Nothing is collision-checked. The arm moves only with `allow_execute:=true` on the node AND
@@ -36,6 +46,7 @@ at the e-stop whenever `allow_execute` is on.
 | Topic | Type | Rate | Meaning |
 | ----- | ---- | ---- | ------- |
 | `/fridge_peering_mode/status` | `std_msgs/String` | 1 Hz | Health topic (the engine's JSON status) |
+| `/tf` | `tf2_msgs/TFMessage` | `front_tf_hz` while fresh | `arm.frame` → `fridge_front_frame`: the fridge's front plane |
 | `/fridge_peering_mode/goal_pose` | `geometry_msgs/PoseStamped` | per homing (latched) | The last homing goal, tool frame in `arm.frame` |
 | `/fridge_peering_mode/commanded_twist` | `geometry_msgs/TwistStamped` | `rate_hz` while teleop runs | What teleop streams (or would stream, in a dry run) |
 | `/fridge_peering_mode/servo_target` | `geometry_msgs/PoseStamped` | `rate_hz` while teleop runs | The servo's target for `ee_link` |
@@ -49,7 +60,7 @@ at the e-stop whenever `allow_execute` is on.
 | ----- | ---- | -------- | ------- |
 | `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | yes | `fridge_frame` from the plane detector; the arm and camera frames |
 | `/joy` | `sensor_msgs/Joy` | for teleop | The joystick (`joy_topic`); needs `autorepeat_rate` > 1 / `joy_timeout_s` |
-| `/perception/object_detections` | `rammp_perception_interfaces/ObjectDetections` | for scene homing | The scene camera's detections (`scene_detections_topic`) |
+| `/perception/object_detections` | `rammp_perception_interfaces/ObjectDetections` | for the fridge front, scene homing | odom3d's tracked objects with 3D boxes (`front_detections_topic`); without odom3d, the segmenter's boxes and masks (`scene_detections_topic`) |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image` | for scene homing | Scene depth, ALIGNED TO COLOUR |
 | `/scene_camera/color/camera_info` | `sensor_msgs/CameraInfo` | for scene homing | Scene intrinsics |
 | `/wrist_camera/aligned_depth_to_color/image_raw` | `sensor_msgs/Image` | for take_out | Wrist depth aligned to colour |
@@ -150,17 +161,37 @@ No usable fridge TF within fridge_tf_wait_s: with teleop, search -- the stick mo
 | `search_when_no_fridge` | `true` |
 | `search_range_m` | `0.15` |
 
-Scene homing, first: the scene camera's scene_class box (scene_detections_topic) and depth (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (fractions across / down the box: 0.75 = 1/4 from its right border), its depth the scene_depth_percentile of the fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples), the median of scene_frames detections within scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when it finds nothing or cannot plan.
+The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the best front_class object (has_pose, score >= front_min_score) on front_detections_topic, its front plane: level normal front_normal ("robot_forward": scene_forward_axis of base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s (s) old; scene homing and take_out's corridor use it while it is that fresh.
+
+| Name | Default |
+| ---- | ------- |
+| `front_detections_topic` | `"/perception/object_detections"` |
+| `front_class` | `"fridge"` |
+| `front_min_score` | `0.3` |
+| `front_normal` | `"robot_forward"` |
+| `front_offset_m` | `0.0` |
+| `front_frame` | `"fridge_front_frame"` |
+| `front_tf_hz` | `10.0` |
+| `front_max_age_s` | `5.0` |
+
+Scene homing, first (scene_homing). scene_source: "front" (the fridge front: ee_link scene_front_standoff_m in front of it, at scene_box_point -- fractions across from the left / down from the top as seen from the robot -- on its face), "box_depth" (below) or "auto" (the front when there is one within scene_wait_s, else the box + depth).
 
 | Name | Default |
 | ---- | ------- |
 | `scene_homing` | `true` |
+| `scene_source` | `"auto"` |
+| `scene_front_standoff_m` | `0.1` |
+| `scene_box_point` | `[0.75, 0.5]` |
+
+Box_depth: the scene camera's scene_class box (scene_detections_topic) and depth (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the box's right border), its depth the scene_depth_percentile of the fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples; with odom3d there are no masks: the whole window), the median of scene_frames detections within scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when it finds nothing or cannot plan.
+
+| Name | Default |
+| ---- | ------- |
 | `scene_detections_topic` | `"/perception/object_detections"` |
 | `scene_depth_topic` | `"/scene_camera/depth/image_rect_raw"` |
 | `scene_camera_info_topic` | `"/scene_camera/color/camera_info"` |
 | `scene_class` | `"fridge"` |
 | `scene_min_score` | `0.5` |
-| `scene_box_point` | `[0.75, 0.5]` |
 | `scene_window_frac` | `0.1` |
 | `scene_depth_percentile` | `50.0` |
 | `scene_depth_range_m` | `[0.3, 3.0]` |

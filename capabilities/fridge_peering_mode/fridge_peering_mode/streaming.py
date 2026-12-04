@@ -2,11 +2,15 @@
 
 The phases, in order:
 
-  scene homing   (scene_homing) the scene camera's fridge box and depth place a point in the
-                 fridge (scene_homing.SceneFridge); go_to_ee_pose puts the wrist camera
-                 scene_standoff_m in front of it, looking along scene_approach. This only gets
-                 the wrist camera a view of the back wall; nothing is fine-tuned from it. No fridge
-                 in the scene camera, or no plan: it is skipped, with a warning.
+  scene homing   (scene_homing) where the scene camera sees the fridge. scene_source "front"
+                 (or "auto" with a fresh one): odom3d's fridge front (fridge_front.FrontTracker,
+                 TF fridge_front_frame): ee_link scene_front_standoff_m in front of the front
+                 plane, at scene_box_point across its face, facing into it. "box_depth" (or
+                 "auto" without one): the scene camera's fridge box and depth place a point in the
+                 fridge (scene_homing.SceneFridge), ee_link scene_standoff_m in front of it,
+                 looking along scene_approach. Either way go_to_ee_pose; it only gets the wrist
+                 camera a view of the back wall, nothing is fine-tuned from it. No fridge, or no
+                 plan: it is skipped, with a warning.
   fridge TF      wait up to fridge_tf_wait_s for the plane detector's fridge_frame (measured with
                  the arm still). Found: home again on it, then wall teleop. Not found: search
                  teleop until it is, then home on it and wall teleop.
@@ -226,6 +230,9 @@ class PeerSession:
         self.scene_frames = int(c["scene_frames"])
         self.scene_standoff = float(c["scene_standoff_m"])
         self.scene_approach = c["scene_approach"]
+        self.scene_source = c["scene_source"]
+        self.scene_front_standoff = float(c["scene_front_standoff_m"])
+        self.scene_box_point = [float(v) for v in c["scene_box_point"]]
         self._scene_forward_B = geo.axis_vector(c["scene_forward_axis"])
         self.unwind_limits = bool(c["unwind_limits"])
         self.unwind_extra_rad = float(c["unwind_extra_rad"])
@@ -498,6 +505,19 @@ class PeerSession:
     def _scene_home(self) -> bool:
         """Put the wrist camera in front of the fridge the scene camera sees. True if it moved
         there (a dry run: planned it); False, with a warning, if it was skipped."""
+        tracker = getattr(self._node, "front", None)
+        if self.scene_source in ("front", "auto"):
+            self._ctx.progress("scene_homing", 0.0, "waiting for the fridge front (odom3d)")
+            got = tracker.wait(self._ctx, self.scene_wait_s) if tracker is not None else None
+            if got is not None:
+                return self._front_home(*got)
+            if self.scene_source == "front":
+                self._log.warning(
+                    "scene homing skipped: no fridge front from odom3d within scene_wait_s "
+                    f"({tracker.topic if tracker else 'no tracker: mock?'})"
+                )
+                return False
+            self._log.info("scene homing: no fridge front from odom3d; using the box and depth")
         self._ctx.progress("scene_homing", 0.0, "locating the fridge in the scene camera")
         est, why = self._scene.estimate(self._ctx, self.scene_wait_s, self.scene_frames)
         if est is None:
@@ -526,6 +546,29 @@ class PeerSession:
             f"({self.scene_approach}); {self.ee_link} {self.scene_standoff:.2f} m in front of it"
         )
         ok, why = self._move_to("scene_homing", goal, "in front of the fridge (scene camera)")
+        if not ok:
+            self._log.warning(f"scene homing skipped: {why}")
+        return ok
+
+    def _front_home(self, front, age_s: float, instance_id: str) -> bool:
+        """Scene homing on odom3d's fridge front: ee_link scene_front_standoff_m in front of the
+        front plane, at scene_box_point (across from the left, down from the top, as seen from
+        the robot) on its face, facing into it."""
+        fx, fy = self.scene_box_point
+        R, o = front["R"], front["origin"]
+        p = o + (fx - 0.5) * front["width"] * R[:, 0] + (fy - 0.5) * front["height"] * R[:, 1]
+        goal = self._goal_from(
+            geo.make_transform(R, p), standoff=self.scene_front_standoff, offset=(0.0, 0.0)
+        )
+        self._goal_pub.publish(self._pose_msg(*goal))
+        n = front["normal"]
+        self._log.info(
+            f"scene homing on the fridge front ({instance_id}, {age_s:.1f} s old): front point "
+            f"({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) in {self._arm_frame}, face "
+            f"{front['width']:.2f} x {front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, "
+            f"{n[2]:+.2f}); {self.ee_link} {self.scene_front_standoff:.2f} m in front of it"
+        )
+        ok, why = self._move_to("scene_homing", goal, "in front of the fridge (its front)")
         if not ok:
             self._log.warning(f"scene homing skipped: {why}")
         return ok

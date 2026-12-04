@@ -46,7 +46,12 @@ class PoseStamped:
 class TwistStamped:
     def __init__(self):
         self.header = _Obj(frame_id="", stamp=None); self.twist = _Obj(linear=_v3(), angular=_v3())
-mod("geometry_msgs"); mod("geometry_msgs.msg", PoseStamped=PoseStamped, TwistStamped=TwistStamped)
+class TransformStamped:
+    def __init__(self):
+        self.header = _Obj(frame_id="", stamp=None); self.child_frame_id = ""
+        self.transform = _Obj(translation=_v3(), rotation=_Obj(x=0., y=0., z=0., w=1.))
+mod("geometry_msgs"); mod("geometry_msgs.msg", PoseStamped=PoseStamped, TwistStamped=TwistStamped,
+                          TransformStamped=TransformStamped)
 class Joy:
     def __init__(self, axes, buttons): self.axes, self.buttons = axes, buttons
 class CameraInfo: pass
@@ -55,13 +60,24 @@ mod("sensor_msgs"); mod("sensor_msgs.msg", Joy=Joy, CameraInfo=CameraInfo, Image
 class ObjectDetections: pass
 mod("rammp_perception_interfaces"); mod("rammp_perception_interfaces.msg", ObjectDetections=ObjectDetections)
 class TransformException(Exception): pass
-mod("tf2_ros", TransformException=TransformException)
+BUFFER_TF = {"tf": None}   # what every tf2_ros.Buffer() looks up (the test's fake TF tree)
+class Buffer:
+    def lookup_transform(self, target, source, t): return BUFFER_TF["tf"].lookup_transform(target, source, t)
+class TransformListener:
+    def __init__(self, *a, **kw): pass
+class TransformBroadcaster:
+    sent = []
+    def __init__(self, node): pass
+    def sendTransform(self, t): TransformBroadcaster.sent.append(t)
+mod("tf2_ros", TransformException=TransformException, Buffer=Buffer, TransformListener=TransformListener,
+    TransformBroadcaster=TransformBroadcaster)
 class Time:
     def __init__(self, ns=0): self.nanoseconds = ns
     @staticmethod
     def from_msg(m): return Time(m)
     def to_msg(self): return self.nanoseconds
 mod("rclpy"); mod("rclpy.time", Time=Time)
+mod("rclpy.callback_groups", ReentrantCallbackGroup=lambda: None)
 mod("rclpy.qos", DurabilityPolicy=_Obj(TRANSIENT_LOCAL=1), ReliabilityPolicy=_Obj(RELIABLE=1),
     QoSProfile=lambda **kw: kw, qos_profile_sensor_data=None)
 
@@ -506,6 +522,96 @@ eng, ctx, s = shelf_take(); eng.tf.fridge = geo.make_transform(
 th, box = run_take(s); pump(eng, 3.0); th.join(3)
 print("21 oblique:", box.get("err"))
 assert "oblique" in str(box.get("err")) and not getattr(eng.arm, "carts", [])
+
+# --- the fridge front from odom3d
+from fridge_peering_mode import fridge_front as ff
+from fridge_peering_mode.plane_follow import detector_rotation
+def Rz(deg):
+    c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1.0]])
+UP = np.array([0, 0, 1.0])
+C_S, R_BOX, SIZE = np.array([1.5, -0.3, 0.6]), Rz(20), np.array([0.5, 0.6, 1.2])  # odom 20 deg off the arm
+
+# 22. the front plane: robot_forward and box_face on a box axis-aligned in an odom 20 deg off the arm
+f = ff.front_from_box(C_S, R_BOX, SIZE, np.array([1.0, 0, 0]), UP)
+half = (math.cos(math.radians(20)) * 0.5 + math.sin(math.radians(20)) * 0.6) / 2
+print(f"22 robot_forward: origin {np.round(f['origin'], 4)} (expect x {1.5 - half:.4f}), width "
+      f"{f['width']:.3f}, height {f['height']:.2f}, z axis {np.round(f['R'][:, 2], 3)}, x axis (right) "
+      f"{np.round(f['R'][:, 0], 3)}")
+assert np.allclose(f["origin"], [1.5 - half, -0.3, 0.6]) and abs(f["height"] - 1.2) < 1e-9
+assert np.allclose(f["R"][:, 0], [0, -1, 0]) and np.allclose(f["R"][:, 1], [0, 0, -1])
+n = ff.front_normal("box_face", C_S, R_BOX, np.array([1.0, 0, 0]), UP)
+f2 = ff.front_from_box(C_S, R_BOX, SIZE, n, UP)
+print(f"   box_face: normal {np.round(n, 3)} (the box's x, 20 deg), origin {np.round(f2['origin'], 3)}, "
+      f"width {f2['width']:.2f} (expect 0.60)")
+assert np.allclose(n, R_BOX[:, 0]) and np.allclose(f2["origin"], C_S - 0.25 * n) and abs(f2["width"] - 0.6) < 1e-9
+
+# 23. FrontTracker on an odom3d message: the box in the scene camera's optical frame -> TF fridge_front_frame
+class FakeNode:
+    def __init__(self): self._log = Log(); self.subs = {}; self.timers = []
+    def get_logger(self): return self._log
+    def get_clock(self): return Clock()
+    def create_subscription(self, t, topic, cb, qos, callback_group=None): self.subs[topic] = cb
+    def create_timer(self, period, cb, callback_group=None): self.timers.append(cb)
+def odom3d_msg(c_S, R_S_box, size, score=0.8, cls="fridge"):
+    o = stubs._Obj
+    tf_tree = TF()
+    t = tf_tree.lookup_transform("arm_mount", "scene_camera_color_optical_frame", None).transform
+    T_SC = geo.transform_from_pq((t.translation.x, t.translation.y, t.translation.z),
+                                 (t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w))
+    T_CB = geo.invert_transform(T_SC) @ geo.make_transform(R_S_box, c_S)
+    q = geo.matrix_to_quat(T_CB[:3, :3]); p = T_CB[:3, 3]
+    obj = o(instance_id=f"{cls}_1", perception_class=cls, score=score, state=0, has_pose=True,
+            pose=o(position=o(x=p[0], y=p[1], z=p[2]), orientation=o(x=q[0], y=q[1], z=q[2], w=q[3])),
+            size=o(x=size[0], y=size[1], z=size[2]), mask_id=0)
+    table = o(instance_id="table_2", perception_class="table", score=0.9, state=0, has_pose=True,
+              pose=obj.pose, size=obj.size, mask_id=0)
+    return o(header=o(frame_id="scene_camera_color_optical_frame", stamp=None), objects=[table, obj])
+BUFFER_TF["tf"] = TF()
+node = FakeNode()
+tracker = ff.FrontTracker(node, dict(PARAMS))
+assert tracker.latest() is None
+node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE))
+front, age, iid = tracker.latest()
+node.timers[0]()
+sent = TransformBroadcaster.sent[-1]
+print(f"23 tracker: {iid} front {np.round(front['origin'], 4)}; TF {sent.header.frame_id} -> "
+      f"{sent.child_frame_id} at ({sent.transform.translation.x:.4f}, {sent.transform.translation.y:.4f}, "
+      f"{sent.transform.translation.z:.4f})")
+assert iid == "fridge_1" and np.allclose(front["origin"], [1.5 - half, -0.3, 0.6], atol=1e-9)
+assert sent.child_frame_id == "fridge_front_frame" and abs(sent.transform.translation.x - (1.5 - half)) < 1e-9
+node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE, score=0.1))  # below front_min_score
+assert tracker.latest()[2] == "fridge_1" and np.allclose(tracker.latest()[0]["origin"], front["origin"])
+tracker.max_age_s = 0.0; time.sleep(0.01); n_sent = len(TransformBroadcaster.sent); node.timers[0]()
+assert tracker.latest() is None and len(TransformBroadcaster.sent) == n_sent   # stale: neither used nor published
+print("   below front_min_score ignored; stale: not used, not published")
+
+# 24. scene homing on the front (scene_source auto): ee_link 0.10 m in front, 3/4 across the face
+eng, ctx, s = make(scene_homing=True)
+tracker.max_age_s = 5.0; node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE))
+eng.front = tracker
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 2.0); th.join(3)
+g = eng.arm.gotos[0][0]
+w = f["width"]
+expect = np.array([1.5 - half - 0.10, -0.3 - 0.25 * w, 0.6])
+print(f"24 scene homing on the front: goal {np.round(g, 4)} (expect {np.round(expect, 4)}); "
+      f"{[m for l, m in eng._log.lines if 'fridge front' in m][0][:70]}...")
+assert np.allclose(g, expect, atol=1e-6) and box["out"]["scene_homed"]
+
+# 25. take_out's corridor from the front plane: the shelf case of 19 with the front at x 1.15
+class FixedFront:
+    frame = "fridge_front_frame"
+    def __init__(self, front): self.front = front
+    def latest(self, max_age_s=None): return (self.front, 0.3, "fridge_1")
+eng, ctx, s = shelf_take()
+eng.front = FixedFront(ff.front_from_box(np.array([1.4, 0.0, 0.5]), np.eye(3), np.array([0.5, 0.6, 1.2]),
+                                         np.array([1.0, 0, 0]), UP))   # front plane x 1.15 -> corridor x 1.10
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+plan = box["out"]["plan"]; appr = eng.arm.carts[0][0]
+print(f"25 take_out corridor ({plan['corridor']}): approach {[np.round(p, 2).tolist() for p, _ in appr]}")
+assert "fridge front" in plan["corridor"]
+assert np.allclose([p for p, _ in appr], [[1.1, 0, 0.5], [1.1, 0, 0.4], [1.41, 0, 0.4], [1.53, 0, 0.4]], atol=0.005)
 
 # --- 6. search frame looking down 45 deg: standoff axis is level
 R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])

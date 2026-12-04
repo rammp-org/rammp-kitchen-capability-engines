@@ -22,9 +22,11 @@ Every pose is the tool frame in arm.frame; the grasp is placed for ee_link (E), 
                 than grip_max_width_m or the grasp is further than take_max_reach_m
   3. path       inside the fridge every motion is level (parallel to the shelves); height and
                 facing change only in the corridor in front of them. The corridor's inner edge is a
-                vertical plane fridge_depth_m + corridor_clearance_m in front of the back wall:
-                from a live fridge_frame (take_fridge_tf_wait_s), else the last `peer` homing's
-                wall (take_fridge_plane_max_age_s), else -- warned -- corridor_back_m behind the
+                vertical plane corridor_clearance_m in front of the fridge's front plane
+                (odom3d's, fridge_front.FrontTracker, at most front_max_age_s old); without
+                one, fridge_depth_m + corridor_clearance_m in front of the back wall: from a live
+                fridge_frame (take_fridge_tf_wait_s), else the last `peer` homing's wall
+                (take_fridge_plane_max_age_s), else -- warned -- corridor_back_m behind the
                 start, square to h. approach = start -> back out level along -h to the corridor
                 -> across it to the pre-grasp's height and line, turning to the grasp facing ->
                 level in to the pre-grasp (pregrasp_m back along h) -> the grasp; out = up lift_m
@@ -311,7 +313,8 @@ class TakeOutSession:
         self.unwind_max_rad = float(c["unwind_max_rad"])
         self.static_tf_timeout_s = float(c["static_tf_timeout_s"])
         self.base_frame, self.fridge_frame = c["base_frame"], c["fridge_frame"]
-        self.corridor_D = float(c["fridge_depth_m"]) + float(c["corridor_clearance_m"])
+        self.corridor_clearance = float(c["corridor_clearance_m"])
+        self.corridor_D = float(c["fridge_depth_m"]) + self.corridor_clearance
         self.corridor_back = float(c["corridor_back_m"])
         self.fridge_tf_wait_s = float(c["take_fridge_tf_wait_s"])
         self.plane_max_age_s = float(c["take_fridge_plane_max_age_s"])
@@ -446,6 +449,18 @@ class TakeOutSession:
 
     def _corridor_plane(self, start_p, h, up):
         """(normal m INTO the fridge, level; a point q on the corridor plane; its source)."""
+        tracker = getattr(self._node, "front", None)
+        got = tracker.latest() if tracker is not None else None
+        if got is not None:
+            front, age, iid = got
+            m = level_unit(front["normal"], up)
+            if float(m @ (front["origin"] - start_p)) > -self.corridor_clearance:
+                q = front["origin"] - self.corridor_clearance * m
+                return m, q, (
+                    f"{self.corridor_clearance:.2f} m in front of the fridge front "
+                    f"({tracker.frame}, {iid}, {age:.1f} s old)"
+                )
+            self._log.warning("take_out: ignoring the fridge front: it is behind the tool")
         wall, src = self._live_wall(), f"{self.fridge_frame} now"
         if wall is None:
             last = getattr(self._node, "last_fridge_plane", None)
