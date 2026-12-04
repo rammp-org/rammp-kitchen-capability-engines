@@ -24,13 +24,13 @@ m/s and goes on in the same goal. A dry run with drive_base only checks the base
     make action CAP=fridge ACTION=close PARAMS='{"execute": false}'
 
 `go_to_start` (rammp-kitchen-capability-engines#86's "Other action items"): internal setup for `open`, not its own
-orchestrator-registered action any more -- `open`'s own `execute()` runs it first, same move as before (the arm to
-the fridge start pose, the joints `start_joints_deg`, the web app's Fridge pose; cuRobo's collision-free joint-space
-plan from where the arm is, against the robot's own planner world -- the wheelchair's layers; on the level mount the
-chair stand-in too -- the fridge isn't in it: nothing has detected it yet; the driver runs it,
-go_to_joint_config; the gripper is untouched). A refusal or a stop there fails the `open` goal before the handle is
-ever touched, the same as when it was its own goal sent first. The UI's own "Go to Fridge" button
-(`go_to_start_ui`) still runs it on its own, unchanged, for repositioning the arm without opening the door.
+orchestrator-registered action, and not its own UI button either -- `open`'s own `execute()` runs it first, same move
+as before (the arm to the fridge start pose, the joints `start_joints_deg`, the web app's Fridge pose; cuRobo's
+collision-free joint-space plan from where the arm is, against the robot's own planner world -- the wheelchair's
+layers; on the level mount the chair stand-in too -- the fridge isn't in it: nothing has detected it yet; the driver
+runs it, go_to_joint_config; the gripper is untouched). A refusal or a stop there fails the `open` goal before the
+handle is ever touched, the same as when it was its own goal sent first. The UI no longer has a standalone "Go to
+Fridge" button for it (removed with the direct action, since it was the same internal setup step exposed on its own).
 """
 
 import contextlib
@@ -159,29 +159,25 @@ PARAMS = {
 # driven by the base (drive_base) within the goal.
 UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
 UI_ACTIONS = {
-    "go_to_start_ui": ("go_to_start", "Go to Fridge", {"execute": True, "speed": 0.7}),
-    "open_door_ui": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
-    "open_door_drive_ui": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
-    "close_door_ui": ("close", "Close Fridge Door", {"execute": True}),
-    "close_door_drive_ui": ("close", "Close Fridge Door (wheelchair drives)", {"execute": True, **UI_DRIVE}),
+    "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
+    "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
+    "close_door": ("close", "Close Fridge Door", {"execute": True}),
+    "close_door_drive": ("close", "Close Fridge Door (wheelchair drives)", {"execute": True, **UI_DRIVE}),
 }
-UI_TITLE = {"go_to_start": "Go to fridge", "open": "Open fridge", "close": "Close fridge"}
+UI_TITLE = {"open": "Open fridge", "close": "Close fridge"}
 UI_MOVING = {
-    "go_to_start": "Moving the arm to the fridge.",
     "open": "Opening the fridge door. The arm is moving.",
     "close": "Closing the fridge door. The arm is moving.",
 }
 UI_DONE = {
-    "go_to_start": "The arm is in front of the fridge.",
     "open": "Fridge door opened.",
     "close": "Fridge door closed.",
 }
 UI_NOT_MOVED = {
-    "go_to_start": "Mock: the move to the fridge planned. No arm motion.",
     "open": "Mock: fridge door opened. No arm motion.",
     "close": "Mock: fridge door closed. No arm motion.",
 }
-UI_WHAT = {"open": "open the fridge", "close": "close the fridge", "go_to_start": "move to the fridge"}
+UI_WHAT = {"open": "open the fridge", "close": "close the fridge"}
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (kind, message).
 # "refused" entries are real `raise Refused(message)`s this node's own open_door.py / door_common.open_door /
@@ -410,15 +406,14 @@ class Capability(CapabilityEngine):
     def availability(self, instance_id, world_state):
         """The UI is offered only its buttons (UI_ACTIONS); open / close stay callable directly too (their
         settings need choosing: from the UI, with none, they would only dry-run). go_to_start is no longer a
-        direct action (rammp-kitchen-capability-engines#86's "Other action items"): it only runs internally,
-        as open's own first step, or via its own UI button (go_to_start_ui).
+        direct action, nor its own UI button (rammp-kitchen-capability-engines#86's "Other action items"): it only
+        runs internally, as open's own first step.
 
         rammp-kitchen-capability-engines#86: a door button (open*/close*) is offered only while the gripper
         holds nothing, and open* only while the fridge (`instance_id`) is not already `opened`
-        (missing/unknown counts as not opened), close* only while it is. go_to_start* is never gated here --
-        it only repositions the arm. `world_state_checking_bypass` (rammp-orchestrator#15), true by default,
-        skips these checks -- a dev/debug convenience for iterating on world-state criteria one capability at
-        a time."""
+        (missing/unknown counts as not opened), close* only while it is. `world_state_checking_bypass`
+        (rammp-orchestrator#15), true by default, skips these checks -- a dev/debug convenience for iterating on
+        world-state criteria one capability at a time."""
         actions = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
         if world_state.get("world_state_checking_bypass", True):
             return actions
@@ -427,9 +422,7 @@ class Capability(CapabilityEngine):
         out = []
         for a in actions:
             op = UI_ACTIONS[a.action_id][0]
-            if op == "go_to_start":
-                why = ""
-            elif holding:
+            if holding:
                 why = f"the gripper holds {holding}: empty it before the next run"
             elif op == "open" and opened:
                 why = "the fridge door is already open"
@@ -763,6 +756,8 @@ class Capability(CapabilityEngine):
                     "stopped", f"the {action_id} stopped short -- the arm holds where it is", recoverable=True
                 )
             ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
+            if execute:
+                ctx.update_object(self.instance_id, opened=action_id == "open")
             return {"executed": False, "mock": True}
 
         ctx.checkpoint()

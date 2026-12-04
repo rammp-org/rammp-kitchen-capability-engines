@@ -4,6 +4,7 @@
     ros2 launch fridge fridge.launch.py                          # with the orchestrator
     ros2 launch fridge fridge.launch.py use_orchestrator:=false  # standalone
     ros2 launch fridge fridge.launch.py mock:=true               # no hardware
+    ros2 launch fridge fridge.launch.py mock:=true allow_execute:=true  # mock UI buttons run to completion
     ros2 launch fridge fridge.launch.py mock:=true mock_urdf:=/robot.urdf  # model for make_sim()
 """
 
@@ -16,7 +17,7 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
-    args = ("use_orchestrator", "true"), ("mock", "false")
+    args = ("use_orchestrator", "true"), ("mock", "false"), ("allow_execute", "false")
     return LaunchDescription(
         [DeclareLaunchArgument(name, default_value=default) for name, default in args]
         + [
