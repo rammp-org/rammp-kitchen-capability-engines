@@ -25,7 +25,8 @@ Everything the old node did to talk to the driver is now self.arm's:
            /list_controllers and discovery), and leaving the block, however it is left, sends a
            zero twist and closes it. /ee_state comes from self.arm.ee_state().
 
-The joystick, the TF buffer and the debug publishers are this action's own entities
+The joystick (rammp_peripheral_interfaces/XYTwist: x right, y forward), the TF buffer and the
+debug publishers are this action's own entities
 (create_action_subscription / create_action_tf_buffer / create_action_publisher): they exist
 from the start of execute() to its end, and the engine destroys them safely.
 
@@ -65,9 +66,9 @@ import numpy as np
 import rammp_arm
 from capability_engine import ArmError, EngineError, StateTimeout
 from geometry_msgs.msg import PoseStamped, TwistStamped
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rammp_peripheral_interfaces.msg import XYTwist
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Joy
 from tf2_ros import TransformException
 
 from . import geometry as geo
@@ -210,7 +211,7 @@ class PeerSession:
         self.goal_offset = (float(c["offset_x"]), float(c["offset_y"]))
         self.twist_frame = c["twist_frame"]
         self.max_speed = float(c["max_speed"])
-        self.standoff_speed = float(c["standoff_speed"])
+        self.standoff_speed = 0.0  # the stick has no standoff axis (XYTwist: x and y only)
         self.kp_lin = float(c["kp_lin"])
         self.kp_ang = float(c["kp_ang"])
         self.max_lin = float(c["max_lin"])
@@ -237,14 +238,11 @@ class PeerSession:
         self.unwind_limits = bool(c["unwind_limits"])
         self.unwind_extra_rad = float(c["unwind_extra_rad"])
         self.unwind_max_rad = float(c["unwind_max_rad"])
-        self.joy_topic = c["joy_topic"]
-        self.axis_u = int(c["axis_u"])
-        self.axis_v = int(c["axis_v"])
-        self.axis_standoff = int(c["axis_standoff"])
-        self.axis_signs = [float(v) for v in c["axis_signs"]]
+        self.joy_topic = c["joystick_topic"]
+        self.stick_signs = [float(v) for v in c["stick_signs"]]
         self.deadzone = float(c["deadzone"])
         self.expo = float(c["expo"])
-        self.joy_timeout_s = float(c["joy_timeout_s"])
+        self.joy_timeout_s = float(c["joystick_timeout_s"])
         self.fridge_tf_timeout_s = float(c["fridge_tf_timeout_s"])
         self.ee_state_timeout_s = float(c["ee_state_timeout_s"])
 
@@ -262,7 +260,6 @@ class PeerSession:
         self._frame_checked = False
         self._joy = None
         self._joy_rx = 0.0
-        self._bad_indices = set()
         self._faults = set()
         self._input_armed = False  # the stick has been seen at neutral since teleop began
         self._cmd = (0.0, 0.0, 0.0)  # stick (u, v, standoff), -1..1
@@ -283,7 +280,10 @@ class PeerSession:
 
         # --- this action's ROS entities (the engine destroys them when it ends) --------------
         self._tf = engine.create_action_tf_buffer()
-        engine.create_action_subscription(Joy, self.joy_topic, self._on_joy, 10)
+        # best effort, as the joystick sends it (a reliable subscription would get nothing)
+        engine.create_action_subscription(
+            XYTwist, self.joy_topic, self._on_joy, qos_profile_sensor_data
+        )
         pub = engine.create_action_publisher
         self._goal_pub = pub(PoseStamped, "~/goal_pose", LATCHED)
         self._twist_pub = pub(TwistStamped, "~/commanded_twist", 10)
@@ -677,26 +677,9 @@ class PeerSession:
 
     # ------------------------------------------------------------------ joystick
 
-    def _on_joy(self, msg: Joy) -> None:  # on the executor: must never block
+    def _on_joy(self, msg) -> None:  # on the executor: must never block
         self._joy = msg
         self._joy_rx = time.monotonic()
-
-    def _warn_index(self, kind: str, idx: int, n: int) -> None:
-        if (kind, idx) not in self._bad_indices:
-            self._bad_indices.add((kind, idx))
-            self._log.error(
-                f"joy {kind} index {idx} is out of range (the joystick reports {n}); treating "
-                f"it as released. Fix the axis_* indices"
-            )
-
-    def _axis(self, joy, idx: int) -> float:
-        if idx < 0:
-            return 0.0
-        if idx >= len(joy.axes):
-            self._warn_index("axis", idx, len(joy.axes))
-            return 0.0
-        v = float(joy.axes[idx])
-        return v if math.isfinite(v) else 0.0
 
     def _read_input(self, joy):
         """Whether `joy` is fresh. Also sets self._cmd (the stick; no buttons are read)."""
@@ -707,28 +690,27 @@ class PeerSession:
             self._fault(
                 "joy",
                 f"no {self.joy_topic} message for > {self.joy_timeout_s}s; holding position. Is "
-                f"joy_node running with autorepeat_rate > 0?",
+                f"the joystick up (ros2 topic hz {self.joy_topic})? joystick_timeout_s must "
+                f"exceed its resend period",
             )
             return False
         self._clear_fault("joy")
         self._cmd = self._read_stick(joy)
         return True
 
-    def _read_stick(self, joy):
-        """(u, v, standoff) in -1..1: deadzone, sign, then expo. u + = LEFT, v + = UP,
-        standoff + = closer."""
-
-        def axis(idx: int, sign: float) -> float:
-            if idx < 0:
-                return 0.0
-            a = geo.scalar_deadzone(self._axis(joy, idx), self.deadzone) * sign
-            return math.copysign(abs(a) ** self.expo, a) if a else 0.0
-
-        return (
-            axis(self.axis_u, self.axis_signs[0]),
-            axis(self.axis_v, self.axis_signs[1]),
-            axis(self.axis_standoff, self.axis_signs[2]),
-        )
+    def _read_stick(self, msg):
+        """(u, v, standoff) from the stick's x (+ = right) and y (+ = forward): u + = LEFT,
+        v + = UP, standoff 0 (no axis). Radial deadzone, then expo on the magnitude (the
+        direction kept), within the unit circle."""
+        x, y = float(msg.x), float(msg.y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return 0.0, 0.0, 0.0
+        x, y = geo.radial_deadzone(x, y, self.deadzone)
+        r = math.hypot(x, y)
+        if r == 0.0:
+            return 0.0, 0.0, 0.0
+        scale = min(r, 1.0) ** self.expo / r
+        return self.stick_signs[0] * x * scale, self.stick_signs[1] * y * scale, 0.0
 
     def _engaged(self, fresh: bool) -> bool:
         """Whether the stick moves the target this tick: deflected, and seen at neutral since

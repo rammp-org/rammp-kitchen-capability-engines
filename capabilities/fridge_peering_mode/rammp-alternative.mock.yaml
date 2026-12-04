@@ -23,7 +23,7 @@ publishes:
 subscribes:
   - /tf
   - /tf_static
-  - /joy
+  - /rammp/joystick/xy_twist
   - /perception/object_detections
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info

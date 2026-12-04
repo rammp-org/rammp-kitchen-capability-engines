@@ -19,7 +19,8 @@ the user's joystick:
    Found: it homes again on the wall, then joystick teleop slides the camera over the wall.
    Not found: a search teleop lets the user nudge the camera until the detector finds the wall,
    then it homes on it by itself.
-3. **Teleop.** Only the stick moves the camera; no joystick buttons are read. It runs until
+3. **Teleop.** Only the stick's `x` and `y` move the camera (right moves it right, forward moves it
+   up the wall); its twist and buttons are not read. It runs until
    `max_teleop_s` or a cancel.
 
 `take_out` takes the object a label names (SAM 3 on the wrist camera) out of the fridge and brings
@@ -59,7 +60,7 @@ at the e-stop whenever `allow_execute` is on.
 | Topic | Type | Required | Meaning |
 | ----- | ---- | -------- | ------- |
 | `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | yes | `fridge_frame` from the plane detector; the arm and camera frames |
-| `/joy` | `sensor_msgs/Joy` | for teleop | The joystick (`joy_topic`); needs `autorepeat_rate` > 1 / `joy_timeout_s` |
+| `/rammp/joystick/xy_twist` | `rammp_peripheral_interfaces/XYTwist` | for teleop | The joystick (`joystick_topic`, best effort): its `x` (right) and `y` (forward) only; resent faster than `joystick_timeout_s` |
 | `/perception/object_detections` | `rammp_perception_interfaces/ObjectDetections` | for the fridge front, scene homing | odom3d's tracked objects with 3D boxes (`front_detections_topic`); without odom3d, the segmenter's boxes and masks (`scene_detections_topic`) |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image` | for scene homing | Scene depth, ALIGNED TO COLOUR |
 | `/scene_camera/color/camera_info` | `sensor_msgs/CameraInfo` | for scene homing | Scene intrinsics |
@@ -257,12 +258,11 @@ The axes ee_twist setpoints are in (the driver: arm_mount).
 | ---- | ------- |
 | `twist_frame` | `"arm_mount"` |
 
-The servo: full stick slides the target at max_speed on the wall and standoff_speed toward it (m/s); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin (m/s) and max_ang (rad/s).
+The servo: full stick slides the target at max_speed (m/s) over the wall (the stick has no standoff axis); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin (m/s) and max_ang (rad/s).
 
 | Name | Default |
 | ---- | ------- |
 | `max_speed` | `0.08` |
-| `standoff_speed` | `0.05` |
 | `kp_lin` | `2.0` |
 | `kp_ang` | `2.0` |
 | `max_lin` | `0.12` |
@@ -300,23 +300,20 @@ Following the detector's re-estimates of the wall: "off" (the plane homing used)
 | `follow_max_step_deg` | `5.0` |
 | `follow_max_step_m` | `0.03` |
 
-The joystick (an Xbox-style pad on joy_node, xpad layout: check every index with ros2 topic echo /joy). Axes: u + = left, v + = up, standoff + = closer (-1 = off); deadzone, then sign, then expo. No buttons are read.
+The joystick: rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), its x (+ = right) and y (+ = forward) only -- twist and buttons are not read. The camera moves u (+ = left) = stick_signs[0] * x and v (+ = up) = stick_signs[1] * y: stick right moves it right, forward moves it up. The joystick applies its own deadzones; deadzone (radial) adds one, then expo shapes the stick's magnitude (1 = linear).
 
 | Name | Default |
 | ---- | ------- |
-| `joy_topic` | `"/joy"` |
-| `axis_u` | `0` |
-| `axis_v` | `1` |
-| `axis_standoff` | `-1` |
-| `axis_signs` | `[1.0, 1.0, 1.0]` |
-| `deadzone` | `0.1` |
+| `joystick_topic` | `"/rammp/joystick/xy_twist"` |
+| `stick_signs` | `[-1.0, 1.0]` |
+| `deadzone` | `0.0` |
 | `expo` | `2.0` |
 
-Older than this is not used (s): /joy holds the target (> 1 / joy_node's autorepeat_rate), the fridge TF is not followed (<= 0 disables; a static TF is exempt), /ee_state sends a zero twist.
+Older than this is not used (s): the joystick holds the target (> its resend period), the fridge TF is not followed (<= 0 disables; a static TF is exempt), /ee_state sends a zero twist.
 
 | Name | Default |
 | ---- | ------- |
-| `joy_timeout_s` | `0.25` |
+| `joystick_timeout_s` | `0.25` |
 | `fridge_tf_timeout_s` | `1.0` |
 | `ee_state_timeout_s` | `0.2` |
 

@@ -190,11 +190,10 @@ PARAMS = {
     "grip_max_width_m": 0.085,
     # the axes ee_twist setpoints are in (the driver: arm_mount)
     "twist_frame": "arm_mount",
-    # the servo: full stick slides the target at max_speed on the wall and standoff_speed toward it
-    # (m/s); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin (m/s) and
-    # max_ang (rad/s)
+    # the servo: full stick slides the target at max_speed (m/s) over the wall (the stick has no
+    # standoff axis); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin
+    # (m/s) and max_ang (rad/s)
     "max_speed": 0.08,
-    "standoff_speed": 0.05,
     "kp_lin": 2.0,
     "kp_ang": 2.0,
     "max_lin": 0.12,
@@ -226,19 +225,18 @@ PARAMS = {
     "follow_max_shift_m": 0.05,
     "follow_max_step_deg": 5.0,
     "follow_max_step_m": 0.03,
-    # the joystick (an Xbox-style pad on joy_node, xpad layout: check every index with ros2 topic
-    # echo /joy). Axes: u + = left, v + = up, standoff + = closer (-1 = off); deadzone, then sign,
-    # then expo. No buttons are read
-    "joy_topic": "/joy",
-    "axis_u": 0,
-    "axis_v": 1,
-    "axis_standoff": -1,
-    "axis_signs": [1.0, 1.0, 1.0],
-    "deadzone": 0.1,
+    # the joystick: rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), its x
+    # (+ = right) and y (+ = forward) only -- twist and buttons are not read. The camera moves
+    # u (+ = left) = stick_signs[0] * x and v (+ = up) = stick_signs[1] * y: stick right moves it
+    # right, forward moves it up. The joystick applies its own deadzones; deadzone (radial) adds
+    # one, then expo shapes the stick's magnitude (1 = linear)
+    "joystick_topic": "/rammp/joystick/xy_twist",
+    "stick_signs": [-1.0, 1.0],
+    "deadzone": 0.0,
     "expo": 2.0,
-    # older than this is not used (s): /joy holds the target (> 1 / joy_node's autorepeat_rate), the
+    # older than this is not used (s): the joystick holds the target (> its resend period), the
     # fridge TF is not followed (<= 0 disables; a static TF is exempt), /ee_state sends a zero twist
-    "joy_timeout_s": 0.25,
+    "joystick_timeout_s": 0.25,
     "fridge_tf_timeout_s": 1.0,
     "ee_state_timeout_s": 0.2,
 }
@@ -247,7 +245,7 @@ PARAMS = {
 def _problems(cfg) -> list[str]:
     """Everything wrong with the parameters; the node refuses to start on any."""
     out = []
-    for name in ("rate_hz", "joy_timeout_s", "ee_state_timeout_s", "fridge_tf_wait_s",
+    for name in ("rate_hz", "joystick_timeout_s", "ee_state_timeout_s", "fridge_tf_wait_s",
                  "static_tf_timeout_s", "max_lin", "max_ang", "max_lead_m", "expo",
                  "follow_stale_s", "standoff_distance", "search_range_m", "scene_wait_s",
                  "scene_standoff_m", "scene_window_frac", "unwind_max_rad", "take_agree_m",
@@ -255,7 +253,7 @@ def _problems(cfg) -> list[str]:
                  "grip_max_width_m", "fridge_depth_m", "front_tf_hz", "front_max_age_s"):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
-    for name in ("max_speed", "standoff_speed", "kp_lin", "kp_ang", "follow_settle_s",
+    for name in ("max_speed", "kp_lin", "kp_ang", "follow_settle_s",
                  "unwind_extra_rad"):
         if cfg[name] < 0.0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
@@ -265,8 +263,8 @@ def _problems(cfg) -> list[str]:
         out.append("deadzone must be in [0, 1)")
     if not 0.0 <= cfg["lead_slowdown_m"] < cfg["max_lead_m"]:
         out.append("need 0 <= lead_slowdown_m < max_lead_m")
-    if len(cfg["axis_signs"]) != 3:
-        out.append("axis_signs must be [u, v, standoff]")
+    if len(cfg["stick_signs"]) != 2 or any(abs(float(v)) != 1.0 for v in cfg["stick_signs"]):
+        out.append("stick_signs must be [+-1.0 for u from x, +-1.0 for v from y]")
     for name in ("u_limits", "v_limits", "standoff_limits"):
         lim = cfg[name]
         if not (len(lim) == 2 and lim[0] < lim[1]):

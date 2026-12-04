@@ -148,7 +148,6 @@ params:
   grip_max_width_m: 0.085
   twist_frame: "arm_mount"
   max_speed: 0.08
-  standoff_speed: 0.05
   kp_lin: 2.0
   kp_ang: 2.0
   max_lin: 0.12
@@ -170,14 +169,11 @@ params:
   follow_max_shift_m: 0.05
   follow_max_step_deg: 5.0
   follow_max_step_m: 0.03
-  joy_topic: "/joy"
-  axis_u: 0
-  axis_v: 1
-  axis_standoff: -1
-  axis_signs: [1.0, 1.0, 1.0]
-  deadzone: 0.1
+  joystick_topic: "/rammp/joystick/xy_twist"
+  stick_signs: [-1.0, 1.0]
+  deadzone: 0.0
   expo: 2.0
-  joy_timeout_s: 0.25
+  joystick_timeout_s: 0.25
   fridge_tf_timeout_s: 1.0
   ee_state_timeout_s: 0.2
 publishes:
@@ -192,7 +188,7 @@ publishes:
 subscribes:
   - /tf
   - /tf_static
-  - /joy
+  - /rammp/joystick/xy_twist
   - /perception/object_detections
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info

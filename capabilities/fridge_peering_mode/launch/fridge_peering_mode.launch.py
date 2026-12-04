@@ -9,8 +9,8 @@
     $L params_file:=$PWD/p.yaml        # any other parameters
 
 A params file's top-level key is the node name, fridge_peering_mode; it overrides the
-arguments above. It does not start joy_node: /joy comes from the robot's joystick node
-(see docs/interface.md).
+arguments above. The joystick is the robot's own (/rammp/joystick/xy_twist, see
+docs/interface.md).
 """
 
 from launch import LaunchDescription

@@ -57,6 +57,11 @@ class Joy:
 class CameraInfo: pass
 class Image: pass
 mod("sensor_msgs"); mod("sensor_msgs.msg", Joy=Joy, CameraInfo=CameraInfo, Image=Image)
+class XYTwist:
+    BUTTONS_NONE, BUTTONS_JOYSTICK = 0, 1
+    def __init__(self, x=0.0, y=0.0, twist=0.0, buttons=0):
+        self.x, self.y, self.twist, self.buttons = x, y, twist, buttons
+mod("rammp_peripheral_interfaces"); mod("rammp_peripheral_interfaces.msg", XYTwist=XYTwist)
 class ObjectDetections: pass
 mod("rammp_perception_interfaces"); mod("rammp_perception_interfaces.msg", ObjectDetections=ObjectDetections)
 class TransformException(Exception): pass
@@ -204,7 +209,7 @@ class Engine:
     def create_action_tf_buffer(self): return self.tf
     def create_action_subscription(self, t, topic, cb, q):
         self.subs = getattr(self, "subs", {}); self.subs[topic] = cb
-        if topic == "/joy": self.joy_cb = cb
+        if topic == "/rammp/joystick/xy_twist": self.joy_cb = cb
     def create_action_publisher(self, t, topic, q): return stubs._Obj(publish=lambda m: None)
 
 def fridge_T():
@@ -214,16 +219,18 @@ def fridge_T():
     return geo.make_transform(R, [1.3, 0.0, 0.5])
 
 def make(**over):
-    cfg = dict(PARAMS); cfg.update(fridge_tf_wait_s=0.4, follow_mode="off", axis_standoff=4,
+    cfg = dict(PARAMS); cfg.update(fridge_tf_wait_s=0.4, follow_mode="off",
                                    scene_homing=False, scene_wait_s=1.0); cfg.update(over)
     eng, ctx = Engine(), Ctx()
     s = PeerSession(eng, ctx, cfg, execute=True, speed=1.0)
     return eng, ctx, s
 
 def joy(eng, axes=(0, 0, 0, 0, 0), buttons=None):
-    b = [0] * 11
-    for i in (buttons or ()): b[i] = 1
-    if hasattr(eng, "joy_cb"): eng.joy_cb(Joy(list(axes), b))
+    """The stick as XYTwist. `axes` keeps the old (u, ...) order: u + = left = stick x -; the
+    joystick's y (forward) is axes[1] (v, up). Buttons: every press sets XYTwist's button bit."""
+    if hasattr(eng, "joy_cb"):
+        eng.joy_cb(XYTwist(x=-float(axes[0]), y=float(axes[1]), twist=0.7 if buttons else 0.0,
+                           buttons=1 if buttons else 0))
 
 W, H, MASK = 640, 400, 7
 BOX = [100.0, 50.0, 500.0, 350.0]
@@ -612,6 +619,20 @@ plan = box["out"]["plan"]; appr = eng.arm.carts[0][0]
 print(f"25 take_out corridor ({plan['corridor']}): approach {[np.round(p, 2).tolist() for p, _ in appr]}")
 assert "fridge front" in plan["corridor"]
 assert np.allclose([p for p, _ in appr], [[1.1, 0, 0.5], [1.1, 0, 0.4], [1.41, 0, 0.4], [1.53, 0, 0.4]], atol=0.005)
+
+# 26. XYTwist mapping: x right -> u = -x (the camera moves right), y forward -> v up; expo on the
+#     magnitude, direction kept; twist and buttons ignored; non-finite -> neutral
+eng, ctx, s = make()
+cases = [((1.0, 0.0), (-1.0, 0.0)), ((0.0, 1.0), (0.0, 1.0)), ((0.0, -0.5), (0.0, -0.25)),
+         ((0.6, 0.8), (-0.6, 0.8)), ((0.3, 0.4), (-0.15, 0.2))]
+for (x, y), (u, v) in cases:
+    got = s._read_stick(XYTwist(x=x, y=y, twist=1.0, buttons=1))
+    assert np.allclose(got, (u, v, 0.0)), ((x, y), got)
+assert s._read_stick(XYTwist(x=float("nan"), y=0.5)) == (0.0, 0.0, 0.0)
+s2 = make(deadzone=0.2)[2]
+assert s2._read_stick(XYTwist(x=0.1, y=0.1)) == (0.0, 0.0, 0.0)
+print("26 XYTwist: right -> u -1 (camera right), forward -> v +1 (up), |0.5| -> 0.25 (expo 2), "
+      "diagonal keeps direction, twist/buttons ignored, NaN -> neutral, radial deadzone: ok")
 
 # --- 6. search frame looking down 45 deg: standoff axis is level
 R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
