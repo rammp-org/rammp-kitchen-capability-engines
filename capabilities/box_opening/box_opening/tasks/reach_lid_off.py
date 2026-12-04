@@ -4829,16 +4829,25 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
                 at = (way.sighted[0], way.sighted[1], at[2])
             held_z = z if z is not None else held_z
             met_z = met if met is not None else met_z
-            if not check_open:
-                # the box taken for open (owner 2026-12-03): the arm is at the look pose, and the lid comes off
-                # from there as an open box's, the grip's own retry (take_lid_off's regrip) its only one
-                why = _MISSED if gripped else "no hold felt the button to grip from"
-                runner.note("check_open", on=False, press=press, why=why)
+            if not check_open and gripped:
+                # the box taken for open (owner 2026-12-03): a hold felt the button, its grip missed, and the lid
+                # comes off from the look pose as an open box's, the grip's own retry (take_lid_off's regrip) its
+                # only one
+                runner.note("check_open", on=False, press=press, why=_MISSED)
                 log.info(
                     "[press_demo] the box is taken for open (check_open off): %s, and the knob is not looked at "
-                    "nor pressed again — the grip from the look pose" % why
+                    "nor pressed again — the grip from the look pose" % _MISSED
                 )
                 break
+            if not check_open:
+                # ... but only after a touch that was felt (review of #95, 2026-12-04): where no hold felt the
+                # button the box may still be latched, and the knob is looked at once, as check_open's look does
+                # (no second press: this loop has one with check_open off)
+                runner.note("check_open", on=False, press=press, why="no hold felt the button: the knob looked at")
+                log.info(
+                    "[press_demo] check_open is off, but no hold felt the button: the knob is looked at once "
+                    "before the lid is taken off"
+                )
             knob = knob_look(node, ctx, runner, watcher, seen, yaw, lid_before, press)
             _note_frames(ctx, popped=bool(knob.popped) if knob.found else None)
             if knob.stop is not None:
@@ -6105,6 +6114,25 @@ def _carry_before_press(ctx, cfg, stroke, top_z, drop, tmap, table_z, seeds, pla
     return None, asked, "the lid's way off the box (%s)" % whole
 
 
+# The spot before the press is chosen only while the rest of the run still fits in its time (RunClock): the
+# press, the grip, the lift, the carry, the set-down and home. 2026-12-03 run 2 took 41 s from the box located
+# to the arm home with no press to fly; a press adds ~10 s. Review of #95 (2026-12-04): the search plans up to 8
+# carries, and a slow one ate the time the lid needs, the engine's stop coming with the lid in the hand
+AFTER_SPOT_S = 50.0
+
+
+def _spot_before_late(clock):
+    """Why no further spot is tried before the press (the run's clock leaves less than AFTER_SPOT_S and END_S for
+    the rest of the run), or None: also where the run's time is not handed it (a run nothing times)."""
+    left = clock.left_s()
+    if left is None or left >= AFTER_SPOT_S + END_S:
+        return None
+    return "%.0f s of the run's time are left, and the press, the lid off and home take %.0f" % (
+        max(left, 0.0),
+        AFTER_SPOT_S + END_S,
+    )
+
+
 def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
     """THE SPOT BEFORE THE PRESS (the comment above): ctx.lid_spot set and None returned, or why there is none
     (str: the run ends before the arm reaches out). `eyes` (node, watcher, scene_fix, the joints the scene
@@ -6115,6 +6143,7 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
 
     t0 = time.monotonic()
     ctx.lid_spot = None
+    clock = RunClock(runner)
     _node, watcher, scene_fix, scene_q = eyes
     table_z = _table_z(watcher, scene_fix, ctx.cpose)
     passed, refused, offered = SpotsPassed(), [], set()
@@ -6167,6 +6196,10 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
         for drop, tier, says in cands():
             if tries >= CARRY_TRIES:
                 break
+            late = _spot_before_late(clock)
+            if late is not None:  # (review of #95: up to 8 carries planned here, the clock never asked)
+                refused.append(late)
+                return end("; ".join(refused), tmap=tmap)
             if _spot_key(drop) in offered:
                 continue
             offered.add(_spot_key(drop))

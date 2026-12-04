@@ -6747,8 +6747,12 @@ def test_check_open_off_takes_the_box_for_open_after_the_press_and_on_looks_and_
     pop, and every look would read it down. Off: one press, and where the grip straight from its hold closes on
     air, or no hold felt the button to grip from, the arm is back at the look pose and the grip from there takes
     the lid off — no look from over the lid (HOVER_CHECK on, as on the robot), none from the look pose, no press
-    once more. On: the run as flown to 2026-12-03, the look reading the knob down and the press once more."""
-    aims = [(BUTTON, 0.4), (BUTTON, 2.0), (BUTTON, 1.5), (UP, 8.0)]
+    once more. On: the run as flown to 2026-12-03, the look reading the knob down and the press once more.
+    Off with no hold felt (review of #95, 2026-12-04): the box may still be latched, so the knob is looked at once
+    from the look pose (here it reads up), and the lid comes off, no press once more."""
+    aims = (
+        [(BUTTON, 0.4), (BUTTON, 2.0), (BUTTON, 1.5), (UP, 8.0)] if felt or check_open else [(BUTTON, 0.4), (UP, 8.0)]
+    )
 
     def not_felt(*_a):  # 2026-12-03 20:48:13: NOTHING PRESSED (4 N), the push refused, nothing held
         return dp.DepthPress(free=True, contact=True, felt=False, judged=False, press_n=4.0)
@@ -6774,13 +6778,31 @@ def test_check_open_off_takes_the_box_for_open_after_the_press_and_on_looks_and_
         assert rec.events == ["reach:look", "aim:reach-aim", *press, *missed, *looks, *press, *BACK, looks[0], *lid_off]
         assert not [r for r in rows if r["leg"] == "check_open"]
         return
-    assert rec.events == ["reach:look", "aim:reach-aim", *press, *(missed if felt else BACK), *lid_off]
-    assert not [r for r in rows if r["leg"] in ("hover", "reach_knob")]  # no look after the press, from anywhere
     (note,) = (r for r in rows if r["leg"] == "check_open")
-    assert note["on"] is False and note["why"] == (rlo._MISSED if felt else "no hold felt the button to grip from")
     results = [(r["attempt"], r["ok"]) for r in rows if r["leg"] == "reach_grip_result"]
-    assert results == ([(0, False), (1, True)] if felt else [(1, True)])
-    assert "the box is taken for open (check_open off)" in out and "pressing once more" not in out
+    assert note["on"] is False and "pressing once more" not in out
+    if not felt:
+        assert rec.events == ["reach:look", "aim:reach-aim", *press, *BACK, "aim:reach-after", *lid_off]
+        assert note["why"] == "no hold felt the button: the knob looked at" and results == [(1, True)]
+        assert "no hold felt the button: the knob is looked at once" in out
+        return
+    assert rec.events == ["reach:look", "aim:reach-aim", *press, *missed, *lid_off]
+    assert not [r for r in rows if r["leg"] in ("hover", "reach_knob")]  # no look after the press, from anywhere
+    assert note["why"] == rlo._MISSED and results == [(0, False), (1, True)]
+    assert "the box is taken for open (check_open off)" in out
+
+
+def test_the_spot_before_the_press_is_tried_only_while_the_rest_of_the_run_fits_its_time():
+    """Review of #95 (2026-12-04): the spot search before the press plans up to 8 carries and never asked the
+    run's clock. A further spot is tried only with AFTER_SPOT_S and END_S left; a run nothing times tries on."""
+    clock = SimpleNamespace(left_s=lambda: None)
+    assert rlo._spot_before_late(clock) is None
+    clock.left_s = lambda: rlo.AFTER_SPOT_S + rlo.END_S + 1.0
+    assert rlo._spot_before_late(clock) is None
+    clock.left_s = lambda: 40.0
+    assert (
+        rlo._spot_before_late(clock) == "40 s of the run's time are left, and the press, the lid off and home take 53"
+    )
 
 
 RIM = 0.147  # the knuckle closed on the box's rim: below the grip band, on something else
