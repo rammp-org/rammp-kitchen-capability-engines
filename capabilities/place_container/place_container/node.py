@@ -9,7 +9,10 @@ Actions:
            edge, what is on it); the user taps one and presses Place here (or Use marked spot), and it is
            placed for real there and ends back at the start (capability_ui.RunUI: Stop on every panel).
            Every action shows its phases and any error on the UI panel and is recorded (a rosbag + run.json,
-           bag.py).
+           bag.py). rammp-kitchen-capability-engines#86: place_here is offered only while the gripper
+           holds a food container, not a drink or nothing (`gripper.holding`'s object, by its
+           `perception_class`), behind `world_state_checking_bypass` (rammp-orchestrator#15, true by
+           default). A successful run writes the gripper back to empty (`gripper.holding` None).
   mark     the closed fingertips touching the target -> saved as the spot (its z = the table). No motion.
   place    the container, gripped by its lip, to the spot ({x, y, table_z}, or the marked one):
              1. adjust: square the hand in place to the nearest hold (level, pointing `pitch_deg` down);
@@ -52,10 +55,15 @@ from capability_engine import Action, ArmError, Cancelled, CapabilityEngine, Eng
 from capability_engine.arm import HOLD_LEVEL, HOLD_NONE, SUCCESSFUL, JointTarget, PoseTarget
 from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 from scipy.spatial.transform import Rotation
 
 from . import level_path, lower, plan, spots, ui
 from .scene import SceneCamera
+
+# food_container classes (the segmenter's class names, with and without the space): grab_container's and
+# microwave_place's own constant, repeated here since place_here is only useful for a held food container.
+CONTAINER_CLASSES = ["food_container", "food container"]
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
 # 2026-11-07 17:56 UTC). Everything here is in arm_mount, which moved with the arm: the arm's own
@@ -455,6 +463,7 @@ class Capability(CapabilityEngine):
                     run_ui.error(ui.bug_message("place_here"))
                 raise
         run_ui.done(ui.PLACED, mock=self.mock)
+        ctx.write_world_state(gripper={"holding": None})
         return result
 
     def _place_here_run(self, pctx, choice):
@@ -735,8 +744,24 @@ class Capability(CapabilityEngine):
     def availability(self, instance_id, world_state):
         """The UI is offered only place_here (one tap, no params). place / mark / retreat / reset stay
         callable directly: from the UI, with no params, they would only dry-run (microwave's UI actions
-        do the same, feature/14-microwave-close)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
+        do the same, feature/14-microwave-close).
+
+        rammp-kitchen-capability-engines#86: place_here is only offered while the gripper holds a food
+        container, not a drink or nothing (`gripper.holding`'s own object looked up for its
+        `perception_class`) -- there is nothing useful to place down otherwise. `world_state_checking_bypass`
+        (rammp-orchestrator#15), true by default, skips the check."""
+        actions = [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
+        if world_state.get("world_state_checking_bypass", True):
+            return actions
+        holding = (world_state.get("gripper") or {}).get("holding")
+        held_class = ((world_state.get("objects") or {}).get(holding) or {}).get("perception_class")
+        if not holding:
+            why = "the gripper holds nothing to place"
+        elif held_class not in CONTAINER_CLASSES:
+            why = "the gripper holds a drink, not a food container: place_container only places a food container"
+        else:
+            why = ""
+        return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in actions]
 
     # -- actions -------------------------------------------------------------------------------
 
