@@ -234,10 +234,10 @@ def test_availability_offers_only_the_five_ui_actions_and_press_button_stays_an_
     assert "press_button" in [a.action_id for a in Capability.actions]
 
 
-def test_availability_is_gated_by_gripper_and_has_food_once_world_state_checking_bypass_is_off():
-    """rammp-kitchen-capability-engines#86: only while the gripper holds nothing and the microwave
-    is known to hold food. world_state_checking_bypass defaults true (rammp-orchestrator#15), so
-    this gating only bites once a caller opts out of the default."""
+def test_availability_is_gated_by_gripper_opened_and_has_food_once_world_state_checking_bypass_is_off():
+    """rammp-kitchen-capability-engines#86: only while the gripper holds nothing, the microwave door is not
+    open, and the microwave is known to hold food. world_state_checking_bypass defaults true
+    (rammp-orchestrator#15), so this gating only bites once a caller opts out of the default."""
     node, _ = make()
 
     def offered(world):
@@ -247,15 +247,17 @@ def test_availability_is_gated_by_gripper_and_has_food_once_world_state_checking
     assert all(offered({"objects": {"microwave_1": {"has_food": True}}}))
     held = offered({"gripper": {"holding": "spoon_2"}, "objects": {"microwave_1": {"has_food": True}}})
     assert not any(held)
+    door_open = offered({"objects": {"microwave_1": {"has_food": True, "opened": True}}})
+    assert not any(door_open)
     empty = offered({"objects": {"microwave_1": {"has_food": False}}})
     assert not any(empty)
     unknown = offered({})  # no has_food field yet: not known to hold food, so not offered
     assert not any(unknown)
 
 
-def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_has_food():
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_opened_and_has_food():
     node, _ = make()
-    world = {"gripper": {"holding": "spoon_2"}, "objects": {"microwave_1": {"has_food": False}}}
+    world = {"gripper": {"holding": "spoon_2"}, "objects": {"microwave_1": {"has_food": False, "opened": True}}}
     assert all(a.available for a in node.availability("microwave_1", world))
 
 

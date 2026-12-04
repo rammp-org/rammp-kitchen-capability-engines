@@ -172,17 +172,23 @@ class Capability(CapabilityEngine):
         (from the UI, with no params, it would press start_30s once with no way to pick).
 
         rammp-kitchen-capability-engines#86: a button press is only offered while the gripper holds
-        nothing, and the microwave (`instance_id`) is known to hold food (`objects[instance_id]
-        .has_food`) -- pressing an empty microwave's buttons is not useful. `world_state_checking_bypass`
-        (rammp-orchestrator#15), true by default, skips both checks -- a dev/debug convenience for
-        iterating on world-state criteria one capability at a time."""
+        nothing, the microwave door is not open (`objects[instance_id].opened`, written by the microwave
+        capability's own open/close -- unknown/never-touched counts as closed, matching that capability's
+        own "starts shut" convention), and the microwave (`instance_id`) is known to hold food
+        (`objects[instance_id].has_food`) -- pressing an empty microwave's buttons, or one whose door is
+        open, is not useful. `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips
+        all three checks -- a dev/debug convenience for iterating on world-state criteria one capability at
+        a time."""
         actions = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
         if world_state.get("world_state_checking_bypass", True):
             return actions
         holding = (world_state.get("gripper") or {}).get("holding")
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
         has_food = ((world_state.get("objects") or {}).get(instance_id) or {}).get("has_food")
         if holding:
             why = f"the gripper holds {holding}: empty it before pressing a button"
+        elif opened:
+            why = "the microwave door is open: close it before pressing a button"
         elif not has_food:
             why = "the microwave holds no food to heat"
         else:
