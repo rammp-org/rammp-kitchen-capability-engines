@@ -6792,6 +6792,23 @@ def test_check_open_off_takes_the_box_for_open_after_the_press_and_on_looks_and_
     assert "the box is taken for open (check_open off)" in out
 
 
+def test_check_open_off_after_an_unfelt_press_a_flush_knob_stops_and_goes_home(ctx, monkeypatch, tmp_path, capsys):
+    """Review of #95 (2026-12-04): with check_open off the loop has one press, and the last press was asked as
+    PRESSES (2): an unfelt press whose look then read the knob flush said "pressing once more", left the loop,
+    and took the lid off a latched box. The last press is the loop's own: it stops, home, nothing gripped."""
+    aims = [(BUTTON, 0.4), (BUTTON, 1.0), (BUTTON, 1.0)]
+
+    def not_felt(*_a):
+        return dp.DepthPress(free=True, contact=True, felt=False, judged=False, press_n=4.0)
+
+    code, rec, _chain, _rows = _full_flow(
+        ctx, monkeypatch, tmp_path, aims, from_press=True, before_hold=not_felt, check_open=False
+    )
+    out = capsys.readouterr().out
+    assert code == 1 and rec.events[-1] == "home" and ctx.client.gripper_sent == []
+    assert "pressing once more" not in out and "STOP: pressed 1 time and the knob is not up" in out
+
+
 def test_the_spot_before_the_press_is_tried_only_while_the_rest_of_the_run_fits_its_time():
     """Review of #95 (2026-12-04): the spot search before the press plans up to 8 carries and never asked the
     run's clock. A further spot is tried only with AFTER_SPOT_S and END_S left; a run nothing times tries on."""

@@ -4798,7 +4798,10 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
         if GRIP_FROM_PRESS:
             video = ctx.lid_video.start() if getattr(ctx, "lid_video", None) is not None else None
         knob = None  # the look after the last press (knob_look); none with check_open off
-        for press in range(1, (PRESSES if check_open else 1) + 1):
+        # check_open off: one press (review of #95, 2026-12-04: the last press is this bound's, not PRESSES, or a
+        # knob read flush after an unfelt press fell through to the lid off a latched box)
+        presses = PRESSES if check_open else 1
+        for press in range(1, presses + 1):
             if press > 1:
                 code = _fingers_shut(ctx, cfg, runner)
                 if code is not None:
@@ -4881,15 +4884,19 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
                     "which would shut an open box — taking the lid off as an open box's" % knob.up_mm
                 )
                 break
-            if press == PRESSES:
+            if press == presses:
                 return end(
                     _stop_home(
                         ctx,
                         cfg,
                         runner,
-                        "pressed %d times and the knob is not up (%s) — the lid is "
+                        "pressed %d time%s and the knob is not up (%s) — the lid is "
                         "not taken off"
-                        % (PRESSES, "%.1f mm above the lid" % knob.up_mm if knob.up_mm is not None else "not judged"),
+                        % (
+                            presses,
+                            "" if presses == 1 else "s",
+                            "%.1f mm above the lid" % knob.up_mm if knob.up_mm is not None else "not judged",
+                        ),
                     )
                 )
             log.info(
