@@ -59,9 +59,14 @@ class Action:
         self.action_id, self.label = action_id, label
 
 
+class ActionAvailability:
+    def __init__(self, action_id, available, reason=""):
+        self.action_id, self.available, self.reason = action_id, available, reason
+
+
 class Base:
     def availability(self, instance_id, world_state):
-        return list(self.actions)
+        return [ActionAvailability(action_id=a.action_id, available=True) for a in self.actions]
 
 
 def load():
@@ -84,6 +89,7 @@ def load():
     body.append(cls)
     scope = {
         "Action": Action,
+        "ActionAvailability": ActionAvailability,
         "Base": Base,
         "Abort": Abort,
         "MotionFailed": MotionFailed,
@@ -226,6 +232,31 @@ def test_availability_offers_only_the_five_ui_actions_and_press_button_stays_an_
     node, _ = make()
     assert [a.action_id for a in node.availability("microwave_1", {})] == list(UI_ACTIONS)
     assert "press_button" in [a.action_id for a in Capability.actions]
+
+
+def test_availability_is_gated_by_gripper_and_has_food_once_world_state_checking_bypass_is_off():
+    """rammp-kitchen-capability-engines#86: only while the gripper holds nothing and the microwave
+    is known to hold food. world_state_checking_bypass defaults true (rammp-orchestrator#15), so
+    this gating only bites once a caller opts out of the default."""
+    node, _ = make()
+
+    def offered(world):
+        world = dict(world, world_state_checking_bypass=False)
+        return [a.available for a in node.availability("microwave_1", world)]
+
+    assert all(offered({"objects": {"microwave_1": {"has_food": True}}}))
+    held = offered({"gripper": {"holding": "spoon_2"}, "objects": {"microwave_1": {"has_food": True}}})
+    assert not any(held)
+    empty = offered({"objects": {"microwave_1": {"has_food": False}}})
+    assert not any(empty)
+    unknown = offered({})  # no has_food field yet: not known to hold food, so not offered
+    assert not any(unknown)
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_has_food():
+    node, _ = make()
+    world = {"gripper": {"holding": "spoon_2"}, "objects": {"microwave_1": {"has_food": False}}}
+    assert all(a.available for a in node.availability("microwave_1", world))
 
 
 def test_the_count_asked_becomes_the_presses_param():
