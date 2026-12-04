@@ -1,0 +1,515 @@
+# ruff: noqa
+"""Offline check of fridge_peering_mode's search mode: no ROS, no arm.
+
+Stubs rclpy, the msgs and capability_engine, fakes a kinematic arm (it integrates the commanded
+twist) and a TF tree whose fridge_frame appears on cue. Scratch check, not a repo test (it prints).
+
+    uv run --no-project --with numpy python3 capabilities/fridge_peering_mode/tools/offline_check.py capabilities/fridge_peering_mode
+"""
+import sys, time, types
+import numpy as np
+
+def mod(name, **kw):
+    m = types.ModuleType(name); m.__dict__.update(kw); sys.modules[name] = m; return m
+
+class ArmError(Exception): pass
+class StateTimeout(ArmError): pass
+class Refused(ArmError): pass
+class EStopped(Refused): pass
+class ControlTaken(ArmError): pass
+class StreamClosed(ArmError): pass
+class Cancelled(Exception): pass
+class EngineError(Exception):
+    def __init__(self, code, msg="", recoverable=False):
+        super().__init__(msg or code); self.error_code = code
+mod("capability_engine", ArmError=ArmError, EngineError=EngineError, StateTimeout=StateTimeout,
+    Action=lambda *a, **k: None, CapabilityEngine=object, ControlTaken=ControlTaken, EStopped=EStopped,
+    StreamClosed=StreamClosed, run=None)
+mod("capability_engine.driver_state", Refused=Refused)
+_KNOTS = {"refuse": None}
+def _cartesian_knots(sim, ee_start, q_start, traj, log=None):
+    if _KNOTS["refuse"]:
+        log(_KNOTS["refuse"]); return None, None
+    return [np.asarray(q_start)] * len(traj), [0.1] * len(traj)
+mod("rammp_arm", FRAME="arm_mount", TOOL_Z=0.12, GO_TO_SPEED_SCALE=0.3, CART_SPEED=0.16,
+    JOINTS=[f"arm_joint_{i}" for i in range(1, 8)], cartesian_knots=_cartesian_knots)
+_sim = mod("capability_engine.sim", J4_GUARD_DEG=144.0, J6_GUARD_DEG=115.0, make_sim=lambda: None)
+sys.modules["capability_engine"].sim = _sim
+
+class _Obj:
+    def __init__(self, **kw): self.__dict__.update(kw)
+def _v3(): return _Obj(x=0.0, y=0.0, z=0.0)
+class PoseStamped:
+    def __init__(self):
+        self.header = _Obj(frame_id="", stamp=None)
+        self.pose = _Obj(position=_v3(), orientation=_Obj(x=0., y=0., z=0., w=1.))
+class TwistStamped:
+    def __init__(self):
+        self.header = _Obj(frame_id="", stamp=None); self.twist = _Obj(linear=_v3(), angular=_v3())
+mod("geometry_msgs"); mod("geometry_msgs.msg", PoseStamped=PoseStamped, TwistStamped=TwistStamped)
+class Joy:
+    def __init__(self, axes, buttons): self.axes, self.buttons = axes, buttons
+class CameraInfo: pass
+class Image: pass
+mod("sensor_msgs"); mod("sensor_msgs.msg", Joy=Joy, CameraInfo=CameraInfo, Image=Image)
+class ObjectDetections: pass
+mod("rammp_perception_interfaces"); mod("rammp_perception_interfaces.msg", ObjectDetections=ObjectDetections)
+class TransformException(Exception): pass
+mod("tf2_ros", TransformException=TransformException)
+class Time:
+    def __init__(self, ns=0): self.nanoseconds = ns
+    @staticmethod
+    def from_msg(m): return Time(m)
+    def to_msg(self): return self.nanoseconds
+mod("rclpy"); mod("rclpy.time", Time=Time)
+mod("rclpy.qos", DurabilityPolicy=_Obj(TRANSIENT_LOCAL=1), ReliabilityPolicy=_Obj(RELIABLE=1),
+    QoSProfile=lambda **kw: kw, qos_profile_sensor_data=None)
+
+import math, threading
+from pathlib import Path
+# the capability directory (the one holding the fridge_peering_mode package)
+CAP = Path(sys.argv[1] if len(sys.argv) > 1 else "capabilities/fridge_peering_mode").resolve()
+sys.path.insert(0, str(CAP))
+stubs = sys.modules[__name__]
+from fridge_peering_mode import geometry as geo
+from fridge_peering_mode.node import PARAMS
+from fridge_peering_mode.streaming import PeerSession, search_frame
+from fridge_peering_mode import streaming
+
+def now_ns(): return time.monotonic_ns()
+
+class Log:
+    def __init__(self): self.lines = []
+    def _l(self, lvl, m, **kw): self.lines.append((lvl, m))
+    def info(self, m, **kw): self._l("I", m)
+    def warning(self, m, **kw): self._l("W", m)
+    def error(self, m, **kw): self._l("E", m)
+
+class Clock:
+    def now(self): return Time(now_ns())
+
+class EE:
+    def __init__(self, p, q, lin, ang): self.position, self.orientation = p, q; self.linear, self.angular = lin, ang; self.age_s = 0.0; self.frame_id = "arm_mount"
+
+class Arm:
+    """Kinematic flange: integrates the commanded twist."""
+    def __init__(self):
+        # flange 0.5 m up, camera (tool z) looking along world +x
+        R = np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]]).astype(float)  # z->+x
+        self.T = geo.make_transform(R, [0.3, 0.0, 0.5]); self.v = np.zeros(3); self.w = np.zeros(3)
+        self.t = time.monotonic(); self.last_error = ""; self.gotos = []
+        self.q = np.zeros(7); self.trajs = []; self.plans = []
+    def _integrate(self):
+        t = time.monotonic(); dt = t - self.t; self.t = t
+        self.T[:3, 3] += self.v * dt
+        if np.linalg.norm(self.w) > 0:
+            self.T[:3, :3] = geo.axis_angle_matrix(self.w, np.linalg.norm(self.w) * dt) @ self.T[:3, :3]
+    def ee_state(self):
+        self._integrate()
+        return EE(self.T[:3, 3].copy(), geo.matrix_to_quat(self.T[:3, :3]), self.v.copy(), self.w.copy())
+    def _margin_msg(self, q):
+        if abs(q[3]) > 2.57 - 0.1:
+            return (f"  RammpArm: {{}} ended PLANNING_FAILED START_IN_LIMIT_MARGIN: start: arm_joint_4 "
+                    f"is {2.57 - abs(q[3]):.3f} rad from its position limit [-2.570, 2.570], inside "
+                    f"joint_limit_margin_rad 0.100 \u2014 jog it away from the limit first")
+        return ""
+    def raw_joints(self): return self.q.copy()
+    def tool(self):
+        return self.T @ geo.make_transform(np.eye(3), [0, 0, 0.12])
+    def get_state(self):
+        T = self.tool(); return {"ee_pos": np.r_[T[:3, 3], geo.matrix_to_quat(T[:3, :3])]}
+    def move_cartesian(self, traj, impedance=None, speed_scale=1.0):
+        self.carts = getattr(self, "carts", []); self.carts.append((traj, speed_scale))
+        pos, quat = traj[-1]
+        self.T = geo.transform_from_pq(pos, quat) @ geo.make_transform(np.eye(3), [0, 0, -0.12])
+        return True
+    grip = 0.0
+    object_at = None    # where the object really is (the grasp closes on it only there)
+    def gripper(self, position, timeout_s=4.0, force=None, speed=None):
+        if position < 0.5:
+            self.grip = 0.0
+        else:
+            near = self.object_at is not None and np.linalg.norm(self.tool()[:3, 3] - self.object_at) < 0.05
+            self.grip = 0.55 if near else 1.0
+        return True
+    def gripper_state(self): return stubs._Obj(position=self.grip)
+    def execute_joint_trajectory(self, names, points, **kw):
+        assert list(names) == [f"arm_joint_{i}" for i in range(1, 8)]
+        self.trajs.append(points); self.q = np.array(points[-1][1])
+        return stubs._Obj(error_code=0, error_string="")
+    def plan_to_pose(self, pos, quat, start):
+        self.plans.append(np.array(start)); msg = self._margin_msg(start).format("plan")
+        return stubs._Obj(success=not msg, message=msg, planning_time=0.1)
+    def go_to_ee_pose(self, pos, quat, label, scale):
+        msg = self._margin_msg(self.q)
+        if msg:
+            self.last_error = msg.format(label); return False
+        self.gotos.append((np.array(pos), scale))
+        T_SG = geo.transform_from_pq(pos, quat)
+        self.T = T_SG @ geo.make_transform(np.eye(3), [0, 0, -0.12]); return True
+    class _S:
+        def __init__(s, arm): s.arm = arm
+        def __enter__(s): return s
+        def __exit__(s, *a): s.arm._integrate(); s.arm.v[:] = 0; s.arm.w[:] = 0
+        def send(s, tw): s.arm._integrate(); s.arm.v = np.array(tw[:3]); s.arm.w = np.array(tw[3:])
+    def stream(self, c, timeout_s): return Arm._S(self)
+
+class TF:
+    """arm_mount root; tool frame rigid at flange +0.12 z; fridge_frame once `fridge` is set."""
+    def __init__(self): self.fridge = None; self.arm = None
+    def lookup_transform(self, target, source, t):
+        def tf(T, stamp=0):
+            q = geo.matrix_to_quat(T[:3, :3]); p = T[:3, 3]
+            o = stubs._Obj
+            return o(header=o(stamp=stamp), transform=o(translation=o(x=p[0], y=p[1], z=p[2]),
+                     rotation=o(x=q[0], y=q[1], z=q[2], w=q[3])))
+        if (target, source) == ("arm_end_effector_link", "arm_tool_frame"):
+            return tf(geo.make_transform(np.eye(3), [0, 0, 0.12]))
+        if (target, source) == ("arm_mount", "wrist_camera_color_optical_frame") and self.arm:
+            return tf(self.arm.tool(), now_ns())
+        if (target, source) == ("arm_mount", "scene_camera_color_optical_frame"):
+            R = np.column_stack([[0, -1, 0], [0, 0, -1], [1, 0, 0]]).astype(float)
+            return tf(geo.make_transform(R, [0.0, 0.0, 0.8]))
+        if (target, source) == ("arm_mount", "fridge_frame"):
+            if self.fridge is None: raise TransformException("no fridge_frame")
+            return tf(self.fridge, now_ns())
+        raise TransformException(f"{target}->{source}")
+
+class Ctx:
+    def __init__(self): self.progresses = []; self.cancel = False
+    def progress(self, phase, pct, msg="", pausable=True): self.progresses.append((phase, msg))
+    def checkpoint(self):
+        if self.cancel: raise stubs.Cancelled()
+
+class Engine:
+    def __init__(self): self.arm = Arm(); self._log = Log(); self.tf = TF(); self.tf.arm = self.arm
+    def get_logger(self): return self._log
+    def get_clock(self): return Clock()
+    def create_action_tf_buffer(self): return self.tf
+    def create_action_subscription(self, t, topic, cb, q):
+        self.subs = getattr(self, "subs", {}); self.subs[topic] = cb
+        if topic == "/joy": self.joy_cb = cb
+    def create_action_publisher(self, t, topic, q): return stubs._Obj(publish=lambda m: None)
+
+def fridge_T():
+    # back wall 1.0 m ahead along +x, +z into it; detector axes: y = down
+    from fridge_peering_mode.plane_follow import detector_rotation
+    R = detector_rotation([1, 0, 0], [0, 0, 1])
+    return geo.make_transform(R, [1.3, 0.0, 0.5])
+
+def make(**over):
+    cfg = dict(PARAMS); cfg.update(fridge_tf_wait_s=0.4, follow_mode="off", axis_standoff=4,
+                                   scene_homing=False, scene_wait_s=1.0); cfg.update(over)
+    eng, ctx = Engine(), Ctx()
+    s = PeerSession(eng, ctx, cfg, execute=True, speed=1.0)
+    return eng, ctx, s
+
+def joy(eng, axes=(0, 0, 0, 0, 0), buttons=None):
+    b = [0] * 11
+    for i in (buttons or ()): b[i] = 1
+    if hasattr(eng, "joy_cb"): eng.joy_cb(Joy(list(axes), b))
+
+W, H, MASK = 640, 400, 7
+BOX = [100.0, 50.0, 500.0, 350.0]
+def _scene_images():
+    depth = np.full((H, W), 1500, dtype="<u2")           # the fridge's inside, 1.5 m away
+    labels = np.zeros((H, W), dtype="<u2")
+    labels[50:350, 100:500] = MASK
+    depth[150:250, 360:400] = 600; labels[150:250, 360:400] = 0   # the arm in front, not fridge
+    return depth, labels
+_DEPTH, _LABELS = _scene_images()
+def _img(a, enc):
+    o = stubs._Obj
+    return o(header=None, height=a.shape[0], width=a.shape[1], step=a.shape[1] * 2,
+             encoding=enc, is_bigendian=0, data=a.tobytes())
+def scene(eng):
+    o = stubs._Obj
+    t = now_ns(); st = o(sec=t // 10**9, nanosec=t % 10**9)
+    eng.subs["/scene_camera/color/camera_info"](o(width=W, height=H,
+        k=[400.0, 0, 320.0, 0, 400.0, 200.0, 0, 0, 1]))
+    d = _img(_DEPTH, "16UC1"); d.header = o(stamp=st, frame_id="scene_camera_color_optical_frame")
+    eng.subs["/scene_camera/depth/image_rect_raw"](d)
+    li = _img(_LABELS, "mono16")
+    fr = o(perception_class="fridge", state=0, score=0.9, box=BOX, mask_id=MASK)
+    tb = o(perception_class="table", state=0, score=0.3, box=[386, 203, 639, 250], mask_id=9)
+    eng.subs["/perception/object_detections"](o(
+        header=o(stamp=st, frame_id="scene_camera_color_optical_frame"), objects=[fr, tb],
+        label_image=li))
+WW, WH = 640, 480
+def _wrist_images(half_w=20, cols=(300, 341), depth_mm=480):
+    depth = np.full((WH, WW), 1000, dtype="<u2")                 # the back of the shelf, 1 m
+    labels = np.zeros((WH, WW), dtype="<u2")
+    # this fake camera is the tool frame: image rows run across (world y), columns down (world -z)
+    labels[240 - half_w:241 + half_w, cols[0]:cols[1]] = 3; depth[labels == 3] = depth_mm
+    return depth, labels
+def wrist(eng):
+    o = stubs._Obj
+    t = now_ns(); st = o(sec=t // 10**9, nanosec=t % 10**9)
+    eng.subs["/wrist_camera/color/camera_info"](o(width=WW, height=WH,
+        k=[500.0, 0, 320.0, 0, 500.0, 240.0, 0, 0, 1]))
+    d = _img(eng.wrist_depth, "16UC1"); d.header = o(stamp=st, frame_id="wrist_camera_color_optical_frame")
+    eng.subs["/wrist_camera/aligned_depth_to_color/image_raw"](d)
+class FakeSam3:
+    srv_name = "/perception/sam3/detect"
+    def __init__(self, eng): self.eng = eng; self.calls = 0
+    def wait_for_service(self, timeout_sec): return True
+    class srv_type:
+        Request = staticmethod(lambda **kw: stubs._Obj(**kw))
+    def call_async(self, req):
+        self.calls += 1; o = stubs._Obj; t = now_ns()
+        st = o(sec=t // 10**9, nanosec=t % 10**9)
+        li = _img(self.eng.wrist_labels, "mono16")
+        dets = o(header=o(stamp=st, frame_id="wrist_camera_color_optical_frame"),
+                 objects=[o(mask_id=3, score=0.8, perception_class=req.prompts[0])], label_image=li)
+        resp = o(success=True, message="", detections=dets)
+        return o(add_done_callback=lambda cb: cb(None), result=lambda: resp)
+def pump(eng, seconds, axes=(0, 0, 0, 0, 0), buttons=None):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        joy(eng, axes, buttons)
+        if getattr(eng, "scene_on", False): scene(eng)
+        if getattr(eng, "wrist_on", False): wrist(eng)
+        time.sleep(0.02)
+
+def run_bg(s, **kw):
+    box = {}
+    def go():
+        try: box["out"] = s.run(**kw)
+        except Exception as e: box["err"] = e
+    th = threading.Thread(target=go, daemon=True); th.start(); return th, box
+
+# --- 1. no fridge, teleop false: fails no_fridge
+eng, ctx, s = make()
+try:
+    s.run(teleop=False, max_teleop_s=None); print("FAIL 1: no error")
+except EngineError as e:
+    assert e.error_code == "no_fridge", e; print("1 ok: teleop false ->", e.error_code)
+
+# --- 2. search_when_no_fridge false: fails no_fridge
+eng, ctx, s = make(search_when_no_fridge=False)
+try:
+    s.run(teleop=True, max_teleop_s=None); print("FAIL 2")
+except EngineError as e:
+    print("2 ok: search disabled ->", e.error_code)
+
+# --- 3. search: the stick moves the camera (left, level), clamps at search_range_m; a fridge seen
+#        while moving is not homed on; let go -> it homes by itself -> wall teleop -> max_teleop_s
+eng, ctx, s = make()
+start = eng.arm.T[:3, 3].copy()
+th, box = run_bg(s, teleop=True, max_teleop_s=9.0)
+pump(eng, 0.8)  # wait out fridge_tf_wait_s; neutral arms the stick
+assert s._mode == "search", s._mode
+pump(eng, 1.5, axes=(1.0, 0, 0, 0, 0))   # full left
+moved = eng.arm.T[:3, 3] - start
+print(f"3a search moved flange by {np.round(moved, 3)} (expect +y = left of a camera looking +x)")
+assert moved[1] > 0.05 and abs(moved[2]) < 0.01 and abs(moved[0]) < 0.01
+pump(eng, 3.0, axes=(1.0, 0, 0, 0, 0))   # keep pushing: clamps at search_range_m
+moved = eng.arm.T[:3, 3] - start
+print(f"3b after clamping, |u| = {moved[1]:.3f} m (search_range_m = 0.15)")
+assert moved[1] < 0.15 + 0.01
+eng.tf.fridge = fridge_T()               # appears while the stick is still pushed
+pump(eng, 0.6, axes=(1.0, 0, 0, 0, 0))
+print("3c fridge seen while moving: gotos", len(eng.arm.gotos), "(expect 0)")
+pump(eng, 2.0)                           # let go: still -> homes by itself
+assert any("fridge detected" in m for _, m in ctx.progresses), ctx.progresses
+assert len(eng.arm.gotos) == 1 and s._mode == "wall", (len(eng.arm.gotos), s._mode)
+print(f"3d homed by itself: tool goal {np.round(eng.arm.gotos[-1][0], 3)} (expect x=0.9)")
+th.join(10)
+print("3e result:", box)
+assert box["out"]["ended"] == "max_teleop_s" and box["out"]["homes"] == 1
+assert box["out"]["searches"] == 1
+
+# --- 4. buttons do nothing: pressing every button changes nothing
+eng, ctx, s = make()
+eng.tf.fridge = fridge_T()
+th, box = run_bg(s, teleop=True, max_teleop_s=1.5)
+pump(eng, 1.0, buttons=range(11))
+th.join(3)
+print("4 buttons ignored:", box)
+assert box["out"]["ended"] == "max_teleop_s" and box["out"]["homes"] == 1
+
+# --- 7. scene homing, no fridge TF yet -> search -> TF appears -> fine home -> wall
+eng, ctx, s = make(scene_homing=True); eng.scene_on = True
+th, box = run_bg(s, teleop=True, max_teleop_s=4.0)
+pump(eng, 2.0)
+assert eng.arm.gotos, "expected the scene homing move"
+g = eng.arm.gotos[0][0]
+print(f"7a scene goal {np.round(g, 3)} (expect (1.1, -0.3, 0.8): 1/4 from the box's right, "
+      f"middle, 1.5 m deep with the closer 'arm' pixels outside the mask ignored, 0.4 m back)")
+assert np.allclose(g, [1.1, -0.3, 0.8], atol=0.01), g
+assert s._mode == "search", s._mode
+eng.tf.fridge = fridge_T()
+pump(eng, 1.5)
+assert len(eng.arm.gotos) == 2 and s._mode == "wall", (len(eng.arm.gotos), s._mode)
+print(f"7b then fine homing on fridge_frame: {np.round(eng.arm.gotos[1][0], 3)}")
+th.join(6); print("7c result:", box)
+assert box["out"]["scene_homed"] and box["out"]["homes"] == 1 and box["out"]["searches"] == 1
+
+# --- 8. scene homing with the fridge TF already there: home twice, straight to wall teleop
+eng, ctx, s = make(scene_homing=True); eng.scene_on = True; eng.tf.fridge = fridge_T()
+th, box = run_bg(s, teleop=True, max_teleop_s=1.0)
+pump(eng, 3.0); th.join(3)
+print("8 fridge TF present:", len(eng.arm.gotos), "moves,", box)
+assert len(eng.arm.gotos) == 2 and box["out"]["searches"] == 0
+
+# --- 9. no fridge in the scene camera: skipped with a warning, then as before (search)
+eng, ctx, s = make(scene_homing=True)
+th, box = run_bg(s, teleop=True, max_teleop_s=1.0)
+pump(eng, 3.5); th.join(3)
+warn = [m for l, m in eng._log.lines if "scene homing skipped" in m]
+print("9 no scene detections:", warn[0] if warn else None, "|", box)
+assert warn and not box["out"]["scene_homed"] and box["out"]["searches"] == 1
+
+# --- 10. teleop false, no fridge TF: success "scene_homed"
+eng, ctx, s = make(scene_homing=True); eng.scene_on = True
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 2.5); th.join(3)
+print("10 teleop false:", box)
+assert box["out"]["ended"] == "scene_homed"
+
+# --- 11. start inside cuRobo's J4 margin: unwind J4 only, then the scene move succeeds
+eng, ctx, s = make(scene_homing=True); eng.scene_on = True
+eng.arm.q[3] = 2.539                                  # the log: 0.031 rad from 2.570
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 6.0); th.join(3)
+tr = eng.arm.trajs[0]
+moved = np.abs(tr[-1][1] - tr[0][1])
+print(f"11 unwind: J4 {tr[0][1][3]:.3f} -> {tr[-1][1][3]:.3f} rad over {tr[-1][0]:.1f} s, other "
+      f"joints moved {moved[[0,1,2,4,5,6]].max():.3f}; ends at rest "
+      f"(v {np.abs(tr[-1][2]).max():.3f}); then {len(eng.arm.gotos)} move(s); {box}")
+assert abs(tr[-1][1][3] - (2.57 - 0.15)) < 1e-9 and moved[[0,1,2,4,5,6]].max() == 0
+assert len(eng.arm.gotos) == 1 and box["out"]["scene_homed"]
+
+# --- 12. dry run, same start: nothing executed, the plan is tried from the unwound joints
+eng, ctx, s = make(scene_homing=True); eng.scene_on = True; s.execute = False
+eng.arm.q[3] = 2.539
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 3.0); th.join(3)
+print("12 dry run: trajectories", len(eng.arm.trajs), "| plan starts J4",
+      [round(float(q[3]), 3) for q in eng.arm.plans], "|", box["out"]["ended"])
+assert not eng.arm.trajs and abs(eng.arm.plans[-1][3] - 2.42) < 1e-9
+
+# --- 13. a joint too far into its margin for unwind_max_rad: not moved, skipped with the reason
+eng, ctx, s = make(scene_homing=True, unwind_max_rad=0.05); eng.scene_on = True
+eng.arm.q[3] = 2.539
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 3.0); th.join(3)
+w = [m for l, m in eng._log.lines if "not unwound" in m]
+print("13 over unwind_max_rad:", w[0][-90:] if w else None)
+assert not eng.arm.trajs and w
+
+# --- take_out
+from fridge_peering_mode.take_out import TakeOutSession
+def make_take(execute=True, half_w=20, images=None, **over):
+    cfg = dict(PARAMS); cfg.update(take_timeout_s=3.0); cfg.update(over)
+    eng, ctx = Engine(), Ctx()
+    eng.wrist_depth, eng.wrist_labels = images or _wrist_images(half_w)
+    eng.sam3 = FakeSam3(eng); eng.wrist_on = True
+    eng.arm.q[3] = 2.539           # J4 145.5 deg: past move_cartesian's 144 deg guard
+    eng.arm.object_at = np.array([0.93, 0.0, 0.5])
+    return eng, ctx, TakeOutSession(eng, ctx, cfg, execute=execute, speed=1.0)
+def run_take(s, label="water bottle"):
+    box = {}
+    def go():
+        try: box["out"] = s.run(label)
+        except Exception as e: box["err"] = e
+    th = threading.Thread(target=go, daemon=True); th.start(); return th, box
+
+# 14. execute: unwind J4, detect, reach in, close on it, lift, back to the start
+eng, ctx, s = make_take()
+start = eng.arm.tool()[:3, 3].copy()
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+assert "out" in box, box
+plan = box["out"]["plan"]
+print(f"14 take_out: J4 unwound to {np.degrees(eng.arm.q[3]):.1f} deg; object centre "
+      f"{plan['object_center']}, {plan['object_width_cm']} cm wide; grasp {plan['grasp_tool']} "
+      f"(expect (0.93, 0, 0.5)), pre-grasp {plan['pregrasp_tool']}; gripper "
+      f"{box['out']['gripper']}; end {box['out']['end_off_cm']} cm from the start")
+assert abs(np.degrees(eng.arm.q[3]) - 141.0) < 1e-6
+assert np.allclose(plan["grasp_tool"], [0.93, 0.0, 0.5], atol=0.005)
+appr, out = eng.arm.carts[0][0], eng.arm.carts[1][0]
+print(f"   no fridge_frame -> {plan['corridor']}; approach {plan['approach']}")
+assert "corridor_back_m" in plan["corridor"]
+assert np.allclose(appr[0][0], [0.27, 0, 0.5], atol=0.005)   # backed out 15 cm first
+assert np.allclose(appr[-2][0], [0.81, 0, 0.5], atol=0.005) and np.allclose(appr[-1][0], [0.93, 0, 0.5], atol=0.005)
+assert np.allclose(out[0][0], [0.93, 0, 0.52], atol=0.005) and np.allclose(out[-1][0], start)
+assert box["out"]["gripper"] == 0.55 and box["out"]["end_off_cm"] == 0.0
+
+# 15. dry run: plans and returns, nothing moves (not even the J4 unwind)
+eng, ctx, s = make_take(execute=False)
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+print("15 dry run: moves", len(getattr(eng.arm, "carts", [])), "joint moves", len(eng.arm.trajs),
+      "| grasp", box["out"]["plan"]["grasp_tool"])
+assert not getattr(eng.arm, "carts", []) and not eng.arm.trajs
+
+# 16. missed: the gripper closes on nothing -> opens, backs out to the start, refused
+eng, ctx, s = make_take(); eng.arm.object_at = np.array([0.99, 0.0, 0.5])  # it isn't where it was seen
+start = None
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+print("16 missed:", box.get("err"), "| gripper", eng.arm.grip, "| last move ends at",
+      np.round(eng.arm.carts[-1][0][-1][0], 3))
+assert "missed" in str(box["err"]) and eng.arm.grip == 0.0 and len(eng.arm.carts) == 2
+
+# 17. too wide for the gripper: refused before anything moves
+eng, ctx, s = make_take(half_w=60)
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+print("17 too wide:", box.get("err"))
+assert "wide" in str(box["err"]) and not getattr(eng.arm, "carts", [])
+
+# 18. the arm model can't follow the lines: refused before anything moves
+_KNOTS["refuse"] = "  RammpArm: waypoint 2/2 step 4/6: IK err 3.1 cm -- nothing sent."
+eng, ctx, s = make_take()
+th, box = run_take(s); pump(eng, 3.0); th.join(3); _KNOTS["refuse"] = None
+print("18 IK refused:", box.get("err"))
+assert "straight lines" in str(box["err"]) and not getattr(eng.arm, "carts", [])
+
+# 19. shelves: the camera inside the fridge, the object one shelf (10 cm) lower, 10 cm off the wall.
+#     Back out level to the corridor, down there, level in; out the same way
+def wall_at(x):
+    from fridge_peering_mode.plane_follow import detector_rotation
+    return geo.make_transform(detector_rotation([1, 0, 0], [0, 0, 1]), [x, 0.0, 0.5])
+def shelf_take(**kw):
+    eng, ctx, s = make_take(images=_wrist_images(20, cols=(453, 474), depth_mm=350), **kw)
+    eng.arm.T[:3, 3] = [1.03, 0.0, 0.5]                    # tool at x 1.15, inside the fridge
+    eng.arm.object_at = np.array([1.53, 0.0, 0.4])
+    return eng, ctx, s
+eng, ctx, s = shelf_take(); eng.tf.fridge = wall_at(1.6)   # corridor plane: 1.6 - (0.45 + 0.05) = 1.1
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+assert "out" in box, box
+plan = box["out"]["plan"]; appr, out = eng.arm.carts[0][0], eng.arm.carts[1][0]
+fmt = lambda leg: [np.round(p, 2).tolist() for p, _ in leg]
+print(f"19 shelves ({plan['corridor']}):\n   approach {fmt(appr)}\n   out      {fmt(out)}")
+assert np.allclose([p for p, _ in appr], [[1.1, 0, 0.5], [1.1, 0, 0.4], [1.41, 0, 0.4], [1.53, 0, 0.4]], atol=0.005)
+assert np.allclose([p for p, _ in out], [[1.53, 0, 0.42], [1.41, 0, 0.42], [1.1, 0, 0.42], [1.1, 0, 0.5],
+                                         [1.15, 0, 0.5]], atol=0.005)
+# every move inside the corridor plane (x > 1.1) is level
+for first, leg in ((np.r_[1.15, 0, 0.5], appr), (np.r_[1.53, 0, 0.4], out)):
+    pts = [first] + [p for p, _ in leg]
+    for k, (a, b) in enumerate(zip(pts, pts[1:])):
+        is_lift = leg is out and k == 0 and np.allclose(b - a, [0, 0, 0.02], atol=1e-3)
+        if max(a[0], b[0]) > 1.1 + 1e-6 and not is_lift:
+            assert abs(a[2] - b[2]) < 1e-6, (a, b)
+print("   inside the corridor every move is level (but the 2 cm lift off the shelf): ok")
+
+# 20. no live fridge_frame, but the last peer's homing plane: used
+eng, ctx, s = shelf_take()
+eng.last_fridge_plane = (np.array([1.0, 0, 0]), np.array([1.6, 0, 0.5]), time.monotonic() - 30)
+th, box = run_take(s); pump(eng, 4.0); th.join(3)
+print("20 from the last peer:", box["out"]["plan"]["corridor"])
+assert "last peer" in box["out"]["plan"]["corridor"]
+assert np.allclose(eng.arm.carts[0][0][0][0], [1.1, 0, 0.5], atol=0.005)
+
+# 21. a line of sight 80 deg off the fridge's axis: refused, not backed out along it
+eng, ctx, s = shelf_take(); eng.tf.fridge = geo.make_transform(
+    __import__("fridge_peering_mode.plane_follow", fromlist=["x"]).detector_rotation(
+        [math.cos(math.radians(80)), -math.sin(math.radians(80)), 0], [0, 0, 1]), [1.6, 0.0, 0.5])
+th, box = run_take(s); pump(eng, 3.0); th.join(3)
+print("21 oblique:", box.get("err"))
+assert "oblique" in str(box.get("err")) and not getattr(eng.arm, "carts", [])
+
+# --- 6. search frame looking down 45 deg: standoff axis is level
+R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+T = search_frame(R, np.zeros(3), [0, 0, 1], [0, 0, 1])
+print("6 pitched-down camera: plane z =", np.round(T[:3, 2], 3), "(level)")
+assert abs(T[2, 2]) < 1e-9
+print("ALL OK")
