@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
 from scipy.spatial.transform import Rotation
 
 from button_press import Abort
@@ -117,53 +116,29 @@ def test_dense_steps_at_most_one_degree_the_short_way_round():
 
 
 class FakeArm:
-    def __init__(self, ok=True, kw=True):
-        self.calls, self.ok, self.kw = [], ok, kw
+    def __init__(self, ok=True):
+        self.calls, self.ok = [], ok
 
-    def set_world(self, world, **kwargs):
-        if kwargs and not self.kw:
-            raise TypeError("set_world() got an unexpected keyword argument")
-        self.calls.append((world, kwargs))
-        return self.ok, "" if self.ok else "bad world"
+    def set_obstacles(self, boxes):
+        self.calls.append(list(boxes))
+        return self.ok, "" if self.ok else "bad box"
 
 
-def test_push_writes_the_scene_and_loads_it_by_the_planners_path(tmp_path):
+def test_push_sends_the_boxes_to_the_planner():
     arm = FakeArm()
-    w = col.PlannerWorld(arm, tmp_path, "/planner/worlds", ["/config/floor.yaml", ""], "world.yaml")
+    w = col.PlannerWorld(arm)
     bx = list(boxes().values())
     w.push(bx, "scene estimate")
-    scene = yaml.safe_load((tmp_path / col.SCENE_NAME).read_text())
-    assert scene == {"base_frame": "arm_mount", "layers": ["/config/floor.yaml"], "obstacles": bx}
-    assert arm.calls == [(f"/planner/worlds/{col.SCENE_NAME}", {})]
+    assert arm.calls == [bx]
     w.push(bx, "again")  # the same boxes: not sent again
     assert len(arm.calls) == 1
-    w.restore()
-    assert arm.calls[-1] == ("world.yaml", {"even_if_cancelled": True})
-    w.restore()  # nothing pushed since: nothing sent
-    assert len(arm.calls) == 2
 
 
-def test_restore_without_even_if_cancelled_falls_back(tmp_path):
-    arm = FakeArm(kw=False)
-    w = col.PlannerWorld(arm, tmp_path)
-    w.push(list(boxes().values()), "x")
-    w.restore()
-    assert arm.calls[-1] == ("world.yaml", {})
-
-
-def test_a_refused_world_aborts_and_is_not_restored(tmp_path):
-    arm = FakeArm(ok=False)
-    w = col.PlannerWorld(arm, tmp_path)
+def test_a_refused_world_aborts():
+    w = col.PlannerWorld(FakeArm(ok=False))
     with pytest.raises(Abort, match="refused"):
         w.push(list(boxes().values()), "x")
     assert w.loaded is None
-    w.restore()
-    assert len(arm.calls) == 1
-
-
-def test_a_relative_world_dir_is_refused(tmp_path):
-    with pytest.raises(Abort, match="not absolute"):
-        col.PlannerWorld(FakeArm(), "worlds").push(list(boxes().values()), "x")
 
 
 # ---- the clearance check, on the Cornell arm model (the test image's /fixtures) ------------------

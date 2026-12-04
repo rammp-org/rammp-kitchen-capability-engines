@@ -16,7 +16,7 @@ Moves:
   go_to_ee_pose()     long moves (staging, back to start, bail): the driver plans with cuRobo and
                       executes at the arm.go_to_speed_scale parameter. The path cannot be previewed
                       and only the goal pose is gated here; cuRobo's world has the microwave
-                      and counter in it (collision.PlannerWorld, pushed by the run)
+                      and counter in it (collision.PlannerWorld, sent by the run)
   press_contact()     the press: in along the panel normal until the wrist torques feel the button, on
                       the driver's ee_twist stream
   close_gripper()     once, at preflight, on execute runs only; the gripper is never opened

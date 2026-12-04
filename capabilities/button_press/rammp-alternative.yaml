@@ -24,10 +24,6 @@ container:
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/button_press/lib/button_press/button_press_node"]
   volumes:
-    # The microwave's collision world for the cuRobo planner, written here and loaded by the planner
-    # (set_world with its path): the planner container must mount the same host directory at the same
-    # path (planner_world_dir), read-only is enough. The fridge capability uses the same directory.
-    - /tmp/rammp_planner_worlds:/rammp_planner_worlds
     # Every run's folder (run.jsonl, console.log, bag/), kept on the host. /tmp on the Jetson: copy it off.
     - /tmp/button_press_data:/button_press_data
 # Defaults for every value a deployment may change per robot or from the sheppy
@@ -59,16 +55,6 @@ params:
   prepress_aim_mm: [0.0, 0.0]
   record_bag: true
   bag_frame_hz: 1.0
-  # cuRobo plans the long moves (staging, back to start, bail) against the microwave and its counter: the
-  # node writes them into planner_world_dir (the volume above; the planner sees it at
-  # planner_world_dir_in_planner, "" = the same path) and loads them with set_world. A pushed world
-  # replaces the robot's world.yaml, so it lists that world's layers again (planner_base_layers, as the
-  # planner sees them: flatbot's floor; the chair's layers are the planner config's and stay in every
-  # world). planner_restore_world is put back when each action ends.
-  planner_world_dir: /rammp_planner_worlds
-  planner_world_dir_in_planner: ""
-  planner_base_layers: [/config/robot/curobo/layer_mebot_floor.yaml]
-  planner_restore_world: world.yaml
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
