@@ -199,8 +199,13 @@ class Capability(CapabilityEngine):
         Refused (not merely omitted, since it still applies to this object) while the gripper already holds
         something: `world_state["gripper"]["holding"]`, box_opening's own gate -- a successful grab writes
         this as the gripper closes (`_grab`'s `held` callback), so a second tupperware stays refused until
-        the first is let go elsewhere (place_container, microwave_place)."""
+        the first is let go elsewhere (place_container, microwave_place).
+
+        `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips this gripper check --
+        a dev/debug convenience for iterating on world-state criteria one capability at a time."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id == UI_GRAB]
+        if world_state.get("world_state_checking_bypass", True):
+            return offered
         holding = (world_state.get("gripper") or {}).get("holding")
         if holding:
             why = f"the gripper holds {holding}: empty it, attended, before the next grab"
