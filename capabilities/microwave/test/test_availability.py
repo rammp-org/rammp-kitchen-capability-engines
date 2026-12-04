@@ -73,14 +73,17 @@ def _node(scope):
     return scope["Capability"]()
 
 
-def _world(opened=None):
+def _world(opened=None, holding=None, bypass=False):
     objects = {} if opened is None else {"obj": {"perception_class": "microwave", "opened": opened}}
-    return {"objects": objects}
+    world = {"objects": objects, "world_state_checking_bypass": bypass}
+    if holding is not None:
+        world["gripper"] = {"holding": holding}
+    return world
 
 
 def test_a_never_touched_microwave_offers_only_open(scope):
     node = _node(scope)
-    offered = {a.action_id: a.available for a in node.availability("obj", {"objects": {}})}
+    offered = {a.action_id: a.available for a in node.availability("obj", _world())}
     assert offered == {"open_door_ui": True, "close_door_ui": False}
 
 
@@ -104,3 +107,20 @@ def test_both_actions_are_still_offered_not_omitted(scope):
     node = _node(scope)
     offered = node.availability("obj", _world(opened=True))
     assert {a.action_id for a in offered} == {"open_door_ui", "close_door_ui"}
+
+
+def test_open_is_refused_while_the_gripper_holds_anything_but_close_never_checks_it(scope):
+    """rammp-kitchen-capability-engines#86: closing with food already placed inside is fine, so close has no
+    gripper check; open does."""
+    node = _node(scope)
+    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=False, holding="fd1"))}
+    assert offered["open_door_ui"] == (False, "the gripper holds fd1: empty it before opening the door")
+    offered = {a.action_id: a.available for a in node.availability("obj", _world(opened=True, holding="fd1"))}
+    assert offered["close_door_ui"] is True
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_opened_and_gripper(scope):
+    node = _node(scope)
+    world = {"objects": {"obj": {"perception_class": "microwave", "opened": True}}, "gripper": {"holding": "fd1"}}
+    offered = {a.action_id: a.available for a in node.availability("obj", world)}
+    assert offered == {"open_door_ui": True, "close_door_ui": True}
