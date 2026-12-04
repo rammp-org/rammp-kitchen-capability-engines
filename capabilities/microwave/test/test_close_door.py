@@ -1,0 +1,131 @@
+"""CPU tests for the microwave close's plan and its line controller, on the gen_1_5 arm.
+
+make test-arm ARGS=capabilities/microwave/test/test_close_door.py
+"""
+
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from microwave import close_door as cd
+from microwave.kinematics import Chain
+
+URDF = Path("/fixtures/urdf/gen_1_5.urdf")  # rammp-arm-test's fixture
+VIEW = np.radians((21.5, -43.7, -92.4, -110.6, -58.7, -93.8, -165.6))  # open_door's view pose
+# the door file the chair's open saved on 2026-12-04 (arm_mount)
+DOOR = {
+    "closed_normal": [-0.99960, 0.02812, 0.0],
+    "closed_handle": [0.77037, -0.22251, 0.29906],
+    "door_z": [0.22443, 0.41997],
+    "door_mid": [0.80068, -0.12664, 0.34854],
+    "hinge": [0.81529, 0.06447, 0.29618],
+    "hinge_pivot": [0.83453, 0.08477, 0.29618],
+    "door_open_deg": 90.0,
+    "open_sign": -1.0,
+}
+
+
+@pytest.fixture(scope="module")
+def fk():
+    return Chain(URDF.read_text())
+
+
+@pytest.mark.parametrize("deg", [70.0, 90.0, 105.0])
+def test_plans_from_the_view_pose(fk, deg):
+    df = cd.door_frame(DOOR, deg)
+    p = cd.plan(fk, df, VIEW)
+    # the seat goes straight into the closed door's face, past where the hand's side meets it
+    into = (p["near"] - p["end"])[:2] @ df["n"]
+    assert into == pytest.approx(cd.SEAT_FROM_M + cd.EXT_M, abs=1e-6)
+    np.testing.assert_allclose(fk.pose(p["knots"][-1])[0], p["above"], atol=0.005)
+
+
+def test_refuses_a_door_too_short_to_push(fk):
+    df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
+    with pytest.raises(cd.Refused, match="door too small"):
+        cd.plan(fk, df, VIEW)
+
+
+class FakeArm:
+    """A perfect arm under the stream: the joints integrate the commanded velocities; the force is
+    force(tool position). Records what was sent."""
+
+    def __init__(self, fk, force=lambda pos: (0.0, 0.0, 0.0)):
+        self.fk, self.force, self.q, self.sent, self.t = fk, force, VIEW.copy(), [], 0.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+    def joint_states(self):
+        return SimpleNamespace(position=self.q.copy(), age_s=0.0)
+
+    def ee_state(self):
+        return SimpleNamespace(force=self.force(self.fk.pose(self.q)[0]), age_s=0.0)
+
+    @contextmanager
+    def stream(self, controller, gains=None, timeout_s=None):
+        arm = self
+
+        class Stream:
+            def send(self, qd):
+                arm.sent.append(np.asarray(qd, float))
+                arm.q = arm.q + np.asarray(qd, float) * cd.DT
+
+        yield Stream()
+
+
+def _push(fk, at, n=30.0):
+    """A force of n N once the tool is `at` m along +x from the view pose's tool point."""
+    x0 = fk.pose(VIEW)[0][0]
+    return lambda pos: (0.0, 0.0, n if pos[0] - x0 > at else 0.0)
+
+
+def _seat(fk, arm, **kw):
+    quat = fk.pose(VIEW)[1]
+    line = cd.Line(fk, None, quat, 10.0, 25.0, seat=True, offset=(0.06, 0.0, 0.0), **kw)
+    cd.stream_lines(arm, [line], clock=arm)
+    return line
+
+
+def test_seat_is_done_only_on_contact_between_the_thresholds(fk):
+    arm = FakeArm(fk, _push(fk, 0.03, 15.0))
+    line = _seat(fk, arm)
+    assert line.done and line.why.startswith("contact")
+    assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_seat_past_the_ceiling_stops_at_once_not_done(fk):
+    arm = FakeArm(fk, _push(fk, 0.03, 30.0))
+    line = _seat(fk, arm)
+    assert not line.done and line.why.startswith("force")
+    assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_seat_that_never_meets_the_door_is_not_done(fk):
+    line = _seat(fk, FakeArm(fk))
+    assert not line.done and line.why == "line end, no contact"
+
+
+def test_lines_run_on_one_stream_and_stop_at_the_first_failure(fk):
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.05))
+    a = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
+    b = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
+    c = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
+    ran = cd.stream_lines(arm, [a, b, c], clock=arm)
+    assert ran == [a, b] and a.done and a.why == "line end"
+    assert not b.done and b.why.startswith("force")
+    assert np.linalg.norm(b.start - a.goal) < 0.005  # a stopped at its end, not past it: b starts there
+
+
+def test_a_non_finite_force_stops_the_stream(fk):
+    arm = FakeArm(fk, lambda pos: (float("nan"), 0.0, 0.0))
+    line = _seat(fk, arm)
+    assert not line.done and line.why == "stale or invalid arm state"
+    assert np.allclose(arm.sent[-1], 0.0)
