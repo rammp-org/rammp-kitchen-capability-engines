@@ -46,13 +46,11 @@ case "$C" in
       --ros-args "${COMMON[@]}" -p door_data_dir:=/microwave_data \
       -p "worlds_dir:=$MICROWAVE_WORLD_DIR" -p arm.service_call_s:=30.0 ;;
   button_press)
-    run "$DDS" -v /tmp/button_press_data:/button_press_data -v curobo_kernel_cache:/planner_cache "$IMG" \
+    run "$DDS" -v /tmp/button_press_data:/button_press_data "$IMG" \
       ros2 run button_press button_press_node --ros-args "${COMMON[@]}" \
       -p "mount_rpy_deg:=[0.0, 30.0, 0.0]" -p "camera_frame:=''" \
       -p depth_topic:=depth/image_rect_raw -p scene_depth_topic:=depth/image_rect_raw \
-      -p log_dir:=/button_press_data -p arm.go_to_track_m:=0.05 \
-      -p planner_world_dir:=/planner_cache/rammp_planner_worlds \
-      -p planner_world_dir_in_planner:=/root/.cache/rammp_planner_worlds ;;
+      -p log_dir:=/button_press_data -p arm.go_to_track_m:=0.05 ;;
   place_container)
     run "$DDS" -v /tmp/place_container_data:/config/place_container "$IMG" \
       ros2 run place_container place_container_node --ros-args "${COMMON[@]}" ;;

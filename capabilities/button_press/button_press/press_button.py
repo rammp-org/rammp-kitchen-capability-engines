@@ -210,13 +210,6 @@ class Args:
     lead_in: float = STAGE_LEAD_IN_M  # cuRobo only to a point this much further out than staging
     stage_out: float | None = None  # scene estimate: stage this far out (None = SCENE_STAGE_OUT_M)
     prepress_aim_mm: tuple = (0.0, 0.0)  # the pre-press spot this far off the button's centre, x right / y up
-    # cuRobo's collision world (collision.PlannerWorld): written into planner_world_dir (seen by the planner at
-    # planner_world_dir_in_planner, "" = the same path), listing planner_base_layers again; planner_restore_world
-    # is put back when the action ends
-    planner_world_dir: str = "/rammp_planner_worlds"
-    planner_world_dir_in_planner: str = ""
-    planner_base_layers: tuple = ("/config/robot/curobo/layer_mebot_floor.yaml",)
-    planner_restore_world: str = "world.yaml"
 
 
 def start_bag(engine, run_dir, args):
@@ -268,14 +261,7 @@ class Run:
         self.arm = PressArm(engine.arm, kin, args.execute, checkpoint)
         # The microwave and its counter: cuRobo's world for the long moves, and the clearance check of the
         # straight legs (collision.py). Set from each panel estimate by set_obstacles().
-        self.world = PlannerWorld(
-            engine.arm,
-            args.planner_world_dir,
-            args.planner_world_dir_in_planner or None,
-            args.planner_base_layers,
-            args.planner_restore_world,
-            rammp_arm.FRAME,
-        )
+        self.world = PlannerWorld(engine.arm)
         self.clear = None
         self.per = Perception(
             engine,
@@ -303,10 +289,10 @@ class Run:
             self._log_f.flush()
 
     def close(self):
-        """End of the action: drop the scene camera if still subscribed, put cuRobo's world back, close the
-        run log."""
+        """End of the action: drop the scene camera if still subscribed, clear the microwave's boxes from
+        cuRobo's world, close the run log."""
         self.per.stop_scene()
-        self.world.restore()
+        self.world.clear()
         if self.clear is not None:
             self.clear.close()
             self.clear = None

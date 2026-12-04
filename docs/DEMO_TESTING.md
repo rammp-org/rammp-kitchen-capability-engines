@@ -258,14 +258,12 @@ docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_U
 
 # N6 button_press (its code defaults are not flatbot's: these -p are the fragment's flatbot values)
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
-  -v /tmp/button_press_data:/button_press_data -v curobo_kernel_cache:/planner_cache \
+  -v /tmp/button_press_data:/button_press_data \
   $KCE/button_press:dev \
   ros2 run button_press button_press_node --ros-args -p use_orchestrator:=false -p allow_execute:=false \
   -p "mount_rpy_deg:=[0.0, 30.0, 0.0]" -p "camera_frame:=''" \
   -p depth_topic:=depth/image_rect_raw -p scene_depth_topic:=depth/image_rect_raw \
-  -p log_dir:=/button_press_data -p arm.go_to_track_m:=0.05 \
-  -p planner_world_dir:=/planner_cache/rammp_planner_worlds \
-  -p planner_world_dir_in_planner:=/root/.cache/rammp_planner_worlds
+  -p log_dir:=/button_press_data -p arm.go_to_track_m:=0.05
 
 # N7 home_arm (standalone only; it reads the chair and user boxes from the robot's planner config)
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
