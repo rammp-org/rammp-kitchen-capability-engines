@@ -1127,6 +1127,21 @@ def test_a_carry_that_stops_on_the_way_to_another_spot_is_the_runs_failure_not_t
     ]
 
 
+def test_a_run_cut_on_its_way_home_after_the_lid_was_let_go_does_not_say_the_lid_is_in_the_hand():
+    """2026-12-04 21:32: the set-down let the lid go at the touch's end, and the engine's budget stopped the way
+    home 5 s later, the arm holding where it stood: the result said "lid: in the hand" after "let go". The arm
+    holds; the lid is where the set-down let it go."""
+    let_go = [
+        (
+            42,
+            P + "SET-DOWN LET GO at the touch's end: no table felt (the touch ended 8 mm under where the plan has it)",
+        ),
+        (42, P + "RELEASE as the retreat starts (place:retreat), then HOME, slow, in MEDIUM impedance: home"),
+    ]
+    out = _view(FOUND + PRESSED + CARRIED + let_go, 130, timed_out=True, held=True)
+    assert "lid: in the hand" not in out[-1] and "lid: on the table" in out[-1]
+
+
 def test_a_run_cut_between_two_spots_says_the_cut_and_where_the_lid_was():
     """Between two spots no step of this view is in flight: the last line written is the spot left
     behind. A run the engine's budget cuts there (or a cancel) ended with the lid in the air, and the

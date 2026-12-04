@@ -4927,3 +4927,15 @@ def test_a_killed_run_says_no_arm_state_on_its_notice(engine, monkeypatch):
     (notice,) = _notices(ctx)
     said = ui_text.failure("stopped", "", killed=True)
     assert notice["message"] == node.wrap(said) and ui_text.CHECK_ARM in said and "holding still" not in said
+
+
+def test_a_run_not_bound_by_the_orchestrator_has_its_budget_scaled_by_its_speed():
+    """2026-12-04 21:30 (speed_scale 0.5): the run's 90 s ran out on its way home after the lid was down. A run
+    the orchestrator's 120 s does not bind whole (kept alive, or sent by hand) has RUN_BUDGET_S at full speed and
+    proportionally more when slowed, down to SLOWEST_BUDGET_SCALE; a timed one is as before."""
+    from box_opening import node as bn
+
+    assert bn.run_budget_s(True, 20.0, 0.5) == bn.RUN_BUDGET_S - 20.0
+    assert bn.run_budget_s(False, 20.0, 1.0) == bn.RUN_BUDGET_S
+    assert bn.run_budget_s(False, 0.0, 0.5) == 2 * bn.RUN_BUDGET_S
+    assert bn.run_budget_s(False, 0.0, 0.1) == bn.RUN_BUDGET_S / bn.SLOWEST_BUDGET_SCALE

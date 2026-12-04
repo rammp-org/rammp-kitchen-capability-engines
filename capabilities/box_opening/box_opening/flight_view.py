@@ -1065,7 +1065,9 @@ class FlightView:
                 self._end("ok")
             else:
                 self._fail("the run ended here" + ("" if code is None else " (exit code %s)" % code), None, final=True)
-        if held:
+        if held and not self.setdown_met:
+            # the arm holds where it was stopped; the lid with it only where no set-down let it go (2026-12-04
+            # 21:32: the budget stopped the way home 5 s after the lid was let go, and this said "lid in the hand")
             self.lid = "in the hand"
         if code == 0 and self.done and not cancelled:
             # "on the table" only of a set-down the run felt meet the table; else what is known

@@ -232,6 +232,22 @@ RUN_BUDGET_S = ORCHESTRATOR_TIMEOUT_S - CANCEL_ESCALATE_S - CANCEL_KILL_S - WORL
 # missions with its start, before any of this) left such a run nothing: 55 until a lined-up run is timed
 RUN_LONGEST_S = 55.0
 LINE_UP_S = RUN_BUDGET_S - RUN_LONGEST_S  # 35 s
+# A run the orchestrator does not bind whole (a goal from the UI whose 120 s this node keeps alive, KeptAlive, or
+# one sent by hand) has RUN_BUDGET_S at full speed, and that much longer as its motions are slowed (speed_scale):
+# 2026-12-04 21:30 (gen_1_5_full, speed_scale 0.5) the run opened the box and set the lid down, and its 90 s ran
+# out 4 s into the way home (locate and spot 9 s, look 10, press 18, grip 19, lift 4, carry and set-down 23). The
+# slowest speed counted is SLOWEST_BUDGET_SCALE's
+SLOWEST_BUDGET_SCALE = 0.25
+
+
+def run_budget_s(timed, lined_up_s, speed_scale):
+    """The run's own time: under the orchestrator's 120 s (`timed`), RUN_BUDGET_S less the line-up's
+    `lined_up_s`; else RUN_BUDGET_S at full speed, scaled up as `speed_scale` slows its motions."""
+    if timed:
+        return RUN_BUDGET_S - float(lined_up_s)
+    return RUN_BUDGET_S / max(min(float(speed_scale), 1.0), SLOWEST_BUDGET_SCALE)
+
+
 # The run is told the time it has, in its environment as it is started (budget_env). Its stop at the budget
 # is a Ctrl+C wherever it is, and a run cut with the lid in its fingers is the arm holding it; a lid that
 # feels no table at its spot is taken on to another (owner 2026-11-19: "it should keep trying spots"), and
@@ -2501,7 +2517,7 @@ class Capability(CapabilityEngine):
                 # --guide: where it finds no press from where the chair stands it asks to be guided and waits on
                 # its stdin, as a run that lines up first does (_follow)
                 # (told the time it has, as it is counted below: what a line-up before it left of the budget)
-                run_env = budget_env(env, RUN_BUDGET_S - lined_up_s if timed else RUN_BUDGET_S, timed)
+                run_env = budget_env(env, run_budget_s(timed, lined_up_s, self._param("speed_scale")), timed)
                 run_ = Run(
                     self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
                 )
@@ -2509,7 +2525,7 @@ class Capability(CapabilityEngine):
         # The run's own time. Under the orchestrator's 120 s: RUN_BUDGET_S from the goal's start, the line-up
         # inside it. A goal sent by hand has no such bound, and the time its person took is none of the run's:
         # RUN_BUDGET_S from the line-up's go, so that a slow line-up never cuts the run it lets go
-        budget_s = RUN_BUDGET_S - lined_up_s if timed else RUN_BUDGET_S
+        budget_s = run_budget_s(timed, lined_up_s, self._param("speed_scale"))
         since = run_.started if (timed or went_at is None) else went_at
         code = None
         try:
