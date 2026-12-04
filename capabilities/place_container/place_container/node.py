@@ -42,6 +42,7 @@ e-stop whenever allow_execute is on.
 
 import contextlib
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,8 +55,8 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
-from . import level_path, lower, plan, spots, ui
-from .scene import SceneCamera
+from . import level_path, lower, plan, spots, table_view, ui
+from .scene import NoTableMask, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
 # 2026-11-07 17:56 UTC). Everything here is in arm_mount, which moved with the arm: the arm's own
@@ -210,10 +211,18 @@ PARAMS = {
     # cycle (place and place_here share one: _mock_outcome), kept across separate goals
     "mock_fail_repeat": 1,
     # place_here's tap-to-place (spots.py): the scene camera's depth (aligned to colour), its camera_info, and
-    # the scene segmenter's detections (the table's mask; "" = the plane fit to depth only)
+    # the scene segmenter's own detections with their masks (the table's; "" = the plane fit to depth only).
+    # Not /perception/object_detections: odom3d's tracked objects there carry no masks
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     "scene_info_topic": "/scene_camera/color/camera_info",
-    "detections_topic": "/perception/object_detections",
+    "detections_topic": "/perception/object_detections_raw",
+    # place_here's picker as a picture (table_view.py): the table the scene camera sees as a coloured point cloud
+    # from above at an angle, where the container fits shaded green, its outline at the spot with the most room;
+    # Place here places there. false = the tappable spots on the camera image (spots.py)
+    "picker_view": True,
+    "scene_color_topic": "/scene_camera/color/image_raw",
+    # frames (each with the segmenter's table mask, ~5 a second) fused for the picture
+    "view_frames": 5,
     # wait this long (s) for the scene camera's depth, camera_info and tf
     "scene_wait_s": 3.0,
     # the offered spots: this far apart (m); the table must reach this far past the container's footprint (m),
@@ -320,6 +329,43 @@ def _panel_open(ctx):
     if run is None or not hasattr(run, "ui_goal_handle"):
         return True
     return bool(run.ui_goal_handle is not None or getattr(run, "ui_opening", False))
+
+
+def _image_msg(image):
+    """HxWx3 uint8 RGB -> sensor_msgs/Image (rgb8)."""
+    from sensor_msgs.msg import Image
+
+    h, w = image.shape[:2]
+    return Image(height=h, width=w, encoding="rgb8", step=w * 3, data=image.tobytes())
+
+
+class _Overlay:
+    """The picker's picture on the UI: this run's overlay feed (RunUI.publish_overlay_image), sent again every
+    second while it is up -- the UI shows a feed, not one picture -- and hidden by close(). Standalone (no
+    session token: nothing to show it on) it does nothing."""
+
+    def __init__(self, run_ui, logger):
+        self._ui, self._log = run_ui, logger
+        self._msg, self._quit, self._thread = None, threading.Event(), None
+
+    def show(self, image):
+        self._msg = _image_msg(image)
+        if not self._ui.publish_overlay_image(self._msg) or self._thread is not None:
+            return
+        self._ui.show_overlay()
+        self._thread = threading.Thread(target=self._resend, daemon=True)
+        self._thread.start()
+
+    def _resend(self):
+        while not self._quit.wait(1.0):
+            self._ui.publish_overlay_image(self._msg)
+
+    def close(self):
+        if self._thread is None:
+            return
+        self._quit.set()
+        self._thread.join(2.0)
+        self._ui.hide_overlay()
 
 
 class _PanelContext:
@@ -475,6 +521,8 @@ class Capability(CapabilityEngine):
         tappable boxes, Place here (after a tap), Use marked spot (if a valid one is saved). Returns the place's
         params: {x, y, table_z} of the tapped spot, or {} for the marked spot. Without a UI (standalone): the
         marked spot (mock: the first free spot), else refused."""
+        if self.cfg["picker_view"]:
+            return self._pick_spot_view(pctx, run_ui, note)
         marked = self._marked_spot()
         look = True
         while True:
@@ -545,6 +593,8 @@ class Capability(CapabilityEngine):
                 )
             try:
                 scene = pctx.camera.grab(float(self.cfg["scene_wait_s"]), pctx.checkpoint)
+            except NoTableMask as e:
+                return spots.Search(problem=str(e)), None
             except RuntimeError as e:
                 return spots.Search(problem=f"the scene camera isn't ready ({e})"), None
         search = spots.find_spots(
@@ -574,6 +624,102 @@ class Capability(CapabilityEngine):
             + (f"; {search.problem}" if search.problem else "")
         )
         return search, scene
+
+    def _pick_spot_view(self, pctx, run_ui, note=""):
+        """The picker as a picture (table_view.py) on the UI's overlay feed: the table, where the container fits
+        (green), its outline at the free spot with the most room. Place here places there; Look again looks
+        again; Use marked spot (if a valid one is saved). Returns the place's params, as _pick_spot does.
+        Standalone: the marked spot (mock: the spot shown), else refused."""
+        marked = self._marked_spot()
+        overlay = _Overlay(run_ui, self.get_logger())
+        try:
+            while True:
+                view = self._look(pctx, marked)
+                spot = None if view.problem else view.spot
+                if view.image is not None:
+                    radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
+                    overlay.show(table_view.with_ring(view, spot["x"], spot["y"], radius) if spot else view.image)
+                if spot:
+                    buttons, message = [ui.PLACE, ui.LOOK], ui.view_message(note)
+                else:
+                    buttons, message = [ui.LOOK], ui.no_spot_message(view.problem, marked is not None, note)
+                buttons += [ui.MARKED] if marked is not None else []
+                answer = run_ui.ask(message, buttons)
+                note = ""
+                if answer is None:
+                    if run_ui.connected:
+                        raise EngineError("no_answer", "no spot was chosen on the UI in time", recoverable=True)
+                    if marked is not None:
+                        return {}
+                    if self.mock and spot:
+                        return dict(x=spot["x"], y=spot["y"], table_z=spot["z"])
+                    raise EngineError(
+                        "refused",
+                        "place_here without the UI needs x, y and table_z, or a marked spot (run mark)",
+                        recoverable=True,
+                    )
+                if answer == ui.MARKED["button_id"]:
+                    return {}
+                if answer == ui.PLACE["button_id"] and spot:
+                    table_z = spot["z"] + float(self.cfg["table_z_bias"])
+                    self.get_logger().info(
+                        f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
+                        f"+{self.cfg['table_z_bias']:.3f} bias), from the segmenter's table over {view.frames} frames"
+                    )
+                    return dict(x=spot["x"], y=spot["y"], table_z=table_z)
+        finally:
+            overlay.close()
+
+    def _look(self, pctx, marked):
+        """table_view.fuse of `view_frames` scene-camera frames (mock: the made-up table), `frames` set; `problem`
+        (and no `image`) when the camera can't give them."""
+        if self.mock:
+            scenes = [spots.synthetic_scene()]
+        else:
+            if pctx.camera is None:
+                pctx.camera = SceneCamera(
+                    self,
+                    rammp_arm.FRAME,
+                    self.cfg["scene_depth_topic"],
+                    self.cfg["scene_info_topic"],
+                    self.cfg["detections_topic"],
+                    self.cfg["scene_color_topic"],
+                )
+            scenes, last = [], None
+            try:
+                for _ in range(int(self.cfg["view_frames"])):
+                    scenes.append(pctx.camera.grab(float(self.cfg["scene_wait_s"]), pctx.checkpoint, newer_than=last))
+                    last = scenes[-1].stamp
+            except NoTableMask as e:
+                return SimpleNamespace(problem=str(e), image=None, spot=None, frames=0)
+            except RuntimeError as e:
+                return SimpleNamespace(problem=f"the scene camera isn't ready ({e})", image=None, spot=None, frames=0)
+        view = table_view.fuse(
+            scenes,
+            footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
+            edge_margin=float(self.cfg["spot_edge_margin"]),
+            clearance=float(self.cfg["spot_clearance"]),
+            reach=tuple(float(v) for v in self.cfg["reach"]),
+            max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
+            exclude=self._hand_exclusion(),
+        )
+        view.frames = len(scenes)
+        if not view.problem and marked is not None:
+            # the camera against the arm: the table's height where the fingertips marked it
+            off = float(spots.plane_z(view.plane, marked["x"], marked["y"])) - float(marked["table_z"])
+            if abs(off) > float(self.cfg["table_check_tol"]):
+                view.spot = None
+                view.problem = (
+                    f"the scene camera sees the table {abs(off) * 100:.0f} cm {'higher' if off > 0 else 'lower'} "
+                    f"than the arm measured it at the marked spot, so the camera's calibration is off"
+                )
+        self.get_logger().info(
+            f"place_here: the table over {view.frames} frames, tilt "
+            + ("?" if view.tilt_deg is None else f"{view.tilt_deg:.1f} deg")
+            + (f", spot x={view.spot['x']:.3f} y={view.spot['y']:.3f}" if view.spot else "")
+            + (f"; {view.problem}" if view.problem else "")
+        )
+        return view
 
     def _hand_exclusion(self):
         """[(x, y, r)]: the hand and the container it holds, which the scene camera may see over the table, are

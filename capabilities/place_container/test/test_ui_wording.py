@@ -157,6 +157,10 @@ def test_the_pickers_note_says_why_and_leaves_the_tap_to_the_picker():
     [
         ("the scene camera isn't ready (no depth or camera_info from the scene camera)", "isn't sending images"),
         ("the scene camera sees no table in reach", "Make sure the table"),
+        (
+            "the segmenter didn't see the table in 3 s (/perception/object_detections_raw: no table mask)",
+            "can't make out the table",
+        ),
         ("too little of the table is seen", "blocking the camera's view"),
         ("", "no free space on the table"),
         ("no free spot big enough for the container within the arm's reach", "Clear a space"),

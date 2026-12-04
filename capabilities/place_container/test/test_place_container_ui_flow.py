@@ -25,13 +25,16 @@ sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 from capability_ui.panels import STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
 
-from place_container import spots, ui  # noqa: E402
+from place_container import spots, table_view, ui  # noqa: E402
+from place_container.scene import NoTableMask  # noqa: E402
 
 METHODS = {
     "_place_here",
     "_place_here_run",
     "_pick_spot",
     "_find_spots",
+    "_pick_spot_view",
+    "_look",
     "_hand_exclusion",
     "_table_z",
     "_marked_spot",
@@ -59,7 +62,7 @@ PLAN = SimpleNamespace(BOWL_RADIUS=0.055, LIP_WIDTH=0.03175, Refused=Refused)
 def load(**scope):
     """_PanelContext and the Capability class with only METHODS, no bases."""
     tree = ast.parse(NODE.read_text())
-    body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_PanelContext"]
+    body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("_PanelContext", "_Overlay")]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
     cls.bases = []
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
@@ -83,6 +86,7 @@ class FakeCtx:
     def __init__(self, script=(), session=True):
         self.script, self.session = list(script), session
         self.sent, self.progressed = [], []
+        self.overlays, self.overlay_visible = [], []
         self.events = collections.deque()
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -97,6 +101,14 @@ class FakeCtx:
                 events = [press("done")] if "done" in buttons else []
             with self._lock:
                 self.events.extend(events)
+        return self.session
+
+    def publish_overlay_image(self, image):
+        self.overlays.append(image)
+        return self.session
+
+    def set_overlay_visible(self, visible):
+        self.overlay_visible.append(visible)
         return self.session
 
     def poll_ui_event(self):
@@ -137,8 +149,11 @@ CFG = {
     "scene_wait_s": 3.0,
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     "scene_info_topic": "/scene_camera/color/camera_info",
-    "detections_topic": "/perception/object_detections",
+    "detections_topic": "/perception/object_detections_raw",
     "max_spot_age_min": 30.0,
+    "picker_view": False,  # the tappable spots; the picture picker's own tests turn it on
+    "scene_color_topic": "/scene_camera/color/image_raw",
+    "view_frames": 5,
 }
 
 
@@ -159,6 +174,11 @@ def make():
             time=time,
             rammp_arm=SimpleNamespace(FRAME="arm_mount"),
             SceneCamera=camera or Mock(side_effect=AssertionError("no camera in mock")),
+            NoTableMask=NoTableMask,
+            table_view=table_view,
+            threading=threading,
+            SimpleNamespace=SimpleNamespace,
+            _image_msg=lambda image: image,
         )
         node = scope["Capability"]()
         node.test_ctx = ctx
@@ -372,6 +392,20 @@ def test_a_camera_that_isnt_ready_says_so(make):
     node._act.assert_not_called()
 
 
+def test_no_table_mask_from_the_segmenter_says_so_and_offers_no_spots(make):
+    """The segmenter runs but hasn't found the table: no depth-only guess at it, the picker says why."""
+    grabbed = Mock()
+    grabbed.grab.side_effect = NoTableMask(
+        "the segmenter didn't see the table in 3 s (/perception/object_detections_raw: no table mask)"
+    )
+    node, ctx = make([[press("stop")]], mock=False, camera=Mock(return_value=grabbed))
+    with pytest.raises(Cancelled):
+        node._place_here({}, ctx)
+    picker = picker_panels(ctx)[0]
+    assert picker["objects"] == [] and "can't make out the table" in picker["panel"]["message"]
+    assert "isn't sending images" not in picker["panel"]["message"]
+
+
 def test_an_uncalibrated_camera_still_lets_the_marked_spot_place(make):
     """Before the scene camera is calibrated there is no tf from it to the arm: the picker says so (not "isn't sending
     images") and Use marked spot still places."""
@@ -398,3 +432,46 @@ def _no_ui_wrap(monkeypatch):
     from capability_ui import panels as ui_panels
 
     monkeypatch.setattr(ui_panels, "WRAP_CHARS", 10**6)
+
+
+# -- the picture picker (picker_view): the table as a picture, the container's outline at the spot with the most room
+
+
+def test_the_picture_picker_shows_the_spot_and_places_there(make):
+    node, ctx = make([[press("place")]])
+    node.cfg["picker_view"] = True
+    result = node._place_here({}, ctx)
+    action, params, _ = node._act.call_args.args
+    assert action == "place_here"
+    assert params["table_z"] == pytest.approx(spots.MOCK_TABLE["z"] + CFG["table_z_bias"], abs=0.003)
+    x, y = params["x"], params["y"]
+    assert 0.70 <= np.hypot(x, y) <= 1.10  # in reach
+    for _, (x0, y0), (x1, y1), _ in spots.MOCK_BOXES:  # clear of the cup and the microwave
+        gap = np.hypot(max(x0 - x, 0, x - x1), max(y0 - y, 0, y - y1))
+        assert gap >= PLAN.BOWL_RADIUS + PLAN.LIP_WIDTH + CFG["spot_clearance"] - 0.015
+    assert result["spot"] == params
+    picker = picker_panels(ctx)[0]
+    assert picker["panel"]["message"].startswith("The yellow circle") and picker["objects"] is None
+    assert [b["label"] for b in picker["panel"]["buttons"]] == ["Place here", "Look again", "Stop"]
+    assert ctx.overlays and ctx.overlays[0].shape == (500, 800, 3)  # the picture, on the overlay feed
+    assert ctx.overlay_visible == [True, False]  # shown while asking, hidden after
+
+
+def test_the_picture_picker_looks_again(make):
+    node, ctx = make([[press("look")], [press("place")]])
+    node.cfg["picker_view"] = True
+    node._place_here({}, ctx)
+    assert len(picker_panels(ctx)) == 2 and node._act.call_count == 1
+
+
+def test_the_picture_picker_says_why_there_is_no_spot(make):
+    grabbed = Mock()
+    grabbed.grab.side_effect = NoTableMask("the segmenter didn't see the table in 3 s (x: no table mask)")
+    node, ctx = make([[press("stop")]], mock=False, camera=Mock(return_value=grabbed))
+    node.cfg["picker_view"] = True
+    with pytest.raises(Cancelled):
+        node._place_here({}, ctx)
+    picker = picker_panels(ctx)[0]
+    assert "can't make out the table" in picker["panel"]["message"]
+    assert [b["label"] for b in picker["panel"]["buttons"]] == ["Look again", "Stop"] and not ctx.overlays
+    node._act.assert_not_called()

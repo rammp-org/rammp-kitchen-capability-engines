@@ -103,6 +103,17 @@ def error_panel(action_id, message):
     }
 
 
+VIEW = (
+    "The yellow circle is where the container will go: the free spot on the table with the most room (green is "
+    "where it fits). Press Place here to put it there, or Look again."
+)
+
+
+def view_message(note=""):
+    """The picture picker's text (node._pick_spot_view): `note` (why it is asking again) first."""
+    return f"{note}{VIEW}"
+
+
 def pick_message(n_spots, note=""):
     """The picker's text: `note` (why it is asking again) first."""
     return f"{note}{PICK} ({n_spots} free spots shown.)"
@@ -140,6 +151,12 @@ _PROBLEMS = (
         r"depth image is empty",
         "The scene camera's depth image is empty.",
         f"Check that the scene camera is running, {LOOK_AGAIN}.",
+    ),
+    (
+        # SceneCamera.grab: the segmenter runs but hasn't found the table (out of view, or covered by the arm)
+        r"segmenter didn't see the table",
+        "The robot can't make out the table in the scene camera's view.",
+        f"Make sure the table is in front of the arm and nothing blocks the camera's view of it, {LOOK_AGAIN}.",
     ),
     (
         r"sees no table in reach",

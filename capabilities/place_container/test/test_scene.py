@@ -42,3 +42,27 @@ def test_a_transform_becomes_a_matrix():
     T = scene.matrix(tf)
     np.testing.assert_allclose(T[:3, :3] @ [1, 0, 0], [0, 1, 0], atol=1e-12)
     np.testing.assert_allclose(T[:3, 3], [1, 2, 3])
+
+
+def header(t):
+    return NS(stamp=NS(sec=int(t), nanosec=round((t - int(t)) * 1e9)))
+
+
+def detections(t, *classes):
+    objs = [NS(perception_class=c, mask_id=i + 1, state=0, STATE_VISIBLE=0) for i, c in enumerate(classes)]
+    return NS(header=header(t), objects=objs)
+
+
+def test_a_mask_is_used_with_the_depth_frame_it_was_computed_on():
+    depths = [NS(header=header(10.0 + k / 15)) for k in range(6)]
+    assert scene.paired(depths, detections(10.0 + 2 / 15, "microwave", "table")) is depths[2]
+
+
+def test_no_table_mask_or_no_matching_depth_frame_is_no_pair():
+    depths = [NS(header=header(10.0 + k / 15)) for k in range(6)]
+    assert scene.paired(depths, None) is None
+    assert scene.paired(depths, detections(10.0, "microwave")) is None  # no table
+    assert scene.paired(depths, detections(9.0, "table")) is None  # its depth frame is gone
+    unmasked = detections(10.0, "table")
+    unmasked.objects[0].mask_id = 0
+    assert scene.paired(depths, unmasked) is None

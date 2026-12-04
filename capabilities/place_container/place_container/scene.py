@@ -2,18 +2,22 @@
 segmenter's detections and tf, all for the running action only (create_action_subscription /
 create_action_tf_buffer: the engine destroys them when the action ends). Read-only: nothing here moves anything.
 
-`grab()` returns a spots.Scene in the arm's frame. The conversions (`depth_metres`, `label_array`, `matrix`) are
-plain functions, tested without ROS.
+`grab()` returns a spots.Scene in the arm's frame. With the segmenter's detections it waits for a frame that has the
+table's mask and uses the depth frame that mask was computed on (same stamp): the segmenter answers ~0.2 s after
+the image, so the newest depth would not be the mask's, and a fresh subscription has depth before any mask. The
+conversions (`depth_metres`, `label_array`, `matrix`) and `paired` are plain functions, tested without ROS.
 """
 
+import collections
 import threading
 import time
 
 import numpy as np
 
-from . import spots
+from . import spots, table_view
 
-DETECTIONS_MAX_AGE_S = 1.0  # detections this far from the depth frame's stamp are not used with it
+DEPTH_KEEP = 30  # depth frames kept (~2 s at 15 Hz) to find the one a mask was computed on
+PAIR_TOL_S = 0.005  # a mask and its depth frame: the same image stamp (the segmenter copies the image's header)
 DEPTH_SCALE = {"16UC1": 0.001, "mono16": 0.001, "32FC1": 1.0}  # encoding -> metres per unit
 
 
@@ -57,21 +61,41 @@ def stamp_s(header):
     return header.stamp.sec + header.stamp.nanosec * 1e-9
 
 
+def paired(depths, dets, table_class=spots.TABLE_CLASS):
+    """The depth frame in `depths` that `dets` (ObjectDetections) was computed on, if `dets` has the table's mask;
+    else None."""
+    if dets is None or not any(
+        o.perception_class == table_class and o.mask_id and o.state == o.STATE_VISIBLE for o in dets.objects
+    ):
+        return None
+    t = stamp_s(dets.header)
+    return next((d for d in reversed(depths) if abs(stamp_s(d.header) - t) <= PAIR_TOL_S), None)
+
+
+class NoTableMask(RuntimeError):
+    """The segmenter's detections came, but none with the table's mask in time."""
+
+
 class SceneCamera:
     """Subscribes for the running action: make it inside execute()."""
 
-    def __init__(self, node, base_frame, depth_topic, info_topic, detections_topic=""):
+    def __init__(self, node, base_frame, depth_topic, info_topic, detections_topic="", color_topic=""):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
 
         self.node, self.base_frame = node, base_frame
         self.topics = (depth_topic, info_topic, detections_topic)
+        self.color_topic = color_topic
         self._lock = threading.Lock()
-        self._depth = self._info = self._detections = None
+        self._depths = collections.deque(maxlen=DEPTH_KEEP)
+        self._colors = collections.deque(maxlen=DEPTH_KEEP) if color_topic else None
+        self._info = self._detections = None
         self.tf = node.create_action_tf_buffer()
         qos = qos_profile_sensor_data
-        node.create_action_subscription(Image, depth_topic, self._set("_depth"), qos)
+        node.create_action_subscription(Image, depth_topic, self._add_depth, qos)
         node.create_action_subscription(CameraInfo, info_topic, self._set("_info"), qos)
+        if color_topic:  # the picker's picture: the colour frame of the same stamp as the depth
+            node.create_action_subscription(Image, color_topic, self._add_color, qos)
         self.detections = False
         if detections_topic:
             try:
@@ -82,6 +106,14 @@ class SceneCamera:
                 node.create_action_subscription(ObjectDetections, detections_topic, self._set("_detections"), qos)
                 self.detections = True
 
+    def _add_depth(self, msg):
+        with self._lock:
+            self._depths.append(msg)
+
+    def _add_color(self, msg):
+        with self._lock:
+            self._colors.append(msg)
+
     def _set(self, name):
         def store(msg):
             with self._lock:
@@ -89,18 +121,37 @@ class SceneCamera:
 
         return store
 
-    def grab(self, timeout_s, checkpoint=lambda: None):
-        """The newest frame as a spots.Scene, waiting up to `timeout_s` for depth, camera_info and tf. Raises
-        RuntimeError (why) when something is missing."""
+    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None):
+        """The newest frame as a spots.Scene, waiting up to `timeout_s` for depth, camera_info, tf and (with the
+        segmenter's detections) a frame with the table's mask, (with a colour topic) its colour frame as
+        `scene.rgb`, and (`newer_than`, a stamp in s) a frame after that one. Raises RuntimeError (why) when
+        something is missing: NoTableMask when only the mask is."""
         from rclpy.time import Time
 
         deadline = time.monotonic() + timeout_s
-        why = ""
+        why, no_mask = "", False
         while True:
             checkpoint()
             with self._lock:
-                depth, info, dets = self._depth, self._info, self._detections
-            if depth is None or info is None:
+                depths, info, dets = list(self._depths), self._info, self._detections
+                colors = list(self._colors) if self._colors is not None else None
+            depth = (paired(depths, dets) if self.detections else depths[-1]) if depths else None
+            no_mask = bool(depths) and info is not None and depth is None
+            color = None
+            if depth is not None and colors is not None:
+                t = stamp_s(depth.header)
+                color = next((c for c in reversed(colors) if abs(stamp_s(c.header) - t) <= PAIR_TOL_S), None)
+            if newer_than is not None and depth is not None and stamp_s(depth.header) <= newer_than + PAIR_TOL_S:
+                why = "no new frame from the scene camera since the last one"
+            elif colors is not None and depth is not None and color is None:
+                why = f"no colour frame with the depth frame's stamp ({self.color_topic})"
+            elif no_mask:
+                why = (
+                    f"the segmenter didn't see the table in {timeout_s:.0f} s ({self.topics[2]}: "
+                    + ("no detections" if dets is None else "no table mask")
+                    + ")"
+                )
+            elif depth is None or info is None:
                 why = f"no depth or camera_info from the scene camera ({self.topics[0]}, {self.topics[1]})"
             else:
                 frame = depth.header.frame_id.lstrip("/") or info.header.frame_id.lstrip("/")
@@ -111,7 +162,7 @@ class SceneCamera:
                 else:
                     break
             if time.monotonic() > deadline:
-                raise RuntimeError(why)
+                raise (NoTableMask if no_mask else RuntimeError)(why)
             time.sleep(0.05)
         d = depth_metres(depth)
         if (info.width, info.height) != (d.shape[1], d.shape[0]):
@@ -120,9 +171,11 @@ class SceneCamera:
                 "depth must be aligned to colour"
             )
         labels, objects = None, ()
-        if dets is not None and abs(stamp_s(dets.header) - stamp_s(depth.header)) <= DETECTIONS_MAX_AGE_S:
+        if self.detections:  # paired with this depth frame above
             labels = label_array(dets.label_image)
             objects = [(o.perception_class, int(o.mask_id)) for o in dets.objects if o.state == o.STATE_VISIBLE]
-        return spots.Scene(
+        scene = spots.Scene(
             d, np.asarray(info.k).reshape(3, 3), matrix(tf.transform), labels, objects, stamp_s(depth.header), "camera"
         )
+        scene.rgb = table_view.rgb_array(color) if color is not None else None
+        return scene

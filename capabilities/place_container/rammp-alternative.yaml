@@ -140,10 +140,17 @@ params:
   # Mock only: place fails at this phase (carry, lower, open, return), to try the UI's error panel.
   mock_fail: ""
   # place_here's tap-to-place (place_container/spots.py): the scene camera's depth (aligned to colour), its
-  # camera_info, and the scene segmenter's detections (the table's mask; "" = a plane fit to the depth only).
+  # camera_info, and the scene segmenter's own detections with their masks (the table's; "" = a plane fit to the
+  # depth only). Not /perception/object_detections: odom3d's tracked objects there carry no masks.
   scene_depth_topic: /scene_camera/depth/image_rect_raw
   scene_info_topic: /scene_camera/color/camera_info
-  detections_topic: /perception/object_detections
+  detections_topic: /perception/object_detections_raw
+  # place_here's picker as a picture (place_container/table_view.py): the table as a coloured point cloud seen from
+  # above at an angle, where the container fits shaded green, its outline at the spot with the most room; Place
+  # here places there. false = the tappable spots on the camera image. view_frames: frames fused for it.
+  picker_view: true
+  scene_color_topic: /scene_camera/color/image_raw
+  view_frames: 5
   # Wait this long (s) for the scene camera's depth, camera_info and tf.
   scene_wait_s: 3.0
   # The offered spots: this far apart (m); the table must reach this far past the container's footprint (m);
@@ -221,4 +228,4 @@ subscribes:
   - /scene_camera/color/image_raw
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
-  - /perception/object_detections
+  - /perception/object_detections_raw
