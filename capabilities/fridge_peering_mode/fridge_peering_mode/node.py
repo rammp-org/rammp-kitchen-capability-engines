@@ -558,7 +558,9 @@ class Capability(CapabilityEngine):
         rammp-kitchen-capability-engines#86: peering is offered only while the gripper holds
         nothing and the fridge (`instance_id`) is `opened`. `world_state_checking_bypass`
         (rammp-orchestrator#15), true by default, skips only this world-state gating -- it does
-        not skip the allow_execute readiness refusal above, which isn't world-state based."""
+        not skip the allow_execute readiness refusal above, which isn't world-state based.
+        `gripper.holding` is written by a successful pick (FoodPicker.run, and _mock_peer's
+        scripted outcome) -- it stays set until a place/release capability elsewhere clears it."""
         offered = super().availability(instance_id, world_state)
         offered = [a for a in offered if a.action_id in ui_flow.UI_ACTIONS]
         why = ""
@@ -621,6 +623,7 @@ class Capability(CapabilityEngine):
         )
         self._mock_wait(ctx, MOCK_PICK_S)
 
+        ctx.write_world_state(gripper={"holding": target["instance_id"]})
         ctx.update_user_panel(
             panel_json={"title": "Fridge", "message": f"Done: picked up the {kind} (mock)."}
         )
