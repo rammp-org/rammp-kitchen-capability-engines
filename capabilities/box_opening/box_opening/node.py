@@ -677,6 +677,17 @@ MOCK_OUTCOME_CYCLE = (
         lines=("[press_demo] STOP: no button from the look pose (mock) — nothing was pressed",),
     ),
     MockOutcome("not_home", "run", prefix=0, exit_code=3, lines=("STOP: the arm did not get home before the press",)),
+    # (box opening's) as the real run says it since 2026-12-03: after the find, before the arm reaches out
+    MockOutcome(
+        "no_spot",
+        "run",
+        prefix=1,
+        exit_code=1,
+        lines=(
+            "[press_demo] STOP: no spot for the lid on the table the scene camera measured (mock) — the arm has not "
+            "reached out, nothing was pressed",
+        ),
+    ),
     MockOutcome(
         "contact_early", "run", prefix=2, exit_code=1, lines=("STOP: something else is in the way of the press",)
     ),
@@ -1381,6 +1392,9 @@ ARM_HOLDS_SAID = re.compile(r"\bholds\b|did not get home")
 STOP_CODES = (
     (re.compile(r"not starting"), "not_ready", True),
     (re.compile(r"NO BOX"), "not_found", True),
+    # (box opening's) no spot for the lid on the scene camera's map, chosen before the arm reaches out
+    # (tasks/reach_lid_off.choose_spot_before_press): the run ends there, nothing pressed, the box shut
+    (re.compile(r"no spot for the lid"), "no_spot", True),
     (ARM_HOLDS_SAID, "arm_holds", False),
     # the press's contact off the band around the cameras' top, none, or its watch failed
     # (tasks/press_contact): stopped there, back up and home

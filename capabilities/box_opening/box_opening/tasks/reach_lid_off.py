@@ -74,27 +74,32 @@ after the press as before (reach_press._fly_way_in).
           it no farther than REGRIP_MAX_M from where the box was last seen
           from there, the hand comes down to it once more (GRIP_TRIES). On air again,
           or no knob, or no way down to it: home.
-  SPOT    where the lid goes, from the scene camera (owner 2026-10-29: "in
-          parallel will pressing/opening the box so we can seemlesly grab
-          the lid and move it to the safe location without stopping or
-          interuptions"): its map of the table, the arm it saw taken out
-          (spot_map), the room on it judged while the press flies
-          (room_ahead, lid_spots), ranked by how far the
-          hand turns from where the clear ends; the first spot the hand
-          reaches straight down (drop_reachable) whose carry and home after
-          the set-down both plan. Nothing clear: the most room seen, then
-          beside the box, then the nearest table point the hand reaches,
-          off the box (spot_candidates) — one line says which, and why.
-          Every one of them on table the cameras measured this run, the
-          whole lid and the hand (clear_table.off_table; owner 2026-11-17,
-          after a lid let go over the floor: the "it should go no matter
-          what" of 2026-10-28 ends there). No such spot among those: more
-          are looked for before anything else (wider_candidates: the whole
-          of the measured table, then the hand leaning as far as the
-          press's own look does, SETDOWN_LEAN_MAX_DEG; and once more on a
-          map with a fresh wrist frame in it where the one in hand was not
-          made where the arm stands: SpotSearch). Still none: the lid goes
-          back on the box (put_lid_back), said.
+  SPOT    where the lid goes, chosen BEFORE the press (owner 2026-12-03:
+          "the drop-off spot is mapped and checked before the press, no
+          wrist look to validate it"; choose_spot_before_press, called by
+          reach_press before the arm reaches out): the scene camera's map of
+          the table, the arm it saw taken out (spot_map), the room on it
+          (lid_spots), the first spot the hand reaches straight down
+          (drop_reachable) whose carry — from where the lift will end, the
+          grip estimated from the proof's stroke over the cameras' button —
+          and home after the set-down both plan. Nothing clear: the most
+          room seen, then beside the box, then the nearest table point the
+          hand reaches, off the box (spot_candidates) — one line says which,
+          and why. Every one of them on table the cameras measured this
+          run, the whole lid and the hand (clear_table.off_table; owner
+          2026-11-17, after a lid let go over the floor: the "it should go no
+          matter what" of 2026-10-28 ends there). No such spot among those:
+          more are looked for (wider_candidates: the whole of the measured
+          table, then the hand leaning as far as the press's own look does,
+          SETDOWN_LEAN_MAX_DEG). Still none: the run ends before the arm
+          reaches out (no_spot). The hand comes down at every spot with its
+          wrist camera toward the box, and the grip turns it so about the
+          knob (toward_bowl, carry_turn: the camera trails the lid).
+  AFTER   the lift, the carry flies to that spot, planned from where the
+          arm stands (CarrySearch, _choose_spot); only where that carry does
+          not plan is another spot looked for, on the same map, by the same
+          rules (SpotSearch); none: the lid goes back on the box
+          (put_lid_back), said.
   LIFT    the close, then the lid straight up off the canister
           (lift_off_m), ONE execution; at its top, the lid still over the
           box, the fingers read (SLIP_CHECK, _lift_top): out of the grip
@@ -104,12 +109,10 @@ after the press as before (reach_press._fly_way_in).
           volume (as the way home's clear), the carry to the spot and down
           onto the table: ONE execution. Where no spot's carry and home
           planned ahead, as before: the lift, then the clear alone, the carry
-          to the scene camera's best spot planned while the clear flies
-          (carry_ahead), and there the lid's one stop, the spot look: the
-          wrist camera's frame — the held lid, the hand and the box taken
-          out of it — pooled with the scene camera's map (choose_and_carry);
-          the carry planned ahead flies where the spot chosen there is its
-          own, else the carry to it is planned there.
+          to the spot planned while the clear flies (carry_ahead), and there
+          the lid's one stop (choose_and_carry): the carry planned ahead
+          flies where it is the spot's, else the carry is planned there; no
+          wrist look (owner 2026-12-03).
   PLACE   the fingers open only where the set-down's watch felt the lid
           meet the table, at about the height the run has for it
           (SetdownContact): then as the retreat back up to the carry's
@@ -1057,7 +1060,8 @@ def lid_way_refusal(ctx, tmap, pts, held, table_z):
        there: the lid's disc and the hand over it, as clear_spots asks the straight way from the
        box (clear_table.carry_clearance_fast: LID_CLEAR_M, HAND_PARTS' own margins, UP_SLACK_M),
        asked here of the flown path stretch by stretch at the height the lid has on each, over the
-       table at `table_z`.
+       table at `table_z` — the wrist camera's disc left out where hand_way_refusal asks the camera
+       where it really is along the path (camera_on_path: LaterWay.path asks both).
 
     The canister is lid_low_over_box's (plan_carry asks both)."""
     states = _path_states(pts)
@@ -1073,12 +1077,15 @@ def lid_way_refusal(ctx, tmap, pts, held, table_z):
         return None
     m = ctx.model
     lid_r, lid_h = 0.5 * max(float(m.lid_dims[0]), float(m.lid_dims[1])), float(m.lid_dims[2])
+    camera = not camera_on_path()  # (the wrist camera where it really is along the path: hand_way_refusal's)
     last = 0
     for i in range(1, len(states)):
         if i < len(states) - 1 and math.hypot(*(xy[i] - xy[last])) < tmap.cell:
             continue
         over = float(low[last : i + 1].min()) - float(table_z)  # the lid's lowest point over the table on this stretch
-        room, what, at = clear_table.carry_clearance_fast(tmap, xy[last], xy[i], lid_r, over + lid_h, lid_h)
+        room, what, at = clear_table.carry_clearance_fast(
+            tmap, xy[last], xy[i], lid_r, over + lid_h, lid_h, camera=camera
+        )
         if room < 0.0:
             return (
                 "%s would pass %.0f mm inside what it must keep from what stands near [%.2f, %.2f], the lid %.0f mm "
@@ -1281,19 +1288,12 @@ def drop_reachable(ctx, drop, q_start, seeds=(), held=None, stands=None, q_grip=
     return None if stands is None else stands(drop, pts)
 
 
-# ---- where the lid goes, chosen with the lid lifted -----------------------
+# ---- where the lid goes -----------------------------------------------------
 
-# The spot look: the first new frame shot once the arm stands still
-# (runner.wait_still, which took over depth_press.look's blind 0.3 s
-# settle), within SPOT_FRAME_S
-SPOT_FRAME_S = 1.0
-# What of the wrist's frame is not the table: nearer the lens than this —
-# the fingers and the lid in them, 116-190 mm off (the OAK's stereo drops
-# most of it) — and inside the held lid's column, its radius plus this
-# (the lid, and what it hides), and the box's footprint (clear_table's
+# What of the wrist's frame at the look pose is not the table (aim_cloud): nearer the lens than this —
+# the fingers, 116-190 mm off (the OAK's stereo drops most of it) — and the box's footprint (clear_table's
 # BOX_CLEAR_M past it: the box, which every spot keeps clear of anyway)
 WRIST_HAND_M = 0.20
-HELD_LID_CLEAR_M = 0.03
 # The wrist's frame at the look pose (the reach-aim's, before the press)
 # sees the table round the box from above, where the scene camera, 14 cm
 # over it, sees it edge-on: pooled into the room map (aim_cloud), offline
@@ -1439,94 +1439,6 @@ def _say_setdown_table(spot_z, moved, table_z):
         )
 
 
-def spot_look(node, watcher, runner):
-    """The wrist camera's points in the base frame (press_demo.wrist_points)
-    from its first frame shot once the arm stands still (runner.wait_still,
-    noted 'still' before the spot look), or None: no camera, no node, no
-    new frame within SPOT_FRAME_S, or no pose for it. Noted 'spot_look':
-    how many points, else why none (spot_look_why), and the frame kept
-    (captures/wrist-spot-look-*): 2026-10-29 10:28's look gave the room map
-    no points, and nothing said whether it had no frame, no pose for it or
-    no depth in range with the lid in the fingers."""
-    from box_opening.perception.depth_source import camera_pose_at
-    from box_opening.tasks.press_demo import _spin_detect, wrist_points
-
-    g = getattr(watcher, "grab", None)
-    if node is None or g is None:
-        runner.note("spot_look", points=0, why="no wrist camera" if g is None else "no node to spin")
-        return None
-    runner.wait_still("spot-look")
-    after = node.get_clock().now().nanoseconds
-    t_end = time.monotonic() + SPOT_FRAME_S
-    posed = True  # every new frame so far had its pose
-    while time.monotonic() < t_end:
-        _spin_detect(node)
-        if g.color_stamp is not None and g.depth is not None and dp._stamp_ns(g.color_stamp) > after:
-            pts = wrist_points(watcher)
-            if pts is None and camera_pose_at(g) is None:
-                # TF does not hold the frame's stamp yet: it lands after the frame (/tf at
-                # 16 Hz, a frame ~36 ms late), so ask again, for this frame or the next, until
-                # SPOT_FRAME_S. 2 of 6 logged spot looks ended here with ~0.9 s left
-                posed = False
-                continue
-            n = 0 if pts is None else len(pts)
-            runner.note("spot_look", points=n, why=None if n else spot_look_why(g), frame=_keep_spot_frame(g, n))
-            return pts
-    why = "no new wrist frame" if posed else "no camera pose at the new frames' stamps (TF)"
-    runner.note("spot_look", points=0, why="%s within %.1f s of the arm standing still" % (why, SPOT_FRAME_S))
-    return None
-
-
-def spot_look_why(g):
-    """Why the wrist frame `g` (press_demo.wrist_points') gave no points: no
-    pose for it at its stamp (camera_pose_at), or what its depth held —
-    how many pixels read nothing, how many stood nearer the lens than
-    clear_table.WRIST_NEAREST_M (the fingers and the lid in them) or past
-    its 2 m."""
-    from box_opening.perception.depth_source import camera_pose_at
-
-    if getattr(g, "k", None) is None:
-        return "no camera intrinsics"
-    try:
-        if camera_pose_at(g) is None:
-            return "no camera pose at the frame's stamp (TF)"
-    except Exception as e:  # what the note says, never what stops the run
-        return "the camera pose failed (%s)" % e
-    d = np.asarray(g.depth, np.float32)
-    seen = np.isfinite(d) & (d > 0)
-    near = seen & (d <= clear_table.WRIST_NEAREST_M)
-    far = seen & (d >= 2.0)
-    return "no depth in range: of %d pixels %d read nothing, %d nearer than %.2f m, %d past 2 m" % (
-        d.size,
-        int(d.size - seen.sum()),
-        int(near.sum()),
-        clear_table.WRIST_NEAREST_M,
-        int(far.sum()),
-    )
-
-
-def _keep_spot_frame(g, n):
-    """The spot look's frame into captures/wrist-spot-look-<stamp>/
-    (press_demo._save_wrist_frame, written on a thread off the carry's
-    planning; the newest AIM_CAPTURES_KEPT kept). Its folder, or None
-    where there is no frame or no pose to keep it with."""
-    from box_opening.tasks.press_demo import CAPTURES_DIR, _prune_captures, _save_wrist_frame, capture_stamp
-
-    if getattr(g, "color", None) is None or getattr(g, "k", None) is None:
-        return None
-    try:
-        out = _save_wrist_frame(
-            g,
-            CAPTURES_DIR / ("wrist-spot-look-%s" % capture_stamp()),
-            "the spot look, the lid lifted: %d table points" % n,
-            background=True,
-            after=lambda: _prune_captures("spot-look"),
-        )
-    except Exception:  # a frame that cannot be kept costs the note its folder, never the run
-        return None
-    return None if out is None else str(out)
-
-
 def _off_line(pts, line, clear_m):
     """`pts` without those within `clear_m` of the polyline `line`."""
     keep = np.ones(len(pts), bool)
@@ -1538,57 +1450,20 @@ def _off_line(pts, line, clear_m):
     return pts[keep]
 
 
-def wrist_table(ctx, pts, q, lens_in_hand=None):
-    """The wrist's points `pts` with what is not the table taken out, the
-    arm at joints `q` holding the lid: nearer the lens than WRIST_HAND_M
-    (the hand, the fingers, the lid in them), inside the held lid's column
-    (its radius and HELD_LID_CLEAR_M round the pads: the lid, and what it
-    hides) and over the box's footprint. `lens_in_hand`: the wrist lens
-    from the tool frame, as the grabber has it (wrist_lens_in_hand_m: the
-    robot's own calibration on this run's tool frame, d405.wrist_lens_in_hand;
-    None, a stand-in grabber's: the fitted mount on a tool frame 0.120 out)."""
-    from box_opening.runtime import approach
-    from box_opening.tasks.press_demo import container_half
-
-    pts = np.asarray(pts, float)
-    if not len(pts):
-        return pts
-    R, t = approach._chain().fk(list(q))
-    R, t = np.asarray(R, float), np.asarray(t, float)
-    lens = t + R @ np.asarray(lens_in_hand if lens_in_hand is not None else (0.0, 0.065, -0.105), float)
-    pads = t + R @ np.asarray(dp.DOWN_CONTACT_TOOL, float)
-    lid_r = 0.5 * max(float(ctx.model.lid_dims[0]), float(ctx.model.lid_dims[1]))
-    bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
-    keep = np.linalg.norm(pts - lens, axis=1) > WRIST_HAND_M
-    keep &= np.hypot(pts[:, 0] - pads[0], pts[:, 1] - pads[1]) > lid_r + HELD_LID_CLEAR_M
-    keep &= np.hypot(pts[:, 0] - bx, pts[:, 1] - by) > container_half(ctx.model) + clear_table.BOX_CLEAR_M
-    return pts[keep]
-
-
-def spot_map(ctx, wrist, q, scene_fix, scene_q, table_z, lens_in_hand=None, more=()):
+def spot_map(ctx, scene_fix, scene_q, table_z):
     """The table map the lid's spot is chosen on (clear_table.table_map, as
-    press_demo.room_map builds it): the wrist's frame taken with the lid
-    lifted (`wrist`, wrist_table'd at the arm's joints `q`), pooled with the
-    scene camera's points of the table — moved by its error at the box (the
-    aim measured where the box is), what was the arm when it looked (its
-    centre line at `scene_q`, clear_table.ARM_CLEAR_M round it: flatbot
-    stood at HOME) left out. `more`: [(points, joints)], the wrist's frames
-    of this run's earlier looks with the lid in the fingers, pooled in as
-    that one is (SpotSearch.look_again: each look sees another part of the
-    table). None where none shows a table."""
-    clouds = []
+    press_demo.room_map builds it): the scene camera's points of the table —
+    moved by its error at the box (the aim measured where the box is), what
+    was the arm when it looked (its centre line at `scene_q`,
+    clear_table.ARM_CLEAR_M round it: flatbot stood at HOME) left out. No
+    wrist frame (owner 2026-12-03: the spot is chosen before the press, with
+    no wrist look). None where it shows no table."""
     scene = _scene_cloud(ctx, scene_fix, scene_q, table_z)
-    if scene is not None:
-        clouds.append(scene)
-    tz = scene[1] if scene is not None else float(table_z)
-    for pts, at in [(wrist, q), *more]:
-        if pts is not None and len(pts):
-            clouds.append((wrist_table(ctx, pts, at, lens_in_hand), tz))
-    if not clouds:
+    if scene is None:
         log.info("[press_demo] no map of the table for the lid: no camera kept points of it")
         return None
     why = []
-    tmap = clear_table.table_map(clouds, ctx.cpose.xyz[:2], why=why)
+    tmap = clear_table.table_map([scene], ctx.cpose.xyz[:2], why=why)
     if tmap is None:
         log.info("[press_demo] no map of the table for the lid: %s" % "; ".join(why))
     return tmap
@@ -1768,6 +1643,122 @@ def no_land_note(ctx, drop):
     }
 
 
+# ---- the wrist camera toward the bowl ---------------------------------------
+
+# THE WRIST CAMERA TOWARD THE BOWL (owner 2026-12-03, with the lid's spot chosen before the press): from the
+# grip to the set-down the hand's turn about the vertical keeps the wrist camera on the box's side — the hand's
+# y axis, the camera's side of it (clear_table.HAND_PARTS), heading from where the lid is set down to the box's
+# centre. The camera trails the lid on the carry, over what the lid has just come over, and never leads into
+# table the scene camera did not map. The set-down comes down so turned at every spot straight down
+# (toward_bowl); the grip turns the hand so about the knob (round: the grip is the same whichever way the hand
+# faces) as far as the arm turns it there (GRIP_TURN_TRIES), and the lift and the clear hold it. Its room on
+# the carry is then asked where it really is, not as the disc a hand that may turn any way sweeps
+# (camera_on_path): run 20261203-204746 refused every spot's carry as "the wrist camera would pass 25 mm inside
+# what it must keep from what stands near [0.61, 0.02]" — the disc round the hand over the box's middle, 100 mm
+# from the 0.6 m cabinet beside the box — with the camera 0.25 m over the box's rim. Not flown.
+# The grip's turn, as a share of the whole: the first of these the arm turns the hand by over the knob (the turn
+# in free air at the rise's top, the way down after it), the hand and the wrist kept out of what the scene camera
+# saw standing round the box (_grip_turn_check). 0: the press's own attitude, as before
+GRIP_TURN_TRIES = (1.0, 0.5, 0.0)
+
+
+def camera_heading(quat):
+    """Which way the wrist camera stands from the hand at `quat`, about the vertical: the heading of the hand's
+    y axis (toward the camera) in the base frame, rad. A reach-out's hand leans about its x axis, which stays
+    level: its y axis tilts, its heading does not change."""
+    from box_opening.perception.d405 import quat_to_mat
+
+    R = np.asarray(quat_to_mat(*quat), float)
+    return math.atan2(float(R[1, 1]), float(R[0, 1]))
+
+
+def bowl_heading(ctx, xy):
+    """The heading from `xy` to the box's centre (ctx.cpose), rad."""
+    return math.atan2(float(ctx.cpose.xyz[1]) - float(xy[1]), float(ctx.cpose.xyz[0]) - float(xy[0]))
+
+
+def bowl_turn(ctx, quat, xy):
+    """How far the hand at `quat` over `xy` turns about the vertical (rad, -pi..pi) for its wrist camera to
+    head to the box's centre (bowl_heading)."""
+    return math.remainder(bowl_heading(ctx, xy) - camera_heading(quat), 2 * math.pi)
+
+
+def toward_bowl(ctx, d):
+    """The spot `d` with the hand that sets the lid down there turned so its wrist camera heads to the box's
+    centre: the spot's yaw, the turn from the press attitude there (press_demo.place_quat). A LeanSpot as it
+    is: its hand faces the spot from the arm (reach_press.reach_quat), whatever its yaw."""
+    if _spot_lean(d) != 0.0:
+        return d
+    return dataclasses.replace(d, yaw=bowl_turn(ctx, ctx.model.press_quat(d.xyz), d.xyz))
+
+
+def carry_turn(ctx, quat, drop):
+    """How far the hand gripping the knob at `quat` turns about the vertical for its wrist camera to head as
+    it will at the set-down at `drop` (toward_bowl): from the spot to the box's centre. Held from the grip on,
+    the camera trails the lid all the way out."""
+    return math.remainder(bowl_heading(ctx, drop.xyz[:2]) - camera_heading(quat), 2 * math.pi)
+
+
+def turned_about(quat, t, axis_xy, turn):
+    """The hand at `quat`, its tool at `t`, turned `turn` (rad) about the vertical through `axis_xy` as one
+    body: (its attitude, its tool) — what it holds round that axis held as it was."""
+    from box_opening.geometry import yaw_about_world_z
+
+    c, s = math.cos(turn), math.sin(turn)
+    dx, dy = float(t[0]) - float(axis_xy[0]), float(t[1]) - float(axis_xy[1])
+    return (
+        [float(v) for v in yaw_about_world_z(list(quat), turn)],
+        [float(axis_xy[0]) + c * dx - s * dy, float(axis_xy[1]) + s * dx + c * dy, float(t[2])],
+    )
+
+
+def knob_axis(chain, q, quat=None):
+    """Where the knob's axis stands (x, y) under the hand at joints `q`: its closed pads' reference
+    (depth_press.DOWN_CONTACT_TOOL) — what the press aimed and the grip closes round. `quat`: the attitude to
+    take for the hand's (None: its own at `q`)."""
+    from box_opening.perception.d405 import quat_to_mat
+
+    R, t = chain.fk([float(v) for v in q])
+    R = np.asarray(R if quat is None else quat_to_mat(*quat), float)
+    pads = np.asarray(t, float) + R @ np.asarray(dp.DOWN_CONTACT_TOOL, float)
+    return float(pads[0]), float(pads[1])
+
+
+def camera_on_path():
+    """Whether every carry's own path asks the wrist camera where it really is (hand_way_refusal: the body
+    model's spheres of the hand and the wrist, the camera's among them): then the disc a hand that may turn any
+    way sweeps is left out of the carry's room (clear_table.carry_clearance's `camera`). No such model (the
+    bench, body_layers off): the disc, as before."""
+    return _hand_model()[0] is not None
+
+
+def _without_box(ctx, tmap):
+    """`tmap` with the box's own column taken out — the cells within its footprint and clear_table.BOX_CLEAR_M
+    of every place the run has its centre (box_centres) — for what comes down onto it by design: the grip."""
+    from box_opening.tasks.press_demo import container_half
+
+    if tmap is None:
+        return None
+    X, Y = tmap.centres()
+    r = container_half(ctx.model) + clear_table.BOX_CLEAR_M + 0.5 * tmap.cell
+    box = np.zeros(X.shape, bool)
+    for cx, cy in box_centres(ctx):
+        box |= np.hypot(X - cx, Y - cy) <= r
+    return dataclasses.replace(tmap, tall=np.where(box, np.nan, tmap.tall))
+
+
+def _grip_turn_check(ctx):
+    """What a grip turned toward the bowl is asked of its own lines, or None where nothing can ask it (no spot
+    chosen before the press, no map, no body model of the hand: then it is not turned at all): the hand and the
+    wrist (hand_way_refusal) out of what the scene camera's map before the press shows standing, the box's own
+    column taken out (_without_box: the fingers come down into it by design)."""
+    spot = getattr(ctx, "lid_spot", None)
+    if spot is None or spot.tmap is None or not camera_on_path():
+        return None
+    tmap = _without_box(ctx, spot.tmap)
+    return lambda pts: hand_way_refusal(ctx, tmap, pts, spot.table_z)
+
+
 def spot_zone(m, cpose, worlds, tmap):
     """(x0, x1, y0, y1) a spot with room for the lid is looked for in: as far round the box as a
     spot may lie (clear_table.clear_spots' ring), on the table the cameras measured this run —
@@ -1807,13 +1798,21 @@ def lid_spots(m, cpose, worlds, tmap, table_z, judged_out=None, hand_at=None, ca
     """(spots, why): press_demo.clear_lid_drops' search — where `tmap` shows room for the lid
     and the hand (clear_table.clear_spots), best first, and why none — over the table the cameras
     measured (spot_zone) instead of the bench's reach band. `hand_at`, `cache`, `judged_out`:
-    clear_spots'. The spots on the table at `table_z` are the caller's to make."""
+    clear_spots'. The spots on the table at `table_z` are the caller's to make. The hand comes down at
+    each turned with its wrist camera toward the box (bowl_turn, clear_spots' `turn_at`), and the carry's
+    room leaves the camera's turning disc out where its own path asks it where it is (camera_on_path)."""
     from box_opening.models.container import from_container
     from box_opening.tasks import press_demo as pd
 
     lid_h = float(m.lid_dims[2])
     if hand_at is None:
         hand_at = clear_table.hand_yaw(rp.reach_quat(m, from_container(cpose, m.button_offset)[:2], 0.0))
+    bx, by = float(cpose.xyz[0]), float(cpose.xyz[1])
+
+    def turn_at(xy):  # (bowl_turn of the box at `cpose`: the room may be judged for a box ctx no longer has)
+        q = m.press_quat((xy[0], xy[1], float(table_z)))
+        return math.remainder(math.atan2(by - xy[1], bx - xy[0]) - camera_heading(q), 2 * math.pi)
+
     return clear_table.clear_spots(
         tmap,
         (float(cpose.xyz[0]), float(cpose.xyz[1])),
@@ -1827,6 +1826,8 @@ def lid_spots(m, cpose, worlds, tmap, table_z, judged_out=None, hand_at=None, ca
         judged_out=judged_out,
         hand_at=hand_at,
         cache=cache,
+        turn_at=turn_at,
+        carry_camera=not camera_on_path(),
     )
 
 
@@ -2005,8 +2006,8 @@ def spot_candidates(
     hand leaning SETDOWN_LEAN_DEG (setdown_poses): a lid goes down leaning
     only once every spot straight down is past (none reached, or the
     carries the caller tried to those refused; its CARRY_TRIES counts both
-    passes). `cache`: the room judged on `tmap` before (room_ahead's,
-    clear_table.clear_spots'). `spot_z`: the table's height the spots are
+    passes). `cache`: the room judged on `tmap` before
+    (clear_table.clear_spots'). `spot_z`: the table's height the spots are
     made at (setdown_table_z's; None: `table_z`, the height `tmap` was
     made on). `passed`, a SpotsPassed, counts what was passed over and
     why. `aside(spot)`: whether a spot is set aside for this run (one the
@@ -2147,6 +2148,7 @@ def _offers(ctx, tmap, q, seeds, reach, passed, passes, aside=None, held=None, s
             if stop is not None and stop():
                 ended.append(True)  # (the loop below ends with it: no tier after this one is begun)
                 return
+            d = toward_bowl(ctx, d)  # every tier's hand comes down with its wrist camera toward the box
             if not fresh(d):
                 continue
             tried.append(d)
@@ -2178,7 +2180,9 @@ def _offers(ctx, tmap, q, seeds, reach, passed, passes, aside=None, held=None, s
                     passed.first_off = "[%.2f, %.2f], %s" % (d.xyz[0], d.xyz[1], off)
                 continue
             if start is not None:
-                room, _what, _at = clear_table.carry_clearance_fast(tmap, start, d.xyz[:2], lid_r, carry_h, lid_h)
+                room, _what, _at = clear_table.carry_clearance_fast(
+                    tmap, start, d.xyz[:2], lid_r, carry_h, lid_h, camera=not camera_on_path()
+                )
                 if room < 0.0:
                     passed.blocked += 1  # something stands in the lid's way there, taller than it is carried
                     continue
@@ -2979,11 +2983,16 @@ class GripDescent:
     t0: list = None
 
 
-def grip_descent(chain, cfg, q0, quat, lid_z):
+def grip_descent(chain, cfg, q0, quat, lid_z, turn=0.0, check=None):
     """Straight down from the hand turned down at joints `q0`, holding
     `quat`, until the closed pads' reference (depth_press.DOWN_CONTACT_TOOL)
-    stands GRIP_BELOW_LID_M under the lid at `lid_z`. Returns (GripDescent,
-    None) or (None, why)."""
+    stands GRIP_BELOW_LID_M under the lid at `lid_z`. `turn` (rad): the hand
+    turned that far about the knob's axis (the pads at `q0`; turned_about)
+    for its wrist camera to head toward the box from the lid's spot
+    (carry_turn) — 'grip:approach' a walk that turns it, in free air over
+    the lid, 'grip:down' straight down turned so; `check(points)`: why those
+    may not fly (_grip_turn_check), or None. Returns (GripDescent, None) or
+    (None, why)."""
     q0 = [float(v) for v in q0]
     R0, t0 = chain.fk(q0)
     R0, t0 = np.asarray(R0, float), np.asarray(t0, float)
@@ -2991,21 +3000,39 @@ def grip_descent(chain, cfg, q0, quat, lid_z):
     end = float(lid_z) - GRIP_BELOW_LID_M
     if float(pad0[2]) < end + GRIP_SLOW_M:
         return None, "the pads already stand %.0f mm above where the grip ends" % (1000 * (float(pad0[2]) - end))
+    at, xy = list(quat), (float(t0[0]), float(t0[1]))
+    if turn:
+        at, turned = turned_about(quat, t0, (float(pad0[0]), float(pad0[1])), turn)
+        xy = (turned[0], turned[1])
 
-    def down_to(q, z):
+    def down_to(q, z, walk=False):
         tool_z = float(t0[2]) + (z - float(pad0[2]))  # the attitude held: the tool drops as the pads do
-        pts, why = chain.straight_line(q, [float(t0[0]), float(t0[1]), tool_z], quat)
+        if walk:  # (turning about the knob on the way: the pads stay over it)
+            pts, why = chain.walk(
+                q,
+                [xy[0], xy[1], tool_z],
+                at,
+                step_m=dp.TURN_STEP_M,
+                step_rad=dp.TURN_STEP_RAD,
+                max_step_rad=dp.TURN_MAX_JUMP_RAD,
+            )
+            return pts, None if pts is not None else "the turn over the knob on the way down (%s)" % why
+        pts, why = chain.straight_line(q, [xy[0], xy[1], tool_z], at)
         return pts, None if pts is not None else "the grip's way down is not a straight line the arm can fly (%s)" % why
 
-    approach, why = down_to(q0, end + GRIP_SLOW_M)
+    approach, why = down_to(q0, end + GRIP_SLOW_M, walk=bool(turn))
     if approach is None:
         return None, why
     down, why = down_to(approach[-1], end)
     if down is None:
         return None, why
+    if turn and check is not None:
+        why = check([[float(v) for v in p] for p in [*approach, *down[1:]]])
+        if why is not None:
+            return None, "the turn over the knob (%s)" % why
     return GripDescent(
         [("grip:approach", approach, cfg.grip_speed), ("grip:down", down, dp.TOUCH_SPEED)],
-        list(quat),
+        at,
         q0,
         end,
         [float(v) for v in t0],
@@ -3039,7 +3066,23 @@ def solve_grip_way(ctx, cfg, button, tilt, q_from, lid_z, shifted=False):
         return None, "the way down (%s)" % why
     if down.slide is not None:  # it turns lower down, as the press did: the slide carries on to there
         plan.slide_pts, plan.start_xyz = down.slide, down.start_xyz
-    grip, why = grip_descent(chain, cfg, down.pts[-1] if down.pts else plan.slide_pts[-1], down.quat, lid_z)
+    # the hand turned about the knob for its wrist camera to head toward the box from the lid's spot, as far as
+    # the arm turns it there (GRIP_TURN_TRIES): the lift, the clear and the carry hold it
+    spot, check = getattr(ctx, "lid_spot", None), _grip_turn_check(ctx)
+    asked = 0.0 if spot is None or check is None else carry_turn(ctx, down.quat, spot.drop)
+    whole = None
+    for f in [f for f in GRIP_TURN_TRIES if f == 0.0 or abs(asked) > 1e-3]:
+        q_down = down.pts[-1] if down.pts else plan.slide_pts[-1]
+        grip, why = grip_descent(chain, cfg, q_down, down.quat, lid_z, turn=f * asked, check=check if f else None)
+        if grip is not None:
+            if f < 1.0 and abs(asked) > 1e-3:
+                log.info(
+                    "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the "
+                    "wrist camera toward the box from the lid's spot (%s)"
+                    % (math.degrees(f * asked), math.degrees(asked), whole)
+                )
+            break
+        whole = whole or why
     if grip is None:
         return None, why
     lines = ([] if down.walked else [("the slide in", plan.slide_pts)]) + [(n, p) for n, p, _s in grip.legs]
@@ -3090,7 +3133,7 @@ def _grip_backwards(ctx, way, world, q=None):
 
 @dataclass
 class LiftOff:
-    """From the knob held to the spot look (plan_lift): 'lid:lift'
+    """From the knob held to where the carry starts (plan_lift): 'lid:lift'
     straight up and 'lid:clear' up and back toward the arm, `back_m`
     back — one execution after the close, or (SLIP_CHECK) the lift with the
     close and the clear from its top."""
@@ -3333,7 +3376,7 @@ def plan_lift(ctx, cfg, q_grip, quat):
 
 @dataclass
 class Carry:
-    """From the spot look to the lid on the table (plan_carry): `legs`
+    """From where the clear ends to the lid on the table (plan_carry): `legs`
     'lid:carry' (the planner's) to the hover over `drop`, 'place:down' and
     'place:touch' — one execution — and `retreat`, the joint points back up
     to the hover after the release, at `quat`."""
@@ -3788,7 +3831,7 @@ def walk_carry(ctx, chain, q_from, hover, quat, world):
 
 
 def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, first=False):
-    """The carry from joints `q_from` (where the spot look stands) to the
+    """The carry from joints `q_from` (where the clear ends) to the
     spot `drop` (planned in the planner's own world, worlds.PLANNER_WORLD:
     it is told nothing of the box or the table; where it refuses the start
     or the goal for its limit margin, the arm's own walk: walk_carry) —
@@ -4223,7 +4266,7 @@ def _way_back(ctx, cfg, runner, way, q, held):
     return 1
 
 
-def grip_from_hold_lines(ctx, way, q_held):
+def grip_from_hold_lines(ctx, way, q_held, turn=0.0, check=None):
     """The grip straight from the hold, the arm at joints `q_held` on the
     button under `way`'s stroke: (rise, down, None) — GRIP_RISE_M straight
     up onto the stroke's line, under the exit's looser gate
@@ -4235,7 +4278,15 @@ def grip_from_hold_lines(ctx, way, q_held):
     the hand leaning LIFT_LEAN_DEG further back by the top (and back to the
     stroke's attitude on the way down), then GRIP_RISE_MIN_M each way. A
     leaning hand's way down ends grip_shift_m further out from the arm than
-    the stroke's line; where none of those flies, on the line itself."""
+    the stroke's line; where none of those flies, on the line itself.
+
+    `turn` (rad): the hand turned that far about the knob's axis (knob_axis:
+    the stroke's pads; turned_about) for its wrist camera to head toward the
+    box from the lid's spot (carry_turn) — at the rise's top, in free air,
+    the turn in place a walk of its own on the end of the rise, then the way
+    down turned as the whole grip is: the knob is round, the grip the same.
+    `check(points)`: why the turn and the way down after it may not fly (the
+    hand out of what stands: _grip_turn_check), or None."""
     from box_opening.runtime import approach
     from box_opening.runtime.kinematics import EXIT_MAX_STEP_RAD, MAX_STEP_RAD, STEP_M
 
@@ -4245,6 +4296,7 @@ def grip_from_hold_lines(ctx, way, q_held):
     _R, t_line = chain.fk([float(v) for v in way.stroke.q0])  # the stroke's line: the aimed knob
     quat = way.stroke.quat
     d = math.hypot(float(t_line[0]), float(t_line[1]))
+    axis = knob_axis(chain, way.stroke.q0, quat) if turn else None
     first = None
     # a leaning hand grips with the knob under its pads' low half: the way down ends that far out (grip_shift_m)
     shift = grip_shift_m(quat) if d > 1e-6 else 0.0
@@ -4257,32 +4309,83 @@ def grip_from_hold_lines(ctx, way, q_held):
         ]
         for lean in (0.0, *LIFT_LEAN_DEG) if d > 1e-6 else (0.0,):
             if not lean:
+                at_top = quat
                 rise, why = chain.straight_line(q_held, top, quat, max_step_rad=EXIT_MAX_STEP_RAD)
             else:  # the hand leaning further back toward the arm by the top, as the lift's (_lift_line)
-                axis = (float(t_line[1]) / d, -float(t_line[0]) / d, 0.0)
-                leaned = list(rp.rotate_about_world_axis(quat, axis, math.radians(lean)))
-                rise, why = chain.walk(q_held, top, leaned, step_m=STEP_M, max_step_rad=EXIT_MAX_STEP_RAD)
+                axis_lean = (float(t_line[1]) / d, -float(t_line[0]) / d, 0.0)
+                at_top = list(rp.rotate_about_world_axis(quat, axis_lean, math.radians(lean)))
+                rise, why = chain.walk(q_held, top, at_top, step_m=STEP_M, max_step_rad=EXIT_MAX_STEP_RAD)
             if rise is not None:
                 why = dp.line_refusal(chain, rise)
             if rise is None or why is not None:
                 first = first or "the rise off the button (%s)" % why
                 continue
+            rise = [[float(v) for v in p] for p in rise]
+            down_quat, end = quat, bottom
+            if turn:
+                # the turn in place at the top, the way down then turned as the whole grip is
+                spun, spin_to = turned_about(at_top, top, axis, turn)
+                down_quat, end = turned_about(quat, bottom, axis, turn)
+                spin, why = chain.walk(
+                    rise[-1],
+                    spin_to,
+                    spun,
+                    step_m=dp.TURN_STEP_M,
+                    step_rad=dp.TURN_STEP_RAD,
+                    max_step_rad=dp.TURN_MAX_JUMP_RAD,
+                )
+                if spin is not None:
+                    why = dp.line_refusal(chain, spin)
+                if spin is None or why is not None:
+                    first = first or "the turn over the knob (%s)" % why
+                    continue
+                rise = rise + [[float(v) for v in p] for p in spin[1:]]
             if not lean:
-                down, why = chain.straight_line(rise[-1], bottom, quat)
-            else:  # back to the stroke's attitude on the way down
-                down, why = chain.walk(rise[-1], bottom, quat, step_m=STEP_M, max_step_rad=MAX_STEP_RAD)
+                down, why = chain.straight_line(rise[-1], end, down_quat)
+            else:  # back to the stroke's attitude (turned, where it is) on the way down
+                down, why = chain.walk(rise[-1], end, down_quat, step_m=STEP_M, max_step_rad=MAX_STEP_RAD)
             if down is not None:
                 why = dp.line_refusal(chain, down)
             if down is None or why is not None:
                 first = first or "the way down to the knob (%s)" % why
                 continue
+            down = [[float(v) for v in p] for p in down]
+            if turn and check is not None:
+                why = check(rise + down)
+                if why is not None:
+                    first = first or "the turn over the knob (%s)" % why
+                    continue
             if first is not None:
                 log.info(
                     "[press_demo] %s — the rise %.0f mm%s instead"
                     % (first, 1000 * up, ", the hand leaning %.0f deg further back by its top" % lean if lean else "")
                 )
-            return [[float(v) for v in p] for p in rise], [[float(v) for v in p] for p in down], None
+            return rise, down, None
     return None, None, first
+
+
+def grip_from_hold_turned(ctx, way, q_held, turn, check=None):
+    """grip_from_hold_lines with the hand turned toward the box (`turn`, carry_turn's), as far of it as
+    the arm turns (GRIP_TURN_TRIES, the whole first; never past `check`): (rise, down, why, the turn
+    taken, the hand's attitude at the knob). Where no turn flies, the stroke's own attitude, as before —
+    said in one line, with why the whole turn did not fly."""
+    from box_opening.geometry import yaw_about_world_z
+
+    tries = [f for f in GRIP_TURN_TRIES if f == 0.0 or (abs(turn) > 1e-3 and check is not None)]
+    whole = why = None
+    for f in tries:
+        rise, down, why = grip_from_hold_lines(ctx, way, q_held, turn=f * turn, check=check if f else None)
+        if rise is None:
+            whole = whole or why
+            continue
+        if f < 1.0 and abs(turn) > 1e-3:
+            log.info(
+                "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the wrist "
+                "camera toward the box from the lid's spot (%s)"
+                % (math.degrees(f * turn), math.degrees(turn), whole or "no map or body model to keep it out of things")
+            )
+        return rise, down, None, f * turn, [float(v) for v in yaw_about_world_z(list(way.stroke.quat), f * turn)]
+    return None, None, why, 0.0, list(way.stroke.quat)  # (the stroke's own attitude's why: as before)
 
 
 def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
@@ -4304,12 +4407,15 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
     world = _full_world(ctx)
     held_z = float(seen["touch_xyz"][2])
     lid_z = grip_lid_z(None, held_z)
-    rise, down, why = grip_from_hold_lines(ctx, way, seen["held_joints"])
+    # the hand turned about the knob for its wrist camera to head toward the box from the lid's spot, as far as
+    # the arm turns it there (grip_from_hold_turned): the lift, the clear and the carry hold it
+    spot = getattr(ctx, "lid_spot", None)
+    asked = 0.0 if spot is None else carry_turn(ctx, way.stroke.quat, spot.drop)
+    rise, down, why, turn, quat = grip_from_hold_turned(ctx, way, seen["held_joints"], asked, _grip_turn_check(ctx))
     if rise is None:
         runner.note("reach_grip_refused", attempt=0, why=why, from_press=True)
         log.info("[press_demo] no grip straight from the press (%s): back to the look pose" % why)
         return _MISSED if _way_back(ctx, cfg, runner, way, seen["held_joints"], dp.DepthPress(free=True)) is None else 1
-    quat = way.stroke.quat
     runner.note(
         "reach_grip",
         lid_z=round(lid_z, 4),
@@ -4318,6 +4424,8 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
         how="straight from the press: %.0f mm over where the hold held the pads" % (1000 * GRIP_LID_ABOVE_HELD_M),
         attempt=0,
         from_press=True,
+        turn_deg=round(math.degrees(turn), 1),  # about the knob, the wrist camera toward the box (carry_turn)
+        turn_asked_deg=round(math.degrees(asked), 1),
     )
     from box_opening.runtime import approach
     from box_opening.tasks.press_contact import PadsAbove, pads_z
@@ -4326,11 +4434,15 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
     top_z = pads_z(chain, rise[-1])
     log.info(
         "[press_demo] GRIP STRAIGHT FROM THE PRESS: up %.0f mm, the fingers opening round the knob once the pads "
-        "are %.1f mm over the hold (else at the top), then down to the knob — to where the open fingertips meet the "
-        "lid, or the closed pads %.0f mm under the lid at %.3f (%.0f mm over where the press held them)"
+        "are %.1f mm over the hold (else at the top),%s then down to the knob — to where the open fingertips meet "
+        "the lid, or the closed pads %.0f mm under the lid at %.3f (%.0f mm over where the press held them)"
         % (
             1000 * (top_z - pads_z(chain, seen["held_joints"])),
             1000 * GRIP_OPEN_ABOVE_HELD_M,
+            " the hand turning %+.0f deg about the knob there, its wrist camera toward the box from the lid's spot,"
+            % math.degrees(turn)
+            if turn
+            else "",
             1000 * GRIP_BELOW_LID_M,
             lid_z,
             1000 * GRIP_LID_ABOVE_HELD_M,
@@ -4654,7 +4766,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
     held_z = None
     met_z = None  # where the last press's pads met the button (met_top_z), for a grip with no hold to go by
     video = None
-    room = room_ahead(ctx, eyes)  # the lid's spot judged on the scene camera's map while the press flies
+    # (the lid's spot was chosen before the press, ctx.lid_spot: no room is judged while it flies)
 
     def end(code):
         _finish_video(video, "the end: %s" % ("the lid set down, the arm home" if code == 0 else "exit %d" % code))
@@ -4683,7 +4795,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
             if mz is None
             else ", the pads met it at %.3f" % mz,
         )
-        return take_lid_off(ctx, cfg, runner, eyes, b, tilt, lid_z, how, yaw=yaw, room=room, seen=got.seen, hover=hover)
+        return take_lid_off(ctx, cfg, runner, eyes, b, tilt, lid_z, how, yaw=yaw, seen=got.seen, hover=hover)
 
     try:
         if GRIP_FROM_PRESS:
@@ -4699,7 +4811,7 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
 
                 def direct(hold, way=way, gripped=gripped):
                     gripped.append(True)  # tried: back at the look pose after it, that grip missed
-                    return _grip_from_hold(ctx, cfg, runner, eyes, way, hold, room)
+                    return _grip_from_hold(ctx, cfg, runner, eyes, way, hold, None)
 
             hover = None
             if HOVER_CHECK and check_open:
@@ -4823,7 +4935,6 @@ def run_full(ctx, cfg, runner, eyes, way, legs, button, yaw, lid_before, check_o
                     rose,
                 ),
                 yaw=yaw,
-                room=room,
                 seen=seen,
             )
         )
@@ -5319,10 +5430,12 @@ def take_lid_off(
 ):
     """From the look pose, the knob up: the lid off, set down, home. The
     grip's way down (solve_grip_way, from where the arm stands), the
-    fingers opening as it flies, ONE execution; while it flies, the lift,
-    the lid's spot from the scene camera's map (`room`, judged while the
-    press flew: room_ahead), the carry there and home after the set-down
-    (grip_ahead), all from where the grip is planned to end. With
+    fingers opening as it flies, ONE execution — the hand turned about the
+    knob for its wrist camera to head toward the box from the lid's spot
+    (solve_grip_way, carry_turn); while it flies, the lift, the carry to the
+    lid's spot chosen before the press (ctx.lid_spot; CarrySearch) and home
+    after the set-down (grip_ahead), all from where the grip is planned to
+    end. With
     GRIP_TOUCH that execution stops at rest at the top of 'grip:down' and
     the last stretch is the watched way down (grip_down): where it meets
     something, what was planned ahead is not flown, the lift is planned
@@ -5331,8 +5444,8 @@ def take_lid_off(
     clear, the carry and the set-down: ONE execution; the release; the
     retreat and home, ONE execution (_release_and_home). Where no carry
     and home planned ahead, as before: the lift and the clear alone, the
-    carry to the scene camera's best spot planned while they fly
-    (carry_ahead), the spot look there (choose_and_carry). `eyes` (node,
+    carry to that spot planned while they fly (carry_ahead), and at their
+    top the carry flown, else planned there (choose_and_carry). `eyes` (node,
     watcher, scene_fix, the joints the scene camera looked at the arm in)
     the cameras; `how` says what the grip's lid height `lid_z` is. A first
     close on air (_on_air), `yaw` given (the box's, for the aim): back out
@@ -5645,15 +5758,16 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         gate = runner.refusal(placed.carry.legs)
         if gate is not None:
             log.info(
-                "[press_demo] the carry planned ahead would be refused (%s: %s): the lift alone, then the spot "
-                "look" % gate
+                "[press_demo] the carry planned ahead would be refused (%s: %s): the lift alone, then the carry "
+                "planned at its top" % gate
             )
             one = False
         elif not _one_execution(rides):
             # a carry that would fly as another would set the lid down unwatched
             log.info(
                 "[press_demo] the %s and the carry planned ahead would not fly as one execution, which the "
-                "set-down's watch rides: the lift alone, then the spot look" % ("clear" if SLIP_CHECK else "lift")
+                "set-down's watch rides: the lift alone, then the carry planned at its top"
+                % ("clear" if SLIP_CHECK else "lift")
             )
             one = False
     gate = runner.refusal(lift.legs)
@@ -5686,7 +5800,10 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             wrist_points=None,
             mapped=placed.tmap is not None,
             refused="; ".join(placed.refused) or None,
-            chosen="ahead, with the scene camera",
+            # (the spot chosen before the press, its carry planned ahead from where the lift ends)
+            chosen="before the press, with the scene camera"
+            if getattr(ctx, "lid_spot", None) is not None
+            else "ahead, with the scene camera",
             room_s=None if placed.room_s is None else round(placed.room_s, 3),
             # ahead_s is the lookahead's spot work and its wait for the room (room_wait_s);
             # host_stood_s, how long the hosting leg stood at its end for the lookahead
@@ -5745,7 +5862,7 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         if placed is not None and placed.carry is None:
             log.info(
                 "[press_demo] no spot whose carry and home both plan was found while the hand came down (%s): "
-                "the lift alone, then the spot look"
+                "the lift alone, then the carry planned at its top"
                 % ("; ".join(placed.refused) or (placed.passed.says() if placed.passed else "no spot the hand reaches"))
             )
         flying = list(lift.legs) if closed else [close, *lift.legs]  # (closed: the knob is held already)
@@ -5803,7 +5920,7 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             # where that was planned from, after the close. Planned from where it stands, as after a contact
             log.info(
                 "[press_demo] the lift does not start where the arm stands after the close (%s): it is planned from "
-                "there, then the spot look" % (last.detail or last.outcome)
+                "there, then the carry planned at its top" % (last.detail or last.outcome)
             )
             return _close_and_carry(
                 ctx, cfg, runner, eyes, None, quat, attempt, room, back_out, miss, closed=True, gripped=grip[-1].detail
@@ -5893,6 +6010,209 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
     if last.flown_traj is not None:
         rp._note_flight(runner, "reach_carry_flight", [lg.name for lg in merge_groups(flying)[-1]], last)
     return _release_and_home(ctx, cfg, runner, carry, drop, placed.tier, placed.home, None, search=search)
+
+
+# ---- the lid's spot, before the press --------------------------------------
+
+# THE SPOT BEFORE THE PRESS (owner 2026-12-03: the drop-off spot is mapped and checked before the press, no
+# wrist look to validate it). Once the box is located, before the arm reaches out: the scene camera's map of the
+# table round it (spot_map: the box shut, nothing held, the arm where it stood when the camera looked taken out)
+# and its spots in the order a spot has always been looked for (spot_candidates, then wider_candidates: on table
+# the cameras measured, the whole lid and the hand; clear of what stands; off the box's no-land radius; the hand
+# reaching the set-down straight down, its wrist camera toward the box: toward_bowl). For each in turn, the lid's
+# way there from where the lift will end: the grip as the proof's stroke has it over the cameras' button, turned
+# about the knob as far as the arm turns it toward the box from that spot (carry_turn, GRIP_TURN_TRIES), down onto
+# the cameras' top (grip_descent), the lift and the clear (plan_lift); then the carry, asked of its own path what
+# every carry is (plan_carry's LaterWay: carry height over the table, what the map shows standing, the hand and
+# its camera where they really are, the canister; the body model's chair and user; the planner), and home after
+# its set-down (plan_home_after). The first whose carry and home plan is the lid's spot (ctx.lid_spot), at most
+# CARRY_TRIES refused of the tiers and CARRY_TRIES of the wider search, as SpotSearch.pick. None: the run ends
+# before the arm reaches out (reach_press: "no spot for the lid", the no_spot error). After the lift the carry
+# goes there, planned from where the arm stands (CarrySearch, _choose_spot); another spot is looked for on the
+# same map only where that carry does not plan. Run 20261203-204746 chose after the lift (the lid's spot map after
+# the press, then the wrist's spot look with the lid lifted), found no spot whose carry planned, and put the lid
+# back on the box it had opened.
+
+
+@dataclass
+class PressSpot:
+    """The lid's spot chosen before the press (choose_spot_before_press, ctx.lid_spot): the spot (`drop`, on
+    the cameras' table `table_z`, the hand turned toward the box: toward_bowl), its tier and what it says, the
+    map it was chosen on (`tmap`), what the search passed over (`passed`) and the spots whose carry was refused
+    (`refused`), the grip's turn about the knob its carry was planned from (`turn`, rad, of the `asked`
+    carry_turn) and how long the choice took (`spent_s`)."""
+
+    drop: object
+    tier: str
+    says: str
+    tmap: object
+    table_z: float
+    passed: object = None
+    refused: list = field(default_factory=list)
+    turn: float = 0.0
+    asked: float = 0.0
+    spent_s: float = 0.0
+
+
+def lift_before_press(ctx, cfg, stroke, top_z, turn, seeds=()):
+    """The grip and the lift as they will be, before the press: the proof's stroke (`stroke`: the hand turned
+    down over the cameras' button at stroke.q0) turned `turn` (rad) about the knob (turned_about; the arm's IK
+    from the stroke's start, else `seeds`), its way down onto the cameras' top `top_z` (grip_descent), then the
+    lift and the clear (plan_lift): (LiftOff, the joints the knob is held at, None) or (None, None, why)."""
+    from box_opening.runtime import approach
+
+    chain = approach._chain()
+    q0, quat = [float(v) for v in stroke.q0], [float(v) for v in stroke.quat]
+    if turn:
+        _R, t0 = chain.fk(q0)
+        quat, at = turned_about(stroke.quat, t0, knob_axis(chain, q0, stroke.quat), turn)
+        q0 = chain.nearest_solution(q0, at, quat, seeds=tuple(seeds))
+        if q0 is None:
+            return None, None, "no hand turned %+.0f deg about the knob reaches over it" % math.degrees(turn)
+        q0 = [float(v) for v in q0]
+    grip, why = grip_descent(chain, cfg, q0, quat, top_z)
+    if grip is None:
+        return None, None, why
+    q_grip = [float(v) for v in grip.legs[-1][1][-1]]
+    lift, why = plan_lift(ctx, cfg, q_grip, quat)
+    if lift is None:
+        return None, None, why
+    return lift, q_grip, None
+
+
+def _carry_before_press(ctx, cfg, stroke, top_z, drop, tmap, table_z, seeds, plain):
+    """The lid's way to `drop` as choose_spot_before_press asks it: from where the lift will end, the grip
+    turned toward the box from `drop` as far as the arm turns it (lift_before_press, GRIP_TURN_TRIES; `plain`,
+    the stroke's own: (LiftOff, the joints the knob is held at)), the carry (plan_carry, its path asked as every
+    carry's: LaterWay) and home after its set-down (plan_home_after): (the turn taken, the turn asked, None) or
+    (None, the turn asked, why)."""
+    asked = carry_turn(ctx, stroke.quat, drop)
+    whole = None
+    for f in [f for f in GRIP_TURN_TRIES if f == 0.0 or abs(asked) > 1e-3]:
+        _abort_check(ctx)
+        lift, q_grip, why = plain[0], plain[1], None
+        if f:
+            lift, q_grip, why = lift_before_press(ctx, cfg, stroke, top_z, f * asked, seeds)
+        if lift is None:
+            whole = whole or why
+            continue
+        q_end = [float(v) for v in lift.legs[-1].goal_joints]
+        way = LaterWay.over(ctx, tmap, table_z, table_z, q_end, q_grip=q_grip)
+        carry, why = plan_carry(ctx, cfg, q_end, drop, way=way, first=True)
+        if carry is not None:
+            _abort_check(ctx)  # a plan cut short by the Ctrl+C is no refusal: never the next spot
+            _home, why = plan_home_after(ctx, cfg, carry)
+        if carry is None or why is not None:
+            return None, asked, why
+        return f * asked, asked, None
+    return None, asked, "the lid's way off the box (%s)" % whole
+
+
+def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
+    """THE SPOT BEFORE THE PRESS (the comment above): ctx.lid_spot set and None returned, or why there is none
+    (str: the run ends before the arm reaches out). `eyes` (node, watcher, scene_fix, the joints the scene
+    camera looked at the arm in); `stroke`: the proof's (reach_press.plan_reach depth=True: the hand turned
+    down over the cameras' button); `top_z`: the cameras' top of the box. Noted 'lid_spot_before'."""
+    from box_opening.primitives.look import look_joints
+    from box_opening.tasks import press_demo as pd
+
+    t0 = time.monotonic()
+    ctx.lid_spot = None
+    _node, watcher, scene_fix, scene_q = eyes
+    table_z = _table_z(watcher, scene_fix, ctx.cpose)
+    passed, refused, offered = SpotsPassed(), [], set()
+    rest = list(pd.rest_joints(cfg))
+    seeds = (look_joints(rest), rest)
+
+    def end(why, drop=None, tier=None, says=None, turn=0.0, asked=0.0, tmap=None):
+        spent = time.monotonic() - t0
+        runner.note(
+            "lid_spot_before",
+            xyz=None if drop is None else [round(float(v), 4) for v in drop.xyz],
+            yaw_deg=None if drop is None else round(math.degrees(float(drop.yaw)), 1),
+            tier=tier,
+            refused="; ".join(refused) or None,
+            why=why,
+            turn_deg=round(math.degrees(turn), 1),  # the grip's turn about the knob its carry was planned from
+            turn_asked_deg=round(math.degrees(asked), 1),
+            mapped=tmap is not None,
+            no_land=no_land_note(ctx, drop),
+            table=table_note(ctx, table_z, table_z, passed),
+            spent_s=round(spent, 3),
+        )
+        if drop is not None:
+            ctx.lid_spot = PressSpot(drop, tier, says, tmap, table_z, passed, list(refused), turn, asked, spent)
+        return why
+
+    if stroke is None:
+        return end("no press stroke was proven to grip from")
+    tmap = spot_map(ctx, scene_fix, scene_q, table_z)
+    plain, q_grip, why = lift_before_press(ctx, cfg, stroke, top_z, 0.0)
+    if plain is None:
+        return end("the lid would have no way off the box from where the press will hold the knob (%s)" % why)
+    q = [float(v) for v in plain.legs[-1].goal_joints]  # where the lift will end: each spot's reach judged from it
+    common = dict(seeds=seeds, spot_z=table_z, passed=passed)
+    searches = (
+        ("the tiers", lambda: spot_candidates(ctx, tmap, table_z, q, reach=_Reach(q_grip=q_grip), **common)),
+        (
+            "wider",
+            lambda: wider_candidates(ctx, tmap, table_z, q, reach=_Reach(q_grip=q_grip), skip=set(offered), **common),
+        ),
+    )
+    for name, cands in searches:
+        if name == "wider":
+            log.info(
+                "[press_demo] no spot of the tiers has a carry that plans (%s): looking wider — the whole of the "
+                "table the scene camera measured, then the hand leaning as far as %.0f deg"
+                % ("; ".join(refused[-CARRY_TRIES:]) or passed.says(), SETDOWN_LEAN_MAX_DEG)
+            )
+        tries = 0
+        for drop, tier, says in cands():
+            if tries >= CARRY_TRIES:
+                break
+            if _spot_key(drop) in offered:
+                continue
+            offered.add(_spot_key(drop))
+            turn, asked, why = _carry_before_press(ctx, cfg, stroke, top_z, drop, tmap, table_z, seeds, (plain, q_grip))
+            if why is None:
+                log.info(
+                    "[press_demo] LID SPOT, chosen before the press on the scene camera's map: [%.2f, %.2f] — %.0f mm "
+                    "from the box (%.0f mm outside its no-land radius), %s; its carry from where the lift will end and "
+                    "home after it plan, the wrist camera toward the box (the grip turned %+.0f deg about the knob%s)%s"
+                    % (
+                        drop.xyz[0],
+                        drop.xyz[1],
+                        1000 * math.hypot(drop.xyz[0] - ctx.cpose.xyz[0], drop.xyz[1] - ctx.cpose.xyz[1]),
+                        1000 * box_clearance(ctx, drop),
+                        says,
+                        math.degrees(turn),
+                        "" if abs(turn - asked) < 1e-3 else ", of the %+.0f that heads it so" % math.degrees(asked),
+                        "; the planner refused %s" % "; ".join(refused) if refused else "",
+                    )
+                )
+                return end(None, drop, tier, says, turn, asked, tmap)
+            tries += 1
+            refused.append("[%.2f, %.2f]: %s" % (drop.xyz[0], drop.xyz[1], why))
+    return end("; ".join(refused) or passed.says(), tmap=tmap)
+
+
+def chosen_spot(ctx, spot, spot_z):
+    """The spot chosen before the press (`spot`, a PressSpot) as the set-down goes to it now: on the table at
+    `spot_z` (setdown_table_z's), the hand turned toward the box where the run has it now (toward_bowl)."""
+    d = spot.drop
+    return toward_bowl(ctx, dataclasses.replace(d, xyz=(float(d.xyz[0]), float(d.xyz[1]), float(spot_z))))
+
+
+def still_a_spot(ctx, tmap, drop, held):
+    """Why `drop`, chosen before the press, is no spot for the box as the run has it now (the aim, the press's
+    hold and a box followed since may have moved it: box_centres), or None: inside its no-land radius, or not
+    on table the cameras measured under the whole lid and the hand (spot_off_table; a LeanSpot's hand as the
+    lid hangs level at joints `held`)."""
+    if box_clearance(ctx, drop) < 0.0:
+        return "%.0f mm inside the box's no-land radius where the run has the box now" % (
+            -1000 * box_clearance(ctx, drop)
+        )
+    return spot_off_table(ctx, tmap, drop, held)
 
 
 @dataclass
@@ -5996,11 +6316,14 @@ class CarrySearch:
         t0 = time.monotonic()
         ctx = self.ctx
         _node, watcher, scene_fix, scene_q = self.eyes
+        if getattr(ctx, "lid_spot", None) is not None:
+            rest = list(pd.rest_joints(self.cfg))
+            return self._start_chosen(ctx.lid_spot, scene_fix, (look_joints(rest), rest), t0)
         t_room = time.monotonic()
         judged = room_for(ctx, self.room)
         room_wait_s = None if self.room is None else time.monotonic() - t_room
         table_z = _table_z(watcher, scene_fix, ctx.cpose)
-        tmap = judged.tmap if judged is not None else spot_map(ctx, None, self.q, scene_fix, scene_q, table_z)
+        tmap = judged.tmap if judged is not None else spot_map(ctx, scene_fix, scene_q, table_z)
         # the counter's edges this map shows, kept out of the carry and the set-down planned from it
         pd.keep_out_counter(ctx, tmap, table_z, "the lid's spot map", key="spot")
         rest = list(pd.rest_joints(self.cfg))
@@ -6028,6 +6351,31 @@ class CarrySearch:
             spot_z=spot_z,
             passed=self.ahead.passed,
         )
+        self._next = next(self._spots, None)
+        self.ahead.spent_s += time.monotonic() - t0
+        return self
+
+    def _start_chosen(self, spot, scene_fix, seeds, t0):
+        """start() where the spot was chosen before the press (ctx.lid_spot, choose_spot_before_press): that
+        spot alone, on its map, at the table the set-down goes by (setdown_table_z: the fingers' hold of the
+        lid moves it), its hand turned toward the box as it stands now (toward_bowl) — and only where it is
+        still a spot for the box as the run has it now, the hand reaching it from where the lift ends
+        (still_a_spot, _Reach); else none, said in `refused`: no carry planned ahead, and the spot is looked
+        at once more after the lift (_choose_spot)."""
+        ctx = self.ctx
+        self._reach = _Reach(q_grip=self.q_grip)
+        spot_z, moved = setdown_table_z(ctx, spot.table_z, scene_fix, self.q_grip)
+        _say_setdown_table(spot_z, moved, spot.table_z)
+        self.ahead = CarryAhead(
+            self.q, tmap=spot.tmap, table_z=spot.table_z, passed=spot.passed or SpotsPassed(), spot_z=spot_z
+        )
+        drop = chosen_spot(ctx, spot, spot_z)
+        why = still_a_spot(ctx, spot.tmap, drop, self.q) or self._reach(ctx, drop, self.q, seeds)
+        if why is None:
+            self._spots = iter([(drop, spot.tier, "%s, chosen before the press" % spot.says)])
+        else:
+            self.ahead.refused.append("[%.2f, %.2f], chosen before the press: %s" % (drop.xyz[0], drop.xyz[1], why))
+            self._spots = iter(())
         self._next = next(self._spots, None)
         self.ahead.spent_s += time.monotonic() - t0
         return self
@@ -6070,7 +6418,9 @@ class Room:
     """The scene camera's map round the box (spot_map, no wrist frame) and
     the room judged on it at every spot the lid may go (`cache`,
     clear_table.clear_spots'), for the box at `at` (ctx.cpose's xyz; None:
-    judging it failed): room_ahead's, made while the press flies."""
+    judging it failed), judged while the press flew. None is since
+    2026-12-03 (the spot is chosen before the press: ctx.lid_spot); what
+    takes one (CarrySearch, pooled_note, the lid_spot rows) takes None."""
 
     at: tuple
     tmap: object = None
@@ -6084,59 +6434,6 @@ class Room:
     pooled_why: str = None
     scene_map: object = None
     aim_points: int = 0
-
-
-def room_ahead(ctx, eyes):
-    """Owner 2026-10-29: the lid's spot from the scene camera "in parallel
-    will pressing/opening the box so we can seemlesly grab the lid and move
-    it to the safe location without stopping or interuptions". The room at
-    every spot the lid may go, judged on the scene camera's map
-    (lid_spots: ~1.3 s of the 1.7-2.0 s the scene
-    camera's spot took on 10-29's runs), on a thread of its own while the
-    press flies (~8.5 s). Only the ranking needs the way the hand faces
-    where the clear ends, known once the grip is planned: grip_ahead ranks
-    from the cache. Returns the Room, its thread started."""
-    _node, watcher, scene_fix, scene_q = eyes
-    model, cpose, worlds = ctx.model, ctx.cpose, ctx.worlds
-    table_z = _table_z(watcher, scene_fix, cpose)
-    room = Room(at=tuple(float(v) for v in cpose.xyz))
-
-    def judge():
-        t0 = time.monotonic()
-        try:
-            room.tmap = room.scene_map = spot_map(ctx, None, None, scene_fix, scene_q, table_z)
-            pool_aim_frame(ctx, room, watcher, scene_fix, scene_q, table_z)
-            if POOL_AIM_FRAME and room.pooled is not None:
-                room.tmap = room.pooled
-            if room.tmap is not None:
-                lid_spots(model, cpose, worlds, room.tmap, table_z, cache=room.cache)
-        except Exception as e:  # not judged here, it is judged in the grip's lookahead
-            room.at = None
-            log.info("[press_demo] the room for the lid was not judged while the box was pressed (%s)" % e)
-        room.spent_s = time.monotonic() - t0
-
-    room.thread = threading.Thread(target=judge, name="lid-room", daemon=True)
-    room.thread.start()
-    return room
-
-
-def pool_aim_frame(ctx, room, watcher, scene_fix, scene_q, table_z):
-    """room.pooled: the scene camera's cloud and the wrist's at the look
-    pose (aim_cloud) in one map, or None with room.pooled_why. Never what
-    stops the room being judged."""
-    try:
-        aim, why = aim_cloud(ctx, watcher, table_z)
-        if aim is None:
-            room.pooled_why = why
-            return
-        room.aim_points = len(aim[0])
-        scene = _scene_cloud(ctx, scene_fix, scene_q, table_z)
-        clouds = ([scene] if scene is not None else []) + [aim]
-        room.pooled = clear_table.table_map(clouds, ctx.cpose.xyz[:2])
-        if room.pooled is None:
-            room.pooled_why = "no table plane in the pooled clouds"
-    except Exception as e:  # noqa: BLE001 - the shadow map must never cost the run
-        room.pooled, room.pooled_why = None, "pooling failed (%s)" % e
 
 
 def pooled_note(ctx, runner, room, drop):
@@ -6191,7 +6488,7 @@ def pooled_note(ctx, runner, room, drop):
 
 
 def room_for(ctx, room):
-    """`room` (room_ahead's, its thread waited for) where it was judged for
+    """`room` (a Room, its thread waited for) where it was judged for
     the box where ctx.cpose has it now; else None, and the room is judged
     again."""
     if room is None:
@@ -6513,9 +6810,9 @@ class Picked:
     the spot, its tier, what it says), the spots the planner refused, what was passed over, the
     reach verdicts (`reach`: the tiers', which take the lift's lookahead's; `reaches`: all), whether the
     carry planned while the lift flew is the one (`flew`; `stale`, why the lid's own map refused
-    that one), the plans' time, which searches it took (`searched`), whether the wrist looked again
-    for it (`looked`), and whether the run's clock ended the choice (`timed_out`: the time left no
-    longer held a spot and the way back to the box after it)."""
+    that one), the plans' time, which searches it took (`searched`), and whether the run's clock
+    ended the choice (`timed_out`: the time left no longer held a spot and the way back to the box
+    after it)."""
 
     carry: object = None
     chosen: tuple = None
@@ -6527,7 +6824,6 @@ class Picked:
     stale: str = None
     carry_s: float = 0.0
     searched: list = field(default_factory=list)
-    looked: bool = False
     timed_out: bool = False
 
     def ik_s(self):
@@ -6540,20 +6836,19 @@ class Picked:
 class SpotSearch:
     """Where the lid goes, chosen with the lid in the fingers and the arm standing: after the lift
     (choose_and_carry) and after every set-down that felt no table (another_spot). It keeps what
-    one choice hands the next: the map and the wrist's frames in it, the table's heights, the spots
-    the lid was taken to and left (`left`: each set aside for the run with the footprint that was
-    left there, `aside`), the joints the lid hangs level at (`held`: where the first carry began, the
-    hand as the grip had it; later carries begin with the hand as a set-down left it), where the
-    wrist last looked from (`looked_from`) and the run's clock.
+    one choice hands the next: the map (the scene camera's, made before the press: no wrist look
+    since 2026-12-03), the table's heights, the spots the lid was taken to and left (`left`: each
+    set aside for the run with the footprint that was left there, `aside`), the joints the lid
+    hangs level at (`held`: where the first carry began, the hand as the grip had it; later carries
+    begin with the hand as a set-down left it) and the run's clock.
 
     pick() takes the first spot whose carry plans, looked for in this order:
-      1. spot_candidates, as every run before 2026-11-19 chose: the same tiers, the same order, at
-         most CARRY_TRIES carries refused;
+      0. after the lift, the spot chosen before the press (`chosen`: ctx.lid_spot), its carry
+         planned from where the arm stands;
+      1. its carry refused, or none chosen: spot_candidates, as every run before 2026-11-19 chose:
+         the same tiers, the same order, at most CARRY_TRIES carries refused;
       2. none there: wider_candidates — the whole measured table, then the hand leaning as far as
-         the press's look — CARRY_TRIES more;
-      3. still none, and the map in hand was not made with the wrist's frame from where the arm
-         stands now (the scene camera's alone, made before the press; or a look from another stand):
-         the wrist looks from here (look_again), its frame is pooled in, and 1 and 2 once more.
+         the press's look — CARRY_TRIES more.
     Nothing: no spot is left, and the caller's last resort is the box (put_lid_back).
 
     Every carry is asked what a LaterWay asks of its path: at carry height over the table, over
@@ -6564,17 +6859,15 @@ class SpotSearch:
 
     The run's clock is asked all through the choice of a spot after the first — before it begins,
     of every spot looked at, before each reach check and before each plan — and through the wider
-    search and before the second look of the first spot's too: the moment what is left no longer
-    holds a spot and the way back to the box after it (out_of_time), choosing stops, with the
-    box's own time still in hand (Picked.timed_out)."""
+    search of the first spot's too: the moment what is left no longer holds a spot and the way
+    back to the box after it (out_of_time), choosing stops, with the box's own time still in hand
+    (Picked.timed_out)."""
 
-    def __init__(self, ctx, cfg, eyes, runner, tmap, table_z, spot_z, cache=None, held=None, looked_from=None):
+    def __init__(self, ctx, cfg, eyes, runner, tmap, table_z, spot_z, cache=None, held=None):
         self.ctx, self.cfg, self.eyes = ctx, cfg, eyes
         self.tmap, self.table_z, self.spot_z = tmap, table_z, spot_z
         self.cache = {} if cache is None else cache
         self.held = None if held is None else [float(v) for v in held]
-        self.looked_from = None if looked_from is None else [float(v) for v in looked_from]
-        self.frames = []  # the wrist's frames of the looks so far, each with the joints it was taken at
         self.left = []  # SpotLeft, in order
         self.spots = 1  # the spots the lid has been taken to: the one in flight counts
         self.clock = RunClock(runner)
@@ -6681,10 +6974,10 @@ class SpotSearch:
         """Whether the run's clock leaves no time for a spot still being looked for (SPOT_S) and the
         way back to the box after it: the choice's stop. Asked of the first spot's search too — the
         tiers themselves are gone through whatever the clock says, as they always were, but the
-        wider search and the wrist's second look are work a run did not do before 2026-11-19 (up
-        to ~16 s of reach checks where the hand reaches nothing), and they must not take the time
-        the lid's way back to the box needs. With 31 s left where it says so, the box's 23 are
-        still in hand whatever one more reach check or plan takes."""
+        wider search is work a run did not do before 2026-11-19 (up to ~16 s of reach checks where
+        the hand reaches nothing), and it must not take the time the lid's way back to the box needs.
+        With 31 s left where it says so, the box's 23 are still in hand whatever one more reach
+        check or plan takes."""
         left = self.clock.left_s()
         return left is not None and left < SPOT_S + BOX_S + END_S
 
@@ -6696,11 +6989,12 @@ class SpotSearch:
             self.ctx, self.tmap, self.table_z, self.spot_z, self.held if self.held is not None else held
         )
 
-    def pick(self, runner, q, ahead=None, off=None):
+    def pick(self, runner, q, ahead=None, off=None, chosen=None):
         """The first spot whose carry plans from joints `q` (the class's note), as a Picked.
         `ahead`, `off`: the carry planned while the lift flew and how far the arm stands from where
         it was planned from (choose_and_carry's: its reach verdicts are taken within
-        DRIFT_REPLAN_RAD, its carry flies where the spot chosen is its own and nothing was left)."""
+        DRIFT_REPLAN_RAD, its carry flies where the spot chosen is its own and nothing was left).
+        `chosen`: (the spot, its tier, what it says) chosen before the press, tried first."""
         from box_opening.primitives.look import look_joints
         from box_opening.tasks import press_demo as pd
 
@@ -6711,7 +7005,7 @@ class SpotSearch:
         held = self.held if later else None  # the first carry begins where the lid hangs level: as before
         out = Picked(passed=SpotsPassed())
         offered = set()  # every spot a carry was planned to here: refused, and not planned to twice
-        way = None  # (made on the map in hand each time round: the wrist's look gives another)
+        way = self.way(q)
 
         def stop():
             if self.out_of_time():
@@ -6724,7 +7018,7 @@ class SpotSearch:
                 if refused >= CARRY_TRIES:
                     break
                 if _spot_key(drop) in offered:
-                    continue  # (the tiers gone through once more after the wrist's look: the planner's answer stands)
+                    continue  # (the spot chosen before the press, offered by the tiers too: its answer stands)
                 if (later or wider) and stop():
                     return False  # a plan can take a second and more: the clock before each
                 offered.add(_spot_key(drop))
@@ -6748,100 +7042,57 @@ class SpotSearch:
                 out.refused.append("[%.2f, %.2f]: %s" % (drop.xyz[0], drop.xyz[1], why))
             return False
 
-        while True:
-            if later and stop():
-                return out
-            way = self.way(q)
-            # a later spot's reach is asked what its carry will be (a leaning hand out of what stands, on
-            # this map); the first spot's tiers as they always were, its wider search with a reach of its
-            # own that asks it
-            in_tiers = _Reach(
-                ahead.known if near and not out.reaches else None, held=held, stands=way.descent if later else None
-            )
-            in_wider = in_tiers if later else _Reach(held=held, stands=way.descent)
-            out.reaches += [in_tiers] if later else [in_tiers, in_wider]
-            out.reach = out.reach or in_tiers
-            common = dict(
-                seeds=(look_joints(rest), rest),
-                cache=self.cache,
-                spot_z=self.spot_z,
-                passed=out.passed,
-                aside=self.aside if later else None,
-                held=held,
-            )
-            # (from a spot the lid was left at, the way to the next is asked of every spot: _offers' `way`;
-            # and the clock of every spot looked at)
-            tiers = spot_candidates(
-                ctx, self.tmap, self.table_z, q, reach=in_tiers, way=later, stop=stop if later else None, **common
-            )
-            out.searched.append("the tiers")
-            if first(tiers, False):
-                return out
-            if stop():  # before the wider search's own work, not after a second or three of it
+        if later and stop():
+            return out
+        # a later spot's reach is asked what its carry will be (a leaning hand out of what stands, on
+        # this map); the first spot's tiers as they always were, its wider search with a reach of its
+        # own that asks it
+        in_tiers = _Reach(ahead.known if near else None, held=held, stands=way.descent if later else None)
+        in_wider = in_tiers if later else _Reach(held=held, stands=way.descent)
+        out.reaches += [in_tiers] if later else [in_tiers, in_wider]
+        out.reach = in_tiers
+        if chosen is not None and not later:
+            # the spot chosen before the press: its carry planned from here, and another spot looked for only
+            # where that does not plan (owner 2026-12-03)
+            why = still_a_spot(ctx, self.tmap, chosen[0], q)
+            if why is None and first([chosen], False):
+                out.searched.append("chosen before the press")
                 return out
             log.info(
-                "[press_demo] no spot of the tiers has a carry that plans (%s): looking wider — the whole of the "
-                "table the cameras measured, then the hand leaning as far as %.0f deg"
-                % ("; ".join(out.refused[-CARRY_TRIES:]) or out.passed.says(), SETDOWN_LEAN_MAX_DEG)
+                "[press_demo] the spot chosen before the press, [%.2f, %.2f], has no carry from here (%s): another "
+                "spot on the same map"
+                % (chosen[0].xyz[0], chosen[0].xyz[1], why or "; ".join(out.refused) or "no plan")
             )
-            out.searched.append("wider")
-            wider = wider_candidates(ctx, self.tmap, self.table_z, q, reach=in_wider, skip=offered, stop=stop, **common)
-            if first(wider, True):
-                return out
-            if out.timed_out or out.looked or not self.look_again(runner, q):
-                return out
-            out.looked = True
-
-    def look_again(self, runner, q, why=None):
-        """The wrist's frame from where the arm stands, at joints `q`, pooled into the map (with
-        the frames of the looks before it), where the map in hand was not made with one from here:
-        the scene camera's alone (made before the press, from 14 cm over the table: edge-on), or
-        with a look from another stand. What the map says may be stale by now, and from above the
-        wrist sees table the scene camera does not. `why`: what is said of it where it is not for
-        want of a spot (another_spot's, after something the map did not show held the lid up).
-        Once a stand; not where the run's clock leaves no time for a spot after it. Returns
-        whether there is a new map to look for a spot on."""
-        from box_opening.geometry import ang_diff
-        from box_opening.tasks import press_demo as pd
-
-        ctx = self.ctx
-        if self.looked_from is not None:
-            moved = max(abs(ang_diff(a, b)) for a, b in zip(q, self.looked_from, strict=False))
-            if moved <= DRIFT_REPLAN_RAD:
-                return False  # the map in hand has the wrist's frame from here in it
-        if self.out_of_time():
-            return False
-        node, watcher, scene_fix, scene_q = self.eyes
-        log.info(
-            "[press_demo] %s: the wrist looks at the table from here, and the spot is looked for on a map with its "
-            "frame in it" % (why or "no spot on the map in hand, which was made before the arm stood here")
+            if why is not None:
+                out.refused.append("[%.2f, %.2f]: %s" % (chosen[0].xyz[0], chosen[0].xyz[1], why))
+                offered.add(_spot_key(chosen[0]))
+        common = dict(
+            seeds=(look_joints(rest), rest),
+            cache=self.cache,
+            spot_z=self.spot_z,
+            passed=out.passed,
+            aside=self.aside if later else None,
+            held=held,
         )
-        _video(ctx, "%s: the wrist looks at the table from here" % (why or "NO SPOT on the map in hand"))
-        wrist = spot_look(node, watcher, runner)
-        at = [float(v) for v in ctx.client.joints()]  # where the arm stood still for the frame
-        self.looked_from = at
-        n = 0 if wrist is None else len(wrist)
-        tmap = None
-        if n:
-            self.frames.append((wrist, at))
-            tmap = spot_map(
-                ctx,
-                None,
-                at,
-                scene_fix,
-                scene_q,
-                self.table_z,
-                getattr(getattr(watcher, "grab", None), "wrist_lens_in_hand_m", None),
-                more=self.frames,
-            )
-        runner.note("lid_look_again", wrist_points=n, mapped=tmap is not None, looks=len(self.frames), why=why)
-        if tmap is None:
-            log.info("[press_demo] the wrist's look from here adds no map of the table (%d points)" % n)
-            return False
-        self.tmap, self.cache = tmap, {}
-        # the counter's edges this map shows, kept out of the carries planned on it
-        pd.keep_out_counter(ctx, tmap, self.table_z, "the lid's spot map, looked at again", runner, key="spot")
-        return True
+        # (from a spot the lid was left at, the way to the next is asked of every spot: _offers' `way`;
+        # and the clock of every spot looked at)
+        tiers = spot_candidates(
+            ctx, self.tmap, self.table_z, q, reach=in_tiers, way=later, stop=stop if later else None, **common
+        )
+        out.searched.append("the tiers")
+        if first(tiers, False):
+            return out
+        if stop():  # before the wider search's own work, not after a second or three of it
+            return out
+        log.info(
+            "[press_demo] no spot of the tiers has a carry that plans (%s): looking wider — the whole of the "
+            "table the cameras measured, then the hand leaning as far as %.0f deg"
+            % ("; ".join(out.refused[-CARRY_TRIES:]) or out.passed.says(), SETDOWN_LEAN_MAX_DEG)
+        )
+        out.searched.append("wider")
+        wider = wider_candidates(ctx, self.tmap, self.table_z, q, reach=in_wider, skip=offered, stop=stop, **common)
+        first(wider, True)
+        return out
 
 
 def _spot_fenced(runner, choose, where):
@@ -6871,11 +7122,15 @@ def choose_and_carry(ctx, cfg, runner, eyes, ahead=None):
 
 def _choose_spot(ctx, cfg, runner, eyes, ahead=None):
     """The lid lifted and clear of the box, in the fingers: its one stop.
-    The wrist's frame (spot_look) and the scene camera's table make the map
-    (spot_map) the spot is chosen on; the first of spot_candidates the carry plans to
-    (plan_carry, at most CARRY_TRIES) is where the lid goes, one line saying
-    which tier and why; none: wider_candidates' (SpotSearch.pick). `ahead` (carry_ahead's, made while the lift flew):
-    the arm within DRIFT_REPLAN_RAD of where it was made, its reach
+    No wrist look (owner 2026-12-03: the spot is mapped and checked before
+    the press): the spot chosen then (ctx.lid_spot), its carry planned from
+    where the arm stands; only where that does not plan, the first of
+    spot_candidates on the same map the carry plans to (plan_carry, at most
+    CARRY_TRIES), then wider_candidates' (SpotSearch.pick) — one line saying
+    which tier and why. A run with no spot chosen before the press (none
+    asked for one: the reach's own tests) maps the scene camera's table here
+    (spot_map) and searches it so. `ahead` (carry_ahead's, made while the lift
+    flew): the arm within DRIFT_REPLAN_RAD of where it was made, its reach
     verdicts are taken (_Reach), and its carry flies where the spot chosen
     is its own (_same_spot) — no plan at rest; else the carry is planned
     here, as without one. Then the carry and the set-down, ONE execution
@@ -6889,24 +7144,18 @@ def _choose_spot(ctx, cfg, runner, eyes, ahead=None):
     from box_opening.geometry import ang_diff
     from box_opening.tasks import press_demo as pd
 
-    node, watcher, scene_fix, scene_q = eyes
-    table_z = _table_z(watcher, scene_fix, ctx.cpose)
+    _node, watcher, scene_fix, scene_q = eyes
+    spot = getattr(ctx, "lid_spot", None)
+    runner.wait_still("the lid's spot")  # the carry planned from where the arm stands, not settles past
     t0 = time.monotonic()
-    _video(ctx, "SPOT LOOK: the arm stands still for the wrist's frame, the lid lifted")
-    wrist = spot_look(node, watcher, runner)
-    t_look = time.monotonic()
-    q = [float(v) for v in ctx.client.joints()]  # where the arm stood still for the frame
-    tmap = spot_map(
-        ctx,
-        wrist,
-        q,
-        scene_fix,
-        scene_q,
-        table_z,
-        getattr(getattr(watcher, "grab", None), "wrist_lens_in_hand_m", None),
-    )
-    # the counter's edges the lifted lid's map shows (the wrist's frame in it), kept out of the carry
-    pd.keep_out_counter(ctx, tmap, table_z, "the lid's spot map, the lid lifted", runner, key="spot")
+    q = [float(v) for v in ctx.client.joints()]  # where the arm stands with the lid
+    if spot is not None:
+        table_z, tmap = spot.table_z, spot.tmap
+    else:
+        table_z = _table_z(watcher, scene_fix, ctx.cpose)
+        tmap = spot_map(ctx, scene_fix, scene_q, table_z)
+        # the counter's edges the lid's map shows, kept out of the carry
+        pd.keep_out_counter(ctx, tmap, table_z, "the lid's spot map", runner, key="spot")
     t_map = time.monotonic()
     # the reach of a spot judged from where the clear was to end is the
     # reach from here where the arm stands as near as the runner flies a
@@ -6915,10 +7164,11 @@ def _choose_spot(ctx, cfg, runner, eyes, ahead=None):
     off = None if ahead is None else max(abs(ang_diff(a, b)) for a, b in zip(q, ahead.q, strict=False))
     spot_z, moved = setdown_table_z(ctx, table_z, scene_fix)
     _say_setdown_table(spot_z, moved, table_z)
-    search = SpotSearch(ctx, cfg, eyes, runner, tmap, table_z, spot_z, held=q, looked_from=q)
-    if wrist is not None and len(wrist):
-        search.frames.append((wrist, q))
-    got = search.pick(runner, q, ahead=ahead, off=off)
+    search = SpotSearch(ctx, cfg, eyes, runner, tmap, table_z, spot_z, held=q)
+    first = None
+    if spot is not None:
+        first = (chosen_spot(ctx, spot, spot_z), spot.tier, "%s, chosen before the press" % spot.says)
+    got = search.pick(runner, q, ahead=ahead, off=off, chosen=first)
     t_end = time.monotonic()
     carry, refused, chosen, passed, reach = got.carry, got.refused, got.chosen, got.passed, got.reach
     note = _ahead_note(ahead, off, got.flew, chosen, reach, got.stale)
@@ -6926,11 +7176,9 @@ def _choose_spot(ctx, cfg, runner, eyes, ahead=None):
         "lid_spot",
         xyz=None if chosen is None else [round(v, 4) for v in chosen[0].xyz],
         tier=None if chosen is None else chosen[1],
-        wrist_points=0 if wrist is None else len(wrist),
         mapped=tmap is not None,
         refused="; ".join(refused) or None,
-        look_s=round(t_look - t0, 3),
-        map_s=round(t_map - t_look, 3),
+        map_s=round(t_map - t0, 3),
         candidates_s=round(t_end - t_map - got.carry_s, 3),
         ik_s=round(got.ik_s(), 3),
         spot_checks=got.checks(),  # the spots whose reach was judged here (the rest: ahead's)
@@ -6941,6 +7189,7 @@ def _choose_spot(ctx, cfg, runner, eyes, ahead=None):
         pooled=pooled_note(ctx, runner, None if ahead is None else ahead.room, None if chosen is None else chosen[0]),
         spot=1,
         searched=got.searched,
+        chosen_before=spot is not None and chosen is not None and _same_spot(chosen[0], first[0]),
     )
     if note is not None:
         log.info(
@@ -7458,12 +7707,6 @@ def _next_spot(ctx, runner, search, verdict, was):
     runner.wait_still("the next spot for the lid")
     q = [float(v) for v in ctx.client.joints()]
     t0 = time.monotonic()
-    looked = False
-    if verdict == "held":
-        # something stood there that the map did not show: the wrist looks before the next spot is chosen
-        # (at the table round it: what held the lid is under the lid, which the wrist's frame leaves out)
-        looked = search.look_again(runner, q, why="something the map did not show held the lid up at spot %d" % was.n)
-        q = [float(v) for v in ctx.client.joints()]
     got = search.pick(runner, q)
     chosen, tried = got.chosen, "; ".join(s.says() for s in search.left)
     flight = None if got.carry is None else flight_s(runner, got.carry.legs)
@@ -7495,7 +7738,6 @@ def _next_spot(ctx, runner, search, verdict, was):
             for s in search.left
         ],
         searched=got.searched,
-        looked_again=looked or got.looked,
     )
     if got.carry is None and got.timed_out:
         return "no table was felt under the lid (%s), and no other spot is tried: the run's time %s" % (

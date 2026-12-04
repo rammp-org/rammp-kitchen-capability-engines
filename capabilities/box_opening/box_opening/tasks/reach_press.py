@@ -3937,9 +3937,10 @@ def run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     THE FULL RUN (a compliant run without --press-only, the default since
     2026-10-28): from the one-execution way in and the hold
     on, tasks/reach_lid_off.run_full — back to the look pose, the knob
-    judged there, the press once more where it reads flush, the lid off, its
-    spot chosen with the lid lifted (the owner: never at the start, never a
-    failure), set down, home: 0 only with the lid set down and the arm home.
+    judged there, the press once more where it reads flush, the lid off, set
+    down at the spot chosen before the arm reached out (owner 2026-12-03:
+    reach_lid_off.choose_spot_before_press; none, and the run ends there,
+    nothing pressed), home: 0 only with the lid set down and the arm home.
     A box the aim sees already open, or does not call shut (judge_knob),
     has its lid taken off unpressed.
 
@@ -4036,9 +4037,10 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     proof = soft and depth
     # The full run (owner 2026-10-28): a compliant depth press goes on to
     # take the lid off (tasks/reach_lid_off); --press-only stops at the
-    # press. Where the lid goes is chosen only once it is lifted, from what
-    # the wrist camera sees then — never here, never a refusal (owner
-    # 2026-10-28: "it should go no matter what").
+    # press. Where the lid goes is chosen and checked here, before the arm
+    # reaches out, from the scene camera's map (owner 2026-12-03; it was
+    # chosen once the lid was lifted, from what the wrist camera saw then):
+    # no spot, no press.
     lid_off = proof and not bool(getattr(args, "press_only", False))
     # the looks no tilt presses from, kept for the shifted proof: none with PROOF_SHIFT_M 0
     shift = proof and PROOF_SHIFT_M > 0
@@ -4163,6 +4165,17 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             why="no steady joint efforts at the rest pose — the reach-out's guards cannot be referenced",
         )
         return 1
+    if lid_off:
+        # the lid's spot, mapped and checked on the scene camera's map before the arm reaches out (owner
+        # 2026-12-03): none, and the run ends here, the box shut
+        none = rlo.choose_spot_before_press(ctx, cfg, runner, eyes, plan.stroke, float(prior_button[2]))
+        if none is not None:
+            log.info(
+                "[press_demo] STOP: no spot for the lid on the table the scene camera measured (%s) — the arm has "
+                "not reached out, nothing was pressed" % none
+            )
+            runner.note("reach_refused", why="no spot for the lid — %s" % none)
+            return 1
     res = runner.run([plan.look_leg], execute=True)
     if any(not r.ok for r in res):
         let_go_part_way(ctx, res)

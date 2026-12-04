@@ -73,6 +73,8 @@ WORDS = {
     "not_popped": ("The button was pressed, but the lid didn't pop up.", None, "Try again."),
     "no_button": ("The camera couldn't find the container's button.", "Nothing was pressed.", None),
     "no_press": ("The arm couldn't press the button from here.", "Nothing was pressed.", None),
+    # the lid's spot is chosen before the arm reaches out (tasks/reach_lid_off.choose_spot_before_press)
+    "no_spot": ("The arm found no place on the table to put the lid down.", "Nothing was pressed.", None),
     "arm_halted": (
         "The arm was halted: the emergency stop, or another program took control.",
         "The arm is stopped where it was.",

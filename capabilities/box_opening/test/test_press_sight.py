@@ -775,7 +775,6 @@ def test_a_full_run_with_the_sight_flies_its_way_back_and_its_second_press(ctx, 
 
     monkeypatch.setattr(rlo, "knob_look", knob_look)
     monkeypatch.setattr(rlo, "take_lid_off", take_lid_off)
-    monkeypatch.setattr(rlo, "room_ahead", lambda ctx_, eyes_: None)
     monkeypatch.setattr(rlo, "_fingers_shut", lambda ctx_, cfg_, runner_: None)
     # the way back to the look pose after each press, as this run flew before the look from over the lid
     # (HOVER_CHECK; that run: test_a_full_run_with_the_sight_reads_the_knob_from_over_the_lid_and_grips_from_there)
@@ -841,7 +840,6 @@ def test_a_full_run_with_the_sight_reads_the_knob_from_over_the_lid_and_grips_fr
     monkeypatch.setattr(rp, "_aim", aim)
     monkeypatch.setattr(rlo, "knob_look", no_look)
     monkeypatch.setattr(rlo, "take_lid_off", take_lid_off)
-    monkeypatch.setattr(rlo, "room_ahead", lambda ctx_, eyes_: None)
     monkeypatch.setattr(rp, "_home_legs", lambda ctx_, cfg_, start=None: [])
     monkeypatch.setattr(dp, "refuse_press", lambda *a, **k: None)
     monkeypatch.setattr(dp, "compliant_hold", hold)

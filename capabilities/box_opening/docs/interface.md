@@ -215,7 +215,28 @@ beside the container, and goes home. It has one action, `open_box`:
    the clear's end for it (estimated from the carry plan's 1.64 s against
    the clear's flight): about 0.9-1.0 s there. Not flown.
 1. **Carry:** the lid is carried and set down beside the container in
-   one motion from the lift's top, at a spot the cameras see is clear. Never inside the
+   one motion from the lift's top, at a spot the cameras see is clear. The
+   spot is chosen and checked before the arm reaches out (owner 2026-12-03),
+   on the scene camera's map of the table, with no wrist look at all: on
+   table it measured, clear of what stands, off the container, the set-down
+   reached, and the carry from where the lift will end (the grip estimated
+   from the press's proven stroke over the camera's button) and home after
+   the set-down both planned, as every carry is asked (below). No such spot:
+   the run ends there, nothing pressed (`no_spot`). After the lift the carry
+   goes to that spot, planned again from where the arm stands; another spot
+   is looked for on the same map only where that carry does not plan. From
+   the grip to the set-down the hand is turned so its wrist camera heads from
+   the spot to the container's centre: it trails the lid and never leads
+   into table the camera did not map. The grip turns the hand so about the
+   knob (it is round), as far as the arm turns it there with the hand and
+   the wrist clear of what the map shows standing beside the container (the
+   whole turn, half of it, or none); the set-down comes down so turned at
+   every spot straight down (a leaning set-down faces its spot from the arm,
+   as before). The camera's own room on a carry is asked where it really is,
+   by the arm's body model along the path, not as the disc a hand that may
+   turn any way would sweep (that disc refused every carry of 2026-12-03's
+   first run: over the container's middle, 100 mm from a cabinet beside it).
+   Not flown. Never inside the
    no-land radius: the lid's rim at least 50 mm off the container's (0.155 m
    centre to centre for the pink canister), round both where the press held
    the button and where the cameras put the container. And only on table the
@@ -245,9 +266,8 @@ beside the container, and goes home. It has one action, `open_box`:
    both are kept: a hand leaning 30 deg is taken only where the lid still
    lands tilted 20 deg at most (where the grip itself leaned), and its carry
    is refused where the lid's lowest point would pass under the top it came
-   off, over the canister. Still none, and the map was not made with the
-   wrist's frame from where the arm stands: the wrist looks at the table from
-   there, its frame is pooled into the map, and the search goes once more.
+   off, over the canister. Still none: before the press the run ends
+   (`no_spot`); after the lift the lid goes back on the container.
    The carry to any of these further spots, and to every spot after the
    first (below), is asked what every carry is, because the
    planner knows no table and a path of its own between two places over the
@@ -270,9 +290,8 @@ beside the container, and goes home. It has one action, `open_box`:
    sphere (the run says so once), no such leaning set-down is taken, and a
    carry is asked of the lid and a hand straight down over it alone. The
    first spot's own carry is asked the same of its path (the canister, its
-   height all the way, what stands under it and the hand's own body; ahead
-   of the lift on the map its spot was chosen on, after it on the spot
-   look's), but it is the planner's path first, as it has been flown: where
+   height all the way, what stands under it and the hand's own body, on the
+   map its spot was chosen on), but it is the planner's path first, as it has been flown: where
    that passes it flies as before, where it does not the walk is tried, and
    where neither passes the spot is refused with both reasons and the next
    one tried (ahead of the lift, where no spot's passes, no carry is planned
@@ -318,14 +337,11 @@ beside the container, and goes home. It has one action, `open_box`:
    aside for the run with the footprint that was left there. Where nothing
    was felt down to the touch's end, that is the lid's own: any spot whose
    centre is nearer than the lid is wide. Where something held the lid up,
-   something stands there that the map did not show: the wrist looks at the
-   table from where the arm stands before anything is chosen, and no part of
-   the next lid or hand comes down over where this lid or hand did (two
-   hands straight down stand 20 cm apart at the least). That look cannot
-   show what held the lid: it stands under the lid in the fingers, and the
-   wrist's frame leaves out everything within the lid's radius and 30 mm of
-   the pads. It shows the table round it; what keeps the next spot off what
-   held this lid is the footprint set aside, not the map. The next spot is
+   something stands there that the map did not show: no part of the next
+   lid or hand comes down over where this lid or hand did (two hands
+   straight down stand 20 cm apart at the least). No wrist look (owner
+   2026-12-03): what keeps the next spot off what held this lid is the
+   footprint set aside, not the map. The next spot is
    chosen by the same rules in the same order, its carry asked what every
    carry after the first is (above: the walk first, at the carry's height
    over the table and what stands on it, off the open canister); and the lid
@@ -640,6 +656,7 @@ still in the fingers, no code is recoverable.
 | `not_popped`          | yes         | Pressed, but the knob did not come up (or the stroke pressed nothing); the arm went home                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `no_button`           | yes         | The container was found and the look from above it found no button on its lid, nor did a look again over a lid the wrist's own frame showed elsewhere (at most two; see "The look again"); nothing was pressed, the arm went home. (The run ends this with exit 2, as it ends a find with no container: until 2026-11-19 the engine read every exit 2 as `not_found`, and this code was never reported)                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `no_press`            | yes         | A stop before the press that names no other code (the container's config has no reach-out press, the fingers did not shut, the knob's height unread): nothing was pressed. A container no press plans to from where the chair stands is not this: the chair is guided (see "Lining up in the middle of a run")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `no_spot`             | yes         | The lid's spot is chosen and checked on the scene camera's map before the arm reaches out (on table it measured, clear of what stands, off the box, the set-down reached, the carry from where the lift will end and home after it planned): none, and the run ends there, the box shut, nothing pressed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `lid_put_back`        | yes         | No spot for the lid on the table the cameras measured (or no carry to one), or no table felt at the spots it was taken to and no other tried (none left, 6 tried, no time for another, held up at the same height twice, or a set-down that could not be watched): the lid was let go nowhere, it is back on the box and the arm home                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `lid_dropped`         | no          | The arm got home, but the lid slipped out of the fingers on the way, or on the lift of the last grip it was given                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `arm_holds`           | no          | A motion stopped part of the way: the arm holds there until cleared                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
