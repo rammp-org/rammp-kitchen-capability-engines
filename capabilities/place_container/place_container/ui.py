@@ -52,6 +52,12 @@ FAILED_TITLES = {
 # A phase (what execute() reports with ctx.progress) -> what the user reads, and how far along the
 # action is then (%). The carry's own legs (adjust, lift, transit, ...) are reported under their
 # names when they run as separate moves.
+# place_here's picture picker, while it looks at the table
+LOOKING = "Looking at the table with the scene camera to find a free spot for the container."
+LOOKING_HARDER = (
+    "This is taking longer than usual: the robot can't make out the table well, so it is looking more carefully "
+    "(a few seconds more)."
+)
 PHASES = {
     "plan": ("Checking the plan", 5),
     "carry": ("Carrying the container over to the spot", 15),
@@ -103,6 +109,18 @@ def error_panel(action_id, message):
     }
 
 
+VIEW = (
+    "The picture shows the table from above. Green is where the container fits; the yellow circle is where it "
+    "will go, the free spot with the most room. Press Place here and the arm carries the container over, lowers "
+    "it until it touches the table, lets go and moves back. If the picture looks wrong, press Look again."
+)
+
+
+def view_message(note=""):
+    """The picture picker's text (node._pick_spot_view): `note` (why it is asking again) first."""
+    return f"{note}{VIEW}"
+
+
 def pick_message(n_spots, note=""):
     """The picker's text: `note` (why it is asking again) first."""
     return f"{note}{PICK} ({n_spots} free spots shown.)"
@@ -140,6 +158,12 @@ _PROBLEMS = (
         r"depth image is empty",
         "The scene camera's depth image is empty.",
         f"Check that the scene camera is running, {LOOK_AGAIN}.",
+    ),
+    (
+        # SceneCamera.grab: the segmenter (or SAM3) runs but hasn't found the table (out of view, or covered by the arm)
+        r"didn't see the table",
+        "The robot can't make out the table in the scene camera's view.",
+        f"Make sure the table is in front of the arm and nothing blocks the camera's view of it, {LOOK_AGAIN}.",
     ),
     (
         r"sees no table in reach",
