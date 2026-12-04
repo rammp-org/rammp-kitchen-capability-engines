@@ -257,7 +257,11 @@ def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
         assert ui[ui_id][2]["drive_base"] is True and ui[ui_id][2]["base_speed"] == 0.03
     declared = {a.action_id: a.label for a in fridge_node.Capability.actions}
     for ui_id, (action_id, label, _) in ui.items():
-        assert declared[ui_id] == label and action_id in declared
+        assert declared[ui_id] == label
+        # go_to_start (rammp-kitchen-capability-engines#86's "Other action items"): internal setup for open now,
+        # not its own orchestrator-registered action -- only its UI button (go_to_start_ui) is declared.
+        if action_id != "go_to_start":
+            assert action_id in declared
 
 
 def test_a_direct_action_shows_nothing(clock):

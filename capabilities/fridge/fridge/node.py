@@ -22,13 +22,15 @@ m/s and goes on in the same goal. A dry run with drive_base only checks the base
     ros2 launch fridge fridge.launch.py use_orchestrator:=false
     make action CAP=fridge ACTION=open PARAMS='{"execute": false}'
     make action CAP=fridge ACTION=close PARAMS='{"execute": false}'
-    make action CAP=fridge ACTION=go_to_start PARAMS='{"execute": false}'
 
-Action `go_to_start`, sent before an open: the arm to the fridge start pose (the joints `start_joints_deg`, the web
-app's Fridge pose), cuRobo's collision-free joint-space plan from where the arm is, against the robot's own planner
-world (the wheelchair's layers; on the level mount the chair stand-in too) -- the fridge isn't in it: nothing has
-detected it yet. The driver runs it (go_to_joint_config). The gripper is untouched. Gated like the others: a dry run
-plans only.
+`go_to_start` (rammp-kitchen-capability-engines#86's "Other action items"): internal setup for `open`, not its own
+orchestrator-registered action any more -- `open`'s own `execute()` runs it first, same move as before (the arm to
+the fridge start pose, the joints `start_joints_deg`, the web app's Fridge pose; cuRobo's collision-free joint-space
+plan from where the arm is, against the robot's own planner world -- the wheelchair's layers; on the level mount the
+chair stand-in too -- the fridge isn't in it: nothing has detected it yet; the driver runs it,
+go_to_joint_config; the gripper is untouched). A refusal or a stop there fails the `open` goal before the handle is
+ever touched, the same as when it was its own goal sent first. The UI's own "Go to Fridge" button
+(`go_to_start_ui`) still runs it on its own, unchanged, for repositioning the arm without opening the door.
 """
 
 import contextlib
@@ -271,14 +273,6 @@ class Capability(CapabilityEngine):
     required_resources = ["arm", "gripper", "base"]  # the base only with drive_base
     actions = [
         Action(
-            "go_to_start",
-            "Go to the fridge start pose",
-            params_schema={
-                "type": "object",
-                "properties": {"execute": COMMON["execute"], "speed": COMMON["speed"]},
-            },
-        ),
-        Action(
             "open",
             "Open the door",
             params_schema={
@@ -414,8 +408,10 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only its buttons (UI_ACTIONS); go_to_start / open / close stay callable directly (their
-        settings need choosing: from the UI, with none, they would only dry-run).
+        """The UI is offered only its buttons (UI_ACTIONS); open / close stay callable directly too (their
+        settings need choosing: from the UI, with none, they would only dry-run). go_to_start is no longer a
+        direct action (rammp-kitchen-capability-engines#86's "Other action items"): it only runs internally,
+        as open's own first step, or via its own UI button (go_to_start_ui).
 
         rammp-kitchen-capability-engines#86: a door button (open*/close*) is offered only while the gripper
         holds nothing, and open* only while the fridge (`instance_id`) is not already `opened`
@@ -770,6 +766,12 @@ class Capability(CapabilityEngine):
             return {"executed": False, "mock": True}
 
         ctx.checkpoint()
+        if action_id == "open":
+            # go_to_start isn't its own orchestrator-registered action any more (rammp-kitchen-capability-engines#86's
+            # "Other action items"): it's internal setup for open, sent first here, same as it was when a separate
+            # goal had to be sent for it. A refusal/stop here raises the same way and leaves the arm holding where it
+            # is, before the handle is ever touched.
+            self._go_to_start(ctx, execute, speed, note)
         if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
             self._fk = Chain(self.arm.robot_description())
         world = self._planner_world()
