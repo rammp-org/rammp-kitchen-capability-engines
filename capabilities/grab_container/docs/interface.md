@@ -9,7 +9,7 @@
 Grabs the food container (the tupperware) with a side pinch of its flat brim,
 and holds it a little above where it stood. `grab`:
 
-1. **Home:** moves to `home_joints`.
+1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
 1. **Locate:** the scene segmenter's `food container` mask
    (`/perception/object_detections`) and the scene camera's depth give a coarse
    position in `arm.frame`.
@@ -179,28 +179,27 @@ ROS parameters, declared with defaults under `params:` in the real fragment. A
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy
 passes them as a params file.
 
-| Name                      | Default                                                     | Meaning                                                                                                                                  |
-| ------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`        | `true`                                                      | `false` runs standalone: no registration, drive it by CLI                                                                                |
-| `mock`                    | `false`                                                     | `true` skips hardware (the mock alternative sets it)                                                                                     |
-| `ui_bridge_node_name`     | `"ui_bridge_node"`                                          | The UI bridge node the panels talk to (declared by the engine)                                                                           |
-| `allow_execute`           | `false`                                                     | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                             |
-| `model_path`              | `"/models/best.pt"`                                         | YOLO segmentation weights with the `grabber` class                                                                                       |
-| `color_topic`             | `"/wrist_camera/color/image_raw"`                           | Colour image                                                                                                                             |
-| `camera_info_topic`       | `"/wrist_camera/color/camera_info"`                         | Its intrinsics                                                                                                                           |
-| `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"`                      | Depth aligned to colour (mm)                                                                                                             |
-| `camera_frame`            | `""`                                                        | The camera's tf frame; `""` = the colour image's frame_id                                                                                |
-| `detections_topic`        | `"/perception/object_detections"`                           | The scene segmenter's detections                                                                                                         |
-| `scene_color_topic`       | `"/scene_camera/color/image_raw"`                           | Scene camera colour                                                                                                                      |
-| `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`                         | Its intrinsics                                                                                                                           |
-| `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"`                      | Scene depth aligned to colour (mm)                                                                                                       |
-| `grasp_depth_m`           | `-0.005`                                                    | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                     |
-| `grasp_offset_m`          | `[0.0, 0.0, 0.0]`                                           | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                          |
-| `grasp_around_deg`        | `30.0`                                                      | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially |
-| `stream_speed_scale`      | `1.0`                                                       | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\] |
-| `detect_frames`           | `5`                                                         | New frames whose brim edges must agree                                                                                                   |
-| `home_joints`             | `[0.067, -1.8971, -3.137, -2.2691, -0.211, -0.6831, 1.725]` | Where `grab` starts (rad, `arm_joint_1..7`)                                                                                              |
-| `impedance_gains`         | `"default"`                                                 | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                       |
+| Name                      | Default                                | Meaning                                                                                                                                  |
+| ------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`        | `true`                                 | `false` runs standalone: no registration, drive it by CLI                                                                                |
+| `mock`                    | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                     |
+| `ui_bridge_node_name`     | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                           |
+| `allow_execute`           | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                             |
+| `model_path`              | `"/models/best.pt"`                    | YOLO segmentation weights with the `grabber` class                                                                                       |
+| `color_topic`             | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                             |
+| `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
+| `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                             |
+| `camera_frame`            | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                |
+| `detections_topic`        | `"/perception/object_detections"`      | The scene segmenter's detections                                                                                                         |
+| `scene_color_topic`       | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                      |
+| `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
+| `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                       |
+| `grasp_depth_m`           | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                     |
+| `grasp_offset_m`          | `[0.0, 0.0, 0.0]`                      | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                          |
+| `grasp_around_deg`        | `30.0`                                 | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially |
+| `stream_speed_scale`      | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\] |
+| `detect_frames`           | `5`                                    | New frames whose brim edges must agree                                                                                                   |
+| `impedance_gains`         | `"default"`                            | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                       |
 
 `self.arm` reads these `arm.*` parameters once at startup and refuses changes
 afterwards. They are set per robot like any other; `arm.mock_urdf` names the
