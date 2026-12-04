@@ -52,11 +52,16 @@ microwave; from the line in on nothing is collision-checked. Any check that fail
              Direct goals only: the UI has no fridge grab.
 
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
-  retrieve              (tupperware tap: food_container) take_out, executing (take_home_joints' view)
   place_in_microwave    (microwave tap)                  place, executing
+  retrieve is disabled here (rammp-deployments#241): see microwave_grab, its standalone replacement.
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
 hand was left holding.
+
+place_in_microwave is offered (rammp-kitchen-capability-engines#86) only while the microwave is open
+(objects[instance_id].opened) and the gripper holds a food container, not a drink or nothing
+(gripper.holding's object looked up for its perception_class). A successful place writes the microwave
+object to holding food (has_food true) and the gripper back to empty (gripper.holding None).
 
     ros2 launch microwave_place microwave_place.launch.py use_orchestrator:=false allow_execute:=true
     make action CAP=microwave_place ACTION=place PARAMS='{"execute": false}'
@@ -74,6 +79,7 @@ from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as door_common
 from microwave import constants as microwave_constants
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import microwave_detection, place_motion, rim_detection, take_out, ui_text
 
@@ -250,7 +256,10 @@ CONTAINER_CLASSES = ["food_container", "food container"]
 # class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
+    # rammp-deployments#241: retrieve/take_out is being split out into its own standalone microwave_grab
+    # capability; commented out here (not deleted) until microwave_grab is wired into the deployment manifest
+    # and verified, to avoid two capabilities both offering "Grab Tupperware" on the same tupperware tap.
+    # "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
     "place_in_microwave": ("place", "Place Tupperware in Microwave", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
@@ -454,8 +463,8 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Place in microwave"
-    # a microwave tap offers place_in_microwave, a tupperware tap retrieve (each UI action's own perception_classes)
-    perception_classes = ["microwave", *CONTAINER_CLASSES]
+    # a microwave tap offers place_in_microwave (retrieve is disabled, rammp-deployments#241: see microwave_grab)
+    perception_classes = ["microwave"]
     required_resources = ["arm", "gripper"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
@@ -599,10 +608,31 @@ class Capability(CapabilityEngine):
             return result
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
-        place_in_microwave; the tupperware, food_container: retrieve). `place` / `take_out` stay callable directly
-        (their params need setting: from the UI they would only dry-run)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        """The UI is offered only the one-press actions (UI_ACTIONS) -- now just place_in_microwave, tapped on the
+        microwave (retrieve is disabled, rammp-deployments#241). `place` / `take_out` stay callable directly
+        (their params need setting: from the UI they would only dry-run).
+
+        rammp-kitchen-capability-engines#86: place_in_microwave is only offered while the microwave
+        (`instance_id`) is open (`objects[instance_id].opened`, written by the microwave capability's own
+        open/close) and the gripper holds a food container, not a drink or nothing
+        (`gripper.holding`'s own object looked up for its `perception_class`) -- placing into a closed
+        microwave, or placing a drink or an empty hand, is not useful. `world_state_checking_bypass`
+        (rammp-orchestrator#15), true by default, skips both checks."""
+        actions = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        if world_state.get("world_state_checking_bypass", True):
+            return actions
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        holding = (world_state.get("gripper") or {}).get("holding")
+        held_class = ((world_state.get("objects") or {}).get(holding) or {}).get("perception_class")
+        if not opened:
+            why = "the microwave door is closed: open it before placing the container"
+        elif not holding:
+            why = "the gripper holds nothing to place"
+        elif held_class not in CONTAINER_CLASSES:
+            why = "the gripper holds a drink, not a food container: only a food container can go in the microwave"
+        else:
+            why = ""
+        return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in actions]
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (microwave's/fridge's convention): this action_id's next MOCK_FAILURE_CYCLE
@@ -627,6 +657,9 @@ class Capability(CapabilityEngine):
                 error_code, message = outcome
                 raise EngineError(error_code, message, recoverable=True)
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
+            if action_id == "place" and self.instance_id:
+                ctx.update_object(self.instance_id, has_food=True)
+                ctx.write_world_state(gripper={"holding": None})
             return {"executed": False, "mock": True}
         log = self.get_logger().info
         site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
@@ -694,6 +727,9 @@ class Capability(CapabilityEngine):
                     self.state_dir / "descents",
                     res,
                 )
+            if self.instance_id:
+                ctx.update_object(self.instance_id, has_food=True)
+                ctx.write_world_state(gripper={"holding": None})
             return {**result, "plan": summary}
         finally:
             checker.close()

@@ -69,6 +69,7 @@ def scope():
 def node(scope, mock_fail_repeat=1):
     n = scope["Capability"]()
     n.mock = True
+    n.instance_id = ""
     n.cfg = {"allow_execute": True, "mock_fail_repeat": mock_fail_repeat}
     n._mock_attempts = {}
     n.get_logger = Mock(return_value=Mock())
