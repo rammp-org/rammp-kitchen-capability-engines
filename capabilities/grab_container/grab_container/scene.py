@@ -1,9 +1,10 @@
 """Find the container in the scene camera, and the wrist view to detect its ring from.
 
-The scene segmenter (rammp-perception's RF-DETR, /perception/object_detections) masks the whole
-container; with the scene camera's aligned depth that gives a coarse 3D position. The ring itself is
-too thin for the scene camera, so the arm then moves the wrist camera to a view above the container,
-on the approach side, and the students' detector picks the grasp point from there.
+The scene segmenter (rammp-perception's RF-DETR, /perception/object_detections_raw) masks the whole
+container (odom3d's tracked /perception/object_detections has no masks: mask_id 0); with the scene
+camera's aligned depth that gives a coarse 3D position. The ring itself is too thin for the scene
+camera, so the arm then moves the wrist camera to a view above the container, on the approach side,
+and the students' detector picks the grasp point from there.
 """
 
 import threading
@@ -25,7 +26,7 @@ VIEW_UP_M = 0.25
 
 
 class SceneDetections:
-    """The latest /perception/object_detections, only while the action runs."""
+    """The latest /perception/object_detections_raw, only while the action runs."""
 
     def __init__(self, node, topic):
         from rammp_perception_interfaces.msg import ObjectDetections
@@ -52,7 +53,7 @@ def locate_container(detections, camera, timeout=3.0):
     """The best-scoring container's mask points (median), in the arm's base frame, and its score."""
     m = detections.wait(timeout)
     if m is None:
-        raise Abort("no /perception/object_detections -- is the scene segmenter up?")
+        raise Abort("no /perception/object_detections_raw -- is the scene segmenter up?")
     objs = [o for o in m.objects if o.perception_class == CONTAINER_CLASS and o.mask_id and o.score >= MIN_SCORE]
     if not objs:
         seen = sorted({o.perception_class for o in m.objects})
