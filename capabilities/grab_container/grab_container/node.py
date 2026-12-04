@@ -1,7 +1,8 @@
 """The grab_container capability: grab the food container (tupperware) by its brim.
 
 Action `grab`:
-  0. home: a cuRobo move to `home_joints`, where every run starts.
+  0. home: the driver's `home` preset (self.arm.go_to_preset, the robot's arm_presets.yaml), where
+     every run starts.
   1. locate (scene.locate_container): the scene segmenter's food-container mask and the scene
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
@@ -67,9 +68,6 @@ PARAMS = {
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
     "detect_frames": grasp.N_FRAMES,
-    # where grab starts (rad, arm_joint_1..7, as /joint_states reports them): the flatbot's, read
-    # 2026-10-28 with the arm at home
-    "home_joints": [0.067, -1.8971, -3.137, -2.2691, -0.211, -0.6831, 1.725],
     # the driver's impedance profile for `impedance` goals: default, soft, medium or stiff
     "impedance_gains": "default",
     # the mock only (mock: true): every failure grab can really report, cycled through once each (in the
@@ -404,19 +402,15 @@ class Capability(CapabilityEngine):
         why = self.arm.not_ready()
         if why is not None:
             raise grasp.Abort(why)
-        home = self.cfg["home_joints"]
         if execute:
             ctx.progress("home", 0.0)
             if mock_outcome is not None and mock_outcome.step == "home":
                 raise grasp.Abort(mock_outcome.message)
-            if not self.arm.go_to_joint_config(home, "home", **motion):
+            if not self.arm.go_to_preset("home", **motion):
                 raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
             pace()
-        else:
-            plan = self.arm.plan_to_joints(home, self.arm.raw_joints())
-            if not plan.success:
-                raise grasp.Abort(f"home: cuRobo found no path ({plan.message}) -- arm not commanded")
-            log(f"home             cuRobo {len(plan.t):3d} pts  {plan.t[-1]:.1f} s")
+        else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
+            log("home             the driver's `home` preset: not previewed; the view is planned from here")
         ctx.progress("locate", 2.0)
         if mock_outcome is not None and mock_outcome.step == "locate":
             raise grasp.Abort(mock_outcome.message)
@@ -431,12 +425,13 @@ class Capability(CapabilityEngine):
         located = {"container": obj.instance_id, "container_point": c.tolist(), "view_pose": pos.tolist()}
         pace()
         if not execute:
-            plan = self.arm.plan_to_pose(pos, quat, home)  # from home, where the run will start
+            start = self.arm.raw_joints()
+            plan = self.arm.plan_to_pose(pos, quat, start)
             if not plan.success:
                 raise grasp.Abort(f"view: cuRobo found no path ({plan.message}) -- arm not commanded")
             q = np.round(np.degrees(plan.q[-1])).astype(int).tolist()
             log(f"view             cuRobo {len(plan.t):3d} pts  {plan.t[-1]:.1f} s  joints by pose (deg): {q}")
-            grasp.view_joints(self.arm, pos, quat, c, yaw, home, log)
+            grasp.view_joints(self.arm, pos, quat, c, yaw, start, log)
             log("DRY: located and planned the view only (the grasp is detected from the view)")
             return {"executed": False, **located}
         ctx.progress("view", 5.0)
