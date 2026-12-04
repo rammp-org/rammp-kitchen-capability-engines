@@ -35,6 +35,8 @@ METHODS = {
     "_find_spots",
     "_pick_spot_view",
     "_look",
+    "_look_with",
+    "_fuse",
     "_hand_exclusion",
     "_table_z",
     "_marked_spot",
@@ -154,6 +156,9 @@ CFG = {
     "picker_view": False,  # the tappable spots; the picture picker's own tests turn it on
     "scene_color_topic": "/scene_camera/color/image_raw",
     "view_frames": 5,
+    "table_sam3_prompt": "",  # no SAM3 fallback; its own tests turn it on
+    "sam3_service": "/perception/sam3/detect",
+    "sam3_score_min": 0.5,
 }
 
 
@@ -161,7 +166,7 @@ CFG = {
 def make():
     """make(script, mock=True, session=True, marked=None, act=None, camera=None) -> (node, ctx)."""
 
-    def build(script=(), mock=True, session=True, marked=None, act=None, camera=None):
+    def build(script=(), mock=True, session=True, marked=None, act=None, camera=None, sam3=None):
         ctx = FakeCtx(script, session)
         scope = load(
             EngineError=EngineError,
@@ -175,6 +180,7 @@ def make():
             rammp_arm=SimpleNamespace(FRAME="arm_mount"),
             SceneCamera=camera or Mock(side_effect=AssertionError("no camera in mock")),
             NoTableMask=NoTableMask,
+            Sam3=sam3 or Mock(side_effect=AssertionError("no SAM3 here")),
             table_view=table_view,
             threading=threading,
             SimpleNamespace=SimpleNamespace,
@@ -451,10 +457,12 @@ def test_the_picture_picker_shows_the_spot_and_places_there(make):
         assert gap >= PLAN.BOWL_RADIUS + PLAN.LIP_WIDTH + CFG["spot_clearance"] - 0.015
     assert result["spot"] == params
     picker = picker_panels(ctx)[0]
-    assert picker["panel"]["message"].startswith("The yellow circle") and picker["objects"] is None
+    assert picker["panel"]["message"].startswith("The picture shows the table") and picker["objects"] is None
     assert [b["label"] for b in picker["panel"]["buttons"]] == ["Place here", "Look again", "Stop"]
     assert ctx.overlays and ctx.overlays[0].shape == (500, 800, 3)  # the picture, on the overlay feed
     assert ctx.overlay_visible == [True, False]  # shown while asking, hidden after
+    looking = [x for x in ctx.sent if x["panel"] and x["panel"]["message"] == ui.LOOKING]
+    assert looking and [b["label"] for b in looking[0]["panel"]["buttons"]] == ["Stop"]  # Stop works while it looks
 
 
 def test_the_picture_picker_looks_again(make):
@@ -475,3 +483,31 @@ def test_the_picture_picker_says_why_there_is_no_spot(make):
     assert "can't make out the table" in picker["panel"]["message"]
     assert [b["label"] for b in picker["panel"]["buttons"]] == ["Look again", "Stop"] and not ctx.overlays
     node._act.assert_not_called()
+
+
+def test_the_picture_picker_falls_back_to_sam3_without_the_segmenters_table(make):
+    """No table mask from the segmenter (a counter seen edge-on): the same look with SAM3's table masks."""
+    sam3 = Mock()
+    grabbed = Mock()
+    grabbed.grab.side_effect = lambda *a, sam3=None, **k: (
+        spots.synthetic_scene() if sam3 is not None else (_ for _ in ()).throw(NoTableMask("didn't see the table"))
+    )
+    make_sam3 = Mock(return_value=sam3)
+    node, ctx = make([[press("place")]], mock=False, camera=Mock(return_value=grabbed), sam3=make_sam3)
+    node.cfg.update(picker_view=True, table_sam3_prompt="table top")
+    node._place_here({}, ctx)
+    make_sam3.assert_called_once_with(node, CFG["sam3_service"], "table top", 0.5, CFG["scene_color_topic"])
+    assert grabbed.grab.call_args.kwargs["sam3"] is sam3
+    assert node._act.call_count == 1 and ctx.overlays  # placed from SAM3's picture
+    said = [x["panel"]["message"] for x in ctx.sent if x["panel"]]
+    assert said.index(ui.LOOKING) < said.index(ui.LOOKING_HARDER)  # told it's taking longer before SAM3's look
+
+
+def test_the_picture_picker_doesnt_ask_sam3_when_the_camera_is_down(make):
+    grabbed = Mock()
+    grabbed.grab.side_effect = RuntimeError("no depth or camera_info from the scene camera")
+    node, ctx = make([[press("stop")]], mock=False, camera=Mock(return_value=grabbed))
+    node.cfg.update(picker_view=True, table_sam3_prompt="table top")
+    with pytest.raises(Cancelled):
+        node._place_here({}, ctx)  # the default Sam3 stand-in raises if it is made
+    assert grabbed.grab.call_count == 1

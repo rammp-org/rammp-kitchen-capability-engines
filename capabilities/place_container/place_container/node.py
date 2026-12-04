@@ -56,7 +56,7 @@ from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
 from . import level_path, lower, plan, spots, table_view, ui
-from .scene import NoTableMask, SceneCamera
+from .scene import NoTableMask, Sam3, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
 # 2026-11-07 17:56 UTC). Everything here is in arm_mount, which moved with the arm: the arm's own
@@ -223,6 +223,12 @@ PARAMS = {
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the segmenter's table mask, ~5 a second) fused for the picture
     "view_frames": 5,
+    # when the segmenter's table gives no spot (no mask: the table seen edge-on, a counter it doesn't call a
+    # table; or a bad one), the picture again from SAM3's masks of this prompt (~0.65 s a frame, asked only
+    # then); "" = no fallback
+    "table_sam3_prompt": "table top",
+    "sam3_service": "/perception/sam3/detect",
+    "sam3_score_min": 0.5,
     # wait this long (s) for the scene camera's depth, camera_info and tf
     "scene_wait_s": 3.0,
     # the offered spots: this far apart (m); the table must reach this far past the container's footprint (m),
@@ -634,7 +640,11 @@ class Capability(CapabilityEngine):
         overlay = _Overlay(run_ui, self.get_logger())
         try:
             while True:
-                view = self._look(pctx, marked)
+                run_ui.moving(ui.LOOKING)  # a panel with Stop while it looks: a look can take seconds (SAM3)
+                try:
+                    view = self._look(pctx, marked, run_ui.moving)
+                finally:
+                    run_ui.quiet()
                 spot = None if view.problem else view.spot
                 if view.image is not None:
                     radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
@@ -670,11 +680,12 @@ class Capability(CapabilityEngine):
         finally:
             overlay.close()
 
-    def _look(self, pctx, marked):
+    def _look(self, pctx, marked, say=lambda text: None):
         """table_view.fuse of `view_frames` scene-camera frames (mock: the made-up table), `frames` set; `problem`
-        (and no `image`) when the camera can't give them."""
+        (and no `image`) when the camera can't give them. When the segmenter's table gives no spot, again with
+        SAM3's table masks (table_sam3_prompt), after `say`ing so to the user."""
         if self.mock:
-            scenes = [spots.synthetic_scene()]
+            view = self._fuse([spots.synthetic_scene()])
         else:
             if pctx.camera is None:
                 pctx.camera = SceneCamera(
@@ -685,25 +696,19 @@ class Capability(CapabilityEngine):
                     self.cfg["detections_topic"],
                     self.cfg["scene_color_topic"],
                 )
-            scenes, last = [], None
-            try:
-                for _ in range(int(self.cfg["view_frames"])):
-                    scenes.append(pctx.camera.grab(float(self.cfg["scene_wait_s"]), pctx.checkpoint, newer_than=last))
-                    last = scenes[-1].stamp
-            except NoTableMask as e:
-                return SimpleNamespace(problem=str(e), image=None, spot=None, frames=0)
-            except RuntimeError as e:
-                return SimpleNamespace(problem=f"the scene camera isn't ready ({e})", image=None, spot=None, frames=0)
-        view = table_view.fuse(
-            scenes,
-            footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
-            edge_margin=float(self.cfg["spot_edge_margin"]),
-            clearance=float(self.cfg["spot_clearance"]),
-            reach=tuple(float(v) for v in self.cfg["reach"]),
-            max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
-            exclude=self._hand_exclusion(),
-        )
-        view.frames = len(scenes)
+            view = self._look_with(pctx, None)
+            if view.spot is None and view.mask_problem and self.cfg["table_sam3_prompt"]:
+                self.get_logger().info(f"place_here: no spot from the segmenter's table ({view.problem}); asking SAM3")
+                say(ui.LOOKING_HARDER)
+                if getattr(pctx, "sam3", None) is None:
+                    pctx.sam3 = Sam3(
+                        self,
+                        self.cfg["sam3_service"],
+                        self.cfg["table_sam3_prompt"],
+                        float(self.cfg["sam3_score_min"]),
+                        self.cfg["scene_color_topic"],
+                    )
+                view = self._look_with(pctx, pctx.sam3)
         if not view.problem and marked is not None:
             # the camera against the arm: the table's height where the fingertips marked it
             off = float(spots.plane_z(view.plane, marked["x"], marked["y"])) - float(marked["table_z"])
@@ -714,11 +719,46 @@ class Capability(CapabilityEngine):
                     f"than the arm measured it at the marked spot, so the camera's calibration is off"
                 )
         self.get_logger().info(
-            f"place_here: the table over {view.frames} frames, tilt "
+            f"place_here: the table ({view.source}) over {view.frames} frames, tilt "
             + ("?" if view.tilt_deg is None else f"{view.tilt_deg:.1f} deg")
             + (f", spot x={view.spot['x']:.3f} y={view.spot['y']:.3f}" if view.spot else "")
             + (f"; {view.problem}" if view.problem else "")
         )
+        return view
+
+    def _look_with(self, pctx, sam3):
+        """The view from `view_frames` new frames, the table's masks the segmenter's (sam3 None) or SAM3's.
+        `mask_problem`: no spot for a reason a better table mask could fix (not the camera being down)."""
+        source = "segmenter" if sam3 is None else f"SAM3 {sam3.prompt!r}"
+        scenes, last = [], None
+        try:
+            for _ in range(int(self.cfg["view_frames"])):
+                scene = pctx.camera.grab(float(self.cfg["scene_wait_s"]), pctx.checkpoint, newer_than=last, sam3=sam3)
+                scenes.append(scene)
+                last = scene.stamp
+        except NoTableMask as e:
+            problem, mask_problem = str(e), True
+        except RuntimeError as e:
+            problem, mask_problem = f"the scene camera isn't ready ({e})", False
+        else:
+            view = self._fuse(scenes)
+            view.source = source
+            return view
+        return SimpleNamespace(
+            problem=problem, image=None, spot=None, frames=0, tilt_deg=None, source=source, mask_problem=mask_problem
+        )
+
+    def _fuse(self, scenes):
+        view = table_view.fuse(
+            scenes,
+            footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
+            edge_margin=float(self.cfg["spot_edge_margin"]),
+            clearance=float(self.cfg["spot_clearance"]),
+            reach=tuple(float(v) for v in self.cfg["reach"]),
+            max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
+            exclude=self._hand_exclusion(),
+        )
+        view.frames, view.source, view.mask_problem = len(scenes), "segmenter", bool(view.problem)
         return view
 
     def _hand_exclusion(self):

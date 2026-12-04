@@ -224,6 +224,9 @@ contact arming 2026-11-10).
 | `picker_view`            | `true`                                       | `place_here`: the picker as a picture on the UI's overlay feed (`table_view.py`): the table as a coloured point cloud from above at an angle, where the container fits green, its outline at the spot with the most room; `false` = tappable spots on the camera image |
 | `scene_color_topic`      | `"/scene_camera/color/image_raw"`            | `place_here`: the scene camera's colour, for the picture                                                                                                                                                                                                               |
 | `view_frames`            | `5`                                          | `place_here`: frames (each with the segmenter's table mask) fused for the picture                                                                                                                                                                                      |
+| `table_sam3_prompt`      | `"table top"`                                | `place_here`: when the segmenter's table gives no spot (no table mask, e.g. a counter seen edge-on, or a bad one), the picture again from SAM3's masks of this prompt, asked only then; `""` = no fallback                                                             |
+| `sam3_service`           | `"/perception/sam3/detect"`                  | `place_here`: SAM3's `rammp_perception_interfaces/srv/Detect` for that fallback (~0.65 s a frame)                                                                                                                                                                      |
+| `sam3_score_min`         | `0.5`                                        | `place_here`: SAM3's masks below this score are left out                                                                                                                                                                                                               |
 | `scene_wait_s`           | `3.0`                                        | `place_here`: wait this long for the camera's depth, camera_info and tf (s)                                                                                                                                                                                            |
 | `spot_step`              | `0.09`                                       | `place_here`: the offered spots this far apart (m)                                                                                                                                                                                                                     |
 | `spot_edge_margin`       | `0.03`                                       | `place_here`: table seen this far past the container's footprint (m)                                                                                                                                                                                                   |
@@ -295,7 +298,8 @@ engine id, so each capability sends its goals under its own name.
 ## Hardware
 
 The arm and gripper (through the arm driver). No devices of its own; `place_here` reads the scene
-camera (depth, camera_info) and the scene segmenter that the deployment runs.
+camera (depth, camera_info) and the scene segmenter that the deployment runs, and calls SAM3
+(`/perception/sam3/detect`) for the table's mask when the segmenter has none.
 
 ## Alternatives
 

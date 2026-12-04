@@ -76,6 +76,32 @@ class NoTableMask(RuntimeError):
     """The segmenter's detections came, but none with the table's mask in time."""
 
 
+class Sam3:
+    """SAM3's masks of the table on request (rammp_perception_interfaces/srv/Detect, `prompt` on the scene
+    camera's colour): the fallback for when the scene segmenter's table mask is missing or bad. Its answer
+    has the same stamp as the colour (and depth) frame it segmented. The client is the running action's."""
+
+    def __init__(self, node, service, prompt, score_min, image_topic):
+        from rammp_perception_interfaces.srv import Detect
+
+        self.service, self.prompt = service, prompt
+        self._request = Detect.Request(prompts=[prompt], image_topic=image_topic, score_threshold=score_min)
+        self._client = node._action_scope().create_client(Detect, service)
+
+    def detect(self, deadline):
+        """ObjectDetections of `prompt` on the newest colour frame, or None (no answer before `deadline`)."""
+        if not self._client.wait_for_service(timeout_sec=max(0.0, deadline - time.monotonic())):
+            raise RuntimeError(f"SAM3 ({self.service}) isn't running")
+        future = self._client.call_async(self._request)
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            self._client.remove_pending_request(future)
+            return None
+        response = future.result()
+        return response.detections if response.success else None
+
+
 class SceneCamera:
     """Subscribes for the running action: make it inside execute()."""
 
@@ -121,10 +147,11 @@ class SceneCamera:
 
         return store
 
-    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None):
+    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None, sam3=None):
         """The newest frame as a spots.Scene, waiting up to `timeout_s` for depth, camera_info, tf and (with the
         segmenter's detections) a frame with the table's mask, (with a colour topic) its colour frame as
-        `scene.rgb`, and (`newer_than`, a stamp in s) a frame after that one. Raises RuntimeError (why) when
+        `scene.rgb`, and (`newer_than`, a stamp in s) a frame after that one. With `sam3` (a Sam3) the table's
+        mask is SAM3's, asked for each try, instead of the segmenter's. Raises RuntimeError (why) when
         something is missing: NoTableMask when only the mask is."""
         from rclpy.time import Time
 
@@ -132,10 +159,17 @@ class SceneCamera:
         why, no_mask = "", False
         while True:
             checkpoint()
+            if sam3 is not None:  # ~0.65 s a call: SAM3 segments the newest colour frame
+                with self._lock:
+                    have_depth = bool(self._depths)
+                dets = sam3.detect(deadline) if have_depth else None
             with self._lock:
-                depths, info, dets = list(self._depths), self._info, self._detections
+                depths, info = list(self._depths), self._info
+                dets = self._detections if sam3 is None else dets
                 colors = list(self._colors) if self._colors is not None else None
-            depth = (paired(depths, dets) if self.detections else depths[-1]) if depths else None
+            table_class = spots.TABLE_CLASS if sam3 is None else sam3.prompt
+            masked = self.detections or sam3 is not None
+            depth = (paired(depths, dets, table_class) if masked else depths[-1]) if depths else None
             no_mask = bool(depths) and info is not None and depth is None
             color = None
             if depth is not None and colors is not None:
@@ -150,6 +184,8 @@ class SceneCamera:
                     f"the segmenter didn't see the table in {timeout_s:.0f} s ({self.topics[2]}: "
                     + ("no detections" if dets is None else "no table mask")
                     + ")"
+                    if sam3 is None
+                    else f"SAM3 didn't see the table in {timeout_s:.0f} s (prompt {sam3.prompt!r})"
                 )
             elif depth is None or info is None:
                 why = f"no depth or camera_info from the scene camera ({self.topics[0]}, {self.topics[1]})"
@@ -171,9 +207,13 @@ class SceneCamera:
                 "depth must be aligned to colour"
             )
         labels, objects = None, ()
-        if self.detections:  # paired with this depth frame above
+        if masked:  # paired with this depth frame above; SAM3's prompt is the table
             labels = label_array(dets.label_image)
-            objects = [(o.perception_class, int(o.mask_id)) for o in dets.objects if o.state == o.STATE_VISIBLE]
+            objects = [
+                (spots.TABLE_CLASS if o.perception_class == table_class else o.perception_class, int(o.mask_id))
+                for o in dets.objects
+                if o.state == o.STATE_VISIBLE
+            ]
         scene = spots.Scene(
             d, np.asarray(info.k).reshape(3, 3), matrix(tf.transform), labels, objects, stamp_s(depth.header), "camera"
         )

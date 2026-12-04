@@ -151,6 +151,11 @@ params:
   picker_view: true
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
+  # No spot from the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from
+  # SAM3's masks of this prompt, asked only then (/perception/sam3/detect, ~0.65 s a frame). "" = no fallback.
+  table_sam3_prompt: table top
+  sam3_service: /perception/sam3/detect
+  sam3_score_min: 0.5
   # Wait this long (s) for the scene camera's depth, camera_info and tf.
   scene_wait_s: 3.0
   # The offered spots: this far apart (m); the table must reach this far past the container's footprint (m);
