@@ -72,6 +72,7 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
+from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import collision_world, microwave_detection, place_motion, rim_detection, take_out, ui_text
 
@@ -474,8 +475,27 @@ class Capability(CapabilityEngine):
             return result
 
     def availability(self, instance_id, world_state):
-        """Offer retrieve on a tupperware tap. `place` / `take_out` remain direct actions only."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        """Offer retrieve on a tupperware tap. `place` / `take_out` remain direct actions only.
+
+        rammp-kitchen-capability-engines#86: take_out (retrieve) is only offered while the gripper holds
+        nothing, and the tapped container (`instance_id`) is known to hold food (`objects[instance_id]
+        .has_food`) -- taking out an empty or not-yet-filled container is not useful. After a successful
+        run no world-state write is made here (box_opening's "no update after finish" convention this
+        engine also follows). `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips
+        both checks -- a dev/debug convenience for iterating on world-state criteria one capability at a
+        time."""
+        offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        if world_state.get("world_state_checking_bypass", True):
+            return offered
+        holding = (world_state.get("gripper") or {}).get("holding")
+        has_food = ((world_state.get("objects") or {}).get(instance_id) or {}).get("has_food")
+        if holding:
+            why = f"the gripper holds {holding}: empty it before grabbing the tupperware"
+        elif not has_food:
+            why = "the microwave does not have food in it yet"
+        else:
+            why = ""
+        return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in offered]
 
     def _execute_behavior(self, action_id, params, ctx):
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]

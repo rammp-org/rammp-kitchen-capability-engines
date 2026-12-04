@@ -69,10 +69,13 @@ def engine_class(name, methods=None, **scope):
 EngineError = engine_class("EngineError")
 Action = engine_class("Action", dataclass=dataclass, field=field)
 # the engine's own availability(): an action whose perception_classes don't include the tapped class is left out
+ActionAvailability = lambda action_id, available, reason="": SimpleNamespace(  # noqa: E731
+    action_id=action_id, available=available, reason=reason
+)
 Base = engine_class(
     "CapabilityEngine",
     {"availability"},
-    ActionAvailability=lambda action_id, available: SimpleNamespace(action_id=action_id, available=available),
+    ActionAvailability=ActionAvailability,
 )
 
 
@@ -104,6 +107,7 @@ def load(**extra):
         "Base": Base,
         "contextmanager": contextmanager,
         "Action": Action,
+        "ActionAvailability": ActionAvailability,
         "EngineError": EngineError,
         "RunUI": RunUI,
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
@@ -423,6 +427,47 @@ def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, o
     objects = {} if tapped is None else {"obj": {"perception_class": tapped}}
     got = {a.action_id for a in node.availability("obj", {"objects": objects})}
     assert got == offered
+
+
+def test_availability_refuses_retrieve_while_the_gripper_holds_something(scope):
+    node = scope["Capability"]()
+    world = {
+        "objects": {"obj": {"perception_class": "food_container", "has_food": True}},
+        "gripper": {"holding": "fd1"},
+        "world_state_checking_bypass": False,
+    }
+    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
+    assert offered["retrieve"] == (False, "the gripper holds fd1: empty it before grabbing the tupperware")
+
+
+def test_availability_refuses_retrieve_while_the_container_has_no_food(scope):
+    node = scope["Capability"]()
+    world = {
+        "objects": {"obj": {"perception_class": "food_container", "has_food": False}},
+        "world_state_checking_bypass": False,
+    }
+    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
+    assert offered["retrieve"] == (False, "the microwave does not have food in it yet")
+
+
+def test_availability_allows_retrieve_with_an_empty_gripper_and_food_present(scope):
+    node = scope["Capability"]()
+    world = {
+        "objects": {"obj": {"perception_class": "food_container", "has_food": True}},
+        "world_state_checking_bypass": False,
+    }
+    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
+    assert offered["retrieve"] == (True, "")
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_food(scope):
+    node = scope["Capability"]()
+    world = {
+        "objects": {"obj": {"perception_class": "food_container", "has_food": False}},
+        "gripper": {"holding": "fd1"},
+    }
+    offered = {a.action_id: a.available for a in node.availability("obj", world)}
+    assert offered["retrieve"] is True
 
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
