@@ -49,7 +49,7 @@ GLOBALS = {
     "UI_RETRYABLE",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "availability", "_take_out"}
+METHODS = {"_ui_run", "availability", "_take_out", "_execute_behavior"}
 
 
 class Cancelled(Exception):
@@ -129,6 +129,7 @@ class FakeCtx:
         self.answers = list(answers)
         self.sent = []
         self.phases = []
+        self.world_writes = []
         self._event = None
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -163,6 +164,9 @@ class FakeCtx:
 
     def progress(self, phase, pct, message="", pausable=True):
         self.phases.append(phase)
+
+    def write_world_state(self, **updates):
+        self.world_writes.append(updates)
 
 
 @pytest.fixture(autouse=True)
@@ -408,6 +412,39 @@ def test_mock_says_nothing_moved(scope):
     assert "No arm motion" in ctx.sent[-1]["message"]
 
 
+def test_mock_take_out_writes_gripper_holding(scope):
+    """rammp-kitchen-capability-engines#86: a finished take-out (real or mock) means the gripper now holds the
+    tapped container."""
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.mock = True
+    node.instance_id = "food_container_3"
+    result = node._execute_behavior("take_out", {"execute": True}, ctx)
+    assert result == {"executed": False, "mock": True}
+    assert ctx.world_writes == [{"gripper": {"holding": "food_container_3"}}]
+
+
+def test_mock_place_does_not_write_gripper_holding(scope):
+    """place (into the microwave) is out of scope for this write -- only take_out/retrieve is used from the UI."""
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.mock = True
+    node.instance_id = "food_container_3"
+    node._execute_behavior("place", {"execute": True}, ctx)
+    assert ctx.world_writes == []
+
+
+def test_mock_take_out_without_a_selected_instance_does_not_write(scope):
+    """A standalone/direct goal (never activated: instance_id stays "") leaves world state untouched, same as
+    grab_container's own guard."""
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.mock = True
+    node.instance_id = ""
+    node._execute_behavior("take_out", {"execute": True}, ctx)
+    assert ctx.world_writes == []
+
+
 # -- what the UI is offered ----------------------------------------------------------------------------------------
 
 
@@ -432,7 +469,7 @@ def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, o
 def test_availability_refuses_retrieve_while_the_gripper_holds_something(scope):
     node = scope["Capability"]()
     world = {
-        "objects": {"obj": {"perception_class": "food_container", "has_food": True}},
+        "objects": {"obj": {"perception_class": "food_container"}},
         "gripper": {"holding": "fd1"},
         "world_state_checking_bypass": False,
     }
@@ -440,30 +477,20 @@ def test_availability_refuses_retrieve_while_the_gripper_holds_something(scope):
     assert offered["retrieve"] == (False, "the gripper holds fd1: empty it before grabbing the tupperware")
 
 
-def test_availability_refuses_retrieve_while_the_container_has_no_food(scope):
+def test_availability_allows_retrieve_with_an_empty_gripper(scope):
     node = scope["Capability"]()
     world = {
-        "objects": {"obj": {"perception_class": "food_container", "has_food": False}},
-        "world_state_checking_bypass": False,
-    }
-    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
-    assert offered["retrieve"] == (False, "the microwave does not have food in it yet")
-
-
-def test_availability_allows_retrieve_with_an_empty_gripper_and_food_present(scope):
-    node = scope["Capability"]()
-    world = {
-        "objects": {"obj": {"perception_class": "food_container", "has_food": True}},
+        "objects": {"obj": {"perception_class": "food_container"}},
         "world_state_checking_bypass": False,
     }
     offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
     assert offered["retrieve"] == (True, "")
 
 
-def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_food(scope):
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper(scope):
     node = scope["Capability"]()
     world = {
-        "objects": {"obj": {"perception_class": "food_container", "has_food": False}},
+        "objects": {"obj": {"perception_class": "food_container"}},
         "gripper": {"holding": "fd1"},
     }
     offered = {a.action_id: a.available for a in node.availability("obj", world)}

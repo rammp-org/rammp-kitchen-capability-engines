@@ -478,23 +478,17 @@ class Capability(CapabilityEngine):
         """Offer retrieve on a tupperware tap. `place` / `take_out` remain direct actions only.
 
         rammp-kitchen-capability-engines#86: take_out (retrieve) is only offered while the gripper holds
-        nothing, and the tapped container (`instance_id`) is known to hold food (`objects[instance_id]
-        .has_food`) -- taking out an empty or not-yet-filled container is not useful. After a successful
+        nothing -- `instance_id` here is the tapped food_container, and `has_food` is the microwave's own
+        status, not a property of the container instance, so it is not checked here. After a successful
         run no world-state write is made here (box_opening's "no update after finish" convention this
         engine also follows). `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips
-        both checks -- a dev/debug convenience for iterating on world-state criteria one capability at a
+        this check -- a dev/debug convenience for iterating on world-state criteria one capability at a
         time."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
         if world_state.get("world_state_checking_bypass", True):
             return offered
         holding = (world_state.get("gripper") or {}).get("holding")
-        has_food = ((world_state.get("objects") or {}).get(instance_id) or {}).get("has_food")
-        if holding:
-            why = f"the gripper holds {holding}: empty it before grabbing the tupperware"
-        elif not has_food:
-            why = "the microwave does not have food in it yet"
-        else:
-            why = ""
+        why = f"the gripper holds {holding}: empty it before grabbing the tupperware" if holding else ""
         return [ActionAvailability(action_id=a.action_id, available=not why, reason=why) for a in offered]
 
     def _execute_behavior(self, action_id, params, ctx):
@@ -502,6 +496,9 @@ class Capability(CapabilityEngine):
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
+            # rammp-kitchen-capability-engines#86: a finished take-out means the gripper now holds this container.
+            if action_id == "take_out" and self.instance_id:
+                ctx.write_world_state(gripper={"holding": self.instance_id})
             return {"executed": False, "mock": True}
         log = self.get_logger().info
         site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
@@ -1133,6 +1130,9 @@ class Capability(CapabilityEngine):
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
         with _started("take-out"):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
+        # rammp-kitchen-capability-engines#86: a finished take-out means the gripper now holds this container.
+        if self.instance_id:
+            ctx.write_world_state(gripper={"holding": self.instance_id})
         return {**result, "plan": summary}
 
     @contextmanager
