@@ -40,7 +40,9 @@ METHODS = {
     "_hand_exclusion",
     "_table_z",
     "_marked_spot",
+    "availability",
 }
+GLOBALS = {"CONTAINER_CLASSES", "EXECUTE", "PLACE", "RESET"}
 
 
 def engine_classes():
@@ -61,15 +63,53 @@ class Refused(Exception):
 PLAN = SimpleNamespace(BOWL_RADIUS=0.055, LIP_WIDTH=0.03175, Refused=Refused)
 
 
+def engine_class(name, methods=None, **scope):
+    tree = ast.parse((ROOT / "capability_engine/capability_engine/engine.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+    if methods is not None:
+        cls.bases = []
+        cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "engine.py", "exec"), scope)
+    return scope[name]
+
+
+from dataclasses import dataclass, field  # noqa: E402
+
+Action = engine_class("Action", dataclass=dataclass, field=field)
+# the engine's own availability(): an action whose perception_classes don't include the tapped class is left out
+Base = engine_class(
+    "CapabilityEngine",
+    {"availability"},
+    ActionAvailability=lambda action_id, available: SimpleNamespace(action_id=action_id, available=available),
+)
+
+
+class ActionAvailability:
+    def __init__(self, action_id, available, reason=""):
+        self.action_id, self.available, self.reason = action_id, available, reason
+
+
 def load(**scope):
-    """_PanelContext and the Capability class with only METHODS, no bases."""
+    """_PanelContext and the Capability class with only METHODS (plus actions/perception_classes), on Base."""
     tree = ast.parse(NODE.read_text())
     body = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("_PanelContext", "_Overlay")]
+    body += [
+        n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in GLOBALS for t in n.targets)
+    ]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
-    cls.bases = []
-    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
+    cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
+    cls.body = [
+        n
+        for n in cls.body
+        if (isinstance(n, ast.FunctionDef) and n.name in METHODS)
+        or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("actions", "perception_classes"))
+    ]
     body.append(cls)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(NODE), "exec"), scope)
+    scope.setdefault("Base", Base)
+    scope.setdefault("Action", Action)
+    scope.setdefault("ActionAvailability", ActionAvailability)
+    scope.setdefault("ui", ui)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(NODE), "exec"), scope)
     return scope
 
 
@@ -136,6 +176,10 @@ class FakeCtx:
 
     def panels(self):
         return [s["panel"] for s in self.sent if s["panel"] is not None]
+
+    def write_world_state(self, **updates):
+        self.world_writes = getattr(self, "world_writes", [])
+        self.world_writes.append(updates)
 
 
 CFG = {
@@ -228,6 +272,15 @@ def test_tap_then_place_here_places_at_that_spot(make, mock_spots):
     assert {o["source"] for o in picker["objects"]} == {"scene"} and len(picker["objects"]) == len(ids)
     assert any(s["selected"] == ids[3] and s["panel"] is None for s in ctx.sent)  # the highlight follows the tap
     assert "Mock:" in ctx.panels()[-1]["message"] and ui.PLACED in ctx.panels()[-1]["message"]
+
+
+def test_mock_place_here_clears_the_gripper_holding_after_a_successful_run(make, mock_spots):
+    """rammp-kitchen-capability-engines#86: a successful place_here (mock or real; this engine's own
+    _place_here is the one entry point for both) writes the gripper back to empty."""
+    ids, _ = mock_spots
+    node, ctx = make([[tap(ids[0]), press("place")]])
+    node._place_here({}, ctx)
+    assert ctx.world_writes == [{"gripper": {"holding": None}}]
 
 
 def test_place_here_without_a_tap_asks_again(make, mock_spots):
@@ -438,6 +491,47 @@ def _no_ui_wrap(monkeypatch):
     from capability_ui import panels as ui_panels
 
     monkeypatch.setattr(ui_panels, "WRAP_CHARS", 10**6)
+
+
+# -- availability: place_here needs the gripper holding a food container --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "world_state, why",
+    [
+        ({"gripper": {}}, "the gripper holds nothing to place"),
+        ({"gripper": {"holding": "cup_1"}, "objects": {"cup_1": {"perception_class": "drink"}}}, "a drink"),
+    ],
+)
+def test_availability_refuses_place_here_when_the_gate_fails(world_state, why):
+    scope = load()
+    node = scope["Capability"]()
+    world_state = {"world_state_checking_bypass": False, **world_state}
+    got = node.availability("table_1", world_state)
+    assert [a.action_id for a in got] == ["place_here"]
+    assert got[0].available is False
+    assert why in got[0].reason
+
+
+def test_availability_allows_place_here_with_a_held_food_container():
+    scope = load()
+    node = scope["Capability"]()
+    world_state = {
+        "world_state_checking_bypass": False,
+        "gripper": {"holding": "food_container_1"},
+        "objects": {"food_container_1": {"perception_class": "food_container"}},
+    }
+    got = node.availability("table_1", world_state)
+    assert [a.action_id for a in got] == ["place_here"]
+    assert got[0].available is True
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_the_gate():
+    scope = load()
+    node = scope["Capability"]()
+    got = node.availability("table_1", {"gripper": {}})  # empty gripper, bypass defaults on
+    assert [a.action_id for a in got] == ["place_here"]
+    assert got[0].available is True
 
 
 # -- the picture picker (picker_view): the table as a picture, the container's outline at the spot with the most room

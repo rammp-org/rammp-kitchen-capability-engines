@@ -2233,9 +2233,19 @@ class Capability(CapabilityEngine):
         """open_box for a container the world state does not already hold opened (its object
         record's `opened`, which a run writes as it lets the lid go on the table), while the
         gripper holds nothing: a run that stopped with the lid in the fingers says so in
-        `gripper.holding`, and a run started from there would start holding it."""
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
-        holding = (world_state.get("gripper") or {}).get("holding")
+        `gripper.holding`, and a run started from there would start holding it.
+
+        `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips only
+        this gripper/`opened` world-state gating -- a dev/debug convenience for iterating on
+        world-state criteria one capability at a time without every other not-yet-updated
+        capability staying falsely gated. It does not skip the hardware-readiness refusal
+        checks below (``_config_refused``/``_rest_refused``/``_allowed``), which aren't
+        world-state based and must still apply regardless of this flag."""
+        if world_state.get("world_state_checking_bypass", True):
+            opened = holding = None
+        else:
+            opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+            holding = (world_state.get("gripper") or {}).get("holding")
         if holding:
             why = f"the gripper holds {holding}: empty it, attended, before the next run"
         elif opened:
