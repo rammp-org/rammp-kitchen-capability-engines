@@ -328,9 +328,10 @@ def _carry_parts(lid_r, tips_h, lid_h, camera=True):
     """carry_clearance's parts: (name, the disc's radius, its bottom over the table) — the lid's, then
     HAND_PARTS' each turned every way. `camera` False: the wrist camera left out — its caller asks it at
     its real place along the real path (reach_lid_off.camera_on_path: the body model's own spheres of it),
-    and the disc of a hand that may turn any way is no measure of a hand whose turn is held (owner
-    2026-12-03: the wrist camera toward the bowl; run 20261203-204746 refused every carry with that disc
-    100 mm from a 0.6 m cabinet beside the box, the camera over the box's middle)."""
+    and the disc of a hand that may turn any way is no measure of a hand whose turn is known all along that
+    path (owner 2026-12-03: the wrist camera toward the bowl at the set-down, the hand turning to it on the
+    carry since 2026-12-04; run 20261203-204746 refused every carry with that disc 100 mm from a 0.6 m
+    cabinet beside the box, the camera over the box's middle)."""
     parts = [("the lid", float(lid_r) + LID_CLEAR_M, float(tips_h) - float(lid_h))]
     for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
         if camera or name != CAMERA_PART:

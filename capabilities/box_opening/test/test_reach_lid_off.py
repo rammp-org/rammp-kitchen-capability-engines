@@ -4423,38 +4423,29 @@ def test_the_lids_spot_is_chosen_before_the_press_and_the_carry_flies_there_with
     assert (err.error_code, err.recoverable) == ("no_spot", True)
 
 
-def test_the_hand_heads_its_wrist_camera_toward_the_box_from_the_grip_to_the_set_down(ctx):
-    """Owner 2026-12-03: through the grip, the lift, the carry and the set-down the hand's turn keeps its
-    wrist camera on the box's side, heading from where the lid is set down to the box's centre: it trails
-    the lid and never leads into table the scene camera did not map. The set-down comes down so turned at
-    every spot (toward_bowl, press_demo.place_quat); the grip, the press's leaning stroke, turns that far
-    about the knob (carry_turn, turned_about) — its lean kept, the fingers' closing axis level, the pads as
-    far from the knob's axis as they were — so the camera heads at the grip as at the set-down. And on the
-    carry the camera's room is asked where it really is (camera_on_path), not as the disc a hand that may
-    turn any way sweeps: run 20261203-204746 refused every carry with that disc, over the box's middle,
-    100 mm from a 0.6 m cabinet."""
+def test_the_hand_heads_its_wrist_camera_toward_the_box_at_the_set_down(ctx):
+    """Owner 2026-12-03: at the set-down the hand's turn has its wrist camera on the box's side, heading from
+    where the lid is set down to the box's centre: it never leads into table the scene camera did not map.
+    The set-down comes down so turned at every spot (toward_bowl, press_demo.place_quat); the grip closes at
+    the hand's own attitude and the hand turns on the carry, as far as carry_turn says (owner 2026-12-04:
+    the on-flatbot test of the grip and the carry). And on the carry the camera's room is asked where it
+    really is (camera_on_path), not as the disc a hand that may turn any way sweeps: run 20261203-204746
+    refused every carry with that disc, over the box's middle, 100 mm from a 0.6 m cabinet."""
+    from box_opening.geometry import yaw_about_world_z
     from box_opening.perception import clear_table
-    from box_opening.perception.d405 import quat_to_mat
     from box_opening.tasks import press_demo as pd
 
     ctx.model = ContainerModel.load(PINK)
     box = (0.62, -0.08)
     ctx.cpose = ContainerPose(xyz=(*box, 0.16), yaw=0.0)
     stroke = rp.reach_quat(ctx.model, box, 30.0)
-    t0 = [0.57, -0.07, 0.40]  # the tool over the knob, the hand leaning back toward the arm
-    pads = np.asarray(dp.DOWN_CONTACT_TOOL, float)
     for spot in [(0.63, -0.30), (0.85, -0.10), (0.45, -0.12), (0.62, 0.15), (0.40, -0.30)]:
         toward = math.atan2(box[1] - spot[1], box[0] - spot[0])
         d = rlo.toward_bowl(ctx, ContainerPose(xyz=(*spot, 0.16), yaw=0.0))
         assert abs(math.remainder(rlo.camera_heading(pd.place_quat(ctx.model, d)) - toward, 2 * math.pi)) < 1e-9
-        turn = rlo.carry_turn(ctx, stroke, d)
-        quat, t = rlo.turned_about(stroke, t0, box, turn)
-        R = np.asarray(quat_to_mat(*quat), float)
-        assert abs(math.remainder(rlo.camera_heading(quat) - toward, 2 * math.pi)) < 1e-9
-        assert dp._lean_deg(quat) == pytest.approx(dp._lean_deg(stroke), abs=1e-6) and abs(R[2, 0]) < 1e-9
-        was = np.asarray(t0) + np.asarray(quat_to_mat(*stroke), float) @ pads - [*box, 0.0]
-        now = np.asarray(t) + R @ pads - [*box, 0.0]
-        assert np.hypot(*now[:2]) == pytest.approx(np.hypot(*was[:2])) and now[2] == pytest.approx(was[2])
+        # the carry's turn: the gripping hand turned that far about the vertical heads its camera so
+        turned = yaw_about_world_z(list(stroke), rlo.carry_turn(ctx, stroke, d))
+        assert abs(math.remainder(rlo.camera_heading(turned) - toward, 2 * math.pi)) < 1e-9
     # a LeanSpot's hand faces the spot from the arm whatever its yaw: left as it is
     lean = rlo.LeanSpot(xyz=(0.63, -0.30, 0.16), yaw=0.0, lean_deg=20.0)
     assert rlo.toward_bowl(ctx, lean) is lean
@@ -5349,6 +5340,84 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
 
     assert t_clear[2] >= planned_top_z(ctx.model, ctx.cpose) + rp.HOME_CLEAR_M
     assert math.hypot(*t_clear[:2]) < math.hypot(*t_lift[:2])  # back toward the arm
+
+
+def test_on_flatbot_the_grip_closes_at_the_hands_own_yaw_and_the_hand_turns_toward_the_box_on_the_carry(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-04: "instead of turning the gripper towards the box set down angle BEFORE the lid is
+    grasped, turn the gripper AS the lid is being set down". #95 turned the hand about the knob before the
+    close (GRIP_TURN_TRIES) wherever a spot was chosen before the press and a body model asked the turn. Flatbot's
+    own kinematics and body model, a spot chosen beside the box (ctx.lid_spot): the grip from the look pose
+    (solve_grip_way) and the grip the spot's carry is planned from (lift_before_press) close at the press
+    stroke's own attitude; the carry from the clear's end turns the hand from there to the set-down's, its wrist
+    camera toward the box (toward_bowl), its last pose and the set-down's way down so turned; and the carry's
+    path is asked of the hand's body where the turning hand really is (hand_way_refusal, every state from the
+    grip's heading to the set-down's)."""
+    from box_opening.runtime.kinematics import mat_to_quat_xyzw
+
+    chain, cfg, home = trp._on_flatbot(ctx, monkeypatch)
+    _body_on(chain, tmp_path, monkeypatch)
+    assert rlo.camera_on_path()  # (what #95's turn about the knob needed, with a spot chosen)
+    box = FLATBOT_BOXES[1]
+    button = (box[0], box[1], LID)
+    table_z = LID - 0.10
+    ctx.cpose = rp.cpose_for_button(button, 0.0, ctx.model.button_offset)
+    ctx.worlds.table_top_z = table_z
+    plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True)
+    assert why is None
+    way, why, _kind = rp.solve_way_in(ctx, cfg, button, plan.tilt_deg, plan.look_leg.goal_joints)
+    assert way is not None, why
+
+    def heading(q):
+        return rlo.camera_heading(mat_to_quat_xyzw(np.asarray(chain.fk([float(v) for v in q])[0], float)))
+
+    stroke = rlo.camera_heading(way.stroke.quat)
+    monkeypatch.setattr(rp, "_plan_motion", _plan_by_ik(chain, home))
+    plain, q_grip, why = rlo.lift_before_press(ctx, cfg, way.stroke, LID)
+    assert plain is not None, why
+    assert heading(q_grip) == pytest.approx(stroke, abs=1e-4)  # the grip: no turn about the knob
+    q_end = [float(v) for v in plain.legs[-1].goal_joints]
+    _bare(monkeypatch, ctx)  # (no room judged: the tier beside the box)
+    tmap = _standing_ring(box, 0.45, 0.55)  # a low rim round it all: the carry's path is asked of what stands
+    drop, tier, says = next(rlo.spot_candidates(ctx, tmap, table_z, q_end, seeds=(home,)))
+    toward = math.atan2(box[1] - drop.xyz[1], box[0] - drop.xyz[0])
+    turn = rlo.carry_turn(ctx, way.stroke.quat, drop)
+    assert abs(math.degrees(turn)) > 20.0, (tier, says, math.degrees(turn))  # a turn worth the name
+    ctx.lid_spot = rlo.PressSpot(drop, tier, says, tmap, table_z, turn=turn)
+    # the grip from the look pose, a spot chosen: at the stroke's attitude, as the press came down
+    q_held = _held_at_bottom(chain, way.stroke, LID, cfg)
+    back, kind, why = rlo.way_back_legs(ctx, way, q_held)
+    assert kind is None, why
+    lid_z = rlo.grip_lid_z(LID, dp._pads_z(chain, q_held))
+    grip, why = rlo.solve_grip_way(ctx, cfg, button, plan.tilt_deg, back[-1].goal_joints, lid_z)
+    assert grip is not None, why
+    assert grip.stroke.quat == pytest.approx(list(grip.down.quat))
+    assert heading(grip.stroke.legs[-1][1][-1]) == pytest.approx(rlo.camera_heading(grip.down.quat), abs=1e-4)
+    # the carry turns the hand: its path asked where the turning hand is
+    asked = []
+    hand_way = rlo.hand_way_refusal
+
+    def spy(ctx_, tmap_, pts, z):
+        asked.append([heading(q) for q in rlo._path_states(pts)])
+        return hand_way(ctx_, tmap_, pts, z)
+
+    monkeypatch.setattr(rlo, "hand_way_refusal", spy)
+    got, why = rlo._carry_before_press(ctx, cfg, way.stroke, drop, tmap, table_z, (plain, q_grip))
+    assert why is None and got == pytest.approx(turn)
+    way_ = rlo.LaterWay.over(ctx, tmap, table_z, table_z, q_end, q_grip=q_grip)
+    asked.clear()
+    carry, why = rlo.plan_carry(ctx, cfg, q_end, drop, way=way_, first=True)
+    assert carry is not None, why
+    pts = [list(p.positions) for p in carry.legs[0].traj.points]
+    assert heading(pts[0]) == pytest.approx(stroke, abs=1e-4)  # from the grip's attitude ...
+    for lg in carry.legs:  # ... to the set-down's: the carry's last pose, the way down and the touch
+        assert math.remainder(heading(lg.goal_joints) - toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert abs(math.remainder(rlo.camera_heading(carry.quat) - toward, 2 * math.pi)) < 1e-6
+    states = asked[-1]  # (the path flown: the planner's, else the walk asked after it)
+    assert states[0] == pytest.approx(stroke, abs=1e-4)
+    assert math.remainder(states[-1] - toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert len(states) > 2  # every state between, as the arm flies them
 
 
 @pytest.mark.parametrize("box", FLATBOT_BOXES, ids=["%.3f,%.2f" % b for b in FLATBOT_BOXES])
