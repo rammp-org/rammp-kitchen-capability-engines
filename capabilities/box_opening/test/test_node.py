@@ -411,7 +411,13 @@ def test_a_run_that_stops_with_the_lid_in_the_fingers_leaves_it_said(engine, mon
     assert status["arm"]["state"] == "error" and status["arm"]["error_code"] == "arm_holds"
     assert "the lid is still in the fingers" in status["arm"]["message"]
     # and open_box is not offered while the gripper holds it, whatever the container's record says
-    world = {"gripper": {"holding": "food_container_1:lid"}, "objects": {"food_container_1": {"opened": False}}}
+    # (world_state_checking_bypass defaults True, see rammp-orchestrator#15 -- disable it to
+    # actually exercise this gripper/opened gating rather than bypassing it)
+    world = {
+        "gripper": {"holding": "food_container_1:lid"},
+        "objects": {"food_container_1": {"opened": False}},
+        "world_state_checking_bypass": False,
+    }
     (a,) = engine.availability("food_container_1", world)
     assert not a.available and "food_container_1:lid" in a.reason
 
@@ -556,7 +562,7 @@ def test_the_container_is_opened_as_the_lid_is_let_go_whatever_follows(engine, m
         engine.execute("open_box", {}, ctx)
     assert e.value.error_code == "arm_holds"
     assert ctx.objects == {"food_container_1": {"opened": True}}
-    world = {"objects": {"food_container_1": {"opened": True}}}
+    world = {"objects": {"food_container_1": {"opened": True}}, "world_state_checking_bypass": False}
     assert not engine.availability("food_container_1", world)[0].available
     # a run that never let go of the lid on the table (the carry stopped) does not
     given(
@@ -1329,6 +1335,9 @@ def test_the_class_has_a_name_without_a_space_for_a_list_typed_by_hand(engine):
 def test_open_box_is_offered_until_the_world_state_holds_the_container_opened(engine):
     def offered(record):
         world = {"objects": {"c1": record}} if record is not None else {}
+        # world_state_checking_bypass defaults True (rammp-orchestrator#15) -- disable it to
+        # actually exercise the opened/gripper gating this test is about.
+        world["world_state_checking_bypass"] = False
         return {a.action_id: a.available for a in engine.availability("c1", world)}
 
     assert offered({"opened": False}) == offered({"opened": None}) == offered(None) == {"open_box": True}
@@ -1339,8 +1348,36 @@ def test_open_box_is_not_offered_while_the_gripper_holds_anything(engine):
     """Must-fix, round 2: a run stopped with the lid in the fingers says so in gripper.holding
     (this engine writes it); the next run would start from wherever the arm stopped, holding it."""
     for holding, offered in ((None, True), ("c1:lid", False), ("spoon_2", False)):
-        (a,) = engine.availability("c1", {"gripper": {"holding": holding}, "objects": {"c1": {"opened": False}}})
+        world = {
+            "gripper": {"holding": holding},
+            "objects": {"c1": {"opened": False}},
+            "world_state_checking_bypass": False,
+        }
+        (a,) = engine.availability("c1", world)
         assert a.available is offered and (offered or holding in a.reason)
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_opened(engine):
+    """rammp-orchestrator#15: with no explicit world_state_checking_bypass (the real-world
+    default, true), open_box must be reported available even though the gripper holds the
+    lid and the container is already opened -- the opposite of what
+    test_open_box_is_not_offered_while_the_gripper_holds_anything/
+    test_open_box_is_offered_until_the_world_state_holds_the_container_opened assert with the
+    flag explicitly off."""
+    world = {"gripper": {"holding": "c1:lid"}, "objects": {"c1": {"opened": True}}}
+    (a,) = engine.availability("c1", world)
+    assert a.available and a.reason == ""
+
+
+def test_world_state_checking_bypass_does_not_skip_hardware_readiness_refusals(engine, monkeypatch):
+    """The bypass is scoped to world-state (gripper/opened) gating only -- it must not also
+    paper over a hardware-config refusal (REVIEW_RULES O1's config/rest/allow_execute checks),
+    which aren't world-state based at all."""
+    given(monkeypatch, FULL_RUN)
+    engine.set_parameters([Parameter("air_control", value="postion")])
+    world = {"gripper": {"holding": "c1:lid"}, "objects": {"c1": {"opened": True}}}
+    (a,) = engine.availability("c1", world)
+    assert not a.available and "'postion'" in a.reason
 
 
 def test_open_box_is_not_offered_with_a_rest_pose_its_goal_refuses(engine, monkeypatch, tmp_path):
@@ -1460,7 +1497,11 @@ def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
         assert (out["presses"], out["grips"], out["world_state"]) == (1, 1, "opened")
         assert ctx.world == [{"gripper": {"holding": "c1:lid"}}, {"gripper": {"holding": None}}]
         assert ctx.objects == {"c1": {"opened": True}}
-        world = {"gripper": {"holding": None}, "objects": {"c1": {"opened": True}}}
+        world = {
+            "gripper": {"holding": None},
+            "objects": {"c1": {"opened": True}},
+            "world_state_checking_bypass": False,
+        }
         assert not cap.availability("c1", world)[0].available  # flipped, as in an all-mock profile
         ctx = FakeCtx()
         ctx.cancel = True
