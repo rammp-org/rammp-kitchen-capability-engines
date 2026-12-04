@@ -662,6 +662,38 @@ def test_with_arm_motion_off_the_button_is_unavailable_unless_mock(mock):
     assert offered.reason == ("" if mock else ui_flow.DISABLED_REASON)
 
 
+def test_peer_is_gated_by_gripper_and_opened_once_world_state_checking_bypass_is_off():
+    """rammp-kitchen-capability-engines#86: peering is offered only while the gripper holds nothing
+    and the fridge is opened. world_state_checking_bypass defaults true (rammp-orchestrator#15), so
+    this gating only bites once a caller opts out of the default. mock=True keeps the unrelated
+    allow_execute refusal out of the way."""
+    cap = node_instance(mock=True)
+
+    def available(objects_extra, gripper=None):
+        world = {
+            "objects": {"fridge_1": {"perception_class": "fridge", **objects_extra}},
+            "world_state_checking_bypass": False,
+        }
+        if gripper is not None:
+            world["gripper"] = gripper
+        (offered,) = cap.availability("fridge_1", world)
+        return offered
+
+    closed = available({})  # no opened field yet: counts as not opened
+    assert not closed.available and "not open" in closed.reason
+    opened = available({"opened": True})
+    assert opened.available and opened.reason == ""
+    held = available({"opened": True}, gripper={"holding": "spoon_2"})
+    assert not held.available and "spoon_2" in held.reason
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_and_opened():
+    cap = node_instance(mock=True)
+    world = {"gripper": {"holding": "spoon_2"}, "objects": {"fridge_1": {"perception_class": "fridge"}}}
+    (offered,) = cap.availability("fridge_1", world)
+    assert offered.available and offered.reason == ""
+
+
 def test_every_panel_message_is_a_sentence():
     for text in (
         ui_text.MOVING,

@@ -553,13 +553,28 @@ class Capability(CapabilityEngine):
         """The UI is offered only the one-press actions (ui_flow.UI_ACTIONS): `peer` and `pick`
         from the UI would only dry-run (the orchestrator sends no `execute`). Both stay callable
         directly. With arm motion off (not mock) they are offered unavailable, with the reason
-        (REVIEW_RULES O1: an action reported available must be runnable)."""
+        (REVIEW_RULES O1: an action reported available must be runnable).
+
+        rammp-kitchen-capability-engines#86: peering is offered only while the gripper holds
+        nothing and the fridge (`instance_id`) is `opened`. `world_state_checking_bypass`
+        (rammp-orchestrator#15), true by default, skips only this world-state gating -- it does
+        not skip the allow_execute readiness refusal above, which isn't world-state based."""
         offered = super().availability(instance_id, world_state)
         offered = [a for a in offered if a.action_id in ui_flow.UI_ACTIONS]
-        if not (self.mock or self.cfg["allow_execute"]):
+        why = ""
+        if not world_state.get("world_state_checking_bypass", True):
+            holding = (world_state.get("gripper") or {}).get("holding")
+            opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+            if holding:
+                why = f"the gripper holds {holding}: empty it before peering into the fridge"
+            elif not opened:
+                why = "the fridge door is not open"
+        if not why and not (self.mock or self.cfg["allow_execute"]):
+            why = ui_flow.DISABLED_REASON
+        if why:
             for a in offered:
                 a.available = False
-                a.reason = ui_flow.DISABLED_REASON
+                a.reason = why
         return offered
 
     def _want_tracking(self, ctx) -> None:
