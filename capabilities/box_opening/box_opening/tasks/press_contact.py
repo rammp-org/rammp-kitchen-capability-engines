@@ -224,7 +224,12 @@ class PressContact:
     `ceiling` (depth_press.StrokeForce, which watch_press sets for the
     press's touch, its `cut` off; None: none) reads the force on what the
     pads press at each sample it judges, and stops the stroke where that
-    reads its stop (_at_ceiling), `cut` or not."""
+    reads its stop (_at_ceiling), `cut` or not. `backstop` (the press's
+    touch: depth_press.backstop_depth, of the joints measured as the
+    contact is seen; None: none): once it met the box, the stroke stops
+    where its reference stands that far (backstop_m) below where it stood
+    as the pads met it (the gap as it was in free air), whatever the force
+    reads (`backstopped` where that, not the ceiling, stopped it)."""
 
     def __init__(
         self,
@@ -243,6 +248,7 @@ class PressContact:
         rise_m=None,
         window_s=None,
         rise_samples=None,
+        backstop=None,
     ):
         self.chain, self.client = chain, client
         self.top_z, self.arm_z = float(top_z), float(arm_z)
@@ -261,6 +267,9 @@ class PressContact:
         self.window_s = None if window_s is None else float(window_s)
         self.rise_samples = None if rise_samples is None else int(rise_samples)
         self.shadow = None  # a watch judging beside this one, on its samples (watch_beside)
+        # the depth backstop below the reference as the pads met the box, of the joints there (None: none):
+        # stopped there (_met)
+        self.backstop = backstop
         # what the button carries, read at each sample judged (depth_press.StrokeForce; None: not read): the
         # stroke stops where it reads its ceiling (_at_ceiling)
         self.ceiling = None
@@ -302,6 +311,11 @@ class PressContact:
         # how far the reference already stood below arm_z when this execution's watch was first polled
         # (_first_poll): 0 polled in time, None never polled
         self.first_polled_below_m = None
+        # the depth backstop: where it stops the reference (pads' height) and at what fraction (None: not set,
+        # or the stroke ends above it), and whether it, not the ceiling, stopped the stroke
+        self.backstop_m = self.backstop_z = self.f_backstop = None
+        self.backstopped = False
+        self._q = None  # the joints of the newest sample judged (the depth backstop's stiffness, _met)
 
     # -- the samples ------------------------------------------------------------------
     def feed(self, t, frac, q):
@@ -327,6 +341,7 @@ class PressContact:
         self._arm(t, z_ref)
         resettled = self._scale(t, frac, prev)
         z_meas = pads_z(self.chain, q)
+        self._q = q
         self._judge(t, frac, z_ref, z_meas)
         if self.shadow is not None and self.shadow.failed is None:
             try:  # the same sample judged by the shadow: no kinematics of its own
@@ -458,6 +473,16 @@ class PressContact:
             self.stop_z = stop_z
             if self.cut:
                 self.f_stop = self.traj.frac_reaching(stop_z, frac)
+        self.backstop_m = None if self.backstop is None or self._q is None else self.backstop(self._q)
+        if self.backstop_m is not None:
+            # the depth backstop: the reference backstop_m below where it stood as the pads met the box, their
+            # height there less the gap the rise was counted from (the least: as it stood in free air), whatever
+            # the force reads; a stroke whose reference ends above that ends as planned
+            z_b = z_c - float(least[1]) - self.backstop_m
+            f_b = self.traj.frac_reaching(z_b, frac)
+            if f_b is not None:
+                self.backstop_z, self.f_backstop = float(z_b), float(f_b)
+                self.f_stop = f_b if self.f_stop is None else min(self.f_stop, f_b)
 
     def _at_ceiling(self, t, frac, z_meas):
         """What the button carries read the ceiling at `t` (`frac` of the trajectory; the pads at
@@ -544,6 +569,13 @@ class PressContact:
             return False
         self.stopped_frac = float(progress)
         self.held_ref = [float(v) for v in self.traj.at(progress)]
+        # the depth backstop stopped it where it, not the ceiling nor a refusal, set the stop
+        self.backstopped = bool(
+            self.f_backstop is not None
+            and self.verdict is None
+            and self.f_stop >= self.f_backstop
+            and (self.ceiling is None or self.ceiling.stopped is None)
+        )
         return True
 
     def watch_beside(self, rise_m, window_s, rise_samples):
@@ -638,6 +670,12 @@ class PressContact:
             out["shadow"] = self._shadow_record()
         if self.ceiling is not None:  # the force read on the stroke, and whether it stopped it
             out["ceiling"] = self.ceiling.record()
+        if self.backstop is not None:  # the depth backstop, where it stops the reference, and whether it did
+            out["backstop"] = dict(
+                mm=None if self.backstop_m is None else round(1000 * self.backstop_m, 1),
+                z=None if self.backstop_z is None else round(self.backstop_z, 4),
+                stopped=self.backstopped,
+            )
         if self.contact is None:
             out["met"] = False
             return out

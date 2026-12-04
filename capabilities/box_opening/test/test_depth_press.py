@@ -2092,7 +2092,7 @@ def test_a_bend_is_no_bend_where_the_pads_do_not_move_with_the_joints(monkeypatc
     cfg = load_press_demo(PINK)
     stroke, why = dp.compliant_stroke(trp._Chain(), cfg, [0.0] * 7, TURNED_DOWN, 0.40)
     assert why is None and not stroke.bent and stroke.bend_why == "the pads do not move with the joints here"
-    # ... and no overshoot: the 10 N ceiling (COMPLIANT_PRESS_MAX_N) over an infinite spring is none
+    # ... and no overshoot: the 15 N ceiling (COMPLIANT_PRESS_MAX_N) over an infinite spring is none
     assert stroke.k == float("inf") and stroke.end_z == pytest.approx(0.40 - cfg.button_travel_m)
     q_end, aside, why = dp.stroke_bend(trp._Chain(), [0.0] * 7)
     assert q_end is None and aside == 0.0 and why == stroke.bend_why
@@ -2187,7 +2187,7 @@ def test_a_compliant_reach_out_reads_nothing_at_rest_and_no_leg_can_stop_it(ctx,
     assert not [r for r in rows if r.get("leg") == "depth_clear"]  # no clear solved after the hold
     assert got["client_compliant"] and got["top_z"] == pytest.approx(trp.BUTTON[2])
     # the stroke solved for that top: the fake chain's pads infinitely stiff, so no overshoot past its bottom (the
-    # 10 N ceiling over an infinite spring)
+    # 15 N ceiling over an infinite spring)
     cfg = load_press_demo(PINK)
     # ... on down to the aim's own top where the press goes by a higher one (depth_press.LOW_TOP_REACH_MAX_M,
     # 2026-12-02): the stroke starts over the higher top and ends under the lower
@@ -2380,7 +2380,7 @@ def test_a_compliant_press_is_proven_for_the_scene_button_and_again_for_the_aime
     assert plan["proof"] == "scene" and plan["down"] == {"walked": walk_in, "short_deg": 0.0}
     (way,) = (r for r in rows if r["leg"] == "reach_way_in")
     assert (way["tilt_deg"], way["walked"], way["short_deg"]) == (rp.REACH_TILTS_DEG[0], walk_in, 0.0)
-    # the fake chain's pads are infinitely stiff: the stroke ends at the button's bottom (the 10 N ceiling)
+    # the fake chain's pads are infinitely stiff: the stroke ends at the button's bottom (the 15 N ceiling)
     cfg = load_press_demo(PINK)
     assert way["end_z"] == pytest.approx(0.40 - cfg.button_travel_m, abs=1e-4)
     # ... and the stroke that flew and was held is that proof's: not solved again
@@ -2894,10 +2894,11 @@ def today():
 def test_the_touch_goes_on_past_where_the_pads_met_the_button_to_its_force_then_lifts_with_no_push(
     ctx, monkeypatch, tmp_path, today, capsys
 ):
-    """Owner 2026-12-03: "touch to 7 N, then lift". On 17:55's geometry (~975 N/m at the held pads) the contact
+    """Owner 2026-12-03: "touch to 7 N, then lift"; owner 2026-12-04: press to 12 N, never past 15 N. On 17:55's
+    geometry (~975 N/m at the held pads) the contact
     watch sees the pads meet the button at ~3 N (its 3 mm rise); that cuts nothing, as a cut there would leave
     the button unpressed. The stroke goes on until the button carries its ceiling, COMPLIANT_PRESS_MAX_N less
-    STROKE_STOP_MARGIN_N (~7 N), and stops there, never past 10 N; the driver holds it there at rest (one
+    STROKE_STOP_MARGIN_N (12 N), and stops there, never past 15 N; the driver holds it there at rest (one
     client.hold, as the stroke's execution came back, at the reference it was stopped at), the hold reads, and
     the arm lifts: nothing flies between the stroke and the rise. It PRESSED at the touch, with the force that
     stopped it (2026-12-03 20:48 said NOTHING PRESSED of a stroke that stopped at 7.1 N and opened the box),
@@ -2918,7 +2919,8 @@ def test_the_touch_goes_on_past_where_the_pads_met_the_button_to_its_force_then_
     assert note["touch"] == {"n": round(result.press_n, 1), "by": met["ceiling"]["stopped"], "held": True}
     assert seen["touch_xyz"] == pytest.approx(list(pressed.reads[-1][1]), abs=1e-4) and seen["held_joints"]
     said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[press_demo] ")]
-    assert any(line.startswith("[press_demo] PRESSED at the touch, ~7 N (the ") for line in said)
+    assert dp.COMPLIANT_PRESS_MAX_N == 15.0 and stop_n == 12.0  # (owner 2026-12-04)
+    assert any(line.startswith("[press_demo] PRESSED at the touch, ~12 N (the ") for line in said)
     assert not any("NOTHING PRESSED" in line or "PUSH" in line for line in said)
     out = []
     view = FlightView(write=out.append, clock=lambda: 0.0)
@@ -2926,7 +2928,36 @@ def test_the_touch_goes_on_past_where_the_pads_met_the_button_to_its_force_then_
     view.feed("[press_demo] ONE MOTION from the look pose to below the button: depth:approach, depth:press")
     for line in said:
         view.feed(line)
-    assert any(line.startswith(" 2 PRESS     ok    7 N ") for line in out), out
+    assert any(line.startswith(" 2 PRESS     ok    12 N ") for line in out), out
+
+
+def test_a_force_that_never_reads_its_ceiling_stops_at_the_depth_backstop_not_the_strokes_end(
+    ctx, monkeypatch, tmp_path, today, capsys
+):
+    """The lead, 2026-12-03, for the owner's "never past 10 N" (owner 2026-12-04: press to 12 N, never past 15 N):
+    the springs and the driver's /ee_state both read 0.3 of what the button carries, so the touch's 12 N is never
+    read. Once the contact watch saw the pads meet
+    the button, the stroke goes on down no more than the depth backstop below where its reference stood there
+    (backstop_depth: COMPLIANT_PRESS_MAX_N less BACKSTOP_MARGIN_N at the pads' held stiffness, ~14 N on a button
+    that holds), stops, is held at rest there and lifts, and says so — not its planned end, tens of newtons
+    deeper."""
+    real = dp.springs_pull
+    monkeypatch.setattr(dp, "springs_pull", lambda *a, **k: 0.3 * real(*a, **k))
+    _r, _p, note, flown, _s = _gen3_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, driver=(0.3, (0.0, 0.0, 0.0)), hz=900.0
+    )
+    assert flown == [["depth:approach", "depth:press"], ["depth:rise"]]
+    met, c = note["contact"], ctx.client
+    assert met["met"] and met["cut"] and met["ceiling"]["stopped"] is None
+    assert met["backstop"]["stopped"] and note["backstop"]["held"]
+    assert dp.COMPLIANT_PRESS_MAX_N - dp.BACKSTOP_MARGIN_N - 1.0 <= max(c.carried) <= dp.COMPLIANT_PRESS_MAX_N
+    stopped_at = float(_pads_at(today[0], c.ends[0])[2])  # the reference where the stroke stopped
+    assert stopped_at == pytest.approx(met["backstop"]["z"], abs=0.0005) and stopped_at > note["end_z"] + 0.02
+    ((executed, _stills, q),) = c.holds
+    assert executed == 1 and q == pytest.approx(list(c.ends[0]), abs=1e-7)  # held at rest where it stopped
+    out = capsys.readouterr().out
+    assert "; the stroke stopped at the depth backstop, " in out
+    assert " at the depth backstop, its force never at the ceiling" in out
 
 
 def _late_contact(monkeypatch):
@@ -2941,14 +2972,14 @@ def _late_contact(monkeypatch):
 
 def test_the_warning_still_fires_where_a_press_does_pass_the_ceiling(ctx, monkeypatch, tmp_path, today, capsys):
     """A press whose button carried more than COMPLIANT_PRESS_MAX_N + PRESS_OVER_SAID_N by any reading is said
-    as a WARNING that names the reading: here the stroke's own force ceiling out of the way (as where its
-    readings read low or late), the stroke flies its planned end into the button, read by the springs (no
-    driver estimate here)."""
+    as a WARNING that names the reading: here the stroke's own force ceiling and its depth backstop both out of
+    the way, the stroke flies its planned end into the button, read by the springs (no driver estimate here)."""
     monkeypatch.setattr(dp, "STROKE_STOP_MARGIN_N", -1000.0)
+    monkeypatch.setattr(dp, "BACKSTOP_MARGIN_N", -1000.0)  # (a backstop ~1 m deep: past the stroke's end)
     _gen3_press(ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, driver=None)
     said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[press_demo] WARNING: the press")]
     assert (
-        len(said) == 1 and " N by the springs " in said[0] and "past its 10 N ceiling: bring this run back" in said[0]
+        len(said) == 1 and " N by the springs " in said[0] and "past its 15 N ceiling: bring this run back" in said[0]
     )
 
 
@@ -3996,23 +4027,23 @@ def test_the_held_arm_is_written_on_the_strokes_side_of_the_wrap():
     assert np.asarray(rise) == pytest.approx(np.asarray(dp.rise_back_up(_PadsChain(), stroke, HELD)))
 
 
-def test_a_press_never_pushes_past_its_10_n_ceiling():
-    """Owner 2026-11-20: "it honestly shouldn't go past 10 N". RAMMP 1.5's first press pushed 29 N (the driver's
-    reading): the 15 N target asked 8 mm past the button's bottom on its 1845 N/m pads, and COMPLIANT_OVERSHOOT_M's
-    15 mm floor made it 28. 15:19's press on flatbot's URDF (1166 N/m at the bottom, where the floor made 17.5 N):
-    now the springs' reference stands 10 N / k past the bottom, under the floor, and the pads held at the bottom
-    push 10 N straight down, nothing sideways."""
+def test_a_press_never_pushes_past_its_15_n_ceiling():
+    """Owner 2026-11-20: "it honestly shouldn't go past 10 N"; owner 2026-12-04: press to 12 N, never past 15 N.
+    RAMMP 1.5's first press pushed 29 N (the driver's reading): the 15 N target asked 8 mm past the button's bottom
+    on its 1845 N/m pads, and COMPLIANT_OVERSHOOT_M's 15 mm floor made it 28. 15:19's press on flatbot's URDF
+    (1166 N/m at the bottom, where the floor made 17.5 N): now the springs' reference stands 15 N / k past the
+    bottom, under the floor, and the pads held at the bottom push 15 N straight down, nothing sideways."""
     import test_reach_press as trp
 
     chain, _model, cfg, turn, down = _flatbot_turned_down(trp.SCENE_1519, trp.AIMED_1519)
     stroke, why = dp.compliant_stroke(chain, cfg, turn[-1], down, trp.AIMED_1519[2])
     assert why is None and stroke.bent, why
     assert stroke.k == pytest.approx(1166.0, abs=5.0)
-    assert stroke.over < dp.COMPLIANT_OVERSHOOT_M[0] and stroke.k * stroke.over == pytest.approx(10.0, abs=0.1)
+    assert stroke.over < dp.COMPLIANT_OVERSHOOT_M[0] and stroke.k * stroke.over == pytest.approx(15.0, abs=0.1)
     bottom = trp.AIMED_1519[2] - cfg.button_travel_m
     _held, f = _held_at(chain, stroke.q_end, [stroke.pad0[0], stroke.pad0[1], bottom])
     assert (
-        f[2] == pytest.approx(10.0, abs=0.2) and np.hypot(*f[:2]) < 0.05
+        f[2] == pytest.approx(15.0, abs=0.2) and np.hypot(*f[:2]) < 0.05
     )  # (f: the pads' push down, as _held_at has it)
     # the straight stroke's end, as it is solved where no bend flies: never deeper than the ceiling's
     for k in (467.0, 1166.0, 1845.0, float("inf")):
@@ -4022,13 +4053,13 @@ def test_a_press_never_pushes_past_its_10_n_ceiling():
             dp.COMPLIANT_PRESS_MAX_N / k,
         )
         assert k * over <= dp.COMPLIANT_PRESS_MAX_N + 1e-9 or over == 0.0
-    assert dp.COMPLIANT_PRESS_N <= dp.COMPLIANT_PRESS_MAX_N == 10.0
+    assert dp.COMPLIANT_PRESS_N <= dp.COMPLIANT_PRESS_MAX_N == 15.0
 
 
 def _at_15_n(monkeypatch):
     """The bend and rise mechanics pinned below were measured with the 15 N press flown 2026-10-27..11-20, whose
     overshoot floor (COMPLIANT_OVERSHOOT_M) could push it to 28 N. They are kept at that force: what they test is
-    how a stroke bends and rises back, not the force (test_a_press_never_pushes_past_its_10_n_ceiling: the force)."""
+    how a stroke bends and rises back, not the force (test_a_press_never_pushes_past_its_15_n_ceiling: the force)."""
     monkeypatch.setattr(dp, "COMPLIANT_PRESS_N", 15.0)
     monkeypatch.setattr(dp, "COMPLIANT_PRESS_MAX_N", float("inf"))
 

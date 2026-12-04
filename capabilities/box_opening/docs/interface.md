@@ -65,15 +65,19 @@ beside the container, and goes home. It has one action, `open_box`:
    it can, the hand first stops over the button with the wrist camera looking
    straight down at it, and the pads are moved over the button it sees there
    before they come down (see "The sight before the press"). The press is a
-   touch (owner 2026-12-03: "touch to 7 N, then lift"): the pads come
-   straight down until they meet the button and it carries about 7 N, read
+   touch (owner 2026-12-03: "touch to 7 N, then lift"; owner 2026-12-04:
+   press to 12 N, never past 15 N): the pads come
+   straight down until they meet the button and it carries about 12 N, read
    as the stroke flies by the joint springs' pull (less what they hold of the
    hand in free air) or by the driver's own force estimate, whichever gets
    there first; the stroke stops there, the arm holds it there at rest for a
    moment (`push_hold_s`) and lifts. Nothing pushes after the touch, and the
-   stroke's overshoot past 7 N keeps within 10 N. Where the pads meet the
+   stroke's overshoot past 12 N keeps within 15 N. Where the pads meet the
    button (the arm lagging its path) stops nothing: a stop there, short of the
-   force, would leave the button unpressed. No height from a camera, no
+   force, would leave the button unpressed; but from there the stroke goes
+   on down no more than about 14 N's worth at the pads' stiffness (~12 mm,
+   `depth_press.BACKSTOP_MARGIN_N`) and stops there, held and lifted the
+   same way, whatever the force readings say. No height from a camera, no
    button travel and no stiffness model sets the force. A touch the driver
    will not hold at rest ends the run there, the arm let go and holding, as a
    stroke that stops part-way does. Where the hold felt the button the grip
