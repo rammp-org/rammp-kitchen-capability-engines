@@ -9,6 +9,7 @@ from builtin_interfaces.msg import Duration
 from control_msgs.msg import JointTolerance
 from rammp_arm import JOINTS
 from rammp_arm_interfaces.msg import (
+    CollisionBox,
     ImpedanceGains,
     JointImpedanceGainValues,
     JointSetpoint,
@@ -267,6 +268,17 @@ def _plan(res):
         np.array([[p.velocities[i] for i in idx] for p in points]).reshape(-1, len(JOINTS)),
         float(res.planning_time),
     )
+
+
+def _collision_box(b):
+    """A world YAML's obstacle dict (name, position, rpy_deg, dims) as a CollisionBox."""
+    box = CollisionBox(name=str(b["name"]))
+    p, q, d = box.pose.position, box.pose.orientation, box.dims
+    p.x, p.y, p.z = map(float, b["position"])
+    rpy = b.get("rpy_deg", (0.0, 0.0, 0.0))
+    q.x, q.y, q.z, q.w = map(float, R.from_euler("xyz", rpy, degrees=True).as_quat())
+    d.x, d.y, d.z = map(float, b["dims"])
+    return box
 
 
 def _joint_trajectory(plan):
