@@ -13,6 +13,8 @@ Action `grab`:
               counter.
      streamed (default): one streamed move (grasp.stream) from the view into the grasp, through the
               pre-grasp corner rounded to `approach_radius_m`, and a streamed raise straight up.
+  4. return: once raised, back to the driver's `home` preset holding the container's tilt
+     (self.arm.go_to_preset, orientation_hold=HOLD_LEVEL). Not raised, or refused: it holds where it is.
 The detector loads in the background from the node's start. Every other move is a cuRobo move
 (self.arm.go_to_*); the goal's `impedance` runs those on the driver's joint impedance controller
 (`impedance_gains`) instead of stiff position control. Action `park`: the scan
@@ -38,7 +40,7 @@ from types import SimpleNamespace
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.arm import IMPEDANCE
+from capability_engine.arm import HOLD_LEVEL, IMPEDANCE
 from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
@@ -377,8 +379,10 @@ class Capability(CapabilityEngine):
             waiting("Done")
             if result.get("mock"):
                 ui.done(ui_text.DONE, mock=True)
+            elif not result.get("raised", True):
+                ui.done(ui_text.DONE_NOT_RAISED)
             else:
-                ui.done(ui_text.DONE if result.get("raised", True) else ui_text.DONE_NOT_RAISED)
+                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
             return result
 
     def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome=None):
@@ -467,6 +471,15 @@ class Capability(CapabilityEngine):
             held=held,
             **motion,
         )
+        if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
+            pace()
+            ctx.progress("return", 95.0)
+            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+            log(
+                "home, holding"
+                if grabbed["returned"]
+                else f"return skipped ({self.arm.last_error}) -- holding in place"
+            )
         return {**located, **grabbed}
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):

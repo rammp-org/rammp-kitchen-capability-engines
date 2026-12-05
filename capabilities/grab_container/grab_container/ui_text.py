@@ -16,8 +16,15 @@ LABEL = "Grab Tupperware by Brim"
 RETRY_LABEL = "Grab"
 MOVING = "Grabbing the tupperware by its brim: the arm is moving."
 # grab doesn't check the grip after closing (grasp.grab: "confirm by eye"), so Done doesn't claim one
-DONE = "The gripper closed on the tupperware's brim and lifted it a little. Check by eye that it is holding it."
+DONE = (
+    "The gripper closed on the tupperware's brim, lifted it and brought it back to the start position. Check by eye "
+    "that it is holding it."
+)
 DONE_NOT_RAISED = "The gripper closed on the tupperware's brim, but the lift didn't run. Check the grip by eye."
+DONE_NOT_RETURNED = (
+    "The gripper closed on the tupperware's brim and lifted it, but the arm couldn't bring it back to the start "
+    "position: it is holding it where it lifted it. Check the grip by eye."
+)
 
 # (phase as execute() reports it, gripper closing?) -> the progress panel's words and bar (%). `grasp` is reported
 # twice: opening (10 %) and closing (70 %).
@@ -30,6 +37,7 @@ PHASES = {
     "approach": ("Reaching in to the brim. The arm is moving.", 30.0),
     "close": ("Closing the gripper on the brim.", 70.0),
     "raise": ("Lifting the tupperware a little. The arm is moving.", 85.0),
+    "return": ("Bringing the tupperware back to the start position. The arm is moving.", 95.0),
 }
 
 
@@ -52,6 +60,7 @@ def hand(step_):
         "approach": "The open hand is at or near the tupperware's brim; nothing is held.",
         "close": "The gripper was closing on the brim: it may be holding the tupperware.",
         "raise": "The gripper is closed on the brim: check by eye that it is holding the tupperware.",
+        "return": "The gripper is closed on the brim, on the way back: check by eye that it is holding the tupperware.",
     }
     return notes.get(step_, "Nothing has been grasped.")
 
