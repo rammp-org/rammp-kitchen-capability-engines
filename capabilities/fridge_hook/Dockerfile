@@ -4,7 +4,7 @@
 # the same packages you build natively in ~/ros2_ws — capability_engine,
 # door_common and this capability — and runs the same launch file.
 #
-# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# 2.4.0-jp6 carries rammp-interfaces-ros2 v2.3.0, all seven packages (arm, base,
 # common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
 # token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
@@ -12,7 +12,7 @@
 # rammp_curobo_interfaces it does not carry.
 # rammp-base, not rammp-cuda: nothing here uses the GPU (the depth detector runs on
 # the CPU, SAM 3 and cuRobo in their own images). arm64 only.
-FROM ghcr.io/rammp-org/rammp-base:2.2.0-jp6
+FROM ghcr.io/rammp-org/rammp-base:2.4.0-jp6
 
 WORKDIR /module_ws
 
