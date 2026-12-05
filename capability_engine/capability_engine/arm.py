@@ -1431,10 +1431,12 @@ class ArmInterface:
     def set_obstacles(self, boxes, *, even_if_cancelled=False, deadline=None) -> tuple[bool, str]:
         """Make `boxes` the boxes added to cuRobo's collision world, in arm_mount: each a dict as a
         world YAML's obstacle, name, position (m), rpy_deg (default upright) and dims (full extents,
-        m, no margin: the planner pads them). They replace every box added before (an empty list
-        clears them); the robot's own world stays. Wait for the answer before planning. (success,
-        message); a refusal leaves the world as it was. A capability clears its boxes as it ends
-        with set_obstacles([], even_if_cancelled=True) (the orchestrator resets the world too)."""
+        m, each > 0, no margin: the planner pads them). They replace every box added before (an
+        empty list clears them); the robot's own world stays. Wait for the answer before planning.
+        (success, message): on a refusal the planner means to keep the boxes it had. Raises Refused
+        when the service is not up or does not answer in time (the request may still land). A
+        capability clears its boxes as it ends with set_obstacles([], even_if_cancelled=True) (the
+        orchestrator resets the world too)."""
         if self._mock:
             return self._mock_sent("set_obstacles"), MOCK_NOT_SENT
         req = UpdateScene.Request(frame_id="arm_mount", replace=True)
