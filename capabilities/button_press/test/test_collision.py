@@ -124,45 +124,53 @@ class FakeArm:
         return self.ok, "" if self.ok else "bad box"
 
 
-def test_push_sends_the_boxes_to_the_planner():
+@pytest.fixture
+def clear_deadline(monkeypatch):
+    monkeypatch.setattr(col, "time", SimpleNamespace(monotonic=lambda: 12.0))
+    return {"even_if_cancelled": True, "deadline": 12.0 + col.CLEAR_S}
+
+
+def test_push_sends_the_boxes_to_the_planner(clear_deadline):
     arm = FakeArm()
     w = col.PlannerWorld(arm)
     bx = list(boxes().values())
     w.push(bx, "scene estimate")
-    assert arm.calls == [(bx, {})]
+    assert arm.calls == [([dict(b, name="button_press_" + b["name"]) for b in bx], {})]
+    assert w.loaded == bx
     w.push(bx, "again")  # the same boxes: not sent again
     assert len(arm.calls) == 1
     w.clear()
-    assert arm.calls[-1] == ([], {"even_if_cancelled": True})
+    assert arm.calls[-1] == ([], clear_deadline)
     w.clear()  # nothing sent since: nothing cleared
     assert len(arm.calls) == 2
 
 
-def test_a_refused_world_aborts():
+def test_a_refused_world_aborts(clear_deadline):
     w = col.PlannerWorld(FakeArm(ok=False))
     with pytest.raises(Abort, match="refused"):
         w.push(list(boxes().values()), "x")
     assert w.loaded is None
     w.clear()  # an empty update all the same: harmless, the planner holds none of ours
-    assert w.arm.calls[-1] == ([], {"even_if_cancelled": True})
+    assert w.arm.calls[-1] == ([], clear_deadline)
 
 
-def test_an_update_with_no_answer_is_still_cleared():
+def test_an_update_with_no_answer_is_still_cleared(clear_deadline):
     class Slow(FakeArm):
         def set_obstacles(self, boxes, **kwargs):
             if boxes:
                 raise TimeoutError("no answer in time")  # (self.arm's Refused) the request may still land
-            return super().set_obstacles(boxes, **kwargs)
+            super().set_obstacles(boxes, **kwargs)
+            raise TimeoutError("no answer to clear")
 
     arm = Slow()
     w = col.PlannerWorld(arm)
     with pytest.raises(TimeoutError):
         w.push(list(boxes().values()), "first look")
     w.clear()
-    assert arm.calls == [([], {"even_if_cancelled": True})]
+    assert arm.calls == [([], clear_deadline)]
 
 
-def test_a_refused_update_still_clears_the_boxes_the_planner_kept():
+def test_a_refused_update_still_clears_the_boxes_the_planner_kept(clear_deadline):
     arm = FakeArm()
     w = col.PlannerWorld(arm)
     bx = list(boxes().values())
@@ -173,7 +181,7 @@ def test_a_refused_update_still_clears_the_boxes_the_planner_kept():
     assert w.loaded == bx
     arm.ok = True
     w.clear()
-    assert arm.calls[-1] == ([], {"even_if_cancelled": True})
+    assert arm.calls[-1] == ([], clear_deadline)
 
 
 # ---- the clearance check, on the Cornell arm model (the test image's /fixtures) ------------------

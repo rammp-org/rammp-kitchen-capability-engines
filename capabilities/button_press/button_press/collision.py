@@ -22,6 +22,8 @@ not. Not modelled: the door handle, the open door, anything else on the counter.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -36,6 +38,7 @@ FEET_M = 0.013  # the front's bottom edge above the counter (scene_finder: the c
 COUNTER_OUT_M = 0.10  # the counter reaches this far out of the front toward the arm. NOT MEASURED
 COUNTER_SIDE_M = 0.20  # ... and this far past the microwave on each side
 COUNTER_THICK_M = 0.05
+CLEAR_S = 3.0  # bound action cleanup if the planner is unresponsive
 # ---- the straight legs
 CLEAR_MIN_M = 0.005  # every arm and gripper link at least this far from every box. The pre-press spot puts
 # the fingertip >= 1 cm out of the panel (check_fingertip), so this leaves the approach room to end there
@@ -118,7 +121,7 @@ class PlannerWorld:
         if boxes == self.loaded:
             return
         self.sent = True  # set first: a request with no answer in time may still land
-        ok, msg = self.arm.set_obstacles(boxes)
+        ok, msg = self.arm.set_obstacles([dict(b, name="button_press_" + b["name"]) for b in boxes])
         if not ok:  # the planner keeps what it had: still ours to clear
             raise Abort(f"the cuRobo planner refused the microwave's collision boxes ({label}): {msg}")
         self.loaded = boxes
@@ -130,7 +133,7 @@ class PlannerWorld:
             return
         self.sent, self.loaded = False, None
         try:
-            ok, msg = self.arm.set_obstacles([], even_if_cancelled=True)
+            ok, msg = self.arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
         except Exception as e:  # noqa: BLE001 -- the action is ending either way
             ok, msg = False, f"{type(e).__name__}: {e}"
         if not ok:
