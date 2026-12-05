@@ -5,6 +5,12 @@ the bar from the front and pivots about it as the door swings. The existing
 `fridge` capability pulls partway, releases, goes around the door, and pushes
 it open. The hook package uses the same `fridge` engine and UI entries.
 
+Both closes from `fridge` are available. `close` pushes the door most of the
+way shut with the arm. `close_base` looks with the scene camera, reaches round
+the door's free edge and pushes it shut while the base drives forward (its
+goal settings are `base_close.SETTINGS`). `close_base` is a direct goal with no
+touchscreen button.
+
 Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
 includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.
 The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
