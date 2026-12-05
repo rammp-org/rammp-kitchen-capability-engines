@@ -49,7 +49,10 @@ params:
   # debug: each executed run also keeps what its cameras saw (~10 MB a run,
   # the newest 20 kept), and its record's flight files and room maps
   mission_frames: false
-  # every motion slowed to this fraction of its speed (0 < x <= 1)
+  # every motion slowed to this fraction of its speed (0 < x <= 1): each re-timed motion's top speeds and
+  # its accelerations times this (since 2026-12-04; a stretch of every motion's time before, which slowed
+  # its accelerations by the square). 1.0 is the run at its own speed (owner 2026-12-04). The arm driver's
+  # own global_speed_scale (its panel's slider) multiplies whatever this sets
   speed_scale: 1.0
   # the cuRobo planner config whose layers (the chair and its user) and robot spheres every
   # plan-free line and planner goal is held out of (the volume above); unreadable, a run stops
@@ -112,12 +115,13 @@ params:
   # this node writes it; "" = planner_worlds under state_dir
   planner_worlds_as: ""
   planner_worlds_dir: ""
-  # how the arm flies the free air before the press: "impedance" (the default: every leg in the driver's
-  # joint impedance, one motion to under the button, as flown 2026-11-12) or "position" (the look and the
-  # way in's free-air lines in position control and slower, about a second's stand while the springs come
-  # in, then the press on them as ever: the arm follows its path closely, and does not give way to what it
-  # meets in the air). "position" is not flown yet. Any other value is refused before anything runs
-  air_control: impedance
+  # how the arm flies the free air before the press: "position" (the default since 2026-12-04, owner:
+  # "implement all changes and fixes": the look and the way in's free-air lines in position control, at the
+  # free-air lines' own speed, about half a second's stand while the springs come in, then the press on
+  # them as ever: the arm follows its path closely, and does not give way to what it meets in the air) or
+  # "impedance" (every leg in the driver's joint impedance, one motion to under the button, as flown
+  # 2026-11-12). "position" is not flown yet. Any other value is refused before anything runs
+  air_control: position
   # the UI bridge's node: the base class's panel calls (ctx.update_user_panel) go to its
   # request_user_input, with the token each execution's goal carries
   ui_bridge_node_name: ui_bridge_node

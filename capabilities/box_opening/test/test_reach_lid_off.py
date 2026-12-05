@@ -15,7 +15,7 @@ import setdown_flown as flown
 import test_reach_press as trp
 from conftest import fixture_path, flatbot_urdf
 
-from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, HOME_SPEED
+from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, HOME_NO_BODY_SPEED
 from box_opening.models.container import ContainerModel, ContainerPose, load_press_demo
 from box_opening.tasks import depth_press as dp
 from box_opening.tasks import reach_lid_off as rlo
@@ -609,10 +609,11 @@ def test_a_knob_up_after_the_press_is_gripped_lifted_carried_set_down_and_the_ar
         HOMED,
     ]
     # one goal each, every one under the run's one gains spec: the clear to the set-down one execution; the
-    # release rides the retreat (sent, not waited on); home after it flies under MEDIUM, as every home does
+    # release rides the retreat (sent, not waited on); home after it flies under MEDIUM, as every home with no
+    # body model does (core.as_home)
     for names, gains in runs[1:-1]:
         assert gains == [dp.COMPLIANT_GAINS], names
-    assert runs[-1] == (HOMED, [GAINS_MEDIUM]) and rec.legs["home"].speed == HOME_SPEED
+    assert runs[-1] == (HOMED, [GAINS_MEDIUM]) and rec.legs["home"].speed == HOME_NO_BODY_SPEED
     assert modes == [True] * 9 and rec.legs["place:open"].defer_join
     # the fingers read at the lift's top, in the grip band: said there, and the grip said held only then
     order = [r["leg"] for r in rows]
@@ -1963,7 +1964,8 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
     COMPLIANT_QD_CEILING and meets its legs at COMPLIANT_JUNCTION_SPEED
     (Runner.retime_params). The legs that meet the button, the knob or the
     table keep their own speeds, the planned ones TRANSIT_SPEED, home
-    HOME_SPEED (constants: every home flies slow, under MEDIUM). Outside
+    HOME_NO_BODY_SPEED (constants: with no body model every home flies
+    slow, under MEDIUM). Outside
     the run, the client as press_demo built it, free_line_speed is a
     guarded run's FREE_LINE_SPEED."""
     from box_opening.constants import (
@@ -1971,7 +1973,7 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
         COMPLIANT_JUNCTION_SPEED,
         COMPLIANT_QD_CEILING,
         FREE_LINE_SPEED,
-        HOME_SPEED,
+        HOME_NO_BODY_SPEED,
         TRANSIT_SPEED,
     )
     from box_opening.runtime import runner as runner_mod
@@ -2031,7 +2033,7 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
             "place:touch": rlo.PLACE_TOUCH_SPEED,
             "reach:look": TRANSIT_SPEED,
             "lid:carry": TRANSIT_SPEED,
-            "home": HOME_SPEED,
+            "home": HOME_NO_BODY_SPEED,
         }
     )
     assert [(n, s) for n, s in flown if s != want[n]] == []

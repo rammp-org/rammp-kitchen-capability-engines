@@ -512,7 +512,9 @@ def line_profile(leg, params, time_scale=1.0, speed_cap=None):
     rad/s, and above 0.5 its ease is harsher than the compliant one. Where
     `speed_cap` (the speed near the user, retime_group's) slows any of it,
     the profile flies too, however long it takes: a dilated line knows no
-    such cap."""
+    such cap. The operator's `time_scale` caps the profile as it caps every
+    re-timed motion (RetimeParams.time_scale: speeds and accelerations
+    times it), the reference it is held to dilated by speed x time_scale."""
     from box_opening.runtime.driver import dilate
 
     s = float(leg.speed)
@@ -574,9 +576,12 @@ class Runner:
         # the user is (near_user_cap: None with no body model, the bench's and the tests')
         self.slow_near_user = True
         self.last_retime = None  # report of the most recent re-timed group
-        # whole-run slow mode (--speed-scale): dilates every motion, guarded
-        # strokes included — a first attempt at a new placement runs at a
-        # fraction of speed without touching any per-leg tuning
+        # whole-run slow mode (--speed-scale): a first attempt at a new
+        # placement runs at a fraction of speed without touching any per-leg
+        # tuning. Every motion re-timed here has its speeds and accelerations
+        # capped by it (retime.RetimeParams.time_scale, since 2026-12-04); a
+        # guarded stroke, flown alone or at a group's tail, is dilated by it,
+        # as every motion was before
         self.time_scale = 1.0
         # the flight log: the executions sent so far, which number their side
         # files, and the last arrival, its settle noted when the next goal
@@ -676,7 +681,11 @@ class Runner:
                         [g.traj for g in group],
                         [g.speed for g in group],
                         JOINT_VMAX,
-                        replace(self.retime_params(group[0]), time_scale=self.time_scale),
+                        replace(
+                            self.retime_params(group[0]),
+                            time_scale=self.time_scale,
+                            dilate=any(g.guard is not None for g in group),  # as _run_motion flies it
+                        ),
                         folds=[g.fold for g in group],
                         step_caps=_step_caps(group),
                         **self._near_user_kw(),
@@ -1148,14 +1157,22 @@ class Runner:
     def _mode(self, lead):
         """The client in `lead`'s own control mode (Leg.compliant) for one
         execution, the client's own put back after; a leg with none flies the
-        client's. The driver refuses a mode change while the arm moves, so an
-        execution in a mode other than the last one sent waits the arm still
-        first (wait_still): a home in impedance after a position run's last
-        leg, a position leg after one."""
+        client's. An execution in a mode other than the last one sent after an
+        execution in the joint impedance waits the arm still first
+        (wait_still): "arrived" there is the trajectory's clock run out, the
+        arm still catching its spring's reference up (the 11-11..11-20 runs'
+        RIGID arrivals ended 8-29 mrad past their ends), and the new mode
+        takes the arm where it then stands (a home in position after a
+        compliant run's retreat, a position leg after a home in impedance).
+        After one in POSITION the hand is where it was sent (a position leg
+        hung 2 mm and ended 0.3 mm off: 2026-11-12) and the driver refuses a
+        mode change only while a goal is in flight: no wait (owner 2026-12-04,
+        all speed-ups; the stroke's springs after the free air flown in
+        position, which fly_way_in has already stood still and primed)."""
         was = bool(getattr(self.client, "compliant", False))
         want = getattr(lead, "compliant", None)
         mode = was if want is None else bool(want)
-        if self._flown_mode is not None and mode != self._flown_mode:
+        if self._flown_mode and mode != self._flown_mode:  # (None: nothing flown yet; False: position)
             self.wait_still("%s in %s" % (lead.name, "impedance" if mode else "position"))
         if mode != was:
             self.client.compliant = mode
@@ -1433,7 +1450,10 @@ class Runner:
             # A guarded TAIL rides the same profile: the approach and the
             # descent it leads into are one motion with no stop between
             # them, and the descent keeps its own (slow) cruise fraction.
-            params = replace(self.retime_params(lead), time_scale=self.time_scale)
+            # Slow mode caps the profile's speeds and accelerations; a group
+            # with a guarded tail is dilated instead, its guard's settle with it
+            # (RetimeParams.dilate, _settle_frac)
+            params = replace(self.retime_params(lead), time_scale=self.time_scale, dilate=bool(guarded))
             traj, self.last_retime = retime_group(
                 [g.traj for g in group],
                 [g.speed for g in group],

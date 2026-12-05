@@ -1107,6 +1107,9 @@ class PlannerClient:
     # way down (0.09-0.16 s for those two boxes, timed offline on flatbot's
     # URDF), then 48 ms from the plan's note to the look (16:23). So the hold
     # never holds the look back; a 0.75 s one would keep it waiting ~0.5 s.
+    # The next goal must not reach the driver before the hold is over: the
+    # v2.0.0 driver refuses a goal queued behind a running one (#84), where
+    # the driver this was written for promoted it (constants.AIR_SWITCH_S)
     PRIME_TIMES_S = (0.02, 0.05)
 
     def prime_compliant(self, q=None):
@@ -1118,15 +1121,20 @@ class PlannerClient:
         A goal in another control_mode than the one the driver runs waits
         mode_settle_s (0.25 s) before it is submitted, and on entry the mode
         fades its spring, its damper and its M·qdd feedforward in over
-        gain_ramp_s (0.5 s), whether or not a trajectory runs
-        (kinova-gen3-driver supervisor.cpp, joint_impedance_mode.cpp on_enter
-        and compute). Flatbot 2026-10-27 16:23: the look, that run's first
-        compliant goal, took 1.857 s against its 1.60 s preview, and no
-        compliant leg after it ran more than 3 ms over its own (15:34's
-        position look: 1.451 s against 1.45). Sent while the reach is
-        planned, the hold has paid both by the time the look goes out. After
-        it the mode holds its last point; a look sent while it still runs is
-        queued behind it (QUEUE) and promoted gaplessly.
+        gain_ramp_s (0.5 s then; 0.1 s in the v2.0.0 driver the arm runs since
+        2026-12-03, the fade from the switch on, inside the settle), whether
+        or not a trajectory runs (kinova-gen3-driver supervisor.cpp,
+        joint_impedance_mode.cpp on_enter and compute). Flatbot 2026-10-27
+        16:23: the look, that run's first compliant goal, took 1.857 s
+        against its 1.60 s preview, and no compliant leg after it ran more
+        than 3 ms over its own (15:34's position look: 1.451 s against 1.45).
+        Sent while the reach is planned, the hold has paid both by the time
+        the look goes out. After it the mode holds its last point. A goal
+        sent while the hold still runs is refused by the v2.0.0 driver
+        ("queueing is disabled", #84; the driver of 10-27 queued it and
+        promoted it gaplessly): the next goal goes out once the hold is over,
+        ~0.3 s after it was sent (the look ~0.5 s after it, the stroke after
+        the free air in position constants.AIR_SWITCH_S after it).
 
         Sent only by an armed, compliant client with no abort requested,
         under its compliant_gains, from a fresh /joint_states sample

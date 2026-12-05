@@ -244,12 +244,17 @@ def load_press_demo(path):
     # speed * executor_poll before a baseline exists (BASELINE_TRAVEL_M is
     # the 10 mm budget). 0.5 keeps that inside budget even if the poll
     # regresses to 0.1 s. Raise the poll rate, not this bound.
-    for field in ("grip_speed", "setdown_speed", "lift_speed"):
+    for field in ("grip_speed", "setdown_speed"):
         v = getattr(cfg, field)
         if not 0.0 < v <= 0.5:
             raise ValueError(
                 "open_box.%s must be in (0, 0.5] — contact/carry legs are " "guard-limited, not transit legs" % field
             )
+    # The lift is no contact leg: a pull up in free air with the lid in the fingers, unguarded, flown in the joint
+    # impedance where a lid is taken off (reach_lid_off's lid:lift, a compliant line). No faster than a transit
+    # (owner 2026-12-04, all speed-ups: the pink canister's 0.35 -> 0.55, past the contact legs' 0.5)
+    if not 0.0 < cfg.lift_speed <= TRANSIT_SPEED:
+        raise ValueError("open_box.lift_speed must be in (0, %g] — never faster than a transit leg" % TRANSIT_SPEED)
     # The free-air part of a guarded descent may run as fast as a transit
     # leg, and no faster: past TRANSIT_SPEED the arm would be moving quicker
     # toward something it is about to touch than it ever moves in the open.

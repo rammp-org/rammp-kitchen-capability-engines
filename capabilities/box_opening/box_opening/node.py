@@ -120,13 +120,14 @@ PARAMS = {
     # a run's full lines ("[press_demo] ...") on this node's console too, between the flight view's, as before
     # 2026-11-17. Off (the default): they are kept in runs/console-<stamp>.log, and the console is the flight view
     "full_console": False,
-    # how the arm flies the free air before the press (constants.AIR_CONTROL_ENV): "impedance" (the default),
-    # every leg in the driver's joint impedance, one motion to under the button, as flown on 2026-11-12;
-    # "position", the look and the way in's free-air lines in position control and slower, the arm then
-    # standing about a second while the springs come in, and the press on them as ever (owner 2026-11-16:
-    # the arm "a little floppy" on its way to the button). In position it follows its path closely and does
-    # not give way to what it meets in the air. Not flown
-    "air_control": "impedance",
+    # how the arm flies the free air before the press (constants.AIR_CONTROL_ENV): "position" (the default
+    # since 2026-12-04, owner: "implement all changes and fixes"), the look and the way in's free-air lines
+    # in position control at the free-air lines' own speed, the arm then standing about half a second while
+    # the springs come in (constants.AIR_SWITCH_S), and the press on them as ever (owner 2026-11-16: the arm
+    # "a little floppy" on its way to the button); "impedance", every leg in the driver's joint impedance,
+    # one motion to under the button, as flown on 2026-11-12. In position it follows its path closely and
+    # does not give way to what it meets in the air. Not flown
+    "air_control": "position",
     # the scene camera checked against the wrist camera (constants.CAMERA_CHECK_ENV, perception/camera_check):
     # "run" (the default), wherever both cameras are known to have the same container the run measures how
     # far apart they have it and turns its own reading of the scene camera by that for the rest of the run;
@@ -1705,9 +1706,9 @@ class Capability(CapabilityEngine):
         return far if far > 0.0 else None
 
     def _air_control(self):
-        """air_control as it is now: "impedance" (unset too, as flown) or "position". Any other value is
+        """air_control as it is now: "position" (unset too: PARAMS' default) or "impedance". Any other value is
         refused, EngineError("bad_config"), before anything runs: whoever set it meant one of the two."""
-        value = str(self._param("air_control") or "impedance")
+        value = str(self._param("air_control") or PARAMS["air_control"])
         if value not in AIR_CONTROLS:
             raise EngineError(
                 "bad_config",
@@ -2401,7 +2402,7 @@ class Capability(CapabilityEngine):
                 if timed
                 else "%.0fs" % (wait_s if orchestrated else CONSOLE_LINE_UP_S),
                 float(self._param("line_up_far_m") or 0.0),
-                self._param("air_control") or "impedance",
+                self._param("air_control") or PARAMS["air_control"],
                 str(bool(self._param("wrist_first"))).lower(),
                 str(bool(self._param("wrist_alone"))).lower(),
             )

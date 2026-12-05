@@ -138,7 +138,16 @@ FREE_LINE_SPEED = 0.3
 # legs that meet the button, the knob or the table keep their own speeds.
 # Nothing plans or collision-checks these lines at any speed (rammp-curobo
 # #23, #43): they fly where the proof put them, faster.
-COMPLIANT_FREE_LINE_SPEED = 0.55
+# 0.55 -> 0.8 (owner 2026-12-04: "implement all changes and fixes", the
+# faster cruise of every free-air line away from the user): run 4 of 12-04
+# (21:31, flown at 0.25x) spent ~1.8 s of full-speed time on the retreat and
+# ~2.6 s on the grip's rise. Joints 1-4 then cruise at up to 1.005 rad/s
+# (0.8 x 0.9 x 1.396), under the 1.255 the look's arm_joint_2 is asked at
+# TRANSIT_SPEED in the same impedance (11-11..11-20, its lag 75-78 mrad, no
+# fault); the wrist joints stay at their COMPLIANT_QD_CEILING, the junctions
+# at COMPLIANT_JUNCTION_SPEED and every sphere near the user at the body's
+# near_user speed (config/robot_body.yaml), whatever this is.
+COMPLIANT_FREE_LINE_SPEED = 0.8
 # A compliant run's junctions (RetimeParams.junction_cruise,
 # Runner.retime_params): the sample two chained legs share, and the one on
 # either side of it, cruise no faster than this, whatever the legs' speeds.
@@ -163,6 +172,11 @@ COMPLIANT_FREE_LINE_SPEED = 0.55
 # flown), meets at it too: up to 0.55 -> 0.51 rad/s, 0-0.08 s longer.
 # FREE_LINE_SPEED's value, written as its own: the junction ceiling must not follow
 # a change to the free-air lines' speed it was measured against (sweep motion_timing-g-02)
+# Kept at 0.3 when the lines went to 0.8 (owner 2026-12-04, all speed-ups; "COMPLIANT_JUNCTION_SPEED likewise"):
+# at 0.3 16:23's 142 deg turns asked the driver's quintic 47-51 rad/s^2, the most any flown junction has, and
+# the M*qdd feed-forward of the joint impedance carries such a peak into the motors' torque; a junction faster
+# than this asks more than has flown (0.55 asked 59-65). The time it costs is a few hundredths of a second a
+# junction (above: 0.04-0.17 s of an execution, all its junctions together); the lines' cruise is where the time is.
 COMPLIANT_JUNCTION_SPEED = 0.3
 # A compliant run's fold (RetimeParams.fold_deg and fold_chord,
 # Runner.retime_params): where the way in's slide in or turn meets the
@@ -241,14 +255,29 @@ COMPLIANT_QD_CEILING = (float("inf"),) * 4 + (0.45, 0.45, 0.9)
 # 1.396 — and stood 45-47 mrad PAST its end when the goal ended (the tool 14 mm
 # off), creeping back for 0.55 s. At 3 the look asks it 2.2-2.4: inside what
 # it made.
-COMPLIANT_ACCEL = 3.0
+# 3.0 -> 3.5 (owner 2026-12-04: implement all speed-ups, the accelerations as far as the arm's measured lag
+# allows). The flight files of 11-11..11-20 (RIGID at zeta 1.0, full speed): at 3 the look's reference asked
+# arm_joint_2 2.75-3.04 rad/s^2 and 11-12's re-aim and depth:rise up to 3.5, and its lag stayed within 56 mrad
+# (net of the 19 ms the feedback lags the arm in position too), no spurt; it fell 101-123 mrad behind only
+# where asked 4.2 (10-28 15:45, zeta 0.7). 3.5 asks the look's arm_joint_2 3.2-3.5: what it followed on
+# 11-12, not more. Every joint's lag grows ~2-7 mrad per rad/s^2 of its own; the time it buys is small
+# (~0.02 s a start at 1 rad/s), which is why it goes no further.
+COMPLIANT_ACCEL = 3.5
 # Into rest (RetimeParams.decel 3), still half the ease out, so the arrival
 # stays the long half. Every fast stop of those runs ended with the arm past its
 # end: the look 45-47 mrad, the way home 56 mrad after its short arrival. How
 # much the two cut that is unmeasured (no model of the arm gets the look's sign
 # right): the first logged run tells. Offline the three cost the look 0.4-0.5 s
 # (16:23: 1.36 -> 1.82 s), a 0.3 line 0.0-0.2 s, 15:45's way out 1.0 s.
-COMPLIANT_DECEL = 1.5
+# 1.5 -> 1.75 (owner 2026-12-04: implement all speed-ups, as far as the measured lag allows). The logged runs
+# told: at 1.5 (11-11..11-20, RIGID at zeta 1.0, full speed) every arrival still ended PAST its end, the
+# look's arm_joint_2 by 21-29 mrad, the retreat's arm_joint_6 by 27-29, the rises' arm_joint_4 by 16-20: 16-29
+# mrad per rad/s^2 of the joint's own deceleration over its last 0.3 s (the joints move as if heavier than the
+# driver's model: that inertia overruns the reference by its deceleration over Kq). At 1.75 the worst is ~34
+# mrad, still under DRIFT_REPLAN_RAD's 40, past which the next leg is planned again or, a plan-free line,
+# refused until rebuilt from where the arm stands; at 2.0 it would be ~39. The time it buys is ~0.05 s an
+# arrival at 1 rad/s, and the longer creep back is waited out where a camera or the fingers need the arm still.
+COMPLIANT_DECEL = 1.75
 
 # Reflex recoil after a press trip: how much of the descent's own path to
 # reverse, and at what cruise fraction. Measured with the real planner and
@@ -453,16 +482,26 @@ IMPEDANCE_NAMES[GAINS_RIGID] = GAINS_RIGID.name
 # 2026-10-28: RIGID (above), flown at zeta 0.7 from 14:21 to 16:23 (ten
 # runs); zeta 1.0 has not flown: the first attended run is its test.
 COMPLIANT_RUN_GAINS = GAINS_RIGID
-# Every way home flies slow, in the driver's MEDIUM joint impedance, whatever
-# the run's own mode: home_arm's, and a run's (its end, a stop's, the home
-# first at its start). Owner 2026-11-02, after 16:20's home (POSITION
-# control, full speed, 2.38 s) "almost hit the flat bot": the planner holds
-# no flatbot body (it starts on world_empty.yaml), so nothing keeps a home's
-# sweep off it. Slower gives the operator the time to stop it; MEDIUM (Kq
-# 80/30, a fifth of RIGID's) gives way where the arm meets something.
-# HOME_SPEED is a cruise fraction, as TRANSIT_SPEED (runtime/legs.Leg.speed).
-HOME_SPEED = 0.4
-HOME_GAINS = GAINS_MEDIUM
+# Every way home: home_arm's, and a run's (its end, a stop's, the home first at its start; core.as_home).
+# Owner 2026-12-04 ("implement all changes and fixes": home at full speed, in position): run 4 of 12-04 (21:31)
+# spent ~5.6 s of full-speed time on its home at the 0.4 below, in MEDIUM. Where the run holds the chair and
+# user's body model (body_layers; runtime/approach.body_model) a home flies at HOME_SPEED of each joint's limit
+# in POSITION control: the planner then plans it round that same chair and user (gen_1_5's planner.yaml
+# composes its seat and person layers into every world, set_world pushes included, and a run that moves the arm
+# starts only on a planner started on that config: cli_common.planner_body_or_exit), every sphere of the arm
+# near the user is slowed to the body's near_user speed (runtime/body), and in position the hand ends where it
+# was sent (a position leg hung 2 mm and ended 0.3 mm off, 2026-11-12, where the MEDIUM homes hung 26-33 mm and
+# ended 25-29 mm off). Its step out of the padding first stays as it was (core.EscapeBodyFree: ESCAPE_SPEED in
+# ESCAPE_GAINS). HOME_SPEED is a cruise fraction, as TRANSIT_SPEED (runtime/legs.Leg.speed).
+HOME_SPEED = 1.0
+# With no body model (body_layers "": a bench, or a robot whose chair is not configured) nothing tells box
+# opening what the planner's world holds, and a home flies as every home did from 2026-11-02 to 12-04: slow, in
+# the driver's MEDIUM joint impedance, whatever the run's own mode. Owner 2026-11-02, after 16:20's home
+# (POSITION control, full speed, 2.38 s) "almost hit the flat bot": the planner held no flatbot body (it
+# started on world_empty.yaml), so nothing kept a home's sweep off it. Slower gives the operator the time to
+# stop it; MEDIUM (Kq 80/30, a fifth of RIGID's) gives way where the arm meets something.
+HOME_NO_BODY_SPEED = 0.4
+HOME_NO_BODY_GAINS = GAINS_MEDIUM
 # The free air before the press in POSITION control, the springs only for the press (owner 2026-11-16,
 # of the arm on its way to the button, "a little floppy": "do 1 and 3", slow the free-air part and fly it
 # in position). On the two runs that opened the box (2026-11-12 20:52, 20:53; their flight files, the tool
@@ -483,26 +522,51 @@ HOME_GAINS = GAINS_MEDIUM
 # It costs the one motion its flow (owner 2026-10-28's goal): a stop of about a second before the stroke.
 # And in position the arm does not give way to what it meets in the air as the spring does: these legs
 # carry no guard (a position run's guarded lines flew at CONTACT_SPEED). Not flown.
+# Owner 2026-12-04 ("implement all changes and fixes"): position is the node's air_control from now on (its
+# PARAMS and the capability's fragment; a run started by hand with the variable unset still flies impedance,
+# reach_press.air_position), and it flies no slower than the impedance it replaces. In position the hand
+# tracks its reference to ~2 mm, which removes the reason these legs were slowed: AIR_LOOK_SPEED and
+# AIR_LINE_SPEED are the free-air lines' own cruise (COMPLIANT_FREE_LINE_SPEED, 0.8), and AIR_ACCEL / AIR_DECEL
+# the position profile's own (RetimeParams: 6 / 3 rad/s^2 along the path; the planner plans at 25): the wrist
+# survey's position looks of 11-11..11-13 asked joints 1, 5 and 7 4-7.7 rad/s^2 at up to 1.1 rad/s and their
+# feedback trailed by only its own ~19 ms (7-22 mrad), where the joint impedance's lag is 2-7 mrad per rad/s^2
+# on top. The look and the way in were ~2.2 s and ~3.5 s of run 4's full-speed time (2026-12-04 21:31).
+# The near-user speed (runtime/body) caps both, as it caps every re-timed motion.
 AIR_CONTROL_ENV = "BOX_OPENING_AIR_CONTROL"
-AIR_LOOK_SPEED = 0.5
-AIR_LINE_SPEED = 0.3
-AIR_ACCEL = 2.0
-AIR_DECEL = 1.5
-AIR_SWITCH_S = 0.8
+AIR_LOOK_SPEED = COMPLIANT_FREE_LINE_SPEED
+AIR_LINE_SPEED = COMPLIANT_FREE_LINE_SPEED
+AIR_ACCEL = 6.0
+AIR_DECEL = 3.0
+# The arm's switch into its joint impedance at the stroke's start (fly_way_in: client.prime_compliant's hold,
+# then this): 0.8 was written for a driver whose spring faded in over gain_ramp_s 0.5 s. The arm's driver since
+# 2026-12-03 (kinova-gen3-driver v2.0.0, the kinova-gen3-ros2 nightly) takes a goal in another mode by switching
+# at once, fading the spring in over gain_ramp_s 0.1 s from that switch (JointImpedanceParams), waiting
+# mode_settle_s 0.25 s, and then running the hold's own 0.05 s; and it refuses a goal queued behind one still
+# running ("queueing is disabled", driver #84), so the stroke's goal must find the hold over: ~0.30 s after the
+# hold reached the driver. 0.45 (owner 2026-12-04, all speed-ups): 0.25 + 0.1, and 0.1 s more for the two goals'
+# trips and the Jetson's scheduling, 0.15 s past the hold's end.
+AIR_SWITCH_S = 0.45
 # A look turns the hand where the user sits, to SEE and not to arrive, and it must read as gentle
 # (owner 2026-11-16, of the wrist look: "we need to make the arm look more docile here because it looks
 # snappy and scary"). Until then a view flew as a transit: full cruise (the wrist joints at their 0.45 and
 # 0.9 rad/s ceilings) out of rest at COMPLIANT_ACCEL. On the two runs that opened the box (2026-11-12
 # 20:52, 20:53) that turn's reference was over in 0.75 s and the hand flew 51-57 mm behind it (72 at
 # most, arm_joint_5 0.24 rad behind), catching up at the end: the snap. A look (primitives.core.as_look)
-# cruises at LOOK_SPEED of each joint's limit (no joint over 0.31 rad/s, the wrist's 0.27) and eases out
-# of rest at LOOK_ACCEL and into it at LOOK_DECEL: a pace the arm follows. Re-timed offline, as flown
+# cruised at LOOK_SPEED 0.25 of each joint's limit (no joint over 0.31 rad/s, the wrist's 0.27) and eased
+# out of rest at 0.8 rad/s^2 and into it at 0.6 (LOOK_ACCEL, LOOK_DECEL until 2026-12-04): a pace the arm
+# follows. Re-timed offline, as flown
 # before and as a look: the three wrist joints turned 0.6 rad, 1.74 s at 0.45 rad/s and 3.0 rad/s^2
 # against 2.90 s at 0.27 and 0.8; the hand's own turn of 1.0 rad, 1.58 s at 0.90 rad/s and 5.1 rad/s^2
 # against 4.06 s at 0.27 and 1.4. Not yet flown.
 # It keeps the run's own stiffness (RIGID in a compliant run), never a softer one: gentle is slow, not
 # loose. Those runs' homes, under MEDIUM, hung 26-33 mm under their path and ended 25-29 mm off it, where
 # their RIGID legs hung 4-8 mm (owner 2026-11-16: "doesn't the arm kinda look a little floppy").
-LOOK_SPEED = 0.25
-LOOK_ACCEL = 0.8
-LOOK_DECEL = 0.6
+# Owner 2026-12-04 ("implement all changes and fixes": the looks' speed raised with the free-air lines'): the
+# snap was the spring's lag caught up at the end, and a look now flies in POSITION control whatever the run's
+# mode (core.as_look; the line-up's, the wrist's front look and the survey's flew in position already, before
+# the run turns its springs on), never softer than the run's own: the hand tracks its reference. It
+# cruises at the free-air lines' LOOK_SPEED and eases on the position profile (6 / 3 rad/s^2), as the look of the
+# free air before the press does (AIR_LOOK_SPEED, AIR_ACCEL). Re-timed offline: the three wrist joints turned 0.6
+# rad in 1.08 s (2.90 s at 0.25 and 0.8 / 0.6; the snapping reference of 11-12 was over in 0.75 s), the hand's own
+# turn of 1.0 rad in 1.38 s (4.06). Every sphere near the user is still slowed to the body's near_user speed.
+LOOK_SPEED = COMPLIANT_FREE_LINE_SPEED

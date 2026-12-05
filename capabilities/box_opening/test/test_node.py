@@ -2622,12 +2622,26 @@ def test_without_the_wrist_look_the_scene_watch_lines_up_and_the_run_starts_afte
     assert "--line-up" not in engine._argv("open_box", "c1")
 
 
-def test_how_the_free_air_flies_is_the_deployments_and_as_flown_by_default(engine):
-    from box_opening.constants import AIR_CONTROL_ENV
+def test_how_the_free_air_flies_is_the_deployments_and_in_position_by_default(engine):
+    """Owner 2026-12-04 (all speed-ups): the free air before the press in position control unless the deployment
+    says impedance, as flown to 2026-12-04: in the node and in the package's deployment fragment."""
+    import yaml
 
-    assert node.PARAMS["air_control"] == "impedance" and engine._env()[AIR_CONTROL_ENV] == "impedance"
-    engine.set_parameters([Parameter("air_control", value="position")])
+    from box_opening.constants import AIR_CONTROL_ENV, AIR_SWITCH_S
+    from box_opening.runtime.client import PlannerClient
+
+    fragment = yaml.safe_load(open(FRAGMENT_MOCK.with_name("rammp-alternative.yaml")))["params"]
+    assert node.PARAMS["air_control"] == fragment["air_control"] == "position"
     assert engine._env()[AIR_CONTROL_ENV] == "position"
+    # the stand at the stroke's start: the v2.0.0 driver's switch (mode_settle_s 0.25 s) and its spring's fade-in
+    # (gain_ramp_s 0.1 s) with 0.1 s to spare, prime_compliant's hold over (it runs after the switch) with as much;
+    # 0.8 was written for a 0.5 s fade-in
+    assert 0.25 + 0.1 + 0.1 <= AIR_SWITCH_S + 1e-9 and AIR_SWITCH_S < 0.5
+    assert 0.25 + PlannerClient.PRIME_TIMES_S[-1] + 0.1 <= AIR_SWITCH_S
+    engine.set_parameters([Parameter("air_control", value="impedance")])
+    assert engine._env()[AIR_CONTROL_ENV] == "impedance"
+    engine.set_parameters([Parameter("air_control", value="")])
+    assert engine._env()[AIR_CONTROL_ENV] == "position"  # unset: the default
 
 
 class Lines:
@@ -2651,7 +2665,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     monkeypatch.setattr(engine, "get_logger", lambda: log)
     engine.execute("open_box", {}, FakeCtx())
     (line,) = (ln for ln in log.said if ln.startswith("open_box goal:"))
-    for setting in ("line_up=false", "ui=none", "line_up_far_m=0.0", "air_control=impedance"):
+    for setting in ("line_up=false", "ui=none", "line_up_far_m=0.0", "air_control=position"):
         assert setting in line
     assert "wrist_first=false" in line and "wrist_alone=false" in line and "check_open=false" in line
     log.said.clear()
@@ -2659,7 +2673,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
         [
             Parameter("line_up", value=True),
             Parameter("line_up_far_m", value=0.8),
-            Parameter("air_control", value="position"),
+            Parameter("air_control", value="impedance"),
             Parameter("wrist_first", value=True),
         ]
     )
@@ -2668,7 +2682,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     with pytest.raises(EngineError):  # line_up on and nobody to say yes here: not lined up, and its line is said
         engine.execute("open_box", {}, FakeCtx())
     (line,) = (ln for ln in log.said if ln.startswith("open_box goal:"))
-    for setting in ("line_up=true", "ui=none", "line_up_far_m=0.8", "air_control=position", "wrist_first=true"):
+    for setting in ("line_up=true", "ui=none", "line_up_far_m=0.8", "air_control=impedance", "wrist_first=true"):
         assert setting in line
     assert "orchestrated=false" in line  # no token came with it: sent by hand, nothing cancels it at 120 s
     log.said.clear()
@@ -2693,7 +2707,7 @@ def test_an_air_control_that_is_neither_impedance_nor_position_is_refused_before
     assert e.value.error_code == "bad_config" and not e.value.recoverable
     assert "'postion'" in str(e.value) and "impedance" in str(e.value) and "position" in str(e.value)
     assert ctx.said == [] and not any(ln.startswith("ARGV ") for ln in lines)  # no run was started
-    for value in ("position", "impedance", ""):  # unset is impedance, as flown
+    for value in ("position", "impedance", ""):  # unset is the default, position (since 2026-12-04)
         engine.set_parameters([Parameter("air_control", value=value)])
         assert engine.execute("open_box", {}, FakeCtx())["executed"]
 
