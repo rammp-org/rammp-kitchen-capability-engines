@@ -166,9 +166,11 @@ PARAMS = {
     # ended there; the owner: "it should NOT just fail EVER"). Either way the arm never flies on from a
     # line-up without that yes: Open on the UI's panel, or, for a goal with no UI (sent by hand, or the UI
     # bridge not there), y on ~/answer to the question on this node's console (Asking).
-    # With wrist_first the wrist turns to look while the user lines up (the run itself, --line-up: gently,
-    # and only where the arm stands at rest). Without it the SCENE camera alone follows the container, which
-    # on flatbot does not see a lid whole in front of the arm: one it cannot see is never asked of
+    # The run itself is the line-up's eyes (--line-up). With wrist_first its wrist turns to look while the user
+    # lines up (gently, and only where the arm stands at rest). Without it the run's SCENE camera alone follows
+    # the container, which on flatbot does not see a lid whole in front of the arm (one it cannot see is never
+    # asked of), and the run makes the plans its yes flies while the person holds still: the reach proven, the
+    # lid's spot chosen, the arm moving at once on their Open (press_demo.PlannedLineUp, 2026-12-04)
     "line_up": False,
     # how far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come
     # closer, though the run's proof plans a press for it there. 0 (the default): as far as the proof plans.
@@ -830,7 +832,9 @@ def prune_consoles(runs, kept=CONSOLES_KEPT):
 
 class Run:
     """One command line's run as a child process: its console lines logged (`log(level, text)`)
-    and kept (the last TAIL_LINES), the video it announced and the process writing it, its exit code."""
+    and kept (the last TAIL_LINES), the video it announced and the process writing it, its exit code.
+    A `log` that has `heard(msg)` is also told each of the line-up's messages, in order with the lines
+    (PlanLines). `went_wall`: when the engine last told it to go (time.time(): _run_lines_up)."""
 
     def __init__(self, argv, env, log, talk=False):
         self.lines = deque(maxlen=TAIL_LINES)
@@ -844,6 +848,7 @@ class Run:
         # (messages()), and it is answered on its stdin (send())
         self._got, self._lock = [], threading.Lock()
         self._guide = None  # its request to be guided ({"guide": {...}}), until it is taken (take_guide)
+        self.went_wall = None  # when it was last told to go (time.time(), the clock its rows carry)
         # its own session: a Ctrl+C at this node's terminal reaches it once, from here. Its
         # lines are decoded whatever they hold: a reader that died would leave the run
         # blocked on a full pipe, mid-motion.
@@ -869,6 +874,9 @@ class Run:
                     msg = json.loads(line[len(line_up.MARK) :])
                 except ValueError:
                     continue
+                heard = getattr(self._log, "heard", None)
+                if heard is not None and isinstance(msg, dict):
+                    heard(msg)  # (in order with its lines: PlanLines holds a plan's from the flight view)
                 with self._lock:
                     if isinstance(msg, dict) and "guide" in msg:
                         # no press plans from where the chair stands (press_demo.guide_chair): a new line-up
@@ -937,6 +945,51 @@ class Run:
             pid, self.video_writer = self.video_writer, None
             reap_writer(pid, LOGGER.log)  # (the node's log, not the run's: its flight view has ended)
         return self.proc.returncode
+
+
+# The run's words at the go that flies the plan it made while its person held still (press_demo.LINE_UP_FLIES:
+# test_node holds the two equal), and the beginnings of those that end a line-up's hold on a plan's lines (PlanLines)
+LINE_UP_FLIES = "LINE-UP: go — the arm flies what it planned while the person held still"
+LINE_UP_OVER = ("LINE-UP: go", "LINE-UP: ended", "STOP:")
+
+
+class PlanLines:
+    """The log of a run that lines up (Run's `log`): each line logged as it comes (`log(level, text)`: the node's,
+    and the goal's console file), then read by the goal's flight view (FlightView.feed), as FlightView.relay has
+    it -- but for the lines of a plan the run makes while its person holds still (press_demo.PlannedLineUp: its
+    find, its reach, its lid's spot), from its {"planning"} on (heard). Those the view reads at the go that flies
+    that plan (the run's LINE_UP_FLIES), as if made after the go, as every plan was until 2026-12-04; a plan the
+    run refuses or gives up ({"planned"} not ok, a new {"planning"}, a go that finds the box elsewhere, the line-up's
+    end, a STOP) is dropped from the view. Read as they came, the view said "FIND ok" and "LOOK ... moving to look
+    at the button" while the arm stood at rest and the person held still."""
+
+    def __init__(self, log, view=None):
+        self._log, self._view = log, view
+        self._held = None  # the lines of the plan in hand, until its go; None: nothing held
+        self._lock = threading.Lock()
+
+    def heard(self, msg):
+        with self._lock:
+            if "planning" in msg:
+                self._held = []
+            elif "planned" in msg and not (msg.get("planned") or {}).get("ok"):
+                self._held = None
+
+    def __call__(self, level, text):
+        self._log(level, text)
+        if self._view is None:
+            return
+        with self._lock:  # (the view is fed in the run's own order)
+            feed = [text]
+            if self._held is not None:
+                if not any(word in text for word in LINE_UP_OVER):
+                    self._held.append(text)
+                    return
+                held, self._held = self._held, None
+                if LINE_UP_FLIES in text:
+                    feed = held + feed
+            for line in feed:
+                self._view.feed(line)
 
 
 class RunLog:
@@ -1353,6 +1406,14 @@ class Tracker:
         self.to_rest = False
         return "locate", self.pct, LOOKING_AGAIN
 
+    def from_go(self, at):
+        """The run's line-up before its first move ended on the person's yes at `at` (time.time(), the clock the run's
+        rows carry; None: nothing changes): what it wrote before that (the plans it made while they held still, a
+        place it refused then, the line-up's own move to rest) is the line-up's, said as the line-up's, and says
+        nothing from here on (as of before a guidance's yes: went)."""
+        if at is not None:
+            self.asked_at = float(at)
+
     def _of_before_the_yes(self, row):
         """Whether the run wrote `row` before it last asked to be guided and was let go on (its "t": the run
         stamps every row; one with none is taken as it comes)."""
@@ -1369,6 +1430,11 @@ class Tracker:
         return "locate", self.pct, "looking for the container"
 
     def _note(self, leg, row):
+        if leg == "line_up" and row.get("stage") == "go" and row.get("planned") is not None:
+            # the go of a run that planned while its person held still (press_demo.PlannedLineUp): it flies that
+            # plan now, or (the box stood elsewhere) finds it and plans again
+            doing = "reaching for the container" if row["planned"] else "looking for the container"
+            return "locate", self.pct, doing
         if leg == "scene_fix" and row.get("origin_xyz"):
             x, y = row["origin_xyz"][:2]
             self.pct = max(self.pct, 0.05)
@@ -1808,10 +1874,25 @@ class Capability(CapabilityEngine):
     def _lined_up_run(self, ctx, env, action_id, instance_id, ask):
         """The run started with --line-up and taken through its line-up (_run_lines_up): the Run, told to
         go on the user's yes. Until then it only watches (the wrist turned to look, gently, where the arm
-        stands at rest)."""
+        stands at rest, with wrist_first; else the scene camera, the run making the plans its yes flies while
+        the person holds still: press_demo.PlannedLineUp). A run that cannot be started is the line-up's that
+        cannot start (line_up_unavailable), nothing moved."""
         argv = self._argv(action_id, instance_id) + ["--line-up", "--guide"]
-        # (its time: the whole budget from here, the line-up inside it; by hand, from its go: budget_env)
-        run_ = Run(argv, budget_env(env, RUN_BUDGET_S, ask.timed), ask.view.relay(LOGGER.log), talk=True)
+        # (its time: the whole budget from here, the line-up inside it; by hand, from its go: budget_env. Slowed by
+        # speed_scale as _execute's own count of it is: until 2026-12-04 it was told RUN_BUDGET_S whatever the
+        # speed, and at 0.5 chose its lid's spots on 90 s of the 180 it had)
+        told = budget_env(env, run_budget_s(ask.timed, 0.0, self._param("speed_scale")), ask.timed)
+        try:
+            run_ = Run(argv, told, PlanLines(LOGGER.log, ask.view), talk=True)
+        except OSError as e:
+            if ask.view is not None:
+                ask.view.guide_start(LINE_UP_DOING)
+                ask.view.guide_end(False, "could not start (%s)" % e)
+                ask.view.arm = "at rest (nothing moved)"
+                ask.view.finish(None, cancelled=False, timed_out=False, held=False)
+            raise EngineError(
+                "line_up_unavailable", f"the line-up could not start ({e}): nothing moved", recoverable=False
+            ) from e
         self._run = run_  # a shutdown stops it (_on_shutdown)
         self._run_lines_up(ctx, env, run_, action_id, instance_id, ask)
         return run_
@@ -1974,6 +2055,7 @@ class Capability(CapabilityEngine):
         # _line_up returns on the user's yes alone (line_up.GO): every other end of a line-up raised above.
         # The go is this function's last act: nothing after it can raise with the run flying and unfollowed
         self._logged("line-up: the user's yes: the run goes on", view)
+        run_.went_wall = time.time()  # (before the go: every row the run writes from it is of after it)
         run_.send({"go": True})
 
     def _cancelled_before_go(self, ctx):
@@ -2032,20 +2114,17 @@ class Capability(CapabilityEngine):
             time.sleep(line_up.POLL_S)
         return cancelled, late
 
-    def _box_source(self, env, instance_id, watch=None, refused=(), unseen="", looked=True):
+    def _box_source(self, env, instance_id, watch, refused=(), unseen="", looked=True):
         """A real run's line-up source (line_up.BoxSource): a watch follows the container and reach_probe judges
-        where it stands, for as long as the panel is up. `watch`: the run itself, started with --line-up (its
-        wrist looks; _lined_up_run); None, and box_watch is run for it, which reads the scene camera alone and
-        holds no client for the arm. reach_probe never can move it. `refused`: places where the run itself has
-        just found no press (a line-up in the middle of it), which do not work for this line-up. `unseen`:
-        the run's own word on why its look found no container, where that is why it asked, and `looked`,
-        whether the person is told that from the first panel (BoxSource)."""
+        where it stands, for as long as the panel is up. `watch`: the run itself, started with --line-up
+        (_lined_up_run: its wrist looks with wrist_first, else its scene camera, and it makes its plans while the
+        person holds still); until 2026-12-04 a line-up without the wrist look watched with box_watch, a child of
+        its own, and the run was started only at the yes. reach_probe never can move the arm. `refused`: places
+        where the run itself has just found no press (a line-up in the middle of it), which do not work for this
+        line-up. `unseen`: the run's own word on why its look found no container, where that is why it asked, and
+        `looked`, whether the person is told that from the first panel (BoxSource). `instance_id`: the selection,
+        which the run's own command line carries."""
         container = config_path(self._param("container"), "containers")
-        if watch is None:
-            watch = [executable("box_watch"), "--container", container]
-            watch += ["--bench-world", config_path(self._param("world"))]
-            if instance_id:
-                watch += ["--instance-id", instance_id]
         layers = self._param("body_layers")
         layers = PARAMS["body_layers"] if layers is None else str(layers)
         rest_args = self._rest_args()
@@ -2466,27 +2545,28 @@ class Capability(CapabilityEngine):
         lined_up_s, run_, went_at = 0.0, None, None
         if lines_up:
             view.start(action_id, instance_id, find=False)  # the find comes after the line-up's yes
-        if lines_up and self._param("wrist_first") and not self.mock:
-            # the wrist looks while the user lines up (owner 2026-11-16: "keep the wrist look"): the run's own
-            # process is the line-up's eyes, started now and held at its line-up until the yes, so that one
-            # process alone ever commands the arm. Its budget runs from here, the line-up inside it (for a
-            # goal sent by hand, from its go: went_at)
+        if lines_up and not self.mock:
+            # the run's own process is the line-up's eyes (owner 2026-11-16, for the wrist look: "keep the wrist
+            # look"; every line-up since 2026-12-04), started now and held at its line-up until the yes, so that one
+            # process alone ever commands the arm: its wrist looks with wrist_first, and with the scene camera alone
+            # it makes the plans its yes flies while the person holds still (press_demo.PlannedLineUp). Its budget
+            # runs from here, the line-up inside it (for a goal sent by hand, from its go: went_at), and what it
+            # wrote before the yes is the line-up's (Tracker.from_go)
             run_ = self._lined_up_run(ctx, env, action_id, instance_id, ask)
             went_at = time.monotonic()
+            track.from_go(run_.went_wall)
         elif lines_up:
-            # nothing moves, and nothing runs but on the line-up's yes. The mock's box comes into reach over a few
-            # of its phases (line_up.MockApproach)
+            # the mock's: nothing moves, and nothing runs but on the line-up's yes. Its box comes into reach over a
+            # few of its phases (line_up.MockApproach)
             def source():
-                if self.mock:
-                    return line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m())
-                return self._box_source(env, instance_id, refused=[list(p) for p in ask.refused])
+                return line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m())
 
             try:
                 lined_up_s = self._line_up(ctx, source, ask)
                 if self._cancelled_before_go(ctx):
                     raise Cancelled()  # nothing ran
             except BaseException as e:
-                view.arm = "the mock moves nothing" if self.mock else "at rest (nothing moved)"
+                view.arm = "the mock moves nothing"
                 view.finish(None, cancelled=isinstance(e, Cancelled), timed_out=False, held=False)
                 raise
         first = MOCK_PHASES[action_id][0][0]  # the first phase's name

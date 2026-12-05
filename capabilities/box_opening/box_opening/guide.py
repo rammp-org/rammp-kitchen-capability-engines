@@ -32,6 +32,12 @@ an instruction stands through a container out of view for up to OUT_STANDS_S (20
 Open is taken only from READY and only on a box seen within FRESH_S: a press on anything older is not
 a yes to what is there now.
 
+"Planned" is the run's own word (2026-12-04, owner: "implement all changes and fixes"). Where the scene camera
+alone watches, the run makes the plans its go flies while the person holds still: the box inside the boundary
+and still (still(): STEADY_S, unshortened), the line-up's watch asks the run for them, and READY comes the moment
+they are made (line_up.BoxSource, press_demo.PlannedLineUp). Until then reach_probe proved the place (10 s of
+"Hold still, checking" on run 4 of 2026-12-04) and the run proved it again after the Open, before it moved.
+
 A goal with no UI is guided by the same Guide (owner 2026-11-17: "don't end, just tell you how far to
 move until it's close enough then asking if ready y/n"): its lines are said on the node's console and
 its question (ASK) is answered y or n (line_up.Answers), a y taken exactly as Open is.
@@ -274,6 +280,20 @@ def unable(why):
     return Say(UNABLE, why[:1].upper() + why[1:])
 
 
+def still(track, now):
+    """Whether the box held still: seen all through the last STEADY_S, its newest sighting no older than FRESH_S,
+    never more than STEADY_M from where that one has it. `track`: the (t, x, y) of its sightings, oldest first.
+    The guide's "steady", and what the line-up's watch waits for before it asks the run for its plans
+    (line_up.BoxSource)."""
+    if not track or now - track[-1][0] > FRESH_S:
+        return False
+    recent = [p for p in track if now - p[0] <= STEADY_S]
+    if not recent or not any(now - p[0] >= STEADY_S * 0.8 for p in track):
+        return False  # not watched for long enough yet
+    _t, x, y = track[-1]
+    return all(math.hypot(px - x, py - y) <= STEADY_M for _pt, px, py in recent)
+
+
 def kind_of(why):
     """What ONE camera's word on having no container is of: K_FAULT (it delivers nothing), K_SEVERAL (two
     things that could be the container), K_NOT_CHOSEN (nothing ties what it sees to the selection), else
@@ -378,14 +398,8 @@ class Guide:
         return math.hypot(x - self._ready_xy[0], y - self._ready_xy[1]) <= READY_KEEP_M
 
     def steady(self, now):
-        """The box seen all through the last STEADY_S, never more than STEADY_M from where it is now."""
-        if self._last_fix is None or now - self._last_fix.t > FRESH_S:
-            return False
-        recent = [p for p in self._track if now - p[0] <= STEADY_S]
-        if not recent or not any(now - p[0] >= STEADY_S * 0.8 for p in self._track):
-            return False  # not watched for long enough yet
-        _t, x, y = self._track[-1]
-        return all(math.hypot(px - x, py - y) <= STEADY_M for _pt, px, py in recent)
+        """The box seen all through the last STEADY_S, never more than STEADY_M from where it is now (still)."""
+        return still(self._track, now)
 
     # -- what to say ---------------------------------------------------------------
     def _answer(self, now, say, at_once=False):

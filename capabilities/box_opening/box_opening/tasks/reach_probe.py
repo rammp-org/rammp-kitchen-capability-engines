@@ -17,7 +17,10 @@ where it names any. A run has the planner, and this has not: the look's plan is 
 arm's own IK and a straight joint line, refused where a joint stands in the planner's limit margin. A run
 also holds its lines out of the table's edges as its cameras map them (press_demo.keep_out_counter), and
 this knows no table but its height. So a place this proves is one the run's kinematics reach, not a
-promise the planner's path there exists; the run's own plan is the last word.
+promise the planner's path there exists; the run's own plan is the last word. Where the run makes that plan
+while its person holds still (press_demo.PlannedLineUp: the scene camera's line-up, since 2026-12-04) the
+engine asks the run, not this, whether the box's place plans, and this fills the boundary alone; the box's own
+place is proven here for the wrist look's line-up and a guidance in the middle of a run.
 
 A proof takes about a second on the robot's computer (0.8 s where it refuses, 2 s where it plans: the
 reach simulations of 2026-11-11, 1363 places), so the boundary is filled a cell at a time, the box's own

@@ -94,6 +94,31 @@ NOT_TAKEN = (
 CONTACT_RESIDUAL_TOPIC = "/contact_monitor/residual"
 EE_STATE_TOPIC = "/ee_state"
 CONTACT_THRESHOLDS_SERVICE = "/set_contact_thresholds"
+# The arm driver's own speed scale on /diagnostics (kinova_gen3_ros2 speed_scale_param.cpp, driver #114): a status
+# "<node>: Speed scale", "arm motions at 0.50x", whose value `global_speed_scale` is the live parameter of that name,
+# in [0.01, 1.0]. It slows every motion the driver plays, and anyone may set it at any time with no token: on
+# 2026-12-04 21:15:40 UTC it went to 0.50 (the arm control panel's slider defaults to 50 %) and every run after it
+# flew at half its plan, the record silent on why (speed-arm-capabilities.md). press_demo.driver_speed says it
+SPEED_SCALE_STATUS = "Speed scale"
+SPEED_SCALE_KEY = "global_speed_scale"
+
+
+def speed_scale_from(msg):
+    """The driver's speed scale a DiagnosticArray `msg` says (its SPEED_SCALE_STATUS's SPEED_SCALE_KEY), or None
+    where it says none: no such status in it (another node's), or a value that is no number in (0, 1]."""
+    for st in getattr(msg, "status", ()):
+        if not str(getattr(st, "name", "")).endswith(SPEED_SCALE_STATUS):
+            continue
+        for kv in getattr(st, "values", ()):
+            if str(kv.key) != SPEED_SCALE_KEY:
+                continue
+            try:
+                scale = float(kv.value)
+            except (TypeError, ValueError):
+                return None
+            return scale if 0.0 < scale <= 1.0 else None
+    return None
+
 
 # ExecuteJointTrajectory.Goal.control_mode / .preemption (rammp_arm_interfaces)
 POSITION = 0
@@ -278,6 +303,8 @@ class PlannerClient:
         # what the driver's diagnostics say of its link to the arm and its e-stop (driver.
         # driver_health_from): why a goal it refuses was refused, and readiness's check
         self._driver_health = None
+        # ... and of its own speed scale (driver_speed_scale): the newest heard, None until one is
+        self._speed_scale = None
         try:
             from diagnostic_msgs.msg import DiagnosticArray
 
@@ -644,6 +671,9 @@ class PlannerClient:
         try:
             if any(str(st.name).endswith(driver.DIAG_NAMES) for st in msg.status):
                 self._driver_health = driver.driver_health_from(msg, getattr(self, "_driver_health", None))
+            scale = speed_scale_from(msg)
+            if scale is not None:
+                self._speed_scale = scale
         except Exception:  # noqa: BLE001
             pass
 
@@ -743,6 +773,16 @@ class PlannerClient:
         while not (getattr(self, "_driver_health", None) or {}).get("link_state") and time.monotonic() - t0 < timeout_s:
             rclpy.spin_once(self.node, timeout_sec=0.1)
         return getattr(self, "_driver_health", None)
+
+    def driver_speed_scale(self, timeout_s=0.0):
+        """The arm driver's applied speed scale as its diagnostics last said it (speed_scale_from), waiting up to
+        `timeout_s` for its first word (once a second, in a message of its own); None where none came. Every
+        trajectory the driver plays runs at it (the smaller of a goal's own speed_scale, which box opening leaves
+        at 1.0, and this)."""
+        t0 = time.monotonic()
+        while getattr(self, "_speed_scale", None) is None and time.monotonic() - t0 < timeout_s:
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+        return getattr(self, "_speed_scale", None)
 
     def tf_ready(self, target, source, timeout_s=2.0):
         """True once TF can give `target` <- `source` (the latest): the arm's

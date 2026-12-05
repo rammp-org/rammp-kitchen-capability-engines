@@ -1007,6 +1007,51 @@ def test_the_boundary_judges_the_box_and_its_own_place_is_proven_where_it_is_ins
     assert reach.inside and reach.planned is None and probe.sent[-1]["prove"] is True
 
 
+def test_a_run_that_plans_is_asked_for_its_plans_once_the_box_holds_still_and_its_answer_is_the_proof():
+    """S1/S2 of 2026-12-04: where the watch is a run that plans while its person holds still (its robot line says
+    "plans": press_demo.PlannedLineUp), it is the run that is asked whether the box's place plans, not reach_probe:
+    once the boundary has the box inside and it has held still for the guide's STEADY_S (not sooner), the run is
+    sent the request, once for that place, and its answer is the place's proof -- made, and READY is the guide's to
+    ask at once; refused, and its cell works no more for this line-up. The probe only fills the boundary."""
+    FakeChild.made = []
+    source = BoxSource(["run"], lambda urdf, root: ["reach_probe", urdf, root], {}, spawn=FakeChild)
+    run = source.watch
+    run.says(0.0, {"robot": {"urdf": "/state/arm.urdf", "root": "arm_mount"}, "plans": True})
+    assert source.look(0.0) == (None, None) and source.run_plans
+    probe = source.probe
+    probe.says(0.0, {"zone": _band_zone().to_dict()})
+
+    def holds(xyz, t0, t1):
+        """The box seen at `xyz` every 0.2 s from `t0`: when the run was first sent a request, or None by `t1`."""
+        t, sent = t0, len(run.sent)
+        while t < t1:
+            run.says(t, _fix(xyz, age_s=0.0))
+            _fix_, reach = source.look(t + 0.01)
+            if len(run.sent) > sent:
+                return t, reach
+            t += 0.2
+        return None, reach
+
+    asked_at, reach = holds((0.65, 0.0, 0.315), 0.1, 3.0)
+    assert reach.inside and reach.planned is None  # inside, not yet planned: "Hold still, checking"
+    assert asked_at == pytest.approx(0.1 + guide.STEADY_S * 0.8, abs=0.11)  # once it held still, not before
+    assert run.sent == [{"plan": {"box": [0.65, 0.0, 0.315], "table_z": 0.22}}]
+    assert probe.sent and all(line["prove"] is False for line in probe.sent)  # the probe proves nothing here
+    assert holds((0.651, 0.0, 0.315), asked_at + 0.2, asked_at + 2.0)[0] is None  # asked once for that place
+    # made: the place is proven, and the guide may ask its question
+    run.says(3.0, {"planned": {"xyz": [0.65, 0.0, 0.315], "ok": True, "why": "", "s": 7.5}})
+    run.says(3.0, _fix((0.65, 0.001, 0.315), age_s=0.0))
+    _fix_, reach = source.look(3.01)
+    assert reach.inside and reach.planned is True
+    # the chair moved 5 cm and holds still there: asked for that place; refused, its cell no longer works
+    asked_at, reach = holds((0.70, 0.0, 0.315), 3.2, 6.0)
+    assert asked_at is not None and run.sent[-1] == {"plan": {"box": [0.7, 0.0, 0.315], "table_z": 0.22}}
+    run.says(6.0, {"planned": {"xyz": [0.70, 0.0, 0.315], "ok": False, "why": "no reach-out press plans"}})
+    run.says(6.0, _fix((0.70, 0.0, 0.315), age_s=0.0))
+    _fix_, reach = source.look(6.01)
+    assert not reach.inside and reach.planned is False
+
+
 def test_a_place_the_run_itself_refused_does_not_work_for_its_line_up_whatever_the_probe_proves():
     """A line-up in the middle of a run (run 2 of 2026-11-17: the box 0.79 m out, well inside the grid, and
     no press planned). The box still stands where the run found no press as the line-up begins. The grid
