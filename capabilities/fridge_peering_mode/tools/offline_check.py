@@ -62,6 +62,21 @@ class XYTwist:
     def __init__(self, x=0.0, y=0.0, twist=0.0, buttons=0):
         self.x, self.y, self.twist, self.buttons = x, y, twist, buttons
 mod("rammp_peripheral_interfaces"); mod("rammp_peripheral_interfaces.msg", XYTwist=XYTwist)
+class DriveCommand:
+    REQUEST_DISABLE, REQUEST_ENABLE, REQUEST_AUTONOMOUS, REQUEST_SHARED = 0, 1, 2, 3
+    PROFILE_LOW, PROFILE_NORMAL, PROFILE_HIGH = 0, 1, 2
+    def __init__(self, request=0, profile=0, push_assist=False):
+        self.request, self.profile, self.push_assist = request, profile, push_assist
+class MibStatus:
+    (SYSTEM_STATE_INITIALIZING, SYSTEM_STATE_IDLE, SYSTEM_STATE_ENABLED, SYSTEM_STATE_ERROR,
+     SYSTEM_STATE_AUTONOMOUS, SYSTEM_STATE_SHARED, SYSTEM_STATE_ESTOP, SYSTEM_STATE_PUSH_ASSIST) = range(8)
+mod("rammp_base_interfaces"); mod("rammp_base_interfaces.msg", DriveCommand=DriveCommand, MibStatus=MibStatus)
+class _Srv:
+    def __init__(self, **kw): self.__dict__.update(kw)
+class AcquireControl: Request = _Srv
+class ReleaseControl: Request = _Srv
+mod("rammp_common_interfaces"); mod("rammp_common_interfaces.msg", ControlStatus=object)
+mod("rammp_common_interfaces.srv", AcquireControl=AcquireControl, ReleaseControl=ReleaseControl)
 class ObjectDetections: pass
 mod("rammp_perception_interfaces"); mod("rammp_perception_interfaces.msg", ObjectDetections=ObjectDetections)
 class TransformException(Exception): pass
@@ -83,7 +98,8 @@ class Time:
     def to_msg(self): return self.nanoseconds
 mod("rclpy"); mod("rclpy.time", Time=Time)
 mod("rclpy.callback_groups", ReentrantCallbackGroup=lambda: None)
-mod("rclpy.qos", DurabilityPolicy=_Obj(TRANSIENT_LOCAL=1), ReliabilityPolicy=_Obj(RELIABLE=1),
+mod("rclpy.qos", DurabilityPolicy=_Obj(TRANSIENT_LOCAL=1), ReliabilityPolicy=_Obj(RELIABLE=1, BEST_EFFORT=2),
+    HistoryPolicy=_Obj(KEEP_LAST=1),
     QoSProfile=lambda **kw: kw, qos_profile_sensor_data=None)
 
 import math, threading
@@ -611,7 +627,7 @@ th, box = run_bg(s, teleop=False, max_teleop_s=None)
 pump(eng, 2.0); th.join(3)
 g = eng.arm.gotos[0][0]
 w = f["width"]
-expect = np.array([1.5 - half - 0.10, -0.3 - 0.25 * w, 0.6])
+expect = np.array([1.5 - half - 0.05, -0.3 - 0.25 * w, 0.6])   # scene_front_standoff_m 0.05
 print(f"24 scene homing on the front: goal {np.round(g, 4)} (expect {np.round(expect, 4)}); "
       f"{[m for l, m in eng._log.lines if 'fridge front' in m][0][:70]}...")
 assert np.allclose(g, expect, atol=1e-6) and box["out"]["scene_homed"]
@@ -671,7 +687,7 @@ pump(eng, 2.0); th.join(3)
 g = eng.arm.gotos[0][0]
 w = [m for l, m in eng._log.lines if "could not be planned" in m]
 print(f"28 IK_FAIL at the first goal: went to {np.round(g, 3)} after {len(eng.arm.plan_goals)} plans; {w[0][:110]}")
-assert len(eng.arm.gotos) == 1 and abs(g[2] - 0.36) < 1e-6 and abs(g[0] - 0.5) < 1e-6   # +0.1 m, 0.10 m standoff
+assert len(eng.arm.gotos) == 1 and abs(g[2] - 0.36) < 1e-6 and abs(g[0] - 0.55) < 1e-6   # +0.1 m, 0.05 m standoff
 
 # 29. none can be planned: skipped with the reason, nothing moves, then as before (search)
 eng, ctx, s = make(scene_homing=True)
@@ -694,6 +710,128 @@ th, box = run_bg(s, teleop=False, max_teleop_s=None)
 pump(eng, 4.0); th.join(3)
 print(f"30 J4 margin + IK_FAIL: J4 unwound to {eng.arm.q[3]:.3f}, went to {np.round(eng.arm.gotos[0][0], 3)}")
 assert abs(eng.arm.q[3] - 2.42) < 1e-9 and abs(eng.arm.gotos[0][0][2] - 0.36) < 1e-6
+
+# --- the wheelchair base in SHARED (base_shared.py) against a simulated MIB
+from fridge_peering_mode.base_shared import SharedBase
+MS = MibStatus
+class FakeMib:
+    """The MIB's state machine as its docs describe it, ticking MibStatus + ControlStatus."""
+    def __init__(self, state=MS.SYSTEM_STATE_ENABLED):
+        self.state, self.gen, self.owner, self.token, self.estopped = state, 0, "", None, False
+        self.drive_cmds, self.releases, self.subs, self.timers, self.alive = [], 0, {}, [], True
+    # the node's side
+    def get_logger(self): return self.log
+    def create_subscription(self, t, topic, cb, qos, callback_group=None): self.subs[topic] = cb
+    def create_timer(self, period, cb, callback_group=None): self.timers.append(cb)
+    def create_publisher(self, t, topic, qos):
+        assert topic == "/rammp/drive_command"
+        return stubs._Obj(publish=self.on_drive)
+    def create_client(self, t, name, callback_group=None):
+        mib = self
+        class C:
+            srv_name = name
+            def wait_for_service(self, timeout_sec): return True
+            def call_async(self, req):
+                res = mib.on_acquire(req) if name == "/base/acquire_control" else mib.on_release(req)
+                return stubs._Obj(add_done_callback=lambda cb: cb(None), result=lambda: res)
+        return C()
+    # the MIB's side
+    def on_acquire(self, req):
+        if self.estopped:
+            return stubs._Obj(accepted=False, token=[0] * 16, generation=self.gen, message="e-stopped")
+        self.gen += 1; self.owner = req.owner_id; self.token = list(range(self.gen, self.gen + 16))
+        return stubs._Obj(accepted=True, token=np.array(self.token, dtype=np.uint8), generation=self.gen, message="")
+    def on_release(self, req):
+        self.releases += 1
+        if req.token == self.token:
+            self.owner, self.token = "", None
+            if self.state in (MS.SYSTEM_STATE_SHARED, MS.SYSTEM_STATE_AUTONOMOUS): self.state = MS.SYSTEM_STATE_IDLE
+            return stubs._Obj(released=True, message="")
+        return stubs._Obj(released=False, message="not the live token")
+    def on_drive(self, cmd):
+        self.drive_cmds.append(cmd.request)
+        if cmd.request == DriveCommand.REQUEST_SHARED and self.state in (1, 2, 7): self.state = MS.SYSTEM_STATE_SHARED
+        elif cmd.request == DriveCommand.REQUEST_DISABLE and self.state in (2, 4, 5):
+            self.state = MS.SYSTEM_STATE_IDLE; self.owner, self.token = "", None
+    def estop(self):
+        self.state, self.estopped, self.owner, self.token = MS.SYSTEM_STATE_ESTOP, True, "", None
+    def tick(self):
+        if not self.alive: return
+        self.subs["/rammp/mib/status"](stubs._Obj(system_state=self.state, error_message="No error"))
+        self.subs["/base/control_status"](stubs._Obj(owned=self.token is not None, owner_id=self.owner,
+                                                     generation=self.gen, estopped=self.estopped))
+        for t in self.timers: t()
+def run_mib(mib, stop):
+    while not stop.is_set(): mib.tick(); time.sleep(0.05)
+def shared(state=MS.SYSTEM_STATE_ENABLED):
+    mib = FakeMib(state); mib.log = Log()
+    base = SharedBase(mib, dict(PARAMS)); stop = threading.Event()
+    threading.Thread(target=run_mib, args=(mib, stop), daemon=True).start(); time.sleep(0.15)
+    return mib, base, stop
+
+# 31. ENABLED (the user driving) -> acquire, SHARED: ours, the chair still; exit -> released, IDLE
+mib, base, stop = shared()
+ok, why = base.enter(Ctx(), 3.0)
+print(f"31 enter from ENABLED: {ok} {why!r}; MIB {base.state_name()}, owner {mib.owner!r}, check {base.check()!r}")
+assert ok and mib.state == MS.SYSTEM_STATE_SHARED and base.check() == "" and mib.owner == "fridge_peering_mode"
+assert DriveCommand.REQUEST_SHARED in mib.drive_cmds and base.token == mib.token   # numpy -> plain ints, same token
+n_shared = mib.drive_cmds.count(DriveCommand.REQUEST_SHARED); time.sleep(1.2)
+assert mib.drive_cmds.count(DriveCommand.REQUEST_SHARED) == n_shared, "kept asking after the answer"
+base.exit(); time.sleep(0.3)
+print(f"   exit: released {mib.releases}x, MIB {base.state_name()}; then {base.check()!r}")
+assert mib.state == MS.SYSTEM_STATE_IDLE and mib.releases == 1 and base.check() == "the base is not ours"
+stop.set()
+
+# 32. already SHARED (another node's): the acquire alone takes it, no SHARED request needed
+mib, base, stop = shared(MS.SYSTEM_STATE_SHARED)
+ok, _ = base.enter(Ctx(), 3.0)
+print(f"32 already SHARED: {ok}, SHARED requests sent {mib.drive_cmds.count(3)}")
+assert ok and base.check() == ""; base.exit(); stop.set()
+
+# 33. the e-stop mid-action: lost (and not re-requested)
+mib, base, stop = shared(); base.enter(Ctx(), 3.0); mib.estop(); time.sleep(0.3)
+why = base.check(); print(f"33 e-stop: {why!r}; SHARED requests after it: "
+                          f"{mib.drive_cmds[-3:]}")
+assert why and "SHARED" in why or "revoked" in why
+n = mib.drive_cmds.count(3); time.sleep(1.0); assert mib.drive_cmds.count(3) == n
+base.exit(); stop.set()
+
+# 34. another node acquires: our token is dead
+mib, base, stop = shared(); base.enter(Ctx(), 3.0)
+mib.on_acquire(_Srv(owner_id="nav")); time.sleep(0.3)
+print(f"34 another grant: {base.check()!r}"); assert "another grant" in base.check()
+base.exit(); stop.set()
+
+# 35. the MIB goes quiet: lost after base_status_timeout_s
+mib, base, stop = shared(); base.enter(Ctx(), 3.0); mib.alive = False; time.sleep(1.7)
+print(f"35 MIB quiet: {base.check()!r}"); assert "no /rammp/mib/status" in base.check()
+mib.alive = True; base.exit(); stop.set()
+
+# 36. e-stopped at the start: acquire refused -> not entered, nothing asked, no DISABLE
+mib, base, stop = shared(); mib.estop()
+ok, why = base.enter(Ctx(), 1.0)
+print(f"36 e-stopped: {ok} {why!r}; drive commands {mib.drive_cmds}")
+assert not ok and "refused" in why and mib.drive_cmds == []
+base.exit(); assert mib.drive_cmds == [] ; stop.set()
+
+# 37. teleop ends with the arm holding when the base stops being SHARED mid-teleop
+eng, ctx, s = make(); eng.tf.fridge = fridge_T()
+lost = {"why": ""}; eng.base_lost = lambda: lost["why"]
+th, box = run_bg(s, teleop=True, max_teleop_s=10.0)
+pump(eng, 1.5, axes=(1.0, 0, 0, 0, 0)); assert s._mode == "wall" and th.is_alive()
+lost["why"] = "the base left SHARED (ESTOP: e-stop pressed)"
+pump(eng, 0.5); th.join(2)
+err = box.get("err")
+print(f"37 base lost in teleop: {getattr(err, 'error_code', None)}: {err}; stream closed, arm v {np.round(eng.arm.v, 3)}")
+assert getattr(err, "error_code", None) == "base_not_shared" and not np.any(eng.arm.v)
+
+# 38. the 5 cm standoff: scene homing on the front puts ee_link 0.05 m in front of the plane
+eng, ctx, s = make(scene_homing=True)
+eng.front = FixedFront(ff.front_from_box(np.array([1.2, 0.0, 0.6]), np.eye(3), np.array([0.4, 0.6, 1.2]),
+                                         np.array([1.0, 0, 0]), UP))   # front plane x 1.0
+th, box = run_bg(s, teleop=False, max_teleop_s=None); pump(eng, 2.0); th.join(3)
+print(f"38 standoff: scene goal x {eng.arm.gotos[0][0][0]:.3f} (front plane at 1.000)")
+assert abs(eng.arm.gotos[0][0][0] - 0.95) < 1e-9
 
 # --- 6. search frame looking down 45 deg: standoff axis is level
 R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])

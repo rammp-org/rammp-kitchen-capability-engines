@@ -40,6 +40,16 @@ the robot) while the estimate is at most `front_max_age_s` old. An open door the
 as fridge moves the plane toward the robot: the safe side.
 Every line is planned on the arm model before anything moves.
 
+**The wheelchair base.** Every action that reads the stick (`peer` with teleop) or moves the arm
+(`execute`) first puts the base in `SHARED` (`base_shared`): it acquires `/base/acquire_control`
+and asks the MIB for `SHARED` on `/rammp/drive_command` until `/rammp/mib/status` says so. In
+`SHARED` the joystick no longer drives the chair, and this node sends no `TwistSetpoint`, so the
+chair stays still. If the base leaves `SHARED` mid-action (e-stop, revoke, another node's
+grant, the MIB going quiet), the action ends with `base_not_shared` and the arm holding. After
+every action the node releases the base (to `IDLE`): the user re-enables driving from the
+joystick. If the base can't be made `SHARED`, the action is refused before anything moves
+(`base_shared_required`).
+
 Nothing is collision-checked. The arm moves only with `allow_execute:=true` on the node AND
 `execute: true` in the goal; otherwise a goal is a dry run that plans and reports. Someone stands
 at the e-stop whenever `allow_execute` is on.
@@ -50,6 +60,7 @@ at the e-stop whenever `allow_execute` is on.
 | ----- | ---- | ---- | ------- |
 | `/fridge_peering_mode/status` | `std_msgs/String` | 1 Hz | Health topic (the engine's JSON status) |
 | `/tf` | `tf2_msgs/TFMessage` | `front_tf_hz` while fresh | `arm.frame` → `fridge_front_frame`: the fridge's front plane |
+| `/rammp/drive_command` | `rammp_base_interfaces/DriveCommand` | 2 Hz until answered (best effort) | `REQUEST_SHARED` at an action's start, `REQUEST_DISABLE` at its end |
 | `/fridge_peering_mode/goal_pose` | `geometry_msgs/PoseStamped` | per homing (latched) | The last homing goal, tool frame in `arm.frame` |
 | `/fridge_peering_mode/commanded_twist` | `geometry_msgs/TwistStamped` | `rate_hz` while teleop runs | What teleop streams (or would stream, in a dry run) |
 | `/fridge_peering_mode/servo_target` | `geometry_msgs/PoseStamped` | `rate_hz` while teleop runs | The servo's target for `ee_link` |
@@ -62,6 +73,8 @@ at the e-stop whenever `allow_execute` is on.
 | Topic | Type | Required | Meaning |
 | ----- | ---- | -------- | ------- |
 | `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | yes | `fridge_frame` from the plane detector; the arm and camera frames |
+| `/rammp/mib/status` | `rammp_base_interfaces/MibStatus` | with `base_shared` | The base's state (best effort): `SHARED` while an action runs |
+| `/base/control_status` | `rammp_common_interfaces/ControlStatus` | with `base_shared` | Whether the base is still this node's (generation, owner) |
 | `/rammp/joystick/xy_twist` | `rammp_peripheral_interfaces/XYTwist` | for teleop | The joystick (`joystick_topic`, best effort): its `x` (right) and `y` (forward) only; resent faster than `joystick_timeout_s` |
 | `/perception/object_detections` | `rammp_perception_interfaces/ObjectDetections` | for the fridge front, scene homing | odom3d's tracked objects with 3D boxes (`front_detections_topic`); without odom3d, the segmenter's boxes and masks (`scene_detections_topic`) |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image` | for scene homing | Scene depth, ALIGNED TO COLOUR |
@@ -69,7 +82,8 @@ at the e-stop whenever `allow_execute` is on.
 | `/wrist_camera/aligned_depth_to_color/image_raw` | `sensor_msgs/Image` | for take_out | Wrist depth aligned to colour |
 | `/wrist_camera/color/camera_info` | `sensor_msgs/CameraInfo` | for take_out | Wrist intrinsics |
 
-`take_out` also calls SAM 3's `rammp_perception_interfaces/srv/Detect` (`sam3_service`) on
+With `base_shared` it calls `/base/acquire_control` and `/base/release_control`
+(`rammp_common_interfaces/srv/AcquireControl`, `ReleaseControl`). `take_out` also calls SAM 3's `rammp_perception_interfaces/srv/Detect` (`sam3_service`) on
 `wrist_color_topic`.
 
 ## Orchestrator interface
@@ -88,7 +102,7 @@ Served under `/fridge_peering_mode/`, types from `rammp_orchestrator_interfaces`
 | `peer` | `execute` (bool, false), `speed` (0..1, 1.0: scales the homing moves), `teleop` (bool, true; false: stop after homing), `max_teleop_s` (s or null) | `executed`, `note`, `ended` (`max_teleop_s`, `homed`, `scene_homed`), `scene_homed`, `homes`, `searches`, `teleop_s` |
 | `take_out` | `label` (string, required: SAM 3's prompt), `execute` (bool, false), `speed` (0..1, 1.0: scales `take_speed`) | `executed`, `note`, `plan` (object, grasp, corridor, approach waypoints); executed: `gripper`, `end_off_cm` |
 
-Error codes: `bad_params`, `no_tf`, `no_fridge`, `refused` (a plan, motion or check refused: the
+Error codes: `bad_params`, `base_not_shared`, `no_tf`, `no_fridge`, `refused` (a plan, motion or check refused: the
 message says why), `estopped`, `control_taken`, `stream_closed`, `arm_error`. All are recoverable.
 
 Registers with `/rammp_orchestrator/register_engine` on startup, retrying until the orchestrator
@@ -108,6 +122,17 @@ checks them at startup and refuses to start on a bad one.
 | Name | Default |
 | ---- | ------- |
 | `allow_execute` | `false` |
+
+The wheelchair base (base_shared.py): with base_shared, every action that reads the stick (peer with teleop) or moves the arm (execute) puts it in SHARED first -- the joystick is then this node's and the chair stays still -- and releases it after, to IDLE (the user re-enables driving from the joystick). Not SHARED within base_enter_timeout_s (s): base_shared_required refuses the action, else it runs, warned. Losing it mid-action (e-stop, another node's grant, MibStatus older than base_status_timeout_s) ends the action with the arm holding. base_profile: the DriveCommand's profile (0 = LOW; nothing here drives the base).
+
+| Name | Default |
+| ---- | ------- |
+| `base_shared` | `true` |
+| `base_shared_required` | `true` |
+| `base_owner_id` | `"fridge_peering_mode"` |
+| `base_enter_timeout_s` | `3.0` |
+| `base_status_timeout_s` | `1.5` |
+| `base_profile` | `0` |
 
 Teleop streams ee_twist at rate_hz; the driver closes the session after stream_timeout_s with no setpoint (> 1 / rate_hz).
 
@@ -183,14 +208,14 @@ Scene homing, first (scene_homing). scene_source: "front" (the fridge front: ee_
 | ---- | ------- |
 | `scene_homing` | `true` |
 | `scene_source` | `"auto"` |
-| `scene_front_standoff_m` | `0.1` |
+| `scene_front_standoff_m` | `0.05` |
 
 When cuRobo can't plan that goal (e.g. IK_FAIL: in the seat / person boxes, or out of reach), these are planned, nothing moving, in order -- every height offset (m, + = up) with every standoff (m) -- and the first that plans is used.
 
 | Name | Default |
 | ---- | ------- |
 | `scene_front_height_offsets_m` | `[0.0, 0.1, 0.2, -0.1]` |
-| `scene_front_standoffs_m` | `[0.1, 0.2, 0.3]` |
+| `scene_front_standoffs_m` | `[0.05, 0.1, 0.2]` |
 | `scene_box_point` | `[0.75, 0.5]` |
 
 Box_depth: the scene camera's scene_class box (scene_detections_topic) and depth (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the box's right border), its depth the scene_depth_percentile of the fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples; with odom3d there are no masks: the whole window), the median of scene_frames detections within scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when it finds nothing or cannot plan.

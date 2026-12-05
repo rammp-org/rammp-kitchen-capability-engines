@@ -424,11 +424,13 @@ class TakeOutSession:
 
         # 4. execute
         arm, scale = self._arm, self.take_speed / rammp_arm.CART_SPEED * self.speed
+        self._base_ok()
         self._ctx.progress("grasp", 0.0, "opening the gripper")
         self._gripper(self.grip_open, None, "open")
         self._ctx.progress("grasp", 20.0, f"reaching in for '{label}'")
         if not arm.move_cartesian(approach, speed_scale=scale):
             raise refused(f"the approach did not complete ({arm.last_error}) -- the arm holds")
+        self._base_ok()
         self._ctx.progress("grasp", 60.0, "closing the gripper")
         pos = self._gripper(1.0, self.grip_force, "closed")
         if pos > self.grip_empty_above:
@@ -437,6 +439,7 @@ class TakeOutSession:
             if not arm.move_cartesian(back, speed_scale=scale):
                 raise refused(f"missed '{label}', and the back-out failed ({arm.last_error})")
             raise refused(f"missed '{label}': the gripper closed on nothing (back at the start)")
+        self._base_ok()
         self._ctx.progress("grasp", 80.0, "lifting and backing out")
         if not arm.move_cartesian(out, speed_scale=scale):
             raise refused(f"the back-out did not complete ({arm.last_error}) -- holding '{label}'")
@@ -506,6 +509,13 @@ class TakeOutSession:
                     return None
                 self._ctx.checkpoint()
                 time.sleep(0.1)
+
+    def _base_ok(self) -> None:
+        """Raise unless the wheelchair base is still SHARED and ours (when the node holds it)."""
+        check = getattr(self._node, "base_lost", None)
+        why = check() if callable(check) else ""
+        if why:
+            raise refused(f"{why} -- the arm holds where it is")
 
     def _tool(self, R_SE, p_SE):
         """(tool position, tool quat xyzw) in S for E at (p_SE, R_SE)."""

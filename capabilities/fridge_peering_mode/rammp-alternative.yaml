@@ -71,6 +71,12 @@ params:
   "arm.mock_urdf": ""
   # this capability (fridge_peering_mode/node.py PARAMS)
   allow_execute: false
+  base_shared: true
+  base_shared_required: true
+  base_owner_id: "fridge_peering_mode"
+  base_enter_timeout_s: 3.0
+  base_status_timeout_s: 1.5
+  base_profile: 0
   rate_hz: 50.0
   stream_timeout_s: 0.2
   base_frame: "arm_mount"
@@ -101,9 +107,9 @@ params:
   front_max_age_s: 5.0
   scene_homing: true
   scene_source: "auto"
-  scene_front_standoff_m: 0.1
+  scene_front_standoff_m: 0.05
   scene_front_height_offsets_m: [0.0, 0.1, 0.2, -0.1]
-  scene_front_standoffs_m: [0.1, 0.2, 0.3]
+  scene_front_standoffs_m: [0.05, 0.1, 0.2]
   scene_box_point: [0.75, 0.5]
   scene_detections_topic: "/perception/object_detections"
   scene_depth_topic: "/scene_camera/depth/image_rect_raw"
@@ -181,6 +187,7 @@ params:
 publishes:
   - /fridge_peering_mode/status
   - /tf
+  - /rammp/drive_command
   - /fridge_peering_mode/goal_pose
   - /fridge_peering_mode/commanded_twist
   - /fridge_peering_mode/servo_target
@@ -191,6 +198,8 @@ subscribes:
   - /tf
   - /tf_static
   - /rammp/joystick/xy_twist
+  - /rammp/mib/status
+  - /base/control_status
   - /perception/object_detections
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info

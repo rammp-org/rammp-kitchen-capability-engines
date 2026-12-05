@@ -301,6 +301,14 @@ class PeerSession:
     def _now_ns(self) -> int:
         return self._node.get_clock().now().nanoseconds
 
+    def _base_ok(self) -> None:
+        """Raise unless the wheelchair base is still SHARED and ours (when the node holds it)."""
+        check = getattr(self._node, "base_lost", None)
+        why = check() if callable(check) else ""
+        if why:
+            raise EngineError("base_not_shared", f"{why} -- the arm holds where it is",
+                              recoverable=True)
+
     # ------------------------------------------------------------------ the action
 
     def run(self, *, teleop: bool, max_teleop_s) -> dict:
@@ -441,6 +449,7 @@ class PeerSession:
         """go_to_ee_pose the tool frame to `goal` = (position, rotation) in arm.frame; a dry run
         only plans it. (True, '') or (False, why). A start inside cuRobo's joint-limit margin
         (START_IN_LIMIT_MARGIN) is unwound first (unwind_limits) and the move tried once more."""
+        self._base_ok()
         ok, why = self._try_move(phase, goal, label, None)
         if ok or not self.unwind_limits or "START_IN_LIMIT_MARGIN" not in why:
             return ok, why
@@ -841,6 +850,7 @@ class PeerSession:
             now = time.monotonic()
             dt = min(max(now - last, 0.0), 0.1)
             last = now
+            self._base_ok()  # the stick must not be driving the chair too
             fresh = self._read_input(self._joy)
             if deadline is not None and now > deadline:
                 self._log.info("teleop: max_teleop_s reached")

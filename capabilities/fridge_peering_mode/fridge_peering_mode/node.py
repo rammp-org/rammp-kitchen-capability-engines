@@ -41,6 +41,7 @@ from capability_engine.driver_state import Refused
 
 from . import geometry as geo
 from .streaming import PeerSession, facing, follow_params
+from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .take_out import TakeOutSession
 
@@ -53,6 +54,20 @@ SCENE_APPROACHES = ("robot_forward", "camera_ray", "from_arm")
 # fragment's params:). /ee_state's frame and the goals' frame are arm.frame, not one of these.
 PARAMS = {
     "allow_execute": False,
+    # the wheelchair base (base_shared.py): with base_shared, every action that reads the stick
+    # (peer with teleop) or moves the arm (execute) puts it in SHARED first -- the joystick is
+    # then this node's and the chair stays still -- and releases it after, to IDLE (the user
+    # re-enables driving from the joystick). Not SHARED within base_enter_timeout_s (s):
+    # base_shared_required refuses the action, else it runs, warned. Losing it mid-action
+    # (e-stop, another node's grant, MibStatus older than base_status_timeout_s) ends the action
+    # with the arm holding. base_profile: the DriveCommand's profile (0 = LOW; nothing here drives
+    # the base)
+    "base_shared": True,
+    "base_shared_required": True,
+    "base_owner_id": "fridge_peering_mode",
+    "base_enter_timeout_s": 3.0,
+    "base_status_timeout_s": 1.5,
+    "base_profile": 0,
     # teleop streams ee_twist at rate_hz; the driver closes the session after stream_timeout_s with
     # no setpoint (> 1 / rate_hz)
     "rate_hz": 50.0,
@@ -116,12 +131,12 @@ PARAMS = {
     # front when there is one within scene_wait_s, else the box + depth)
     "scene_homing": True,
     "scene_source": "auto",
-    "scene_front_standoff_m": 0.10,
+    "scene_front_standoff_m": 0.05,
     # when cuRobo can't plan that goal (e.g. IK_FAIL: in the seat / person boxes, or out of
     # reach), these are planned, nothing moving, in order -- every height offset (m, + = up) with
     # every standoff (m) -- and the first that plans is used
     "scene_front_height_offsets_m": [0.0, 0.1, 0.2, -0.1],
-    "scene_front_standoffs_m": [0.1, 0.2, 0.3],
+    "scene_front_standoffs_m": [0.05, 0.1, 0.2],
     "scene_box_point": [0.75, 0.5],
     # box_depth: the scene camera's scene_class box (scene_detections_topic) and depth
     # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the
@@ -255,7 +270,8 @@ def _problems(cfg) -> list[str]:
                  "follow_stale_s", "standoff_distance", "search_range_m", "scene_wait_s",
                  "scene_standoff_m", "scene_window_frac", "unwind_max_rad", "take_agree_m",
                  "take_timeout_s", "pregrasp_m", "take_speed", "take_max_reach_m",
-                 "grip_max_width_m", "fridge_depth_m", "front_tf_hz", "front_max_age_s"):
+                 "grip_max_width_m", "fridge_depth_m", "front_tf_hz", "front_max_age_s",
+                 "base_enter_timeout_s", "base_status_timeout_s"):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
     for name in ("max_speed", "kp_lin", "kp_ang", "follow_settle_s",
@@ -280,6 +296,8 @@ def _problems(cfg) -> list[str]:
             f"standoff_distance {cfg['standoff_distance']} lies outside standoff_limits "
             f"[{lo}, {hi}]: teleop would start outside its own limits"
         )
+    if cfg["base_profile"] not in (0, 1, 2):
+        out.append("base_profile must be 0 (LOW), 1 (NORMAL) or 2 (HIGH)")
     if cfg["front_normal"] not in FRONT_NORMALS:
         out.append(f"front_normal must be one of {FRONT_NORMALS}, got {cfg['front_normal']!r}")
     if cfg["scene_source"] not in SCENE_SOURCES:
@@ -408,6 +426,10 @@ class Capability(CapabilityEngine):
         )
         # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
         self.front = None if self.mock else FrontTracker(self, self.cfg)
+        # The base's endpoints are made once, here (the MIB's docs: re-made ones may never match)
+        use_base = self.cfg["base_shared"] and not self.mock
+        self.base = SharedBase(self, self.cfg) if use_base else None
+        self._base_held = False
         moves = self.cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
@@ -435,6 +457,34 @@ class Capability(CapabilityEngine):
 
         ctx.checkpoint()
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
+        teleop = bool(params.get("teleop", True)) and action_id == "peer"
+        if self.base is not None and (execute or teleop):
+            ctx.progress(action_id, 0.0, "putting the base in SHARED")
+            ok, why = self.base.enter(ctx, float(self.cfg["base_enter_timeout_s"]))
+            if ok:
+                self._base_held = True
+            elif self.cfg["base_shared_required"]:
+                raise EngineError(
+                    "base_not_shared", f"{why} -- nothing moved (base_shared_required)",
+                    recoverable=True,
+                )
+            else:
+                self.get_logger().warning(
+                    f"{why}; running anyway (base_shared_required is false): the joystick may "
+                    f"also drive the chair"
+                )
+        try:
+            return self._run(action_id, params, ctx, execute, speed, label, max_teleop_s, note)
+        finally:
+            if self._base_held:
+                self._base_held = False
+                self.base.exit()
+
+    def base_lost(self) -> str:
+        """'' while the base is ours and SHARED (or not ours to hold), else why not."""
+        return self.base.check() if self._base_held else ""
+
+    def _run(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
         try:
             if action_id == "take_out":
                 out = TakeOutSession(self, ctx, self.cfg, execute=execute, speed=speed).run(label)

@@ -14,6 +14,7 @@ container:
 publishes:
   - /fridge_peering_mode/status
   - /tf
+  - /rammp/drive_command
   - /fridge_peering_mode/goal_pose
   - /fridge_peering_mode/commanded_twist
   - /fridge_peering_mode/servo_target
@@ -24,6 +25,8 @@ subscribes:
   - /tf
   - /tf_static
   - /rammp/joystick/xy_twist
+  - /rammp/mib/status
+  - /base/control_status
   - /perception/object_detections
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info
