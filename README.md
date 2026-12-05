@@ -301,7 +301,8 @@ go_to_ee_pose(pos, quat, label="go_to_ee_pose", speed_scale=None, *,
               orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
 go_to_joint_config(q, label="go_to_joint_config", speed_scale=None, *,
                    control_mode=POSITION, gains=None, feedback=None)
-go_to_preset(name, speed_scale=None, *, control_mode=POSITION, gains=None, feedback=None)
+go_to_preset(name, speed_scale=None, *,
+             orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
 go_to_ee_poses(targets, label="go_to_ee_poses", *,
                control_mode=POSITION, gains=None, feedback=None)
 go_to_joint_configs(targets, label="go_to_joint_configs", *,
@@ -362,7 +363,10 @@ set_world(world, *, even_if_cancelled=False) -> (success, message)
 The constants and dataclasses are in `capability_engine.arm`:
 
 - `HOLD_NONE`, `HOLD_LEVEL`, `HOLD_FIXED`: how much of the tool's orientation a
-  planned path keeps.
+  planned path keeps. `go_to_preset` takes `HOLD_NONE` (the preset's joints) or
+  `HOLD_LEVEL` for carrying a container: the tool keeps the tilt it had at the
+  start (level only if the container starts level), and the arm ends near the
+  preset's joints, not on them.
 - `POSITION`, `IMPEDANCE`: stiff or compliant control.
 - `QUEUE`, `LATEST_WINS`: whether a new trajectory waits for the running one or
   replaces it.
