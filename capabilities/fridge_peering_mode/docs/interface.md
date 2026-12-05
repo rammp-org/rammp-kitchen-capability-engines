@@ -32,7 +32,9 @@ the fridge's front plane (without one: the back wall, `fridge_frame` or the last
 **The fridge front.** odom3d (`ghcr.io/rammp-org/rammp-perception/odom3d`) republishes the scene
 segmenter's objects with a tracked 3D box each, axis-aligned in `odom`. From the fridge's box this
 node computes the fridge's front plane: level, its normal along `front_normal` (by default the
-robot's forward axis: the fridge faces the robot), at the box's near extent. It publishes it as TF
+robot's forward axis: the fridge faces the robot), at the box's near extent. With more
+than one fridge track, a visible one is used before an occluded one, then the highest score; the
+track's id (`fridge_<n>`) plays no part, and a switch is logged with every candidate. It publishes it as TF
 `fridge_front_frame` (parent `arm.frame`; z into the fridge, y down, x to the right as seen from
 the robot) while the estimate is at most `front_max_age_s` old. An open door the segmenter counts
 as fridge moves the plane toward the robot: the safe side.
@@ -182,6 +184,13 @@ Scene homing, first (scene_homing). scene_source: "front" (the fridge front: ee_
 | `scene_homing` | `true` |
 | `scene_source` | `"auto"` |
 | `scene_front_standoff_m` | `0.1` |
+
+When cuRobo can't plan that goal (e.g. IK_FAIL: in the seat / person boxes, or out of reach), these are planned, nothing moving, in order -- every height offset (m, + = up) with every standoff (m) -- and the first that plans is used.
+
+| Name | Default |
+| ---- | ------- |
+| `scene_front_height_offsets_m` | `[0.0, 0.1, 0.2, -0.1]` |
+| `scene_front_standoffs_m` | `[0.1, 0.2, 0.3]` |
 | `scene_box_point` | `[0.75, 0.5]` |
 
 Box_depth: the scene camera's scene_class box (scene_detections_topic) and depth (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the box's right border), its depth the scene_depth_percentile of the fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples; with odom3d there are no masks: the whole window), the median of scene_frames detections within scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when it finds nothing or cannot plan.

@@ -102,6 +102,8 @@ params:
   scene_homing: true
   scene_source: "auto"
   scene_front_standoff_m: 0.1
+  scene_front_height_offsets_m: [0.0, 0.1, 0.2, -0.1]
+  scene_front_standoffs_m: [0.1, 0.2, 0.3]
   scene_box_point: [0.75, 0.5]
   scene_detections_topic: "/perception/object_detections"
   scene_depth_topic: "/scene_camera/depth/image_rect_raw"

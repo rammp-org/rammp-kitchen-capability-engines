@@ -233,6 +233,8 @@ class PeerSession:
         self.scene_approach = c["scene_approach"]
         self.scene_source = c["scene_source"]
         self.scene_front_standoff = float(c["scene_front_standoff_m"])
+        self.scene_front_standoffs = [float(v) for v in c["scene_front_standoffs_m"]]
+        self.scene_front_heights = [float(v) for v in c["scene_front_height_offsets_m"]]
         self.scene_box_point = [float(v) for v in c["scene_box_point"]]
         self._scene_forward_B = geo.axis_vector(c["scene_forward_axis"])
         self.unwind_limits = bool(c["unwind_limits"])
@@ -452,21 +454,9 @@ class PeerSession:
         past the margin: one slow min-jerk joint trajectory, executed directly by the driver (no
         cuRobo: it would refuse the same start), only those joints moving. (True, joints the next
         plan starts from -- None: the measured ones --, '') or (False, None, why)."""
-        hits = LIMIT_MARGIN.findall(why)
-        if not hits:
-            return False, None, "could not read the joint and its limits from the planner's message"
-        q0 = np.asarray(self._arm.raw_joints(), dtype=float)
-        q1 = q0.copy()
-        for idx, lo, hi, margin in hits:
-            j, m = int(idx) - 1, float(margin) + self.unwind_extra_rad
-            q1[j] = min(max(q0[j], float(lo) + m), float(hi) - m)
-        delta = q1 - q0
-        big = float(np.max(np.abs(delta)))
-        moves = describe_joint_move(delta)
-        if big > self.unwind_max_rad:
-            return False, None, f"it needs {moves}, more than unwind_max_rad {self.unwind_max_rad}"
-        if big < 1e-6:
-            return False, None, "the joints are already outside the margin"
+        q0, q1, moves, why_u = self._unwound_joints(why)
+        if q1 is None:
+            return False, None, why_u
         if not self.execute:
             self._log.warning(f"dry run: would first turn {moves} away from the limit")
             return True, q1, ""
@@ -477,6 +467,49 @@ class PeerSession:
         if not ok:
             return False, None, why_m
         return True, None, ""
+
+    def _unwound_joints(self, why: str):
+        """(measured joints, the unwound joints, what moves, '') for the joints the planner said
+        are inside their limit margin, or (q0, None, '', why not)."""
+        q0 = np.asarray(self._arm.raw_joints(), dtype=float)
+        hits = LIMIT_MARGIN.findall(why)
+        if not hits:
+            return q0, None, "", "could not read the joint and its limits from the planner's reply"
+        q1 = q0.copy()
+        for idx, lo, hi, margin in hits:
+            j, m = int(idx) - 1, float(margin) + self.unwind_extra_rad
+            q1[j] = min(max(q0[j], float(lo) + m), float(hi) - m)
+        delta = q1 - q0
+        big = float(np.max(np.abs(delta)))
+        moves = describe_joint_move(delta)
+        if big > self.unwind_max_rad:
+            return q0, None, moves, (
+                f"it needs {moves}, more than unwind_max_rad {self.unwind_max_rad}"
+            )
+        if big < 1e-6:
+            return q0, None, "", "the joints are already outside the margin"
+        return q0, q1, moves, ""
+
+    def _first_reachable(self, goals):
+        """The index of the first of `goals` = [(position, rotation)] cuRobo can plan to from the
+        current joints (from the unwound ones when the start is inside a limit margin and
+        unwind_limits), and the reasons the earlier ones failed. Nothing moves. (index or None,
+        [reasons])."""
+        q_start, reasons = np.asarray(self._arm.raw_joints(), dtype=float), []
+        for i, (pos, R) in enumerate(goals):
+            self._ctx.checkpoint()
+            plan = self._arm.plan_to_pose(pos, geo.matrix_to_quat(R), q_start)
+            msg = str(plan.message)
+            if not plan.success and self.unwind_limits and "START_IN_LIMIT_MARGIN" in msg:
+                _, q1, _, _ = self._unwound_joints(msg)
+                if q1 is not None:  # every candidate would fail the same way from here
+                    q_start = q1
+                    plan = self._arm.plan_to_pose(pos, geo.matrix_to_quat(R), q_start)
+                    msg = str(plan.message)
+            if plan.success:
+                return i, reasons
+            reasons.append(msg.strip() or "no plan")
+        return None, reasons
 
     def _try_move(self, phase: str, goal, label: str, q_start):
         """One go_to_ee_pose (dry run: plan_to_pose from `q_start`, else the measured joints)."""
@@ -550,17 +583,32 @@ class PeerSession:
             self._log.warning(f"scene homing skipped: {why}")
         return ok
 
+    def _front_candidates(self):
+        """(height offset, standoff) pairs, in the order tried: scene_front_standoff_m at the
+        scene_box_point height first, then every scene_front_height_offsets_m (m, + = up) with
+        every scene_front_standoffs_m."""
+        out = [(0.0, self.scene_front_standoff)]
+        for dh in self.scene_front_heights:
+            for st in self.scene_front_standoffs:
+                if (dh, st) not in out:
+                    out.append((dh, st))
+        return out
+
     def _front_home(self, front, age_s: float, instance_id: str) -> bool:
         """Scene homing on odom3d's fridge front: ee_link scene_front_standoff_m in front of the
         front plane, at scene_box_point (across from the left, down from the top, as seen from
-        the robot) on its face, facing into it."""
+        the robot) on its face, facing into it. If cuRobo can't plan there, the other
+        (height, standoff) candidates are planned, nothing moving, and the first that plans is
+        the goal."""
         fx, fy = self.scene_box_point
         R, o = front["R"], front["origin"]
         p = o + (fx - 0.5) * front["width"] * R[:, 0] + (fy - 0.5) * front["height"] * R[:, 1]
-        goal = self._goal_from(
-            geo.make_transform(R, p), standoff=self.scene_front_standoff, offset=(0.0, 0.0)
-        )
-        self._goal_pub.publish(self._pose_msg(*goal))
+        up = -R[:, 1]
+        cands = self._front_candidates()
+        goals = [
+            self._goal_from(geo.make_transform(R, p + dh * up), standoff=st, offset=(0.0, 0.0))
+            for dh, st in cands
+        ]
         n = front["normal"]
         self._log.info(
             f"scene homing on the fridge front ({instance_id}, {age_s:.1f} s old): front point "
@@ -568,6 +616,26 @@ class PeerSession:
             f"{front['width']:.2f} x {front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, "
             f"{n[2]:+.2f}); {self.ee_link} {self.scene_front_standoff:.2f} m in front of it"
         )
+        self._ctx.progress("scene_homing", 5.0, f"planning up to {len(goals)} goals in front")
+        k, reasons = self._first_reachable(goals)
+        if k is None:
+            self._goal_pub.publish(self._pose_msg(*goals[0]))
+            self._log.warning(
+                f"scene homing skipped: cuRobo could plan none of {len(goals)} goals in front of "
+                f"the fridge (heights {sorted({c[0] for c in cands})} m, standoffs "
+                f"{sorted({c[1] for c in cands})} m). First: {reasons[0]}"
+            )
+            return False
+        dh, st = cands[k]
+        if k > 0:
+            m = re.search(r"ended ([^:]+)", reasons[0]) if reasons else None
+            first = m.group(1).strip() if m else (reasons[0][:80] if reasons else "")
+            self._log.warning(
+                f"scene homing: the first {k} goal(s) could not be planned ({first}); using "
+                f"{dh:+.2f} m height, {st:.2f} m standoff"
+            )
+        goal = goals[k]
+        self._goal_pub.publish(self._pose_msg(*goal))
         ok, why = self._move_to("scene_homing", goal, "in front of the fridge (its front)")
         if not ok:
             self._log.warning(f"scene homing skipped: {why}")

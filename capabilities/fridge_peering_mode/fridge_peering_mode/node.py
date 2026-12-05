@@ -117,6 +117,11 @@ PARAMS = {
     "scene_homing": True,
     "scene_source": "auto",
     "scene_front_standoff_m": 0.10,
+    # when cuRobo can't plan that goal (e.g. IK_FAIL: in the seat / person boxes, or out of
+    # reach), these are planned, nothing moving, in order -- every height offset (m, + = up) with
+    # every standoff (m) -- and the first that plans is used
+    "scene_front_height_offsets_m": [0.0, 0.1, 0.2, -0.1],
+    "scene_front_standoffs_m": [0.1, 0.2, 0.3],
     "scene_box_point": [0.75, 0.5],
     # box_depth: the scene camera's scene_class box (scene_detections_topic) and depth
     # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the

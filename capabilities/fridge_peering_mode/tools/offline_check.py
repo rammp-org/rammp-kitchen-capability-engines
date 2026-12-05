@@ -158,11 +158,20 @@ class Arm:
         assert list(names) == [f"arm_joint_{i}" for i in range(1, 8)]
         self.trajs.append(points); self.q = np.array(points[-1][1])
         return stubs._Obj(error_code=0, error_string="")
+    unreachable = None   # pos -> True where cuRobo finds no collision-free IK (seat / person boxes)
+    IK_FAIL = ("  RammpArm: {} ended PLANNING_FAILED MotionGenStatus.IK_FAIL: no collision-free joint "
+               "solution AT the goal")
+    def _goal_msg(self, pos, q):
+        msg = self._margin_msg(q)
+        if not msg and self.unreachable is not None and self.unreachable(np.asarray(pos)):
+            msg = self.IK_FAIL
+        return msg
     def plan_to_pose(self, pos, quat, start):
-        self.plans.append(np.array(start)); msg = self._margin_msg(start).format("plan")
+        self.plans.append(np.array(start)); self.plan_goals = getattr(self, "plan_goals", []) + [np.array(pos)]
+        msg = self._goal_msg(pos, start).format("plan")
         return stubs._Obj(success=not msg, message=msg, planning_time=0.1)
     def go_to_ee_pose(self, pos, quat, label, scale):
-        msg = self._margin_msg(self.q)
+        msg = self._goal_msg(pos, self.q)
         if msg:
             self.last_error = msg.format(label); return False
         self.gotos.append((np.array(pos), scale))
@@ -560,7 +569,7 @@ class FakeNode:
     def get_clock(self): return Clock()
     def create_subscription(self, t, topic, cb, qos, callback_group=None): self.subs[topic] = cb
     def create_timer(self, period, cb, callback_group=None): self.timers.append(cb)
-def odom3d_msg(c_S, R_S_box, size, score=0.8, cls="fridge"):
+def odom3d_msg(c_S, R_S_box, size, score=0.8, cls="fridge", iid="fridge_1", state=0, extra=()):
     o = stubs._Obj
     tf_tree = TF()
     t = tf_tree.lookup_transform("arm_mount", "scene_camera_color_optical_frame", None).transform
@@ -568,12 +577,13 @@ def odom3d_msg(c_S, R_S_box, size, score=0.8, cls="fridge"):
                                  (t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w))
     T_CB = geo.invert_transform(T_SC) @ geo.make_transform(R_S_box, c_S)
     q = geo.matrix_to_quat(T_CB[:3, :3]); p = T_CB[:3, 3]
-    obj = o(instance_id=f"{cls}_1", perception_class=cls, score=score, state=0, has_pose=True,
+    obj = o(instance_id=iid, perception_class=cls, score=score, state=state, has_pose=True,
             pose=o(position=o(x=p[0], y=p[1], z=p[2]), orientation=o(x=q[0], y=q[1], z=q[2], w=q[3])),
             size=o(x=size[0], y=size[1], z=size[2]), mask_id=0)
     table = o(instance_id="table_2", perception_class="table", score=0.9, state=0, has_pose=True,
               pose=obj.pose, size=obj.size, mask_id=0)
-    return o(header=o(frame_id="scene_camera_color_optical_frame", stamp=None), objects=[table, obj])
+    return o(header=o(frame_id="scene_camera_color_optical_frame", stamp=None),
+             objects=[table, obj, *extra])
 BUFFER_TF["tf"] = TF()
 node = FakeNode()
 tracker = ff.FrontTracker(node, dict(PARAMS))
@@ -611,6 +621,7 @@ class FixedFront:
     frame = "fridge_front_frame"
     def __init__(self, front): self.front = front
     def latest(self, max_age_s=None): return (self.front, 0.3, "fridge_1")
+    def wait(self, ctx, wait_s): return self.latest()
 eng, ctx, s = shelf_take()
 eng.front = FixedFront(ff.front_from_box(np.array([1.4, 0.0, 0.5]), np.eye(3), np.array([0.5, 0.6, 1.2]),
                                          np.array([1.0, 0, 0]), UP))   # front plane x 1.15 -> corridor x 1.10
@@ -633,6 +644,56 @@ s2 = make(deadzone=0.2)[2]
 assert s2._read_stick(XYTwist(x=0.1, y=0.1)) == (0.0, 0.0, 0.0)
 print("26 XYTwist: right -> u -1 (camera right), forward -> v +1 (up), |0.5| -> 0.25 (expo 2), "
       "diagonal keeps direction, twist/buttons ignored, NaN -> neutral, radial deadzone: ok")
+
+# 27. two fridge tracks: an occluded stale one (higher score) and a visible one -> the visible one;
+#     the switch is logged with every candidate
+node = FakeNode(); tracker = ff.FrontTracker(node, dict(PARAMS)); cb = node.subs["/perception/object_detections"]
+cb(odom3d_msg(C_S, R_BOX, SIZE, score=0.9, iid="fridge_8"))                  # first: only fridge_8
+stale = odom3d_msg(np.array([0.9, 0.2, 0.3]), np.eye(3), np.array([0.2, 0.2, 0.7]), score=0.95,
+                   iid="fridge_8", state=1).objects[1]
+cb(odom3d_msg(C_S, R_BOX, SIZE, score=0.6, iid="fridge_3", extra=(stale,)))
+front, age, iid = tracker.latest()
+sw = [m for l, m in node._log.lines if "now from" in m]
+print(f"27 two tracks -> {iid}; {sw[0][:140]}...")
+assert iid == "fridge_3" and np.allclose(front["origin"], [1.5 - half, -0.3, 0.6]) and "fridge_8 (occluded" in sw[0]
+only_occluded = odom3d_msg(C_S, R_BOX, SIZE, score=0.7, iid="fridge_3", state=1)
+cb(only_occluded); assert tracker.latest()[2] == "fridge_3"   # occluded is fine when it is the only one
+print("   an occluded track is still used when it is the only fridge (the arm in front of it)")
+
+# 28. the first scene-homing goal can't be planned (IK_FAIL below 0.30 m, like the seat/person
+#     boxes): the candidates are planned, nothing moving, and the first that plans is the goal
+eng, ctx, s = make(scene_homing=True)
+eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+                                         np.array([1.0, 0, 0]), UP))    # front plane x 0.6, centre z 0.26
+eng.arm.unreachable = lambda p: p[2] < 0.30
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 2.0); th.join(3)
+g = eng.arm.gotos[0][0]
+w = [m for l, m in eng._log.lines if "could not be planned" in m]
+print(f"28 IK_FAIL at the first goal: went to {np.round(g, 3)} after {len(eng.arm.plan_goals)} plans; {w[0][:110]}")
+assert len(eng.arm.gotos) == 1 and abs(g[2] - 0.36) < 1e-6 and abs(g[0] - 0.5) < 1e-6   # +0.1 m, 0.10 m standoff
+
+# 29. none can be planned: skipped with the reason, nothing moves, then as before (search)
+eng, ctx, s = make(scene_homing=True)
+eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+                                         np.array([1.0, 0, 0]), UP))
+eng.arm.unreachable = lambda p: True
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 2.5); th.join(3)
+w = [m for l, m in eng._log.lines if "could plan none" in m]
+print(f"29 none reachable: {len(eng.arm.plan_goals)} plans, 0 moves; {w[0][:120]}...")
+assert not eng.arm.gotos and len(eng.arm.plan_goals) == len(s._front_candidates()) and "IK_FAIL" in w[0]
+
+# 30. start inside the J4 margin AND the first goal unreachable: planned from the unwound joints,
+#     then J4 is unwound for real and the reachable goal is used
+eng, ctx, s = make(scene_homing=True)
+eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+                                         np.array([1.0, 0, 0]), UP))
+eng.arm.unreachable = lambda p: p[2] < 0.30; eng.arm.q[3] = 2.539
+th, box = run_bg(s, teleop=False, max_teleop_s=None)
+pump(eng, 4.0); th.join(3)
+print(f"30 J4 margin + IK_FAIL: J4 unwound to {eng.arm.q[3]:.3f}, went to {np.round(eng.arm.gotos[0][0], 3)}")
+assert abs(eng.arm.q[3] - 2.42) < 1e-9 and abs(eng.arm.gotos[0][0][2] - 0.36) < 1e-6
 
 # --- 6. search frame looking down 45 deg: standoff axis is level
 R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])

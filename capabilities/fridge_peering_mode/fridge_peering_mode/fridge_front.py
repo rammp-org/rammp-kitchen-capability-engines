@@ -87,15 +87,27 @@ def front_from_box(c_S, R_S_box, size, n, up, offset=0.0) -> dict:
     )
 
 
-def select(msg, cls: str, min_score: float):
-    """The highest-scoring `cls` object with a 3D box, or None."""
-    objs = [
+STATE_VISIBLE = 0  # rammp_perception_interfaces/DetectedObject.STATE_VISIBLE
+
+
+def candidates(msg, cls: str, min_score: float):
+    """Every `cls` object with a 3D box and score >= min_score."""
+    return [
         o
         for o in msg.objects
         if o.perception_class == cls and o.has_pose and o.score >= min_score
         and min(o.size.x, o.size.y, o.size.z) > 0.0
     ]
-    return max(objs, key=lambda o: o.score) if objs else None
+
+
+def select(msg, cls: str, min_score: float):
+    """The `cls` object with a 3D box to use, or None: a visible one before an occluded one
+    (odom3d keeps publishing a track that is in view but blocked, with its old box), then the
+    highest score. The track's id (`fridge_<n>`) plays no part."""
+    objs = candidates(msg, cls, min_score)
+    if not objs:
+        return None
+    return max(objs, key=lambda o: (o.state == STATE_VISIBLE, o.score))
 
 
 class FrontTracker:
@@ -120,6 +132,7 @@ class FrontTracker:
         self._fwd_B = geo.axis_vector(cfg["scene_forward_axis"])
         self._lock = threading.Lock()
         self._latest = None  # (front dict, monotonic time, instance_id)
+        self._chosen_id = None  # the track the last estimate came from
         self._warned = set()
         self._buffer = Buffer()
         self._listener = TransformListener(self._buffer, node, spin_thread=False)
@@ -153,6 +166,17 @@ class FrontTracker:
         obj = select(msg, self.cls, self.min_score)
         if obj is None:
             return
+        switched = obj.instance_id != self._chosen_id
+        if switched and self._chosen_id is not None:
+            others = ", ".join(
+                f"{o.instance_id} ({'visible' if o.state == STATE_VISIBLE else 'occluded'}, "
+                f"{o.score:.2f}, {o.size.x:.2f} x {o.size.y:.2f} x {o.size.z:.2f} m)"
+                for o in candidates(msg, self.cls, self.min_score)
+            )
+            self._log.info(
+                f"fridge front: now from {obj.instance_id} (was {self._chosen_id}); "
+                f"candidates: {others}"
+            )
         S = rammp_arm.FRAME
         try:
             T_SC = self._lookup(S, msg.header.frame_id)
@@ -175,9 +199,9 @@ class FrontTracker:
             self._warn_once("behind", "fridge front: the fridge is not ahead of the arm; ignored")
             return
         with self._lock:
-            first = self._latest is None
             self._latest = (front, time.monotonic(), obj.instance_id)
-        if first:
+        self._chosen_id = obj.instance_id
+        if switched:
             o = front["origin"]
             self._log.info(
                 f"fridge front ({obj.instance_id}): ({o[0]:.3f}, {o[1]:.3f}, {o[2]:.3f}) in {S}, "
