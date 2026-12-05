@@ -65,7 +65,7 @@ from rammp_base_interfaces.msg import TwistSetpoint as BaseTwistSetpoint
 from rammp_common_interfaces.msg import ControlStatus, EStop
 from rammp_common_interfaces.srv import AcquireControl, ReleaseControl, RevokeControl
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
@@ -124,6 +124,7 @@ SERVICES = {
     "release_control": (ReleaseControl, "/release_control"),
     "revoke_control": (RevokeControl, "/revoke_control"),
     "set_world": (SetWorld, "/rammp_curobo/set_world"),
+    "update_scene": (UpdateScene, "/rammp_curobo/update_scene"),
 }
 SUBSCRIBED = {
     "/setpoint/joint_position": JointSetpoint,
@@ -554,6 +555,10 @@ class FakeDriver(Node):
         return response
 
     def _srv_set_world(self, request, response):
+        response.success = True
+        return response
+
+    def _srv_update_scene(self, request, response):
         response.success = True
         return response
 
