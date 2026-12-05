@@ -50,7 +50,7 @@ from rammp_arm_interfaces.msg import StreamStatus as StreamStatusMsg
 from rammp_arm_interfaces.srv import CloseStream, ListControllers, OpenStream, SetGains
 from rammp_common_interfaces.msg import ControlStatus as ControlStatusMsg
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rclpy.qos import (
     DurabilityPolicy,
     HistoryPolicy,
@@ -85,6 +85,7 @@ from capability_engine.arm_messages import (  # re-exports: the arm's dataclasse
     PoseTarget,  # noqa: F401
     StreamStatus,
     TrajectoryResult,
+    _collision_box,
     _control_status,
     _diagnostics,
     _duration,
@@ -184,6 +185,7 @@ SERVICES = {
     "list_controllers": (ListControllers, "/list_controllers"),
     "set_gains": (SetGains, "/set_gains"),
     "set_world": (SetWorld, "/rammp_curobo/set_world"),
+    "update_scene": (UpdateScene, "/rammp_curobo/update_scene"),
 }
 # Every call that reads them or commands the arm waits for these first (RammpArm's constructor
 # did).
@@ -1424,6 +1426,20 @@ class ArmInterface:
             cancellable=not even_if_cancelled,
             deadline=deadline,
         )
+        return res.success, res.message
+
+    def set_obstacles(self, boxes, *, deadline=None) -> tuple[bool, str]:
+        """Make `boxes` the boxes added to cuRobo's collision world, in arm_mount: each a dict as a
+        world YAML's obstacle, name, position (m), rpy_deg (default upright) and dims (full extents,
+        m, no margin: the planner pads them). They replace every box added before (an empty list
+        clears them); the robot's own world stays. The orchestrator resets the world when the
+        action ends. Wait for the answer before planning. (success, message); a refusal leaves the
+        world as it was."""
+        if self._mock:
+            return self._mock_sent("set_obstacles"), MOCK_NOT_SENT
+        req = UpdateScene.Request(frame_id="arm_mount", replace=True)
+        req.boxes = [_collision_box(b) for b in boxes]
+        res = self._call("update_scene", req, deadline=deadline)
         return res.success, res.message
 
     def _plan_goal(self, name, g, *, deadline=None):

@@ -31,9 +31,9 @@ RUN pip freeze | grep -iE '^numpy==' > /tmp/keep.txt \
     && rm /tmp/keep.txt
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from a pinned RAMMP-CuRobo commit (v2.0.1: self.arm.blend needs its Blend
-# action) alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/10ad896883158247039a8bd850bcabcab016a50d.tar.gz /tmp/curobo.tar.gz
+# build it from a pinned RAMMP-CuRobo commit (v2.1.0: self.arm.set_obstacles needs its
+# UpdateScene) alongside the packages below.
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/c98879b9410d5b64895cc454a88d561a30e28eb5.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 # Dependencies first, from the package.xml files only, so a code-only change reuses this layer and
