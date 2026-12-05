@@ -1093,6 +1093,7 @@ class Capability(CapabilityEngine):
             self.cfg["scene_depth_topic"],
             rammp_arm.FRAME,
             "",
+            checkpoint=ctx.checkpoint,
         )
         dc.set_output(self.get_logger().info)
         try:
