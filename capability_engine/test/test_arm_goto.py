@@ -5,12 +5,21 @@ import numpy as np
 import pytest
 from fake_driver import FakeCtx
 from rammp_arm import SENDER_ID, TOOL_Z
-from rammp_arm_interfaces.action import GoToEEPose
+from rammp_arm_interfaces.action import GoToEEPose, GoToPreset
 from rammp_arm_interfaces.msg import ImpedanceGains
 from rclpy.action.client import ClientGoalHandle
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.node import Node
 
 from capability_engine import arm as arm_module
-from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, LATEST_WINS, GoalFeedback
+from capability_engine.arm import (
+    HOLD_LEVEL,
+    HOLD_NONE,
+    IMPEDANCE,
+    LATEST_WINS,
+    ArmInterface,
+    GoalFeedback,
+)
 from capability_engine.driver_state import ArmError, DriverState, NotInAction
 from capability_engine.engine import Cancelled
 
@@ -113,6 +122,8 @@ def test_goal_constants_match_the_driver():
         goal.HOLD_LEVEL,
         goal.HOLD_FIXED,
     )
+    preset = GoToPreset.Goal  # interfaces v2.3.0: HOLD_NONE and HOLD_LEVEL only
+    assert (arm_module.HOLD_NONE, arm_module.HOLD_LEVEL) == (preset.HOLD_NONE, preset.HOLD_LEVEL)
     assert (arm_module.POSITION, arm_module.IMPEDANCE) == (
         goal.CONTROL_MODE_POSITION,
         goal.CONTROL_MODE_IMPEDANCE,
@@ -158,6 +169,30 @@ def test_go_to_preset_home(arm_env):
     g = fake.goals["go_to_preset"][-1]
     assert g.preset_name == "home"
     assert g.speed_scale == pytest.approx(0.3)
+    assert g.orientation_hold == HOLD_NONE
+
+
+def test_go_to_preset_forwards_orientation_hold(arm_env):
+    arm, _, fake = arm_env
+    arm.begin_action(FakeCtx(), None)
+    assert arm.go_to_preset("home", orientation_hold=HOLD_LEVEL) is True
+    g = fake.goals["go_to_preset"][-1]
+    assert (g.preset_name, g.orientation_hold) == ("home", HOLD_LEVEL)
+
+
+def test_mock_go_to_preset_ignores_orientation_hold(ros):
+    node = Node("arm_mock_go_to_preset")
+    arm = ArmInterface(node, ReentrantCallbackGroup(), mock=True)
+    try:
+        arm.begin_action(FakeCtx(), None)
+        before = arm.raw_joints()
+        assert arm.go_to_preset("home", orientation_hold=HOLD_LEVEL) is True
+        np.testing.assert_allclose(
+            arm.raw_joints(), before
+        )  # the presets are the driver's: the joints stay
+    finally:
+        arm.end_action()
+        node.destroy_node()
 
 
 def test_gripper_streams_until_settled(arm_env):

@@ -894,17 +894,31 @@ class ArmInterface:
 
     @_rammp
     def go_to_preset(
-        self, name: str, speed_scale=None, *, control_mode=POSITION, gains=None, feedback=None
+        self,
+        name: str,
+        speed_scale=None,
+        *,
+        orientation_hold=HOLD_NONE,
+        control_mode=POSITION,
+        gains=None,
+        feedback=None,
     ):
         """The driver's named preset pose (its registry), planned by cuRobo and executed by the
         driver, like go_to_joint_config. Blocking; True if the driver succeeded. Keyword
-        arguments as in go_to_ee_pose."""
+        arguments as in go_to_ee_pose. `orientation_hold`: HOLD_NONE (the preset's joints) or
+        HOLD_LEVEL (carrying something upright: the tool keeps the tilt it has at the start, so
+        it keeps a container level only if it is level when the move starts; the arm ends at
+        the preset's tool position and shape, joints 1-4 within the planner's
+        max_preset_shape_deg, the wrist rolled, so the joints are near the preset's, not equal;
+        it can be refused at planning, PLANNING_FAILED). The driver refuses HOLD_FIXED here.
+        In mock mode it is ignored."""
         label = f"go_to_preset {name}"
         if self._mock:  # the presets are the driver's, unknown here: the joints stay
             self._checkpoint()
             return self._mock_sent(label)
         g = GoToPreset.Goal()
         g.preset_name = name
+        g.orientation_hold = orientation_hold
         g.speed_scale = _speed_scale(speed_scale)
         self._go_to("go_to_preset", g, label, control_mode, gains, feedback)
         return True

@@ -10,6 +10,7 @@ Grabs the food container (the tupperware) with a side pinch of its flat brim,
 and holds it a little above where it stood. `grab`:
 
 1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
+   The gripper is empty here, so the move does not hold the tool level (`HOLD_NONE`).
 1. **Locate:** the scene segmenter's `food container` mask
    (`/perception/object_detections_raw`) and the scene camera's depth give a coarse
    position in `arm.frame`.
