@@ -214,7 +214,7 @@ SLIDE_OK_M = 0.015
 # arm when there's a bad reading or it thinks it hit or is going to hit
 # something"): one stroke down, in the driver's joint impedance, to where
 # its springs push COMPLIANT_PRESS_N straight down through the button's
-# bottom (its end bent past the bottom: BEND_MAX_M), held push_hold_s, and
+# bottom (its end bent past the bottom: BEND_MAX_M), held COMPLIANT_HOLD_S, and
 # back up. No close-up look, no stop at contact, no check: the arm yields.
 # 15:19's touch tripped at 3.4 Nm on joint 4, ~13.5 N at the pads, and the
 # button went.
@@ -253,6 +253,14 @@ COMPLIANT_OVERSHOOT_M = (0.015, 0.06)
 # the springs held pushing at least this much down at the pads (compliant_hold):
 # something pushed back
 COMPLIANT_FELT_N = 5.0
+# How long the compliant press holds the pads where its stroke stopped, the hold's reading included (compliant_hold):
+# its last HOLD_READ_S are read, whatever settles before that. The container's push_hold_s (0.3 s for the pink
+# canister: 0.15 s settle, 0.15 s read) until 2026-12-04, a hold for the guarded push, which keeps it. Owner
+# 2026-12-04: implement all speed-ups — a 0.15 s press hold. The touch has pressed by then: its stroke stopped where
+# the button carried 12 N (STROKE_STOP_MARGIN_N), and what the hold reads is the record's (2026-12-03 20:48: the
+# box opened; run 4 of 12-04 held 0.3 s, read ~10 N, and the box opened). Not flown
+COMPLIANT_HOLD_S = 0.15
+HOLD_READ_S = 0.15  # the hold's reading: ~7 /joint_states messages at 49 Hz (client.settled_efforts)
 # The stroke's end BENT (stroke_bend). The driver's spring is a joint spring,
 # tau = g + Kq (q_ref - q) - D (qd - qd_ref), with no Cartesian term
 # (kinova-gen3-driver joint_impedance_mode.cpp, whose header says the tip
@@ -329,6 +337,12 @@ def by_force():
 FREE_AIR_BEFORE_S = 0.1
 FREE_AIR_ABOVE_M = 0.005
 FREE_AIR_SPAN_M = 0.04
+# ... ranked through the pads' Jacobian worked out again each time they went this far (as StrokeForce reads the
+# stroke: STROKE_J_EVERY_M's 5 mm), the median sample's own worked out once more for its pull. Every sample's
+# own, to 2026-12-04, cost the hold ~1.6 ms each with the pads on the button: run 4 of 12-04 (its way in flown at
+# 0.25x) read 333 of them, 0.70 s replayed offline on gen_1_5's URDF; ~80, 0.13 s, at full speed. Owner
+# 2026-12-04: implement all speed-ups — nothing slower than it needs between the touch and the grip
+FREE_AIR_J_EVERY_M = 0.005
 # ... and never taken as more than this (2026-12-03, PR #87 review): the most a free-air pull has measured. Its
 # medians on the strokes read so far (the note above) were 3.4-5.1 N on flatbot's presses of 11-12..17 (one 1.5),
 # 3.4 at 11-30 17:55, 0.2 on the 1.5 at 11-20; for a moment a swing went to 8.6-10.2 N. Every newton read over
@@ -1458,7 +1472,7 @@ def press_text(stroke, cfg):
         return (
             "PRESS (compliant)%s: straight down, watched, until the pads meet the button and it carries ~%.0f N, "
             "or at most ~%.0f N's depth past where they meet it (%.0f mm at most, %.0f N/m at the pads), held "
-            "there %.1f s, then back up — nothing pushes after the touch. A contact well off the cameras' top "
+            "there %.2f s, then back up — nothing pushes after the touch. A contact well off the cameras' top "
             "refuses it"
             % (
                 leaning,
@@ -1466,7 +1480,7 @@ def press_text(stroke, cfg):
                 COMPLIANT_PRESS_MAX_N - BACKSTOP_MARGIN_N,
                 1000 * (stroke.pad0[2] - stroke.end_z),
                 stroke.k,
-                cfg.push_hold_s,
+                COMPLIANT_HOLD_S,
             )
         )
     if stroke.bent:
@@ -1494,8 +1508,8 @@ def press_text(stroke, cfg):
             )
         )
     return (
-        "PRESS (compliant)%s: %s; held %.1f s, then back up. Watched all the way down: it ends past where the "
-        "pads meet the button, and a contact well off the cameras' top refuses it" % (leaning, how, cfg.push_hold_s)
+        "PRESS (compliant)%s: %s; held %.2f s, then back up. Watched all the way down: it ends past where the "
+        "pads meet the button, and a contact well off the cameras' top refuses it" % (leaning, how, COMPLIANT_HOLD_S)
     )
 
 
@@ -1658,7 +1672,9 @@ def free_air(chain, contact, client):
     what it read); the driver's own estimate
     of the force on the tool over the same samples' span (client.ee_force), its z. None where the watch
     met nothing, kept no such sample, or the springs held nothing up there: the hold then reads the
-    springs' pull whole, as to 2026-11-30."""
+    springs' pull whole, as to 2026-11-30. The samples are ranked by their pulls through the pads'
+    Jacobian worked out again only each time the pads went FREE_AIR_J_EVERY_M, and the median one's
+    pull is worked out at its own."""
     from box_opening.runtime.branches import on_branch
 
     info = getattr(contact, "_sent", None)
@@ -1669,18 +1685,22 @@ def free_air(chain, contact, client):
     ):
         return None
     t_c, z_c = float(contact.contact[0]), float(contact.contact[1])
-    kept = []
+    kept, J, J_z = [], None, None
     for s in list(info.get("feedback_q") or ()):
         if float(s[0]) > t_c - FREE_AIR_BEFORE_S:
             continue
         ref = np.asarray(contact.traj.at(float(s[1])), float)
         q = np.asarray(on_branch(s[2], ref), float)
-        if not FREE_AIR_ABOVE_M <= _pads(chain, q)[2] - z_c <= FREE_AIR_ABOVE_M + FREE_AIR_SPAN_M:
+        z = float(_pads(chain, q)[2])
+        if not FREE_AIR_ABOVE_M <= z - z_c <= FREE_AIR_ABOVE_M + FREE_AIR_SPAN_M:
             continue
-        kept.append((float(s[0]), ref - q, springs_pull(fingertip_jacobian(chain, q), q, ref)))
+        if J is None or abs(z - J_z) > FREE_AIR_J_EVERY_M:
+            J, J_z = fingertip_jacobian(chain, q), z
+        kept.append((float(s[0]), ref - q, springs_pull(J, q, ref), q, ref))
     if not kept:
         return None
-    _t, d_q, pull = sorted(kept, key=lambda k: float(k[2][2]))[len(kept) // 2]
+    _t, d_q, _ranked, q, ref = sorted(kept, key=lambda k: float(k[2][2]))[len(kept) // 2]
+    pull = springs_pull(fingertip_jacobian(chain, q), q, ref)  # the median sample's, at its own Jacobian
     if pull[2] <= 1e-6:  # (nothing held up, to the arithmetic's last digits)
         return None
     capped = None
@@ -1767,8 +1787,8 @@ class StrokeForce:
 def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     """The compliant press's hold at the end of its stroke (`stroke`,
     compliant_stroke's) on the button whose top is at `top_z`: held
-    push_hold_s where the stroke left the pads and read there; the caller
-    then lifts. The touch (by_force), its stroke stopped where the button
+    COMPLIANT_HOLD_S where the stroke left the pads, its last HOLD_READ_S
+    read; the caller then lifts. The touch (by_force), its stroke stopped where the button
     carried the force ceiling (`contact`'s StrokeForce, watch_press), is
     held at rest at the reference it was stopped at first (client.hold: the
     cancel left the driver's velocity feed-forward on, its damper pushing on
@@ -1867,10 +1887,10 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
     # what the springs hold of the hand in free air, read on the stroke's descent before the pads met the button
     free = free_air(chain, contact, ctx.client) if touched or backstopped else None
     q_end = np.asarray(q_end, float)
-    held = ctx.client.settled_efforts(duration_s=0.15, settle_s=max(0.0, float(cfg.push_hold_s) - 0.15))
-    # the driver's own estimate of the force on the tool over the same last 0.15 s of the hold
+    held = ctx.client.settled_efforts(duration_s=HOLD_READ_S, settle_s=max(0.0, COMPLIANT_HOLD_S - HOLD_READ_S))
+    # the driver's own estimate of the force on the tool over the same last HOLD_READ_S of the hold
     # (/ee_state): beside the springs' pull below, never instead of it
-    driver_force = getattr(ctx.client, "ee_force", lambda **k: None)(span_s=0.15)
+    driver_force = getattr(ctx.client, "ee_force", lambda **k: None)(span_s=HOLD_READ_S)
     qh = held[1] if held is not None else ctx.client.joints()
     seen["held_joints"] = [float(v) for v in qh]
     qh = np.asarray(on_branch(qh, q_end), float)  # the reading is wrapped into (-pi, pi], the stroke's joints are not
@@ -2053,7 +2073,7 @@ def press_compliant(ctx, cfg, runner, contact_tool, seen, turned=None, top_z=Non
     at press_speed to TOUCH_SLOW_M above the button's top `top_z`, then at
     TOUCH_SPEED to its bottom and on to the stroke's end below it, bent so
     the springs push straight down there (stroke_bend) — one execution —
-    held push_hold_s, and back up to where it began. What it pressed with
+    held COMPLIANT_HOLD_S, and back up to where it began. What it pressed with
     is the joint springs' pull from where they held the arm toward the
     stroke's end, seen at the pads (compliant_hold). Its TURN may stop up
     to 15 deg short of straight down (COMPLIANT_TURN_SHORT_DEG): the pads'

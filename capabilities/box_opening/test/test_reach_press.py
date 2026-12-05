@@ -3597,3 +3597,161 @@ def test_without_a_lid_under_the_look_in_its_own_frame_the_aim_is_asked_as_befor
     code, rec, _chain, _home = _flow(ctx, monkeypatch, tmp_path)
     assert code == 0
     assert rec.aims[0] == ("reach-aim", BUTTON[2], BUTTON[:2], {})
+
+
+# ---- the 12-04 speed-ups (owner 2026-12-04: implement all speed-ups) ----------------------------------------------
+
+
+@pytest.mark.parametrize("off_m, at_look", [(0.0, False), (0.009, True)], ids=["the aim agrees", "run 4's 9 mm off"])
+def test_a_way_in_solved_while_the_look_flies_is_flown_where_the_aim_agrees(
+    ctx, monkeypatch, tmp_path, capsys, off_m, at_look
+):
+    """P1: run 4 of 2026-12-04 solved its way in only once the arm stood at the look pose (1.5 s at full speed).
+    The look leg's lookahead solves it while the arm flies there, for the button the reach's proof went by; where
+    the aim puts the button where the proof had it, that way in flies from where the arm stands (an impedance
+    arrival 3 mrad off the look's end: its first waypoint moved there, one execution) and nothing is solved at the
+    look pose. An aim 9 mm off, as run 4's, solves it there, as before. (The fake look flies a fraction of a
+    second: AHEAD_WAY_S is set under it.)"""
+    import json
+
+    from box_opening.tasks import depth_press as dp
+
+    monkeypatch.setattr(reach_press, "AHEAD_WAY_S", 0.0)
+    solved, inside = [], []
+    real_solve, real_ahead = reach_press.solve_way_in, reach_press.look_ahead
+
+    def solve(ctx_, cfg_, button, tilt, q_from):
+        solved.append((bool(inside), [round(float(v), 4) for v in button]))
+        return real_solve(ctx_, cfg_, button, tilt, q_from)
+
+    def ahead(*a, **k):
+        inside.append(True)
+        try:
+            return real_ahead(*a, **k)
+        finally:
+            inside.pop()
+
+    monkeypatch.setattr(reach_press, "solve_way_in", solve)
+    monkeypatch.setattr(reach_press, "look_ahead", ahead)
+    real_execute = ctx.client.execute
+
+    def execute(traj, speed, guard=None, while_running=None, stop_when=None, gains=None):
+        out = real_execute(traj, speed, guard=guard, while_running=while_running, stop_when=stop_when, gains=gains)
+        if len(ctx.client.executed) == 1:  # the look: an impedance arrival 3 mrad short on joint_2
+            ctx.client.live[1] -= 0.003
+        return out
+
+    monkeypatch.setattr(ctx.client, "execute", execute)
+    aimed = (BUTTON[0] + off_m, BUTTON[1], BUTTON[2])
+    code, rec, _c, _h, got = _depth_press_flow(
+        ctx, monkeypatch, tmp_path, _way_down([], lambda tilt, tip: True), first=(aimed, 0.4)
+    )
+    assert code == 0 and got["aimed"] == pytest.approx(aimed)
+    way_in = ["reach:re-aim", "reach:slide-in", "depth:turn", "depth:press"]
+    assert rec.events == ["reach:look", "aim:reach-aim", *way_in, "depth:clear", "home"]
+    assert (way_in, [dp.COMPLIANT_GAINS]) in rec.runs  # one execution, from where the arm stands
+    assert list(rec.legs["reach:re-aim"].traj.points[0].positions) == pytest.approx([0.05, 0.047] + [0.05] * 5)
+    want = [(True, [round(v, 4) for v in BUTTON])] + ([(False, [round(v, 4) for v in aimed])] if at_look else [])
+    assert solved == want  # solved under the look's flight, and at the look pose only for an aim off it
+    rows = [json.loads(line) for line in open(next(tmp_path.glob("run-*.jsonl")))]
+    (way,) = (r for r in rows if r["leg"] == "reach_way_in")
+    (looked,) = (r for r in rows if r["leg"] == "look_ahead")
+    assert way["by"] == ("solved" if at_look else "ahead") and looked["way"] is True and looked["sight"] is None
+    out = capsys.readouterr().out
+    if at_look:
+        assert "is not taken (it was for a button 9 mm from the aimed one (0 mm in height))" in out
+    else:
+        assert "the way in was solved while the arm flew to the look pose (" in out
+
+
+RUN4_CAMERAS_TOP, RUN4_TABLE = 0.2463, 0.1495  # run 4 of 2026-12-04: the scene camera's lid top, its table
+
+
+def test_the_press_goes_by_the_containers_own_top_its_slow_part_and_band_over_it(ctx, monkeypatch):
+    """P3: run 4's cameras put the lid's top at 0.2463 on a table they read at 0.1495, the box 96.8 mm tall against
+    the pink canister's 121, and its pads met the button 38 mm over that top, before the stroke's slow part. The
+    press goes by the container's own top over the measured table, 0.2705: proven there (flatbot's kinematics), its
+    slow part from TOUCH_SLOW_M over it (the real pads, FINGERS_PAST_MODEL_M further out, 15 mm over it), its
+    contact band around it, run 4's contact (the heights point at 0.2848) in both, and the stroke reaching on down to
+    the cameras' bottom before a press finds nothing; held COMPLIANT_HOLD_S there (P4). A model's top more than
+    LOW_TOP_REACH_MAX_M over the cameras' is no measure of this box: the cameras' stands, and the record says why."""
+    from box_opening.constants import FINGERS_PAST_MODEL_M
+    from box_opening.tasks import depth_press as dp
+
+    chain, cfg, home = _on_flatbot(ctx, monkeypatch)
+    x, y, _z = _at((0.62, -20.0))
+    notes = []
+    runner = SimpleNamespace(note=lambda kind, **kw: notes.append((kind, kw)))
+    fix = SimpleNamespace(table_z_scene=RUN4_TABLE)
+    button = reach_press.press_top(ctx, runner, SimpleNamespace(), fix, (x, y, RUN4_CAMERAS_TOP), [RUN4_CAMERAS_TOP])
+    model = RUN4_TABLE + 0.121
+    assert button == pytest.approx((x, y, model)) and ctx.press_low_top_z == pytest.approx(RUN4_CAMERAS_TOP)
+    assert notes == [
+        (
+            "press_top",
+            dict(cameras=[RUN4_CAMERAS_TOP], table=RUN4_TABLE, model=round(model, 4), taken=True, why=None),
+        )
+    ]
+    plan, why = reach_press.plan_reach(ctx, cfg, button, home, depth=True)
+    assert plan is not None, why
+    stroke = plan.stroke
+    assert [name for name, _pts, _speed in stroke.legs] == ["depth:approach", "depth:press"]
+    slow = float(dp._pads(chain, stroke.legs[1][1][0])[2])  # where the slow part begins
+    assert slow == pytest.approx(model + dp.TOUCH_SLOW_M, abs=0.001)
+    assert slow - FINGERS_PAST_MODEL_M == pytest.approx(model + 0.015, abs=0.001)  # the real pads 15 mm over it
+    assert stroke.end_z < RUN4_CAMERAS_TOP - cfg.button_travel_m  # on down past the cameras' bottom
+    contact = dp.watch_press(ctx, [SimpleNamespace()], stroke, model)
+    met = 0.2848  # run 4's contact, the heights point
+    assert model - contact.late_m == pytest.approx(RUN4_CAMERAS_TOP - (0.025 - FINGERS_PAST_MODEL_M), abs=1e-9)
+    assert model - contact.late_m < met < model + contact.early_m and met < contact.slow_z
+    # the hold there (P4): 0.15 s in all, the last HOLD_READ_S read
+    asked = []
+    ctx.client.settled_efforts = lambda **k: asked.append(k) or ([0.0] * 4, list(stroke.q_end))
+    dp.compliant_hold(ctx, cfg, runner, stroke, model, {})
+    assert asked == [dict(duration_s=0.15, settle_s=0.0)] and dp.COMPLIANT_HOLD_S == 0.15
+    # a model's top 160 mm over the cameras': no measure of this box
+    notes.clear()
+    far = SimpleNamespace(table_z_scene=RUN4_CAMERAS_TOP + 0.160 - 0.121)
+    assert reach_press.press_top(ctx, runner, SimpleNamespace(), far, (x, y, RUN4_CAMERAS_TOP), [RUN4_CAMERAS_TOP]) == (
+        x,
+        y,
+        RUN4_CAMERAS_TOP,
+    )
+    assert ctx.press_low_top_z is None and notes[0][1]["taken"] is False
+    assert "160 mm over the cameras' 0.246 — more than 150 mm: no measure of this box" in notes[0][1]["why"]
+
+
+def test_a_sight_judged_not_to_plan_while_the_look_flies_is_not_tried_again_at_the_look_pose(ctx, monkeypatch):
+    """P2: run 4's sight plan failed at the look pose after 1.5 s ("IK did not converge 61 mm down the line"). The
+    look's lookahead judged it for the proof's button, 9 mm from the aimed one: the look pose does not try it again
+    (no plan, no wait for a still arm), says so once, and the way in flies as before (fly_press_way_in does not try
+    it either). Judged for a button further than SIGHT_MAX_OFF_M off, it is planned at the look pose as before, the
+    arm still first, BEFORE the way in, and that sight is what fly_press_way_in flies, once."""
+    planned, flown = [], []
+    monkeypatch.setattr(reach_press, "plan_sight", lambda *a, **k: planned.append(a[3]) or ("SIGHT", None))
+    monkeypatch.setattr(reach_press, "_fly_sight", lambda *a, **k: flown.append(a[4]) or ("sight flown",))
+    monkeypatch.setattr(reach_press, "fly_way_in", lambda *a, **k: flown.append("way in") or ("way in",))
+    grab = SimpleNamespace(k=np.eye(3), color=np.zeros((4, 4, 3), np.uint8))
+    eyes = (SimpleNamespace(), SimpleNamespace(grab=grab), None, None)
+    notes, stills = [], []
+    runner = SimpleNamespace(note=lambda kind, **kw: notes.append((kind, kw)), wait_still=stills.append)
+    cannot = reach_press.LookAhead(
+        BUTTON, [0.0] * 7, judged=True, sight_why="from it over the aimed button, the level line over it is not one"
+    )
+    aimed = (BUTTON[0] + 0.009, BUTTON[1], BUTTON[2])
+    choice = reach_press._sight_at_look(ctx, None, runner, eyes, 30, aimed, cannot)
+    assert choice.sight is None and choice.ahead and planned == [] and stills == []
+    assert choice.why == (
+        "judged while the arm flew to the look pose, for the button 9 mm from the aimed one: from it over the aimed "
+        "button, the level line over it is not one"
+    )
+    assert notes == [("sight", dict(planned=False, why=choice.why, plan_ms=None, ahead=True))]
+    way = SimpleNamespace(stroke=None, sight=choice)
+    assert reach_press.fly_press_way_in(ctx, None, runner, way, [], aimed[2], eyes) == ("way in",)
+    assert way.sight is None and flown == ["way in"] and planned == []
+    far = (BUTTON[0] + 0.031, BUTTON[1], BUTTON[2])
+    choice = reach_press._sight_at_look(ctx, None, runner, eyes, 30, far, cannot)
+    assert choice.sight == "SIGHT" and not choice.ahead and planned == [far[2]] and stills == ["the sight's plan"]
+    way.sight = choice
+    assert reach_press.fly_press_way_in(ctx, None, runner, way, [], far[2], eyes) == ("sight flown",)
+    assert flown == ["way in", "SIGHT"] and way.sight is None

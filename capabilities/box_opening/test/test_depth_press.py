@@ -4141,7 +4141,7 @@ def test_on_flatbot_a_bent_press_pushes_straight_down_where_a_straight_one_shove
     assert (
         "PRESS (compliant): straight down 72 mm to the button's bottom, its reference on 15 mm below it and 5 mm "
         "aside, where the springs push ~17 N straight down on the pads held there (1166 N/m at the pads); held "
-        "0.3 s"
+        "0.15 s"
     ) in dp.press_text(stroke, cfg)
 
 
