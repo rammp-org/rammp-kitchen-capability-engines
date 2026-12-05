@@ -10,13 +10,13 @@
 # torch/torchvision from your requirements (the base ships the Jetson wheels).
 # arm64 only.
 #
-# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# 2.4.0-jp6 carries rammp-interfaces-ros2 v2.3.0, all seven packages (arm, base,
 # common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
 # token and SetEngineOverlayVisible capability_engine uses (the UI panels and the
 # wrist overlay need ui_bridge). Its arm messages are the arm driver's, so self.arm
 # speaks them exactly. rammp_curobo_interfaces it does not carry. Same base as
 # microwave_place, whose take-out this image runs.
-FROM ghcr.io/rammp-org/rammp-base:2.2.0-jp6
+FROM ghcr.io/rammp-org/rammp-base:2.4.0-jp6
 
 WORKDIR /module_ws
 
