@@ -2,9 +2,3 @@
 # the measurements behind each gate, and most of them would otherwise be split by hand.
 extend = "../../ruff.toml"
 line-length = 120
-
-[lint.extend-per-file-ignores]
-# As the repo's tests/: print allowed; and the tests import the `fridge` pytest fixture and take it as a
-# parameter of that name.
-"test/*" = ["T20"]
-"test/test_fridge_*.py" = ["F811"]

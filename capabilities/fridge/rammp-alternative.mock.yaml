@@ -4,15 +4,18 @@
 id: fridge_mock
 tier: experimental
 kind: docker
+ros_node_name: fridge
 container:
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/fridge:dev
   network_mode: host
   ipc: host
-  # To give make_sim() a model, append "mock_urdf:=/path/to/robot.urdf" (arm.mock_urdf).
-  command: ["ros2", "launch", "fridge", "fridge.launch.py", "mock:=true"]
-# No `params:` here: they would need `ros2 run`, and this fragment uses `ros2 launch` for mock:=true.
+  command: ["ros2", "run", "fridge", "fridge_node"]
+params:
+  mock: true
+  allow_execute: false
 publishes: [/fridge/status]
 subscribes:
+  - /stream_status
   - /tf
   - /tf_static
   - /wrist_camera/color/image_raw

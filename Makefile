@@ -1,5 +1,5 @@
 CAP ?= example
-ENGINE_ID = $(if $(filter fridge_hook,$(CAP)),fridge,$(CAP))
+ENGINE_ID = $(CAP)
 IMAGE = ghcr.io/rammp-org/rammp-kitchen-capability-engines/$(CAP)
 TAG ?= dev
 ROS_DOMAIN_ID ?= 0
@@ -47,11 +47,11 @@ action:
 check: test
 	uv run --no-project --with pyyaml --with "$(SHEPPY)" python3 scripts/check_capabilities.py
 
-FRIDGE_HOOK_OFFLINE_TESTS = $(wildcard capabilities/fridge_hook/test/test_fridge_hook_fragment.py \
-                                      capabilities/fridge_hook/test/test_fridge_hook_ui_*.py)
+FRIDGE_OFFLINE_TESTS = $(wildcard capabilities/fridge/test/test_fridge_fragment.py \
+                                 capabilities/fridge/test/test_fridge_ui_*.py)
 test:
-	PYTHONPATH=$(CURDIR)/capabilities/fridge_hook:$$PYTHONPATH \
-		uv run --no-project --with pyyaml --with pytest python3 -m pytest -q tests --ignore=tests/arm $(FRIDGE_HOOK_OFFLINE_TESTS)
+	PYTHONPATH=$(CURDIR)/capabilities/fridge:$$PYTHONPATH \
+		uv run --no-project --with pyyaml --with pytest python3 -m pytest -q tests --ignore=tests/arm $(FRIDGE_OFFLINE_TESTS)
 
 smoke:
 	uv run --no-project --with pyyaml python3 scripts/smoke.py $(CAP) $(IMAGE):$(TAG)
@@ -68,7 +68,7 @@ lint:
 #   make test-arm ARM_CMD='python3 /repo/scripts/compare_models.py'
 ARM_CMD ?= python3 -m pytest -q -p no:cacheprovider $(or $(ARGS),$(ARM_TEST_DIRS))
 ARM_TEST_IMAGE = rammp-arm-test:dev
-ARM_TEST_DIRS = $(wildcard capability_engine/test tests/arm capabilities/fridge_hook/test)
+ARM_TEST_DIRS = $(wildcard capability_engine/test tests/arm capabilities/fridge/test)
 ARM_TEST_BUILD ?= 1
 test-arm:
 ifeq ($(ARM_TEST_BUILD),1)
@@ -76,7 +76,7 @@ ifeq ($(ARM_TEST_BUILD),1)
 endif
 	docker run --rm --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
 		-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
-		-e PYTHONPATH=/repo/capability_engine:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge:/repo/capabilities/fridge_hook \
+		-e PYTHONPATH=/repo/capability_engine:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge \
 		-v $(CURDIR):/repo $(ARM_TEST_DOCKER_ARGS) $(ARM_TEST_IMAGE) $(ARM_CMD)
 
 # The chair and user boxes PyBullet checks, the same ones cuRobo plans around, copied into each

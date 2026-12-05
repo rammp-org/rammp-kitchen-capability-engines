@@ -7,8 +7,10 @@ import time
 
 import numpy as np
 import rammp_arm
-from door_common import common as dc
-from door_common.common import Refused, RunLog, say
+
+from fridge._door import common as dc
+from fridge._door import timing
+from fridge._door.common import Refused, RunLog, say
 
 _CONSOLE = None  # the running goal's console.log (logged_run sets it), or None between runs
 _CONSOLE_LOCK = threading.Lock()  # the arm logs from its own threads too
@@ -33,6 +35,12 @@ def _set_console(path):
 
 
 BAG = None  # (run_dir) -> a recorder with close() (bag.RunBag; the node sets it, record_bag); None records nothing
+# The run's start frame (logged_run): the camera keeps the last frame of the action before this one (its subscription
+# is the action's), so the frame saved as "<what>_start" was that old one, and once it is older than the transform
+# buffer (10 s) its stamped camera pose waits out perception.TF_TIMEOUT_S, 2 s, before the latest is taken (chair runs
+# 126-129 of 2026-12-01: 2.1-2.2 s from the goal to the first look; 0.15 s in runs 118 and 125). True (the node's
+# open_fresh_start_frame): only a frame captured after the goal is saved
+FRESH_START_FRAME = False
 BAG_MIN_FREE_GB = 2.0  # no bag with less than this free on the data disk (~75 MB a minute a camera at 1 frame a
 # second, ~30 more with the wrist camera's stereo pair)
 
@@ -69,13 +77,13 @@ def _stop_bag(rec):
                     "  (no stereo pair recorded: check the wrist_infra*_topic parameters name the topics the camera "
                     "publishes (ros2 topic list), that it publishes them (on the OAK: depth.i_left_rect_publish_topic "
                     "and depth.i_right_rect_publish_topic), and that both images carry the same stamp. "
-                    "docs/TESTING.md, Set up)"
+                    "the fridge hook README)"
                 )
     except Exception as e:  # noqa: BLE001 -- as _start_bag
         say(f"  (the rosbag did not close cleanly: {e!r})")
 
 
-def logged_run(what, ai, log_args, speed, task):
+def logged_run(what, ai, log_args, speed, task, *, fast=False):
     """`task()` -> ok, logged to RUNS_DIR/<time>_<what> (RunLog) with a camera frame before and after, everything the
     node logs meanwhile in its console.log, and a rosbag (BAG) in its bag/. `speed` (0..1] scales every arm
     motion for this run only. Returns ok; a refusal passes through."""
@@ -83,14 +91,23 @@ def logged_run(what, ai, log_args, speed, task):
     rammp_arm.CART_SPEED *= speed
     rammp_arm.JOINT_SPEED *= speed
     rammp_arm.GO_TO_SPEED_SCALE = max(0.01, rammp_arm.GO_TO_SPEED_SCALE * speed)
+    saved_contact = (rammp_arm.CONTACT_CART_SPEED, rammp_arm.CONTACT_JOINT_SPEED)
+    if fast:
+        rammp_arm.CONTACT_CART_SPEED, rammp_arm.CONTACT_JOINT_SPEED = 0.135, 0.75
     log = bag = None
     ok = False
     try:
-        log = RunLog(what, log_args, ai)
+        with timing.span("debug_log_setup"):
+            log = RunLog(what, log_args, ai)
         _set_console(log.dir / "console.log")
         to_console("INFO", f"run log: {log.dir}")
-        bag = _start_bag(log.dir)
-        log.frame(f"{what}_start")
+        bag = timing.timed("debug_bag_start")(_start_bag)(log.dir)
+        if FRESH_START_FRAME:
+            try:
+                dc.camera().require_frames_after_now()
+            except Refused:  # no camera (mock): log.frame says so
+                pass
+        log.frame(f"{what}_start", timeout_s=0.5)
         ok = task()
         log.event(what, ok=ok)
         log.frame(f"{what}_end")
@@ -101,11 +118,12 @@ def logged_run(what, ai, log_args, speed, task):
             to_console("ERROR", f"stopped: {e}")
         raise
     finally:
-        if log is not None:
-            log.close(ok)
-        _stop_bag(bag)
-        _set_console(None)
         rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE = saved
+        rammp_arm.CONTACT_CART_SPEED, rammp_arm.CONTACT_JOINT_SPEED = saved_contact
+        if log is not None:
+            timing.timed("debug_log_close")(log.close)(ok)
+        timing.timed("debug_bag_stop")(_stop_bag)(bag)
+        _set_console(None)
 
 
 def opened(door, deg):
@@ -123,7 +141,16 @@ def shifted(door, move, chair_dir):
 def shifted_by(door, dxy):
     """A copy of `door` with its recorded positions moved by `dxy` (arm_mount x, y)."""
     out = dict(door)
-    for k in ("hinge", "hinge_pivot", "closed_grasp_pos", "closed_hold_pos", "front_hold", "closed_handle", "door_mid"):
+    for k in (
+        "hinge",
+        "hinge_pivot",
+        "closed_grasp_pos",
+        "closed_hold_pos",
+        "front_hold",
+        "closed_handle",
+        "door_mid",
+        "cabinet_anchor",
+    ):
         if out.get(k) is not None:
             out[k] = [out[k][0] + dxy[0], out[k][1] + dxy[1], *out[k][2:]]
     return out

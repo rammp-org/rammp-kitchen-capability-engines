@@ -23,7 +23,7 @@ WORKDIR /module_ws
 # before the COPYs, so editing code never recompiles it.
 RUN pip install --no-cache-dir pybullet==3.2.7
 
-# The handle detector (door_common.perception.HandleDetector): open3d for the door-plane fit and
+# The handle detector (shared_perception.HandleDetector): open3d for the door-plane fit and
 # DBSCAN, the version the microwave's runs with. The base's numpy is held where it is.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN pip freeze | grep -iE '^numpy==' > /tmp/keep.txt \
@@ -69,4 +69,6 @@ ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 # grace period, leaving the node no chance to stop cleanly. On SIGINT it shuts
 # its nodes down properly, so make that the stop signal.
 STOPSIGNAL SIGINT
+COPY --chmod=0755 capabilities/fridge/entrypoint.sh /fridge_entrypoint.sh
+ENTRYPOINT ["/fridge_entrypoint.sh"]
 CMD ["ros2", "launch", "fridge", "fridge.launch.py"]

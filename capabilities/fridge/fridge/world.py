@@ -14,12 +14,17 @@ standing out of the door's face. What a motion may touch decides which of them i
 """
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
 import yaml
-from door_common.common import DoorFrame, Refused, door_dims, say
 from scipy.spatial.transform import Rotation as R
+
+from fridge._door import timing
+from fridge._door.common import DoorFrame, Refused, door_dims, say
+
+from . import door_sweep, world_budget
 
 # the handle: a bar this far out of the door's face (measured 11-06), this wide along the door, and this much taller
 # than its grippable straight length (its mounts)
@@ -66,15 +71,110 @@ class FridgeModel:
             "dims": [round(float(dv), 5), round(float(du), 5), round(float(dz), 5)],
         }
 
-    def body(self):
-        """The cabinet behind the closed door (it never moves)."""
+    def support(self):
+        """The stationary cabinet below the appliance: the appliance's own footprint (door slab plus body behind it),
+        its front flush to the closed door."""
+        height = self.door.get("support_height", 0.0)
+        if height <= 0:
+            return []
         df = self.df
-        _, _, _, body_depth = door_dims(self.door)
+        _, _, _, depth = door_dims(self.door)
+        depth += df.t  # the footprint runs from the door's front face to the body's back
+        width = self.door.get("body_width", df.length)
+        z = self.door["support_floor_z"] + height / 2
+        return [self._box("support_cabinet", df.length / 2, df.t / 2 - depth / 2, 0.0, z, width, depth, height)]
+
+    def body(self):
+        """The appliance behind the door and the support it sits on."""
+        df = self.df
+        _, _, _, depth = door_dims(self.door)
         lo, hi = _door_z(self.door)
+        support = self.support()
+        height = self.door.get("body_height", hi - lo)
+        width = self.door.get("body_width", df.length)
+        floor = self.door["support_floor_z"] if support else lo
+        if support:
+            lo = self.door["support_floor_z"] + self.door["support_height"]
+        fridge = self._box("body", df.length / 2, -df.t / 2 - depth / 2, 0.0, lo + height / 2, width, depth, height)
+        return [fridge, *support, *self.counters(width, floor, lo + height), *self.bay()]
+
+    def bay(self, *, for_sweep=False):
+        """Calibrated wood boxes anchored to the closed handle in every arm scene.
+
+        cabinet_bay is a sequence of named boxes. Positions are depth inward,
+        distance toward the free edge, and height, all relative to the closed
+        handle. Dimensions follow those axes. A fitting update of the moving
+        door hinge must leave the cabinet in its original location.
+        """
+        boxes = self.door.get("cabinet_bay", ())
+        if not boxes:
+            return []
+        if self.door.get("side_width", 0.0) > 0:
+            raise ValueError("choose cabinet_bay or side counters")
+        handle = np.array(self.door["closed_handle"], float)
+        inward = -self.df.n
+        anchor = self.door.get("cabinet_anchor")
+        if for_sweep:
+            # The slab and bay move together under the registration error.
+            # Test the relative assembly using the current door look.
+            handle[2] = self.door.get("cabinet_sweep_handle_z", handle[2])
+        elif anchor:
+            handle = np.array(anchor[:3], float)
+            inward = np.array([np.cos(anchor[3]), np.sin(anchor[3])])
+        lateral = np.array([inward[1], -inward[0]])
+        inflation = 0.0 if for_sweep else self.door.get("cabinet_inflation", 0.0)
+        negative, positive = inflation * np.asarray(self.door.get("cabinet_inflation_faces", np.ones((3, 2)))).T
+        offset = (positive - negative) / 2
+        added_size = positive + negative
+        result = []
+        for box in boxes:
+            position = np.asarray(box["position"], float)
+            dims = np.asarray(box["dims"], float)
+            if (
+                position.shape != (3,)
+                or dims.shape != (3,)
+                or not np.isfinite(position).all()
+                or not np.isfinite(dims).all()
+                or np.any(dims <= 0)
+            ):
+                raise ValueError("invalid cabinet_bay box")
+            depth, across, up = position + offset
+            centre = handle + np.r_[depth * inward + across * lateral, up]
+            result.append(
+                dict(
+                    name=f"{self.prefix}bay/{box['name']}",
+                    position=centre.tolist(),
+                    rpy_deg=[0.0, 0.0, _yaw_deg(inward)],
+                    dims=(dims + added_size).tolist(),
+                )
+            )
+        return result
+
+    def counters(self, width, floor, top):
+        """The counters either side of the appliance (door["side_width"] m wide each; 0, the default: none): solid
+        from the floor to the appliance's top, as deep as the appliance, their fronts flush to the closed door's
+        front face. With them nothing plans behind that plane beside the fridge."""
+        side = float(self.door.get("side_width", 0.0))
+        if side <= 0:
+            return []
+        df = self.df
+        _, _, _, depth = door_dims(self.door)
+        depth += df.t  # from the door's front face to the body's back, as the support
+        gap = float(self.door.get("counter_body_gap", 0.0))
+        if not np.isfinite(gap) or gap < 0:
+            raise ValueError("side_counter_body_gap_m must be finite and nonnegative")
         return [
             self._box(
-                "body", df.length / 2, -df.t / 2 - body_depth / 2, 0.0, (lo + hi) / 2, df.length, body_depth, hi - lo
+                f"counter_{name}",
+                df.length / 2 + sign * ((width + side) / 2 + gap),
+                df.t / 2 - depth / 2,
+                0.0,
+                (floor + top) / 2,
+                side,
+                depth,
+                top - floor,
             )
+            for name, sign in (("hinge_side", -1), ("free_side", 1))
         ]
 
     def slab(self, deg, tag="door", window=None, v=None):
@@ -172,43 +272,119 @@ class PlannerWorld:
     put back, resolved by the planner next to its config. `extra`: obstacle dicts every scene also has (the level
     mount's stand-in for the chair)."""
 
-    def __init__(self, arm, write_dir, planner_dir=None, base_layers=(), restore_world="world.yaml", extra=()):
+    def __init__(
+        self,
+        arm,
+        write_dir,
+        planner_dir=None,
+        base_layers=(),
+        restore_world="world.yaml",
+        extra=(),
+        *,
+        sweep_config=None,
+    ):
         self.arm = arm
         self.write_dir = Path(write_dir)
         self.planner_dir = Path(planner_dir or write_dir)
         self.base_layers = list(base_layers)
         self.restore_world = restore_world
         self.extra = list(extra)
+        self.sweep_config = sweep_config
+        self._sweep_boxes = None
+        self._budget_settings = None
+        self._fit_cache = {}
+        self.restore_needed = False
         self.loaded = None  # the obstacles the planner holds now (pushed by this action), None: not ours
         self.pushes = 0
+        self.push_s = 0.0  # time spent pushing worlds (writing the scene, the planner loading it)
+        self.on_push = None  # (obstacles, label) after each world the planner accepted: a live view (stage_viz)
 
-    def push(self, obstacles, label):
+    def door_sweep_boxes(self):
+        if self._sweep_boxes is None:
+            if self.sweep_config is None:
+                boxes = [
+                    box
+                    for box in self.extra
+                    if box["name"].partition("/")[0] in door_sweep.CHAIR_LAYERS | {"chair_stand_in"}
+                ]
+                self._sweep_boxes = boxes, door_sweep.LAYER_PADDING_M
+            else:
+                try:
+                    self._sweep_boxes = door_sweep.deployment_boxes(self.sweep_config)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as e:
+                    raise Refused(f"Door sweep layers unavailable ({self.sweep_config}): {e}") from e
+        return self._sweep_boxes
+
+    def _box_budget(self):
+        if self._budget_settings is None:
+            budget, reserved, padding = world_budget.DEFAULT_BOX_BUDGET, 0, door_sweep.LAYER_PADDING_M
+            if self.sweep_config is not None:
+                path = Path(self.sweep_config)
+                try:
+                    config = yaml.safe_load(path.read_text())
+                    settings = config.get("planner", {})
+                    budget = int(settings.get("collision_cache_obb", budget))
+                    padding = float(settings.get("world_padding", padding))
+                    if budget < 1 or not np.isfinite(padding) or padding < 0:
+                        raise ValueError("invalid collision cache capacity or world padding")
+                    layers = {(path.parent / name).resolve() for name in [*config.get("layers", []), *self.base_layers]}
+                    for layer in layers:
+                        reserved += len(yaml.safe_load(layer.read_text())["obstacles"])
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as e:
+                    raise Refused(f"Cannot count cuRobo collision boxes from {path}: {e}") from e
+            self._budget_settings = dict(budget=budget, reserved=reserved, padding=padding)
+        return self._budget_settings
+
+    @timing.timed("world_push")
+    def push(self, obstacles, label, *, deadline=None):
         """Make `obstacles` (+ `extra`) the planner's world. Nothing is sent if it holds exactly these already.
         Raises Refused if the planner refuses it."""
-        obstacles = self.extra + list(obstacles)
+        obstacles = list(obstacles)
+        required = obstacles
+        # Chair and occupant geometry are fixed safety layers. Only room geometry is eligible for reduction.
+        surrounding = [box for box in self.extra if box["name"].startswith("room_")]
+        required = [box for box in self.extra if not box["name"].startswith("room_")] + required
+        settings = self._box_budget()
+        count = len(required)
+        if count + len(surrounding) + settings["reserved"] > settings["budget"]:
+            if count not in self._fit_cache:
+                fitted = world_budget.fit_boxes(required, surrounding, label=label, **settings)
+                self._fit_cache[count] = fitted[: len(fitted) - count]
+            surrounding = self._fit_cache[count]
+            obstacles = surrounding + required
+        else:
+            obstacles = self.extra + obstacles
         if obstacles == self.loaded:
             return
+        t0 = time.monotonic()
         scene = {"base_frame": "arm_mount", "layers": self.base_layers, "obstacles": obstacles}
         self.write_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.write_dir / f".{SCENE_NAME}.tmp"
         tmp.write_text(f"# written by the fridge capability: {label}\n" + yaml.safe_dump(scene, sort_keys=False))
         os.replace(tmp, self.write_dir / SCENE_NAME)
-        ok, msg = self.arm.set_world(str(self.planner_dir / SCENE_NAME))
+        kwargs = {} if deadline is None else {"deadline": deadline}
+        self.restore_needed = True
+        self.loaded = None
+        ok, msg = self.arm.set_world(str(self.planner_dir / SCENE_NAME), **kwargs)
         if not ok:
-            self.loaded = None
             raise Refused(f"the cuRobo planner refused the fridge's collision world ({label}): {msg}")
         self.loaded = obstacles
         self.pushes += 1
+        self.push_s += time.monotonic() - t0
+        if self.on_push is not None:
+            self.on_push(obstacles, label)
 
+    @timing.timed("world_restore")
     def restore(self):
         """Put the robot's own world back (also after a cancel). Says so if the planner refuses it."""
-        if self.loaded is None and not self.pushes:
+        if not self.restore_needed:
             return
         try:
             ok, msg = self.arm.set_world(self.restore_world, even_if_cancelled=True)
         except Exception as e:  # noqa: BLE001 -- the action is ending either way
             ok, msg = False, repr(e)
-        self.loaded, self.pushes = None, 0
+        self.loaded, self.pushes, self.push_s = None, 0, 0.0
+        self.restore_needed = False
         if not ok:
             say(f"WARNING: could not put the planner's world back to {self.restore_world}: {msg}")
 

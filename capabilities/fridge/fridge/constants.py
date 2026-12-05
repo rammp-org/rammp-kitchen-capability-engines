@@ -4,25 +4,28 @@ Everything not here is door_common's. MEASURED changes with the fridge and the w
 a ROS parameter (lower case); the rest was tuned on the arm and needs code to change.
 """
 
-from door_common import common as dc
+from fridge._door import common as dc
 
 INCH = 0.0254
 
 # --- measured on the fridge being opened (per fridge: the node's parameters) ---
 MEASURED = {
-    # the detected handle point -> door's front surface, perpendicular to the door: the door's face, its inside and
-    # the hinge are placed from the handle by it. Measured 11-06: the bar's back edge 2.5 in from the face, the bar
-    # ~0.5 in deep (front ~3.0 in). Still 0.070 (the STL's bar middle) until the camera's handle point is measured
-    # against the bar's real front (docs/TESTING.md, "Before the next run")
+    # The fitted Handle5 front anchor is about 70 mm out from the door face. Its section center is about
+    # 60.6 mm out. Keep the front-anchor datum for perception, the hinge estimate and saved door geometry.
     "handle_centre_to_face_m": 0.070,
-    # door's front surface -> hinge pin axis: door thickness 1.25 in (measured 09-20, pin assumed at the back face) +
-    # 1.5 cm (hinge side crept forward). If the pin depth is measured directly, use it alone.
-    "pin_behind_face_m": 1.25 * INCH + 0.015,
-    # handle bar centre line -> hinge pin axis, along the door at handle height (measured 09-20)
-    "hinge_along_door_m": 14.5 * INCH,
-    # the door's full width, hinge-side edge to free edge (~18 in, at the top of the door). Too small = the plans pass
-    # closer to the real free edge than they think
-    "door_width_m": 18 * INCH,
+    # door's front surface -> hinge pin axis. The open only uses it added to handle_centre_to_face_m: the hinge is
+    # that sum into the door from the detected handle point. The new fridge, from the swing's arc fit 11-19
+    # (runs/20261120_002726_open: 3.7 mm RMS over 66 deg) -- the hinge 0.049 m into the door from the handle, so
+    # 0.049 - 0.070. Negative because it also absorbs where the camera's handle point sits on the bar, not because
+    # the pin is in front of the face; replace both with tape measurements when they're taken. (Old fridge: 1.25 in +
+    # 1.5 cm, which put the hinge 6.8 cm off on the new one and stopped the swing PATH_TOLERANCE_VIOLATED.)
+    "pin_behind_face_m": -0.021,
+    # handle bar centre line -> hinge pin axis, along the door at handle height. The new fridge, from the same fit
+    # 11-19 (0.374 m; old fridge 14.5 in, measured 09-20)
+    "hinge_along_door_m": 0.374,
+    # the door's full width, hinge-side edge to free edge (the new fridge: 17.7 in, measured 11-19; the old one ~18 in,
+    # at the top of the door). Too small = the plans pass closer to the real free edge than they think
+    "door_width_m": 17.7 * INCH,
     # front face to the innermost point of its inside, bins / shelves included (~4.2 in by hand, may be slightly off).
     # Modelled as a slab this deep across the whole door: it sets the room behind the open door for the push-open
     "door_depth_m": 4.2 * INCH,
@@ -32,7 +35,17 @@ MEASURED = {
     # the handle bar's grippable straight length, between its mounts: 8 in, measured on the fridge (11-06). It limits
     # how far above or below the middle of the bar the open may grasp (GRASP_END_MARGIN_M)
     "handle_length_m": 8 * INCH,
-    "body_depth_m": 0.50,  # cabinet behind the door
+    # cabinet behind the door slab: 18 in overall front to back (listing; user 11-25) less the slab in front
+    "body_depth_m": 18 * INCH - 4.2 * INCH,
+    "body_width_m": 19 * INCH,
+    "body_height_m": 33 * INCH,
+    "support_height_m": 0.50,  # appliance sits on the support cabinet
+    "support_floor_z_m": -0.502,  # floor in the Gen1.5 arm_mount frame
+    # counters either side of the appliance, this wide each (m), floor to the appliance's top, fronts flush to the
+    # closed door's front face: nothing plans behind that plane beside the fridge. 0 = none (the default)
+    "side_counter_width_m": 0.0,
+    # Measured lateral space from the appliance body to either counter. Use the smaller gap if they differ.
+    "side_counter_body_gap_m": 0.0,
     # LEVEL MOUNT ONLY (dojo, which has no wheelchair model): no part of the arm or gripper may be more than this far
     # behind the arm base (arm-base x) while on its right (y < 0) -- the stand-in for the chair (10-24: a close ran the
     # arm into the back of the chair; user: ~8 in estimated, then 12, then 15). On the 30-deg mount the wheelchair and
@@ -53,43 +66,25 @@ START_JOINTS_DEG = (
     2.5,
 )  # 11-12: the start of the first open that executed through (run
 # 20261112_194816_open, flatbot); was the web app's Fridge pose (98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1)
+START_STEPPED_SPEED = 0.2  # go_to_start_stepped: the goal's speed, whatever it asks
 START_REACHED_DEG = 2.0  # every joint already this close (self.arm's GO_TO_TRACK_DEG): nothing moves
 
-# --- grasp: the microwave's corrections on the Jetson rig, the values every fridge run so far used (10-22, 10-24: the
-# door files' handle-to-grasp is 4.8 cm); nothing has checked them on this handle ---
-# along the approach axis (negative = past the detected handle). 11-05: the microwave's 0.088 grabbed too deep on
-# the fridge handle -> 3.8 cm (1.5 in) shallower
-# 11-09: 0.126 stopped the fingertips 3-4.6 cm SHORT of the bar (both executed runs missed it). Measured: the
-# fingertip ends are 4.3 cm past arm_tool_frame (robotiq finger_tip mesh reaches 5.1 cm past the tip link, which is
-# 0.8 cm behind the tool frame), not door_common's FINGERTIP_PAST_TOOL 6.2 cm; the detected bar front was right
-# to <0.5 cm (fingers teleoped onto it: /fridge_data/true_handle_20261109.json). A level grasp now puts the
-# fingertips 3 cm past the bar's front (tool = bar front - 1.3 cm). Backup constants.py.bak_20261109.
-# 11-13: - 0.014 for the sensor puck (rammp-deployments af2396b, #149): the puck was on the arm when 0.053 was
-# tuned, but the model put arm_tool_frame 0.120 m past the flange, so every grasp went 14 mm deeper than planned
-# and 0.053 held back those 14 mm. The model now has arm_tool_frame at 0.134 m and parks the flange 14 mm further
-# back by itself, so 0.053 would grasp 14 mm shallower than the grasp that worked: take the 14 mm out again.
-GRIP_EXT = 0.053 - 0.014
+# The shipped Handle5 STL's straight section, measured from its fitted outer-face anchor.
+HANDLE_BAR_FRONT_DEPTH_M = 0.00006
+HANDLE_BAR_REAR_DEPTH_M = 0.01874
+HANDLE_BAR_WIDTH_M = 0.0254
+HANDLE_BAR_CENTER_DEPTH_M = (HANDLE_BAR_FRONT_DEPTH_M + HANDLE_BAR_REAR_DEPTH_M) / 2
 VERTICAL_CORR = 0.0  # world z
-GRASP_X_ADJUST = 0.040  # along the approach axis
 GRASP_FORCE = 0.5  # a normal close (the microwave's 0.25 is loosened on purpose, to let its bar turn)
 # the open's grasp_offset_m (up from the middle of the bar) keeps the middle of the finger pads at least this far in
 # from either end of handle_length_m: half the 2F-85 pad's ~2.2 cm width, plus ~2 cm for the detected middle being off
 GRASP_END_MARGIN_M = 0.03
 
-# --- which grasp the open uses (the node's `grasp` parameter; configure sets GRASP): "side" (side_grasp.py, this
-# branch's default: in along the door from the hinge side, one finger behind the bar) or "front" (fingers across the
-# bar, straight in from in front of it: feature/15-fridge's). Everything after the grasp is the same code ---
-GRASPS = ("side", "front")
-GRASP = "side"
-# --- the side grasp (side_grasp.py). Its pads' place is the one that ran on the arm on 11-06 (89504f3's
-# side_grasp_poses, with the then GRIP_EXT 0.126 - GRASP_X_ADJUST 0.040 - GRASP_PADS_PAST_TOOL 0.042 - SIDE_DEEPER_M
-# 0.055), written out because GRIP_EXT has changed since (the front grasp's, 11-09). It was found with the SCENE
-# camera's handle point; the wrist camera's (detect_camera wrist, the default) is unchecked for it: watch where the
-# fingers close ---
-SIDE_INSERT_DEG = 70.0  # the hand slides in this far off the door normal: 20 deg off the face, from in front of it
-SIDE_PADS_INTO_M = 0.011  # the pads' line: this far behind the detected handle point, into the door ...
-SIDE_PADS_PAST_BAR_M = 0.05  # ... and the pads this far further along the approach (11-06: 17 cm in from a waypoint
-# 12 cm short of the bar: the fingers wrap the bar deep in the hand)
+# The automatic policy tries front and side grasps for the default push-open.
+GRASPS = ("auto", "side", "front")
+GRASP = "auto"
+# The hand slides along the door, angled 20 degrees into it, and closes across the printed section.
+SIDE_INSERT_DEG = 70.0
 SIDE_TILTS_DEG = (0, -10, 10, -20, 20, -30, 30, -40, 40)  # nose-down (+) / nose-up (-) tilts about the finger axis,
 # tried in this order -- level first (what ran on the arm), then out to +-40 (user, 11-10). The pads stay put
 SIDE_SLIDE_M = (0.15, 0.12, 0.09)  # line up this far straight back along the (level) approach from the grasp, then
@@ -102,6 +97,11 @@ SIDE_SWING_CHECK_DEG = 6.0  # the swing is checked against the door every this m
 # where that stretch starts, so at most this far behind the hand (~4 cm at the handle, less toward the hinge)
 SIDE_BACK_OFF_M = 0.07  # off the handle: back along the hand's own axis this far -- the bar sits ~1 cm past the tool
 # point, the fingertips 4.3 cm: 3.5 cm frees it, + 3.5 cm -- (further bends the wrist, J6, into its limit) ...
+# Opt-in (open_release_back_off_min_m; 0 = off): after the release, when the full back-off from where the swing really
+# ended bends J6 into its limit margin (the plan before the swing passed by a fraction of a degree; ~2 deg of J6 per
+# cm), back off as far as the margin allows instead of holding with the door half open -- never less than this, which
+# must stay above the 3.5 cm that frees the bar from the fingertips. WS11-MON4, 11-26.
+SIDE_BACK_OFF_MIN_M = 0.0
 SIDE_BACK_OUT_M = 0.08  # ... then (cuRobo's path) this far straight out from the door's face (side branch, 11-06: "then
 # out from the open door's face"), clear of cuRobo's padding round the door ...
 SIDE_UNBEND_DEG = 45.0  # ... the hand turned about vertical on the way, up to this far, toward the way the arm reaches
@@ -128,7 +128,16 @@ PREGRASP_STANDOFF_M = (0.12, 0.08)  # line up this far straight out from the gra
 ALT_CONFIG_SEEDS = (("J3", -60.0), ("J3", 60.0), ("wrist", 0.0))  # if no grasp's swing plans from the configuration
 # cuRobo picks from the start joints, these: the start joints with the elbow (J3) turned, or the wrist flipped (J5+180,
 # -J6, J7+180), as cuRobo's start for planning the line-up pose -- other arm configurations at the same grasp
-SWING_CANDIDATES = 3  # what follows the swing is planned for at most this many grasps whose approach + swing plan
+# Grasps that planned in the test logs, tried first (proven.py; with the record of what planned and ran since, in
+# proven_opens.json next to the door file). The search takes the first grasp whose whole open plans, so this is only
+# an order: every other grasp still follows.
+PROVEN_SEEDS = (
+    # 11-12 night and 11-19: the side grasp that planned (11-19 its approach and grasp ran on the arm; the swing then
+    # stopped on the old fridge's hinge, not the grasp)
+    dict(grasp="side", pitch=-10.0, flip=False, lag=30.0, standoff=0.15, source="seed"),
+    # 11-12 night and 11-13: every front-grasp open that planned (7 of them)
+    dict(grasp="front", pitch=25.0, flip=False, lag=0.0, standoff=0.12, source="seed"),
+)
 PLAN_BUDGET_S = 240.0  # the time one search may take (the whole plan, or a re-plan after the arm or the base moved:
 # the time spent moving never counts); past it the search refuses. 120 until 11-09: a whole push-open search that ends
 # in a real refusal took 117 s in sim (11-09 detections, the Jetson's GPU), one that planned 98 s: twice that, so a
@@ -139,8 +148,8 @@ SWING_DEG = 90  # the full pull (push_open false) without a swing_deg. Exactly t
 # fallback
 
 # --- how the open moves (the side grasp's 11-06 hardware runs, side_run/; run_general.py): the swing held compliant,
-# the gripper closing as the pull starts, the swing stopping at its angle, then the gripper opening, everything after
-# the release one motion ---
+# the gripper confirmed closed before the pull, the swing stopping at its angle, then the gripper opening. The motion
+# after release also runs under impedance. ---
 PULL_GAINS = {  # joint impedance (kinova-gen3-driver gains.h: kq <= 400 N m/rad, torque_limit <= the URDF's effort
     # limits), critically damped: the swing and everything after the release run under it. The shoulder and elbow
     # (j1-j4) at the driver's stiffest, to carry the door; the wrist (j5-j7) at the driver's own stiff profile, 60. At
@@ -152,9 +161,51 @@ PULL_GAINS = {  # joint impedance (kinova-gen3-driver gains.h: kq <= 400 N m/rad
     "zeta": 1.0,
     "torque_limit": (39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0),
 }
-PULL_PATH_TOL_RAD = 0.15  # the swing's tracking limit (rad, per joint)
-GRIP_DURING_SWING = True  # the gripper closes on the bar as the swing starts (the 2F-85 takes ~1 s), no stop on the
-# handle; False: it closes first, then the swing
+# the swing's tracking limit (rad, per joint, j1..j7): past it the driver stops the swing PATH_TOLERANCE_VIOLATED. The
+# shoulder and elbow (j1-j4, kq 400, carrying the door) at 0.15: lag there is a jam. The wrist (j5-j7) at 0.30: at kq 60
+# and its 9 N m torque_limit it reaches the cap at 0.15 rad (60 x 0.15 = 9), so at 0.15 it stopped whenever the door
+# twisted the hand harder than 9 N m. 11-20 (runs/20261120_231922_open, speed 0.52): stopped at 36 deg with j5 9.6 N m
+# off its torque before the swing (~0.16 rad behind), rising with the door's angle, not the swing's speed; j1-j4 under
+# 0.05 rad. More room adds no force (the cap holds): the hand twists with the door instead of stopping. What follows
+# the swing is planned again from where the arm ends
+PULL_PATH_TOL_RAD = (0.15, 0.15, 0.15, 0.15, 0.30, 0.30, 0.30)
+# The swing's end is the door's, not the plan's: the hand is clamped on a handle that the door holds to its own arc,
+# and under impedance the arm gives to it. 11-13 morning (fridge_data/runs/*_open, all kq 400): both executed swings
+# ran to the end (no driver stop) and opened the door 61.6 and 62.4 deg of a 60 deg pull, but the hand ended 1.7 and
+# 3.0 cm off the planned goal -- the hinge was not detected (handle + measured offset), the real arc's radius ~2 cm
+# off it -- so the planner's 1.5 cm check called both "stopped short" and they never let go. The swing now counts as
+# done when the door (from the hand, about the hinge) is no more than SWING_ANGLE_TOL_DEG short of the angle asked for
+# and the hand within SWING_END_TOL_M of the planned end; what follows is planned again from where the arm is. Past
+# the angle is fine (the push-open refuses a door already too far open): a hinge estimate too far from the handle
+# carries the hand further round the real one -- the 14:55 open's 60 deg plan opened it ~68 about the fitted hinge.
+SWING_END_TOL_M = 0.04  # the hand's end off the planned one: beyond this something else held it (the seal, a slip)
+SWING_ANGLE_TOL_DEG = 5.0  # the door's angle at the end, from the hand: at most this short of swing_deg
+# A swing the driver ran to its end but that left the door further short (or the hand further off) than that, with the
+# hinge fitted from its arc: the plan for what follows was made for a door at swing_deg, which isn't where the door is,
+# so it is not run; the hand lets go and what follows is planned again against the door as measured (the fitted hinge,
+# the angle from the hand). 11-20 (runs/20261121_000438_open): the door 54.2 deg of 60, the hand 6.7 cm off -- the
+# door's direction detected ~12 deg off -- and the open stopped holding the handle. Under this angle the door is too
+# little open for what follows (planned and run from ~60): it stops holding the handle, as before
+SWING_REPLAN_MIN_DEG = 45.0
+SWING_RECOVERY_MAX_ERROR_M = 0.05
+# The hinge from the swing itself: the hand clamped on the handle traces the door's real arc, so a circle fitted to the
+# tool's path (sampled at HINGE_FIT_HZ while the gripper is closed) is the hinge -- written to the door file for what
+# follows (the push-open, the close). The detected hinge is handle + a measured offset, and the handle's estimate moves
+# from open to open: 11-13 morning, the fit (0.2 mm RMS over 61 deg) put the 14:55 open's hinge 4.0 cm from the
+# estimate (along the door 0.329 m, not 0.368). The close planned the door turned 63 deg about that estimate, its
+# handle ~4 cm off the real one -- past the close's 1.3-2 cm clearances -- and the hand hit the handle going round.
+HINGE_FIT_HZ = 20.0
+HINGE_FIT_MIN_DEG = 20.0  # used only over at least this much of the swing ...
+HINGE_FIT_MAX_RMS_M = 0.01  # ... the path this close to a circle (11-13: 7.3 mm with the gripper closed to 0.97, 2.1
+# mm holding the bar at 0.68) ...
+HINGE_FIT_MAX_SHIFT_M = 0.08  # ... and the fit this close to the estimate: further, the hand slipped or the fit is off
+# Closure position maps to an estimated aperture across the 85 mm stroke.
+# The printed bar is about 25 mm across (15–19 mm front-to-back).
+GRIPPER_STROKE_M = 0.085
+GRASP_GAP_MIN_M = 0.010
+GRASP_GAP_MAX_M = 0.042
+# One alternate bite after an empty close, still inside the straight section with room on both sides.
+GRASP_RETRY_OUT_M = 0.003
 # the release (user, 11-09): the swing comes to a STOP at exactly swing_deg, the gripper then opens with the hand still
 # (confirmed open before anything else moves) -- the hand never pulls the door on past the angle asked for. Until 11-09
 # the pull ran on 8 deg further while the gripper opened (RELEASE_ARC_DEG): the door ended ~68 deg on a 60 deg pull,
@@ -174,14 +225,25 @@ AROUND_OUT_M = 0.15  # ... and at least this far off the door's mid-plane, on it
 AROUND_END_M = (0.25, 0.30)  # the end: this far from the hinge along the door, this far off its inside, facing the
 # fridge, upright: beside the open door, in front of the fridge opening
 
+# Horizontal slab allowance for the calibrated fridge: v2 search A's preflight hinge XY error p99
+# was 21.2 mm. Round up to 30 mm for an 8.8 mm buffer.
+DOOR_SWEEP_HINGE_MARGIN_M = 0.030
+
 # --- the push-open, the open's default (push_open.py): pull part way holding the handle, let go, push the door the
 # rest of the way with the side of the hand: in behind the door, fingers along it toward the hinge, rolled vertical
 # (facing the hand into the cabinet puts the gripper through the door). cuRobo routes from the back-off to the push
 # start round the open door (a point past its free edge only if it finds no route), then onto the inner face and round
 PUSH_OPEN_PULL_DEG = 60  # the pull. 11-05 sim sweep (PyBullet planner): 60 gave the most chair placements where the
 # open and the close plan; kept for cuRobo until it is swept again
-PUSH_OPEN_TO_DEG = 90  # push the door on to this
+PUSH_OPEN_TO_DEG = 90  # maximum push target
+PUSH_OPEN_MIN_FINAL_DEG = 90  # minimum opening required for the demo
 PUSH_OPEN_MIN_PUSH_DEG = 5  # ... at least this far past the pull: the pull is at most PUSH_OPEN_TO_DEG - this
+# A larger displacement of the hinge or the release edge requires a fresh
+# push plan. The intentional contact preload is itself only one centimetre.
+PUSH_RELEASE_REUSE_M = 0.010
+# A parallel hand contacts the slab on the free-edge side of the tool.
+PUSH_PARALLEL_EDGE_INSET_M = 0.09
+PUSH_OPEN_BAY_ENTRY_PAST_EDGE_M = 0.025  # transit behind the door just past its free edge in a fitted bay
 PUSH_OPEN_EDGE_CLEAR_M = 0.16  # the point past the free edge (tool point), when cuRobo needs one
 PUSH_OPEN_GAP_M = 0.10  # the push start: this far off the door's inner face (tool point) ...
 PUSH_OPEN_DZ_M = -0.10  # ... this far above the handle's height (negative: below; configure sets it from MOUNTS) ...
@@ -242,6 +304,23 @@ CLOSE_CHAIR_MOVES_M = tuple(
 CHAIR_BACK_DIR = (1.0, 0.0)  # ... which moves the recorded fridge this way in the arm's frame (arm-base x = the
 # chair's forward): the node's chair_back_dir parameter. The plan uses the door from the open, shifted by this
 CLOSE_TO_DEG = 45.0  # swing the door shut until it is open this far, then back out (no torque push)
+
+# --- re-detecting the fridge before the close (relocalize.py): the wheelchair is moved by hand between the open and
+# the close, so the door file (true when the open ended) is carried by the move the wrist camera measures. Tuned
+# offline on the 11-13 close-start frames (depth only) ---
+RELOC_SAM3_PROMPTS = ("refrigerator",)  # SAM 3's mask of these keeps only the fridge's pixels (untested: on the robot)
+RELOC_DEPTH_M = (0.25, 2.5)  # depth used, from the camera
+RELOC_HAND_CLEAR_M = 0.30  # points this close to the tool point are the hand or the container it holds: left out
+RELOC_VOXEL_M = 0.01  # one point per this cube
+RELOC_REF_MARGIN_M = 0.10  # the reference: the points within this of the door file's cabinet, door and handle
+RELOC_SEARCH_M = (0.60, 0.35)  # the move searched: up to this along the arm's x (back / forward), y (sideways) ...
+RELOC_SEARCH_YAW_DEG = 12.0  # ... and turned up to this
+RELOC_STARTS = 5  # the best distinct moves of that search refined
+RELOC_INLIER_M = 0.02  # a point lines up when within this of the points seen now ...
+RELOC_MIN_INLIER_FRAC = 0.35  # ... and the fit is trusted with at least this many lined up (11-13: 41-80% when
+# right, 21% for the one wrong fit) ...
+RELOC_MAX_MEDIAN_M = 0.035  # ... the median gap at most this (6-29 mm when right, 109 wrong) ...
+RELOC_MIN_POINTS = 1500  # ... and at least this many points on the fridge in each view (11-13: 6000-9000)
 CLOSE_PLAN_ATTEMPTS = 3  # the after-move close is planned afresh up to this many times before it refuses: cuRobo's
 # routes are random and it doesn't see the held container (11-12: identical dry runs, one refused, one planned)
 CLOSE_SPEED = 0.7  # the close goal's default speed: slower, the swing doesn't carry the door shut from CLOSE_TO_DEG
@@ -447,7 +526,7 @@ UI_NOTICE_TIMEOUT_S = 30.0
 UI_PROMPT_TIMEOUT_S = 600.0
 
 
-def configure(data_dir, mount_tilt_deg=0, grasp="side"):
+def configure(data_dir, mount_tilt_deg=0, grasp="auto"):
     """Point door_common's paths at `data_dir`, name the appliance and pick the mount's and the grasp's placement. No
     door-size defaults: every fridge door file carries its own (open_door.configure's DOOR_MODEL)."""
     global PLACEMENT_X, PLACEMENT_Y, PLACEMENT_CELLS, CELLS_NEEDING_BASE_MOVE, PUSH_OPEN_DZ_M, GRASP_PITCHES_DEG, GRASP

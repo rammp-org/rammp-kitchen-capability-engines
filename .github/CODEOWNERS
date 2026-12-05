@@ -7,8 +7,7 @@
 /capabilities/grab_container/     @seanliyucheng
 /capabilities/button_press/       @cailyn-s
 /capabilities/microwave/          @cailyn-s
-/capabilities/fridge/             @cailyn-s
-/capabilities/fridge_hook/        @SwapnilPande
+/capabilities/fridge/             @cailyn-s @SwapnilPande
 /shared/door_common/              @cailyn-s
 /capabilities/microwave_place/    @seanliyucheng
 /capabilities/microwave_grab/     @seanliyucheng

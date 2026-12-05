@@ -153,6 +153,22 @@ def test_the_wheelchair_drive_says_what_it_did(raw, words):
     assert text.count("Check where the wheelchair is") == 1
 
 
+def test_a_refused_world_shows_the_planners_reason():
+    raw = (
+        "the cuRobo planner refused the fridge's collision world (approach (hold)): "
+        "could not read /rammp_planner_worlds/fridge_world.yaml."
+    )
+    text = T.failure("open", Err("refused", raw + TAIL))
+    assert text.startswith(
+        "The motion planner didn't accept the fridge's model. The planner said: could not read "
+        "/rammp_planner_worlds/fridge_world.yaml."
+    )
+    assert "the arm holds where it is" not in text.split("The planner said:")[1].split(".yaml")[0]
+    bare = T.failure("open", Err("refused", "the cuRobo planner refused the fridge's collision world (approach): "))
+    assert bare.startswith("The motion planner didn't accept the fridge's model.")
+    assert "The planner said" not in bare
+
+
 def test_anything_else_shows_its_own_reason_not_a_generic_sentence():
     text = T.failure("open", Err("refused", "the gripper reports 0.9 closed with nothing in it" + TAIL))
     assert "The gripper reports 0.9 closed with nothing in it." in text
@@ -165,7 +181,7 @@ def test_a_bug():
 def test_the_messages_it_reads_are_the_runs():
     """The phrases ui_text keys on, in the fridge's own code (and door_common's): reword one there, update ui_text."""
     code = "".join(p.read_text() for p in FRIDGE.glob("*.py"))
-    code += (FRIDGE.parents[2] / "shared/door_common/door_common/open_door.py").read_text()
+    code += (FRIDGE / "_door/open_door.py").read_text()
     for phrase in (
         "refusing before any motion",
         "the open plans with the fridge shifted",

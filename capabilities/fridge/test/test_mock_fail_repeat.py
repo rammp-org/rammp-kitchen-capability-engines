@@ -62,7 +62,7 @@ def scope():
     return load(
         NODE,
         {"MOCK_FAILURE_CYCLE"},
-        {"_execute", "_mock_outcome"},
+        {"_execute", "_execute_action", "_mock_outcome"},
         EngineError=EngineError,
         Cancelled=Cancelled,
         constants=constants,

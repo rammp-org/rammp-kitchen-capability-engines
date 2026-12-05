@@ -615,7 +615,8 @@ def run(
     """Look, plan and optionally execute the coordinated close. Record the plan and the push trace."""
     # Keep the geometry and controller importable without the driver or ROS.
     from capability_engine.arm import PoseTarget
-    from door_common import common as dc
+
+    from fridge._door import common as dc
 
     from . import base_drive, motion
 

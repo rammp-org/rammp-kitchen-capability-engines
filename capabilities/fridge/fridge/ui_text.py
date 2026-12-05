@@ -14,13 +14,10 @@ from capability_ui import explain, failure_text, sentence
 BUTTON = {"open": "Open Fridge Door", "close": "Close Fridge Door", "go_to_start": "Go to Fridge"}
 
 HOLDING = "The hand may still be holding the handle."
-HOLDING_TODO = "Open the gripper and move the arm off the handle (teleop) before anything else."
+HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
 DROVE = "The wheelchair has already moved."
-DROVE_TODO = "Check where the wheelchair is before trying again."
-STOPPED_OPEN = (
-    "If the hand is still on the handle, open the gripper and move the arm off the handle (teleop) before anything "
-    "else."
-)
+DROVE_TODO = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
+STOPPED_OPEN = HOLDING_TODO
 
 
 def driving(move):
@@ -108,6 +105,12 @@ def _handle_out_of_range(raw):
 
 # (pattern on the raw message, reason, state or None, todo); {name} fields come from the pattern's groups
 _REFUSALS = (
+    (
+        r"camera TF unavailable",
+        "The arm could not locate the camera in its coordinate frame.",
+        None,
+        "Have the site operator verify camera TF and timestamps before retrying.",
+    ),
     # -- seeing the handle ---------------------------------------------------------------------------------------
     (
         r"NO DETECTION",
@@ -156,7 +159,7 @@ _REFUSALS = (
         "Try again.",
     ),
     (
-        r"Gripper is OPEN -- nothing grasped",
+        r"Gripper is OPEN -- nothing grasped|Grasp unconfirmed \(empty close",
         "The gripper closed on nothing, so the arm didn't pull.",
         None,
         "Check the hand is around the handle; move the arm away (teleop) and try again.",
@@ -254,6 +257,12 @@ _REFUSALS = (
         "Check nothing is near the arm, then try again. If it keeps failing, move the arm "
         "closer to the start position (teleop) first.",
     ),
+    (  # with the planner's own reason (world.py's PlannerWorld.push), up to the run's " -- ..." tail
+        r"planner refused the fridge's collision world \(.*?\): (?P<why>[^\n]*?\S)\.?(?= -- |\n|\Z)",
+        "The motion planner didn't accept the fridge's model. The planner said: {why}.",
+        None,
+        "Check the planner is running, then try again.",
+    ),
     (
         r"planner refused the fridge's collision world",
         "The motion planner didn't accept the fridge's model.",
@@ -300,6 +309,9 @@ def _match(rules, raw):
 def refusal(action_id, raw):
     """(reason, state, todo) for a refusal (dc.Refused as the node raised it) in plain words."""
     raw = str(raw or "")
+    if raw.startswith("Door sweep blocked by "):
+        _, _, hint = raw.partition(". ")
+        return "The door would swing into the wheelchair or occupant.", None, hint
     if action_id == "open":
         found = _open_infeasible(raw)
         if found:
@@ -339,7 +351,7 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         hit = _match(_BASE_ERRORS, raw)
         reason = hit[0] if hit else explain(raw)[0]
         state = "The wheelchair and the arm are stopped."
-        todo = "Check where the wheelchair is (it may need to go back to its spot) before trying again."
+        todo = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
         drove = False  # said already
     elif code == "no_answer":
         reason = "There was no answer on the screen in time, so the fridge action ended."
@@ -347,6 +359,9 @@ def failure(action_id, error, maybe_holding=False, drove=False):
     elif code == "execution_disabled":
         reason = "Arm motion is turned off for the fridge on this robot."
         todo = "Ask the operator to restart the fridge with arm motion allowed (allow_execute)."
+    elif code == "commissioning_open_only":
+        reason = "The fridge is in commissioning mode, where only Open Fridge Door runs from the screen."
+        state = "Nothing moved."
     else:
         reason, todo = explain(raw)
     if maybe_holding:

@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 NODE = ROOT / "capabilities/fridge/fridge/node.py"
@@ -257,7 +258,7 @@ def test_mock_says_no_arm_motion():
 # -- Stop while moving -----------------------------------------------------------------------------------------------
 
 
-def test_stop_during_the_open_says_the_hand_may_be_on_the_handle():
+def test_stop_during_the_open_requires_supported_recovery():
     f = Flow()
     f = _with_outcomes(f, until_stopped(f))
     with pytest.raises(Cancelled):
@@ -266,7 +267,7 @@ def test_stop_during_the_open_says_the_hand_may_be_on_the_handle():
     stopped = f.ctx.sent[-1]
     assert stopped["title"] == "Open fridge: stopped"
     assert stopped["message"].startswith(STOPPED_MESSAGE)
-    assert "If the hand is still on the handle, open the gripper" in stopped["message"]
+    assert "Have the site operator secure the door" in stopped["message"]
     assert stopped["buttons"] == [DONE]
     assert len(f.calls) == 1
 
@@ -372,7 +373,7 @@ class DriveFlow(Flow):
         super().__init__(**kw)
         self.drives, self.panels_while_driving = [], []
 
-        def move_chair(base, arm, ctx, move, *, speed, cfg, execute):
+        def move_chair(base, arm, ctx, move, *, speed, cfg, execute, mode_entered=False, keep_heading=False):
             self.drives.append({"move": move, "speed": speed, "execute": execute})
             self.panels_while_driving.append(ctx.sent[-1] if ctx.sent else None)
             if during is not None:
@@ -389,15 +390,23 @@ class DriveFlow(Flow):
         scope = load(
             NODE,
             UI_NAMES,
-            UI_METHODS | {"execute", "_execute"},
+            UI_METHODS | {"execute", "_execute", "_execute_action"},
             **{k: v for k, v in self.scope.items() if k != "__builtins__"},
         )
+        from fridge._door import timing
+
+        scope["timing"] = timing
         scope["constants"].CLOSE_SPEED, scope["constants"].PLAN_BUDGET_S = 0.7, 1.0
         scope.update(
             base_drive=types.SimpleNamespace(
                 SPEED_DEFAULT=0.05, PARAMS=(), check=lambda base, arm: None, move_chair=move_chair
             ),
             BaseError=type("BaseError", (Exception,), {}),
+            SweepBlocked=type("SweepBlocked", (Exception,), {}),
+            open_door=types.SimpleNamespace(
+                Infeasible=type("Infeasible", (Exception,), {}),
+                StagingRequired=type("StagingRequired", (Exception,), {}),
+            ),
             Planner=lambda *a, **k: None,
             WristCamera=lambda *a, **k: None,
             dc=types.SimpleNamespace(
@@ -411,12 +420,21 @@ class DriveFlow(Flow):
             partial=__import__("functools").partial,
         )
         node = self.node = scope["Capability"]()
-        node.mock, node.cfg = False, {"allow_execute": True, "base_max_speed": 0.15, "chair_back_dir": (0, 0, 1)}
+        node.mock, node.cfg = (
+            False,
+            {
+                "allow_execute": True,
+                "base_max_speed": 0.15,
+                "base_max_distance": 0.35,
+                "chair_back_dir": (0, 0, 1),
+            },
+        )
         node.log = Mock()
         node.get_logger = lambda: node.log
         node.ctx = self.ctx
         node.arm = node.base = node.sam3 = None
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
+        node._open_tuning = {k: (f"{k} depth", f"{k} gains", f"{k} tol") for k in ("hook", "push")}
         node.cfg.update(detect_camera="wrist", camera_frame="", sam3_prompts=(), sam3_threshold=0.5)
         node._planner_world = lambda: types.SimpleNamespace(restore=lambda: None)
         node._contact_expected = lambda execute: contextlib.nullcontext()
@@ -559,7 +577,7 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
     failed = f.ctx.sent[-1]
     assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
     assert failed["message"].startswith("The arm stopped.")
-    assert "still be holding the handle" in failed["message"] and "Open the gripper" in failed["message"]
+    assert "still be holding the handle" in failed["message"] and "secure the door" in failed["message"]
 
 
 def test_a_bug_shows_the_generic_failure_and_is_reraised():
@@ -626,3 +644,185 @@ def _no_ui_wrap(monkeypatch):
     from capability_ui import panels as ui_panels
 
     monkeypatch.setattr(ui_panels, "WRAP_CHARS", 10**6)
+
+
+# -- the door's pre-condition (availability) --------------------------------------------------------------------------
+
+DOOR = load(NODE, {"UI_DRIVE", "UI_ACTIONS", "UI_DOOR_NEEDS"}, {"_ui_unavailable"})
+
+
+def _world(opened=None):
+    record = {"perception_class": "fridge"} if opened is None else {"perception_class": "fridge", "opened": opened}
+    return {"objects": {"fridge_1": record}}
+
+
+@pytest.mark.parametrize(
+    "opened, offered",
+    [
+        (False, {"go_to_start_ui", "open_door_ui", "open_door_drive_ui"}),  # closed: open, not close
+        (True, {"go_to_start_ui", "close_door_ui", "close_door_drive_ui"}),  # open: close, not open again
+        (None, set(DOOR["UI_ACTIONS"])),  # no record yet: everything
+    ],
+)
+def test_each_button_needs_the_door_its_action_starts_from(opened, offered):
+    node = DOOR["Capability"]()
+    why = {a: node._ui_unavailable(a, "fridge_1", _world(opened)) for a in DOOR["UI_ACTIONS"]}
+    assert {a for a, w in why.items() if not w} == offered
+    for _a, w in why.items():
+        if w:
+            assert w == ("The fridge door is already open." if opened else "The fridge door is already closed.")
+
+
+def test_no_object_record_or_a_non_bool_opened_is_no_objection():
+    node = DOOR["Capability"]()
+    for world in ({}, {"objects": {}}, {"objects": {"fridge_1": None}}, _world("yes")):
+        assert all(not node._ui_unavailable(a, "fridge_1", world) for a in DOOR["UI_ACTIONS"])
+
+
+@pytest.mark.parametrize("button", ["go_to_start_ui", "open_door_drive_ui"])
+def test_surveyed_mark_requires_confirmation_before_motion(button):
+    f = Flow(OK, answers=("continue", "done"))
+    parking = "Drive to the E mark."
+    f.node.cfg.update(guided_docking_enabled=True, guided_parking_instruction=parking)
+    assert f.press(button) == OK
+    assert f.ctx.messages()[0] == f"{parking} Stop the wheelchair, then press Continue."
+    assert len(f.calls) == 1
+
+    disconnected = Flow(OK, session=False)
+    disconnected.node.cfg.update(guided_docking_enabled=True, guided_parking_instruction=parking)
+    with pytest.raises(EngineError) as refusal:
+        disconnected.press(button)
+    assert refusal.value.error_code == "parking_required"
+    assert disconnected.calls == []
+
+
+# -- commissioning (open_step_through) and the door's recorded state ------------------------------------------------
+
+
+@pytest.mark.parametrize("button", ["close_door_ui", "close_door_drive_ui", "go_to_start_ui"])
+def test_commissioning_refuses_close_and_go_to_fridge_from_the_ui(button):
+    f = Flow(OK)
+    f.node.cfg["open_step_through"] = True
+    with pytest.raises(EngineError) as raised:
+        f.press(button)
+    assert raised.value.error_code == "commissioning_open_only" and raised.value.recoverable
+    assert f.calls == []  # nothing planned or moved
+    assert "commissioning mode" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
+
+
+def test_commissioning_still_runs_the_stepped_open_button():
+    f = Flow(OK)
+    f.node.cfg["open_step_through"] = True
+    f.press("open_door_ui")
+    assert f.calls == [("open", {"execute": True, "profile": "standard", "speed": 0.2, "base_moves": False})]
+
+
+class OpenFlow(DriveFlow):
+    """DriveFlow with a scripted open_door.run, to run the real _execute_action on a direct open goal."""
+
+    def __init__(self):
+        super().__init__(0.0)
+        self.opens, self.writes = [], []
+        scope = self.node._execute_action.__globals__
+
+        def open_run(arm, planner, execute, **settings):
+            self.opens.append({"execute": execute, "release_only": settings["release_only"]})
+            return True
+
+        scope["open_door"].run = open_run
+        scope["push_open"].NEXT_STEP, scope["push_open"].FINAL_ANGLE_DEG = "", None
+        scope["np"] = types.SimpleNamespace(radians=lambda degrees: degrees)
+        scope["relocalize"] = types.SimpleNamespace(capture_reference=lambda arm: None)
+        self.node.cfg.update(start_joints_deg=[0.0] * 7, door_normal="handle_model")
+        self.ctx.update_object = lambda instance_id, **fields: self.writes.append((instance_id, fields))
+
+
+def test_commissioning_allows_release_only_as_a_direct_goal_and_never_steps_it():
+    f = OpenFlow()
+    f.node.cfg["open_step_through"] = True
+    # Planner is None here: a stepped run would fail setting its confirmations on it
+    result = f.node.execute("open", {"execute": True, "release_only": True, "speed": 0.2}, f.ctx)
+    assert result["executed"] is True
+    assert f.opens == [{"execute": True, "release_only": True}] and f.ctx.sent == []
+
+
+def test_commissioning_still_refuses_a_direct_powered_open():
+    f = OpenFlow()
+    f.node.cfg["open_step_through"] = True
+    with pytest.raises(EngineError) as raised:
+        f.node.execute("open", {"execute": True, "base_moves": False, "speed": 0.2}, f.ctx)
+    assert raised.value.error_code == "step_through_parked_only" and f.opens == []
+
+
+def test_a_finished_close_never_records_the_door_closed():
+    f = OpenFlow()
+    assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
+    assert f.press("close_door_ui")["executed"] is True
+    assert f.writes == []  # the trajectory ending is not a measured seal
+
+
+def test_a_finished_open_records_the_door_open():
+    f = OpenFlow()
+    assert f.node.execute("open", {"execute": True}, f.ctx)["executed"] is True
+    assert f.writes == [("fridge_1", {"opened": True})]
+
+
+@pytest.mark.parametrize("allow_execute", [False, True])
+@pytest.mark.parametrize("ui", [False, True])
+def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
+    flow = OpenFlow()
+    fragment = NODE.parents[1] / "rammp-alternative.yaml"
+    defaults = yaml.safe_load(fragment.read_text())["params"]
+    assert defaults["allow_execute"] is False
+    flow.node.cfg.update(defaults, allow_execute=allow_execute)
+    args = []
+
+    def open_run(_arm, _planner, execute, **settings):
+        args.append((execute, settings))
+        return True
+
+    scope = flow.node._execute_action.__func__.__globals__
+    scope["open_door"].run = open_run
+    if ui and not allow_execute:
+        with pytest.raises(EngineError) as failed:
+            flow.press("open_door_ui")
+        assert failed.value.error_code == "execution_disabled"
+        assert not args
+        return
+    if ui:
+        flow.press("open_door_ui")
+    else:
+        flow.node.execute("open", {}, flow.ctx)
+    ((execute, settings),) = args
+    assert execute is allow_execute
+    assert settings["hook"] and settings["speed"] == 0.6
+    assert not settings["hook_fallback"] and not settings["base_moves"]
+    assert settings["grasp_offset"] == 0.02
+    assert settings["drive_chair"] is None
+    shared_open = flow.node._execute_action.__func__.__globals__["shared_open"]
+    assert shared_open.GRASP_X_ADJUST == "hook depth"
+
+
+def test_open_profile_standard_alone_switches_to_the_push_open():
+    flow = OpenFlow()
+    fragment = NODE.parents[1] / "rammp-alternative.yaml"
+    defaults = yaml.safe_load(fragment.read_text())["params"]
+    flow.node.cfg.update(defaults, allow_execute=True, open_profile="standard")
+    args = []
+
+    def open_run(_arm, _planner, execute, **settings):
+        args.append(settings)
+        return True
+
+    scope = flow.node._execute_action.__func__.__globals__
+    scope["open_door"].run = open_run
+    flow.press("open_door_ui")
+    (settings,) = args
+    assert not settings["hook"] and not settings["fast"]
+    assert settings["grasp_offset"] == 0.0  # open_grasp_offset_m is the hook's
+    shared_open, constants = scope["shared_open"], scope["constants"]
+    assert (shared_open.GRASP_X_ADJUST, constants.PULL_GAINS, constants.PULL_PATH_TOL_RAD) == (
+        "push depth",
+        "push gains",
+        "push tol",
+    )
