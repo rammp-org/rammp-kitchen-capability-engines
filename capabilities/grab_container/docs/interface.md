@@ -7,7 +7,7 @@
 ## What it does
 
 Grabs the food container (the tupperware) with a side pinch of its flat brim,
-and holds it a little above where it stood. `grab`:
+lifts it a little and brings it back to the `home` preset, holding it. `grab`:
 
 1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
    The gripper is empty here, so the move does not hold the tool level (`HOLD_NONE`).
@@ -41,6 +41,13 @@ and holds it a little above where it stood. `grab`:
      the gripper's orientation held (`HOLD_FIXED`), then a cuRobo raise turning the
      gripper level with the world. It needs a world without the counter: with it,
      cuRobo refuses the grasp (the fingers are inside its padding).
+1. **Return:** once the container is raised, back to the driver's `home` preset
+   (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
+   lifted the container at, so the container stays as level as it was on the
+   table, and the arm ends near the preset's joints (joints 1-4 within the
+   planner's 20 degrees), not on them. cuRobo doesn't model the held container.
+   Not raised: no return. Refused by the planner or the driver: the arm holds
+   where it lifted it, and `returned` is `false`.
 
 ![The wrist camera's frames with the old point (red X, on the inner edge) and the
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
@@ -99,10 +106,10 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `/grab_container/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/grab_container/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action | Params                                                                                                                                            | Result payload                                                                                                                                                                                      |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "ring", "raised", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
-| `park` | `execute` (bool, default `false`)                                                                                                                 | `{"executed", "note"}`                                                                                                                                                                              |
+| Action | Params                                                                                                                                            | Result payload                                                                                                                                                                                                  |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
+| `park` | `execute` (bool, default `false`)                                                                                                                 | `{"executed", "note"}`                                                                                                                                                                                          |
 
 `grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
@@ -139,7 +146,7 @@ In `execute()`:
 - `allow_execute` false (not mock): a "not started" notice with Done, then
   `execution_disabled` (recoverable). Nothing moves.
 - While it runs: a progress panel with **Stop** that names each step as `grab`
-  reports it (home, locate, view, detect, opening, approach, closing, raise).
+  reports it (home, locate, view, detect, opening, approach, closing, raise, return).
   Stop cancels the engine's own run, as the orchestrator's cancel does:
   `self.arm` stops the motion in flight and raises `Cancelled`. A "Stopped"
   notice then says what the hand was left holding (from the last step, e.g.
@@ -151,9 +158,10 @@ In `execute()`:
 - A failure from the open gripper's approach on, any other error, or an
   exception (e-stop, control taken, the detector's weights): a "failed" notice
   with the reason and what the hand holds, Done only, never retried.
-- Success: a Done notice ("The gripper closed on the tupperware's brim and
-  lifted it a little. Check by eye ..."; `grab` doesn't check the grip, and the
-  notice says so when the lift didn't run). Mock: "Mock: ... No arm motion."
+- Success: a Done notice ("The gripper closed on the tupperware's brim, lifted
+  it and brought it back to the start position. Check by eye ..."; `grab`
+  doesn't check the grip, and the notice says so when the lift or the return
+  didn't run). Mock: "Mock: ... No arm motion."
 
 While the brim is in the fingers the world state's gripper says so: `holding`
 is the selected `instance_id` from the grip that closed on it (mock and real

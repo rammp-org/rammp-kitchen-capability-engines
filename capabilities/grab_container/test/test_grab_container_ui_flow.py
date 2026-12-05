@@ -176,7 +176,7 @@ def load():
         "np": np,
         "SimpleNamespace": SimpleNamespace,
         "IMPEDANCE": "impedance",
-        "HOLD_LEVEL": 0,
+        "HOLD_LEVEL": 1,  # GoToPreset.Goal.HOLD_LEVEL
         "time": time,
     }
     exec(compile(module, str(NODE), "exec"), scope)
@@ -291,6 +291,9 @@ class _MockArm:
 
     last_error = "mock: no driver"
 
+    def __init__(self):
+        self.presets = []  # each go_to_preset's (args, kwargs)
+
     def not_ready(self):
         return None
 
@@ -298,6 +301,7 @@ class _MockArm:
         return True
 
     def go_to_preset(self, *a, **kw):
+        self.presets.append((a, kw))
         return True
 
     def go_to_ee_pose(self, *a, **kw):
@@ -359,6 +363,13 @@ def test_a_skipped_lift_is_said_on_done(scope):
     assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RAISED
 
 
+def test_a_failed_return_home_is_said_on_done(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx, steps=GRAB_STEPS, result={"executed": True, "raised": True, "returned": False})
+    run(scope, node, ctx)
+    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED
+
+
 def stop_now(run_ctx):
     """The user presses Stop while the arm moves: the cancel stops the motion and the arm call raises Cancelled,
     as self.arm does."""
@@ -375,6 +386,7 @@ def stop_now(run_ctx):
         ([("approach", 30.0)], "at or near the tupperware's brim; nothing is held"),
         ([("approach", 30.0), ("grasp", 70.0)], "it may be holding the tupperware"),
         ([("raise", 85.0)], "closed on the brim: check by eye"),
+        ([("raise", 85.0), ("return", 95.0)], "on the way back: check by eye"),
     ],
 )
 def test_stop_cancels_and_says_what_the_hand_holds(scope, steps, holds):
@@ -658,8 +670,8 @@ def test_mock_phase_s_paces_each_step_that_does_not_fail(scope):
     t0 = time.monotonic()
     out = node.execute("grab", {"execute": True}, ctx)
     assert out["mock"] and out["executed"]
-    # 8 reported steps, 7 of mock_phase_s's waits between them (none after the last)
-    assert time.monotonic() - t0 >= 7 * 0.05
+    # 9 reported steps, 8 of mock_phase_s's waits between them (none after the last)
+    assert time.monotonic() - t0 >= 8 * 0.05
 
 
 def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
@@ -721,6 +733,25 @@ def test_grab_writes_gripper_holding_as_the_gripper_closes(scope):
     assert ctx.world_writes == [{"gripper": {"holding": "food_container_1"}}]
 
 
+def test_grab_returns_home_holding_level_after_the_lift(scope):
+    """The real _grab: the start's home is HOLD_NONE (nothing held), the return after the lift is HOLD_LEVEL."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert node.arm.presets == [(("home",), {}), (("home",), {"orientation_hold": scope["HOLD_LEVEL"]})]
+    assert ctx.phases[-2:] == ["raise", "return"]
+    assert out["returned"] is True
+
+
+def test_grab_does_not_return_home_without_the_lift(scope):
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    scope["grasp"].grab = lambda *a, **kw: {"executed": True, "raised": False}
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert node.arm.presets == [(("home",), {})]  # the start's only
+    assert "returned" not in out
+
+
 def test_grab_does_not_write_world_state_without_a_selected_instance(scope):
     """A standalone/direct goal (never activated: instance_id stays "") leaves world state untouched, same as
     box_opening's own guard."""
@@ -742,7 +773,7 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
 
 
 def test_every_reported_step_has_words():
-    for phase, pct in GRAB_STEPS:
+    for phase, pct in [*GRAB_STEPS, ("return", 95.0)]:
         text, bar = UI_TEXT.progress(phase, pct)
         assert text.endswith(".") and bar is not None
     assert UI_TEXT.progress("grab", 100.0, "mock: nothing detected or moved")[1] is None
