@@ -11,7 +11,7 @@ and holds it a little above where it stood. `grab`:
 
 1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
 1. **Locate:** the scene segmenter's `food container` mask
-   (`/perception/object_detections`) and the scene camera's depth give a coarse
+   (`/perception/object_detections_raw`) and the scene camera's depth give a coarse
    position in `arm.frame`.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
@@ -84,7 +84,7 @@ Under `grab_by_brim` they are made by its first try and kept for its retries, un
 | `/scene_camera/color/image_raw`      | `sensor_msgs/Image`                            | yes      | Scene colour (the detections' pixels) |
 | `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Scene intrinsics                      |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Scene depth aligned to colour         |
-| `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | yes      | The scene segmenter's masks           |
+| `/perception/object_detections_raw`  | `rammp_perception_interfaces/ObjectDetections` | yes      | The scene segmenter's masks           |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes      | `arm.frame` \<- `camera_frame`        |
 
 ## Orchestrator interface
@@ -190,7 +190,7 @@ passes them as a params file.
 | `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
 | `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                             |
 | `camera_frame`            | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                |
-| `detections_topic`        | `"/perception/object_detections"`      | The scene segmenter's detections                                                                                                         |
+| `detections_topic`        | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                 |
 | `scene_color_topic`       | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                      |
 | `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
 | `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                       |

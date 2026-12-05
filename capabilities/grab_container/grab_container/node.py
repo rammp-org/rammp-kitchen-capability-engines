@@ -52,7 +52,7 @@ PARAMS = {
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",
     "camera_frame": "",
-    "detections_topic": "/perception/object_detections",
+    "detections_topic": "/perception/object_detections_raw",
     "scene_color_topic": "/scene_camera/color/image_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
