@@ -1,11 +1,7 @@
 """The fridge in cuRobo's collision world: the cabinet, the door at any angle and its handle, as boxes.
 
-cuRobo plans every fridge motion, so it has to see the fridge. The planner takes a world as a scene YAML it reads
-itself (/rammp_curobo/set_world with a path), so the node writes the scene into `planner_world_dir`, a directory the
-planner container mounts at the same path, and asks the planner to load it. The planner composes its config's layers
-into every world it loads (on flatbot the wheelchair's drive base, seat and occupant), so the chair stays in every
-plan; a pushed scene replaces the robot's own world.yaml, so it lists that world's layers again (`base_layers`:
-flatbot's floor). `restore` puts the robot's world back when the action ends.
+cuRobo plans every fridge motion against the action's boxes alongside the robot's boot world.
+Each update replaces the action's previous boxes. The action clears them when it ends.
 
 Every box is in arm_mount and unpadded: the planner adds its world_padding (2 cm) on every side. The door model is the
 door file's (door_common.common.DoorFrame): a slab `door_t` thick (the door with its bins) from the hinge to the free
@@ -13,11 +9,9 @@ edge over the door's height, turning about the hinge; the cabinet behind it, `bo
 standing out of the door's face. What a motion may touch decides which of them its world has (FridgeScene).
 """
 
-import os
-from pathlib import Path
+import time
 
 import numpy as np
-import yaml
 from door_common.common import DoorFrame, Refused, door_dims, say
 from scipy.spatial.transform import Rotation as R
 
@@ -28,7 +22,8 @@ HANDLE_WIDTH_M = 0.05
 HANDLE_MOUNTS_M = 0.05
 HANDLE_LENGTH_M = 8 * 0.0254  # for a door file without handle_length_m: the node's (configure_handle sets it)
 MIN_DIM_M = 0.002  # a piece of a cut slab thinner than this is left out
-SCENE_NAME = "fridge_world.yaml"
+OBSTACLE_PREFIX = "fridge_"
+CLEAR_S = 3.0
 
 
 def _yaw_deg(xy):
@@ -164,53 +159,40 @@ def configure_handle(length_m):
 
 
 class PlannerWorld:
-    """Pushes scenes into the cuRobo planner (self.arm.set_world) and puts the robot's own world back.
+    """Send collision boxes to cuRobo, with any extra boxes such as the level mount's chair stand-in."""
 
-    `write_dir`: where this node writes the scene; `planner_dir`: the same directory as the planner sees it (the
-    planner container mounts it; the same path in both by default). `base_layers`: layer files (as the planner sees
-    them) every pushed scene lists, standing in for the robot's world.yaml it replaces. `restore_world`: the world to
-    put back, resolved by the planner next to its config. `extra`: obstacle dicts every scene also has (the level
-    mount's stand-in for the chair)."""
-
-    def __init__(self, arm, write_dir, planner_dir=None, base_layers=(), restore_world="world.yaml", extra=()):
+    def __init__(self, arm, extra=()):
         self.arm = arm
-        self.write_dir = Path(write_dir)
-        self.planner_dir = Path(planner_dir or write_dir)
-        self.base_layers = list(base_layers)
-        self.restore_world = restore_world
         self.extra = list(extra)
+        self.sent = False
         self.loaded = None  # the obstacles the planner holds now (pushed by this action), None: not ours
         self.pushes = 0
 
     def push(self, obstacles, label):
-        """Make `obstacles` (+ `extra`) the planner's world. Nothing is sent if it holds exactly these already.
+        """Make `obstacles` (+ `extra`) the planner's added boxes. Nothing is sent if it holds exactly these already.
         Raises Refused if the planner refuses it."""
         obstacles = self.extra + list(obstacles)
         if obstacles == self.loaded:
             return
-        scene = {"base_frame": "arm_mount", "layers": self.base_layers, "obstacles": obstacles}
-        self.write_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.write_dir / f".{SCENE_NAME}.tmp"
-        tmp.write_text(f"# written by the fridge capability: {label}\n" + yaml.safe_dump(scene, sort_keys=False))
-        os.replace(tmp, self.write_dir / SCENE_NAME)
-        ok, msg = self.arm.set_world(str(self.planner_dir / SCENE_NAME))
+        self.sent = True  # an unanswered request may still land
+        ok, msg = self.arm.set_obstacles([dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles])
         if not ok:
-            self.loaded = None
-            raise Refused(f"the cuRobo planner refused the fridge's collision world ({label}): {msg}")
+            raise Refused(f"the cuRobo planner refused the fridge's collision boxes ({label}): {msg}")
         self.loaded = obstacles
         self.pushes += 1
 
-    def restore(self):
-        """Put the robot's own world back (also after a cancel). Says so if the planner refuses it."""
-        if self.loaded is None and not self.pushes:
+    def clear(self):
+        """Clear this action's boxes, including after a refusal or cancel."""
+        if not self.sent:
             return
+        self.sent = False
+        self.loaded, self.pushes = None, 0
         try:
-            ok, msg = self.arm.set_world(self.restore_world, even_if_cancelled=True)
+            ok, msg = self.arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
         except Exception as e:  # noqa: BLE001 -- the action is ending either way
             ok, msg = False, repr(e)
-        self.loaded, self.pushes = None, 0
         if not ok:
-            say(f"WARNING: could not put the planner's world back to {self.restore_world}: {msg}")
+            say(f"WARNING: could not clear the fridge's boxes from the planner: {msg}")
 
 
 def hand_corners(pos, quat, box):

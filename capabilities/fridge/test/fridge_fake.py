@@ -3,7 +3,7 @@ in this image).
 
 FakeCurobo answers the calls the fridge's planning makes, on the flatbot model these tests run on:
 plan_to_pose solves the goal with the node's own local IK (kinematics.Chain) and goes there in a
-straight joint-space line; blend joins the legs end to end; set_world records the world it is given;
+straight joint-space line; blend joins the legs end to end; set_obstacles records the boxes it is given;
 execute_joint_trajectory jumps to the trajectory's end; gripper records its call. It checks NO
 collisions -- that is cuRobo's, checked in data/curobo_sim's GPU harness: these tests cover the
 control flow, the worlds pushed, the trajectories sent and the files written. `unreachable(pos,
@@ -18,14 +18,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 from door_common import common as dc
 from door_common import open_door as shared
 
 from fridge import constants, motion, planning, world
 from fridge.kinematics import Chain
 from fridge.planning import Planner
-from fridge.world import PlannerWorld
+from fridge.world import OBSTACLE_PREFIX, PlannerWorld
 
 URDF = Path("/fixtures/urdf/flatbot.urdf")  # the 30-deg flatbot arm (rammp-arm-test's fixture)
 FRIDGE_START = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))  # the web app's Fridge pose
@@ -75,7 +74,7 @@ class FakeCurobo:
         self.fk = Chain(self.urdf)
         self.q, self.gripper_pos, self.estopped = np.asarray(q0, float), 0.0, False
         self.worlds = []  # every world pushed: its obstacle dicts (or the name, for a named world)
-        self.world_calls = []  # (world, even_if_cancelled)
+        self.world_calls = []  # (boxes, even_if_cancelled, deadline)
         self.sent = []  # execute_joint_trajectory's keyword arguments, per trajectory
         self.grips = []  # (position, force, speed)
         self.blends = []  # (number of legs, radii, speed scales, holds)
@@ -162,10 +161,9 @@ class FakeCurobo:
         qd[0] = qd[-1] = 0.0
         return Plan(True, "", t, q, qd, corner_m=np.zeros(len(legs) - 1))
 
-    def set_world(self, name, even_if_cancelled=False):
-        self.world_calls.append((name, even_if_cancelled))
-        path = Path(name)
-        self.worlds.append(yaml.safe_load(path.read_text())["obstacles"] if path.is_file() else name)
+    def set_obstacles(self, boxes, *, even_if_cancelled=False, deadline=None):
+        self.world_calls.append((boxes, even_if_cancelled, deadline))
+        self.worlds.append([dict(box, name=box["name"].removeprefix(OBSTACLE_PREFIX)) for box in boxes])
         return True, ""
 
     # -- the driver --
@@ -213,7 +211,7 @@ def fridge(request, tmp_path, monkeypatch):
     monkeypatch.setattr(open_door, "PLACEMENT_SEARCH_S", 0.0)
     dc.set_camera(type("NoFrames", (), {"grab": lambda self: None})())
     arm = FakeCurobo()
-    planner_world = PlannerWorld(arm, tmp_path / "worlds", base_layers=["/config/robot/curobo/layer_mebot_floor.yaml"])
+    planner_world = PlannerWorld(arm)
     yield arm, Planner(arm, planner_world, arm.fk), planner_world
     dc.set_camera(None)
     for m, v in zip((dc, shared, constants, world, motion), saved, strict=True):

@@ -1,11 +1,7 @@
 """The fridge in cuRobo's collision world: the cabinet, the door at any angle and its handle, as boxes.
 
-cuRobo plans every fridge motion, so it has to see the fridge. The planner takes a world as a scene YAML it reads
-itself (/rammp_curobo/set_world with a path), so the node writes the scene into `planner_world_dir`, a directory the
-planner container mounts at the same path, and asks the planner to load it. The planner composes its config's layers
-into every world it loads (on flatbot the wheelchair's drive base, seat and occupant), so the chair stays in every
-plan; a pushed scene replaces the robot's own world.yaml, so it lists that world's layers again (`base_layers`:
-flatbot's floor). `restore` puts the robot's world back when the action ends.
+cuRobo plans every fridge motion against the action's boxes alongside the robot's boot world.
+Each update replaces the action's previous boxes. The action clears them when it ends.
 
 Every box is in arm_mount and unpadded: the planner adds its world_padding (2 cm) on every side. The door model is the
 door file's (door_common.common.DoorFrame): a slab `door_t` thick (the door with its bins) from the hinge to the free
@@ -13,7 +9,6 @@ edge over the door's height, turning about the hinge; the cabinet behind it, `bo
 standing out of the door's face. What a motion may touch decides which of them its world has (FridgeScene).
 """
 
-import os
 import time
 from pathlib import Path
 
@@ -33,7 +28,8 @@ HANDLE_WIDTH_M = 0.05
 HANDLE_MOUNTS_M = 0.05
 HANDLE_LENGTH_M = 8 * 0.0254  # for a door file without handle_length_m: the node's (configure_handle sets it)
 MIN_DIM_M = 0.002  # a piece of a cut slab thinner than this is left out
-SCENE_NAME = "fridge_world.yaml"
+OBSTACLE_PREFIX = "fridge_hook_"
+CLEAR_S = 3.0
 
 
 def _yaw_deg(xy):
@@ -264,39 +260,19 @@ def configure_handle(length_m):
 
 
 class PlannerWorld:
-    """Pushes scenes into the cuRobo planner (self.arm.set_world) and puts the robot's own world back.
+    """Send collision boxes to cuRobo, with any extra boxes such as the level mount's chair stand-in."""
 
-    `write_dir`: where this node writes the scene; `planner_dir`: the same directory as the planner sees it (the
-    planner container mounts it; the same path in both by default). `base_layers`: layer files (as the planner sees
-    them) every pushed scene lists, standing in for the robot's world.yaml it replaces. `restore_world`: the world to
-    put back, resolved by the planner next to its config. `extra`: obstacle dicts every scene also has (the level
-    mount's stand-in for the chair)."""
-
-    def __init__(
-        self,
-        arm,
-        write_dir,
-        planner_dir=None,
-        base_layers=(),
-        restore_world="world.yaml",
-        extra=(),
-        *,
-        sweep_config=None,
-    ):
+    def __init__(self, arm, extra=(), *, sweep_config=None):
         self.arm = arm
-        self.write_dir = Path(write_dir)
-        self.planner_dir = Path(planner_dir or write_dir)
-        self.base_layers = list(base_layers)
-        self.restore_world = restore_world
         self.extra = list(extra)
         self.sweep_config = sweep_config
         self._sweep_boxes = None
         self._budget_settings = None
         self._fit_cache = {}
-        self.restore_needed = False
+        self.sent = False
         self.loaded = None  # the obstacles the planner holds now (pushed by this action), None: not ours
         self.pushes = 0
-        self.push_s = 0.0  # time spent pushing worlds (writing the scene, the planner loading it)
+        self.push_s = 0.0  # time spent updating collision boxes
         self.on_push = None  # (obstacles, label) after each world the planner accepted: a live view (stage_viz)
 
     def door_sweep_boxes(self):
@@ -327,7 +303,13 @@ class PlannerWorld:
                     padding = float(settings.get("world_padding", padding))
                     if budget < 1 or not np.isfinite(padding) or padding < 0:
                         raise ValueError("invalid collision cache capacity or world padding")
-                    layers = {(path.parent / name).resolve() for name in [*config.get("layers", []), *self.base_layers]}
+                    # Reserve room for the planner's boot obstacles in the local box budget.
+                    layers = {(path.parent / name).resolve() for name in config.get("layers", [])}
+                    if config.get("world"):
+                        boot_path = path.parent / config["world"]
+                        boot_world = yaml.safe_load(boot_path.read_text())
+                        reserved += len(boot_world.get("obstacles", [])) + len(boot_world.get("objects", []))
+                        layers.update((boot_path.parent / name).resolve() for name in boot_world.get("layers", []))
                     for layer in layers:
                         reserved += len(yaml.safe_load(layer.read_text())["obstacles"])
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as e:
@@ -337,7 +319,7 @@ class PlannerWorld:
 
     @timing.timed("world_push")
     def push(self, obstacles, label, *, deadline=None):
-        """Make `obstacles` (+ `extra`) the planner's world. Nothing is sent if it holds exactly these already.
+        """Make `obstacles` (+ `extra`) the planner's added boxes. Nothing is sent if it holds exactly these already.
         Raises Refused if the planner refuses it."""
         obstacles = list(obstacles)
         required = obstacles
@@ -346,7 +328,10 @@ class PlannerWorld:
         required = [box for box in self.extra if not box["name"].startswith("room_")] + required
         settings = self._box_budget()
         count = len(required)
-        if count + len(surrounding) + settings["reserved"] > settings["budget"]:
+        # Send invalid dimensions as-is so the planner refuses the entire update.
+        if count + len(surrounding) + settings["reserved"] > settings["budget"] and all(
+            all(dim > 0 for dim in box["dims"]) for box in obstacles + self.extra
+        ):
             if count not in self._fit_cache:
                 fitted = world_budget.fit_boxes(required, surrounding, label=label, **settings)
                 self._fit_cache[count] = fitted[: len(fitted) - count]
@@ -357,36 +342,31 @@ class PlannerWorld:
         if obstacles == self.loaded:
             return
         t0 = time.monotonic()
-        scene = {"base_frame": "arm_mount", "layers": self.base_layers, "obstacles": obstacles}
-        self.write_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.write_dir / f".{SCENE_NAME}.tmp"
-        tmp.write_text(f"# written by the fridge capability: {label}\n" + yaml.safe_dump(scene, sort_keys=False))
-        os.replace(tmp, self.write_dir / SCENE_NAME)
-        kwargs = {} if deadline is None else {"deadline": deadline}
-        self.restore_needed = True
-        self.loaded = None
-        ok, msg = self.arm.set_world(str(self.planner_dir / SCENE_NAME), **kwargs)
+        self.sent = True  # an unanswered request may still land
+        ok, msg = self.arm.set_obstacles(
+            [dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles], deadline=deadline
+        )
         if not ok:
-            raise Refused(f"the cuRobo planner refused the fridge's collision world ({label}): {msg}")
+            raise Refused(f"the cuRobo planner refused the fridge's collision boxes ({label}): {msg}")
         self.loaded = obstacles
         self.pushes += 1
         self.push_s += time.monotonic() - t0
         if self.on_push is not None:
             self.on_push(obstacles, label)
 
-    @timing.timed("world_restore")
-    def restore(self):
-        """Put the robot's own world back (also after a cancel). Says so if the planner refuses it."""
-        if not self.restore_needed:
+    @timing.timed("world_clear")
+    def clear(self):
+        """Clear this action's boxes, including after a refusal or cancel."""
+        if not self.sent:
             return
+        self.sent = False
+        self.loaded, self.pushes, self.push_s = None, 0, 0.0
         try:
-            ok, msg = self.arm.set_world(self.restore_world, even_if_cancelled=True)
+            ok, msg = self.arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
         except Exception as e:  # noqa: BLE001 -- the action is ending either way
             ok, msg = False, repr(e)
-        self.loaded, self.pushes, self.push_s = None, 0, 0.0
-        self.restore_needed = False
         if not ok:
-            say(f"WARNING: could not put the planner's world back to {self.restore_world}: {msg}")
+            say(f"WARNING: could not clear the fridge's boxes from the planner: {msg}")
 
 
 def hand_corners(pos, quat, box):
