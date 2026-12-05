@@ -49,12 +49,10 @@ It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect
 microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out, `container_prompt` on
 `/wrist_camera/color/image_raw`). Through `self.arm` it also uses the arm driver and
 the cuRobo planner (`plan_to_pose` with `HOLD_LEVEL` for place, no hold for take-out approach and `HOLD_FIXED` for exit,
-and `set_world`). Take-out loads `take_approach_world` and requires the planner to confirm the platform,
-seat and person config layers and the floor scene layer. It executes the returned approach trajectory
-with the driver's `execute_joint_trajectory`; insertion/lift keep local IK and insertion impedance.
+and `set_obstacles` for task-owned boxes). The planner keeps its robot collision scene.
+Take-out executes the returned approach trajectory with the driver's `execute_joint_trajectory`; insertion/lift keep local IK and insertion impedance.
 Exit is preplanned before approach and replanned from the measured lifted joints, with no local fallback.
-The planner must run the current flatbot configuration from rammp-deployments; this change does not
-update or restart the running planner.
+The planner deployment supplies the robot collision scene.
 
 ## Orchestrator interface
 
@@ -101,10 +99,9 @@ service. JSON shapes are documented in [UI_JSON_SCHEMA.md](../../../docs/UI_JSON
 ### take_out from the fridge (direct goals): the collision gap
 
 `take_out` with `"site": "fridge"` is the microwave take-out with the fridge's settings:
-`fridge_take_home_joints` (viewing pose), `fridge_take_approach_world`, `fridge_grasp_up`, `fridge_reach_in`;
-its messages name the fridge. Its only collision-checked leg is cuRobo's approach, and its world
-(`/config/robot/curobo/world.yaml`: chair, user, floor) has **no fridge cabinet, shelves or open door**; the
-reach in, lift and back-out are not checked against anything. The fridge capability models the door
+`fridge_take_home_joints` (viewing pose), `fridge_grasp_up`, `fridge_reach_in`;
+its messages name the fridge. Its only collision-checked leg is cuRobo's approach, and the planner's robot scene has **no fridge cabinet,
+shelves or open door**. The reach in, lift and back-out are not checked against anything. The fridge capability models the door
 (`fridge/world.py`, from the door file `door.json` its open saves in its own `data_dir`), but that is not
 available here: the door file lives in the fridge container's `/fridge_data` (not mounted in this one), its
 positions are in `arm_mount` as of the open and go stale if the wheelchair moves after it (the fridge's close
@@ -117,9 +114,8 @@ could be added. Until that is done and tried, an **executing** fridge take-out (
 viewing pose.
 
 `arm.service_call_s` is 30 seconds in the microwave launch file and deployment
-fragments, allowing cuRobo's collision-world reload to finish on Snorlax. The
-launch argument `service_call_s` overrides this value. The shared engine default
-remains 10 seconds when running the executable directly without a parameter file.
+fragments. The launch argument `service_call_s` overrides this value. The executable
+uses the shared engine default of 10 seconds when run without a parameter file.
 
 Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 
@@ -127,7 +123,6 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | ---------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                       |
 | `state_dir`                                                | `/config/microwave_grab`                      | Plans and the descent recordings                                                                                                    |
-| `worlds_dir`                                               | `/home/snorlax/.ros/rammp_box_opening/worlds` | cuRobo's world files; the planner's container sees it at the same path                                                              |
 | `frames`                                                   | `3`                                           | Locate: this many consecutive detected frames must agree                                                                            |
 | `agree_m`, `agree_deg`                                     | `0.01`, `2.0`                                 | ... within this of their median                                                                                                     |
 | `timeout_s`                                                | `20.0`                                        | Locate (with the "microwave" frame): give up after this (s)                                                                         |
@@ -144,10 +139,8 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`            | Joint impedance for the lowering, the gripper opening and the release tilt                                                          |
 | `flange_to_tip`                                            | `0.17955`                                     | Flange face to the closed fingertips (m)                                                                                            |
 | `depth_topic`, `camera_info_topic`, `detections_topic`     | the scene camera's                            | Locate's topics (the 3D detections are not used)                                                                                    |
-| `take_approach_world`                                      | `/config/robot/curobo/world.yaml`             | take_out: world path inside the planner container; must confirm flatbot layers and floor                                            |
 | `take_approach_speed_scale`                                | `0.3`                                         | take_out: fraction of planned approach speed, finite and in (0, 1\]                                                                 |
 | `fridge_take_home_joints`                                  | the fridge start pose (rad)                   | take_out site fridge: the viewing pose, arm_joint_1..7 (rad). Default: fridge `START_JOINTS_DEG`; untried as a take-out pose        |
-| `fridge_take_approach_world`                               | `/config/robot/curobo/world.yaml`             | take_out site fridge: the approach world (planner path); same layer checks. The default has no fridge in it                         |
 | `fridge_grasp_up`, `fridge_reach_in`                       | `0.035`, `0.30`                               | take_out site fridge: `grasp_up` and `reach_in` (m); the microwave's values, untuned for the fridge                                 |
 | `fridge_accept_unmodeled_door`                             | `false`                                       | Lets an executing fridge take-out run although nothing it plans knows the fridge or its open door (attended runs only)              |
 | `wrist_topics`                                             | the wrist camera's colour, depth, camera_info | take_out: the camera the rim is found on                                                                                            |
@@ -275,15 +268,12 @@ are in `arm_mount`, not an appliance-fixed frame.
 The opener defaults to `/microwave_data/door.json`. Its real fragment mounts
 host `/tmp/microwave_data` there. The grab real fragment mounts that same directory
 read-only. Override these mappings together if the deployment uses another path.
-Native launch also accepts `door_geometry_file:=...` and `worlds_dir:=...`.
+Native launch also accepts `door_geometry_file:=...`.
 
-The generated YAML and companion geometry JSON are saved in `worlds_dir`.
-The **planner container must mount that directory at the same absolute path**.
-The scene includes the configured floor layer; cuRobo retains its persistent
-platform/seat/person layers. Layer acknowledgements are required before HOME.
-The scene stays loaded for the entire take-out, then the configured
-`take_approach_world` is restored even on failure/cancellation. A failed restore
-is reported as STOPPED and is not offered as an automatic retry.
+The node saves the geometry locally in `state_dir/last_microwave_scene.json` and sends
+the shell and door boxes to cuRobo before HOME. The planner retains the robot
+collision scene. The boxes stay in place for the take-out, with bounded cleanup
+on success, failure or cancellation. The orchestrator also resets cuRobo on exit.
 
 HOME and approach are cuRobo-planned against the model. Local insertion, lift,
 and withdrawal keep their existing IK geometry and impedance behavior, with
@@ -294,14 +284,13 @@ tracking error or impedance deflection. **The held container is not modelled.**
 Direct fridge goals retain their earlier behavior and do not use this scene.
 Mock mode skips geometry acquisition and arm access.
 
-| Parameter               | Default                                         | Meaning                                              |
-| ----------------------- | ----------------------------------------------- | ---------------------------------------------------- |
-| `door_geometry_file`    | `/microwave_data/door.json`                     | Opener's saved geometry, mounted read-only           |
-| `door_open_angle_deg`   | `90.0`                                          | Assumed outward opening at the left hinge            |
-| `door_alignment_m`      | `0.08`                                          | Maximum saved/live front and left-hinge disagreement |
-| `door_alignment_deg`    | `10.0`                                          | Maximum saved/live front-normal disagreement         |
-| `microwave_wall_m`      | `0.02`                                          | Model back-wall thickness, metres                    |
-| `microwave_base_layers` | `[/config/robot/curobo/layer_mebot_floor.yaml]` | Floor scene layers, resolved inside planner          |
+| Parameter             | Default                     | Meaning                                              |
+| --------------------- | --------------------------- | ---------------------------------------------------- |
+| `door_geometry_file`  | `/microwave_data/door.json` | Opener's saved geometry, mounted read-only           |
+| `door_open_angle_deg` | `90.0`                      | Assumed outward opening at the left hinge            |
+| `door_alignment_m`    | `0.08`                      | Maximum saved/live front and left-hinge disagreement |
+| `door_alignment_deg`  | `10.0`                      | Maximum saved/live front-normal disagreement         |
+| `microwave_wall_m`    | `0.02`                      | Model back-wall thickness, metres                    |
 
 `take_clear_min` (default `0.005` m, 5 mm) gates the local grab arm/gripper paths.
 `clear_min` remains 0.01 m for the copied direct placement behavior.
@@ -310,18 +299,12 @@ New parameter defaults are listed in both deployment fragments.
 Validation so far uses offline synthetic geometry and mocked lifecycle/planning
 checks. This model has not been validated on the robot or in a live cuRobo run.
 
-### Active cuRobo configuration
+### Local collision checks for staged grasp actions
 
-`planner_config` (default `/config/robot/curobo/planner.yaml`) is mounted from
-this host's active robot configuration. Microwave retrieval reads the persistent
-layer names and box counts from that config and requires cuRobo to acknowledge
-exactly those layers when loading the microwave collision scene. Gen 1.5 requires
-seat (17 boxes) and person (3 boxes), without Flatbot's platform. The floor is
-still required separately in the scene. The arm model comes from the driver's
-robot description; the microwave shell and open-door boxes augment the scene.
-`worlds_dir` must be a writable directory visible at the same path inside the
-planner. On this Jetson it can be `/config/robot/curobo/door_world`, with that
-subdirectory mounted writable inside the otherwise read-only robot config.
+`planner_config` (default `/config/robot/curobo/planner.yaml`) supplies the persistent
+layer geometry for the PyBullet checks used by `move_to_grasp` and `finish_grasp`.
+The capability reads this robot configuration locally. cuRobo manages its own robot
+collision scene and receives only the added microwave boxes.
 
 ### Cavity-registered door and retrieval HOME
 

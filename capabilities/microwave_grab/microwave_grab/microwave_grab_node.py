@@ -48,7 +48,7 @@ For place, only the first motion (side shift, transit) is checked against the
 microwave; from the line in on nothing is collision-checked. Any check that fails refuses with the reason.
 
   take_out with `"site": "fridge"`: the same take-out with the fridge's settings (fridge_take_home_joints,
-             fridge_take_approach_world, fridge_grasp_up, fridge_reach_in). Its approach world has no fridge, shelves
+             fridge_grasp_up, fridge_reach_in). The planner has no model of the fridge, shelves
              or open door, so an executing fridge take-out is refused unless fridge_accept_unmodeled_door is true.
              Direct goals only: the UI has no fridge grab.
 
@@ -78,14 +78,13 @@ from . import collision_world, microwave_detection, place_motion, rim_detection,
 # the fridge take-out's own settings: take_out's setting <- this node's parameter
 FRIDGE_TAKE = {
     "take_home_joints": "fridge_take_home_joints",
-    "take_approach_world": "fridge_take_approach_world",
     "grasp_up": "fridge_grasp_up",
     "reach_in": "fridge_reach_in",
 }
 SITES = ("microwave", "fridge")
 FRIDGE_DOOR_GAP = (
-    "the fridge take-out is not collision-checked against the fridge: cuRobo's approach world has only the chair, "
-    "the user and the floor (not the cabinet, its shelves or the open door), and the reach in, lift and back-out are "
+    "the fridge take-out is not collision-checked against the fridge: cuRobo uses the robot's collision scene, "
+    "which has no cabinet, shelves or open door, and the reach in, lift and back-out are "
     "not checked at all. Set fridge_accept_unmodeled_door:=true only for an attended run with a clear path"
 )
 
@@ -100,7 +99,6 @@ PARAMS = {
     "microwave_wall_m": 0.02,
     "microwave_panel_width_m": 0.127,
     "microwave_border_m": 0.0254,
-    "microwave_base_layers": ["/config/robot/curobo/layer_mebot_floor.yaml"],
     "record_bag": True,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
@@ -150,13 +148,9 @@ PARAMS = {
     "take_clear_min": 0.005,  # local grab path clearance, metres
     # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
     "tilt_max_deg": 2.0,
-    # cuRobo's world files go here; the planner's container must see this directory at the SAME path
-    "worlds_dir": "/home/snorlax/.ros/rammp_box_opening/worlds",
     # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
     # (side shift + transit + line in, one motion) and the back-out
     "insert_speed": 0.16,
-    # Resolved inside the planner container; its config must load flatbot's platform, seat and person.
-    "take_approach_world": "/config/robot/curobo/world.yaml",
     "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_pullback_m": 0.05,
@@ -182,9 +176,6 @@ PARAMS = {
         1.9205603088945604,
         0.04363323129985824,
     ],
-    # ... its approach world (inside the planner container; same layer checks as take_approach_world). The default has
-    # no fridge in it
-    "fridge_take_approach_world": "/config/robot/curobo/world.yaml",
     # ... its grasp height over the detected point and line-in length (m): the microwave's values, untuned here
     "fridge_grasp_up": 0.035,
     "fridge_reach_in": 0.30,
@@ -647,8 +638,7 @@ class Capability(CapabilityEngine):
                 1,
             )
             cv2.imwrite(str(self.state_dir / "camera_alignment" / f"{name}.png"), image)
-        record = json.loads((self.state_dir / "grasp_reached_scene.json").read_text())
-        saved = json.loads(Path(record["world_file"]).with_suffix(".json").read_text())
+        saved = collision_world.read_saved_scene(self.state_dir / "grasp_reached_scene.json")
         corners = np.asarray(saved["opening_corners"])
         edge = corners[1] - corners[0]
         normal = np.cross(edge, [0, 0, 1])
@@ -754,20 +744,11 @@ class Capability(CapabilityEngine):
             if np.linalg.norm(endpoint - model.fk(qs[-1])[:3, 3]) > place_motion.END_TOL:
                 raise place_motion.Refused(f"{name} endpoint error; holding position")
 
-        record = json.loads((self.state_dir / "grasp_reached_scene.json").read_text())
-        scene_path = Path(record["world_file"])
-        scene = {"metadata": {"obstacles": yaml.safe_load(scene_path.read_text())["obstacles"]}}
-        expected_layers = collision_world.planner_layers(c["planner_config"])
-        with collision_world.loaded_world(
-            self.arm,
-            scene_path,
-            c["take_approach_world"],
-            lambda arm, world, logger: take_out.set_approach_world(arm, world, logger, expected_layers),
-            log,
-        ):
+        saved = collision_world.read_saved_scene(self.state_dir / "grasp_reached_scene.json")
+        with collision_world.loaded_obstacles(self.arm, saved["obstacles"], log):
             config_path = Path(c["planner_config"])
             config = yaml.safe_load(config_path.read_text())
-            obstacles = list(scene["metadata"]["obstacles"])
+            obstacles = list(saved["obstacles"])
             for layer in list(config["layers"]) + ["layer_mebot_floor.yaml"]:
                 layer_path = Path(layer)
                 if not layer_path.is_absolute():
@@ -933,44 +914,45 @@ class Capability(CapabilityEngine):
     def _place(self, model, execute, ctx, log):
         c = self.cfg
         q0 = np.asarray(self.arm.raw_joints(), dtype=float)
-        oven, loc, boxes, world, world_info, stamp = self._oven_world(ctx, log)
-        checker = place_motion.Checker(model, boxes)
-        try:
-            # 4-5. the first heading that passes every stage
-            ctx.progress("plan", 0.0)
-            cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
-            summary, record = place_motion.summarize(
-                model, q0, loc, oven, world, world_info, boxes, cand, plan, res, attempts, c
-            )
-            path = self._save_plan(record, stamp)
-            summary["plan_file"] = str(path)
-            log(
-                f"plan: side shift {cand['shift_cm']:+.0f} cm, heading {cand['offset_deg']:+.0f} deg, clearance "
-                + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
-                + f", tilt {summary['max_tilt_deg']:.1f} deg, approach (shift + transit + line in "
-                f"{cand['insert_m'] * 100:.0f} cm) in {summary['duration_s']['approach']:.1f} s -> {path}"
-            )
-            if not execute:
-                log("DRY RUN -- all checks passed, nothing commanded")
-                return {"executed": False, "plan": summary}
-            # 6. execute
-            with _started("place"):
-                result = place_motion.run_place(
-                    self.arm,
-                    model,
-                    q0,
-                    oven,
-                    cand,
-                    plan,
-                    c,
-                    ctx,
-                    log,
-                    self.state_dir / "descents",
-                    res,
+        oven, loc, boxes, curobo_boxes, world_info, stamp = self._oven_obstacles(ctx, log)
+        with collision_world.loaded_obstacles(self.arm, curobo_boxes, log):
+            checker = place_motion.Checker(model, boxes)
+            try:
+                # 4-5. the first heading that passes every stage
+                ctx.progress("plan", 0.0)
+                cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
+                summary, record = place_motion.summarize(
+                    model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, c
                 )
-            return {**result, "plan": summary}
-        finally:
-            checker.close()
+                path = self._save_plan(record, stamp)
+                summary["plan_file"] = str(path)
+                log(
+                    f"plan: side shift {cand['shift_cm']:+.0f} cm, heading {cand['offset_deg']:+.0f} deg, clearance "
+                    + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
+                    + f", tilt {summary['max_tilt_deg']:.1f} deg, approach (shift + transit + line in "
+                    f"{cand['insert_m'] * 100:.0f} cm) in {summary['duration_s']['approach']:.1f} s -> {path}"
+                )
+                if not execute:
+                    log("DRY RUN -- all checks passed, nothing commanded")
+                    return {"executed": False, "plan": summary}
+                # 6. execute
+                with _started("place"):
+                    result = place_motion.run_place(
+                        self.arm,
+                        model,
+                        q0,
+                        oven,
+                        cand,
+                        plan,
+                        c,
+                        ctx,
+                        log,
+                        self.state_dir / "descents",
+                        res,
+                    )
+                return {**result, "plan": summary}
+            finally:
+                checker.close()
 
     def _take_out(
         self,
@@ -1007,9 +989,6 @@ class Capability(CapabilityEngine):
             )
         ctx.checkpoint()
         try:
-            world_message = (
-                scene["message"] if scene else take_out.set_approach_world(self.arm, c["take_approach_world"], log)
-            )
             q0 = take_out.prepare_home(
                 self.arm, c["take_home_joints"], execute, c["take_approach_speed_scale"], ctx, log
             )
@@ -1065,7 +1044,7 @@ class Capability(CapabilityEngine):
         summary = dict(
             site=site,
             home_joints=list(c["take_home_joints"]),
-            approach_world=world_message,
+            obstacle_update=scene["message"] if scene else None,
             microwave_collision_model=scene["metadata"] if scene else None,
             approach_collision_checked=True,
             insertion_collision_checked=scene is not None,
@@ -1120,24 +1099,14 @@ class Capability(CapabilityEngine):
         """Observe the shell before HOME; keep it in cuRobo until retrieval ends."""
         c = self.cfg
         if use_saved_scene:
-            record = json.loads((self.state_dir / "grasp_reached_scene.json").read_text())
-            path = Path(record["world_file"])
-            metadata = json.loads(path.with_suffix(".json").read_text())
-            expected = collision_world.planner_layers(c["planner_config"])
-            log(f"using verified static microwave scene: {path}")
-            with collision_world.loaded_world(
-                self.arm,
-                path,
-                c["take_approach_world"],
-                lambda arm, world, logger: take_out.set_approach_world(arm, world, logger, expected),
-                log,
-            ) as message:
+            metadata = collision_world.read_saved_scene(self.state_dir / "grasp_reached_scene.json")
+            log("using verified static microwave scene")
+            with collision_world.loaded_obstacles(self.arm, metadata["obstacles"], log) as message:
                 yield dict(message=message, metadata=metadata)
             return
         ctx.checkpoint()
         ctx.progress("microwave_model", 0.0)
         try:
-            expected_layers = collision_world.planner_layers(c["planner_config"])
             door = collision_world.read_door(c["door_geometry_file"])
             topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
             loc = microwave_detection.locate(
@@ -1190,29 +1159,18 @@ class Capability(CapabilityEngine):
                 panel_width_m=c["microwave_panel_width_m"],
                 border_m=c["microwave_border_m"],
                 home_source="measured successful tupperware-detection pose, 2026-11-18",
-                expected_config_layers=expected_layers,
                 obstacles=boxes,
-            )
-            path = collision_world.write_scene(
-                c["worlds_dir"], rammp_arm.FRAME, c["microwave_base_layers"], boxes, metadata
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise collision_world.InvalidGeometry(f"microwave collision model unavailable: {error}") from error
-        metadata["world_file"] = str(path)
-        log(f"microwave collision world: {path} (shell, control panel, left door)")
+        self._save("last_microwave_scene.json", metadata)
+        log("microwave collision model: shell, control panel, left door")
         ctx.checkpoint()
-        with collision_world.loaded_world(
-            self.arm,
-            path,
-            c["take_approach_world"],
-            lambda arm, world, logger: take_out.set_approach_world(arm, world, logger, expected_layers),
-            log,
-        ) as message:
+        with collision_world.loaded_obstacles(self.arm, boxes, log) as message:
             yield dict(message=message, metadata=metadata)
 
-    def _oven_world(self, ctx, log):
-        """locate the oven (scene camera), its one obstacle box, cuRobo's world set: (oven, loc, boxes, world file,
-        world info, stamp)."""
+    def _oven_obstacles(self, ctx, log):
+        """Locate the oven and build its local and planner obstacle boxes."""
         c = self.cfg
 
         # 2. locate
@@ -1245,34 +1203,13 @@ class Capability(CapabilityEngine):
             oven, shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]
         )
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        world = self._write_world(curobo_boxes, stamp)
-        ok, msg = self.arm.set_world(str(world))
         log(
             f"world: the microwave as one box from {world_info['points']} depth points, in oven coordinates (cm) "
-            f"along {world_info['along_cm']}, across {world_info['across_cm']}, up {world_info['up_cm']} -> {world}"
+            f"along {world_info['along_cm']}, across {world_info['across_cm']}, up {world_info['up_cm']}"
         )
-        if not ok:
-            raise place_motion.Refused(f"cuRobo's set_world({world}) failed: {msg}")
-
-        return oven, loc, boxes, world, world_info, stamp
+        return oven, loc, boxes, curobo_boxes, world_info, stamp
 
     # -- state files -----------------------------------------------------------------------------
-
-    def _write_world(self, boxes, stamp):
-        """cuRobo's world file in worlds_dir (the planner reads it at this same absolute path)."""
-        directory = Path(self.cfg["worlds_dir"])
-        if not directory.is_absolute():
-            raise place_motion.Refused(
-                f"worlds_dir {directory} is not an absolute path: the planner reads the file by its path"
-            )
-        path = directory / f"microwave_grab_{stamp}.yaml"
-        try:
-            place_motion.write_world(path, boxes, rammp_arm.FRAME)
-        except OSError as e:
-            raise place_motion.Refused(
-                f"can't write cuRobo's world {path} ({e}) -- set worlds_dir, mounted in both containers"
-            ) from e
-        return path
 
     def _save_plan(self, record, stamp):
         path = self.state_dir / "plans" / f"plan_{stamp}.json"
