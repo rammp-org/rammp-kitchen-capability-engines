@@ -452,7 +452,7 @@ def make_take(execute=True, half_w=20, images=None, **over):
     cfg = dict(PARAMS); cfg.update(take_timeout_s=3.0); cfg.update(over)
     eng, ctx = Engine(), Ctx()
     eng.wrist_depth, eng.wrist_labels = images or _wrist_images(half_w)
-    eng.sam3 = FakeSam3(eng); eng.wrist_on = True
+    eng.fpm_sam3 = FakeSam3(eng); eng.wrist_on = True
     eng.arm.q[3] = 2.539           # J4 145.5 deg: past move_cartesian's 144 deg guard
     eng.arm.object_at = np.array([0.93, 0.0, 0.5])
     return eng, ctx, TakeOutSession(eng, ctx, cfg, execute=execute, speed=1.0)
@@ -541,7 +541,7 @@ print("   inside the corridor every move is level (but the 2 cm lift off the she
 
 # 20. no live fridge_frame, but the last peer's homing plane: used
 eng, ctx, s = shelf_take()
-eng.last_fridge_plane = (np.array([1.0, 0, 0]), np.array([1.6, 0, 0.5]), time.monotonic() - 30)
+eng.fpm_last_fridge_plane = (np.array([1.0, 0, 0]), np.array([1.6, 0, 0.5]), time.monotonic() - 30)
 th, box = run_take(s); pump(eng, 4.0); th.join(3)
 print("20 from the last peer:", box["out"]["plan"]["corridor"])
 assert "last peer" in box["out"]["plan"]["corridor"]
@@ -622,7 +622,7 @@ print("   below front_min_score ignored; stale: not used, not published")
 # 24. scene homing on the front (scene_source auto): ee_link 0.10 m in front, 3/4 across the face
 eng, ctx, s = make(scene_homing=True)
 tracker.max_age_s = 5.0; node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE))
-eng.front = tracker
+eng.fpm_front = tracker
 th, box = run_bg(s, teleop=False, max_teleop_s=None)
 pump(eng, 2.0); th.join(3)
 g = eng.arm.gotos[0][0]
@@ -639,7 +639,7 @@ class FixedFront:
     def latest(self, max_age_s=None): return (self.front, 0.3, "fridge_1")
     def wait(self, ctx, wait_s): return self.latest()
 eng, ctx, s = shelf_take()
-eng.front = FixedFront(ff.front_from_box(np.array([1.4, 0.0, 0.5]), np.eye(3), np.array([0.5, 0.6, 1.2]),
+eng.fpm_front = FixedFront(ff.front_from_box(np.array([1.4, 0.0, 0.5]), np.eye(3), np.array([0.5, 0.6, 1.2]),
                                          np.array([1.0, 0, 0]), UP))   # front plane x 1.15 -> corridor x 1.10
 th, box = run_take(s); pump(eng, 3.0); th.join(3)
 plan = box["out"]["plan"]; appr = eng.arm.carts[0][0]
@@ -679,7 +679,7 @@ print("   an occluded track is still used when it is the only fridge (the arm in
 # 28. the first scene-homing goal can't be planned (IK_FAIL below 0.30 m, like the seat/person
 #     boxes): the candidates are planned, nothing moving, and the first that plans is the goal
 eng, ctx, s = make(scene_homing=True)
-eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
                                          np.array([1.0, 0, 0]), UP))    # front plane x 0.6, centre z 0.26
 eng.arm.unreachable = lambda p: p[2] < 0.30
 th, box = run_bg(s, teleop=False, max_teleop_s=None)
@@ -691,7 +691,7 @@ assert len(eng.arm.gotos) == 1 and abs(g[2] - 0.36) < 1e-6 and abs(g[0] - 0.55) 
 
 # 29. none can be planned: skipped with the reason, nothing moves, then as before (search)
 eng, ctx, s = make(scene_homing=True)
-eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
                                          np.array([1.0, 0, 0]), UP))
 eng.arm.unreachable = lambda p: True
 th, box = run_bg(s, teleop=False, max_teleop_s=None)
@@ -703,7 +703,7 @@ assert not eng.arm.gotos and len(eng.arm.plan_goals) == len(s._front_candidates(
 # 30. start inside the J4 margin AND the first goal unreachable: planned from the unwound joints,
 #     then J4 is unwound for real and the reachable goal is used
 eng, ctx, s = make(scene_homing=True)
-eng.front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
+eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
                                          np.array([1.0, 0, 0]), UP))
 eng.arm.unreachable = lambda p: p[2] < 0.30; eng.arm.q[3] = 2.539
 th, box = run_bg(s, teleop=False, max_teleop_s=None)
@@ -816,7 +816,7 @@ base.exit(); assert mib.drive_cmds == [] ; stop.set()
 
 # 37. teleop ends with the arm holding when the base stops being SHARED mid-teleop
 eng, ctx, s = make(); eng.tf.fridge = fridge_T()
-lost = {"why": ""}; eng.base_lost = lambda: lost["why"]
+lost = {"why": ""}; eng.fpm_base_lost = lambda: lost["why"]
 th, box = run_bg(s, teleop=True, max_teleop_s=10.0)
 pump(eng, 1.5, axes=(1.0, 0, 0, 0, 0)); assert s._mode == "wall" and th.is_alive()
 lost["why"] = "the base left SHARED (ESTOP: e-stop pressed)"
@@ -827,7 +827,7 @@ assert getattr(err, "error_code", None) == "base_not_shared" and not np.any(eng.
 
 # 38. the 5 cm standoff: scene homing on the front puts ee_link 0.05 m in front of the plane
 eng, ctx, s = make(scene_homing=True)
-eng.front = FixedFront(ff.front_from_box(np.array([1.2, 0.0, 0.6]), np.eye(3), np.array([0.4, 0.6, 1.2]),
+eng.fpm_front = FixedFront(ff.front_from_box(np.array([1.2, 0.0, 0.6]), np.eye(3), np.array([0.4, 0.6, 1.2]),
                                          np.array([1.0, 0, 0]), UP))   # front plane x 1.0
 th, box = run_bg(s, teleop=False, max_teleop_s=None); pump(eng, 2.0); th.join(3)
 print(f"38 standoff: scene goal x {eng.arm.gotos[0][0][0]:.3f} (front plane at 1.000)")

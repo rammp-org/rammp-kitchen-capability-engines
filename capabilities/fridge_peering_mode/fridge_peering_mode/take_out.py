@@ -319,7 +319,7 @@ class TakeOutSession:
         self.fridge_tf_wait_s = float(c["take_fridge_tf_wait_s"])
         self.plane_max_age_s = float(c["take_fridge_plane_max_age_s"])
         self._tf = engine.create_action_tf_buffer()
-        self._wrist = WristObject(engine, cfg, engine.sam3)
+        self._wrist = WristObject(engine, cfg, engine.fpm_sam3)
         pub = engine.create_action_publisher
         self._grasp_pub = pub(PoseStamped, "~/take_out_grasp", LATCHED)
         self._object_pub = pub(PoseStamped, "~/take_out_object", LATCHED)
@@ -452,7 +452,7 @@ class TakeOutSession:
 
     def _corridor_plane(self, start_p, h, up):
         """(normal m INTO the fridge, level; a point q on the corridor plane; its source)."""
-        tracker = getattr(self._node, "front", None)
+        tracker = getattr(self._node, "fpm_front", None)
         got = tracker.latest() if tracker is not None else None
         if got is not None:
             front, age, iid = got
@@ -466,7 +466,7 @@ class TakeOutSession:
             self._log.warning("take_out: ignoring the fridge front: it is behind the tool")
         wall, src = self._live_wall(), f"{self.fridge_frame} now"
         if wall is None:
-            last = getattr(self._node, "last_fridge_plane", None)
+            last = getattr(self._node, "fpm_last_fridge_plane", None)
             if last is not None and time.monotonic() - last[2] <= self.plane_max_age_s:
                 wall, age = last[:2], time.monotonic() - last[2]
                 src = f"the last peer's {self.fridge_frame} ({age:.0f} s ago)"
@@ -512,7 +512,7 @@ class TakeOutSession:
 
     def _base_ok(self) -> None:
         """Raise unless the wheelchair base is still SHARED and ours (when the node holds it)."""
-        check = getattr(self._node, "base_lost", None)
+        check = getattr(self._node, "fpm_base_lost", None)
         why = check() if callable(check) else ""
         if why:
             raise refused(f"{why} -- the arm holds where it is")

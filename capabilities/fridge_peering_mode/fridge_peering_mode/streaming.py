@@ -303,7 +303,7 @@ class PeerSession:
 
     def _base_ok(self) -> None:
         """Raise unless the wheelchair base is still SHARED and ours (when the node holds it)."""
-        check = getattr(self._node, "base_lost", None)
+        check = getattr(self._node, "fpm_base_lost", None)
         why = check() if callable(check) else ""
         if why:
             raise EngineError("base_not_shared", f"{why} -- the arm holds where it is",
@@ -424,7 +424,7 @@ class PeerSession:
     def _home(self, found) -> None:
         (pos, R), latch = found
         # take_out's corridor uses the last homing's wall when it sees no fridge_frame itself
-        self._node.last_fridge_plane = (latch.n.copy(), latch.anchor.copy(), time.monotonic())
+        self._node.fpm_last_fridge_plane = (latch.n.copy(), latch.anchor.copy(), time.monotonic())
         if latch.off_deg > 1.0:
             self._log.warning(
                 f"{self.fridge_frame}'s in-plane axes are {latch.off_deg:.1f} deg from world down "
@@ -547,7 +547,7 @@ class PeerSession:
     def _scene_home(self) -> bool:
         """Put the wrist camera in front of the fridge the scene camera sees. True if it moved
         there (a dry run: planned it); False, with a warning, if it was skipped."""
-        tracker = getattr(self._node, "front", None)
+        tracker = getattr(self._node, "fpm_front", None)
         if self.scene_source in ("front", "auto"):
             self._ctx.progress("scene_homing", 0.0, "waiting for the fridge front (odom3d)")
             got = tracker.wait(self._ctx, self.scene_wait_s) if tracker is not None else None

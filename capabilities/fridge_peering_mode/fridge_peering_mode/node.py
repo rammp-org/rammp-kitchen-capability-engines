@@ -410,10 +410,10 @@ class Capability(CapabilityEngine):
 
     def __init__(self):
         super().__init__(ENGINE_ID)
-        self.cfg = {
+        self.fpm_cfg = {
             name: self.declare_parameter(name, default).value for name, default in PARAMS.items()
         }
-        bad = _problems(self.cfg)
+        bad = _problems(self.fpm_cfg)
         if bad:
             raise ValueError("fridge_peering_mode parameters: " + "; ".join(bad))
         # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions
@@ -421,16 +421,16 @@ class Capability(CapabilityEngine):
         from rammp_perception_interfaces.srv import Detect
         from rclpy.callback_groups import ReentrantCallbackGroup
 
-        self.sam3 = self.create_client(
-            Detect, self.cfg["sam3_service"], callback_group=ReentrantCallbackGroup()
+        self.fpm_sam3 = self.create_client(
+            Detect, self.fpm_cfg["sam3_service"], callback_group=ReentrantCallbackGroup()
         )
         # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
-        self.front = None if self.mock else FrontTracker(self, self.cfg)
+        self.fpm_front = None if self.mock else FrontTracker(self, self.fpm_cfg)
         # The base's endpoints are made once, here (the MIB's docs: re-made ones may never match)
-        use_base = self.cfg["base_shared"] and not self.mock
-        self.base = SharedBase(self, self.cfg) if use_base else None
-        self._base_held = False
-        moves = self.cfg["allow_execute"]
+        use_base = self.fpm_cfg["base_shared"] and not self.mock
+        self.fpm_base = SharedBase(self, self.fpm_cfg) if use_base else None
+        self._fpm_base_held = False
+        moves = self.fpm_cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
             + ("the arm WILL move on execute goals" if moves else "every goal is a dry run")
@@ -443,7 +443,7 @@ class Capability(CapabilityEngine):
         max_teleop_s = params.get("max_teleop_s")
         if max_teleop_s is not None and not float(max_teleop_s) > 0.0:
             raise EngineError("bad_params", "'max_teleop_s' must be > 0 or null", recoverable=True)
-        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        execute = bool(params.get("execute", False)) and self.fpm_cfg["allow_execute"]
         note = ""
         if params.get("execute") and not execute:
             note = "allow_execute is false: ran as a DRY RUN"
@@ -458,12 +458,12 @@ class Capability(CapabilityEngine):
         ctx.checkpoint()
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         teleop = bool(params.get("teleop", True)) and action_id == "peer"
-        if self.base is not None and (execute or teleop):
+        if self.fpm_base is not None and (execute or teleop):
             ctx.progress(action_id, 0.0, "putting the base in SHARED")
-            ok, why = self.base.enter(ctx, float(self.cfg["base_enter_timeout_s"]))
+            ok, why = self.fpm_base.enter(ctx, float(self.fpm_cfg["base_enter_timeout_s"]))
             if ok:
-                self._base_held = True
-            elif self.cfg["base_shared_required"]:
+                self._fpm_base_held = True
+            elif self.fpm_cfg["base_shared_required"]:
                 raise EngineError(
                     "base_not_shared", f"{why} -- nothing moved (base_shared_required)",
                     recoverable=True,
@@ -474,23 +474,24 @@ class Capability(CapabilityEngine):
                     f"also drive the chair"
                 )
         try:
-            return self._run(action_id, params, ctx, execute, speed, label, max_teleop_s, note)
+            return self._fpm_run(action_id, params, ctx, execute, speed, label, max_teleop_s, note)
         finally:
-            if self._base_held:
-                self._base_held = False
-                self.base.exit()
+            if self._fpm_base_held:
+                self._fpm_base_held = False
+                self.fpm_base.exit()
 
-    def base_lost(self) -> str:
+    def fpm_base_lost(self) -> str:
         """'' while the base is ours and SHARED (or not ours to hold), else why not."""
-        return self.base.check() if self._base_held else ""
+        return self.fpm_base.check() if self._fpm_base_held else ""
 
-    def _run(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
+    def _fpm_run(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
         try:
             if action_id == "take_out":
-                out = TakeOutSession(self, ctx, self.cfg, execute=execute, speed=speed).run(label)
+                session = TakeOutSession(self, ctx, self.fpm_cfg, execute=execute, speed=speed)
+                out = session.run(label)
             else:
                 # Its joystick subscription, tf buffer and debug publishers are this action's.
-                session = PeerSession(self, ctx, self.cfg, execute=execute, speed=speed)
+                session = PeerSession(self, ctx, self.fpm_cfg, execute=execute, speed=speed)
                 out = session.run(
                     teleop=bool(params.get("teleop", True)), max_teleop_s=max_teleop_s
                 )
