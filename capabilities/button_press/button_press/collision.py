@@ -2,13 +2,8 @@
 
 1. cuRobo's world (PlannerWorld). The long moves (staging, back to start, bail) are planned by
    cuRobo in the driver, and its world used to have no microwave in it (2026-10-14 a staging move
-   hit it). The planner takes a world as a scene YAML it reads itself (set_world with a path), so
-   the run writes the boxes into `planner_world_dir`, a host directory the planner container mounts
-   at the same path, and asks the planner to load it. A pushed scene replaces the robot's own
-   world.yaml, so it lists that world's layers again (`base_layers`: flatbot's floor); the
-   wheelchair and its user are the planner config's own layers and stay in every world. `restore`
-   puts the robot's world back when the action ends. The same pattern as the fridge capability's
-   world.py (feature/15-fridge).
+   hit it). The run sends the boxes to the planner (self.arm.set_obstacles), beside the robot's own
+   world, which stays, and clears them as the action ends (`clear`).
 
 2. The straight legs (Clearance). Every leg this capability sends as a joint trajectory (the
    approach, the straight lead-in to staging) is checked before anything moves: its joint
@@ -27,8 +22,7 @@ not. Not modelled: the door handle, the open door, anything else on the counter.
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -44,13 +38,13 @@ FEET_M = 0.013  # the front's bottom edge above the counter (scene_finder: the c
 COUNTER_OUT_M = 0.10  # the counter reaches this far out of the front toward the arm. NOT MEASURED
 COUNTER_SIDE_M = 0.20  # ... and this far past the microwave on each side
 COUNTER_THICK_M = 0.05
+CLEAR_S = 3.0  # bound action cleanup if the planner is unresponsive
 # ---- the straight legs
 CLEAR_MIN_M = 0.005  # every arm and gripper link at least this far from every box. The pre-press spot puts
 # the fingertip >= 1 cm out of the panel (check_fingertip), so this leaves the approach room to end there
 LEG_STEP_DEG = 1.0  # a leg's joint solutions interpolated to at most this per joint for the check
 MODEL_AGREE_M = 0.005  # the driver's model and the gating sim put the tool frame within this of each other
 MODEL_AGREE_DEG = 1.0
-SCENE_NAME = "button_press_world.yaml"
 
 
 def level_axes(normal_out):
@@ -114,70 +108,36 @@ def describe(boxes) -> str:
 
 
 class PlannerWorld:
-    """Pushes the boxes into the cuRobo planner (self.arm.set_world) and puts the robot's own world back.
+    """Puts the boxes into the cuRobo planner's world (self.arm.set_obstacles)."""
 
-    `write_dir`: where this node writes the scene; `planner_dir`: the same directory as the planner
-    sees it ("" or None: the same path). `base_layers`: layer files (as the planner sees them) every
-    pushed scene lists, standing in for the world.yaml it replaces. `restore_world`: the world put
-    back at the end, resolved by the planner next to its config."""
-
-    def __init__(self, arm, write_dir, planner_dir=None, base_layers=(), restore_world="world.yaml", frame="arm_mount"):
+    def __init__(self, arm):
         self.arm = arm
-        self.write_dir = Path(write_dir)
-        self.planner_dir = Path(planner_dir or write_dir)
-        self.base_layers = [x for x in base_layers if x]
-        self.restore_world = restore_world
-        self.frame = frame
-        self.loaded = None  # the boxes the planner holds now (pushed by this action)
-
-    def scene(self, boxes) -> dict:
-        return {"base_frame": self.frame, "layers": list(self.base_layers), "obstacles": list(boxes)}
+        self.loaded = None  # the boxes the planner holds now (sent by this action)
+        self.sent = False  # boxes of ours may be in the planner (one sent, answered or not)
 
     def push(self, boxes, label):
-        """Make `boxes` the planner's world. Raises Abort if it can't be written or the planner refuses it."""
-        import yaml
-
+        """Make `boxes` the planner's added boxes. Raises Abort if the planner refuses them."""
         boxes = list(boxes)
         if boxes == self.loaded:
             return
-        if not self.write_dir.is_absolute():
-            raise Abort(f"planner_world_dir {self.write_dir} is not absolute: the planner reads the file by its path")
-        try:
-            self.write_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.write_dir / f".{SCENE_NAME}.tmp"
-            tmp.write_text(f"# written by the button_press capability: {label}\n" + yaml.safe_dump(self.scene(boxes)))
-            os.replace(tmp, self.write_dir / SCENE_NAME)
-        except OSError as e:
-            raise Abort(
-                f"can't write cuRobo's world into {self.write_dir} ({e}) -- mount planner_world_dir in this "
-                "container and the planner's"
-            ) from e
-        path = self.planner_dir / SCENE_NAME
-        ok, msg = self.arm.set_world(str(path))
-        if not ok:
-            self.loaded = None
-            raise Abort(f"the cuRobo planner refused the microwave's collision world {path} ({label}): {msg}")
+        self.sent = True  # set first: a request with no answer in time may still land
+        ok, msg = self.arm.set_obstacles([dict(b, name="button_press_" + b["name"]) for b in boxes])
+        if not ok:  # the planner keeps what it had: still ours to clear
+            raise Abort(f"the cuRobo planner refused the microwave's collision boxes ({label}): {msg}")
         self.loaded = boxes
         say(f"  cuRobo world: {describe(boxes)} ({label})")
 
-    def restore(self):
-        """Put the robot's own world back, if this action pushed one (also after a cancel, where
-        self.arm supports it). Says so if it can't."""
-        if self.loaded is None:
+    def clear(self):
+        """Take this action's boxes out of the planner (also after a cancel). Says so if it can't."""
+        if not self.sent:
             return
-        self.loaded = None
+        self.sent, self.loaded = False, None
         try:
-            try:
-                ok, msg = self.arm.set_world(self.restore_world, even_if_cancelled=True)
-            except TypeError:  # a self.arm without even_if_cancelled (dev before feature/15-fridge)
-                ok, msg = self.arm.set_world(self.restore_world)
+            ok, msg = self.arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
         except Exception as e:  # noqa: BLE001 -- the action is ending either way
             ok, msg = False, f"{type(e).__name__}: {e}"
         if not ok:
-            say(
-                f"WARNING: could not put the planner's world back to {self.restore_world}: {msg} -- "
-                "it still has the microwave in it"
-            )
+            say(f"WARNING: could not clear the microwave's boxes from the planner: {msg}")
 
 
 def _short_delta(a, b):
