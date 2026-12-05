@@ -515,17 +515,15 @@ def test_a_refusal_from_the_running_arm_reads_stopped(scope):
 
 @pytest.fixture
 def take(monkeypatch):
-    stub = SimpleNamespace(set_approach_world=Mock(return_value="ok"), prepare_home=Mock())
+    stub = SimpleNamespace(prepare_home=Mock())
     camera = Mock()
     scope = load(take_out=stub, rim_detection=camera)
     node = scope["Capability"]()
     node.cfg = {
-        "take_approach_world": "microwave_world",
         "take_home_joints": [0.0] * 7,
         "take_approach_speed_scale": 0.3,
         "grasp_up": 0.035,
         "reach_in": 0.30,
-        "fridge_take_approach_world": "fridge_world",
         "fridge_take_home_joints": [1.0] * 7,
         "fridge_grasp_up": 0.05,
         "fridge_reach_in": 0.25,
@@ -539,7 +537,7 @@ def test_fridge_take_out_refuses_to_move_before_anything_while_the_door_is_not_m
     node, stub, camera, _ = take
     with pytest.raises(Refused, match="before anything moved"):
         node._take_out(Mock(), True, Mock(), Mock(), "fridge")
-    stub.set_approach_world.assert_not_called()
+    node.arm.set_obstacles.assert_not_called()
     stub.prepare_home.assert_not_called()
     camera.WristCamera.assert_not_called()
 
@@ -552,7 +550,7 @@ def test_fridge_take_out_uses_the_fridge_settings(take):
         node._take_out(Mock(), True, Mock(), Mock(), "fridge")
     assert error.value.error_code == "home_failed"
     assert "fridge pose" in str(error.value)
-    assert stub.set_approach_world.call_args.args[1] == "fridge_world"
+    node.arm.set_obstacles.assert_not_called()
     assert stub.prepare_home.call_args.args[1] == [1.0] * 7
 
 
@@ -561,7 +559,9 @@ def test_fridge_dry_run_is_not_gated(take):
     stub.prepare_home.side_effect = Refused("dry run: off home")
     with pytest.raises(EngineError):
         node._take_out(Mock(), False, Mock(), Mock(), "fridge")
-    assert stub.set_approach_world.call_args.args[1] == "fridge_world"
+    assert stub.prepare_home.call_args.args[1] == [1.0] * 7
+    assert stub.prepare_home.call_args.args[2] is False
+    node.arm.set_obstacles.assert_not_called()
 
 
 def test_microwave_take_out_keeps_its_own_settings(take):
@@ -569,7 +569,7 @@ def test_microwave_take_out_keeps_its_own_settings(take):
     stub.prepare_home.side_effect = Refused("off home")
     with pytest.raises(EngineError):
         node._take_out(Mock(), True, Mock(), Mock())
-    assert stub.set_approach_world.call_args.args[1] == "microwave_world"
+    node.arm.set_obstacles.assert_not_called()
     assert stub.prepare_home.call_args.args[1] == [0.0] * 7
 
 

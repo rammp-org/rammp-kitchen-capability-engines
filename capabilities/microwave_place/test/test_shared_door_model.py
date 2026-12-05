@@ -3,8 +3,10 @@
 import ast
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -66,7 +68,7 @@ def test_recorded_open_angle_drives_shared_door_boxes(tmp_path):
     assert info["open_deg"] == 51.0
 
 
-def test_scene_box_and_shared_door_boxes_form_door_world():
+def test_scene_box_and_shared_door_boxes_form_planner_obstacles():
     scene_boxes = [
         {
             "name": "microwave",
@@ -81,27 +83,85 @@ def test_scene_box_and_shared_door_boxes_form_door_world():
     ]
     scope = {"np": np, "json": json, "place_motion": SimpleNamespace(Refused=Refused)}
     scene_converter = function(NODE, "_shared_curobo_boxes", scope)
-    world_fn = function(
+    obstacle_fn = function(
         COMMON,
-        "door_world",
+        "door_obstacles",
         {
             "np": np,
             "re": re,
-            "CUROBO_FLOOR_LAYER": "/config/robot/curobo/layer_mebot_floor.yaml",
-            "DOOR_WORLD_PAD_M": 0.015,
+            "DOOR_BOX_PAD_M": 0.015,
         },
     )
-    world = world_fn(scene_converter(scene_boxes, door_boxes))
+    boxes = obstacle_fn(scene_converter(scene_boxes, door_boxes))
 
-    assert world["base_frame"] == "arm_mount"
-    assert world["layers"] == ["/config/robot/curobo/layer_mebot_floor.yaml"]
-    assert [box["name"] for box in world["obstacles"]] == [
+    assert [box["name"] for box in boxes] == [
         "door_model_microwave",
         "door_model_door",
         "door_model_microwave_body",
     ]
-    np.testing.assert_allclose(world["obstacles"][0]["dims"], [0.83, 0.43, 0.53])
-    assert world["obstacles"][1]["dims"] == [0.07, 0.63, 0.53]
+    np.testing.assert_allclose(boxes[0]["dims"], [0.83, 0.43, 0.53])
+    assert boxes[1]["dims"] == [0.07, 0.63, 0.53]
+    assert obstacle_fn([("bad", [0, 0, 0], [0, 1, 1], 0)])[0]["dims"][0] == 0
+
+
+@pytest.mark.parametrize("reply", [(True, "accepted"), (False, "duplicate"), RuntimeError("update unanswered")])
+def test_door_obstacle_lifecycle(reply):
+    scope = {
+        "contextmanager": contextmanager,
+        "time": SimpleNamespace(monotonic=lambda: 21.0),
+        "OBSTACLE_CLEAR_S": 3.0,
+        "DOOR_BOX_PAD_M": 0.015,
+        "door_obstacles": Mock(return_value=[{"name": "door_model_door"}]),
+        "say": Mock(),
+    }
+    function(COMMON, "planner_obstacles", scope)
+    door_in_curobo = function(COMMON, "door_in_curobo", scope)
+    arm = SimpleNamespace(set_obstacles=Mock(side_effect=[reply, (True, "cleared")]))
+    boxes = [("door", [0, 0, 0], [1, 1, 1], 0)]
+
+    if isinstance(reply, Exception):
+        with pytest.raises(RuntimeError, match="unanswered"):
+            with door_in_curobo(arm, boxes, "transit"):
+                pytest.fail("an unanswered request must stop planning")
+    else:
+        with door_in_curobo(arm, boxes, "transit") as accepted:
+            assert accepted is reply[0]
+            assert arm.set_obstacles.call_count == 1
+    assert arm.set_obstacles.call_args_list == [
+        call([{"name": "door_model_door"}]),
+        call([], even_if_cancelled=True, deadline=24.0),
+    ]
+
+
+def test_place_refusal_stops_before_planning():
+    scope = {
+        "contextmanager": contextmanager,
+        "time": SimpleNamespace(monotonic=lambda: 9.0),
+        "OBSTACLE_CLEAR_S": 3.0,
+        "say": Mock(),
+    }
+    planner_obstacles = function(COMMON, "planner_obstacles", scope)
+    tree = ast.parse(NODE.read_text())
+    capability = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "Capability")
+    place = next(item for item in capability.body if isinstance(item, ast.FunctionDef) and item.name == "_place")
+    motion = SimpleNamespace(Refused=Refused, Checker=Mock(), search_place=Mock())
+    scope.update(np=np, place_motion=motion, door_common=SimpleNamespace(planner_obstacles=planner_obstacles))
+    exec(compile(ast.Module(body=[place], type_ignores=[]), str(NODE), "exec"), scope)
+    arm = Mock()
+    arm.raw_joints.return_value = [0] * 7
+    arm.set_obstacles.side_effect = [(False, "duplicate"), (True, "cleared")]
+    box = {"name": "microwave", "position": [0, 0, 1], "dims": [1, 1, 1]}
+    node = SimpleNamespace(cfg={}, arm=arm, _oven_obstacles=Mock(return_value=(None, None, [box], [box], {}, "now")))
+
+    with pytest.raises(Refused, match="duplicate"):
+        scope["_place"](node, Mock(), True, Mock(), Mock())
+
+    motion.Checker.assert_not_called()
+    motion.search_place.assert_not_called()
+    assert arm.set_obstacles.call_args_list == [
+        call([{**box, "name": "microwave_place_microwave"}]),
+        call([], even_if_cancelled=True, deadline=12.0),
+    ]
 
 
 def test_missing_open_angle_refuses_shared_model(tmp_path):
@@ -130,6 +190,6 @@ def test_place_uses_shared_pybullet_and_curobo_helpers():
         and isinstance(node.test, ast.UnaryOp)
         and isinstance(node.test.op, ast.Not)
         and isinstance(node.test.operand, ast.Name)
-        and node.test.operand.id == "door_world_loaded"
+        and node.test.operand.id == "door_loaded"
         for node in ast.walk(place)
     )

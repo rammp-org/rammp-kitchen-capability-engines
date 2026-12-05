@@ -808,15 +808,6 @@ def microwave_obstacles(oven, depth_m, K, world_T_cam, mw_mask):
     return [box], [box], info
 
 
-def write_world(path, boxes, frame):
-    """cuRobo's world file (set_world): the boxes in `frame`."""
-    import yaml
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        yaml.safe_dump(dict(base_frame=frame, obstacles=boxes), f, sort_keys=False)
-
-
 def heading_pose(model, q0, oven, offset_deg, above, closer=0.0):
     """The place for a heading `offset_deg` off the oven's axis (+ = to the left, about up): heading,
     quat (the hand's orientation at q0 turned about up to face along the heading, so its tilt is kept),
@@ -1161,7 +1152,7 @@ def search_place(arm, model, checker, q0, oven, cfg, log):
     )
 
 
-def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, attempts, cfg):
+def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, cfg):
     """(the dry run's summary, the plan record written to state_dir) for the chosen heading."""
     c = cfg
     Qs, ts, line = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float), res["line"]
@@ -1181,7 +1172,7 @@ def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, a
             spread_cm=cm(loc["spread_m"]),
             spread_deg=round(loc["spread_deg"], 1),
         ),
-        world=dict(file=str(world), boxes=len(boxes), **world_info),
+        world=dict(boxes=len(boxes), **world_info),
         heading=dict(offset_deg=cand["offset_deg"], vector=np.round(cand["heading"], 3).tolist()),
         side_shift_cm=cand["shift_cm"],
         target=np.round(cand["target"], 3).tolist(),
@@ -1231,7 +1222,6 @@ def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, a
         floor_z=oven.floor_z,
         fit=loc["fit"],
         boxes=boxes,
-        world=str(world),
         box=dict(
             side=BOX_SIDE,
             below=BOX_BELOW,

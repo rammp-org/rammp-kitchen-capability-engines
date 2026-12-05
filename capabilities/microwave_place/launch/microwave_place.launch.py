@@ -19,7 +19,6 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     flags = ("use_orchestrator", "true"), ("mock", "false"), ("allow_execute", "false")
     strings = ("mock_urdf", ""), ("state_dir", "/config/microwave_place"), ("ui_bridge_node_name", "ui_bridge_node")
-    # Reloading the cuRobo collision world took ~13 s on Snorlax; the shared 10 s default is too short.
     timeouts = (("service_call_s", "30.0"),)
     return LaunchDescription(
         [DeclareLaunchArgument(name, default_value=default) for name, default in flags + strings + timeouts]
