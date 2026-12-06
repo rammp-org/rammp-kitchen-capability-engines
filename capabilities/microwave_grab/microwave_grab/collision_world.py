@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 
 class InvalidGeometry(ValueError):
@@ -139,18 +138,13 @@ def loaded_obstacles(arm, boxes, log):
 
 
 def read_saved_scene(path):
-    """Read local scene metadata, including legacy records that point to geometry files."""
+    """Read the scene saved at grasp time; a record without obstacles predates them: re-run detection."""
     try:
         metadata = json.loads(Path(path).read_text())
-        if "obstacles" not in metadata:
-            legacy = Path(metadata["world_file"])
-            metadata = {**metadata, **json.loads(legacy.with_suffix(".json").read_text())}
-            if "obstacles" not in metadata:
-                metadata["obstacles"] = yaml.safe_load(legacy.read_text())["obstacles"]
-    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
+    except (OSError, ValueError) as error:
         raise InvalidGeometry(f"saved microwave collision model unavailable: {error}") from error
-    if not isinstance(metadata["obstacles"], list) or not metadata["obstacles"]:
-        raise InvalidGeometry("saved microwave scene has no obstacles")
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("obstacles"), list) or not metadata["obstacles"]:
+        raise InvalidGeometry("saved microwave scene has no obstacles; re-run detection")
     return metadata
 
 
