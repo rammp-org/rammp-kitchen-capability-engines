@@ -177,13 +177,11 @@ def test_read_saved_scene_from_local_metadata(tmp_path):
     assert list(tmp_path.iterdir()) == [record]
 
 
-def test_read_legacy_scene_geometry_locally(tmp_path):
+def test_record_without_obstacles_asks_for_detection(tmp_path):
     record = tmp_path / "grasp_reached_scene.json"
-    legacy = tmp_path / "scene.yaml"
-    record.write_text(json.dumps({"world_file": str(legacy)}))
-    legacy.with_suffix(".json").write_text(json.dumps({"door_angle_deg": 90}))
-    legacy.write_text("obstacles: [{name: top}]")
-    assert world.read_saved_scene(record)["obstacles"] == [{"name": "top"}]
+    record.write_text(json.dumps({"world_file": str(tmp_path / "scene.yaml")}))
+    with pytest.raises(world.InvalidGeometry, match="re-run detection"):
+        world.read_saved_scene(record)
 
 
 def test_local_path_refuses_door_contact_before_execution():
