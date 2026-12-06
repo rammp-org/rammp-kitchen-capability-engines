@@ -31,6 +31,7 @@ class Candidate:
 @dataclass
 class CheckedStream:
     approach: Plan
+    raise_plan: Plan
     wrist_deg: float
 
 
@@ -152,12 +153,12 @@ def check_stream(arm, model, start, home_position, view_position, pre, target, l
     if max(path.length, lift.length) > stream.MAX_PATH_M:
         raise Rejected("stream path exceeds the length limit")
     q_approach = model.follow(start, path, rotation, checkpoint)
-    q_raise = model.follow(q_approach.q[-1], lift, rotation, checkpoint)
     approach = _require(model, "approach", arm.blend([q_approach], []))
-    _require(model, "raise", arm.blend([q_raise], []))
-    level_return(arm, model, home_position, rotation.as_quat(), q_raise.q[-1])
-    wrist = float(np.degrees(min(abs(approach.q[:, 5]).min(), abs(q_raise.q[:, 5]).min())))
-    return CheckedStream(approach, wrist)
+    q_raise = model.follow(approach.q[-1], lift, rotation, checkpoint)
+    raise_plan = _require(model, "raise", arm.blend([q_raise], []))
+    level_return(arm, model, home_position, rotation.as_quat(), raise_plan.q[-1])
+    wrist = float(np.degrees(min(abs(approach.q[:, 5]).min(), abs(raise_plan.q[:, 5]).min())))
+    return CheckedStream(approach, raise_plan, wrist)
 
 
 def level_return(arm, model, home_position, quaternion, start):

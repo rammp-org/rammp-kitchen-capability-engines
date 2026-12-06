@@ -327,11 +327,10 @@ def grab(
         "ring": ring,
     }
     if route == "streamed":
-        checked_approach = None
+        checked = None
         if check_route is not None:
             checked = check_route(pre, p_grasp, p_raise, R)
             result["checked_stream_min_abs_j6_deg"] = checked.wrist_deg
-            checked_approach = checked.approach
         return _grab_streamed(
             arm,
             execute,
@@ -348,7 +347,7 @@ def grab(
             mock_outcome,
             pace,
             held,
-            checked_approach,
+            checked,
         )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
@@ -417,10 +416,10 @@ def _grab_streamed(
     mock_outcome,
     pace,
     held,
-    checked_approach,
+    checked,
 ):
     """grab's streamed route from the view: one move view -> (pre-grasp, rounded) -> grasp, close, and a
-    straight raise, both on the driver's ee_twist stream (stream.stream_move). mock, mock_outcome, pace,
+    straight raise, using the validated joints when checked. mock, mock_outcome, pace,
     held: grab's."""
     approach = approach_path(view, pre, p_grasp, radius)
     lift = stream.FilletPath(p_grasp, None, p_raise)
@@ -451,7 +450,7 @@ def _grab_streamed(
                 "approach",
                 log,
                 k * stream.ROT_SPEED_RADPS,
-                **({"checked": checked_approach} if checked_approach is not None else {}),
+                **({"checked": checked.approach} if checked is not None else {}),
             )
         )
     except stream.Abort as e:
@@ -466,7 +465,15 @@ def _grab_streamed(
         result["raise_stream"] = (
             {"mock": True}
             if mock
-            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+            else stream.stream_move(
+                arm,
+                lift,
+                quat,
+                STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS,
+                "raise",
+                log,
+                **({"checked": checked.raise_plan} if checked is not None else {}),
+            )
         )
         result["raised"] = True
         log("raised + holding")

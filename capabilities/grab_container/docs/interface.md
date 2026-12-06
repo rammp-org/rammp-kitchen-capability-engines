@@ -32,19 +32,20 @@ lifts it a little and brings it back to the `home` preset, holding it. `grab`:
    use the same approach yaw, from the scene camera's container position. It opens
    the gripper part way (0.35: fully open, the lower finger would reach below the
    counter), goes into the grasp by the goal's `route`, closes, and raises 6 cm:
-   - `streamed` (default): one move from the view into the grasp on the driver's
-     `ee_twist` stream. The tool point follows view -> pre-grasp (10 cm back) ->
+   - `streamed` (default): one move from the view into the grasp. With the route check
+     enabled, the stream follows the accepted joint trajectory on `joint_velocity` using
+     feed-forward velocity and proportional joint tracking.
+     With the check disabled, the stream sends tool twists on `ee_twist`. The tool point follows view -> pre-grasp (10 cm back) ->
      grasp with the pre-grasp corner rounded by a circular arc of
      `approach_radius_m` (shrunk to fit; the last 4 cm at least come straight in
      along the approach), timed by one min-jerk profile; the gripper turns to the
      grasp's orientation by the end of the arc. The raise is a streamed straight
      line, the gripper's orientation unchanged. The route is rechecked from the
      measured view joints after the wrist detector locates the brim, before opening
-     and streaming. At the end of the approach, the node logs the largest measured
-     joint deviations from the checked trajectory at equal commanded path fraction.
-     Each streamed move stops (the
-     session closes, the driver holds) on a 12 N change in the tool's measured
-     force, or 15 mm / 10 degrees off its path; a stop on the raise keeps the grip.
+     and streaming. The session closes and the driver holds on a 12 N change in
+     measured force or a tool tracking error of 15 mm or 10 degrees. Checked streams
+     also stop if any joint differs from its accepted reference by more than 4 degrees
+     and log the largest joint errors at the end of each leg.
    - `planned`: one cuRobo motion (`self.arm.go_to_ee_poses`): from the view, past
      the pre-grasp (its corner cut by up to 2 cm, no stop), and in to the rim with
      the gripper's orientation held (`HOLD_FIXED`), then a cuRobo raise turning the

@@ -48,7 +48,7 @@ def test_candidate_order():
 def test_select_first_passing_preferred_wrist(monkeypatch, description, preferred_wrist):
     plan = Plan(True, "", q=np.zeros((2, 7)))
     arm = SimpleNamespace(plan_to_pose=Mock(return_value=plan), plan_to_joints=Mock(return_value=plan))
-    check = Mock(side_effect=[route_check.CheckedStream(plan, wrist) for wrist in (preferred_wrist, 28.0)])
+    check = Mock(side_effect=[route_check.CheckedStream(plan, plan, wrist) for wrist in (preferred_wrist, 28.0)])
     monkeypatch.setattr(route_check, "check_stream", check)
     candidate, _ = route_check.select(
         arm, route_check.ToolModel(description), POINT, TOOL_CAMERA, HOME, -45, 0.10, Mock(), Mock()
