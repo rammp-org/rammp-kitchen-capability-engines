@@ -1459,32 +1459,42 @@ class Capability(CapabilityEngine):
             f"the table in cuRobo's world: {np.round(table['dims'], 2).tolist()} m box, top at z={table_z:.3f}, "
             f"centre {np.round(table['position'][:2], 3).tolist()}, yaw {table['rpy_deg'][2]:.0f} deg"
         )
-        carries = []
+        table_active = False
         try:
-            ok, why = self.arm.set_obstacles([table])
-            if not ok:
-                raise plan.Refused(f"cuRobo refused the table box: {why} -- nothing moved")
-            for name, heading in self._hand_headings(spot):  # the carries, with the table
+            for name, heading in self._hand_headings(spot):
                 ctx.checkpoint()
+                if not table_active:
+                    table_active = True  # even a timed-out update may still land
+                    ok, why = self.arm.set_obstacles([table])
+                    if not ok:
+                        raise plan.Refused(f"cuRobo refused the table box: {why} -- nothing moved")
                 try:
-                    carries.append((name, heading, self._plan_curobo_carry(model, q0, up, spot, table_z, heading)))
+                    carry = self._plan_curobo_carry(model, q0, up, spot, table_z, heading)
+                    p = self._plan_curobo_at(model, chair, up, spot, table_z, carry)
                 except plan.Refused as e:
                     tried.append(f"{name}: {e}")
                     log(f"hand {name}: refused ({e})")
+                    continue
+
+                # The straight line down ends past contact. Its cuRobo check
+                # needs the chair world, with the temporary table box removed.
+                ok, why = self.arm.set_obstacles([], even_if_cancelled=True)
+                if not ok:
+                    raise plan.Refused(f"cuRobo could not clear the table box: {why} -- nothing moved")
+                table_active = False
+                ctx.checkpoint()
+                try:
+                    self._check_contact_zone(model, p.descent, p.table_tool, log, q_retreat=p.q_retreat)
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+                    continue
+                break
+            else:
+                raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
         finally:
-            # out again before the contact zone's checks (the line down goes into the table) and the way back
-            self.arm.set_obstacles([], even_if_cancelled=True)
-        for name, _, carry in carries:  # the rest, in the same order: the first that plans
-            ctx.checkpoint()
-            try:
-                p = self._plan_curobo_at(model, chair, up, spot, table_z, carry, log)
-            except plan.Refused as e:
-                tried.append(f"{name}: {e}")
-                log(f"hand {name}: refused ({e})")
-                continue
-            break
-        else:
-            raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
+            if table_active:
+                self.arm.set_obstacles([], even_if_cancelled=True)
         zs = p.descent[0]
         log(
             f"hand {name}: plans in {time.monotonic() - t_plan:.1f} s"
@@ -1542,9 +1552,8 @@ class Capability(CapabilityEngine):
         bottom, _ = level_path.check_planned_carry(model, carry.q, up, table_z, least)
         return carry, bottom
 
-    def _plan_curobo_at(self, model, chair, up, spot, table_z, planned, log):
-        """The rest of the curobo place after cuRobo's carry `planned` ((Plan, lowest bottom)): the line down, the
-        back-out and cuRobo's check of the contact zone (the table out of its world). Refused with the reason."""
+    def _plan_curobo_at(self, model, chair, up, spot, table_z, planned):
+        """Check the descent and back-out locally before cuRobo checks the contact zone."""
         carry, bottom = planned
         chair.set_container(up)  # the line down is checked with it; _plan_back_out (an empty hand) clears it
         q_top = np.asarray(carry.q[-1], dtype=float)
@@ -1567,9 +1576,14 @@ class Capability(CapabilityEngine):
                 self._plan_back_out(model, q_below, table_z)
             except plan.Refused as e:
                 raise plan.Refused(f"back-out 1 cm below expected contact: {e}") from e
-        self._check_contact_zone(model, descent, table_tool, log, q_retreat=back[1][-1])
         return SimpleNamespace(
-            carry=carry, bottom=bottom, table_tool=table_tool, floor_z=floor_z, descent=descent, s_line=s_line
+            carry=carry,
+            bottom=bottom,
+            table_tool=table_tool,
+            floor_z=floor_z,
+            descent=descent,
+            s_line=s_line,
+            q_retreat=back[1][-1],
         )
 
     def _hand_headings(self, spot):
