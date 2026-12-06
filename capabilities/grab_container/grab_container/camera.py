@@ -96,9 +96,10 @@ class Camera:
             fx, fy, cx, cy, w = fy, fx, cy, w - 1 - cx, info.height if w == info.width else info.width
         return fx, fy, cx, cy
 
-    def to_base(self, p_cam):
-        """A camera-frame point in the arm's base frame (tf2)."""
-        R, t = self.pose_in_base()
+    def to_base(self, p_cam, frame=None):
+        """A camera-frame point in the arm's base frame (tf2). `frame`: the point's tf frame, when it is
+        named (a detection's header) and not this camera's (turned) image."""
+        R, t = self.pose_in_base() if frame is None else self._raw_pose_in_base(frame=frame)
         return R @ np.asarray(p_cam) + t
 
     def pose_in_base(self, stamp=None):
@@ -113,9 +114,12 @@ class Camera:
         self.turns = max(range(4), key=lambda k: -(R @ np.linalg.matrix_power(QUARTER, k))[2, 1])
         return self.turns
 
-    def _raw_pose_in_base(self, stamp=None):
+    def _raw_pose_in_base(self, stamp=None, frame=None):
+        deadline = time.monotonic() + 2.0  # the first image names the frame: a run can ask before it has come
+        while not (frame or self.cam_frame) and self.get("color") is None and time.monotonic() < deadline:
+            time.sleep(0.005)
         color = self.get("color")
-        cam_frame = self.cam_frame or (color.header.frame_id if color is not None else "")
+        cam_frame = frame or self.cam_frame or (color.header.frame_id if color is not None else "")
         at = Time() if stamp is None else Time(nanoseconds=stamp)
         try:
             tf = self.tfbuf.lookup_transform(self.arm_frame, cam_frame, at, timeout=Duration(seconds=2.0)).transform

@@ -994,6 +994,24 @@ def control(engine, command):
     return engine._on_control(Control.Request(command=command), Control.Response())
 
 
+def test_the_activates_world_state_is_kept_until_the_next_activate_or_a_hibernate(env):
+    """What the orchestrator knew of the selected object at the activate (perception's pose of it)
+    is there for the goal that follows, and never a previous selection's."""
+    engine = env.make(lambda engine, ctx: None)
+    assert engine.world_state_snapshot == {}
+    snapshot = '{"objects": {"counter_1": {"last_pose": {"x": 1.0}, "pose_frame_id": "cam"}}}'
+    request = Activate.Request(instance_id="counter_1", world_state_snapshot_json=snapshot)
+    engine._on_activate(request, Activate.Response())
+    record = engine.world_state_snapshot["objects"][engine.instance_id]
+    assert record == {"last_pose": {"x": 1.0}, "pose_frame_id": "cam"}
+    request = Activate.Request(instance_id="counter_2", world_state_snapshot_json="{not json")
+    engine._on_activate(request, Activate.Response())
+    assert engine.world_state_snapshot == {}
+    activate(engine)
+    engine._on_hibernate(Hibernate.Request(), Hibernate.Response())
+    assert engine.world_state_snapshot == {}
+
+
 def test_a_cancel_that_overtakes_its_goal_cancels_that_goal_without_running_it(env):
     """The orchestrator forwards a cancel from the moment it starts an execution, and sends the goal
     only after pushing its token and activating the engine again. A CANCEL in between found no run,
