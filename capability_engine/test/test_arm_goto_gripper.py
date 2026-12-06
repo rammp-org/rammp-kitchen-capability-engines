@@ -182,6 +182,19 @@ def test_a_monitor_that_stops_the_move_at_once_never_sends_the_fingers(arm_env):
     assert not fake.setpoints[GRIPPER]
 
 
+def test_a_monitor_stop_the_driver_reports_as_success_never_sends_the_fingers(arm_env):
+    arm, _, fake = arm_env
+    fake.hold_goals(1.0)
+    fake.set_result_after_cancel("execute_joint_trajectory", 0)  # it had just finished
+    arm.begin_action(FakeCtx(), None)
+    res = arm.execute_joint_trajectory(
+        ["arm_joint_1"], [(0.5, [0.1], [0.0])], gripper=0.6, monitor=lambda: True
+    )
+    assert res.error_code == 0 and arm.monitor_stopped
+    time.sleep(0.1)  # nothing on its way either
+    assert not fake.setpoints[GRIPPER]
+
+
 def test_fingers_still_moving_get_nothing_past_their_limit(arm_env, monkeypatch):
     arm, _, fake = arm_env
     at_the_goal(fake)
