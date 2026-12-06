@@ -43,7 +43,7 @@ from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 
 # The goal's settings (the `close` action's schema) and their defaults.
 CLOSE_DEFAULTS = {
-    "push_force_n": 10.0,  # the push is done once the hand's force rises past this (the door against its frame)
+    "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "force_stop_n": 25.0,  # ... and stops at once past this, whatever it is pushing
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door file's door_open_deg

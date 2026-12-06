@@ -75,7 +75,7 @@ moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |
-| `push_force_n` | `10.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
+| `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
 | `force_stop_n` | `25.0`   | Any line stops at once past this                                                 |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                |
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
