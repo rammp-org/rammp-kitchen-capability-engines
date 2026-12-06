@@ -162,7 +162,7 @@ def load():
         "grasp": SimpleNamespace(
             Abort=Abort,
             ROUTES=("streamed", "planned"),
-            GRASP_SOURCES=("gpd", "ring"),
+            GRASP_SOURCES=("ring", "gpd"),
             APPROACH_RADIUS_M=0.1,
             approach_yaw=lambda c: 30.0,
             grasp_orientation=lambda yaw_deg=0.0: np.eye(3),

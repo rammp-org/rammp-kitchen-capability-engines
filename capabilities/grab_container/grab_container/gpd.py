@@ -37,7 +37,10 @@ HAND_DEPTH_M = 0.04  # the fingers' reach past the palm
 HAND_HEIGHT_M = 0.022  # a pad's width, across the closing direction
 MAX_APERTURE_M = 0.085
 
-FRAMES = 3  # new wrist frames merged into one cloud (the arm holds still at the view)
+FRAMES = 3  # new wrist frames: merged into one cloud for GPD; the brim's edge found in each must agree to AGREE_M
+FRAME_WAIT_S = 0.5  # the frame wait's slices, a checkpoint between each
+AGREE_M = 0.005  # the frames' edges agree to this, as the ring detector's do (grasp.AGREE_M): this camera's
+#   depth on the brim wanders 1-4 cm between frames (grasp.py's docstring)
 STRIDE = 2  # every STRIDE-th pixel in each direction
 DEPTH_MIN, DEPTH_MAX = 0.15, 1.2
 CROP_R_M = 0.15  # around the coarse container point: the brim's radius (8.4 cm) and the coarse point's error
@@ -73,21 +76,24 @@ class GpdFailed(Exception):
     """No coplanar grasp: the caller falls back to the ring detector."""
 
 
-def cloud_from_frames(camera, n=FRAMES, timeout=3.0):
-    """(points (N, 3) in the arm's base frame, the camera's position) from `n` new wrist frames merged."""
+def clouds_from_frames(camera, n=FRAMES, timeout=3.0, checkpoint=lambda: None):
+    """(each frame's points (N, 3) in the arm's base frame, the camera's position) from `n` new wrist frames. The
+    wait is cut into FRAME_WAIT_S slices with `checkpoint()` (the action's ctx.checkpoint) between them, so Stop
+    is not held up by a stalled camera."""
     K = camera.intrinsics()
     clouds, after, cam_t = [], camera.stamp, None
     deadline = time.monotonic() + timeout
     while len(clouds) < n and time.monotonic() < deadline:
-        frame = camera.frame(deadline - time.monotonic(), after)
+        checkpoint()
+        frame = camera.frame(min(FRAME_WAIT_S, deadline - time.monotonic()), after)
         if frame is None:
-            break
+            continue
         after = camera.stamp
         R, cam_t = camera.pose_in_base(camera.stamp)
         clouds.append(depth_to_points(frame[1], K, R, cam_t))
-    if not clouds:
-        raise GpdFailed("no wrist depth frames")
-    return np.vstack(clouds), cam_t
+    if len(clouds) < n:
+        raise GpdFailed(f"{len(clouds)}/{n} wrist depth frames in {timeout:.0f} s")
+    return clouds, cam_t
 
 
 def depth_to_points(dm, K, R, t, stride=STRIDE):
@@ -219,7 +225,9 @@ def run_gpd(P, cam_pos, heading, threads=None, samples=None, checkpoint=lambda: 
         cfg = config(d, cam_pos, heading, lo, hi, threads, samples_file=sfile)
         log = os.path.join(d, "out.txt")
         with open(log, "w") as f:
-            proc = subprocess.Popen([BIN, cfg, pcd], stdout=f, stderr=subprocess.STDOUT)
+            # GPD's classifier hard-codes 4 OpenMP threads: the limit bounds them to `threads` as well
+            env = {**os.environ, "OMP_THREAD_LIMIT": str(THREADS if threads is None else threads)}
+            proc = subprocess.Popen([BIN, cfg, pcd], stdout=f, stderr=subprocess.STDOUT, env=env)
             deadline = time.monotonic() + TIMEOUT_S
             try:
                 while proc.poll() is None:
@@ -277,30 +285,52 @@ def edge_point(P, g, anchor, heading):
 
 def detect(camera, container, anchor, yaw_deg, threads=None, checkpoint=lambda: None):
     """The brim's grasp point (base frame) by GPD, in the gripper's plane through `anchor` (the tool at the view)
-    along `yaw_deg`, and the evidence. GpdFailed when there is none."""
+    along `yaw_deg`, and the evidence. GPD runs once, on the FRAMES frames merged; the chosen grasp's brim edge is
+    then found in each frame, and the frames must agree to AGREE_M (the median is the point). Otherwise the next
+    coplanar grasp is tried. GpdFailed when none holds."""
     t0 = time.monotonic()
     heading = np.array([np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))])
-    P, cam_t = cloud_from_frames(camera)
-    C, table = crop(P, container)
+    frames, cam_t = clouds_from_frames(camera, checkpoint=checkpoint)
+    C, table = crop(np.vstack(frames), container)
+    per_frame = [_like(F, C) for F in frames]
     anchor = np.asarray(anchor, dtype=float)
     S = plane_samples(C, anchor, heading)
     if len(S) < 20:
         raise GpdFailed(f"{len(S)} container points in the gripper's plane")
     grasps, candidates = run_gpd(C, cam_t, heading, threads, S, checkpoint)
     kept = coplanar(grasps, anchor, heading)
+    spreads = []
     for g in kept:
-        edge = edge_point(C, g, anchor, heading)
-        if edge is not None and np.linalg.norm(edge[:2] - np.asarray(container)[:2]) < CROP_R_M:
-            return edge, {
-                "points": len(C),
-                "table_z": table,
-                "candidates": candidates,
-                "selected": len(grasps),
-                "coplanar": len(kept),
-                "score": g["score"],
-                "width_m": g["width"],
-                "off_plane_m": g["off_plane_m"],
-                "approach_elev_deg": g["elev_deg"],
-                "time_s": time.monotonic() - t0,
-            }
-    raise GpdFailed(f"no coplanar grasp ({len(grasps)} of {candidates} candidates selected, {len(kept)} coplanar)")
+        edges = [edge_point(F, g, anchor, heading) for F in per_frame]
+        if any(e is None for e in edges):
+            continue
+        edges = np.array(edges)
+        edge = np.median(edges, axis=0)
+        spread = float(np.max(np.linalg.norm(edges - edge, axis=1)))
+        spreads.append(spread)
+        if spread > AGREE_M or np.linalg.norm(edge[:2] - np.asarray(container)[:2]) >= CROP_R_M:
+            continue
+        return edge, {
+            "points": len(C),
+            "table_z": table,
+            "candidates": candidates,
+            "selected": len(grasps),
+            "coplanar": len(kept),
+            "score": g["score"],
+            "width_m": g["width"],
+            "off_plane_m": g["off_plane_m"],
+            "approach_elev_deg": g["elev_deg"],
+            "spread_m": spread,
+            "time_s": time.monotonic() - t0,
+        }
+    why = f", the frames' edges {min(spreads) * 1000:.0f} mm apart at best" if spreads else ""
+    raise GpdFailed(f"no coplanar grasp ({len(grasps)} of {candidates} candidates selected, {len(kept)} coplanar{why})")
+
+
+def _like(F, C):
+    """One frame's points that fall in the merged, cropped cloud `C`'s voxels (VOXEL_M): its container points, no
+    table and no fingers."""
+    o = C.min(0)
+    key = lambda X: [tuple(k) for k in np.floor((X - o) / VOXEL_M).astype(int)]  # noqa: E731
+    keep = set(key(C))
+    return F[np.array([k in keep for k in key(F)], dtype=bool)] if len(F) else F

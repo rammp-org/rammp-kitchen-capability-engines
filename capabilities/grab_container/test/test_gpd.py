@@ -101,15 +101,18 @@ def test_edge_point_none_without_points_between_the_fingers():
 
 
 class FakeCamera:
-    """frame()/intrinsics()/pose_in_base() of a camera that sees one depth image (metres) from pose (R, t)."""
+    """frame()/intrinsics()/pose_in_base() of a camera that sees one depth image (metres) from pose (R, t), or a
+    list of them in turn."""
 
     def __init__(self, dm, K, R, t):
-        self.dm, self.K, self.R, self.t, self.stamp, self.n = dm, tuple(K), R, t, None, 0
+        self.dms = dm if isinstance(dm, list) else [dm]
+        self.K, self.R, self.t, self.stamp, self.n = tuple(K), R, t, None, 0
 
     def frame(self, timeout, after=None):
+        dm = self.dms[self.n % len(self.dms)]
         self.n += 1
         self.stamp = self.n
-        return np.zeros((*self.dm.shape, 3), np.uint8), self.dm
+        return np.zeros((*dm.shape, 3), np.uint8), dm
 
     def intrinsics(self):
         return self.K
@@ -124,7 +127,7 @@ def looking_down(c=C, up=0.3):
     return R, np.array([c[0], c[1], H + up])
 
 
-def render(R, t, K=(398.4, 398.3, 320.0, 200.0), w=640, h=400):
+def render(R, t, K=(398.4, 398.3, 320.0, 200.0), w=640, h=400, c=C):
     """The synthetic brim's depth image (metres) from the camera (R, t), by ray casting onto its planes. No wall is
     cast, so the bowl's inside is shallow (FLOOR below the brim), joined to the brim as a real wall joins them."""
     fx, fy, cx, cy = K
@@ -134,7 +137,7 @@ def render(R, t, K=(398.4, 398.3, 320.0, 200.0), w=640, h=400):
     for zp in (TABLE, H - FLOOR, H):  # far to near: nearer surfaces overwrite
         s = (zp - t[2]) / rays[..., 2]
         p = t + s[..., None] * rays
-        r = np.linalg.norm(p[..., :2] - C, axis=-1)
+        r = np.linalg.norm(p[..., :2] - c, axis=-1)
         on = {TABLE: r > R_OUT, H - FLOOR: r < R_IN, H: (r >= R_IN) & (r <= R_OUT)}[zp] & (s > 0)
         z_opt = s  # rays have unit optical z
         dm[on] = z_opt[on]
@@ -197,7 +200,7 @@ def test_locate_edge_falls_back_to_the_ring_detector(monkeypatch):
 
     ring = {"radius": 0.0843, "spread_m": 0.001, "fit_rms_m": 0.002, "conf": 0.9, "rejected": "none"}
     monkeypatch.setattr(gpd, "detect", no_grasp)
-    monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw: (np.array([1.0, 0.0, 0.7]), ring))
+    monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw, cp: (np.array([1.0, 0.0, 0.7]), ring))
     loads = []
     edge, source, ev, r = grasp.locate_edge(
         None, None, 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None, get_model=lambda: loads.append(1) or "yolo"
@@ -286,7 +289,7 @@ def test_gpd_past_its_timeout_fails(tmp_path, monkeypatch):
 def test_locate_edge_falls_back_when_gpd_cannot_run(monkeypatch):
     """GPD failing to start (OSError) or a degenerate cloud (ValueError) falls back too, and says why."""
     ring = {"radius": 0.0843, "spread_m": 0.001, "fit_rms_m": 0.002, "conf": 0.9, "rejected": "none"}
-    monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw: (np.zeros(3), ring))
+    monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw, cp: (np.zeros(3), ring))
     for err in (OSError("exec format error"), ValueError("zero-size array")):
 
         def broken(*a, err=err):
@@ -310,3 +313,50 @@ def test_a_cancel_during_gpd_is_not_taken_for_a_failure(monkeypatch):
     monkeypatch.setattr(grasp, "detect_ring", lambda *a: pytest.fail("fell back after a cancel"))
     with pytest.raises(Cancelled):
         grasp.locate_edge(None, "yolo", 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None)
+
+
+def test_frames_whose_edges_disagree_give_no_grasp(monkeypatch):
+    """The chosen grasp's edge is found in each frame; one frame reading the brim 2 cm off (this camera's depth on
+    the brim wanders) and the frames disagree past AGREE_M: no grasp, the reason says how far apart."""
+    R, t = looking_down()
+    K = (398.4, 398.3, 320.0, 200.0)
+    dms = [render(R, t), render(R, t), render(R, t, c=C + [0.02, 0.0])]
+    monkeypatch.setattr(
+        gpd, "run_gpd", lambda *a: ([hand([C[0] - R_OUT - 0.02, C[1], H - LIP / 2], [1, 0, 0], [0, 0, 1])], 50)
+    )
+    with pytest.raises(gpd.GpdFailed, match="mm apart"):
+        gpd.detect(FakeCamera(dms, K, R, t), [*C, 0.7], np.array([0.8, C[1], 0.85]), 0.0)
+    # all three alike: the grasp holds
+    edge, ev = gpd.detect(FakeCamera([dms[0]] * 3, K, R, t), [*C, 0.7], np.array([0.8, C[1], 0.85]), 0.0)
+    assert ev["spread_m"] <= gpd.AGREE_M
+
+
+def test_a_stalled_wrist_camera_is_checkpointed(monkeypatch):
+    """No new wrist frames: the wait runs the checkpoint every FRAME_WAIT_S, so a Stop ends it then."""
+
+    class Cancelled(Exception):
+        pass
+
+    class Stalled(FakeCamera):
+        def frame(self, timeout, after=None):
+            time.sleep(timeout)
+            return None
+
+    R, t = looking_down()
+    calls = []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) == 2:
+            raise Cancelled()
+
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        gpd.detect(
+            Stalled(render(R, t), (398.4, 398.3, 320.0, 200.0), R, t),
+            [*C, 0.7],
+            [0.8, C[1], 0.85],
+            0.0,
+            checkpoint=checkpoint,
+        )
+    assert time.monotonic() - t0 < gpd.FRAME_WAIT_S + 0.3

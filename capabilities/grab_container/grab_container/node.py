@@ -9,8 +9,8 @@ Action `grab`:
   1. locate (scene.locate_container): the scene segmenter's food-container mask and the scene
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
-  3. grasp (grasp.grab): GPD on the wrist camera's depth, in the gripper's plane, finds the brim's edge (gpd.py);
-     when it finds no coplanar grasp, the students' YOLO brim detector and a circle fit do,
+  3. grasp (grasp.grab): the students' YOLO brim detector and a circle fit find the brim's edge (with
+     grasp_source "gpd": GPD on the wrist camera's depth, in the gripper's plane, first; gpd.py),
      then open part way, go into the grasp by the goal's `route`, close and raise a little, holding it:
      planned: cuRobo, view -> pre-grasp -> grasp in one motion (self.arm.go_to_ee_poses), the last leg
               HOLD_FIXED, and a planned raise with the gripper turned level. Needs a world without the
@@ -75,8 +75,9 @@ PARAMS = {
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
     "detect_frames": grasp.N_FRAMES,
-    # where the brim's edge comes from (grasp.GRASP_SOURCES): "gpd" (GPD in the gripper's plane, the ring detector
-    # when it finds no grasp) or "ring" (the YOLO ring detector only); a goal's grasp_source overrides it
+    # where the brim's edge comes from (grasp.GRASP_SOURCES): "ring" (the YOLO ring detector, the default) or "gpd"
+    # (GPD in the gripper's plane, the ring detector when it finds no grasp; opt-in until attended runs confirm it
+    # on the black-brim tupperware); a goal's grasp_source overrides it
     "grasp_source": grasp.GRASP_SOURCES[0],
     # GPD's CPU threads, for the few seconds it runs at the view (gpd.THREADS)
     "gpd_threads": 4,
@@ -532,7 +533,9 @@ class Capability(CapabilityEngine):
             held=held,
             container=c,
             grasp_source=grasp_source,
-            get_model=None if self.mock else self._model,  # the YOLO detector: loaded only if GPD finds no grasp
+            # the YOLO detector, loading in the background since startup (kept loaded: it is GPD's fallback); waited
+            # on only when the ring detector runs
+            get_model=None if self.mock else self._model,
             gpd_threads=int(self.cfg.get("gpd_threads", 4)),
             checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
             **motion,

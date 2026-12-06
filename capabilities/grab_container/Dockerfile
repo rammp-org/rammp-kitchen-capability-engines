@@ -16,6 +16,36 @@
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
 # and CONTACT_STOP were added), so self.arm speaks them exactly.
 # rammp_curobo_interfaces it does not carry.
+
+# GPD (Grasp Pose Detection, atenpas/gpd), the brim's grasp point with grasp_source "gpd" (grab_container/gpd.py),
+# built in its own stage: only /opt/gpd and the runtime libraries it links reach the image (not the source
+# tarball, the build tree or libpcl-dev). A pinned commit with gpd/gpd.patch: portable compiler flags (upstream's
+# are x86-only: -mtune=intel -mavx2 -mfma), one printed line per grasp, and sample points from a file. Kept: the
+# binary and its libgpd.so (its RUNPATH is the build directory), cfg/, and the LeNet 15-channel weights gpd.py
+# runs; runtime-packages.txt lists the Ubuntu packages of every library they link (the main stage installs those).
+FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6 AS gpd
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GPD_COMMIT=6327f20eabfcba41a05fdd2e2ba408153dc2e958
+ADD https://github.com/atenpas/gpd/archive/${GPD_COMMIT}.tar.gz /tmp/gpd.tar.gz
+COPY capabilities/grab_container/gpd/gpd.patch /tmp/gpd.patch
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpcl-dev libopencv-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/gpd \
+    && tar -xzf /tmp/gpd.tar.gz -C /opt/gpd --strip-components=1 \
+    && patch -d /opt/gpd -p1 < /tmp/gpd.patch \
+    && cmake -S /opt/gpd -B /opt/gpd/build -DCMAKE_BUILD_TYPE=Release -Wno-dev \
+    && make -C /opt/gpd/build -j"$(nproc)" gpd_detect_grasps \
+    && find /opt/gpd/build -mindepth 1 -maxdepth 1 ! -name detect_grasps ! -name "libgpd.so*" -exec rm -rf {} + \
+    && find /opt/gpd/models -mindepth 1 -maxdepth 2 ! -path "/opt/gpd/models/lenet" \
+        ! -path "/opt/gpd/models/lenet/15channels*" -exec rm -rf {} + \
+    && rm -rf /opt/gpd/src /opt/gpd/include /opt/gpd/tutorials /opt/gpd/pytorch /opt/gpd/contrib /opt/gpd/readme \
+    && ldd /opt/gpd/build/detect_grasps /opt/gpd/build/libgpd.so | awk '/=> \//{print $3}' | sort -u \
+        | while read -r f; do dpkg -S "$(readlink -f "$f")" 2>/dev/null || dpkg -S "$f" 2>/dev/null || true; done \
+        | cut -d: -f1 | sort -u | grep -v -- "-dev$" > /opt/gpd/runtime-packages.txt \
+    && grep -q "^libpcl-common" /opt/gpd/runtime-packages.txt
+
 # rammp-cuda, not rammp-base: the ring detector's YOLO runs on the Jetson's GPU (the image
 # ships CUDA 12.6 and the Jetson builds of torch 2.10.0 / torchvision 0.25.0).
 FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
@@ -38,28 +68,13 @@ RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
     && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
     && rm /tmp/keep.txt
 
-# GPD (Grasp Pose Detection, atenpas/gpd), the brim's grasp point (grab_container/gpd.py); the ring detector
-# above is its fallback. Built from a pinned commit with gpd/gpd.patch: portable compiler flags (upstream's are
-# x86-only: -mtune=intel -mavx2 -mfma), one printed line per grasp, and sample points from a file. PCL and OpenCV
-# are Ubuntu's (rosdep installs the same OpenCV for cv_bridge below). Only the binary and its libgpd.so (its RUNPATH is the build directory), its cfg/ and its weights
-# (models/lenet/15channels: the LeNet classifier gpd.py runs) are kept. Its own layer, before the COPYs, so editing code never rebuilds it.
-ARG GPD_COMMIT=6327f20eabfcba41a05fdd2e2ba408153dc2e958
-ADD https://github.com/atenpas/gpd/archive/${GPD_COMMIT}.tar.gz /tmp/gpd.tar.gz
-COPY capabilities/grab_container/gpd/gpd.patch /tmp/gpd.patch
+# GPD from its build stage (above), and the runtime libraries it links: PCL's, VTK's and Qt's (PCL's visualisation
+# is linked though never opened), and OpenCV's (the same 4.5.4 rosdep installs for cv_bridge below).
+COPY --from=gpd /opt/gpd /opt/gpd
 # hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpcl-dev libopencv-dev \
+    && xargs -a /opt/gpd/runtime-packages.txt apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/gpd \
-    && tar -xzf /tmp/gpd.tar.gz -C /opt/gpd --strip-components=1 \
-    && patch -d /opt/gpd -p1 < /tmp/gpd.patch \
-    && cmake -S /opt/gpd -B /opt/gpd/build -DCMAKE_BUILD_TYPE=Release -Wno-dev \
-    && make -C /opt/gpd/build -j"$(nproc)" gpd_detect_grasps \
-    && find /opt/gpd/build -mindepth 1 -maxdepth 1 ! -name detect_grasps ! -name "libgpd.so*" -exec rm -rf {} + \
-    && find /opt/gpd/models -mindepth 1 -maxdepth 2 ! -path "/opt/gpd/models/lenet" \
-        ! -path "/opt/gpd/models/lenet/15channels*" -exec rm -rf {} + \
-    && rm -rf /opt/gpd/src /opt/gpd/include /opt/gpd/tutorials /opt/gpd/pytorch /opt/gpd/contrib /opt/gpd/readme \
-        /tmp/gpd.tar.gz /tmp/gpd.patch \
     && { /opt/gpd/build/detect_grasps || true; } 2>&1 | grep -q "Usage: detect_grasps"
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:

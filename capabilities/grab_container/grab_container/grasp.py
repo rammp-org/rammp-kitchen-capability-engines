@@ -12,8 +12,9 @@ calls moved:
     park: min-jerk joint trajectory via arm._send()        -> self.arm.move_joints()
     base_link                                              -> rammp_arm.FRAME (arm_mount)
 
-The grasp point comes from GPD first (gpd.detect: Grasp Pose Detection on the wrist camera's depth, kept in the
-gripper's plane), the ring detector below only when GPD finds no coplanar grasp (GRASP_SOURCES). Both give the
+The grasp point comes from the ring detector below, or (grasp_source "gpd", opt-in) from GPD first (gpd.detect:
+Grasp Pose Detection on the wrist camera's depth, kept in the gripper's plane), the ring detector only when GPD
+finds no coplanar grasp (GRASP_SOURCES). Both give the
 brim's outer edge facing the approach; grasp_targets makes the pose from it the same way.
 
 The ring detector's point is new too. The students took the nearest-depth slice of the brim's mask. On the
@@ -72,6 +73,7 @@ MIN_PTS = 30
 RING_RADIUS_M = 0.0843  # the brim's outer radius (measured: 8.40-8.46 cm)
 RADIUS_TOL_M = 0.003  # a fit off by more is a partial or wrong mask
 FIT_RMS_M = 0.004  # the outline's rms distance from its circle (good views: 1.5-2 mm)
+FRAME_WAIT_S = 0.5  # a frame wait's slices: the action's checkpoint runs between them (Stop is not held up)
 DETECT_TIMEOUT_S = 3.0  # N_FRAMES good frames within this, or grab refuses
 
 # mock (mock: true) only: a stand-in for detect_ring's real wrist camera + YOLO model (neither is
@@ -100,7 +102,7 @@ APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves 
 ROUTES = ("streamed", "planned")
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
-GRASP_SOURCES = ("gpd", "ring")
+GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
 APPROACH_RADIUS_M = 0.10  # the fillet: large, so the default is as near one arc as the lines allow
 APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to the brim
 STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
@@ -162,18 +164,20 @@ def ring_in_frame(m, dm, K, R, t):
     return c, r, h, rms
 
 
-def detect_ring(camera, model, yaw_deg):
+def detect_ring(camera, model, yaw_deg, checkpoint=lambda: None):
     """The brim's outer edge facing the approach at `yaw_deg` (base frame), agreed by N_FRAMES new frames, and the
-    numbers behind it. Abort when the ring is not seen, fits badly, or the frames disagree."""
+    numbers behind it. Abort when the ring is not seen, fits badly, or the frames disagree. `checkpoint()` (the
+    action's ctx.checkpoint) runs between frames, and the frame wait is cut into FRAME_WAIT_S slices."""
     a = grasp_orientation(yaw_deg)[:2, 2]
     a /= np.linalg.norm(a)  # the approach, horizontal
     rings, confs, rejected = [], [], Counter()
     after = None
     deadline = time.monotonic() + DETECT_TIMEOUT_S
     while len(rings) < N_FRAMES and time.monotonic() < deadline:
-        frame = camera.frame(deadline - time.monotonic(), after)
+        checkpoint()
+        frame = camera.frame(min(FRAME_WAIT_S, deadline - time.monotonic()), after)
         if frame is None:
-            break
+            continue
         bgr, dm = frame
         after = camera.stamp
         r = model.predict(bgr, conf=CONF, retina_masks=True, verbose=False)[0]
@@ -243,10 +247,11 @@ def locate_edge(
                 # Not `except Exception`: the action's Cancelled (from checkpoint()) must propagate.
                 gpd_ev = {"failed": f"{type(e).__name__}: {e}"}
         log(f"gpd: {gpd_ev['failed']} -- the ring detector instead")
+    checkpoint()  # a Stop during GPD's last poll is honoured before the ring detector starts
     if model is None and get_model is not None:
         model = get_model()
     try:
-        edge, ring = detect_ring(camera, model, yaw_deg)
+        edge, ring = detect_ring(camera, model, yaw_deg, checkpoint)
     except Abort as e:
         raise Abort(f"{e}{'; gpd: ' + gpd_ev['failed'] if gpd_ev else ''}") from e
     log(
