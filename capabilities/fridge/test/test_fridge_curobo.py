@@ -152,6 +152,25 @@ def test_a_refused_update_preserves_the_last_accepted_boxes_and_clears_them():
     assert len(arm.world_calls) == 2 and arm.world_calls[-1][:2] == ([], True)
 
 
+def test_an_unanswered_update_is_sent_again():
+    """A timed-out update may have landed: the next request for the old boxes is not skipped."""
+    arm = FakeCurobo()
+    w = PlannerWorld(arm)
+    full, window = chair_stand_in(0.1), dict(chair_stand_in(0.1), name="window")
+    w.push([full], "full")
+
+    def unanswered(boxes, **kwargs):
+        FakeCurobo.set_obstacles(arm, boxes, **kwargs)  # it lands, but the answer is lost
+        raise dc.Refused("no answer from the planner")
+
+    arm.set_obstacles = unanswered
+    with pytest.raises(dc.Refused, match="no answer"):
+        w.push([window], "hand window")
+    del arm.set_obstacles
+    w.push([full], "fallback")
+    assert len(arm.world_calls) == 3 and arm.world_calls[-1][0] == [dict(full, name="fridge_chair_stand_in")]
+
+
 @pytest.mark.parametrize("answered", [True, False])
 def test_a_failed_first_update_is_still_cleared(answered):
     arm = FakeCurobo()

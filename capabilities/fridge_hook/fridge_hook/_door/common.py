@@ -962,7 +962,7 @@ def _yaw_about(center, xy, ang):
 def door_model_boxes(door, open_grasp_pos):
     """The door slab (rotated to its current opening) and the appliance's fixed body as boxes in the arm's frame
     (arm_mount: the door file's), each (name, centre xyz, half extents, yaw about z), plus info -- what add_door_model
-    puts in the sim and door_in_curobo in cuRobo's world, so the two check the same door."""
+    puts in the sim."""
     n = np.asarray(door["closed_normal"], float)
     n[2] = 0
     n /= np.linalg.norm(n)  # out of the door
@@ -1015,50 +1015,6 @@ def add_door_model(scene, rb, door, open_grasp_pos):
     the sim as collision-only boxes (door_model_boxes). Returns (bodies, info) -- bodies is [(id, name)]."""
     boxes, info = door_model_boxes(door, open_grasp_pos)
     return [(add_sim_box(scene, rb, centre, half, yaw), name) for name, centre, half, yaw in boxes], info
-
-
-# --- the door in cuRobo's world: cuRobo plans AROUND the door model, instead of the sim refusing its paths after ---
-DOOR_CLEAR_S = 3.0
-DOOR_WORLD_PAD_M = 0.015  # each door box this much bigger per side in cuRobo than in the sim (on top of the
-# planner's own world_padding): its plans must still pass the sim's MIN_CLEAR from the unpadded model after
-
-
-def door_obstacles(boxes, pad=DOOR_WORLD_PAD_M):
-    """Convert door_model_boxes' (name, centre, half, yaw) tuples to arm_mount boxes padded on each side."""
-    return [
-        {
-            "name": "fridge_hook_door_model_" + re.sub(r"\W+", "_", name).strip("_"),
-            "position": [round(float(v), 5) for v in centre],
-            "dims": [round(2 * (float(h) + pad), 5) for h in half],
-            "rpy_deg": [0.0, 0.0, round(float(np.degrees(yaw)), 3)],
-        }
-        for name, centre, half, yaw in boxes
-    ]
-
-
-@contextmanager
-def door_in_curobo(ai, boxes, label):
-    """Yield whether cuRobo accepted the door boxes, then clear the attempted update on exit."""
-    if not hasattr(ai, "set_obstacles"):
-        say(f"  {label}: this arm interface cannot send door boxes to the planner")
-        yield False
-        return
-    obstacles = door_obstacles(boxes)
-    try:
-        ok, msg = ai.set_obstacles(obstacles)
-        if ok:
-            names = ", ".join(b[0] for b in boxes)
-            say(f"  {label}: door in cuRobo's world ({names}, +{DOOR_WORLD_PAD_M * 100:.1f} cm)")
-        else:
-            say(f"  {label}: the planner refused the door boxes ({msg})")
-        yield ok
-    finally:
-        try:
-            ok, msg = ai.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + DOOR_CLEAR_S)
-        except Exception as e:  # noqa: BLE001 -- the action is ending either way
-            ok, msg = False, repr(e)
-        if not ok:
-            say(f"WARNING: {label}: could not clear the door boxes from the planner: {msg}")
 
 
 class DoorFrame:

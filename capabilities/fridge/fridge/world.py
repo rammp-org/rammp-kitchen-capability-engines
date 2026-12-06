@@ -175,8 +175,10 @@ class PlannerWorld:
         if obstacles == self.loaded:
             return
         self.sent = True  # an unanswered request may still land
+        held, self.loaded = self.loaded, None  # unknown until the planner answers
         ok, msg = self.arm.set_obstacles([dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles])
         if not ok:
+            self.loaded = held  # a refusal leaves the planner's boxes as they were
             raise Refused(f"the cuRobo planner refused the fridge's collision boxes ({label}): {msg}")
         self.loaded = obstacles
         self.pushes += 1

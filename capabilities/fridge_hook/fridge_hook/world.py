@@ -10,7 +10,6 @@ standing out of the door's face. What a motion may touch decides which of them i
 """
 
 import time
-from pathlib import Path
 
 import numpy as np
 import yaml
@@ -19,7 +18,7 @@ from scipy.spatial.transform import Rotation as R
 from fridge_hook._door import timing
 from fridge_hook._door.common import DoorFrame, Refused, door_dims, say
 
-from . import door_sweep, world_budget
+from . import door_sweep
 
 # the handle: a bar this far out of the door's face (measured 11-06), this wide along the door, and this much taller
 # than its grippable straight length (its mounts)
@@ -267,8 +266,6 @@ class PlannerWorld:
         self.extra = list(extra)
         self.sweep_config = sweep_config
         self._sweep_boxes = None
-        self._budget_settings = None
-        self._fit_cache = {}
         self.sent = False
         self.loaded = None  # the obstacles the planner holds now (pushed by this action), None: not ours
         self.pushes = 0
@@ -291,62 +288,21 @@ class PlannerWorld:
                     raise Refused(f"Door sweep layers unavailable ({self.sweep_config}): {e}") from e
         return self._sweep_boxes
 
-    def _box_budget(self):
-        if self._budget_settings is None:
-            budget, reserved, padding = world_budget.DEFAULT_BOX_BUDGET, 0, door_sweep.LAYER_PADDING_M
-            if self.sweep_config is not None:
-                path = Path(self.sweep_config)
-                try:
-                    config = yaml.safe_load(path.read_text())
-                    settings = config.get("planner", {})
-                    budget = int(settings.get("collision_cache_obb", budget))
-                    padding = float(settings.get("world_padding", padding))
-                    if budget < 1 or not np.isfinite(padding) or padding < 0:
-                        raise ValueError("invalid collision cache capacity or world padding")
-                    # Reserve room for the planner's boot obstacles in the local box budget.
-                    layers = {(path.parent / name).resolve() for name in config.get("layers", [])}
-                    if config.get("world"):
-                        boot_path = path.parent / config["world"]
-                        boot_world = yaml.safe_load(boot_path.read_text())
-                        reserved += len(boot_world.get("obstacles", [])) + len(boot_world.get("objects", []))
-                        layers.update((boot_path.parent / name).resolve() for name in boot_world.get("layers", []))
-                    for layer in layers:
-                        reserved += len(yaml.safe_load(layer.read_text())["obstacles"])
-                except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as e:
-                    raise Refused(f"Cannot count cuRobo collision boxes from {path}: {e}") from e
-            self._budget_settings = dict(budget=budget, reserved=reserved, padding=padding)
-        return self._budget_settings
-
     @timing.timed("world_push")
     def push(self, obstacles, label, *, deadline=None):
         """Make `obstacles` (+ `extra`) the planner's added boxes. Nothing is sent if it holds exactly these already.
         Raises Refused if the planner refuses it."""
-        obstacles = list(obstacles)
-        required = obstacles
-        # Chair and occupant geometry are fixed safety layers. Only room geometry is eligible for reduction.
-        surrounding = [box for box in self.extra if box["name"].startswith("room_")]
-        required = [box for box in self.extra if not box["name"].startswith("room_")] + required
-        settings = self._box_budget()
-        count = len(required)
-        # Send invalid dimensions as-is so the planner refuses the entire update.
-        if count + len(surrounding) + settings["reserved"] > settings["budget"] and all(
-            all(dim > 0 for dim in box["dims"]) for box in obstacles + self.extra
-        ):
-            if count not in self._fit_cache:
-                fitted = world_budget.fit_boxes(required, surrounding, label=label, **settings)
-                self._fit_cache[count] = fitted[: len(fitted) - count]
-            surrounding = self._fit_cache[count]
-            obstacles = surrounding + required
-        else:
-            obstacles = self.extra + obstacles
+        obstacles = self.extra + list(obstacles)
         if obstacles == self.loaded:
             return
         t0 = time.monotonic()
         self.sent = True  # an unanswered request may still land
+        held, self.loaded = self.loaded, None  # unknown until the planner answers
         ok, msg = self.arm.set_obstacles(
             [dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles], deadline=deadline
         )
         if not ok:
+            self.loaded = held  # a refusal leaves the planner's boxes as they were
             raise Refused(f"the cuRobo planner refused the fridge's collision boxes ({label}): {msg}")
         self.loaded = obstacles
         self.pushes += 1

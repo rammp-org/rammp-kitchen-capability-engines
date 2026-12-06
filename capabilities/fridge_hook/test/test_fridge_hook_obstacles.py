@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from fridge_hook._door.common import Refused, door_in_curobo
+from fridge_hook._door.common import Refused
 from fridge_hook.planning import StartNotClear
 from fridge_hook.world import PlannerWorld, chair_stand_in
 
@@ -41,61 +41,33 @@ def test_prefixed_collision_names_preserve_the_fridge_only_classification():
     assert fridge.only_fridge()
 
 
-@pytest.mark.parametrize("reply", [(True, ""), (False, "invalid dimensions")])
-def test_door_context_yields_planner_acceptance_and_clears_on_exit(reply):
+def test_a_refusal_keeps_the_held_boxes_and_a_bad_box_reaches_the_planner():
     arm = Mock()
-    arm.set_obstacles.side_effect = [reply, (True, "")]
-    boxes = [("door panel", [1, 2, 3], [0.1, 0.2, 0.3], 0)]
-    before = time.monotonic()
-
-    with door_in_curobo(arm, boxes, "approach") as accepted:
-        assert accepted is reply[0]
-        arm.set_obstacles.assert_called_once_with(
-            [
-                {
-                    "name": "fridge_hook_door_model_door_panel",
-                    "position": [1.0, 2.0, 3.0],
-                    "dims": [0.23, 0.43, 0.63],
-                    "rpy_deg": [0.0, 0.0, 0.0],
-                }
-            ]
-        )
-
-    assert_clear(arm.set_obstacles.call_args, before)
-
-
-def test_door_context_clears_an_unanswered_update():
-    arm = Mock()
-    arm.set_obstacles.side_effect = [Refused("no planner reply"), (True, "")]
-    before = time.monotonic()
-
-    with pytest.raises(Refused, match="no planner reply"), door_in_curobo(arm, [], "approach"):
-        pytest.fail("the update did not return")
-
-    assert arm.set_obstacles.call_count == 2
-    assert_clear(arm.set_obstacles.call_args, before)
-
-
-def test_box_budget_accounts_for_boot_world_and_layers(tmp_path):
-    (tmp_path / "planner.yaml").write_text(
-        "world: world.yaml\nlayers: [seat.yaml]\nplanner: {collision_cache_obb: 5}\n"
-    )
-    (tmp_path / "world.yaml").write_text("layers: [floor.yaml]\nobstacles: [{name: stand}]\n")
-    (tmp_path / "floor.yaml").write_text("obstacles: [{name: floor}]\n")
-    (tmp_path / "seat.yaml").write_text("obstacles: [{name: seat}]\n")
-    arm = Mock()
-    arm.set_obstacles.side_effect = [(False, "invalid dimensions"), (True, "")]
-    invalid = dict(chair_stand_in(0.381), name="room_bad", dims=[0, 1, 1])
-    world = PlannerWorld(arm, extra=[invalid], sweep_config=tmp_path / "planner.yaml")
-    assert world._box_budget()["reserved"] == 3
     panel = dict(chair_stand_in(0.381), name="panel")
-    handle = dict(panel, name="handle")
+    bad = dict(panel, name="handle", dims=[0, 1, 1])
+    arm.set_obstacles.side_effect = [(True, ""), (False, "invalid dimensions")]
+    world = PlannerWorld(arm)
+    world.push([panel], "first")
 
     with pytest.raises(Refused, match="invalid dimensions"):
-        world.push([panel, handle], "over budget")
-    assert arm.set_obstacles.call_args.args[0][0] == dict(invalid, name="fridge_hook_room_bad")
-    assert world.loaded is None
+        world.push([panel, bad], "bad")
+    assert arm.set_obstacles.call_args.args[0][1] == dict(bad, name="fridge_hook_handle")
+    world.push([panel], "first again")  # the planner still holds it: nothing sent
+    assert arm.set_obstacles.call_count == 2
 
-    before = time.monotonic()
-    world.clear()
-    assert_clear(arm.set_obstacles.call_args, before)
+
+def test_an_unanswered_update_is_sent_again():
+    """A timed-out update may have landed: the next request for the old boxes must not be skipped (hook fallback)."""
+    arm = Mock()
+    full = dict(chair_stand_in(0.381), name="panel")
+    window = dict(full, name="panel_window")
+    arm.set_obstacles.side_effect = [(True, ""), Refused("no planner reply"), (True, "")]
+    world = PlannerWorld(arm)
+    world.push([full], "full")
+
+    with pytest.raises(Refused, match="no planner reply"):
+        world.push([window], "hand window")
+    world.push([full], "fallback")
+    assert arm.set_obstacles.call_count == 3
+    assert arm.set_obstacles.call_args.args[0] == [dict(full, name="fridge_hook_panel")]
+    assert world.loaded == [full]
