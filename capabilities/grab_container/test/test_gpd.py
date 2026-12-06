@@ -6,7 +6,6 @@ GRAB_CONTAINER_TEST_DATA at a copy, or put it in test/data (git ignores it). Wit
 
 import os
 import time
-import types
 from pathlib import Path
 
 import numpy as np
@@ -169,11 +168,26 @@ def test_detect_fails_without_a_coplanar_grasp(monkeypatch):
 
 
 def test_locate_edge_uses_gpd_and_never_loads_the_ring_detector(monkeypatch):
-    monkeypatch.setattr(gpd, "detect", lambda *a: (np.array([1.0, 0.0, 0.7]), {"coplanar": 3, "selected": 9,
-        "candidates": 100, "points": 5000, "off_plane_m": 0.001, "width_m": 0.01, "time_s": 1.0}))
+    monkeypatch.setattr(
+        gpd,
+        "detect",
+        lambda *a: (
+            np.array([1.0, 0.0, 0.7]),
+            {
+                "coplanar": 3,
+                "selected": 9,
+                "candidates": 100,
+                "points": 5000,
+                "off_plane_m": 0.001,
+                "width_m": 0.01,
+                "time_s": 1.0,
+            },
+        ),
+    )
     loads = []
-    edge, source, ev, ring = grasp.locate_edge(None, None, 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None,
-                                               get_model=lambda: loads.append(1))
+    edge, source, ev, ring = grasp.locate_edge(
+        None, None, 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None, get_model=lambda: loads.append(1)
+    )
     assert source == "gpd" and ring is None and ev["coplanar"] == 3 and not loads
 
 
@@ -185,8 +199,9 @@ def test_locate_edge_falls_back_to_the_ring_detector(monkeypatch):
     monkeypatch.setattr(gpd, "detect", no_grasp)
     monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw: (np.array([1.0, 0.0, 0.7]), ring))
     loads = []
-    edge, source, ev, r = grasp.locate_edge(None, None, 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None,
-                                            get_model=lambda: loads.append(1) or "yolo")
+    edge, source, ev, r = grasp.locate_edge(
+        None, None, 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None, get_model=lambda: loads.append(1) or "yolo"
+    )
     assert source == "ring" and r is ring and "no coplanar grasp" in ev["failed"] and loads == [1]
 
 
@@ -205,8 +220,11 @@ def test_locate_edge_names_both_failures(monkeypatch):
 
 def test_locate_edge_ring_only_skips_gpd(monkeypatch):
     monkeypatch.setattr(gpd, "detect", lambda *a: pytest.fail("gpd ran"))
-    monkeypatch.setattr(grasp, "detect_ring", lambda *a: (np.zeros(3), {"radius": 0.0843, "spread_m": 0, "fit_rms_m": 0,
-        "conf": 1, "rejected": "none"}))
+    monkeypatch.setattr(
+        grasp,
+        "detect_ring",
+        lambda *a: (np.zeros(3), {"radius": 0.0843, "spread_m": 0, "fit_rms_m": 0, "conf": 1, "rejected": "none"}),
+    )
     _, source, ev, _ = grasp.locate_edge(None, "yolo", 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "ring", lambda m: None)
     assert source == "ring" and ev is None
 
@@ -263,3 +281,32 @@ def test_gpd_past_its_timeout_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(gpd, "TIMEOUT_S", 0.3)
     with pytest.raises(gpd.GpdFailed, match="took over"):
         gpd.run_gpd(brim_cloud(step=0.02), [0, 0, 1.0], [1.0, 0.0], 1)
+
+
+def test_locate_edge_falls_back_when_gpd_cannot_run(monkeypatch):
+    """GPD failing to start (OSError) or a degenerate cloud (ValueError) falls back too, and says why."""
+    ring = {"radius": 0.0843, "spread_m": 0.001, "fit_rms_m": 0.002, "conf": 0.9, "rejected": "none"}
+    monkeypatch.setattr(grasp, "detect_ring", lambda camera, model, yaw: (np.zeros(3), ring))
+    for err in (OSError("exec format error"), ValueError("zero-size array")):
+
+        def broken(*a, err=err):
+            raise err
+
+        monkeypatch.setattr(gpd, "detect", broken)
+        _, source, ev, _ = grasp.locate_edge(None, "yolo", 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None)
+        assert source == "ring" and type(err).__name__ in ev["failed"]
+
+
+def test_a_cancel_during_gpd_is_not_taken_for_a_failure(monkeypatch):
+    """The action's Cancelled raised by checkpoint() while GPD runs propagates: no fallback, no grasp."""
+
+    class Cancelled(Exception):  # the engine's (capability_engine.engine.Cancelled) is an Exception too
+        pass
+
+    def cancelled(*a):
+        raise Cancelled()
+
+    monkeypatch.setattr(gpd, "detect", cancelled)
+    monkeypatch.setattr(grasp, "detect_ring", lambda *a: pytest.fail("fell back after a cancel"))
+    with pytest.raises(Cancelled):
+        grasp.locate_edge(None, "yolo", 0.0, [1, 0, 0.7], [0.8, 0, 0.9], "gpd", lambda m: None)

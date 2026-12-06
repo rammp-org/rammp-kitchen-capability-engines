@@ -239,6 +239,9 @@ def locate_edge(
                 return edge, "gpd", gpd_ev, None
             except gpd.GpdFailed as e:
                 gpd_ev = {"failed": str(e)}
+            except (OSError, ValueError, IndexError) as e:  # GPD could not run, or a degenerate cloud: fall back.
+                # Not `except Exception`: the action's Cancelled (from checkpoint()) must propagate.
+                gpd_ev = {"failed": f"{type(e).__name__}: {e}"}
         log(f"gpd: {gpd_ev['failed']} -- the ring detector instead")
     if model is None and get_model is not None:
         model = get_model()

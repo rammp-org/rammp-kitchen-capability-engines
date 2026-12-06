@@ -37,6 +37,7 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
     make action CAP=grab_container ACTION=grab PARAMS='{"execute": false}'
 """
 
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -199,6 +200,10 @@ class Capability(CapabilityEngine):
         grasp.STREAM_SPEED_SCALE = float(self.cfg["stream_speed_scale"])
         if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
             raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
+        if self.cfg["grasp_source"] not in grasp.GRASP_SOURCES:
+            raise ValueError(f"grasp_source {self.cfg['grasp_source']!r}: one of {grasp.GRASP_SOURCES}")
+        if not 1 <= int(self.cfg["gpd_threads"]) <= (os.cpu_count() or 1):
+            raise ValueError(f"gpd_threads {self.cfg['gpd_threads']}: must be in [1, {os.cpu_count()}]")
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")

@@ -61,7 +61,11 @@ SAMPLE_BAND_M = 0.02  # GPD looks for grasps round the cloud's points this close
 APPROACH_TOL_DEG = 10.0
 CLOSING_TOL_DEG = 12.0
 
-GRASP = re.compile(r"^GRASP \d+ score (\S+) width (\S+) pos (\S+) (\S+) (\S+) approach (\S+) (\S+) (\S+) binormal (\S+) (\S+) (\S+)")
+# one line of the patched detect_grasps per grasp: its score, width, position, approach and binormal (closing)
+GRASP = re.compile(
+    r"^GRASP \d+ score (\S+) width (\S+) pos (\S+) (\S+) (\S+)"
+    r" approach (\S+) (\S+) (\S+) binormal (\S+) (\S+) (\S+)"
+)
 CANDIDATES = re.compile(r"grasp candidates within workspace and gripper width: (\d+)")
 
 
@@ -130,9 +134,9 @@ def config(workdir, cam_pos, heading, lo, hi, threads=None, samples=None, sample
             f"finger_width = {FINGER_WIDTH_M}\nhand_outer_diameter = {HAND_OUTER_M}\nhand_depth = {HAND_DEPTH_M}\n"
             f"hand_height = {HAND_HEIGHT_M}\ninit_bite = 0.01\n"
         )
-    ws = " ".join(f"{v:.4f}" for pair in zip(lo, hi) for v in pair)
+    ws = " ".join(f"{v:.4f}" for pair in zip(lo, hi, strict=False) for v in pair)
     glo, ghi = np.asarray(lo) - [GRASP_MARGIN_M, GRASP_MARGIN_M, 0.0], np.asarray(hi) + GRASP_MARGIN_M
-    ws_grasps = " ".join(f"{v:.4f}" for pair in zip(glo, ghi) for v in pair)
+    ws_grasps = " ".join(f"{v:.4f}" for pair in zip(glo, ghi, strict=False) for v in pair)
     keys = {
         "hand_geometry_filename": hand,
         "image_geometry_filename": os.path.join(GPD_DIR, "cfg", "image_geometry_15channels.cfg"),
