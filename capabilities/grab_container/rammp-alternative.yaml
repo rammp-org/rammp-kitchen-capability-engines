@@ -54,7 +54,9 @@ params:
   # The grasp target's nudge off the detected brim edge (m, arm frame): the wrist camera's calibration error.
   grasp_offset_m: [-0.008, 0.0, -0.021]
   # Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above.
-  grasp_around_deg: 30.0
+  grasp_around_deg: -45.0
+  # Set false to opt out of whole-route preflight for executing streamed grabs.
+  check_streamed_route: true
   # The streamed approach's and raise's speeds (and the approach's turning rate) x this.
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.

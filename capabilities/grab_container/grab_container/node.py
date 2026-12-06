@@ -66,8 +66,8 @@ PARAMS = {
     "grasp_offset_m": [-0.008, 0.0, -0.021],
     # where round the brim to grasp (deg from the point nearest the arm's base, counter-clockwise from
     # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
-    "grasp_around_deg": 30.0,
-    "check_streamed_route": False,
+    "grasp_around_deg": grasp.GRASP_AROUND_DEG,
+    "check_streamed_route": True,  # false opts out of preflight for executing streamed grabs
     # Estimated ring centre relative to the scene detector's mask median, in arm_mount.
     "route_ring_center_offset_m": [0.0, 0.0, 0.0],
     # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)

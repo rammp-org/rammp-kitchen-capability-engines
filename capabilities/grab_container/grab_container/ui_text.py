@@ -115,6 +115,13 @@ def reason(raw):
             ),
         ),
         (
+            r"^No clear grab route at ([\d.]+) m from the arm mount",
+            lambda m: (
+                f"The arm stayed at home because it found no clear route to the tupperware {m[1]} m away.",
+                "Move the tupperware farther away or back the chair up.",
+            ),
+        ),
+        (
             r"^view: (.*)",
             lambda m: (
                 f"The arm couldn't move the wrist camera above the tupperware: {why(m[1])}",

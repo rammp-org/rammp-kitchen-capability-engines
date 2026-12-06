@@ -36,10 +36,7 @@ GRAB_CLASS = "grabber"
 # ============================================================
 # ---- SIDE PINCH of the flat black brim: reach in horizontally, one finger above
 #      the brim, one below. Tune these three while watching a dry/slow run. ----
-GRASP_AROUND_DEG = 30.0  # where round the brim to grasp: this far from the point nearest the arm's
-#   base, counter-clockwise seen from above. The gripper reaches radially, so its approach yaw is the
-#   base -> container direction plus this. At 0 the elbow folds to joint 4's limit for a container
-#   ~0.8 m out (gen_1_5 2026-12-02, cuRobo: no IK at 0, 0.10 rad margin at -15, ~0.5 rad at +30).
+GRASP_AROUND_DEG = -45.0  # clockwise from the nearest point on the brim, toward the arm's side of the chair
 APPROACH_TILT_DEG = 80.0  # 0 = straight top-down pinch, 90 = pure horizontal side approach.
 #   Was 75; 80 is the hand-placed grasp that held the brim on gen_1_5 (2026-12-02, 79.8).
 FINGER_ROLL_DEG = 90.0  # roll the fingers about the approach axis. If they come out stacked

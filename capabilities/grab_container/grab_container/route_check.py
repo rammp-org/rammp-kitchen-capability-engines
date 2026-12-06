@@ -164,22 +164,18 @@ def edge_estimate(point, yaw, offset):
     return center - grasp.RING_RADIUS_M * np.r_[axis, 0.0]
 
 
+def candidate_angles(preferred):
+    side = sorted(range(-75, 0, 15), key=lambda angle: (abs(angle - preferred), angle))
+    return [preferred, *(angle for angle in (*side, *range(0, 91, 15)) if angle != preferred)]
+
+
 def select(arm, model, point, tool_camera, home, preferred, offset, radius, checkpoint, log):
     """Prefer the first valid route with wrist clearance, keeping a valid fallback."""
     home_position = model.fk(home)[0]
-    candidates = [
-        preferred,
-        *(
-            angle
-            for magnitude in range(0, 91, 15)
-            for angle in ((0,) if magnitude == 0 else (-magnitude, magnitude))
-            if angle != preferred
-        ),
-    ]
     fallback = None
     reasons = []
     started = time.monotonic()
-    for around in candidates:
+    for around in candidate_angles(preferred):
         checkpoint()
         attempt = time.monotonic()
         yaw = grasp.approach_yaw(point, around)
@@ -207,12 +203,15 @@ def select(arm, model, point, tool_camera, home, preferred, offset, radius, chec
         if wrist >= PREFERRED_WRIST_DEG:
             fallback = candidate
             break
-        if fallback is None or wrist > fallback.wrist_deg:
+        if fallback is None:
             fallback = candidate
     elapsed = time.monotonic() - started
     distance = float(np.linalg.norm(point[:2]))
     if fallback is None:
         log(f"route check refused in {elapsed:.3f} s")
-        raise grasp.Abort(f"no clear grab route at {distance:.2f} m from the arm mount; {'; '.join(reasons[:3])}")
+        raise grasp.Abort(
+            f"No clear grab route at {distance:.2f} m from the arm mount. "
+            f"Move the container farther away or back the chair up. Details: {'; '.join(reasons[:3])}"
+        )
     log(f"route check chose {fallback.around:+g}° in {elapsed:.3f} s; stream min abs J6 {fallback.wrist_deg:.2f}°")
     return fallback, elapsed
