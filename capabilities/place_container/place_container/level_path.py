@@ -374,6 +374,37 @@ def carry(model, chair, q_from, spot, table_z, heading, step=CARRY_KNOT_M):
     raise Refused("no carry height plans: " + " | ".join(why))
 
 
+def pre_place(model, q_from, spot, table_z, heading, lower_from):
+    """carry_targets curobo's goal: the tool (position, rotation) with the container centre over the spot, the hand
+    turned about vertical to `heading` (q_from's tilt kept, as carry() turns it), the container's bottom
+    `lower_from` over the table."""
+    R_to = turned_to(model.fk(q_from)[:3, :3], heading)
+    tip = R_to @ np.array([0.0, 0.0, model.tip_past_tool])  # tool frame -> fingertips
+    centre = tip + plan.BOWL_RADIUS * np.asarray(heading)  # tool frame -> container centre (at the lip)
+    h = lower_from + plan.BOWL_DEPTH - tip[2]  # tool height over the table: the bottom lower_from up
+    return np.array([spot[0] - centre[0], spot[1] - centre[1], table_z + h]), R_to
+
+
+def check_planned_carry(model, qs, up_tool, table_z, least_bottom):
+    """cuRobo's carry samples `qs` (from the start), for what cuRobo doesn't model: the container within MAX_TILT_DEG of
+    how the start holds it, its bottom at least `least_bottom` over the table (taken as under the whole path).
+    (lowest bottom over the table, worst tilt); Refused naming the first failure."""
+    low, worst = np.inf, 0.0
+    for i, q in enumerate(qs):
+        T = model.fk(q)
+        tilt = tilt_from(T[:3, :3], up_tool)
+        bottom = float(T[2, 3] + T[2, 2] * model.tip_past_tool) - plan.BOWL_DEPTH - table_z
+        low, worst = min(low, bottom), max(worst, tilt)
+        where = f"cuRobo's carry at {i / max(len(qs) - 1, 1) * 100:.0f}%"
+        if tilt > MAX_TILT_DEG:
+            raise Refused(f"{where}: the container would tilt {tilt:.1f} deg (max {MAX_TILT_DEG:g}) -- nothing moved")
+        if bottom < least_bottom:
+            raise Refused(
+                f"{where}: the container's bottom {bottom * 100:.1f} cm over the table (min {least_bottom * 100:.0f})"
+            )
+    return low, worst
+
+
 def descent_line(model, chair, q_top, floor_z):
     """The straight line down from q_top's tool pose to floor_z (orientation kept), searched like the carry
     (LINE_KNOT_M knots, elbow kept clear), then densified to plan.PATH_STEP by joint interpolation for the

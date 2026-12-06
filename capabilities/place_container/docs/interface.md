@@ -67,8 +67,10 @@ the lowest height that plans, the container's bottom at least 10 cm over the tab
 turning about vertical, the arm's spare joint keeping the elbow clear of the chair and its user; every
 timed sample of the carry, the straight approach and the line down checked for the container's tilt
 from the start, clearance from the padded chair and user boxes, height, joint limits and jumps, and
-exactly those trajectories run; `joints`: one blended cuRobo motion through the planned joints, its
-path not checked), `lower`, `open`, `retreat`. `reset` with `big_turn` (empty hand only) lets a joint turn
+exactly those trajectories run; `curobo`: one cuRobo plan per hand direction (HOLD_LEVEL), straight to the
+container's bottom `lower_from` over the table, its samples checked for the container's height over the table,
+and exactly that plan run, then level's line down; `joints`: one blended cuRobo motion through the planned
+joints, its path not checked), `lower`, `open`, `retreat`. `reset` with `big_turn` (empty hand only) lets a joint turn
 more than 120° on the way back, to recover from a different arm posture. A failed
 check ends the action with `refused` (recoverable) and the reason: what happened, where (m in
 `arm_mount`), what to do next, then the driver's or cuRobo's own words. An error of the arm driver
@@ -192,7 +194,7 @@ contact arming 2026-11-10).
 | `go_to_speed_scale`      | `0.6`                                        | speed_scale of the carrying moves and the reset (3x RAMMP-table's)                                                                                                                                                                                                     |
 | `blend`                  | `true`                                       | adjust -> lift -> transit as one blended cuRobo motion; `false` = separate moves as on 2026-10-29                                                                                                                                                                      |
 | `adjust_mode`            | `"pose"`                                     | With `blend`: `pose` = the squaring turn is the motion's first target; `joints` = a joint move to our checked joints first                                                                                                                                             |
-| `carry_targets`          | `"joints"`                                   | With `blend`: `joints` = the carrying motion through our planned joints (keeps the start's posture); `pose` = hand poses, cuRobo picks the joints                                                                                                                      |
+| `carry_targets`          | `"joints"`                                   | With `blend`: `level` = level_path.py's searched carry; `curobo` = cuRobo plans the carry to `lower_from` over the table, per hand direction; `joints` = through our planned joints (keeps the start's posture); `pose` = hand poses, cuRobo picks the joints          |
 | `adjust_speed_scale`     | `1.0`                                        | speed_scale of the squaring turn (2x)                                                                                                                                                                                                                                  |
 | `retreat_speed`          | `0.10`                                       | The retreat's peak fingertip speed (m/s)                                                                                                                                                                                                                               |
 | `back_out_back_m`        | `0.03`                                       | The level place's back-out: this far straight back off the lip as the gripper opens (m)                                                                                                                                                                                |
