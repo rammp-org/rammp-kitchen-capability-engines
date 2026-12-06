@@ -66,6 +66,9 @@ ARM_MOVED = 1794074180.0  # 2026-11-07T17:56:20Z
 # deg: after the carry, the planned line down is used if the arm is within this of its first joints
 # (lower() starts the line from the measured joints, so this much is a smooth start, not a jump)
 REPLAN_DEG = 1.0
+# Check the back-out from slightly below nominal contact as well, so a small
+# contact or tracking error does not leave the elbow against its joint limit.
+CUROBO_BACK_OUT_BELOW_M = 0.01
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
@@ -1558,6 +1561,12 @@ class Capability(CapabilityEngine):
         q_meet = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH)
         q_meet = np.asarray(descent[1][-1] if q_meet is None else q_meet, dtype=float)
         back, _ = self._plan_back_out(model, q_meet, table_z)
+        q_below = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH - CUROBO_BACK_OUT_BELOW_M)
+        if q_below is not None:
+            try:
+                self._plan_back_out(model, q_below, table_z)
+            except plan.Refused as e:
+                raise plan.Refused(f"back-out 1 cm below expected contact: {e}") from e
         self._check_contact_zone(model, descent, table_tool, log, q_retreat=back[1][-1])
         return SimpleNamespace(
             carry=carry, bottom=bottom, table_tool=table_tool, floor_z=floor_z, descent=descent, s_line=s_line
