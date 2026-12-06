@@ -298,6 +298,15 @@ class NowWriter:
             done(ok)
 
 
+def _lid_id(ctx):
+    """The one lid object record (#96) a run mints in ctx.objects -- gripper.holding names it by
+    this instance_id, never the synthetic "<container>:lid" string. Fails loudly if the run minted
+    none or more than one."""
+    ids = [i for i, fields in ctx.objects.items() if fields.get("perception_class") == node.LID_PERCEPTION_CLASS]
+    assert len(ids) == 1, ctx.objects
+    return ids[0]
+
+
 @pytest.fixture(autouse=True)
 def no_notice_wait(monkeypatch):
     """A final notice is shown and not waited on for its Done (NOTICE_S 60 s), unless a test asks."""
@@ -368,8 +377,14 @@ def test_a_full_run_reports_its_phases_in_order_and_the_lid_off(engine, monkeypa
     assert out["executed"] and out["lid_off"] and out["lid_xyz"] == [0.597, -0.071, 0.209]
     assert (out["presses"], out["grips"], out["video"]) == (1, 1, video)
     assert out["run_log"].endswith("run-20261030-140000.jsonl")
-    # the object record's own field: the orchestrator refuses any other (REVIEW_RULES O6)
-    assert ctx.objects == {"food_container_1": {"opened": True}} and out["world_state"] == "opened"
+    # the object record's own field: the orchestrator refuses any other (REVIEW_RULES O6). A run this
+    # fast may collapse the whole grip-to-release cycle into the one read after it ends (_sync_held sees
+    # held back at its said value and writes nothing, world state included): the lid is only expected
+    # where a world write was ever made.
+    expected_objects = {"food_container_1": {"opened": True}}
+    if ctx.world:
+        expected_objects[_lid_id(ctx)] = {"perception_class": node.LID_PERCEPTION_CLASS}
+    assert ctx.objects == expected_objects and out["world_state"] == "opened"
     # REVIEW_RULES C7: never left holding (the grip and the release came in one read here)
     assert not ctx.world or ctx.world[-1] == {"gripper": {"holding": None}}
 
@@ -384,7 +399,9 @@ def test_the_world_state_holds_the_lid_from_the_grip_that_held_it_to_its_release
         track.add(row)
         engine._sync_held(track, ctx, NowWriter())
         said.append(track.held)
-    assert ctx.world == [{"gripper": {"holding": "food_container_1:lid"}}, {"gripper": {"holding": None}}]
+    lid = _lid_id(ctx)
+    assert ctx.objects == {lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
+    assert ctx.world == [{"gripper": {"holding": lid}}, {"gripper": {"holding": None}}]
     assert said.index(True) == 10 and said.index(False, 10) == 13  # reach_grip_result, then place:open
     track = node.Tracker("open_box")  # standalone: nothing to tell
     track.add(FULL_RUN[10])
@@ -405,7 +422,7 @@ def test_a_run_that_stops_with_the_lid_in_the_fingers_leaves_it_said(engine, mon
         engine.execute("open_box", {}, ctx)
     assert e.value.error_code == "arm_holds" and not e.value.recoverable
     assert str(e.value).endswith("the lid is still in the fingers")
-    assert ctx.world[0] == {"gripper": {"holding": "food_container_1:lid"}}
+    assert ctx.world[0] == {"gripper": {"holding": _lid_id(ctx)}}
     # not recoverable: the arm's domain in error, which the orchestrator honours (must-fix, round 2)
     (status,) = (w["system_status"] for w in ctx.world[1:])
     assert status["arm"]["state"] == "error" and status["arm"]["error_code"] == "arm_holds"
@@ -519,8 +536,12 @@ def test_the_selection_is_read_once_as_the_goal_comes(engine, monkeypatch):
 
     monkeypatch.setattr(node.Capability, "_progress", staticmethod(progress))
     out = engine.execute("open_box", {}, ctx)
-    assert out["lid_off"] and ctx.objects == {"food_container_1": {"opened": True}}
-    assert all(w["gripper"]["holding"] in (None, "food_container_1:lid") for w in ctx.world)
+    lid = _lid_id(ctx)
+    assert out["lid_off"] and ctx.objects == {
+        "food_container_1": {"opened": True},
+        lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+    }
+    assert all(w["gripper"]["holding"] in (None, lid) for w in ctx.world)
 
 
 def test_a_slow_world_state_write_never_holds_up_the_cancel(engine, monkeypatch):
@@ -547,7 +568,7 @@ def test_a_slow_world_state_write_never_holds_up_the_cancel(engine, monkeypatch)
     with pytest.raises(Cancelled):
         engine.execute("open_box", {}, ctx)
     assert len(sent) == 1 and sent[0] - t_cancel[0] < 0.3  # the next poll, not after the write
-    assert ctx.world == [{"gripper": {"holding": "food_container_1:lid"}}]  # and the write still went out
+    assert ctx.world == [{"gripper": {"holding": _lid_id(ctx)}}]  # and the write still went out
 
 
 def test_the_container_is_opened_as_the_lid_is_let_go_whatever_follows(engine, monkeypatch):
@@ -561,7 +582,12 @@ def test_the_container_is_opened_as_the_lid_is_let_go_whatever_follows(engine, m
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, ctx)
     assert e.value.error_code == "arm_holds"
-    assert ctx.objects == {"food_container_1": {"opened": True}}
+    # the lid is only expected where a world write was ever made (see the full-run test's note on how a
+    # fast run can collapse the grip-to-release cycle into the one read after it ends)
+    expected_objects = {"food_container_1": {"opened": True}}
+    if ctx.world:
+        expected_objects[_lid_id(ctx)] = {"perception_class": node.LID_PERCEPTION_CLASS}
+    assert ctx.objects == expected_objects
     world = {"objects": {"food_container_1": {"opened": True}}, "world_state_checking_bypass": False}
     assert not engine.availability("food_container_1", world)[0].available
     # a run that never let go of the lid on the table (the carry stopped) does not
@@ -1495,8 +1521,9 @@ def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
         # review round 2: a successful real run at the interface — its result, and its writes
         assert out["mock"] and out["executed"] and out["lid_off"] and out["lid_xyz"] == node.MOCK_LID_XYZ
         assert (out["presses"], out["grips"], out["world_state"]) == (1, 1, "opened")
-        assert ctx.world == [{"gripper": {"holding": "c1:lid"}}, {"gripper": {"holding": None}}]
-        assert ctx.objects == {"c1": {"opened": True}}
+        lid = _lid_id(ctx)
+        assert ctx.world == [{"gripper": {"holding": lid}}, {"gripper": {"holding": None}}]
+        assert ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
         world = {
             "gripper": {"holding": None},
             "objects": {"c1": {"opened": True}},
@@ -1605,7 +1632,7 @@ def test_mock_fail_repeat_rehearses_box_openings_own_ends_through_the_real_path(
         # gripper said empty again, and its notice says nothing of a lid still held
         ((_o, put_back, ctx),) = (end for end in ends if getattr(end[1], "error_code", "") == "lid_put_back")
         assert put_back.recoverable and "still in the fingers" not in str(put_back)
-        assert ctx.world[-2:] == [{"gripper": {"holding": "c1:lid"}}, {"gripper": {"holding": None}}]
+        assert ctx.world[-2:] == [{"gripper": {"holding": _lid_id(ctx)}}, {"gripper": {"holding": None}}]
         assert ui_text.HELD not in _notices(ctx)[-1]["message"]
     finally:
         cap.destroy_node()
@@ -1689,7 +1716,8 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
         out = cap.execute("open_box", {}, ctx)
         nrows = len(node.MOCK_RUN_SCRIPT)
         assert nrows * 0.3 <= time.monotonic() - t0 < nrows * 0.3 + 3.0
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
+        lid = _lid_id(ctx)
+        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
         run = [p for p in ctx.panels if "progress" in p]  # the run's panels, then its Done notice
         order = ["locate", "look", "press", "grip", "carry", "release", "home"]
         phases_shown = [p["progress"]["phase"] for p in run]
@@ -1752,7 +1780,8 @@ def test_the_mock_lines_up_first_and_runs_only_on_open(ros, monkeypatch):
         out = cap.execute("open_box", {}, ctx)
         nrows = len(node.MOCK_RUN_SCRIPT)
         assert 3.2 <= time.monotonic() - t0 < 3.2 + (nrows + 1) * 0.2 + 2.0
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
+        lid = _lid_id(ctx)
+        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
         assert lining[-3:] == ["Hold still, checking", "Ready. Open the container?", "Opening the container"]
@@ -1856,7 +1885,8 @@ def test_with_no_ui_the_mock_lines_up_on_the_console_and_runs_only_on_a_y(ros, m
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
         assert 3.2 <= time.monotonic() - t0 < 3.2 + (len(node.MOCK_RUN_SCRIPT) + 1) * 0.2 + 2.0  # (its rows: #76)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
+        lid = _lid_id(ctx)
+        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
         assert ctx.panels == []  # no UI: nothing was sent to one
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
@@ -2037,7 +2067,8 @@ def test_a_real_run_lines_up_first_and_starts_only_on_open_its_source_closed(eng
     assert args == ("open_box", "food_container_1")  # the selection as the goal came, not as it is now
     phases = [p for p, *_ in ctx.said]
     assert phases[0] == "line_up" and "line_up" not in phases[phases.index("locate") :]
-    assert ctx.objects == {"food_container_1": {"opened": True}}
+    lid = _lid_id(ctx)
+    assert ctx.objects == {"food_container_1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
 
 
 def test_a_real_run_cancelled_or_out_of_time_while_lining_up_never_starts(engine, monkeypatch):
@@ -2234,7 +2265,11 @@ def test_with_the_wrist_look_the_run_itself_lines_up_and_goes_on_at_open(engine,
     ctx = FakeCtx()
     threading.Timer(2.5, ctx.events.append, args=({"type": "button", "button_id": "open"},)).start()
     out = engine.execute("open_box", {}, ctx)
-    assert out["lid_off"] and ctx.objects == {"food_container_1": {"opened": True}}
+    lid = _lid_id(ctx)
+    assert out["lid_off"] and ctx.objects == {
+        "food_container_1": {"opened": True},
+        lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+    }
     (watch,) = started
     assert isinstance(watch, node.Run)  # the line-up's eyes were the run itself: no second process for the arm
     said = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
@@ -4297,7 +4332,8 @@ def test_under_such_an_orchestrator_a_line_up_outlasts_the_120_s_rule_and_the_en
         threading.Timer(3.2, ctx.events.append, args=(OPEN_PRESS,)).start()
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}}
+        lid = _lid_id(ctx)
+        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
         assert time.monotonic() - t0 >= 3.2 + 1.0  # ... the notice's 1 s, never tapped, included
         done = node.wrap("Mock: " + ui_text.DONE + " No arm motion.")  # the mock's words for it
         assert ctx.panels[-1] == {"title": node.PANEL_TITLE, "message": done, "buttons": [DONE]}
@@ -4675,7 +4711,7 @@ def test_a_cancel_with_the_lid_in_the_fingers_says_so_on_the_panel(engine, monke
     threading.Timer(1.5, ctx.events.append, args=(CANCEL_PRESS,)).start()
     with pytest.raises(Cancelled):
         engine.execute("open_box", {}, ctx)
-    assert ctx.world[-1] == {"gripper": {"holding": "c1:lid"}}
+    assert ctx.world[-1] == {"gripper": {"holding": _lid_id(ctx)}}
     assert ctx.panels[-1] == {
         "title": "Opening the container: stopped",
         "message": node.wrap(ui_text.stopped(held=True)),

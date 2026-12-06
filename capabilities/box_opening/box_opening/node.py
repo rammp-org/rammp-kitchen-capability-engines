@@ -50,6 +50,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -65,6 +66,11 @@ from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
 from .runtime.abort import EXIT_HALTED, EXIT_LINE_UP_HOLDS, EXIT_NOT_LINED_UP
 from .worlds import PLANNER_WORLDS_AS_ENV, PLANNER_WORLDS_DIR_ENV
+
+# The lid's own perception_class, once it gets its own object record (issue #96) --
+# rammp-feeding's fork (rammp-feeding#8) is the same convention: an object this engine
+# creates itself, not one Perception reports.
+LID_PERCEPTION_CLASS = "lid"
 
 # ROS parameter -> default. Container and world name files in the image's config/ (or are
 # absolute paths); the robot's per-run environment comes from its cameras, never from here.
@@ -1253,6 +1259,7 @@ class Tracker:
         self.released = False
         self.held = False  # the lid in the fingers: from the grip that held it to its release or put-back
         self.held_said = False  # ... as the world state was last told (Capability._sync_held)
+        self.lid_instance_id = None  # this run's lid object (issue #96), minted once the first time it is held
         self.moved = False  # a motion of the run moved the arm (its row read)
         self.home = False  # ... and the last that did was a way home (or to rest) that got there
         self.opened = None  # the object record's `opened`: None not asked, then the orchestrator's answer
@@ -2664,11 +2671,25 @@ class Capability(CapabilityEngine):
         selected container's lid from the grip that held it to its release or put-back. A cancel,
         or a run stopped between the two, then leaves it said: the base class takes no world-state
         write once an action is cancelled, so it is written as it happens, never after. Queued on
-        `world` (WorldWriter), in order."""
+        `world` (WorldWriter), in order.
+
+        The lid gets its own object record the first time this run holds it (issue #96: a bare
+        "<instance_id>:lid" label was never resolvable back to a perception_class through
+        world_state.objects) -- minted once per run and reused across a release/re-grip within the
+        same run, the same way rammp-feeding's fork is (rammp-feeding#8). The object write is
+        queued before the gripper write so a reader never sees `gripper.holding` name an object
+        that isn't in `world_state.objects` yet."""
         if not track.instance_id or track.held == track.held_said:
             return
         track.held_said = track.held
-        holding = f"{track.instance_id}:lid" if track.held else None
+        if track.held and track.lid_instance_id is None:
+            track.lid_instance_id = f"lid_{uuid.uuid4().hex[:8]}"
+            lid_id = track.lid_instance_id
+            world.put(
+                f"{lid_id} is a lid",
+                lambda: ctx.update_object(lid_id, perception_class=LID_PERCEPTION_CLASS),
+            )
+        holding = track.lid_instance_id if track.held else None
         world.put(f"the gripper holds {holding}", lambda: ctx.write_world_state(gripper={"holding": holding}))
 
     @staticmethod
