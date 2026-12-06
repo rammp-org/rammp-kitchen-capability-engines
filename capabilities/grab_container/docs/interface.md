@@ -28,7 +28,9 @@ the run starts with the first two steps below and finds the container itself.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
    which was trained on upright views.
-1. **Grasp:** YOLO segments the brim, and a circle fit of the mask's outline on
+1. **Grasp:** the brim's outer edge facing the approach comes from GPD first, the
+   ring detector when GPD finds no grasp (`grasp_source`, see [Grasp point](#grasp-point)).
+   Ring detector: YOLO segments the brim, and a circle fit of the mask's outline on
    the brim's plane gives its outer edge. 5 new frames must each fit the brim's
    radius (8.43 cm, within 3 mm) and agree on the edge to 5 mm. The grasp point
    is `grasp_around_deg` round the brim from the point nearest the arm's base
@@ -64,7 +66,34 @@ the run starts with the first two steps below and finds the container itself.
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
 two points' jitter over 157 still frames](ring_detection.jpg)
 
-The detector loads in the background from the node's start, so detection takes
+## Grasp point
+
+`grasp_source: gpd` (the default) finds the brim's edge with GPD (Grasp Pose Detection,
+[atenpas/gpd](https://github.com/atenpas/gpd), built into the image with `gpd/gpd.patch`;
+`grab_container/gpd.py`):
+
+1. Three new wrist frames from the view, merged into one cloud in `arm.frame`.
+1. Cropped to the container: within 15 cm of its coarse position, above the table (the median
+   height just outside the crop), the largest connected group of points (1 cm voxels), which
+   drops the gripper's own fingers in the camera's view.
+1. GPD samples grasps of a Robotiq 2F-85 (85 mm stroke, 40 mm fingers, 22 mm pads) round the
+   cloud's points within 2 cm of the gripper's plane, its approach within 20 degrees of the
+   approach's heading. The gripper's plane is the vertical plane through the tool at the view,
+   along the approach's heading: the plane view, pre-grasp and grasp share.
+1. Of GPD's grasps, the coplanar ones are kept (within 1.5 cm of the plane, approach and closing
+   in it to 10 and 12 degrees), nearest along the heading first (the brim's near edge, not its
+   far side or an insert), then the most level. GPD's classifier scores these side pinches of a
+   thin brim low or negative, so its score only breaks ties.
+1. The grasp's brim edge, the nearest of the cloud's points between its fingers in the plane,
+   is the grasp point. It is the same quantity the ring detector gives: the same offsets
+   (`grasp_offset_m`, `grasp_depth_m`), tilt and finger roll make the pose.
+
+When GPD finds no coplanar grasp (or fails, or is not installed), the ring detector runs, and
+the result's `grasp_source` says which gave the point. `grasp_source: ring` runs the ring
+detector only. GPD runs on the CPU for 1-3 s at the view (`gpd_threads`); the YOLO detector
+is then loaded only when the ring detector runs.
+
+The YOLO detector loads in the background from the node's start, so detection takes
 about 0.6 s, the first time too. Every move but the streamed ones is a cuRobo move through `self.arm`,
 in stiff position control or, with `impedance`, on the driver's joint impedance
 controller: the free-space moves at `arm.go_to_speed_scale` (0.8 in the real
@@ -119,15 +148,18 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `/grab_container/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/grab_container/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action | Params                                                                                                                                            | Result payload                                                                                                                                                                                                  |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
-| `park` | `execute` (bool, default `false`)                                                                                                                 | `{"executed", "note"}`                                                                                                                                                                                          |
+| Action | Params                                                                                                                                                                                                      | Result payload                                                                                                                                                                                                                         |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
+| `park` | `execute` (bool, default `false`)                                                                                                                                                                           | `{"executed", "note"}`                                                                                                                                                                                                                 |
 
 `grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
 
-`ring` is the detection's evidence: `radius`, `spread_m` (the frames' agreement),
+`grasp_source` is what gave the grasp point: `gpd`, `ring` or `mock`. `gpd` is GPD's evidence:
+`points`, `table_z`, `candidates`, `selected`, `coplanar`, the chosen grasp's `score`, `width_m`,
+`off_plane_m`, `approach_elev_deg`, and `time_s`; or `{"failed": why}` when the ring detector took
+over; `null` when it did not run. `ring` (`null` when GPD gave the point) is the ring detection's evidence: `radius`, `spread_m` (the frames' agreement),
 `fit_rms_m`, `conf` (YOLO's lowest) and `rejected` (frames left out, and why).
 
 A failed check fails the action with `refused` (recoverable); the arm holds where it is.
@@ -203,27 +235,29 @@ ROS parameters, declared with defaults under `params:` in the real fragment. A
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy
 passes them as a params file.
 
-| Name                      | Default                                | Meaning                                                                                                                                  |
-| ------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`        | `true`                                 | `false` runs standalone: no registration, drive it by CLI                                                                                |
-| `mock`                    | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                     |
-| `ui_bridge_node_name`     | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                           |
-| `allow_execute`           | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                             |
-| `model_path`              | `"/models/best.pt"`                    | YOLO segmentation weights with the `grabber` class                                                                                       |
-| `color_topic`             | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                             |
-| `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
-| `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                             |
-| `camera_frame`            | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                |
-| `detections_topic`        | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                 |
-| `scene_color_topic`       | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                      |
-| `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
-| `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                       |
-| `grasp_depth_m`           | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                     |
-| `grasp_offset_m`          | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                          |
-| `grasp_around_deg`        | `30.0`                                 | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially |
-| `stream_speed_scale`      | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\] |
-| `detect_frames`           | `5`                                    | New frames whose brim edges must agree                                                                                                   |
-| `impedance_gains`         | `"default"`                            | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                       |
+| Name                      | Default                                | Meaning                                                                                                                                           |
+| ------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`        | `true`                                 | `false` runs standalone: no registration, drive it by CLI                                                                                         |
+| `mock`                    | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                              |
+| `ui_bridge_node_name`     | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                                    |
+| `allow_execute`           | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                                      |
+| `model_path`              | `"/models/best.pt"`                    | YOLO segmentation weights with the `grabber` class                                                                                                |
+| `color_topic`             | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                                      |
+| `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                                    |
+| `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                                      |
+| `camera_frame`            | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                         |
+| `detections_topic`        | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                          |
+| `scene_color_topic`       | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                               |
+| `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                                    |
+| `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                                |
+| `grasp_depth_m`           | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                              |
+| `grasp_offset_m`          | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                   |
+| `grasp_around_deg`        | `30.0`                                 | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially          |
+| `stream_speed_scale`      | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\]          |
+| `detect_frames`           | `5`                                    | New frames whose brim edges must agree                                                                                                            |
+| `grasp_source`            | `"gpd"`                                | `gpd`: GPD in the gripper's plane, the ring detector when it finds no grasp; `ring`: the ring detector only. A goal's `grasp_source` overrides it |
+| `gpd_threads`             | `4`                                    | GPD's CPU threads, for the 1-3 s it runs at the view                                                                                              |
+| `impedance_gains`         | `"default"`                            | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                                |
 
 `self.arm` reads these `arm.*` parameters once at startup and refuses changes
 afterwards. They are set per robot like any other; `arm.mock_urdf` names the

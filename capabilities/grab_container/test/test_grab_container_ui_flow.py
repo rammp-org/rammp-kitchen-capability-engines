@@ -162,6 +162,7 @@ def load():
         "grasp": SimpleNamespace(
             Abort=Abort,
             ROUTES=("streamed", "planned"),
+            GRASP_SOURCES=("gpd", "ring"),
             APPROACH_RADIUS_M=0.1,
             approach_yaw=lambda c: 30.0,
             grasp_orientation=lambda yaw_deg=0.0: np.eye(3),
@@ -255,7 +256,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
     node.cfg = {"allow_execute": True, "impedance_gains": "default", **cfg}
     node.get_logger = Mock(return_value=Mock())
     node.fake_ctx = ctx
-    node.calls, node.made, node.grabs, node.selections = [], [], [], []
+    node.calls, node.made, node.grabs, node.selections, node.sources = [], [], [], [], []
     outcomes = list(error) if isinstance(error, list) else [error]
 
     def sensors():
@@ -263,8 +264,11 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
         node.made.append(made)
         return made
 
-    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion, route, radius, mock_outcome, use_selection):
+    def grab(
+        wrist, scene_cam, detections, execute, log, run_ctx, motion, route, radius, mock_outcome, use_selection, **kw
+    ):
         node.grabs.append((wrist, scene_cam, detections))
+        node.sources.append(kw.get("grasp_source"))
         node.selections.append(use_selection)
         for phase, pct in steps:
             run_ctx.progress(phase, pct)

@@ -9,7 +9,8 @@ Action `grab`:
   1. locate (scene.locate_container): the scene segmenter's food-container mask and the scene
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
-  3. grasp (grasp.grab): the students' YOLO brim detector and a circle fit find the grasp point,
+  3. grasp (grasp.grab): GPD on the wrist camera's depth, in the gripper's plane, finds the brim's edge (gpd.py);
+     when it finds no coplanar grasp, the students' YOLO brim detector and a circle fit do,
      then open part way, go into the grasp by the goal's `route`, close and raise a little, holding it:
      planned: cuRobo, view -> pre-grasp -> grasp in one motion (self.arm.go_to_ee_poses), the last leg
               HOLD_FIXED, and a planned raise with the gripper turned level. Needs a world without the
@@ -73,6 +74,11 @@ PARAMS = {
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
     "detect_frames": grasp.N_FRAMES,
+    # where the brim's edge comes from (grasp.GRASP_SOURCES): "gpd" (GPD in the gripper's plane, the ring detector
+    # when it finds no grasp) or "ring" (the YOLO ring detector only); a goal's grasp_source overrides it
+    "grasp_source": grasp.GRASP_SOURCES[0],
+    # GPD's CPU threads, for the few seconds it runs at the view (gpd.THREADS)
+    "gpd_threads": 4,
     # the driver's impedance profile for `impedance` goals: default, soft, medium or stiff
     "impedance_gains": "default",
     # the mock only (mock: true): every failure grab can really report, cycled through once each (in the
@@ -93,6 +99,7 @@ GRAB = {
         "impedance": {"type": "boolean", "default": False},
         "route": {"type": "string", "enum": list(grasp.ROUTES), "default": grasp.ROUTES[0]},
         "approach_radius_m": {"type": "number", "minimum": 0.0, "default": grasp.APPROACH_RADIUS_M},
+        "grasp_source": {"type": "string", "enum": list(grasp.GRASP_SOURCES)},
     },
 }
 
@@ -257,12 +264,26 @@ class Capability(CapabilityEngine):
                 raise EngineError(
                     "bad_params", f"route {route!r} / approach_radius_m {radius!r}: route is one of {grasp.ROUTES}"
                 )
+            source = params.get("grasp_source", self.cfg.get("grasp_source", grasp.GRASP_SOURCES[0]))
+            if source not in grasp.GRASP_SOURCES:
+                raise EngineError("bad_params", f"grasp_source {source!r}: one of {grasp.GRASP_SOURCES}")
             if self.mock:  # no real camera/tf/detections subscriptions to make
                 wrist, scene_cam, detections = None, None, None
             else:
                 wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
             result = self._grab(
-                wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome, use_selection
+                wrist,
+                scene_cam,
+                detections,
+                execute,
+                log,
+                ctx,
+                motion,
+                route,
+                radius,
+                mock_outcome,
+                use_selection,
+                grasp_source=source,
             )
             extra = {"mock": True} if self.mock else {}
             return {**result, **extra, "note": note}
@@ -407,6 +428,7 @@ class Capability(CapabilityEngine):
         radius,
         mock_outcome=None,
         use_selection=True,
+        grasp_source=grasp.GRASP_SOURCES[0],
     ):
         """The container's coarse position: the orchestrator's detection of the selected container
         (scene.selected_container, the activate's world state) when `use_selection` and it has one fresh, and
@@ -488,11 +510,10 @@ class Capability(CapabilityEngine):
         else:
             log(f"wrist image turned {90 * wrist.set_upright()} deg for the detector (world up = image up)")
         pace()
-        model = None if self.mock else self._model()
         grabbed = grasp.grab(
             self.arm,
             wrist,
-            model,
+            None,
             True,
             log,
             ctx.progress,
@@ -504,6 +525,11 @@ class Capability(CapabilityEngine):
             mock_outcome=mock_outcome,
             pace=pace,
             held=held,
+            container=c,
+            grasp_source=grasp_source,
+            get_model=None if self.mock else self._model,  # the YOLO detector: loaded only if GPD finds no grasp
+            gpd_threads=int(self.cfg.get("gpd_threads", 4)),
+            checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
             **motion,
         )
         if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at

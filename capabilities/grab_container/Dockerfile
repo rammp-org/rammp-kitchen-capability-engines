@@ -38,6 +38,30 @@ RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
     && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
     && rm /tmp/keep.txt
 
+# GPD (Grasp Pose Detection, atenpas/gpd), the brim's grasp point (grab_container/gpd.py); the ring detector
+# above is its fallback. Built from a pinned commit with gpd/gpd.patch: portable compiler flags (upstream's are
+# x86-only: -mtune=intel -mavx2 -mfma), one printed line per grasp, and sample points from a file. PCL and OpenCV
+# are Ubuntu's (rosdep installs the same OpenCV for cv_bridge below). Only the binary, its cfg/ and its weights
+# (models/lenet/15channels: the LeNet classifier gpd.py runs) are kept. Its own layer, before the COPYs, so editing code never rebuilds it.
+ARG GPD_COMMIT=6327f20eabfcba41a05fdd2e2ba408153dc2e958
+ADD https://github.com/atenpas/gpd/archive/${GPD_COMMIT}.tar.gz /tmp/gpd.tar.gz
+COPY capabilities/grab_container/gpd/gpd.patch /tmp/gpd.patch
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpcl-dev libopencv-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/gpd \
+    && tar -xzf /tmp/gpd.tar.gz -C /opt/gpd --strip-components=1 \
+    && patch -d /opt/gpd -p1 < /tmp/gpd.patch \
+    && cmake -S /opt/gpd -B /opt/gpd/build -DCMAKE_BUILD_TYPE=Release -Wno-dev \
+    && make -C /opt/gpd/build -j"$(nproc)" gpd_detect_grasps \
+    && find /opt/gpd/build -mindepth 1 -maxdepth 1 ! -name detect_grasps -exec rm -rf {} + \
+    && find /opt/gpd/models -mindepth 1 -maxdepth 2 ! -path "/opt/gpd/models/lenet" \
+        ! -path "/opt/gpd/models/lenet/15channels*" -exec rm -rf {} + \
+    && rm -rf /opt/gpd/src /opt/gpd/include /opt/gpd/tutorials /opt/gpd/pytorch /opt/gpd/contrib /opt/gpd/readme \
+        /tmp/gpd.tar.gz /tmp/gpd.patch \
+    && { /opt/gpd/build/detect_grasps || true; } 2>&1 | grep -q "Usage: detect_grasps"
+
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.

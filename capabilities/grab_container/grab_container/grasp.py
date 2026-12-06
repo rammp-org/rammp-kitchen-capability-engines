@@ -12,7 +12,11 @@ calls moved:
     park: min-jerk joint trajectory via arm._send()        -> self.arm.move_joints()
     base_link                                              -> rammp_arm.FRAME (arm_mount)
 
-The grasp point is new. The students took the nearest-depth slice of the brim's mask. On the
+The grasp point comes from GPD first (gpd.detect: Grasp Pose Detection on the wrist camera's depth, kept in the
+gripper's plane), the ring detector below only when GPD finds no coplanar grasp (GRASP_SOURCES). Both give the
+brim's outer edge facing the approach; grasp_targets makes the pose from it the same way.
+
+The ring detector's point is new too. The students took the nearest-depth slice of the brim's mask. On the
 flatbot's OAK that is the brim's inner edge (depth on the thin black brim bleeds in from the
 container wall), and it wanders 1-4 cm between frames. detect_ring fits a circle to the mask's
 outline on the brim's plane instead: the outer edge facing the approach holds to ~2 mm, and the
@@ -27,7 +31,7 @@ import numpy as np
 from capability_engine.arm import HOLD_FIXED, PoseTarget
 from scipy.spatial.transform import Rotation
 
-from . import stream
+from . import gpd, stream
 
 GRAB_CLASS = "grabber"
 
@@ -94,6 +98,9 @@ APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves 
 #            APPROACH_STRAIGHT_M at least straight in; then a streamed raise. Nothing near the counter
 #            is planned, so it works with the counter in the world too.
 ROUTES = ("streamed", "planned")
+# Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
+# "ring" (the YOLO ring detector only)
+GRASP_SOURCES = ("gpd", "ring")
 APPROACH_RADIUS_M = 0.10  # the fillet: large, so the default is as near one arc as the lines allow
 APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to the brim
 STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
@@ -200,6 +207,52 @@ def detect_ring(camera, model, yaw_deg):
     }
 
 
+def locate_edge(
+    camera,
+    model,
+    yaw_deg,
+    container,
+    view,
+    source,
+    log,
+    get_model=None,
+    gpd_threads=gpd.THREADS,
+    checkpoint=lambda: None,
+):
+    """The brim's outer edge facing the approach (base frame) and the evidence: (edge, source used, gpd evidence,
+    ring evidence). `source` "gpd": GPD in the gripper's plane (through the tool at `view`), the ring detector when
+    it finds none; "ring": the ring detector only. `model` (or `get_model()`, called only if the ring detector
+    runs): the YOLO detector. `checkpoint()` (the action's ctx.checkpoint) is polled while GPD runs. Abort when
+    neither finds the edge."""
+    gpd_ev = None
+    if source == "gpd":
+        if container is None:
+            gpd_ev = {"failed": "no coarse container point"}
+        else:
+            try:
+                edge, gpd_ev = gpd.detect(camera, container, view, yaw_deg, gpd_threads, checkpoint)
+                log(
+                    f"gpd: {gpd_ev['coplanar']} coplanar of {gpd_ev['selected']} grasps ({gpd_ev['candidates']} "
+                    f"candidates, {gpd_ev['points']} points), {gpd_ev['off_plane_m'] * 100:.1f} cm off the plane, "
+                    f"{gpd_ev['width_m'] * 100:.1f} cm between the fingers, {gpd_ev['time_s']:.1f} s"
+                )
+                return edge, "gpd", gpd_ev, None
+            except gpd.GpdFailed as e:
+                gpd_ev = {"failed": str(e)}
+        log(f"gpd: {gpd_ev['failed']} -- the ring detector instead")
+    if model is None and get_model is not None:
+        model = get_model()
+    try:
+        edge, ring = detect_ring(camera, model, yaw_deg)
+    except Abort as e:
+        raise Abort(f"{e}{'; gpd: ' + gpd_ev['failed'] if gpd_ev else ''}") from e
+    log(
+        f"ring: radius {ring['radius'] * 100:.2f} cm, {N_FRAMES} frames agree to {ring['spread_m'] * 1000:.1f} mm, "
+        f"fit rms <= {ring['fit_rms_m'] * 1000:.1f} mm, conf >= {ring['conf']:.2f} (rejected: {ring['rejected']})"
+    )
+    return edge, "ring", gpd_ev, ring
+
+
 def approach_yaw(c):
     """The approach's yaw (deg, base frame) for a container at `c`: GRASP_AROUND_DEG round the brim
     from the point nearest the base."""
@@ -285,6 +338,11 @@ def grab(
     mock_outcome=None,
     pace=lambda: None,
     held=lambda: None,
+    container=None,
+    grasp_source=GRASP_SOURCES[0],
+    get_model=None,
+    gpd_threads=gpd.THREADS,
+    checkpoint=lambda: None,
     **motion,
 ):
     """Detect the ring from the view (the arm at tool position `view`), open to GRIP_OPEN, go into the
@@ -294,6 +352,9 @@ def grab(
     and a streamed raise straight up. Dry run (`execute` False): detect and plan (planned) or lay out
     (streamed) the moves, nothing moves. `motion`: the planned moves' keyword arguments (control_mode,
     gains); the streams use ee_twist. Returns the result payload.
+
+    The brim's edge: locate_edge by `grasp_source` (GRASP_SOURCES), GPD round the coarse `container` point in the
+    gripper's plane through `view`, or the ring detector (`model`, or `get_model()` only when it runs).
 
     mock (mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry from node.py, or None): the SAME checks
     run, in the SAME order, as a real call -- `arm`'s own calls stay unconditional (ArmInterface is itself
@@ -307,17 +368,20 @@ def grab(
     leaves it written; a no-op by default, so a real (non-mock) call, or a dry run, need not pass one."""
     if route not in ROUTES:
         raise Abort(f"route {route!r}: not one of {ROUTES}")
+    if grasp_source not in GRASP_SOURCES:
+        raise Abort(f"grasp_source {grasp_source!r}: not one of {GRASP_SOURCES}")
     why = arm.not_ready()
     if why is not None:
         raise Abort(why)
     progress("detect", 0.0)
     if mock_outcome is not None and mock_outcome.step == "detect":
         raise Abort(mock_outcome.message)
-    edge, ring = (MOCK_EDGE_M, MOCK_RING) if mock else detect_ring(camera, model, yaw_deg)
-    log(
-        f"ring: radius {ring['radius'] * 100:.2f} cm, {N_FRAMES} frames agree to {ring['spread_m'] * 1000:.1f} mm, "
-        f"fit rms <= {ring['fit_rms_m'] * 1000:.1f} mm, conf >= {ring['conf']:.2f} (rejected: {ring['rejected']})"
-    )
+    if mock:
+        edge, source, gpd_ev, ring = MOCK_EDGE_M, "mock", None, MOCK_RING
+    else:
+        edge, source, gpd_ev, ring = locate_edge(
+            camera, model, yaw_deg, container, view, grasp_source, log, get_model, gpd_threads, checkpoint
+        )
     pre, p_grasp, p_raise, R = grasp_targets(edge, yaw_deg)
     quat = Rotation.from_matrix(R).as_quat()
     log(f"grab point base xyz {np.round(p_grasp, 3)}  approach {np.round(R[:, 2], 2)}  route {route}")
@@ -326,6 +390,8 @@ def grab(
         "route": route,
         "grasp_point": p_grasp.tolist(),
         "approach": R[:, 2].tolist(),
+        "grasp_source": source,
+        "gpd": gpd_ev,
         "ring": ring,
     }
     if route == "streamed":
