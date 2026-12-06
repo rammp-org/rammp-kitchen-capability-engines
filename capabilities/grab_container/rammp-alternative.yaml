@@ -59,6 +59,12 @@ params:
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.
   detect_frames: 5
+  # Where the brim's edge comes from: ring (the YOLO ring detector) or gpd (GPD on the wrist depth, in the
+  # gripper's plane; the ring detector when it finds no grasp). gpd is opt-in until attended runs confirm it on
+  # the black-brim tupperware. A goal's grasp_source overrides it.
+  grasp_source: ring
+  # GPD's CPU threads, for the second or two it runs at the view.
+  gpd_threads: 4
   # The driver's impedance profile for `impedance` goals: default, soft, medium or stiff.
   impedance_gains: default
   # the mock only (mock: true): every failure grab can really report, cycled through once each (in the order
