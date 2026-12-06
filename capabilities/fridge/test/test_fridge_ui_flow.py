@@ -418,7 +418,7 @@ class DriveFlow(Flow):
         node.arm = node.base = node.sam3 = None
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
         node.cfg.update(detect_camera="wrist", camera_frame="", sam3_prompts=(), sam3_threshold=0.5)
-        node._planner_world = lambda: types.SimpleNamespace(restore=lambda: None)
+        node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
         node._contact_expected = lambda execute: contextlib.nullcontext()
         self.ctx.progress = lambda *a, **k: None
         self.ctx.update_object = lambda *a, **k: None

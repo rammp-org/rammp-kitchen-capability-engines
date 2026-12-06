@@ -26,10 +26,6 @@ container:
   # kept on the host, across container restarts.
   volumes:
     - /tmp/fridge_hook_data:/fridge_data
-    # The fridge's collision world for the cuRobo planner, written here and loaded by the planner
-    # (set_world with its path): the planner container must mount the same host directory at the same
-    # path (planner_world_dir), read-only is enough.
-    - /tmp/rammp_planner_worlds:/rammp_planner_worlds
     # Same robot config and chair layer files as the planner, for door-sweep preflight.
     - ./config/robots/current:/config/robot:ro
 # Defaults for every value a deployment may change per robot or from the sheppy
@@ -160,16 +156,6 @@ params:
   look_from_scene: false
   look_standoff_m: 0.45
   look_height_m: 0.20
-  # cuRobo plans every motion against the fridge: the node writes its collision world into
-  # planner_world_dir (the volume above; the planner sees it at planner_world_dir_in_planner, "" = the
-  # same path) and loads it with set_world. A pushed world replaces the robot's world.yaml, so it lists
-  # that world's layers again (planner_base_layers, as the planner sees them: flatbot's floor; the
-  # chair's layers are the planner config's and stay in every world). planner_restore_world is put
-  # back when each action ends (resolved next to the planner's config).
-  planner_world_dir: /rammp_planner_worlds
-  planner_world_dir_in_planner: ""
-  planner_base_layers: [/config/robot/curobo/layer_mebot_floor.yaml]
-  planner_restore_world: world.yaml
   planner_sweep_config: /config/robot/curobo/planner.yaml
   # planner_poll_s: how often a request to the planner polls for its answer, in seconds (0.002 on the
   # chair's replay); 0 = arm.poll_s, as before. Motions keep arm.poll_s.

@@ -153,18 +153,18 @@ def test_the_wheelchair_drive_says_what_it_did(raw, words):
     assert text.count("Check where the wheelchair is") == 1
 
 
-def test_a_refused_world_shows_the_planners_reason():
+def test_refused_collision_boxes_show_the_planners_reason():
     raw = (
-        "the cuRobo planner refused the fridge's collision world (approach (hold)): "
-        "could not read /rammp_planner_worlds/fridge_world.yaml."
+        "the cuRobo planner refused the fridge's collision boxes (approach (hold)): "
+        "fridge_hook_door dimensions must be positive."
     )
     text = T.failure("open", Err("refused", raw + TAIL))
     assert text.startswith(
-        "The motion planner didn't accept the fridge's model. The planner said: could not read "
-        "/rammp_planner_worlds/fridge_world.yaml."
+        "The motion planner didn't accept the fridge's model. The planner said: "
+        "fridge_hook_door dimensions must be positive."
     )
-    assert "the arm holds where it is" not in text.split("The planner said:")[1].split(".yaml")[0]
-    bare = T.failure("open", Err("refused", "the cuRobo planner refused the fridge's collision world (approach): "))
+    assert "the arm holds where it is" not in text.split("The planner said:")[1].split("positive.")[0]
+    bare = T.failure("open", Err("refused", "the cuRobo planner refused the fridge's collision boxes (approach): "))
     assert bare.startswith("The motion planner didn't accept the fridge's model.")
     assert "The planner said" not in bare
 

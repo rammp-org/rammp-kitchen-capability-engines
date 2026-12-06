@@ -255,7 +255,7 @@ _REFUSALS = (
         "closer to the start position (teleop) first.",
     ),
     (
-        r"planner refused the fridge's collision world",
+        r"planner refused the fridge's collision boxes",
         "The motion planner didn't accept the fridge's model.",
         None,
         "Check the planner is running, then try again.",

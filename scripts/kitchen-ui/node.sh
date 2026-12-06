@@ -23,10 +23,8 @@ run() {  # run <cyclone uri> <docker args...> -- <command...>
 echo "kitchenui: $C from $IMG"
 case "$C" in
   fridge)
-    run "$ENO1" -v /tmp/fridge_data:/fridge_data -v curobo_kernel_cache:/planner_cache "$IMG" \
-      ros2 run fridge fridge_node --ros-args "${COMMON[@]}" -p mount_tilt_deg:=30 -p "grasp:=${GRASP:-${FRIDGE_GRASP:-front}}" \
-      -p planner_world_dir:=/planner_cache/rammp_planner_worlds \
-      -p planner_world_dir_in_planner:=/root/.cache/rammp_planner_worlds ;;
+    run "$ENO1" -v /tmp/fridge_data:/fridge_data "$IMG" \
+      ros2 run fridge fridge_node --ros-args "${COMMON[@]}" -p mount_tilt_deg:=30 -p "grasp:=${GRASP:-${FRIDGE_GRASP:-front}}" ;;
   microwave)
     run "$DDS" -v /tmp/microwave_data:/microwave_data "$IMG" \
       ros2 run microwave microwave_node --ros-args "${COMMON[@]}" ;;

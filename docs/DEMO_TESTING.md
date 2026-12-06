@@ -209,19 +209,17 @@ Each starts standalone (`use_orchestrator:=false`). Start them all with `allow_e
 dry runs, then restart the ones you are about to run with `allow_execute:=true` (`home_arm` has no such switch:
 its goals' `dry_run` is the only guard). Ctrl-C in a node's terminal stops it and any motion it is running.
 
-The planner reads the worlds the fridge, microwave_place and button_press push from the `curobo_kernel_cache` volume
-it already mounts at `/root/.cache`, so those nodes mount it too.
+The fridge sends collision boxes through the planner service. Microwave_place shares the planner’s
+`curobo_kernel_cache` volume at `/root/.cache`.
 
 ```bash
 # N1 fridge (mount_tilt_deg 30 on flatbot; grasp front: the straight-in grasp, the one the demo uses and that opened
 # the door from the UI on 11-12. The node defaults to side; -p grasp:=side for that one)
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS_ENO1" \
-  -v /tmp/fridge_data:/fridge_data -v curobo_kernel_cache:/planner_cache \
+  -v /tmp/fridge_data:/fridge_data \
   $KCE/fridge:dev \
   ros2 run fridge fridge_node --ros-args -p use_orchestrator:=false -p allow_execute:=true \
-  -p mount_tilt_deg:=30 -p grasp:=front \
-  -p planner_world_dir:=/planner_cache/rammp_planner_worlds \
-  -p planner_world_dir_in_planner:=/root/.cache/rammp_planner_worlds
+  -p mount_tilt_deg:=30 -p grasp:=front
 
 # N2 microwave_place (the grab and the microwave place). As written it grabs from its default viewing pose, the
 # microwave's (11-11). For another (step 2's fridge, step 7's table), add to the last line its seven arm joints in
@@ -280,8 +278,7 @@ Where these differ from the capabilities' own fragments, and why:
   `/home/snorlax/.ros/rammp_box_opening/worlds`, which the dev manifest's planner doesn't mount. Mounting the
   planner's own volume at the same path (`/root/.cache`) in both containers makes the file the planner loads the
   one the node wrote. **Not yet tried on the robot**: if the place's dry run fails at `set_world`, this is why.
-- **button_press**: `allow_execute:=false` until step 10's first dry run passes (it has no per-goal `execute`), and
-  the planner-world mount as the fridge's, for the same reason as above.
+- **button_press**: `allow_execute:=false` until step 10's first dry run passes (it has no per-goal `execute`).
 
 ## How to stop the robot
 
@@ -322,8 +319,7 @@ The fridge doc has the e-stop's other caveats (the new `EStop` message, test it 
 ros ros2 topic echo --once /joint_states --field name
 ros ros2 topic echo --once /joint_states --field position
 
-# put the planner's own world back (microwave_place's place leaves its microwave box loaded; the fridge and
-# button_press put theirs back themselves). Nothing moves.
+# put the planner's own world back after microwave_place, which leaves its microwave box loaded. Nothing moves.
 ros ros2 service call /rammp_curobo/set_world rammp_curobo_interfaces/srv/SetWorld "{world: world.yaml}"
 
 # home_arm: plan the way home (nothing sent), then go (ARM MOVES)

@@ -55,9 +55,7 @@ def recorded(index, tmp_path):
     )
     arm = FakeCurobo(q)
     seat = [dict(box, name=f"seat/{box['name']}") for box in data["seat_boxes"]]
-    planner = planning.Planner(
-        arm, PlannerWorld(arm, tmp_path / "worlds", extra=[*seat, V2_LEGS]), arm.fk
-    )
+    planner = planning.Planner(arm, PlannerWorld(arm, extra=[*seat, V2_LEGS]), arm.fk)
     return data, geom, planner
 
 
@@ -231,7 +229,7 @@ def test_c2_search_016_door_leg_contact_is_blocked(tmp_path):
     )
     q = np.radians([103.7074, -32.1909, -170.7741, -123.1256, 102.6052, 110.6805, 2.1714])
     arm = FakeCurobo(q)
-    planner = planning.Planner(arm, PlannerWorld(arm, tmp_path / "worlds", extra=[V2_LEGS]), arm.fk)
+    planner = planning.Planner(arm, PlannerWorld(arm, extra=[V2_LEGS]), arm.fk)
     with pytest.raises(open_door.Infeasible, match="Door sweep blocked by person/legs") as exc:
         open_door.plan_open(
             planner,

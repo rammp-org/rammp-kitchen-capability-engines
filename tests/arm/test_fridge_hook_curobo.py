@@ -205,15 +205,9 @@ def test_the_door_model_is_the_slab_the_cabinet_and_the_handle_where_the_door_fi
     )
 
 
-def test_the_planner_gets_the_scene_with_the_robots_layers_and_gets_its_own_world_back(tmp_path):
+def test_the_planner_gets_the_prefixed_boxes_and_they_are_cleared_at_the_end():
     arm = FakeCurobo()
-    w = PlannerWorld(
-        arm,
-        tmp_path / "w",
-        "/rammp_planner_worlds",
-        ["/config/robot/curobo/layer_mebot_floor.yaml"],
-        extra=[chair_stand_in(0.1)],
-    )
+    w = PlannerWorld(arm, extra=[chair_stand_in(0.1)])
     box = {
         "name": "b",
         "position": [1.0, 0.0, 0.0],
@@ -221,32 +215,24 @@ def test_the_planner_gets_the_scene_with_the_robots_layers_and_gets_its_own_worl
         "dims": [0.1, 0.1, 0.1],
     }
     w.push([box], "test")
-    assert arm.world_calls == [
-        ("/rammp_planner_worlds/fridge_world.yaml", False)
-    ]  # as the planner sees it
-    scene = (tmp_path / "w" / "fridge_world.yaml").read_text()
-    assert (
-        "layer_mebot_floor.yaml" in scene
-        and "chair_stand_in" in scene
-        and "base_frame: arm_mount" in scene
-    )
+    assert [b["name"] for b in arm.world_calls[0][0]] == [
+        "fridge_hook_chair_stand_in",
+        "fridge_hook_b",
+    ]
     w.push([box], "again")  # the planner holds it already: nothing sent
     assert len(arm.world_calls) == 1
-    w.restore()
-    assert arm.world_calls[-1] == ("world.yaml", True)  # put back even after a cancel
+    w.clear()
+    assert arm.world_calls[-1][:2] == ([], True)  # cleared even after a cancel
     assert chair_stand_in(0.381)["position"][0] + 0.5 == pytest.approx(
         -0.381
     )  # the level mount's box starts there
 
 
-def test_a_refused_world_refuses(tmp_path):
+def test_a_refused_update_refuses():
     arm = FakeCurobo()
-    arm.set_world = lambda name, even_if_cancelled=False: (
-        False,
-        "a layer box reaches into the arm",
-    )
-    with pytest.raises(dc.Refused, match="refused the fridge's collision world"):
-        PlannerWorld(arm, tmp_path).push([], "test")
+    arm.set_obstacles = lambda boxes, **kw: (False, "a box reaches into the arm")
+    with pytest.raises(dc.Refused, match="refused the fridge's collision boxes"):
+        PlannerWorld(arm).push([], "test")
 
 
 # --- the planner ----------------------------------------------------------------------------------
@@ -322,7 +308,7 @@ def test_join_keeps_a_stop_after_a_cut_corner_unless_curobo_refuses_it():
     swallows the leg between): join asks for the true stop first, and only if that is refused makes
     it a BLEND_MIN_M corner."""
     arm = FakeCurobo()
-    w = PlannerWorld(arm, "/tmp/fridge_join_test")
+    w = PlannerWorld(arm)
     planner = planning.Planner(arm, w, arm.fk)
     p, quat = arm.fk.pose(arm.q)
     goals = [

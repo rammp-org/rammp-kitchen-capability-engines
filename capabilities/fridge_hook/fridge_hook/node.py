@@ -110,15 +110,6 @@ PARAMS = {
     "hinge_side": "left",
     "cabinet_bay_file": "",  # handle-relative CAD profile; empty keeps the legacy world
     "cabinet_inflation_m": 0.0,  # additional padding per face for arm-to-bay registration
-    # the fridge's collision world for the cuRobo planner (world.py): this node writes it into planner_world_dir, a host
-    # directory the planner container mounts too, at planner_world_dir_in_planner ("": the same path), and pushes it
-    # with set_world. planner_base_layers: the robot world's layers every pushed scene lists again (as the planner sees
-    # them; the chair's own layers are the planner config's and stay in every world). planner_restore_world: the world
-    # put back when the action ends, resolved next to the planner's config
-    "planner_world_dir": "/rammp_planner_worlds",
-    "planner_world_dir_in_planner": "",
-    "planner_base_layers": ["/config/robot/curobo/layer_mebot_floor.yaml"],
-    "planner_restore_world": "world.yaml",
     # how often a request to the planner polls for its answer (s); 0: arm.poll_s (0.01), as before. A hook open asks
     # the planner about 80 things before it moves, each answered in a few ms and each then waiting out two polls
     "planner_poll_s": 0.0,
@@ -1465,7 +1456,7 @@ class Capability(CapabilityEngine):
             ) from e
         finally:
             contact.close()  # the default contact profile back, also after a refusal, a failure or a cancel
-            world.restore()  # the robot's own planner world back, also after a refusal or a cancel
+            world.clear()  # clear the action's boxes, also after a refusal or cancel
             dc.set_output(None)
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
@@ -1507,15 +1498,9 @@ class Capability(CapabilityEngine):
             )
 
     def _planner_world(self):
-        """This action's PlannerWorld: the scenes it pushes list planner_base_layers, and on the level mount the chair
-        stand-in (it has no chair layers in its planner; flatbot's layers, its scene camera included, are the
-        planner's own)."""
+        """Include the chair stand-in on the level mount."""
         return PlannerWorld(
             self.arm,
-            self.cfg["planner_world_dir"],
-            self.cfg["planner_world_dir_in_planner"] or None,
-            [x for x in self.cfg["planner_base_layers"] if x],
-            self.cfg["planner_restore_world"],
             extra=[chair_stand_in(self.cfg["chair_keep_out_behind_m"])] if self.cfg["mount_tilt_deg"] == 0 else [],
             sweep_config=self.cfg["planner_sweep_config"] if self.cfg["mount_tilt_deg"] == 30 else None,
         )
@@ -1538,7 +1523,7 @@ class Capability(CapabilityEngine):
             return {"executed": False, "note": f"{note}. {done}" if note else done}
         world = self._planner_world()
         try:
-            if not self.mock:  # the mock planner has no world, and the node may not write planner_world_dir
+            if not self.mock:
                 world.push([], "go_to_start: the robot's world, no fridge (not detected yet)")
             if self.cfg.get("go_to_start_stepped") and not self.mock:
                 return self._go_to_start_stepped(ctx, execute, target, note, step)
@@ -1575,7 +1560,7 @@ class Capability(CapabilityEngine):
         except dc.Refused as e:  # the planner refused the world
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         finally:
-            world.restore()  # the robot's own planner world back (only if this action pushed one)
+            world.clear()  # clear the action's added boxes
         ctx.progress(action_id, 1.0, "at the fridge start pose")
         return {"executed": True, "note": note}
 
