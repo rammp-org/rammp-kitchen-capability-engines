@@ -9,7 +9,9 @@ from rammp_arm import TOOL_Z
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 
+from capability_engine import arm as arm_module
 from capability_engine.arm import ArmInterface, GripperTarget, JointTarget, PoseTarget
+from capability_engine.driver_state import ControlTaken
 from capability_engine.engine import Cancelled
 
 TOKEN = b"\x02" * 16
@@ -21,7 +23,14 @@ PLAN_S = 0.5  # how long the fake plans: ~25 setpoints at 50 Hz, were any sent m
 STROKE_S = 1.2  # how long the fake's fingers take to reach a setpoint
 STILL_S = 0.8  # the fingers are judged still this long after the first setpoint, at the soonest
 MOVE_S = 1.5  # an arm move that outlasts STILL_S
-PLANNING_FAILED, PATH_TOLERANCE_VIOLATED = -7, -4
+PLANNING_FAILED, PREEMPTED, PATH_TOLERANCE_VIOLATED = -7, -6, -4
+
+
+def setpoints_after(fake, seconds):
+    """[how many gripper setpoints the fake has `seconds` from now], filled in then."""
+    seen = []
+    threading.Timer(seconds, lambda: seen.append(len(fake.setpoints[GRIPPER]))).start()
+    return seen
 
 
 def at_the_goal(fake):
@@ -90,6 +99,19 @@ def test_the_fingers_wait_for_the_arm_to_execute(arm_env):
     assert fake.setpoints[GRIPPER]
 
 
+def test_the_fingers_move_while_the_arm_does(arm_env):
+    arm, _, fake = arm_env
+    at_the_goal(fake)
+    fake.hold_goals(MOVE_S)
+    fake.gripper_stroke(0.3)
+    arm.begin_action(FakeCtx(), None)
+    sent_mid_move = setpoints_after(fake, MOVE_S / 2)
+    t0 = time.monotonic()
+    assert arm.go_to_joint_config(Q, gripper=0.6) is True
+    assert sent_mid_move[0] > 0
+    assert time.monotonic() - t0 < MOVE_S + STILL_S  # their stroke was over before the arm's
+
+
 def test_a_plan_that_fails_never_moves_the_fingers(arm_env):
     arm, _, fake = arm_env
     fake.plan_for(PLAN_S)
@@ -115,9 +137,12 @@ def test_a_move_that_reports_nothing_still_sends_the_fingers(arm_env):
     arm, _, fake = arm_env
     at_the_goal(fake)
     fake.mute_feedback()  # "executing" is never seen: the fingers go once the arm has succeeded
+    fake.hold_goals(0.6)
     fake.gripper_stroke(0.4)
     arm.begin_action(FakeCtx(), None)
+    sent_mid_move = setpoints_after(fake, 0.3)
     assert arm.go_to_joint_config(Q, gripper=0.6) is True
+    assert sent_mid_move == [0]  # not while the arm may still be planning
     assert arm.gripper_state().position == pytest.approx(0.6, abs=0.01)
 
 
@@ -143,6 +168,73 @@ def test_execute_joint_trajectory_failure_is_its_result(arm_env):
     res = arm.execute_joint_trajectory(["arm_joint_1"], [(0.5, [0.1], [0.0])], gripper=0.6)
     assert res.error_code == PATH_TOLERANCE_VIOLATED
     assert time.monotonic() - t0 < 1.0
+
+
+def test_a_monitor_that_stops_the_move_at_once_never_sends_the_fingers(arm_env):
+    arm, _, fake = arm_env
+    fake.hold_goals(1.0)
+    arm.begin_action(FakeCtx(), None)
+    res = arm.execute_joint_trajectory(
+        ["arm_joint_1"], [(0.5, [0.1], [0.0])], gripper=0.6, monitor=lambda: True
+    )
+    assert res.error_code == PREEMPTED and arm.monitor_stopped
+    time.sleep(0.1)  # nothing on its way either
+    assert not fake.setpoints[GRIPPER]
+
+
+def test_fingers_still_moving_get_nothing_past_their_limit(arm_env, monkeypatch):
+    arm, _, fake = arm_env
+    at_the_goal(fake)
+    monkeypatch.setattr(arm_module, "GRIPPER_TIMEOUT_S", 0.1)
+    fake.hold_goals(0.8)
+    fake.gripper_stroke(5.0)
+    arm.begin_action(FakeCtx(), None)
+    assert arm.go_to_joint_config(Q, gripper=0.6) is True
+    assert len(fake.setpoints[GRIPPER]) <= 7  # 0.1 s at 50 Hz, not the 0.8 s of the move
+
+
+def test_a_bad_gripper_target_is_refused_before_the_arm_moves(arm_env):
+    arm, _, fake = arm_env
+    arm.begin_action(FakeCtx(), None)
+    with pytest.raises(ValueError):
+        arm.go_to_joint_config(Q, gripper=GripperTarget(0.6, force="tight"))
+    assert not fake.goals["go_to_joint_config"]
+
+
+def test_no_setpoint_while_the_arm_must_not_be_commanded(arm_env, monkeypatch):
+    arm, _, fake = arm_env
+    at_the_goal(fake)
+    fake.hold_goals(0.4)
+    arm.begin_action(FakeCtx(), None)
+    monkeypatch.setattr(arm._driver, "not_ready", lambda sender_id: "taken, say")
+    assert arm.go_to_joint_config(Q, gripper=0.6) is False  # the arm arrived; the fingers did not
+    assert "gripper: taken, say" in arm.last_error
+    assert not fake.setpoints[GRIPPER]
+
+
+def test_control_taken_while_the_fingers_finish_raises(arm_env):
+    arm, _, fake = arm_env
+    at_the_goal(fake)
+    fake.enforce_arbitration()
+    fake.gripper_stroke(5.0)
+    arm.begin_action(FakeCtx(), TOKEN)
+    threading.Timer(0.5, fake.seize, args=("teleop",)).start()
+    t0 = time.monotonic()
+    with pytest.raises(ControlTaken):
+        arm.go_to_joint_config(Q, gripper=0.6)
+    assert time.monotonic() - t0 < 1.5
+
+
+def test_the_action_ending_while_the_fingers_finish_returns_false(arm_env):
+    arm, _, fake = arm_env
+    at_the_goal(fake)
+    fake.gripper_stroke(5.0)
+    arm.begin_action(FakeCtx(), None)
+    threading.Timer(0.5, arm.end_action).start()
+    t0 = time.monotonic()
+    assert arm.go_to_joint_config(Q, gripper=0.6) is False
+    assert time.monotonic() - t0 < 1.5
+    assert arm.last_error == arm_module.ACTION_ENDED_MESSAGE
 
 
 def test_cancel_during_the_move(arm_env):

@@ -259,8 +259,15 @@ class _Fingers:
     finish() once the arm has succeeded."""
 
     def __init__(self, arm, target):
-        self._arm, self._ctx, self._target = arm, arm._ctx, target
-        # Made first, so discovery has the waits that follow (_wait_matched).
+        self._arm, self._ctx = arm, arm._ctx
+        # First, so a target that is no number raises before anything is made or sent.
+        m = GripperSetpoint()
+        m.position = float(target.position)
+        m.speed = float(rammp_arm.GRIPPER_SPEED if target.speed is None else target.speed)
+        # a current ceiling: lower = looser hold
+        m.force = float(rammp_arm.GRIPPER_FORCE if target.force is None else target.force)
+        self._msg = m
+        # Made before the waits that follow, so discovery has that long (_wait_matched).
         self.pub = arm._get(
             "/setpoint/gripper",
             lambda scope: scope.create_publisher(
@@ -272,17 +279,12 @@ class _Fingers:
         self.settled = False
 
     def begin(self):
-        """Before the first setpoint: build it, and judge the fingers from where they are now."""
-        arm, target = self._arm, self._target
-        m = GripperSetpoint()
-        m.position = float(target.position)
-        m.speed = float(rammp_arm.GRIPPER_SPEED if target.speed is None else target.speed)
-        # a current ceiling: lower = looser hold
-        m.force = float(rammp_arm.GRIPPER_FORCE if target.force is None else target.force)
+        """Before the first setpoint: it takes the token, and the fingers are judged from where
+        they are now."""
+        arm = self._arm
         token = arm._driver.token
         if token is not None:
-            m.token = list(token)
-        self._msg = m
+            self._msg.token = list(token)
         self.t0 = time.monotonic()
         self._last, self._still_since = arm._read("/gripper_state").position, None
 
@@ -302,10 +304,19 @@ class _Fingers:
             self.settled = now - self._still_since > GRIPPER_STILL_S
         return self.settled
 
+    def done(self):
+        """The fingers have stopped, or had GRIPPER_TIMEOUT_S since the first setpoint."""
+        return self.settled or (
+            self.t0 is not None and time.monotonic() - self.t0 >= GRIPPER_TIMEOUT_S
+        )
+
     def tick(self):
-        """From a move's wait loop, every POLL_S: once the arm executes, send until the fingers
-        have stopped."""
-        if self.settled or not self.go.is_set():
+        """From a move's wait loop, every POLL_S: once the arm executes, send until done().
+        Nothing while the arm must not be commanded (e-stopped, or taken): the driver would
+        refuse it, and the move's goal is about to end HALTED."""
+        if self.done() or not self.go.is_set():
+            return
+        if self._arm._driver.not_ready(rammp_arm.SENDER_ID) is not None:
             return
         if self.t0 is None:
             self.begin()
@@ -315,16 +326,15 @@ class _Fingers:
         self.still(self._arm._read("/gripper_state").position)
 
     def finish(self, label):
-        """After the arm's move succeeded: send on until the fingers have stopped, or
-        GRIPPER_TIMEOUT_S after the first setpoint, as gripper() does. Cancelled once the action
-        is cancelled; Refused (`label` first) when the arm must not be commanded (an e-stop)."""
+        """After the arm's move succeeded: send on until done(), as gripper() does. Cancelled
+        once the action is cancelled; ControlTaken when another sender has taken the arm, and
+        Refused (`label` first) when it must not be commanded otherwise (an e-stop)."""
         arm = self._arm
         self.go.set()  # no "executing" feedback came (a move over at once): the fingers go now
-        while not self.settled and (
-            self.t0 is None or time.monotonic() - self.t0 < GRIPPER_TIMEOUT_S
-        ):
+        while not self.done():
             if self._ctx.cancelled():
                 self._ctx.checkpoint()  # raises the engine's Cancelled
+            arm._check_command()  # raises ControlTaken, as before any command
             why = arm._driver.not_ready(rammp_arm.SENDER_ID)
             if why is not None:
                 arm._fail(Refused, f"{label}: gripper: {why}")
@@ -1236,8 +1246,9 @@ class ArmInterface:
         move. They are commanded once the arm executes (a go_to goal's first "executing"
         feedback; a goal that does not plan, once it is accepted), so never by a goal refused or
         one whose plan fails; after a goal that succeeded this waits for them to stop, as
-        gripper() does (Cancelled, or Refused on an e-stop, meanwhile). After one that did not,
-        it does not wait, and the fingers finish what they were sent."""
+        gripper() does (Cancelled, ControlTaken, or Refused on an e-stop, meanwhile). After one
+        that did not, it does not wait, and the fingers finish what they were sent; once a
+        `monitor` has stopped the move they are sent nothing more."""
         if path:
             self._read_tool_z()  # the /ee_state callback records the tool path with it
         g.sender_id = rammp_arm.SENDER_ID
@@ -1359,6 +1370,7 @@ class ArmInterface:
                 if monitor is not None and not self.monitor_stopped and monitor():
                     self.monitor_stopped = True
                     self._cancel(gh)  # the driver stops the arm, then settles PREEMPTED
+                    tick = None  # a move being stopped sends the fingers nothing more
                 if tick is not None:
                     tick()
                 time.sleep(poll_s)
