@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
 from scipy.spatial.transform import Rotation
 
 from button_press import Abort
@@ -117,53 +116,72 @@ def test_dense_steps_at_most_one_degree_the_short_way_round():
 
 
 class FakeArm:
-    def __init__(self, ok=True, kw=True):
-        self.calls, self.ok, self.kw = [], ok, kw
+    def __init__(self, ok=True):
+        self.calls, self.ok = [], ok
 
-    def set_world(self, world, **kwargs):
-        if kwargs and not self.kw:
-            raise TypeError("set_world() got an unexpected keyword argument")
-        self.calls.append((world, kwargs))
-        return self.ok, "" if self.ok else "bad world"
+    def set_obstacles(self, boxes, **kwargs):
+        self.calls.append((list(boxes), kwargs))
+        return self.ok, "" if self.ok else "bad box"
 
 
-def test_push_writes_the_scene_and_loads_it_by_the_planners_path(tmp_path):
+@pytest.fixture
+def clear_deadline(monkeypatch):
+    monkeypatch.setattr(col, "time", SimpleNamespace(monotonic=lambda: 12.0))
+    return {"even_if_cancelled": True, "deadline": 12.0 + col.CLEAR_S}
+
+
+def test_push_sends_the_boxes_to_the_planner(clear_deadline):
     arm = FakeArm()
-    w = col.PlannerWorld(arm, tmp_path, "/planner/worlds", ["/config/floor.yaml", ""], "world.yaml")
+    w = col.PlannerWorld(arm)
     bx = list(boxes().values())
     w.push(bx, "scene estimate")
-    scene = yaml.safe_load((tmp_path / col.SCENE_NAME).read_text())
-    assert scene == {"base_frame": "arm_mount", "layers": ["/config/floor.yaml"], "obstacles": bx}
-    assert arm.calls == [(f"/planner/worlds/{col.SCENE_NAME}", {})]
+    assert arm.calls == [([dict(b, name="button_press_" + b["name"]) for b in bx], {})]
+    assert w.loaded == bx
     w.push(bx, "again")  # the same boxes: not sent again
     assert len(arm.calls) == 1
-    w.restore()
-    assert arm.calls[-1] == ("world.yaml", {"even_if_cancelled": True})
-    w.restore()  # nothing pushed since: nothing sent
+    w.clear()
+    assert arm.calls[-1] == ([], clear_deadline)
+    w.clear()  # nothing sent since: nothing cleared
     assert len(arm.calls) == 2
 
 
-def test_restore_without_even_if_cancelled_falls_back(tmp_path):
-    arm = FakeArm(kw=False)
-    w = col.PlannerWorld(arm, tmp_path)
-    w.push(list(boxes().values()), "x")
-    w.restore()
-    assert arm.calls[-1] == ("world.yaml", {})
-
-
-def test_a_refused_world_aborts_and_is_not_restored(tmp_path):
-    arm = FakeArm(ok=False)
-    w = col.PlannerWorld(arm, tmp_path)
+def test_a_refused_world_aborts(clear_deadline):
+    w = col.PlannerWorld(FakeArm(ok=False))
     with pytest.raises(Abort, match="refused"):
         w.push(list(boxes().values()), "x")
     assert w.loaded is None
-    w.restore()
-    assert len(arm.calls) == 1
+    w.clear()  # an empty update all the same: harmless, the planner holds none of ours
+    assert w.arm.calls[-1] == ([], clear_deadline)
 
 
-def test_a_relative_world_dir_is_refused(tmp_path):
-    with pytest.raises(Abort, match="not absolute"):
-        col.PlannerWorld(FakeArm(), "worlds").push(list(boxes().values()), "x")
+def test_an_update_with_no_answer_is_still_cleared(clear_deadline):
+    class Slow(FakeArm):
+        def set_obstacles(self, boxes, **kwargs):
+            if boxes:
+                raise TimeoutError("no answer in time")  # (self.arm's Refused) the request may still land
+            super().set_obstacles(boxes, **kwargs)
+            raise TimeoutError("no answer to clear")
+
+    arm = Slow()
+    w = col.PlannerWorld(arm)
+    with pytest.raises(TimeoutError):
+        w.push(list(boxes().values()), "first look")
+    w.clear()
+    assert arm.calls == [([], clear_deadline)]
+
+
+def test_a_refused_update_still_clears_the_boxes_the_planner_kept(clear_deadline):
+    arm = FakeArm()
+    w = col.PlannerWorld(arm)
+    bx = list(boxes().values())
+    w.push(bx, "first look")
+    arm.ok = False
+    with pytest.raises(Abort, match="refused"):
+        w.push(bx[:1], "re-detect")
+    assert w.loaded == bx
+    arm.ok = True
+    w.clear()
+    assert arm.calls[-1] == ([], clear_deadline)
 
 
 # ---- the clearance check, on the Cornell arm model (the test image's /fixtures) ------------------

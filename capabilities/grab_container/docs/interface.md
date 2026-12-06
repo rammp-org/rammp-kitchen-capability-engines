@@ -7,11 +7,23 @@
 ## What it does
 
 Grabs the food container (the tupperware) with a side pinch of its flat brim,
-and holds it a little above where it stood. `grab`:
+lifts it a little and brings it back to the `home` preset, holding it.
 
-1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
-1. **Locate:** the scene segmenter's `food container` mask
-   (`/perception/object_detections`) and the scene camera's depth give a coarse
+The container's coarse position comes from the orchestrator: its world state's
+record of the tapped container at the activate before the goal (perception's
+tracked 3D box, `last_pose` in `pose_frame_id`), the box's centre taken into
+`arm.frame` by tf. With it the run starts at the view, from wherever the arm
+is. It is used only when the container was last visible within 3 s
+(`last_seen`). Otherwise (a direct goal with no selection, the container
+hidden, an orchestrator that sends no pose) and on every retry from the UI,
+the run starts with the first two steps below and finds the container itself.
+`grab`:
+
+1. **Home** (only without the orchestrator's position): moves to the driver's `home` preset
+   (`go_to_preset`); a dry run plans from where the arm is.
+   The gripper is empty here, so the move does not hold the tool level (`HOLD_NONE`).
+1. **Locate** (only without the orchestrator's position): the scene segmenter's `food container` mask
+   (`/perception/object_detections_raw`) and the scene camera's depth give a coarse
    position in `arm.frame`.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
@@ -22,7 +34,7 @@ and holds it a little above where it stood. `grab`:
    is `grasp_around_deg` round the brim from the point nearest the arm's base
    (off it, the elbow stays clear of joint 4's limit), 5 mm short of the edge;
    the gripper reaches radially, tilted 10 degrees down. The view and the grasp
-   use the same approach yaw, from the scene camera's container position. It opens
+   use the same approach yaw, from the container's coarse position. It opens
    the gripper part way (0.35: fully open, the lower finger would reach below the
    counter), goes into the grasp by the goal's `route`, closes, and raises 6 cm:
    - `streamed` (default): one move from the view into the grasp on the driver's
@@ -40,6 +52,13 @@ and holds it a little above where it stood. `grab`:
      the gripper's orientation held (`HOLD_FIXED`), then a cuRobo raise turning the
      gripper level with the world. It needs a world without the counter: with it,
      cuRobo refuses the grasp (the fingers are inside its padding).
+1. **Return:** once the container is raised, back to the driver's `home` preset
+   (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
+   lifted the container at, so the container stays as level as it was on the
+   table, and the arm ends near the preset's joints (joints 1-4 within the
+   planner's 20 degrees), not on them. cuRobo doesn't model the held container.
+   Not raised: no return. Refused by the planner or the driver: the arm holds
+   where it lifted it, and `returned` is `false`.
 
 ![The wrist camera's frames with the old point (red X, on the inner edge) and the
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
@@ -73,7 +92,9 @@ plans the view move; `park` reports the move) and nothing moves.
 
 ## Subscribes
 
-Only while `grab` runs (the scene topics for the locate step); `self.arm` also subscribes to the arm driver's state then.
+Only while `grab` runs (the scene topics for the locate step, read only when the run has no position from
+the orchestrator); `self.arm` also subscribes to the arm driver's state then.
+The orchestrator's position needs tf for `arm.frame` \<- its `pose_frame_id` (the scene camera's frame).
 Under `grab_by_brim` they are made by its first try and kept for its retries, until the action ends.
 
 | Topic                                | Type                                           | Required | Meaning                               |
@@ -84,7 +105,7 @@ Under `grab_by_brim` they are made by its first try and kept for its retries, un
 | `/scene_camera/color/image_raw`      | `sensor_msgs/Image`                            | yes      | Scene colour (the detections' pixels) |
 | `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Scene intrinsics                      |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Scene depth aligned to colour         |
-| `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | yes      | The scene segmenter's masks           |
+| `/perception/object_detections_raw`  | `rammp_perception_interfaces/ObjectDetections` | yes      | The scene segmenter's masks           |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes      | `arm.frame` \<- `camera_frame`        |
 
 ## Orchestrator interface
@@ -98,10 +119,10 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `/grab_container/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/grab_container/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action | Params                                                                                                                                            | Result payload                                                                                                                                                                                      |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "ring", "raised", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
-| `park` | `execute` (bool, default `false`)                                                                                                                 | `{"executed", "note"}`                                                                                                                                                                              |
+| Action | Params                                                                                                                                            | Result payload                                                                                                                                                                                                  |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
+| `park` | `execute` (bool, default `false`)                                                                                                                 | `{"executed", "note"}`                                                                                                                                                                                          |
 
 `grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
@@ -138,21 +159,24 @@ In `execute()`:
 - `allow_execute` false (not mock): a "not started" notice with Done, then
   `execution_disabled` (recoverable). Nothing moves.
 - While it runs: a progress panel with **Stop** that names each step as `grab`
-  reports it (home, locate, view, detect, opening, approach, closing, raise).
+  reports it (home and locate when it finds the container itself, then view, detect, opening, approach,
+  closing, raise, return).
   Stop cancels the engine's own run, as the orchestrator's cancel does:
   `self.arm` stops the motion in flight and raises `Cancelled`. A "Stopped"
   notice then says what the hand was left holding (from the last step, e.g.
   "The gripper was closing on the brim: it may be holding the tupperware.").
 - A `refused` failure before the hand reaches for the brim (home, locate, view
   or detect): the reason in plain words, with the grab again (button `retry`,
-  labelled Grab) and Stop. A tap re-runs it from home. The question waits at
+  labelled Grab) and Stop. A tap re-runs it from home, finding the container
+  with the scene camera. The question waits at
   most 90 s (`UI_PROMPT_TIMEOUT_S`); no answer ends the action with the refusal.
 - A failure from the open gripper's approach on, any other error, or an
   exception (e-stop, control taken, the detector's weights): a "failed" notice
   with the reason and what the hand holds, Done only, never retried.
-- Success: a Done notice ("The gripper closed on the tupperware's brim and
-  lifted it a little. Check by eye ..."; `grab` doesn't check the grip, and the
-  notice says so when the lift didn't run). Mock: "Mock: ... No arm motion."
+- Success: a Done notice ("The gripper closed on the tupperware's brim, lifted
+  it and brought it back to the start position. Check by eye ..."; `grab`
+  doesn't check the grip, and the notice says so when the lift or the return
+  didn't run). Mock: "Mock: ... No arm motion."
 
 While the brim is in the fingers the world state's gripper says so: `holding`
 is the selected `instance_id` from the grip that closed on it (mock and real
@@ -190,12 +214,12 @@ passes them as a params file.
 | `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
 | `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                             |
 | `camera_frame`            | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                |
-| `detections_topic`        | `"/perception/object_detections"`      | The scene segmenter's detections                                                                                                         |
+| `detections_topic`        | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                 |
 | `scene_color_topic`       | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                      |
 | `scene_camera_info_topic` | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                           |
 | `scene_depth_topic`       | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                       |
 | `grasp_depth_m`           | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                     |
-| `grasp_offset_m`          | `[0.0, 0.0, 0.0]`                      | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                          |
+| `grasp_offset_m`          | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                          |
 | `grasp_around_deg`        | `30.0`                                 | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially |
 | `stream_speed_scale`      | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\] |
 | `detect_frames`           | `5`                                    | New frames whose brim edges must agree                                                                                                   |

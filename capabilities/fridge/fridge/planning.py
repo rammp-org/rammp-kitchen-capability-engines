@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
 from .kinematics import JOINTS
+from .world import OBSTACLE_PREFIX
 
 # self.arm's orientation holds (capability_engine.arm_messages, PlanToPose's): free; keep the tilt, spin about
 # vertical free in transit; keep the orientation entirely
@@ -54,8 +55,7 @@ class StartNotClear(Refused):
     """cuRobo won't plan from where the arm is: every plan from there would fail the same way."""
 
     def blocking(self):
-        """The obstacles the start collides with, as cuRobo names them ("door", "person/lap", ...); [] if it names
-        none (a joint limit, or a message without the list)."""
+        """The planner's obstacle names at the start, or [] when its message lists none."""
         m = re.search(r"start collides with ([^\]]*)\]", str(self))
         return [] if m is None else [b.split(" (")[0].strip() for b in m.group(1).split(", ") if b.strip()]
 
@@ -63,7 +63,9 @@ class StartNotClear(Refused):
         """True when the start collides with the fridge's own boxes alone (FridgeModel's: they move with the
         wheelchair, so another wheelchair move may clear them), never the chair's layers."""
         boxes = self.blocking()
-        return bool(boxes) and all(re.fullmatch(r"(m\d+_)?(body|door\w*|handle\w*)", b) for b in boxes)
+        return bool(boxes) and all(
+            re.fullmatch(r"(m\d+_)?(body|door\w*|handle\w*)", b.removeprefix(OBSTACLE_PREFIX)) for b in boxes
+        )
 
 
 class OverBudget(Refused):

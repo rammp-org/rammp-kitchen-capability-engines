@@ -45,14 +45,14 @@ params:
   camera_frame: ""
   # The scene segmenter (rammp-perception) and the scene camera it runs on: the container's
   # coarse position, before the wrist camera's view.
-  detections_topic: /perception/object_detections
+  detections_topic: /perception/object_detections_raw
   scene_color_topic: /scene_camera/color/image_raw
   scene_camera_info_topic: /scene_camera/color/camera_info
   scene_depth_topic: /scene_camera/depth/image_rect_raw
   # The grasp point along the approach from the brim's outer edge (m; negative: short of it).
   grasp_depth_m: -0.005
   # The grasp target's nudge off the detected brim edge (m, arm frame): the wrist camera's calibration error.
-  grasp_offset_m: [0.0, 0.0, 0.0]
+  grasp_offset_m: [-0.008, 0.0, -0.021]
   # Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above.
   grasp_around_deg: 30.0
   # The streamed approach's and raise's speeds (and the approach's turning rate) x this.
@@ -134,4 +134,4 @@ subscribes:
   - /scene_camera/color/image_raw
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
-  - /perception/object_detections
+  - /perception/object_detections_raw

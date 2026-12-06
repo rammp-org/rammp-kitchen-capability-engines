@@ -108,15 +108,10 @@ def test_the_door_model_is_the_slab_the_cabinet_and_the_handle_where_the_door_fi
     assert sum(np.prod(b["dims"]) for b in pieces) == pytest.approx(np.prod(slab["dims"]) - 0.1 * 0.2 * df.t, rel=1e-6)
 
 
-def test_the_planner_gets_the_scene_with_the_robots_layers_and_gets_its_own_world_back(tmp_path):
+def test_the_planner_gets_prefixed_boxes_once_and_clears_them():
     arm = FakeCurobo()
-    w = PlannerWorld(
-        arm,
-        tmp_path / "w",
-        "/rammp_planner_worlds",
-        ["/config/robot/curobo/layer_mebot_floor.yaml"],
-        extra=[chair_stand_in(0.1)],
-    )
+    chair = chair_stand_in(0.1)
+    w = PlannerWorld(arm, extra=[chair])
     box = {
         "name": "b",
         "position": [1.0, 0.0, 0.0],
@@ -124,24 +119,76 @@ def test_the_planner_gets_the_scene_with_the_robots_layers_and_gets_its_own_worl
         "dims": [0.1, 0.1, 0.1],
     }
     w.push([box], "test")
-    assert arm.world_calls == [("/rammp_planner_worlds/fridge_world.yaml", False)]  # as the planner sees it
-    scene = (tmp_path / "w" / "fridge_world.yaml").read_text()
-    assert "layer_mebot_floor.yaml" in scene and "chair_stand_in" in scene and "base_frame: arm_mount" in scene
-    w.push([box], "again")  # the planner holds it already: nothing sent
+    sent = [dict(chair, name="fridge_chair_stand_in"), dict(box, name="fridge_b")]
+    assert arm.world_calls == [(sent, False, None)]
+    assert w.loaded == [chair, box]
+    w.push([box], "again")
     assert len(arm.world_calls) == 1
-    w.restore()
-    assert arm.world_calls[-1] == ("world.yaml", True)  # put back even after a cancel
-    assert chair_stand_in(0.381)["position"][0] + 0.5 == pytest.approx(-0.381)  # the level mount's box starts there
+    before = time.monotonic()
+    w.clear()
+    boxes, even_if_cancelled, deadline = arm.world_calls[-1]
+    assert boxes == [] and even_if_cancelled
+    assert before + 3.0 <= deadline <= time.monotonic() + 3.0
+    assert chair_stand_in(0.381)["position"][0] + 0.5 == pytest.approx(-0.381)
 
 
-def test_a_refused_world_refuses(tmp_path):
+def test_a_refused_update_forgets_the_held_boxes_and_clears_them():
     arm = FakeCurobo()
-    arm.set_world = lambda name, even_if_cancelled=False: (
-        False,
-        "a layer box reaches into the arm",
-    )
-    with pytest.raises(dc.Refused, match="refused the fridge's collision world"):
-        PlannerWorld(arm, tmp_path).push([], "test")
+    w = PlannerWorld(arm)
+    bad = dict(chair_stand_in(0.1), dims=[1.0, 1.5, 0.0])
+
+    def update(boxes, **kwargs):
+        if boxes:
+            assert boxes == [dict(bad, name="fridge_chair_stand_in")]
+            return False, "box dimensions must be positive"
+        return FakeCurobo.set_obstacles(arm, boxes, **kwargs)
+
+    w.push([], "first")
+    arm.set_obstacles = update
+    with pytest.raises(dc.Refused, match="refused the fridge's collision boxes"):
+        w.push([bad], "second")
+    assert w.loaded is None  # a failed update may leave the planner's world unknown: the next push is sent
+    w.clear()
+    assert len(arm.world_calls) == 2 and arm.world_calls[-1][:2] == ([], True)
+
+
+def test_an_unanswered_update_is_sent_again():
+    """A timed-out update may have landed: the next request for the old boxes is not skipped."""
+    arm = FakeCurobo()
+    w = PlannerWorld(arm)
+    full, window = chair_stand_in(0.1), dict(chair_stand_in(0.1), name="window")
+    w.push([full], "full")
+
+    def unanswered(boxes, **kwargs):
+        FakeCurobo.set_obstacles(arm, boxes, **kwargs)  # it lands, but the answer is lost
+        raise dc.Refused("no answer from the planner")
+
+    arm.set_obstacles = unanswered
+    with pytest.raises(dc.Refused, match="no answer"):
+        w.push([window], "hand window")
+    del arm.set_obstacles
+    w.push([full], "fallback")
+    assert len(arm.world_calls) == 3 and arm.world_calls[-1][0] == [dict(full, name="fridge_chair_stand_in")]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_failed_first_update_is_still_cleared(answered):
+    arm = FakeCurobo()
+    w = PlannerWorld(arm, extra=[chair_stand_in(0.1)])
+
+    def update(boxes, **kwargs):
+        if not boxes:
+            return FakeCurobo.set_obstacles(arm, boxes, **kwargs)
+        if answered:
+            return False, "duplicate box"
+        raise dc.Refused("no answer from the planner")
+
+    arm.set_obstacles = update
+    with pytest.raises(dc.Refused):
+        w.push([], "first")
+    assert w.loaded is None
+    w.clear()
+    assert len(arm.world_calls) == 1 and arm.world_calls[-1][:2] == ([], True)
 
 
 # --- the planner ----------------------------------------------------------------------------------
@@ -207,7 +254,7 @@ def test_join_keeps_a_stop_after_a_cut_corner_unless_curobo_refuses_it():
     swallows the leg between): join asks for the true stop first, and only if that is refused makes
     it a BLEND_MIN_M corner."""
     arm = FakeCurobo()
-    w = PlannerWorld(arm, "/tmp/fridge_join_test")
+    w = PlannerWorld(arm)
     planner = planning.Planner(arm, w, arm.fk)
     p, quat = arm.fk.pose(arm.q)
     goals = [
@@ -646,9 +693,9 @@ def _blocked_by(names):
 
 
 def test_start_not_clear_names_what_blocks_it():
-    e = planning.StartNotClear("x: " + _blocked_by(["door (29 mm)", "person/lap (0 mm)"]).message)
-    assert e.blocking() == ["door", "person/lap"] and not e.only_fridge()
-    door_and_handle = _blocked_by(["door (29 mm)", "handle (4 mm)"]).message
+    e = planning.StartNotClear("x: " + _blocked_by(["fridge_door (29 mm)", "person/lap (0 mm)"]).message)
+    assert e.blocking() == ["fridge_door", "person/lap"] and not e.only_fridge()
+    door_and_handle = _blocked_by(["fridge_m1_door (29 mm)", "fridge_handle (4 mm)"]).message
     assert planning.StartNotClear(door_and_handle).only_fridge()
     assert not planning.StartNotClear("INVALID_START_STATE_JOINT_LIMITS").only_fridge()
 

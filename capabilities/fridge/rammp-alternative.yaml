@@ -25,10 +25,6 @@ container:
   # kept on the host, across container restarts.
   volumes:
     - /tmp/fridge_data:/fridge_data
-    # The fridge's collision world for the cuRobo planner, written here and loaded by the planner
-    # (set_world with its path): the planner container must mount the same host directory at the same
-    # path (planner_world_dir), read-only is enough.
-    - /tmp/rammp_planner_worlds:/rammp_planner_worlds
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
@@ -78,16 +74,6 @@ params:
   # go_to_start's pose, sent before an open: the arm's joints J1..J7 (deg). The web app's Fridge pose,
   # clear of the wheelchair and occupant layers; cuRobo plans the way there collision-free.
   start_joints_deg: [103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5]  # 11-12: the start of open run 20261112_194816 (it executed through)
-  # cuRobo plans every motion against the fridge: the node writes its collision world into
-  # planner_world_dir (the volume above; the planner sees it at planner_world_dir_in_planner, "" = the
-  # same path) and loads it with set_world. A pushed world replaces the robot's world.yaml, so it lists
-  # that world's layers again (planner_base_layers, as the planner sees them: flatbot's floor; the
-  # chair's layers are the planner config's and stay in every world). planner_restore_world is put
-  # back when each action ends (resolved next to the planner's config).
-  planner_world_dir: /rammp_planner_worlds
-  planner_world_dir_in_planner: ""
-  planner_base_layers: [/config/robot/curobo/layer_mebot_floor.yaml]
-  planner_restore_world: world.yaml
   # How each look measures the door's direction: handle_model (the printed handle's model fit to SAM 3's
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).

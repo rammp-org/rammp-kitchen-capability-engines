@@ -230,6 +230,7 @@ What the engine gives you:
 | `self.base`                                                  | The drive base (see [below](#selfbase-baseinterface))                                                               |
 | `self.mock`                                                  | True when the `mock` parameter is set, meaning there is no hardware                                                 |
 | `self.instance_id`                                           | The object the engine was activated on                                                                              |
+| `self.world_state_snapshot`                                  | The orchestrator's world state at that activate: `["objects"][self.instance_id]` has perception's pose of it        |
 | `create_action_subscription(msg_type, topic, callback, qos)` | Like `Node.create_subscription`, but the subscription exists only until the action ends. Call it inside `execute()` |
 | `create_action_publisher(msg_type, topic, qos)`              | The same, for a publisher                                                                                           |
 | `create_action_tf_buffer()`                                  | A `tf2_ros.Buffer` that stays up to date until the action ends. Use it instead of a `TransformListener`             |
@@ -301,7 +302,8 @@ go_to_ee_pose(pos, quat, label="go_to_ee_pose", speed_scale=None, *,
               orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
 go_to_joint_config(q, label="go_to_joint_config", speed_scale=None, *,
                    control_mode=POSITION, gains=None, feedback=None)
-go_to_preset(name, speed_scale=None, *, control_mode=POSITION, gains=None, feedback=None)
+go_to_preset(name, speed_scale=None, *,
+             orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
 go_to_ee_poses(targets, label="go_to_ee_poses", *,
                control_mode=POSITION, gains=None, feedback=None)
 go_to_joint_configs(targets, label="go_to_joint_configs", *,
@@ -343,26 +345,31 @@ plan_to_pose(pos, quat, start_joints, hold=HOLD_NONE) -> Plan
 plan_to_joints(q_goal, start_joints) -> Plan
 blend(legs, blend_radius, speed_scale=None, hold=None, hold_orientation=None) -> Plan
 set_world(world, *, even_if_cancelled=False) -> (success, message)
+set_obstacles(boxes, *, even_if_cancelled=False) -> (success, message)
 ```
 
-| Name                                                   | What it does                                                                                                                                                                          |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `joint_states()`, `ee_state()`, `gripper_state()`      | The latest message from that topic, as a dataclass. `age_s` says how old it is. Raises `StateTimeout` if none arrives or it is too old                                                |
-| `control_status()`, `stream_status()`, `diagnostics()` | The same, for `/control_status`, `/stream_status` and `/diagnostics`                                                                                                                  |
-| `not_ready()`                                          | Why the arm must not be commanded right now (for example, it is e-stopped), or None if it can be                                                                                      |
-| `robot_description()`                                  | The driver's URDF                                                                                                                                                                     |
-| `execute_joint_trajectory`                             | The driver's trajectory action, with all its options. `points` is a list of `(t, positions, velocities)`, sent exactly as you give it                                                 |
-| `stream`                                               | Opens a streaming session. Call `s.send(setpoint)` at least every `timeout_s`. When the `with` block ends, the arm holds still and the session closes                                 |
-| `list_controllers()`                                   | The driver's streaming controllers, and whether each can be opened now                                                                                                                |
-| `set_gains`                                            | Sets the session's default impedance gains                                                                                                                                            |
-| `plan_to_pose`, `plan_to_joints`                       | Asks cuRobo for a plan without moving the arm                                                                                                                                         |
-| `blend`                                                | cuRobo's one trajectory through several planned legs, still moving through each junction whose `blend_radius` > 0. Plans only; the Plan's `corner_m` says how close each corner comes |
-| `set_world`                                            | Replaces cuRobo's collision world with a packaged world or a world YAML. `even_if_cancelled`: still waits for the answer once cancelled, to put a world back as the action ends       |
+| Name                                                   | What it does                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `joint_states()`, `ee_state()`, `gripper_state()`      | The latest message from that topic, as a dataclass. `age_s` says how old it is. Raises `StateTimeout` if none arrives or it is too old                                                                                                                                                                                                              |
+| `control_status()`, `stream_status()`, `diagnostics()` | The same, for `/control_status`, `/stream_status` and `/diagnostics`                                                                                                                                                                                                                                                                                |
+| `not_ready()`                                          | Why the arm must not be commanded right now (for example, it is e-stopped), or None if it can be                                                                                                                                                                                                                                                    |
+| `robot_description()`                                  | The driver's URDF                                                                                                                                                                                                                                                                                                                                   |
+| `execute_joint_trajectory`                             | The driver's trajectory action, with all its options. `points` is a list of `(t, positions, velocities)`, sent exactly as you give it                                                                                                                                                                                                               |
+| `stream`                                               | Opens a streaming session. Call `s.send(setpoint)` at least every `timeout_s`. When the `with` block ends, the arm holds still and the session closes                                                                                                                                                                                               |
+| `list_controllers()`                                   | The driver's streaming controllers, and whether each can be opened now                                                                                                                                                                                                                                                                              |
+| `set_gains`                                            | Sets the session's default impedance gains                                                                                                                                                                                                                                                                                                          |
+| `plan_to_pose`, `plan_to_joints`                       | Asks cuRobo for a plan without moving the arm                                                                                                                                                                                                                                                                                                       |
+| `blend`                                                | cuRobo's one trajectory through several planned legs, still moving through each junction whose `blend_radius` > 0. Plans only; the Plan's `corner_m` says how close each corner comes                                                                                                                                                               |
+| `set_world`                                            | Replaces cuRobo's collision world with a packaged world or a world YAML. `even_if_cancelled`: still waits for the answer once cancelled, to put a world back as the action ends                                                                                                                                                                     |
+| `set_obstacles`                                        | Makes `boxes` the boxes added to cuRobo's collision world (each `name`, `position`, `rpy_deg`, `dims` in `arm_mount`, as in a world YAML), replacing any added before. The robot's own world stays. This is how a capability puts what it sees into the planner's world; it clears them as it ends with `set_obstacles([], even_if_cancelled=True)` |
 
 The constants and dataclasses are in `capability_engine.arm`:
 
 - `HOLD_NONE`, `HOLD_LEVEL`, `HOLD_FIXED`: how much of the tool's orientation a
-  planned path keeps.
+  planned path keeps. `go_to_preset` takes `HOLD_NONE` (the preset's joints) or
+  `HOLD_LEVEL` for carrying a container: the tool keeps the tilt it had at the
+  start (level only if the container starts level), and the arm ends near the
+  preset's joints, not on them.
 - `POSITION`, `IMPEDANCE`: stiff or compliant control.
 - `QUEUE`, `LATEST_WINS`: whether a new trajectory waits for the running one or
   replaces it.
@@ -469,7 +476,7 @@ capabilities/<name>/             one ament_python package per capability (`make 
   package.xml, setup.py, setup.cfg
   <name>/node.py                the capability: a CapabilityEngine subclass
   launch/<name>.launch.py       what both the native build and the image run
-  Dockerfile                    FROM a pinned rammp-base / rammp-cuda tag (2.2.0-jp6), built from the repo root
+  Dockerfile                    FROM a pinned rammp-base / rammp-cuda tag (2.4.0-jp6), built from the repo root
   rammp-alternative.yaml        the real alternative: sheppy's schema plus `tier`
   rammp-alternative.mock.yaml   same topics, no hardware — CI smoke-tests this one
   docs/interface.md             the page rammp-docs pulls; keep its headings

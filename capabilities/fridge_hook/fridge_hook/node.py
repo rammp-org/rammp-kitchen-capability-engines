@@ -23,6 +23,7 @@ from fridge_hook._door import timing
 
 from . import (
     arrival,
+    base_close,
     base_drive,
     close_door,
     constants,
@@ -109,15 +110,6 @@ PARAMS = {
     "hinge_side": "left",
     "cabinet_bay_file": "",  # handle-relative CAD profile; empty keeps the legacy world
     "cabinet_inflation_m": 0.0,  # additional padding per face for arm-to-bay registration
-    # the fridge's collision world for the cuRobo planner (world.py): this node writes it into planner_world_dir, a host
-    # directory the planner container mounts too, at planner_world_dir_in_planner ("": the same path), and pushes it
-    # with set_world. planner_base_layers: the robot world's layers every pushed scene lists again (as the planner sees
-    # them; the chair's own layers are the planner config's and stay in every world). planner_restore_world: the world
-    # put back when the action ends, resolved next to the planner's config
-    "planner_world_dir": "/rammp_planner_worlds",
-    "planner_world_dir_in_planner": "",
-    "planner_base_layers": ["/config/robot/curobo/layer_mebot_floor.yaml"],
-    "planner_restore_world": "world.yaml",
     # how often a request to the planner polls for its answer (s); 0: arm.poll_s (0.01), as before. A hook open asks
     # the planner about 80 things before it moves, each answered in a few ms and each then waiting out two polls
     "planner_poll_s": 0.0,
@@ -391,6 +383,23 @@ class Capability(CapabilityEngine):
                 },
             },
         ),
+        Action(
+            "close_base",
+            "Close the door with the arm and wheelchair",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "execute": COMMON["execute"],
+                    **{k: _schema(v) for k, v in base_close.SETTINGS.items()},
+                    "base_speed": {**_schema(base_close.SETTINGS["base_speed"]), "exclusiveMinimum": 0},
+                    "base_max_m": {**_schema(base_close.SETTINGS["base_max_m"]), "minimum": 0},
+                    "force_stop_n": {**_schema(base_close.SETTINGS["force_stop_n"]), "exclusiveMinimum": 0},
+                    "hold_force_n": {**_schema(base_close.SETTINGS["hold_force_n"]), "exclusiveMinimum": 0},
+                    "arm_speed": {**_schema(base_close.SETTINGS["arm_speed"]), "exclusiveMinimum": 0, "maximum": 1},
+                    "look_back_max_m": {**_schema(base_close.SETTINGS["look_back_max_m"]), "minimum": 0},
+                },
+            },
+        ),
         # the UI's buttons: one press runs the whole action (UI_ACTIONS), panels on the UI bridge
         *(Action(ui_id, label) for ui_id, (_, label, _) in UI_ACTIONS.items()),
     ]
@@ -541,6 +550,8 @@ class Capability(CapabilityEngine):
                 return self._ui_run(action_id, ctx)
             finally:
                 self._ui = None  # a direct goal after it shows nothing
+        if action_id == "close_base":
+            return self._close_base(params, ctx)
         return self._execute(action_id, params, ctx)
 
     # -- the UI's buttons (UI_ACTIONS): panels through ctx.update_user_panel(), docs/UI_JSON_SCHEMA.md -----------
@@ -1037,6 +1048,60 @@ class Capability(CapabilityEngine):
         ctx.progress("open", 0.0, f"Dock confirmed after {iterations} correction(s)", pausable=False)
         return detected if autonomous else confirm(detected)
 
+    def _close_base(self, params, ctx):
+        settings = {key: params.get(key, default) for key, default in base_close.SETTINGS.items()}
+        if not isinstance(params.get("execute", False), bool) or not isinstance(settings["home"], bool):
+            raise EngineError("bad_params", "'execute' and 'home' must be booleans", recoverable=True)
+        for key, value in settings.items():
+            if key != "home" and (isinstance(value, bool) or not isinstance(value, float | int)):
+                raise EngineError("bad_params", f"'{key}' must be a number", recoverable=True)
+        if not 0.0 < settings["base_speed"] <= self.cfg["base_max_speed"]:
+            raise EngineError(
+                "bad_params", f"'base_speed' must be in (0, {self.cfg['base_max_speed']}] m/s", recoverable=True
+            )
+        for key in ("base_max_m", "look_back_max_m"):
+            if not math.isfinite(settings[key]) or settings[key] < 0:
+                raise EngineError("bad_params", f"'{key}' must be finite and nonnegative", recoverable=True)
+        if not math.isfinite(settings["force_stop_n"]) or settings["force_stop_n"] <= 0:
+            raise EngineError("bad_params", "'force_stop_n' must be finite and positive", recoverable=True)
+        if not 0.0 < settings["hold_force_n"] <= settings["force_stop_n"]:
+            raise EngineError("bad_params", "'hold_force_n' must be in (0, force_stop_n]", recoverable=True)
+        if not 0.0 < settings["arm_speed"] <= 1.0:
+            raise EngineError("bad_params", "'arm_speed' must be in (0, 1]", recoverable=True)
+        if self.mock:
+            ctx.progress("close_base", 100.0, "mock: nothing detected or moved")
+            return {"executed": False, "mock": True}
+        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
+        ctx.progress("close_base", 0.0, note or ("executing" if execute else "dry run"))
+        ctx.checkpoint()
+        if self._fk is None:
+            self._fk = Chain(self.arm.robot_description())
+        camera = WristCamera(
+            self,
+            self.cfg["scene_color_topic"],
+            self.cfg["scene_camera_info_topic"],
+            self.cfg["scene_depth_topic"],
+            rammp_arm.FRAME,
+            "",
+            checkpoint=ctx.checkpoint,
+        )
+        dc.set_output(self.get_logger().info)
+        try:
+            report = base_close.run(self, ctx, self._fk, camera, execute, **settings)
+        except dc.Refused as e:
+            raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
+        except BaseError as e:
+            raise EngineError(
+                "base_stopped",
+                f"{e} -- the base is stopped and the arm holds where it is; check where the wheelchair is before any "
+                "new goal",
+                recoverable=True,
+            ) from e
+        finally:
+            dc.set_output(None)
+        return {**report, "note": note}
+
     def _execute(self, action_id, params, ctx):
         if action_id != "open" or not self.cfg.get("open_timing_enabled", False):
             return self._execute_action(action_id, params, ctx)
@@ -1391,7 +1456,7 @@ class Capability(CapabilityEngine):
             ) from e
         finally:
             contact.close()  # the default contact profile back, also after a refusal, a failure or a cancel
-            world.restore()  # the robot's own planner world back, also after a refusal or a cancel
+            world.clear()  # clear the action's boxes, also after a refusal or cancel
             dc.set_output(None)
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
@@ -1433,15 +1498,9 @@ class Capability(CapabilityEngine):
             )
 
     def _planner_world(self):
-        """This action's PlannerWorld: the scenes it pushes list planner_base_layers, and on the level mount the chair
-        stand-in (it has no chair layers in its planner; flatbot's layers, its scene camera included, are the
-        planner's own)."""
+        """Include the chair stand-in on the level mount."""
         return PlannerWorld(
             self.arm,
-            self.cfg["planner_world_dir"],
-            self.cfg["planner_world_dir_in_planner"] or None,
-            [x for x in self.cfg["planner_base_layers"] if x],
-            self.cfg["planner_restore_world"],
             extra=[chair_stand_in(self.cfg["chair_keep_out_behind_m"])] if self.cfg["mount_tilt_deg"] == 0 else [],
             sweep_config=self.cfg["planner_sweep_config"] if self.cfg["mount_tilt_deg"] == 30 else None,
         )
@@ -1464,7 +1523,7 @@ class Capability(CapabilityEngine):
             return {"executed": False, "note": f"{note}. {done}" if note else done}
         world = self._planner_world()
         try:
-            if not self.mock:  # the mock planner has no world, and the node may not write planner_world_dir
+            if not self.mock:
                 world.push([], "go_to_start: the robot's world, no fridge (not detected yet)")
             if self.cfg.get("go_to_start_stepped") and not self.mock:
                 return self._go_to_start_stepped(ctx, execute, target, note, step)
@@ -1501,7 +1560,7 @@ class Capability(CapabilityEngine):
         except dc.Refused as e:  # the planner refused the world
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         finally:
-            world.restore()  # the robot's own planner world back (only if this action pushed one)
+            world.clear()  # clear the action's added boxes
         ctx.progress(action_id, 1.0, "at the fridge start pose")
         return {"executed": True, "note": note}
 

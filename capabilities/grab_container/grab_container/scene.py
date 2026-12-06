@@ -1,9 +1,12 @@
 """Find the container in the scene camera, and the wrist view to detect its ring from.
 
-The scene segmenter (rammp-perception's RF-DETR, /perception/object_detections) masks the whole
-container; with the scene camera's aligned depth that gives a coarse 3D position. The ring itself is
-too thin for the scene camera, so the arm then moves the wrist camera to a view above the container,
-on the approach side, and the students' detector picks the grasp point from there.
+The container's coarse 3D position is the orchestrator's, when it sends one (selected_container: its
+world state's record of the selected container, perception's tracked box). Without one, the scene
+segmenter (rammp-perception's RF-DETR, /perception/object_detections_raw) masks the whole
+container (odom3d's tracked /perception/object_detections has no masks: mask_id 0); with the scene
+camera's aligned depth that gives a coarse 3D position. The ring itself is too thin for the scene
+camera, so the arm then moves the wrist camera to a view above the container, on the approach side,
+and the students' detector picks the grasp point from there.
 """
 
 import threading
@@ -18,6 +21,7 @@ from .grasp import DEPTH_MAX, DEPTH_MIN, MIN_PTS, Abort
 CONTAINER_CLASS = "food container"
 MIN_SCORE = 0.5
 FRESH_S = 1.0  # detections older than this are stale
+SELECTED_FRESH_S = 3.0  # the orchestrator's detection of the selected container: last seen within this
 # The wrist camera's view of the container: this far back along the approach (toward the arm) and
 # this far above it, looking at it.
 VIEW_BACK_M = 0.15
@@ -25,7 +29,7 @@ VIEW_UP_M = 0.25
 
 
 class SceneDetections:
-    """The latest /perception/object_detections, only while the action runs."""
+    """The latest /perception/object_detections_raw, only while the action runs."""
 
     def __init__(self, node, topic):
         from rammp_perception_interfaces.msg import ObjectDetections
@@ -52,7 +56,7 @@ def locate_container(detections, camera, timeout=3.0):
     """The best-scoring container's mask points (median), in the arm's base frame, and its score."""
     m = detections.wait(timeout)
     if m is None:
-        raise Abort("no /perception/object_detections -- is the scene segmenter up?")
+        raise Abort("no /perception/object_detections_raw -- is the scene segmenter up?")
     objs = [o for o in m.objects if o.perception_class == CONTAINER_CLASS and o.mask_id and o.score >= MIN_SCORE]
     if not objs:
         seen = sorted({o.perception_class for o in m.objects})
@@ -72,6 +76,19 @@ def locate_container(detections, camera, timeout=3.0):
     u, v, zz = xs[ok], ys[ok], z[ok]
     pts = np.stack([(u - cx) * zz / fx, (v - cy) * zz / fy, zz], axis=1)
     return camera.to_base(np.median(pts, axis=0)), obj
+
+
+def selected_container(record, camera):
+    """The orchestrator's own detection of the selected container, in the arm's base frame, or None.
+    `record`: its world state's record of the object at the activate before this goal (perception's
+    tracked 3D box: `last_pose`, the box's centre in `pose_frame_id`, the scene camera's frame;
+    `last_seen`, when it was last visible, epoch s). None with no pose in it (a goal with no
+    selection, no tracker), or one last seen more than SELECTED_FRESH_S ago (something in front of
+    the container, the arm for one)."""
+    pose, frame = record.get("last_pose"), record.get("pose_frame_id")
+    if not pose or not frame or time.time() - (record.get("last_seen") or 0.0) > SELECTED_FRESH_S:
+        return None
+    return camera.to_base([pose["x"], pose["y"], pose["z"]], frame)
 
 
 def view_pose(c, R_grasp, tool_T_cam):

@@ -349,6 +349,10 @@ class CapabilityEngine(Node):
         self._register_sent = 0.0  # time.monotonic() the pending RegisterEngine call was sent
         self._register_confirmed = 0.0  # time.monotonic() of the last accepted registration
         self.instance_id = ""
+        # The orchestrator's world state as it was at the last activate (Activate's snapshot):
+        # `["objects"][self.instance_id]` is its record of the selected object, perception's
+        # `last_pose` in `pose_frame_id` and `last_seen` among it. {} with no selection.
+        self.world_state_snapshot = {}
         # Per-execution control token: the orchestrator embeds one shared
         # session token directly in this engine's execute_action goal (and
         # separately pushes the same token to the arm driver's own
@@ -868,10 +872,12 @@ class CapabilityEngine(Node):
 
     def _on_activate(self, request, response):
         self.instance_id = request.instance_id
+        self.world_state_snapshot = {}
         with self._lifecycle:
             self._goal_due = True
         try:
             world = json.loads(request.world_state_snapshot_json or "{}")
+            self.world_state_snapshot = world
             response.availability = self.availability(request.instance_id, world)
         except Exception as error:  # bad input or a bug in availability() must not kill the node
             self.get_logger().error(f"activate {request.instance_id!r} raised: {error!r}")
@@ -879,6 +885,7 @@ class CapabilityEngine(Node):
 
     def _on_hibernate(self, request, response):
         self.instance_id = ""
+        self.world_state_snapshot = {}
         with self._lifecycle:  # no goal of the selection is coming: drop a cancel kept for one
             self._goal_due = False
             self._cancel_ahead = None

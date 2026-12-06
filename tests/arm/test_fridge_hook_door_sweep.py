@@ -50,7 +50,7 @@ def test_vertical_separation_and_hinge_margin(model):
 
 def test_refusal_reports_a_shift_that_clears_the_sweep(model, tmp_path):
     boxes = [box((0.6, 0.6, 0))]
-    world = PlannerWorld(None, tmp_path, extra=boxes)
+    world = PlannerWorld(None, extra=boxes)
     with pytest.raises(SweepBlocked) as exc:
         check_open(model, world, (90,), None)
     result = exc.value.payload
@@ -63,7 +63,7 @@ def test_refusal_reports_a_shift_that_clears_the_sweep(model, tmp_path):
 
 def test_final_push_angle_and_between_dock_travel(model, tmp_path):
     legs = box((0.04, 0.9, 0))
-    world = PlannerWorld(None, tmp_path, extra=[legs])
+    world = PlannerWorld(None, extra=[legs])
     after = push_open.PushOpen(base_moves=False)
     with pytest.raises(SweepBlocked, match="person/legs"):
         check_open(model, world, push_open.pull_angles(60), after)
@@ -103,7 +103,7 @@ def test_deployment_layers_match_planner_config(tmp_path):
 
 
 def test_resumed_push_refuses_before_planning_at_blocked_dock(model, tmp_path, monkeypatch):
-    world = PlannerWorld(None, tmp_path, extra=[box((0.55, 0.75, 0))])
+    world = PlannerWorld(None, extra=[box((0.55, 0.75, 0))])
     ai = SimpleNamespace(get_state=lambda: {"gripper_pos": 0})
     door = dict(model.door, door_open_deg=40, push_after_chair_move=0.05)
     monkeypatch.setattr(push_open, "load_door", lambda: door)
@@ -115,7 +115,7 @@ def test_resumed_push_refuses_before_planning_at_blocked_dock(model, tmp_path, m
 def test_push_floor_block_keeps_reposition_hint(model, tmp_path):
     angle = np.deg2rad(constants.PUSH_OPEN_MIN_FINAL_DEG)
     legs = box((0.9 * np.cos(angle), 0.9 * np.sin(angle), 0))
-    world = PlannerWorld(None, tmp_path, extra=[legs])
+    world = PlannerWorld(None, extra=[legs])
     with pytest.raises(SweepBlocked, match="person/legs") as exc:
         check_open(model, world, push_open.pull_angles(60), push_open.PushOpen(base_moves=False))
     shift = np.r_[exc.value.payload["fridge_shift_m"], 0]
@@ -125,7 +125,7 @@ def test_push_floor_block_keeps_reposition_hint(model, tmp_path):
 
 
 def test_resumed_push_uses_and_records_the_checked_endpoint(model, tmp_path, monkeypatch):
-    world = PlannerWorld(None, tmp_path, extra=[box((-0.11, 0.9, 0))])
+    world = PlannerWorld(None, extra=[box((-0.11, 0.9, 0))])
     ai = SimpleNamespace(
         get_state=lambda: {
             "gripper_pos": 0,
@@ -175,7 +175,7 @@ def test_support_cabinet_blocks_the_dock_and_its_translation(model, tmp_path):
     assert sweep.obstacle() == "person/legs"
     assert sweep.clear_push_end(90) is None
     with pytest.raises(SweepBlocked):
-        check_open(model, PlannerWorld(None, tmp_path, extra=[feet]), (60,), push_open.PushOpen())
+        check_open(model, PlannerWorld(None, extra=[feet]), (60,), push_open.PushOpen())
 
     near = box((1.20, -0.25, -0.42))
     assert DoorSweep(model, [near], 0, 0).obstacle() is None
@@ -244,7 +244,7 @@ def test_bay_world_inflation_is_independent_of_slab_sweep(model, tmp_path):
     assert panel in model.full(45)
     assert panel in model.cabinet()
     assert FridgeModel({**model.door, "hinge": [0.01, 0.025, 0]}).bay() == [panel]
-    world = PlannerWorld(None, tmp_path)
+    world = PlannerWorld(None)
     assert check_open(model, world, (90,), None) == (90,)
     model.door["cabinet_bay"][0]["position"] = (0.10, -0.045, 0)
     with pytest.raises(SweepBlocked, match="fixed cabinet obstacle bay/free_strip") as error:

@@ -8,10 +8,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from fridge_hook import open_door, push_open, world_budget
+from fridge_hook import open_door, push_open
 from fridge_hook._door.common import Refused
 from fridge_hook_fake import fridge  # noqa: F401 -- parametrized arm and planner fixture
-from scipy.spatial.transform import Rotation
 
 FIXTURES = Path(os.getenv("FRIDGE_HOOK_REPLAY_ROOT", "")) / "tests/arm/fixtures"
 
@@ -25,41 +24,6 @@ def _replay(name):
 
 def box(name, x, y=0.0):
     return dict(name=name, position=[x, y, 0], dims=[0.1, 0.1, 0.1], rpy_deg=[0, 0, 0])
-
-
-def test_budget_keeps_near_and_fixed_boxes_and_logs_far_drop(capsys):
-    fixed, near, far = box("handle", 0.7), box("room_near", 0.9), box("room_far", 2)
-    assert world_budget.fit_boxes(
-        [fixed], [near, far], budget=60, reserved=58, padding=0.02, label="insert"
-    ) == [near, fixed]
-    assert "dropped room_far" in capsys.readouterr().out
-
-
-def test_budget_merge_contains_original_rotated_boxes():
-    a, b = box("a", 0.8), box("b", 0.8)
-    yaw = Rotation.from_euler("z", 31, degrees=True)
-    b["position"] = (np.array(a["position"]) + yaw.apply([0.1, 0, 0])).tolist()
-    a["rpy_deg"] = b["rpy_deg"] = [0, 0, 31]
-    (merged,) = world_budget.fit_boxes(
-        [], [a, b], budget=1, reserved=0, padding=0.02, label="route"
-    )
-    for original in (a, b):
-        center = yaw.inv().apply(np.subtract(original["position"], merged["position"]))
-        assert np.all(
-            abs(center) + np.asarray(original["dims"]) / 2 <= np.asarray(merged["dims"]) / 2
-        )
-
-
-def test_budget_refuses_unmergeable_near_boxes():
-    with pytest.raises(Refused, match=r"61 boxes still needed with collision_cache_obb=60"):
-        world_budget.fit_boxes(
-            [],
-            [box("a", 0.7), box("b", 0.7, 0.3)],
-            budget=60,
-            reserved=59,
-            padding=0.02,
-            label="route",
-        )
 
 
 def test_empty_close_gets_one_new_view_then_refuses(fridge):
@@ -103,15 +67,6 @@ def test_calibrated_tracking_miss_can_replan_the_push():
     assert open_door.can_replan_swing(plan, data["estimated_deg"], data["end_error_m"])
     assert not open_door.can_replan_swing(plan, data["estimated_deg"], 0.06)
     assert not open_door.can_replan_swing(plan, 35, data["end_error_m"])
-
-
-def test_kitchen_031_fits_the_deployed_cache():
-    data = _replay("fridge_ws11_s_kitchen_031.json")
-    before = data["reserved"] + len(data["required"]) + len(data["surroundings"])
-    assert before == 61
-    fitted = world_budget.fit_boxes(**data)
-    assert len(fitted) + data["reserved"] == 60
-    assert fitted[-len(data["required"]) :] == data["required"]
 
 
 def test_world_collision_at_release_plans_a_checked_clearance(monkeypatch):

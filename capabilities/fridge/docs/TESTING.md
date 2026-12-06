@@ -35,12 +35,10 @@ sheppy up flatbot --manifest december_2026/sheppy-manifest.yaml && sheppy status
 # On eno1, the sensor network the MIB (the base) is on; the default config picks enp3s0 and never sees the base.
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 \
   -e 'CYCLONEDDS_URI=<CycloneDDS><Domain id="any"><General><Interfaces><NetworkInterface name="eno1"/></Interfaces></General><Discovery><ParticipantIndex>none</ParticipantIndex></Discovery></Domain></CycloneDDS>' \
-  -v /tmp/fridge_data:/fridge_data -v curobo_kernel_cache:/planner_cache \
+  -v /tmp/fridge_data:/fridge_data \
   ghcr.io/rammp-org/rammp-kitchen-capability-engines/fridge:dev \
   ros2 run fridge fridge_node --ros-args -p use_orchestrator:=false -p allow_execute:=true \
-  -p mount_tilt_deg:=30 -p grasp:=side \
-  -p planner_world_dir:=/planner_cache/rammp_planner_worlds \
-  -p planner_world_dir_in_planner:=/root/.cache/rammp_planner_worlds
+  -p mount_tilt_deg:=30 -p grasp:=side
 
 # T3: the goal commands below (Open, Close), each a docker run
 
@@ -55,9 +53,8 @@ docker run --rm --network host --ipc host -e ROS_DOMAIN_ID=0 \
   `sheppy status` should show `sam3` running (`sheppy logs sam3` if not).
 - **The door's angle:** the handle model fit on the wrist camera (`door_normal: handle_model`); `-p door_normal:=square`
   assumes it square to the arm (place the wheelchair square). `-p detect_camera:=scene` uses the scene camera.
-- **The planner** reads the fridge world through the `curobo_kernel_cache` volume it already mounts at `/root/.cache`
-  (T2 mounts it too), so the manifest needs no extra volume. `config ... fridge_world.yaml not found` = T2 lacks it. If
-  every plan fails with `EXCEPTION`: `sheppy restart planner`.
+- **The planner** accepts fridge boxes through `/rammp_curobo/update_scene` beside its boot world. If every plan fails
+  with `EXCEPTION`: `sheppy restart planner`.
 - **Depth instead of SAM 3:** `-p handle_source:=depth -p door_normal:=plane`. Needs a matte door.
 - **Wrist stereo (for FoundationStereo later, never yet seen live):** the bag records it only if the wrist OAK
   publishes it. Add to its params in the robot profile (compressed: the raw pair doesn't fit its 100 Mbit/s link):

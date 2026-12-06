@@ -1,8 +1,11 @@
 """The grab_container capability: grab the food container (tupperware) by its brim.
 
 Action `grab`:
-  0. home: the driver's `home` preset (self.arm.go_to_preset, the robot's arm_presets.yaml), where
-     every run starts.
+  The container's coarse position is the orchestrator's own detection of the tapped container, in the
+  world state it activates the engine with (scene.selected_container), and the run starts at the view.
+  With none fresh (a direct goal with no selection, the container hidden), and on a UI retry, it
+  starts as it used to:
+  0. home: the driver's `home` preset (self.arm.go_to_preset, the robot's arm_presets.yaml).
   1. locate (scene.locate_container): the scene segmenter's food-container mask and the scene
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
@@ -13,6 +16,8 @@ Action `grab`:
               counter.
      streamed (default): one streamed move (grasp.stream) from the view into the grasp, through the
               pre-grasp corner rounded to `approach_radius_m`, and a streamed raise straight up.
+  4. return: once raised, back to the driver's `home` preset holding the container's tilt
+     (self.arm.go_to_preset, orientation_hold=HOLD_LEVEL). Not raised, or refused: it holds where it is.
 The detector loads in the background from the node's start. Every other move is a cuRobo move
 (self.arm.go_to_*); the goal's `impedance` runs those on the driver's joint impedance controller
 (`impedance_gains`) instead of stiff position control. Action `park`: the scan
@@ -38,7 +43,7 @@ from types import SimpleNamespace
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.arm import IMPEDANCE
+from capability_engine.arm import HOLD_LEVEL, IMPEDANCE
 from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
@@ -52,7 +57,7 @@ PARAMS = {
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",
     "camera_frame": "",
-    "detections_topic": "/perception/object_detections",
+    "detections_topic": "/perception/object_detections_raw",
     "scene_color_topic": "/scene_camera/color/image_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
@@ -60,7 +65,7 @@ PARAMS = {
     "grasp_depth_m": grasp.GRASP_DEPTH_M,
     # the grasp target's nudge off the detected brim edge (m, arm frame x, y, z): the wrist camera's
     # calibration error at the view (gen_1_5 2026-12-02: the edge read ~2 cm high, ~1 cm far)
-    "grasp_offset_m": [0.0, 0.0, 0.0],
+    "grasp_offset_m": [-0.008, 0.0, -0.021],
     # where round the brim to grasp (deg from the point nearest the arm's base, counter-clockwise from
     # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
     "grasp_around_deg": 30.0,
@@ -210,9 +215,9 @@ class Capability(CapabilityEngine):
             return self._ui_run(ctx)
         return self._direct(action_id, params, ctx)
 
-    def _direct(self, action_id, params, ctx, sensors=None):
+    def _direct(self, action_id, params, ctx, sensors=None, use_selection=True):
         """`grab` or `park`. `sensors()`: the (wrist, scene camera, detections) to use; None makes them for this run
-        (_sensors).
+        (_sensors). `use_selection` false: the grab finds the container itself, from home (_grab).
 
         mock (self.mock: true): `park`/`_grab`/`grasp.grab` run exactly as a real call would -- the same checks,
         in the same order, reporting the same ctx.progress steps -- there is no separate mock copy of this logic
@@ -256,7 +261,9 @@ class Capability(CapabilityEngine):
                 wrist, scene_cam, detections = None, None, None
             else:
                 wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
-            result = self._grab(wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome)
+            result = self._grab(
+                wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome, use_selection
+            )
             extra = {"mock": True} if self.mock else {}
             return {**result, **extra, "note": note}
         except grasp.Abort as e:
@@ -343,13 +350,17 @@ class Capability(CapabilityEngine):
             waiting("Done")  # called just before the Stopped notice
             return ui_text.hand(run_ctx.step)
 
+        tries = 0
         while True:
             ctx.checkpoint()
             run_ctx = _PhaseCtx(ctx, ui)
+            tries += 1  # a retry finds the container again, from home: the selection's point is the failed try's
             try:
                 result = ui.motion(
                     ui_text.MOVING,
-                    lambda run_ctx=run_ctx: self._direct("grab", dict(UI_GRAB_PARAMS), run_ctx, sensors),
+                    lambda run_ctx=run_ctx, first=tries == 1: self._direct(
+                        "grab", dict(UI_GRAB_PARAMS), run_ctx, sensors, first
+                    ),
                     stopped_note=lambda run_ctx=run_ctx: stopped_note(run_ctx),
                 )
             except EngineError as error:
@@ -377,12 +388,31 @@ class Capability(CapabilityEngine):
             waiting("Done")
             if result.get("mock"):
                 ui.done(ui_text.DONE, mock=True)
+            elif not result.get("raised", True):
+                ui.done(ui_text.DONE_NOT_RAISED)
             else:
-                ui.done(ui_text.DONE if result.get("raised", True) else ui_text.DONE_NOT_RAISED)
+                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
             return result
 
-    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome=None):
-        """mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
+    def _grab(
+        self,
+        wrist,
+        scene_cam,
+        detections,
+        execute,
+        log,
+        ctx,
+        motion,
+        route,
+        radius,
+        mock_outcome=None,
+        use_selection=True,
+    ):
+        """The container's coarse position: the orchestrator's detection of the selected container
+        (scene.selected_container, the activate's world state) when `use_selection` and it has one fresh, and
+        the run goes straight to the view; otherwise home first, and the scene camera finds it.
+
+        mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
         mock_outcome immediately beside its real check, raising grasp.Abort just as the real one would -- a
         change to this order, or to what a step checks, is automatically the mock's too. self.arm's calls are
         unconditional either way (ArmInterface is itself mock-aware). pace(): mock_phase_s's wait, a no-op
@@ -402,27 +432,36 @@ class Capability(CapabilityEngine):
         why = self.arm.not_ready()
         if why is not None:
             raise grasp.Abort(why)
-        if execute:
-            ctx.progress("home", 0.0)
-            if mock_outcome is not None and mock_outcome.step == "home":
-                raise grasp.Abort(mock_outcome.message)
-            if not self.arm.go_to_preset("home", **motion):
-                raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
-            pace()
-        else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
-            log("home             the driver's `home` preset: not previewed; the view is planned from here")
-        ctx.progress("locate", 2.0)
-        if mock_outcome is not None and mock_outcome.step == "locate":
-            raise grasp.Abort(mock_outcome.message)
-        if self.mock:  # no real scene camera/perception: a canned stand-in (see MOCK_CONTAINER_POINT_M's comment)
-            c, obj, t_T_c = MOCK_CONTAINER_POINT_M, MOCK_CONTAINER_OBJ, MOCK_TOOL_T_CAM
-        else:
-            c, obj = scene.locate_container(detections, scene_cam)
+        c = None
+        if use_selection and not self.mock:
+            record = (self.world_state_snapshot.get("objects") or {}).get(self.instance_id) or {}
+            c = scene.selected_container(record, scene_cam)
+        if c is not None:
+            name, by = self.instance_id, "the orchestrator's detection"
             t_T_c = scene.tool_T_cam(self.arm, wrist)
+        else:
+            if execute:
+                ctx.progress("home", 0.0)
+                if mock_outcome is not None and mock_outcome.step == "home":
+                    raise grasp.Abort(mock_outcome.message)
+                if not self.arm.go_to_preset("home", **motion):
+                    raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+                pace()
+            else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
+                log("home             the driver's `home` preset: not previewed; the view is planned from here")
+            ctx.progress("locate", 2.0)
+            if mock_outcome is not None and mock_outcome.step == "locate":
+                raise grasp.Abort(mock_outcome.message)
+            if self.mock:  # no real scene camera/perception: a canned stand-in (see MOCK_CONTAINER_POINT_M's comment)
+                c, obj, t_T_c = MOCK_CONTAINER_POINT_M, MOCK_CONTAINER_OBJ, MOCK_TOOL_T_CAM
+            else:
+                c, obj = scene.locate_container(detections, scene_cam)
+                t_T_c = scene.tool_T_cam(self.arm, wrist)
+            name, by = obj.instance_id, f"the scene camera, {obj.score:.2f}"
         yaw = grasp.approach_yaw(c)
         pos, quat = scene.view_pose(c, grasp.grasp_orientation(yaw), t_T_c)
-        log(f"{obj.instance_id} ({obj.score:.2f}) at {np.round(c, 3)}; yaw {yaw:.0f} deg; view {np.round(pos, 3)}")
-        located = {"container": obj.instance_id, "container_point": c.tolist(), "view_pose": pos.tolist()}
+        log(f"{name} ({by}) at {np.round(c, 3)}; yaw {yaw:.0f} deg; view {np.round(pos, 3)}")
+        located = {"container": name, "container_point": c.tolist(), "view_pose": pos.tolist()}
         pace()
         if not execute:
             start = self.arm.raw_joints()
@@ -467,6 +506,15 @@ class Capability(CapabilityEngine):
             held=held,
             **motion,
         )
+        if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
+            pace()
+            ctx.progress("return", 95.0)
+            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+            log(
+                "home, holding"
+                if grabbed["returned"]
+                else f"return skipped ({self.arm.last_error}) -- holding in place"
+            )
         return {**located, **grabbed}
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):
