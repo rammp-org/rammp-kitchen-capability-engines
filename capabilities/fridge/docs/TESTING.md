@@ -88,11 +88,11 @@ ros2 run rammp_orchestrator interactive_perception_node    # U3, then type: add 
 T1 as in Set up; T2 as in Set up but `-p use_orchestrator:=true`. The buttons move the arm (`allow_execute:=true`);
 first try them with `-p mock:=true`: nothing moves and each ends "Mock: ... No arm motion."
 
-In Unreal select **fridge_1**: it offers five buttons. Each shows what it is doing, with **Stop**, then a panel with
-**Done** (it waits at most 30 s; a question at most 600 s). **Stop** stops the arm (and base) where it is and shows
-"Stopped. ..."; after Stop during an open, if the hand is on the handle, send `release_only` before anything else.
+In Unreal select **fridge_1**: it offers four buttons (open/close, each with a drive-base variant). Each shows what
+it is doing, with **Stop**, then a panel with **Done** (it waits at most 30 s; a question at most 600 s). **Stop**
+stops the arm (and base) where it is and shows "Stopped. ..."; after Stop during an open, if the hand is on the
+handle, send `release_only` before anything else.
 
-- **Go to Fridge** → "The arm is in front of the fridge."
 - **Open Fridge Door** → "Fridge door opened." If the push needs it, first: "Move your wheelchair straight back ...
   about N cm ..." Move it, press **Continue** (or **Stop**).
 - **Close Fridge Door** (grip the container first, as in Close step 1) → "Fridge door closed." It may first ask for a
@@ -174,8 +174,8 @@ ignored here. T2 must run on `eno1` too (see Set up), or `drive_base` refuses wi
 
 ### Open
 
-First send the arm to the fridge start pose (`go_to_start`, as in [Without drive base](#without-drive-base), step 1),
-then:
+`open` runs the start pose (`go_to_start`, as in [Without drive base](#without-drive-base), step 1) internally as
+its own first step -- no separate goal needed -- then:
 
 ```bash
 docker run --rm --network host --ipc host -e ROS_DOMAIN_ID=0 \
@@ -211,18 +211,10 @@ Do this before relying on it.
 
 ### Open
 
-1. **The start pose:** in T3, plan it first (`"execute": false`), then send it with `"execute": true`:
-
-   ```bash
-   docker run --rm --network host --ipc host -e ROS_DOMAIN_ID=0 \
-     -e CYCLONEDDS_URI='file:///etc/cyclonedds/config.xml,<Discovery><ParticipantIndex>none</ParticipantIndex></Discovery>' \
-     ghcr.io/rammp-org/rammp-kitchen-capability-engines/fridge:dev \
-     ros2 action send_goal --feedback /fridge/execute_action \
-     rammp_orchestrator_interfaces/action/ExecuteAction \
-     '{engine_id: fridge, action_id: go_to_start, params_json: "{\"execute\": true, \"speed\": 0.2}"}'
-   ```
-
-   cuRobo plans round the wheelchair's layers, not the fridge (not detected yet): keep the way clear of it.
+1. **The start pose:** `open` runs this internally as its own first step (no longer a separate goal) -- the arm
+   plans and moves to `start_joints_deg` before the handle is ever touched. cuRobo plans round the wheelchair's
+   layers, not the fridge (not detected yet): keep the way clear of it. A dry run (`"execute": false`) plans this
+   leg too, so you can check it would go before sending an executed `open`.
 
 1. **Point the camera square-on at the closed door**, ~50–60 cm from it, the handle in view, by placing the
    wheelchair (side grasp: aim for `handle (mean)` x 0.70–0.85, y −0.40 to −0.20, the middle of where the side
