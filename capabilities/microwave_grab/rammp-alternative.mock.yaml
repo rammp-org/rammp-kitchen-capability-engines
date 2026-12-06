@@ -25,6 +25,9 @@ params:
   record_bag: true
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
+  # the run bag stops taking camera sets and SAM3 overlays at this size (MB; ~2.6 MB/s with both cameras at 1 Hz);
+  # state, TF and logs still go in
+  bag_max_mb: 500.0
   mock: true
   take_approach_world: /config/robot/curobo/world.yaml
   take_approach_speed_scale: 0.3
@@ -57,3 +60,13 @@ subscribes:
   - /rosout
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
+  # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
+  # driver's motion goals, this engine's status
+  - /scene_camera/color/image_raw
+  - /setpoint/gripper
+  - /control_status
+  - /stream_status
+  - /execute_joint_trajectory/_action/status
+  - /go_to_joint_config/_action/status
+  - /go_to_joint_configs/_action/status
+  - /microwave_grab/status
