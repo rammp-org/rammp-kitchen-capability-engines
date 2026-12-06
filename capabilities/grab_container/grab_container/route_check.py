@@ -16,9 +16,6 @@ from . import grasp, scene, stream
 # checked approach IK. The accepted joint trajectory carries the resulting swivel.
 ELBOW_UP = np.array([0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57])
 APPROACH_POSTURE_PULL = 0.45
-# The scene mask estimates the brim before the wrist view. Use a smaller
-# posture pull in that preview to keep the ranking from overreacting to it.
-PREVIEW_POSTURE_PULL = 0.16
 
 POSITION_STEP_M = 0.0025
 ANGLE_STEP_RAD = 0.025
@@ -222,6 +219,8 @@ def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, 
             if np.max(np.abs((view.q[-1] - reverse.q[-1] + np.pi) % (2 * np.pi) - np.pi)) > 0.01:
                 raise Rejected("view joint plan switched IK branches")
             pre, target, lifted, _ = grasp.grasp_targets(edge_estimate(point, yaw), yaw)
+            # Rank from the scene-based estimate. Apply the elbow-up preference after
+            # wrist detection gives the actual approach height.
             checked = check_stream(
                 arm,
                 model,
@@ -234,7 +233,7 @@ def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, 
                 rotation,
                 radius,
                 checkpoint,
-                posture_pull=PREVIEW_POSTURE_PULL,
+                posture_pull=0.0,
             )
         except Rejected as failure:
             reasons.append(f"{around:+g}° {failure}")

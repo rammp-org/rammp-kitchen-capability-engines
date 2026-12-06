@@ -55,6 +55,7 @@ def test_select_first_passing_preferred_wrist(monkeypatch, description, preferre
     )
     assert candidate.around == (-45 if preferred_wrist >= 20 else -60)
     assert check.call_count == (1 if preferred_wrist >= 20 else 2)
+    assert all(call.kwargs["posture_pull"] == 0.0 for call in check.call_args_list)
 
 
 def test_no_candidate_keeps_arm_at_home(monkeypatch, description):

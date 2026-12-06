@@ -18,8 +18,8 @@ lifts it a little and brings it back to the `home` preset, holding it. `grab`:
    the scene-point grasp pose and the view plan, sampled joint continuations for the
    approach and raise, and a level-hold plan back to the home tool position. The
    configured heading is tried first, then angles on the arm's side of the chair and
-   farther around the rim. The approach IK favors the Gen3 elbow-up rest posture
-   to keep the forearm above the work surface. A route with at least 20° from joint 6 to zero through the
+   farther around the rim. After wrist detection, the approach IK favors the Gen3 elbow-up rest
+   posture to keep the forearm above the work surface. A route with at least 20° from joint 6 to zero through the
    streamed moves is preferred. If no route passes, the arm holds at home.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
