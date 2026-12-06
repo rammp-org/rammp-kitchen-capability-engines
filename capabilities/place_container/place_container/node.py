@@ -1024,7 +1024,9 @@ class Capability(CapabilityEngine):
             self._carry_separately(model, moves, ctx, log)
         return self._lower_and_let_go(model, spot, table_z, q_now, descent, info, ctx, log)
 
-    def _lower_and_let_go(self, model, spot, table_z, q_now, descent, info, ctx, log, up_tool=None):
+    def _lower_and_let_go(
+        self, model, spot, table_z, q_now, descent, info, ctx, log, up_tool=None, *, check_back_out_before_open=False
+    ):
         """After the carrying motion (and the approach): the container's level checked above the spot,
         the line down (again from where the arm IS when it ended elsewhere), then lower.py's impedance
         lowering, letting go and backing out (or the blended return)."""
@@ -1065,14 +1067,29 @@ class Capability(CapabilityEngine):
         try:
             ctx.progress("lower", 0.0)
             hold_q = lower.lower(self.arm, model, descent, cfg, rec, log)
+            back = None
+            if check_back_out_before_open:
+                # The support force disappears when the jaws open. In impedance this can shift the
+                # hand into a posture with no way back. Hold the measured contact pose in position
+                # control and check the actual back-out before opening.
+                result = lower.exit_impedance(self.arm, log)
+                if result.error_code != SUCCESSFUL:
+                    raise plan.Refused(f"STOPPED at contact, nothing let go: {result.error_string}")
+                q = np.asarray(self.arm.raw_joints(), dtype=float)
+                try:
+                    back, _ = self._plan_back_out(model, q, table_z)
+                except plan.Refused as e:
+                    raise plan.Refused(f"STOPPED at contact, nothing let go: {e}") from e
             ctx.progress("open", 0.0)
             lower.let_go(self.arm, rec, log)
             drop = self.cfg["release_drop"]
             if up_tool is not None:  # the level place: no sink, no pause, the scripted back-out
                 ctx.progress("retreat", 0.0)
-                lower.exit_impedance(self.arm, log)
+                if back is None:
+                    lower.exit_impedance(self.arm, log)
                 q = np.asarray(self.arm.raw_joints(), dtype=float)
-                back, _ = self._plan_back_out(model, q, table_z)
+                if back is None or np.max(np.abs(plan.wrap_deg(q - back[1][0]))) > REPLAN_DEG:
+                    back, _ = self._plan_back_out(model, q, table_z)
                 log(
                     f"-> back-out: {self.cfg['back_out_back_m'] * 100:.0f} cm back, then "
                     f"{self.cfg['back_out_up_m'] * 100:.0f} cm up (position control, {back[0][-1]:.1f} s)"
@@ -1504,7 +1521,9 @@ class Capability(CapabilityEngine):
                 + plan.explain_failure(f"carry ended {res.error_code} {res.error_string}", ["carry"], {"carry": top})
             )
         info = {"floor_z": p.floor_z}
-        return self._lower_and_let_go(model, spot, p.table_tool, q_now, p.descent, info, ctx, log, up_tool=up)
+        return self._lower_and_let_go(
+            model, spot, p.table_tool, q_now, p.descent, info, ctx, log, up_tool=up, check_back_out_before_open=True
+        )
 
     def _plan_curobo_carry(self, model, q0, up, spot, table_z, heading):
         """cuRobo's carry with the hand pointing `heading` over the spot (the table in its world), and what cuRobo
