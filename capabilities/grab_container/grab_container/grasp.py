@@ -327,8 +327,11 @@ def grab(
         "ring": ring,
     }
     if route == "streamed":
+        checked_approach = None
         if check_route is not None:
-            result["checked_stream_min_abs_j6_deg"] = check_route(pre, p_grasp, p_raise, R)
+            checked = check_route(pre, p_grasp, p_raise, R)
+            result["checked_stream_min_abs_j6_deg"] = checked.wrist_deg
+            checked_approach = checked.approach
         return _grab_streamed(
             arm,
             execute,
@@ -345,6 +348,7 @@ def grab(
             mock_outcome,
             pace,
             held,
+            checked_approach,
         )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
@@ -398,7 +402,22 @@ def approach_path(view, pre, target, radius):
 
 
 def _grab_streamed(
-    arm, execute, log, progress, result, view, pre, p_grasp, p_raise, quat, radius, mock, mock_outcome, pace, held
+    arm,
+    execute,
+    log,
+    progress,
+    result,
+    view,
+    pre,
+    p_grasp,
+    p_raise,
+    quat,
+    radius,
+    mock,
+    mock_outcome,
+    pace,
+    held,
+    checked_approach,
 ):
     """grab's streamed route from the view: one move view -> (pre-grasp, rounded) -> grasp, close, and a
     straight raise, both on the driver's ee_twist stream (stream.stream_move). mock, mock_outcome, pace,
@@ -425,7 +444,14 @@ def _grab_streamed(
             {"mock": True}
             if mock
             else stream.stream_move(
-                arm, approach, quat, k * STREAM_APPROACH_SPEED_MPS, "approach", log, k * stream.ROT_SPEED_RADPS
+                arm,
+                approach,
+                quat,
+                k * STREAM_APPROACH_SPEED_MPS,
+                "approach",
+                log,
+                k * stream.ROT_SPEED_RADPS,
+                **({"checked": checked_approach} if checked_approach is not None else {}),
             )
         )
     except stream.Abort as e:

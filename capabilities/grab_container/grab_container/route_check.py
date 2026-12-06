@@ -28,6 +28,12 @@ class Candidate:
     wrist_deg: float
 
 
+@dataclass
+class CheckedStream:
+    approach: Plan
+    wrist_deg: float
+
+
 class Rejected(ValueError):
     """One candidate failed a planning or continuation check."""
 
@@ -147,21 +153,21 @@ def check_stream(arm, model, start, home_position, view_position, pre, target, l
         raise Rejected("stream path exceeds the length limit")
     q_approach = model.follow(start, path, rotation, checkpoint)
     q_raise = model.follow(q_approach.q[-1], lift, rotation, checkpoint)
-    for label, leg in (("approach", q_approach), ("raise", q_raise)):
-        _require(model, label, arm.blend([leg], []))
+    approach = _require(model, "approach", arm.blend([q_approach], []))
+    _require(model, "raise", arm.blend([q_raise], []))
     level_return(arm, model, home_position, rotation.as_quat(), q_raise.q[-1])
-    return float(np.degrees(min(abs(q_approach.q[:, 5]).min(), abs(q_raise.q[:, 5]).min())))
+    wrist = float(np.degrees(min(abs(approach.q[:, 5]).min(), abs(q_raise.q[:, 5]).min())))
+    return CheckedStream(approach, wrist)
 
 
 def level_return(arm, model, home_position, quaternion, start):
     return _require(model, "level return", arm.plan_to_pose(home_position, quaternion, start, HOLD_LEVEL))
 
 
-def edge_estimate(point, yaw, offset):
-    center = np.asarray(point) + offset
+def edge_estimate(point, yaw):
     axis = grasp.grasp_orientation(yaw)[:2, 2].copy()
     axis /= np.linalg.norm(axis)
-    return center - grasp.RING_RADIUS_M * np.r_[axis, 0.0]
+    return np.asarray(point) - grasp.RING_RADIUS_M * np.r_[axis, 0.0]
 
 
 def candidate_angles(preferred):
@@ -169,7 +175,7 @@ def candidate_angles(preferred):
     return [preferred, *(angle for angle in (*side, *range(0, 91, 15)) if angle != preferred)]
 
 
-def select(arm, model, point, tool_camera, home, preferred, offset, radius, checkpoint, log):
+def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, log):
     """Prefer the first valid route with wrist clearance, keeping a valid fallback."""
     home_position = model.fk(home)[0]
     fallback = None
@@ -188,14 +194,15 @@ def select(arm, model, point, tool_camera, home, preferred, offset, radius, chec
             view = _require(model, "home to view", arm.plan_to_joints(reverse.q[-1], home))
             if np.max(np.abs((view.q[-1] - reverse.q[-1] + np.pi) % (2 * np.pi) - np.pi)) > 0.01:
                 raise Rejected("view joint plan switched IK branches")
-            pre, target, lifted, _ = grasp.grasp_targets(edge_estimate(point, yaw, offset), yaw)
-            wrist = check_stream(
+            pre, target, lifted, _ = grasp.grasp_targets(edge_estimate(point, yaw), yaw)
+            checked = check_stream(
                 arm, model, view.q[-1], home_position, view_position, pre, target, lifted, rotation, radius, checkpoint
             )
         except Rejected as failure:
             reasons.append(f"{around:+g}° {failure}")
             log(f"route candidate {around:+g}° rejected in {time.monotonic() - attempt:.3f} s: {failure}")
             continue
+        wrist = checked.wrist_deg
         log(
             f"route candidate {around:+g}° passed in {time.monotonic() - attempt:.3f} s; stream min abs J6 {wrist:.2f}°"
         )

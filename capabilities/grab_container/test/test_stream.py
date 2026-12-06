@@ -154,3 +154,17 @@ def test_stream_move_stops_on_force(clock):
     with pytest.raises(stream.Abort, match="force"):
         stream.stream_move(arm, stream.FilletPath(GRASP, None, GRASP + [0, 0, 0.06]), Q_GRASP, 0.015, "raise", print)
     assert arm.closed and arm.tool()[2] < GRASP[2] + 0.06 - 0.005
+
+
+def test_checked_deviation_matches_arc_fraction_and_wraps_joint_angles():
+    t = np.array([0.0, 1.0, 4.0])
+    q = np.zeros((3, 7))
+    q[:, 0] = np.deg2rad(179.0)
+    q[1, 1] = np.deg2rad(35.0)
+    deviation = stream.JointDeviation(types.SimpleNamespace(t=t, q=q))
+    actual = q[1].copy()
+    actual[0] = np.deg2rad(-179.0)
+    actual[1] += np.deg2rad(4.0)
+    deviation.measure(stream.min_jerk(0.25)[0], actual)
+    deviation.measure(1.0, q[-1])
+    np.testing.assert_allclose(np.degrees(deviation.maximum), [2, 4, 0, 0, 0, 0, 0], atol=1e-10)

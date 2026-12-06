@@ -110,7 +110,26 @@ def tool_state(arm):
     return np.asarray(ee.position) + R.apply([0.0, 0.0, rammp_arm.TOOL_Z]), R, np.asarray(ee.force)
 
 
-def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RADPS):
+class JointDeviation:
+    """Compare measured joints to the validated trajectory at the commanded arc fraction."""
+
+    def __init__(self, checked):
+        t = (checked.t - checked.t[0]) / (checked.t[-1] - checked.t[0])
+        self.fractions = np.array([min_jerk(value)[0] for value in t])
+        self.joints = checked.q
+        self.maximum = np.zeros(7)
+
+    def measure(self, fraction, joints):
+        expected = np.array([np.interp(fraction, self.fractions, q) for q in self.joints.T])
+        delta = (joints - expected + np.pi) % (2 * np.pi) - np.pi
+        self.maximum = np.maximum(self.maximum, np.abs(delta))
+
+    def log(self, write):
+        degrees = np.degrees(self.maximum)
+        write(f"approach checked joint deviation max {degrees.max():.2f}°; J1–J7 maxima {degrees.round(2).tolist()}°")
+
+
+def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RADPS, *, checked=None):
     """Move the tool along `path` (FilletPath) at `speed` m/s on average (turning at `rot_speed` rad/s
     at most, on average), turning to `quat_goal`
     (xyzw) by the path's turn_end, on the driver's ee_twist stream. Raises Abort (session closed,
@@ -131,12 +150,15 @@ def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RAD
     T = max(path.length / speed, angle / rot_speed, MIN_MOVE_S)
     tool_r = np.array([0.0, 0.0, rammp_arm.TOOL_Z])
     worst_m = worst_deg = peak_f = 0.0
+    deviation = JointDeviation(checked) if checked is not None else None
     with arm.stream(TWIST_CONTROLLER) as s:
         t0 = time.monotonic()
         while True:
             t = time.monotonic() - t0
             p, R, f = tool_state(arm)
             u, du = min_jerk(t / T)
+            if deviation is not None:
+                deviation.measure(u, arm.raw_joints())
             sp, sdot = u * path.length, du / T * path.length
             p_ref, tangent = path.at(sp)
             sig, dsig = min_jerk(sp / s_turn)
@@ -165,6 +187,8 @@ def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RAD
             v = sdot * tangent + GAIN * e_p - np.cross(w, R.apply(tool_r))
             s.send(np.concatenate([v, w]))
             time.sleep(1.0 / RATE_HZ)
+    if deviation is not None:
+        deviation.log(log)
     out = {
         "length_m": path.length,
         "radius_m": path.radius,

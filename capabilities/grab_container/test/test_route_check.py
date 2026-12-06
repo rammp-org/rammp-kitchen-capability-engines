@@ -48,10 +48,10 @@ def test_candidate_order():
 def test_select_first_passing_preferred_wrist(monkeypatch, description, preferred_wrist):
     plan = Plan(True, "", q=np.zeros((2, 7)))
     arm = SimpleNamespace(plan_to_pose=Mock(return_value=plan), plan_to_joints=Mock(return_value=plan))
-    check = Mock(side_effect=[preferred_wrist, 28.0])
+    check = Mock(side_effect=[route_check.CheckedStream(plan, wrist) for wrist in (preferred_wrist, 28.0)])
     monkeypatch.setattr(route_check, "check_stream", check)
     candidate, _ = route_check.select(
-        arm, route_check.ToolModel(description), POINT, TOOL_CAMERA, HOME, -45, np.zeros(3), 0.10, Mock(), Mock()
+        arm, route_check.ToolModel(description), POINT, TOOL_CAMERA, HOME, -45, 0.10, Mock(), Mock()
     )
     assert candidate.around == (-45 if preferred_wrist >= 20 else -60)
     assert check.call_count == (1 if preferred_wrist >= 20 else 2)
@@ -69,7 +69,7 @@ def test_no_candidate_keeps_arm_at_home(monkeypatch, description):
     node = SimpleNamespace(
         mock=False,
         arm=arm,
-        cfg={"check_streamed_route": True, "grasp_around_deg": -45.0, "route_ring_center_offset_m": np.zeros(3)},
+        cfg={"check_streamed_route": True, "grasp_around_deg": -45.0},
     )
     monkeypatch.setattr(route_check.scene, "locate_container", lambda *_: (POINT, SimpleNamespace()))
     monkeypatch.setattr(route_check.scene, "tool_T_cam", lambda *_: TOOL_CAMERA)

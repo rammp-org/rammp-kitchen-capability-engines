@@ -68,8 +68,6 @@ PARAMS = {
     # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
     "grasp_around_deg": grasp.GRASP_AROUND_DEG,
     "check_streamed_route": True,  # false opts out of preflight for executing streamed grabs
-    # Estimated ring centre relative to the scene detector's mask median, in arm_mount.
-    "route_ring_center_offset_m": [0.0, 0.0, 0.0],
     # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
@@ -452,7 +450,6 @@ class Capability(CapabilityEngine):
                 t_T_c,
                 home,
                 self.cfg["grasp_around_deg"],
-                np.asarray(self.cfg["route_ring_center_offset_m"]),
                 radius,
                 ctx.checkpoint,
                 log,
@@ -462,7 +459,7 @@ class Capability(CapabilityEngine):
             def check_route(pre, target, lifted, rotation):
                 started = time.monotonic()
                 try:
-                    wrist = route_check.check_stream(
+                    checked = route_check.check_stream(
                         self.arm,
                         route_model,
                         self.arm.raw_joints(),
@@ -477,8 +474,11 @@ class Capability(CapabilityEngine):
                     )
                 except route_check.Rejected as rejection:
                     raise grasp.Abort(f"detected brim route refused at the view: {rejection}") from rejection
-                log(f"detected brim recheck passed in {time.monotonic() - started:.3f} s; min abs J6 {wrist:.2f}°")
-                return wrist
+                log(
+                    f"detected brim recheck passed in {time.monotonic() - started:.3f} s; "
+                    f"min abs J6 {checked.wrist_deg:.2f}°"
+                )
+                return checked
         else:
             yaw = grasp.approach_yaw(c)
             pos, quat = scene.view_pose(c, grasp.grasp_orientation(yaw), t_T_c)
@@ -543,24 +543,11 @@ class Capability(CapabilityEngine):
         if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
             pace()
             ctx.progress("return", 95.0)
-            if selected is None:
-                grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
-            else:
-                # Re-plan from the measured end of the stream, with its actual tilt.
-                try:
-                    qs = self.arm.raw_joints()
-                    orientation = self.arm.get_state()["ee_pos"][3:]
-                    return_plan = route_check.level_return(self.arm, route_model, home_position, orientation, qs)
-                except route_check.Rejected as rejection:
-                    grabbed["returned"] = False
-                    grabbed["return_refusal"] = str(rejection)
-                else:
-                    log("return: executing the checked level trajectory to the home tool position")
-                    grabbed["returned"] = execute_checked(return_plan, home_position)
+            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
             log(
                 "home, holding"
                 if grabbed["returned"]
-                else f"return skipped ({grabbed.get('return_refusal', self.arm.last_error)}) -- holding in place"
+                else f"return skipped ({self.arm.last_error}) -- holding in place"
             )
         return {**located, **grabbed}
 
