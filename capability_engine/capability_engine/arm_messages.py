@@ -179,6 +179,17 @@ class JointTarget:
 
 
 @dataclass
+class GripperTarget:
+    """Where a planned move's `gripper` takes the fingers: `position` 0 (open) .. 1 (closed), with
+    gripper()'s `force` (a current ceiling: lower = looser hold) and `speed`, each the default
+    when None."""
+
+    position: float
+    force: float | None = None
+    speed: float | None = None
+
+
+@dataclass
 class Controller:
     """A streaming controller of the driver (/list_controllers)."""
 

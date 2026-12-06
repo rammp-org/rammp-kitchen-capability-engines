@@ -59,6 +59,10 @@ def go_to_many_joints(arm):
     )
 
 
+def go_to_with_gripper(arm):
+    return arm.go_to_joint_config([0.1] * 7, gripper=1.0)
+
+
 def plan(arm):
     return arm.plan_to_joints([0.1] * 7, [0.0] * 7)
 
@@ -79,9 +83,19 @@ GOALS = {
     go_to: "go_to_preset",
     go_to_many: "go_to_ee_poses",
     go_to_many_joints: "go_to_joint_configs",
+    go_to_with_gripper: "go_to_joint_config",
     plan: "plan_to_joints",
 }
-OPERATIONS = [trajectory, go_to, go_to_many, go_to_many_joints, plan, stream, gripper]
+OPERATIONS = [
+    trajectory,
+    go_to,
+    go_to_many,
+    go_to_many_joints,
+    go_to_with_gripper,
+    plan,
+    stream,
+    gripper,
+]
 
 
 def cancel(arm, ctx, fake):

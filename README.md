@@ -299,15 +299,17 @@ raw_joints()
 move_joints(knots, cart_lengths=None, speed_scale=1.0, impedance=None, monitor=None)
 move_cartesian(traj, impedance=None, speed_scale=1.0)
 go_to_ee_pose(pos, quat, label="go_to_ee_pose", speed_scale=None, *,
-              orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
+              orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None,
+              gripper=None)
 go_to_joint_config(q, label="go_to_joint_config", speed_scale=None, *,
-                   control_mode=POSITION, gains=None, feedback=None)
+                   control_mode=POSITION, gains=None, feedback=None, gripper=None)
 go_to_preset(name, speed_scale=None, *,
-             orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
+             orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None,
+             gripper=None)
 go_to_ee_poses(targets, label="go_to_ee_poses", *,
-               control_mode=POSITION, gains=None, feedback=None)
+               control_mode=POSITION, gains=None, feedback=None, gripper=None)
 go_to_joint_configs(targets, label="go_to_joint_configs", *,
-                    control_mode=POSITION, gains=None, feedback=None)
+                    control_mode=POSITION, gains=None, feedback=None, gripper=None)
 gripper(position, timeout_s=4.0, force=None, *, speed=None)
 execute_command(cmd)
 ```
@@ -327,6 +329,28 @@ execute_command(cmd)
 | `execute_command`                            | Runs a `cornell_commands` command: `JointCommand`, `CartesianTrajectoryCommand`, `OpenGripperCommand` or `CloseGripperCommand`            |
 | `last_error`, `last_path`, `monitor_stopped` | The last refusal or failure; the tool path the last move measured, as `[(t, x, y, z)]`; whether its monitor stopped it                    |
 
+**The gripper with a move.** Every `go_to_*` move, and
+`execute_joint_trajectory`, takes `gripper=`: a position from 0 (open) to 1
+(closed), or a `GripperTarget` to set the force or speed too. The fingers move
+while the arm does, and the call returns once the arm has arrived and the
+fingers have stopped:
+
+```python
+self.arm.go_to_ee_pose(pos, quat, "over the door", gripper=1.0)
+```
+
+- The fingers start when the arm starts to move, not while cuRobo plans. A
+  plan that fails does not move them.
+- In a move through several targets they start with the first leg.
+- If the move fails or is cancelled, the call does not wait for the fingers.
+  Fingers that have started finish their stroke, as after a cancelled
+  `gripper()`.
+- As with `gripper()`, "stopped" does not mean "reached the position": fingers
+  that close on an object stop short of it. Read `gripper_state()` to judge a
+  grasp.
+
+Use it instead of running `gripper()` in a thread of your own.
+
 **The driver methods** expose the arm driver directly. Instead of returning
 `False`, they raise one of the `ArmError` exceptions.
 
@@ -337,7 +361,8 @@ not_ready() -> str | None
 robot_description() -> str
 execute_joint_trajectory(names, points, *, path_tolerance=None, goal_tolerance=None,
                          goal_time_tolerance=0.0, control_mode=POSITION, preemption=QUEUE,
-                         gains=None, speed_scale=1.0, feedback=None) -> TrajectoryResult
+                         gains=None, speed_scale=1.0, feedback=None,
+                         gripper=None) -> TrajectoryResult
 stream(controller, gains=None, timeout_s=None)  # use as: with self.arm.stream(...) as s:
 list_controllers() -> list[Controller]
 set_gains(gains) -> (accepted, message)
@@ -381,6 +406,8 @@ The constants and dataclasses are in `capability_engine.arm`:
   may fail to plan.
 - `JointTarget(joints, blend_radius=0.0, speed_scale=None)`: one target of
   `go_to_joint_configs`.
+- `GripperTarget(position, force=None, speed=None)`: a move's `gripper`, with
+  `gripper()`'s `force` and `speed`. `None` uses the default.
 
 Other modules:
 
