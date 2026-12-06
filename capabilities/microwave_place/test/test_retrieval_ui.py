@@ -28,15 +28,12 @@ def load_class(path, name, methods=None, **scope):
 EngineError = load_class(ROOT / "capability_engine/capability_engine/engine.py", "EngineError")
 
 
-@pytest.mark.parametrize("stage", ["world", "home"])
 @pytest.mark.parametrize("driver_error", [False, True])
-def test_home_refusal_prevents_camera_detection(stage, driver_error):
+def test_home_refusal_prevents_camera_detection(driver_error):
     refused = type("Refused", (Exception,), {})
     arm_refused = type("ArmRefused", (Exception,), {})
     error_type = arm_refused if driver_error else refused
-    take = SimpleNamespace(set_approach_world=Mock(), prepare_home=Mock())
-    failure = take.set_approach_world if stage == "world" else take.prepare_home
-    failure.side_effect = error_type("no home plan")
+    take = SimpleNamespace(prepare_home=Mock(side_effect=error_type("no home plan")))
     camera = Mock()
     cls = load_class(
         ROOT / "capabilities/microwave_place/microwave_place/microwave_place_node.py",
@@ -50,14 +47,13 @@ def test_home_refusal_prevents_camera_detection(stage, driver_error):
         _site_words=lambda text, site: text,
     )
     node = cls()
-    node.cfg = {"take_approach_world": "world", "take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
+    node.cfg = {"take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
     node.arm = Mock()
     with pytest.raises(EngineError) as error:
         node._take_out(Mock(), True, Mock(), Mock())
     assert error.value.error_code == "home_failed"
     assert error.value.recoverable
-    if stage == "world":
-        take.prepare_home.assert_not_called()
+    node.arm.set_obstacles.assert_not_called()
     camera.WristCamera.assert_not_called()
 
 

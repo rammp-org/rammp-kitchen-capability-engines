@@ -19,11 +19,7 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     flags = ("use_orchestrator", "true"), ("mock", "false"), ("allow_execute", "false")
     strings = ("mock_urdf", ""), ("state_dir", "/config/microwave_grab"), ("ui_bridge_node_name", "ui_bridge_node")
-    strings += (
-        ("door_geometry_file", "/microwave_data/door.json"),
-        ("worlds_dir", "/home/snorlax/.ros/rammp_box_opening/worlds"),
-    )
-    # Reloading the cuRobo collision world took ~13 s on Snorlax; the shared 10 s default is too short.
+    strings += (("door_geometry_file", "/microwave_data/door.json"),)
     timeouts = (("service_call_s", "30.0"),)
     return LaunchDescription(
         [DeclareLaunchArgument(name, default_value=default) for name, default in flags + strings + timeouts]
@@ -38,7 +34,7 @@ def generate_launch_description():
                 + [{"arm.service_call_s": ParameterValue(LaunchConfiguration("service_call_s"), value_type=float)}]
                 + [
                     {name: ParameterValue(LaunchConfiguration(name), value_type=str)}
-                    for name in ("state_dir", "ui_bridge_node_name", "door_geometry_file", "worlds_dir")
+                    for name in ("state_dir", "ui_bridge_node_name", "door_geometry_file")
                 ],
             ),
         ]

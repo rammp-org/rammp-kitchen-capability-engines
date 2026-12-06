@@ -55,43 +55,6 @@ def motion(monkeypatch):
     return module, pm
 
 
-WORLD = "world set (31 boxes: scene 0 | config layers: platform 16, seat 10, person 4 | scene layers: floor 1)"
-
-
-def test_world_requires_persistent_layers_and_floor(motion):
-    take, _ = motion
-    arm = Mock()
-    arm.set_world.return_value = True, WORLD
-    assert take.set_approach_world(arm, "/config/robot/curobo/world.yaml", Mock()) == WORLD
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "world set",
-        WORLD.replace("person 4", "person 0"),
-        WORLD.replace("seat 10", "seat 0"),
-        WORLD.replace("platform 16", "platform 0"),
-        WORLD.replace("floor 1", "floor 0"),
-        WORLD.replace("config layers:", "scene layers:"),
-    ],
-)
-def test_world_missing_layers_refused(motion, message):
-    take, pm = motion
-    arm = Mock()
-    arm.set_world.return_value = True, message
-    with pytest.raises(pm.Refused):
-        take.set_approach_world(arm, "world.yaml", Mock())
-
-
-def test_world_load_failure_refused(motion):
-    take, pm = motion
-    arm = Mock()
-    arm.set_world.return_value = False, "missing file"
-    with pytest.raises(pm.Refused, match="missing file"):
-        take.set_approach_world(arm, "world.yaml", Mock())
-
-
 def test_planner_failure_never_falls_back_to_local_ik(motion):
     take, pm = motion
     arm, model = Mock(), Mock()
@@ -405,17 +368,6 @@ def test_fully_closed_gripper_allows_lift_and_retreat(motion):
     arm = Mock()
     arm.gripper_state.return_value = SimpleNamespace(position=1.0)
     assert take.close_on_brim(arm, Mock()) == 1.0
-
-
-def test_gen15_layer_contract_without_platform(motion):
-    take, pm = motion
-    arm = Mock()
-    message = "world: 27 boxes: scene 6 | config layers: seat 17, person 3 | scene layers: floor 1"
-    arm.set_world.return_value = True, message
-    assert take.set_approach_world(arm, "world.yaml", Mock(), {"seat": 17, "person": 3}) == message
-    for expected in ({"seat": 16, "person": 3}, {"seat": 17}, {"seat": 17, "person": 3, "platform": 16}):
-        with pytest.raises(pm.Refused):
-            take.set_approach_world(arm, "world.yaml", Mock(), expected)
 
 
 def test_insertion_collision_refuses_without_retrying_approach(motion, monkeypatch):

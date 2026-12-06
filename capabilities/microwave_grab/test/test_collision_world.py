@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock, call
 
 import numpy as np
 import pytest
@@ -123,35 +123,65 @@ def test_old_door_file_is_accepted_without_changing_timestamp(tmp_path):
         world.read_door(path)
 
 
-@pytest.mark.parametrize("fail_at", ["load", "motion", None])
-def test_restore_on_load_failure_cancel_or_success(fail_at):
-    arm = SimpleNamespace(set_world=Mock(return_value=(True, "restored")))
-    loader = Mock(return_value="loaded")
-    if fail_at == "load":
-        loader.side_effect = RuntimeError("load failed")
-    try:
-        with world.loaded_world(arm, "/shared/scene.yaml", "/config/world.yaml", loader, Mock()):
+@pytest.mark.parametrize("fail_at", ["refused", "unanswered", "motion", None])
+def test_obstacle_update_and_cleanup(fail_at, monkeypatch):
+    monkeypatch.setattr(world.time, "monotonic", lambda: 42.0)
+    box = dict(name="top", position=[0, 0, 1], dims=[1, 1, 0 if fail_at == "refused" else 1])
+    original = {**box, "name": "top"}
+    replies = {
+        "refused": (False, "invalid dimensions"),
+        "unanswered": RuntimeError("update unanswered"),
+    }
+    arm = SimpleNamespace(set_obstacles=Mock(side_effect=[replies.get(fail_at, (True, "loaded")), (True, "clear")]))
+    entered = []
+
+    def plan():
+        with world.loaded_obstacles(arm, [box], Mock()) as reply:
+            entered.append(reply)
             if fail_at == "motion":
                 raise RuntimeError("cancelled")
-    except RuntimeError:
-        assert fail_at is not None
-    arm.set_world.assert_called_once_with("/config/world.yaml", even_if_cancelled=True)
+
+    if fail_at == "refused":
+        with pytest.raises(world.InvalidGeometry, match="invalid dimensions"):
+            plan()
+    elif fail_at:
+        with pytest.raises(RuntimeError):
+            plan()
+    else:
+        plan()
+    assert entered == ([] if fail_at in replies else ["loaded"])
+    assert arm.set_obstacles.call_args_list == [
+        call([{**box, "name": "microwave_grab_top"}]),
+        call([], even_if_cancelled=True, deadline=45.0),
+    ]
+    assert box == original
 
 
-def test_restore_failure_is_reported():
-    arm = SimpleNamespace(set_world=Mock(return_value=(False, "planner unavailable")))
-    with pytest.raises(world.InvalidGeometry, match="restore"):
-        with world.loaded_world(arm, "/shared/scene.yaml", "/config/world.yaml", Mock(), Mock()):
-            pass
+@pytest.mark.parametrize("cleanup", [(False, "planner unavailable"), RuntimeError("planner unavailable")])
+def test_cleanup_failure_preserves_primary_error(cleanup):
+    arm = SimpleNamespace(set_obstacles=Mock(side_effect=[(True, "set"), cleanup]))
+    log = Mock()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        with world.loaded_obstacles(arm, [], log):
+            raise RuntimeError("cancelled")
+    arm.set_obstacles.assert_called_with([], even_if_cancelled=True, deadline=ANY)
+    log.assert_called_once()
+    assert "planner unavailable" in log.call_args.args[0]
 
 
-def test_scene_keeps_floor_and_writes_geometry_for_review(tmp_path):
-    path = world.write_scene(tmp_path, "arm_mount", ["/config/floor.yaml"], [], {"angle": 90})
-    import yaml
+def test_read_saved_scene_from_local_metadata(tmp_path):
+    record = tmp_path / "grasp_reached_scene.json"
+    metadata = {"door_angle_deg": 90, "obstacles": [{"name": "top"}]}
+    record.write_text(json.dumps(metadata))
+    assert world.read_saved_scene(record) == metadata
+    assert list(tmp_path.iterdir()) == [record]
 
-    scene = yaml.safe_load(path.read_text())
-    assert scene == dict(base_frame="arm_mount", layers=["/config/floor.yaml"], obstacles=[])
-    assert json.loads(path.with_suffix(".json").read_text()) == {"angle": 90}
+
+def test_record_without_obstacles_asks_for_detection(tmp_path):
+    record = tmp_path / "grasp_reached_scene.json"
+    record.write_text(json.dumps({"world_file": str(tmp_path / "scene.yaml")}))
+    with pytest.raises(world.InvalidGeometry, match="re-run detection"):
+        world.read_saved_scene(record)
 
 
 def test_local_path_refuses_door_contact_before_execution():
@@ -160,21 +190,6 @@ def test_local_path_refuses_door_contact_before_execution():
     with pytest.raises(world.InvalidGeometry, match="wrist vs door"):
         world.check_local_path(checker, [[0] * 7, [1] * 7], lambda qs, step: qs, 0.5, 0.01, checkpoint, "insertion")
     assert checkpoint.call_count == 2
-
-
-def test_expected_layers_follow_active_config_not_flatbot(tmp_path):
-    import yaml
-
-    for name, count in [("seat", 17), ("person", 3), ("platform", 16)]:
-        (tmp_path / f"{name}.yaml").write_text(
-            yaml.safe_dump(dict(layer=name, meta=dict(frame="arm_mount"), obstacles=[{}] * count))
-        )
-    config = tmp_path / "planner.yaml"
-    config.write_text(yaml.safe_dump(dict(layers=["seat.yaml", "person.yaml"])))
-    assert world.planner_layers(config) == {"seat": 17, "person": 3}
-    config.write_text("layers: []\n")
-    with pytest.raises(world.InvalidGeometry):
-        world.planner_layers(config)
 
 
 def test_door_registration_ignores_allowed_saved_pose_drift(oven, door):
