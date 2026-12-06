@@ -41,7 +41,7 @@ RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
 # GPD (Grasp Pose Detection, atenpas/gpd), the brim's grasp point (grab_container/gpd.py); the ring detector
 # above is its fallback. Built from a pinned commit with gpd/gpd.patch: portable compiler flags (upstream's are
 # x86-only: -mtune=intel -mavx2 -mfma), one printed line per grasp, and sample points from a file. PCL and OpenCV
-# are Ubuntu's (rosdep installs the same OpenCV for cv_bridge below). Only the binary, its cfg/ and its weights
+# are Ubuntu's (rosdep installs the same OpenCV for cv_bridge below). Only the binary and its libgpd.so (its RUNPATH is the build directory), its cfg/ and its weights
 # (models/lenet/15channels: the LeNet classifier gpd.py runs) are kept. Its own layer, before the COPYs, so editing code never rebuilds it.
 ARG GPD_COMMIT=6327f20eabfcba41a05fdd2e2ba408153dc2e958
 ADD https://github.com/atenpas/gpd/archive/${GPD_COMMIT}.tar.gz /tmp/gpd.tar.gz
@@ -55,7 +55,7 @@ RUN apt-get update \
     && patch -d /opt/gpd -p1 < /tmp/gpd.patch \
     && cmake -S /opt/gpd -B /opt/gpd/build -DCMAKE_BUILD_TYPE=Release -Wno-dev \
     && make -C /opt/gpd/build -j"$(nproc)" gpd_detect_grasps \
-    && find /opt/gpd/build -mindepth 1 -maxdepth 1 ! -name detect_grasps -exec rm -rf {} + \
+    && find /opt/gpd/build -mindepth 1 -maxdepth 1 ! -name detect_grasps ! -name "libgpd.so*" -exec rm -rf {} + \
     && find /opt/gpd/models -mindepth 1 -maxdepth 2 ! -path "/opt/gpd/models/lenet" \
         ! -path "/opt/gpd/models/lenet/15channels*" -exec rm -rf {} + \
     && rm -rf /opt/gpd/src /opt/gpd/include /opt/gpd/tutorials /opt/gpd/pytorch /opt/gpd/contrib /opt/gpd/readme \
