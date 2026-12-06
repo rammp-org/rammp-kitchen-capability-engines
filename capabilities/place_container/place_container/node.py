@@ -483,6 +483,8 @@ class Capability(CapabilityEngine):
             run_ui.refuse(ui.REFUSED_OFF_UI)
             raise EngineError("refused", ui.REFUSED_OFF, recoverable=True)
         given = {k: params[k] for k in ("x", "y", "table_z") if k in params}
+        if given and "table" in params:  # the table box for carry_targets curobo, as a picked spot carries it
+            given["table"] = params["table"]
         note = ""
         while True:
             choice = given or self._pick_spot(pctx, run_ui, note)
@@ -582,7 +584,8 @@ class Capability(CapabilityEngine):
                         f"place_here: spot {spot['id']} x={spot['x']:.3f} y={spot['y']:.3f}, table z "
                         f"{table_z:.3f} (incl. +{self.cfg['table_z_bias']:.3f} bias), from the {search.source}"
                     )
-                    return dict(x=spot["x"], y=spot["y"], table_z=table_z)
+                    table = table_view.table_box(search.inliers, table_z)
+                    return dict(x=spot["x"], y=spot["y"], table_z=table_z, table=table)
                 note = ui.table_note(why)
 
     def _find_spots(self, pctx, marked):
@@ -679,7 +682,8 @@ class Capability(CapabilityEngine):
                         f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
                         f"+{self.cfg['table_z_bias']:.3f} bias), from the segmenter's table over {view.frames} frames"
                     )
-                    return dict(x=spot["x"], y=spot["y"], table_z=table_z)
+                    table = table_view.table_box(view.inliers, table_z)
+                    return dict(x=spot["x"], y=spot["y"], table_z=table_z, table=table)
         finally:
             overlay.close()
 
@@ -961,7 +965,9 @@ class Capability(CapabilityEngine):
         if self.cfg["blend"] and self.cfg["carry_targets"] == "level":
             return self._place_level(model, spot, table_z, q_now, execute, ctx, log)
         if self.cfg["blend"] and self.cfg["carry_targets"] == "curobo":
-            return self._place_curobo(model, spot, table_z, q_now, execute, ctx, log)
+            # the table for cuRobo: as the picker saw it, else a square round the spot (a marked spot, a CLI goal)
+            table = params.get("table") or table_view.table_box(None, table_z, around=spot)
+            return self._place_curobo(model, spot, table_z, table, q_now, execute, ctx, log)
         moves, descent, info = plan.plan_place(
             model,
             q_now,
@@ -1417,10 +1423,11 @@ class Capability(CapabilityEngine):
         info = {"floor_z": floor_z}
         return self._lower_and_let_go(model, spot, table_tool, q_now, descent, info, ctx, log, up_tool=up)
 
-    def _place_curobo(self, model, spot, table_z, q_now, execute, ctx, log):
+    def _place_curobo(self, model, spot, table_z, table, q_now, execute, ctx, log):
         """carry_targets curobo: cuRobo plans the carry, one plan_to_pose (HOLD_LEVEL) per hand direction, straight to
         where the container's bottom is lower_from over the table with the container over the spot. The arm's posture
-        is chosen there, where the container goes down, not 30 cm above it. The line down, the back-out and the
+        is chosen there, where the container goes down, not 30 cm above it. The table (`table`, a box: the picker's,
+        or a square round the spot) is in cuRobo's world for those plans only. The line down, the back-out and the
         contact zone are then planned as the level place plans them; the first hand direction whose whole place plans
         runs: exactly cuRobo's checked trajectory, then the level place's lowering, letting go and back-out."""
         chair = self._chair(model)
@@ -1428,10 +1435,29 @@ class Capability(CapabilityEngine):
         up = level_path.up_in_tool(model.fk(q0)[:3, :3])
         speed = self.cfg["go_to_speed_scale"]
         t_plan, tried = time.monotonic(), []
-        for name, heading in self._hand_headings(spot):
+        log(
+            f"the table in cuRobo's world: {np.round(table['dims'], 2).tolist()} m box, top at z={table_z:.3f}, "
+            f"centre {np.round(table['position'][:2], 3).tolist()}, yaw {table['rpy_deg'][2]:.0f} deg"
+        )
+        carries = []
+        try:
+            ok, why = self.arm.set_obstacles([table])
+            if not ok:
+                raise plan.Refused(f"cuRobo refused the table box: {why} -- nothing moved")
+            for name, heading in self._hand_headings(spot):  # the carries, with the table
+                ctx.checkpoint()
+                try:
+                    carries.append((name, heading, self._plan_curobo_carry(model, q0, up, spot, table_z, heading)))
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+        finally:
+            # out again before the contact zone's checks (the line down goes into the table) and the way back
+            self.arm.set_obstacles([], even_if_cancelled=True)
+        for name, _, carry in carries:  # the rest, in the same order: the first that plans
             ctx.checkpoint()
             try:
-                p = self._plan_curobo_at(model, chair, q0, up, spot, table_z, heading, log)
+                p = self._plan_curobo_at(model, chair, up, spot, table_z, carry, log)
             except plan.Refused as e:
                 tried.append(f"{name}: {e}")
                 log(f"hand {name}: refused ({e})")
@@ -1480,12 +1506,11 @@ class Capability(CapabilityEngine):
         info = {"floor_z": p.floor_z}
         return self._lower_and_let_go(model, spot, p.table_tool, q_now, p.descent, info, ctx, log, up_tool=up)
 
-    def _plan_curobo_at(self, model, chair, q0, up, spot, table_z, heading, log):
-        """The curobo place's whole plan with the hand pointing `heading` over the spot: cuRobo's carry, the container's
-        bottom along it (cuRobo models neither the container nor the table), the line down, the back-out and
-        cuRobo's check of the contact zone. Refused with the reason if any part doesn't plan."""
+    def _plan_curobo_carry(self, model, q0, up, spot, table_z, heading):
+        """cuRobo's carry with the hand pointing `heading` over the spot (the table in its world), and what cuRobo
+        doesn't model checked along it: the container's tilt and its bottom over the table. (Plan, lowest bottom);
+        Refused."""
         lower_from = self.cfg["lower_from"]
-        chair.set_container(up)  # the line down is checked with it; _plan_back_out (an empty hand) clears it
         pos, R = level_path.pre_place(model, q0, spot, table_z, heading, lower_from)
         carry = self.arm.plan_to_pose(pos, Rotation.from_matrix(R).as_quat(), q0, hold=HOLD_LEVEL)
         if not carry.success or len(carry.q) == 0:
@@ -1493,6 +1518,13 @@ class Capability(CapabilityEngine):
         # The start may hold it lower than lower_from (taken as it is); the carry must not take it lower
         least = min(lower_from, level_path.bottom_z(model, q0) - table_z) - 0.01
         bottom, _ = level_path.check_planned_carry(model, carry.q, up, table_z, least)
+        return carry, bottom
+
+    def _plan_curobo_at(self, model, chair, up, spot, table_z, planned, log):
+        """The rest of the curobo place after cuRobo's carry `planned` ((Plan, lowest bottom)): the line down, the
+        back-out and cuRobo's check of the contact zone (the table out of its world). Refused with the reason."""
+        carry, bottom = planned
+        chair.set_container(up)  # the line down is checked with it; _plan_back_out (an empty hand) clears it
         q_top = np.asarray(carry.q[-1], dtype=float)
         # the lip is at the fingertips, below the tool frame by the hand's pitch (as _plan_level_at)
         table_tool = table_z + level_path.tip_drop(model, q_top)
