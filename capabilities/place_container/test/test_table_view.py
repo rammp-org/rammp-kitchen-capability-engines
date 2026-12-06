@@ -59,3 +59,23 @@ def test_colour_images_come_back_rgb():
     for enc, data in (("rgb8", rgb), ("bgr8", rgb[:, :, ::-1])):
         msg = NS(encoding=enc, height=2, width=3, step=9, data=np.ascontiguousarray(data).tobytes())
         np.testing.assert_array_equal(table_view.rgb_array(msg), rgb)
+
+
+def test_table_box_is_the_seen_top_as_a_turned_rectangle():
+    rng = np.random.default_rng(0)
+    yaw = np.radians(20.0)
+    uv = rng.uniform([-0.4, -0.3], [0.4, 0.3], size=(4000, 2))  # an 0.8 x 0.6 m top, turned 20 deg, centred (0.9, -0.2)
+    R = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+    xy = uv @ R.T + [0.9, -0.2]
+    box = table_view.table_box(np.c_[xy, np.full(len(xy), 0.18)], 0.18, depth=0.3)
+    assert box["name"] == "table" and box["rpy_deg"][2] == pytest.approx(20.0, abs=1.0)
+    np.testing.assert_allclose(box["position"], [0.9, -0.2, 0.18 - 0.15], atol=0.01)
+    np.testing.assert_allclose(sorted(box["dims"][:2]), [0.6, 0.8], atol=0.02)  # 0.5th-99.5th percentiles
+    assert box["dims"][2] == pytest.approx(0.3)
+
+
+def test_table_box_falls_back_to_a_square_round_the_spot():
+    box = table_view.table_box(None, 0.2, around=[0.8, 0.1], fallback_m=0.6)
+    np.testing.assert_allclose(box["position"], [0.8, 0.1, 0.2 - 0.15])
+    np.testing.assert_allclose(box["dims"], [0.6, 0.6, 0.3])
+    assert table_view.table_box(np.zeros((10, 3)), 0.2) is None  # too few points, nowhere to fall back to

@@ -216,3 +216,34 @@ def with_ring(view, x, y, radius, width=3):
             m = (u >= 0) & (u < w) & (v >= 0) & (v < h)
             image[v[m], u[m]] = RING
     return image
+
+
+def table_box(points, table_z, around=None, depth=0.30, fallback_m=0.60):
+    """The table as one box for cuRobo's world (self.arm.set_obstacles): its top at `table_z`, `depth` deep, over the
+    seen table top `points` ((N, 3) in arm_mount: the picker's inliers) as the smallest rectangle about vertical that
+    holds their 0.5th-99.5th percentiles. Without enough points, a `fallback_m` square centred on `around` (x, y). None
+    when neither is given."""
+    pts = None if points is None else np.asarray(points, dtype=float).reshape(-1, 3)
+    if pts is not None and len(pts) >= 50:
+        best = None
+        for yaw in np.radians(np.arange(0.0, 90.0, 0.5)):
+            c, s = np.cos(yaw), np.sin(yaw)
+            uv = pts[:, :2] @ np.array([[c, -s], [s, c]])  # the points in the rectangle's axes
+            lo, hi = np.percentile(uv, 0.5, axis=0), np.percentile(uv, 99.5, axis=0)
+            area = float(np.prod(hi - lo))
+            if best is None or area < best[0]:
+                best = (area, yaw, lo, hi)
+        _, yaw, lo, hi = best
+        c, s = np.cos(yaw), np.sin(yaw)
+        centre = np.array([[c, -s], [s, c]]) @ ((lo + hi) / 2)
+        size, yaw_deg = hi - lo, float(np.degrees(yaw))
+    elif around is not None:
+        centre, size, yaw_deg = np.asarray(around, dtype=float)[:2], np.array([fallback_m, fallback_m]), 0.0
+    else:
+        return None
+    return dict(
+        name="table",
+        position=[float(centre[0]), float(centre[1]), float(table_z - depth / 2)],
+        rpy_deg=[0.0, 0.0, yaw_deg],
+        dims=[float(size[0]), float(size[1]), float(depth)],
+    )
