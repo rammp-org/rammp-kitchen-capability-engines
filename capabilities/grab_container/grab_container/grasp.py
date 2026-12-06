@@ -200,10 +200,10 @@ def detect_ring(camera, model, yaw_deg):
     }
 
 
-def approach_yaw(c):
+def approach_yaw(c, around_deg=None):
     """The approach's yaw (deg, base frame) for a container at `c`: GRASP_AROUND_DEG round the brim
     from the point nearest the base."""
-    return float(np.degrees(np.arctan2(c[1], c[0]))) + GRASP_AROUND_DEG
+    return float(np.degrees(np.arctan2(c[1], c[0]))) + (GRASP_AROUND_DEG if around_deg is None else around_deg)
 
 
 def grasp_orientation(yaw_deg):
@@ -285,6 +285,7 @@ def grab(
     mock_outcome=None,
     pace=lambda: None,
     held=lambda: None,
+    check_route=None,
     **motion,
 ):
     """Detect the ring from the view (the arm at tool position `view`), open to GRIP_OPEN, go into the
@@ -329,6 +330,8 @@ def grab(
         "ring": ring,
     }
     if route == "streamed":
+        if check_route is not None:
+            result["checked_stream_min_abs_j6_deg"] = check_route(pre, p_grasp, p_raise, R)
         return _grab_streamed(
             arm,
             execute,
@@ -393,13 +396,17 @@ def grab(
     return result
 
 
+def approach_path(view, pre, target, radius):
+    return stream.FilletPath(view, pre, target, radius, APPROACH_STRAIGHT_M)
+
+
 def _grab_streamed(
     arm, execute, log, progress, result, view, pre, p_grasp, p_raise, quat, radius, mock, mock_outcome, pace, held
 ):
     """grab's streamed route from the view: one move view -> (pre-grasp, rounded) -> grasp, close, and a
     straight raise, both on the driver's ee_twist stream (stream.stream_move). mock, mock_outcome, pace,
     held: grab's."""
-    approach = stream.FilletPath(view, pre, p_grasp, radius, APPROACH_STRAIGHT_M)
+    approach = approach_path(view, pre, p_grasp, radius)
     lift = stream.FilletPath(p_grasp, None, p_raise)
     result["approach_path"] = {"length_m": approach.length, "radius_m": approach.radius}
     if not execute:
