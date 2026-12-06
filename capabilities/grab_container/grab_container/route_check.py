@@ -12,6 +12,14 @@ from scipy.spatial.transform import Rotation
 
 from . import grasp, scene, stream
 
+# The Gen3 driver's elbow-up rest posture, used here as a preference during
+# checked approach IK. The accepted joint trajectory carries the resulting swivel.
+ELBOW_UP = np.array([0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57])
+APPROACH_POSTURE_PULL = 0.45
+# The scene mask estimates the brim before the wrist view. Use a smaller
+# posture pull in that preview to keep the ranking from overreacting to it.
+PREVIEW_POSTURE_PULL = 0.16
+
 POSITION_STEP_M = 0.0025
 ANGLE_STEP_RAD = 0.025
 PREFERRED_WRIST_DEG = 20.0
@@ -86,22 +94,26 @@ class ToolModel:
                 rotation = rotation @ Rotation.from_rotvec(axis * q[index]).as_matrix()
         return position, Rotation.from_matrix(rotation), np.cross(axes, position - origins).T, axes.T
 
-    def follow(self, start, path, goal_rotation, checkpoint):
+    def follow(self, start, path, goal_rotation, checkpoint, *, posture_pull=0.0):
         q = np.asarray(start).copy()
         _, R0, _, _ = self.fk(q)
         if not self.within_limits(q):
             raise Rejected("stream start is inside a joint-limit margin")
         turn = (goal_rotation * R0.inv()).as_rotvec()
         turn_end = path.turn_end or path.length
-        count = int(np.ceil(max(path.length / POSITION_STEP_M, np.linalg.norm(turn) / ANGLE_STEP_RAD)))
+        count = max(1, int(np.ceil(max(path.length / POSITION_STEP_M, np.linalg.norm(turn) / ANGLE_STEP_RAD))))
         samples = [q]
-        for fraction in np.linspace(0, 1, max(count, 1) + 1)[1:]:
+        for fraction in np.linspace(0, 1, count + 1)[1:]:
             checkpoint()
             distance = fraction * path.length
             position = path.at(distance)[0]
             rotation = Rotation.from_rotvec(stream.min_jerk(distance / turn_end)[0] * turn) * R0
 
-            args = (position, rotation.inv(), q)
+            preferred = q
+            if posture_pull:
+                delta = (ELBOW_UP - q + np.pi) % (2 * np.pi) - np.pi
+                preferred = q + posture_pull / count * delta
+            args = (position, rotation.inv(), preferred)
             fit = least_squares(
                 self._residual, q, jac=self._jacobian, bounds=(self.lower, self.upper), max_nfev=20, args=args
             )
@@ -147,12 +159,26 @@ def _require(model, phase, plan):
     return plan
 
 
-def check_stream(arm, model, start, home_position, view_position, pre, target, lifted, rotation, radius, checkpoint):
+def check_stream(
+    arm,
+    model,
+    start,
+    home_position,
+    view_position,
+    pre,
+    target,
+    lifted,
+    rotation,
+    radius,
+    checkpoint,
+    *,
+    posture_pull=APPROACH_POSTURE_PULL,
+):
     path = grasp.approach_path(view_position, pre, target, radius)
     lift = stream.FilletPath(target, None, lifted)
     if max(path.length, lift.length) > stream.MAX_PATH_M:
         raise Rejected("stream path exceeds the length limit")
-    q_approach = model.follow(start, path, rotation, checkpoint)
+    q_approach = model.follow(start, path, rotation, checkpoint, posture_pull=posture_pull)
     approach = _require(model, "approach", arm.blend([q_approach], []))
     q_raise = model.follow(approach.q[-1], lift, rotation, checkpoint)
     raise_plan = _require(model, "raise", arm.blend([q_raise], []))
@@ -197,7 +223,18 @@ def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, 
                 raise Rejected("view joint plan switched IK branches")
             pre, target, lifted, _ = grasp.grasp_targets(edge_estimate(point, yaw), yaw)
             checked = check_stream(
-                arm, model, view.q[-1], home_position, view_position, pre, target, lifted, rotation, radius, checkpoint
+                arm,
+                model,
+                view.q[-1],
+                home_position,
+                view_position,
+                pre,
+                target,
+                lifted,
+                rotation,
+                radius,
+                checkpoint,
+                posture_pull=PREVIEW_POSTURE_PULL,
             )
         except Rejected as failure:
             reasons.append(f"{around:+g}° {failure}")

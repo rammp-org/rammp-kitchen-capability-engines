@@ -95,3 +95,20 @@ def test_continuation_rejects_branch_loss(description):
     path = stream.FilletPath(position, None, position + [0.05, 0, 0])
     with pytest.raises(route_check.Rejected, match="local IK lost the view branch"):
         model.follow(HOME, path, Rotation.from_quat(rotation.as_quat()), Mock())
+
+
+def test_approach_posture_preference_changes_swivel_at_same_tool_target(description, monkeypatch):
+    model = route_check.ToolModel(description)
+    seed = np.array([0.5, -0.7, 0.3, -0.25, 0.2, -0.2, 0.05])
+    start, rotation, linear, angular = model.fk(seed)
+    _, _, vectors = np.linalg.svd(np.vstack((linear, angular)))
+    monkeypatch.setattr(route_check, "ELBOW_UP", seed + 0.4 * vectors[-1])
+    target = start + [0, 0.005, 0]
+    path = stream.FilletPath(start, None, target)
+    neutral = model.follow(seed, path, rotation, Mock())
+    elbow_up = model.follow(seed, path, rotation, Mock(), posture_pull=route_check.APPROACH_POSTURE_PULL)
+    assert np.linalg.norm(neutral.q[-1] - elbow_up.q[-1]) > 0.02
+    for plan in (neutral, elbow_up):
+        pos, orientation, _, _ = model.fk(plan.q[-1])
+        np.testing.assert_allclose(pos, target, atol=0.001)
+        assert (orientation * rotation.inv()).magnitude() < 0.005
