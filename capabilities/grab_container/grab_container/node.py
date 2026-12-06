@@ -62,7 +62,7 @@ PARAMS = {
     "grasp_depth_m": grasp.GRASP_DEPTH_M,
     # the grasp target's nudge off the detected brim edge (m, arm frame x, y, z): the wrist camera's
     # calibration error at the view (gen_1_5 2026-12-02: the edge read ~2 cm high, ~1 cm far)
-    "grasp_offset_m": [0.0, 0.0, 0.0],
+    "grasp_offset_m": [-0.008, 0.0, -0.021],
     # where round the brim to grasp (deg from the point nearest the arm's base, counter-clockwise from
     # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
     "grasp_around_deg": 30.0,

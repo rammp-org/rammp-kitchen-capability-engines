@@ -44,8 +44,9 @@ APPROACH_TILT_DEG = 80.0  # 0 = straight top-down pinch, 90 = pure horizontal si
 #   Was 75; 80 is the hand-placed grasp that held the brim on gen_1_5 (2026-12-02, 79.8).
 FINGER_ROLL_DEG = 90.0  # roll the fingers about the approach axis. If they come out stacked
 #   the WRONG way (side-by-side instead of top/bottom), set this to 90.
-# Fine-nudge the grasp target off the detected point, BASE frame [dx, dy, dz] meters (z up).
-GRASP_OFFSET_BASE = np.array([0.0, 0.0, 0.0])
+# Fine-nudge the grasp target off the detected point, BASE frame [dx, dy, dz] meters (z up): the wrist
+# camera's calibration error. gen_1_5 (2026-12-02, #84) reads the brim ~2 cm high and ~1 cm far.
+GRASP_OFFSET_BASE = np.array([-0.008, 0.0, -0.021])
 # The tool point along the approach from the brim's outer edge (negative: short of it). On the
 # flatbot 2026-10-28, -0.003 grasped cleanly and +0.003 went too deep; on 2026-10-29 -0.003
 # still bumped the container's inside. gen_1_5 2026-12-02 (tilt 80, GRIP_OPEN 0.35): -0.005 held,
