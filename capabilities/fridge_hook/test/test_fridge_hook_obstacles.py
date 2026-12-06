@@ -41,19 +41,19 @@ def test_prefixed_collision_names_preserve_the_fridge_only_classification():
     assert fridge.only_fridge()
 
 
-def test_a_refusal_keeps_the_held_boxes_and_a_bad_box_reaches_the_planner():
+def test_a_bad_box_reaches_the_planner_and_a_refusal_forgets_the_held_boxes():
     arm = Mock()
     panel = dict(chair_stand_in(0.381), name="panel")
     bad = dict(panel, name="handle", dims=[0, 1, 1])
-    arm.set_obstacles.side_effect = [(True, ""), (False, "invalid dimensions")]
+    arm.set_obstacles.side_effect = [(True, ""), (False, "invalid dimensions"), (True, "")]
     world = PlannerWorld(arm)
     world.push([panel], "first")
 
     with pytest.raises(Refused, match="invalid dimensions"):
         world.push([panel, bad], "bad")
     assert arm.set_obstacles.call_args.args[0][1] == dict(bad, name="fridge_hook_handle")
-    world.push([panel], "first again")  # the planner still holds it: nothing sent
-    assert arm.set_obstacles.call_count == 2
+    world.push([panel], "first again")  # a failed update may leave the planner's world unknown: sent again
+    assert arm.set_obstacles.call_count == 3
 
 
 def test_an_unanswered_update_is_sent_again():

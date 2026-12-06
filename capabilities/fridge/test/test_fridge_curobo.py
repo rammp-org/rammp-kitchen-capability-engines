@@ -132,7 +132,7 @@ def test_the_planner_gets_prefixed_boxes_once_and_clears_them():
     assert chair_stand_in(0.381)["position"][0] + 0.5 == pytest.approx(-0.381)
 
 
-def test_a_refused_update_preserves_the_last_accepted_boxes_and_clears_them():
+def test_a_refused_update_forgets_the_held_boxes_and_clears_them():
     arm = FakeCurobo()
     w = PlannerWorld(arm)
     bad = dict(chair_stand_in(0.1), dims=[1.0, 1.5, 0.0])
@@ -147,7 +147,7 @@ def test_a_refused_update_preserves_the_last_accepted_boxes_and_clears_them():
     arm.set_obstacles = update
     with pytest.raises(dc.Refused, match="refused the fridge's collision boxes"):
         w.push([bad], "second")
-    assert w.loaded == []
+    assert w.loaded is None  # a failed update may leave the planner's world unknown: the next push is sent
     w.clear()
     assert len(arm.world_calls) == 2 and arm.world_calls[-1][:2] == ([], True)
 
