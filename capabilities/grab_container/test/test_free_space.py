@@ -278,3 +278,40 @@ def test_the_blind_spot_round_the_container_is_reachable_but_unseen_table_is_not
     box = C[:2] + np.array([0.0, 0.25])
     fm.blocked |= set(free_space._keys(box[None]))
     assert fm.classify(box[None], C)[0] == "blocked"
+
+
+def test_the_containers_own_not_clear_ring_is_free_but_a_cup_beside_it_is_not():
+    """odom3d marks the container's footprint not clear with a margin, and its depth noise spreads that a few cm
+    past the brim (gen_1_5: cells 13.6 cm from the bowl's centre): that ring is the container's own, not in the
+    way. A cup whose margin starts just past it is."""
+    R, t = scene_camera()
+    own = free_space.OWN_RED_M - 1.5 * free_space.CELL_M  # its outer cells reach out to OWN_RED_M
+    ring = lambda xy: np.linalg.norm(xy - C[:2], axis=1) < own  # noqa: E731
+    fm = free_space.free_map(message(R, t, big_table, ring), K, R, t)
+    ranked = {r["around"]: r for r in free_space.rank(fm, C, free_space.sweep(-90, 90, 15))}
+    assert all(r["free"] and r["blocked"] == 0.0 for r in ranked.values()), ranked
+    cup = _beside_the_corridor(-30.0, free_space.OWN_RED_M - grasp.RING_RADIUS_M + 0.06, 0.0, 0.06)
+    fm = free_space.free_map(message(R, t, big_table, cup), K, R, t)
+    r = free_space.rank(fm, C, [-30.0])[0]
+    assert not r["free"] and r["blocked"] > 0.0, r
+
+
+def test_the_near_edge_band_is_free_away_from_the_tables_ends_only():
+    """The grid's 2 cm cells straddle the near edge: a point within EDGE_BAND_M of it, on the table side but unseen,
+    counts as over the edge -- unless it is within EDGE_END_M of the table's end across (demo-twin: the fridge
+    bay's post stands right beside the counter's edge there)."""
+    R, t = scene_camera()
+    fm = free_space.free_map(message(R, t, near_edge_table()), K, R, t)
+    r = C[:2] / np.linalg.norm(C[:2])
+    s = np.array([-r[1], r[0]])
+    seen_r, seen_s = fm.seen_xy @ r, fm.seen_xy @ s
+    hi = np.percentile(seen_s, 99)
+
+    def at(across):  # unseen, 1 cm onto the table side of its near edge there
+        band = np.abs(seen_s - across) < free_space.NEAR_EDGE_BAND_M
+        p = (seen_r[band].min() + 0.01) * r + across * s
+        fm.clear.discard(free_space._keys(p[None])[0])
+        return fm.classify(p[None], C)[0]
+
+    assert at(C[:2] @ s + 0.25) == "near"  # beside the container (past its blind spot), far from either end
+    assert at(hi - free_space.EDGE_END_M / 2) == "off"  # beside the table's end

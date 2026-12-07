@@ -14,8 +14,12 @@ the brim's edge back CORRIDOR_LENGTH_M along the approach, CORRIDOR_WIDTH_M wide
 - on a cell seen as clear table (and on none seen as not clear); or
 - unseen, within BLIND_SPOT_M of the container: the scene camera's blind spot behind and beside the container
   itself (it hides that much of the table), which the gripper reaches into anyway; or
+- not clear within OWN_RED_M of the container's centre: the container's own mask and tracked box, with odom3d's
+  margin round them and its depth noise, not something beside it; or
 - off the table on the arm's side of it: nearer the arm than the table's near edge (along the arm -> container
-  direction), within the table's breadth (across it). That is where the arm comes from.
+  direction), within the table's breadth (across it). That is where the arm comes from. Within EDGE_BAND_M of
+  that edge counts too (the grid's cells straddle it), but not within EDGE_END_M of the breadth's ends, where a
+  cabinet or a fridge can stand right beside the edge.
 
 Anything else is blocked, never assumed free: a cell seen as not clear (something on the table), the table's far
 part the camera does not see, and past the table's breadth on either side (a wall, a fridge or a microwave beside
@@ -46,6 +50,12 @@ FREE_FRACTION = 1.0  # of the corridor's samples free: all of them. In demo-twin
 BLIND_SPOT_M = RING_RADIUS_M + 0.08  # from the container's centre: the camera's blind spot round it, reachable
 NEAR_EDGE_BAND_M = 0.04  # the table's near edge at a point: its seen cells within this across, nearest the arm
 EDGE_MARGIN_M = 0.01  # a point counts as before the near edge (or within the breadth) by this much
+OWN_RED_M = RING_RADIUS_M + 0.06  # from the container's centre: its own not-clear ring (brim, odom3d's 2 cm
+#   margin, a cell's rounding, depth noise: gen_1_5's bowl marked cells 13.6 cm out). Not the 16 cm blind spot:
+#   demo-twin's cups beside the container fall inside that
+EDGE_BAND_M = 0.02  # off points this far past the near edge, onto the table side, still count as over it
+EDGE_END_M = 0.12  # ... except this close to the breadth's ends (demo-twin: the fridge bay's post beside the counter)
+FREE_KINDS = ("clear", "blind", "near")
 SWEEP_DEG = (0.0, 90.0)  # the angles round the brim tried, counter-clockwise from the point nearest the arm
 #   (negative: clockwise, toward the arm's side of the chair)
 STEP_DEG = 15.0
@@ -66,8 +76,9 @@ class FreeMap:
 
     def classify(self, xy, c):
         """Per point (N, 2) round a container at `c`: "clear" (seen clear table), "blocked" (seen not clear),
-        "blind" (unseen, in the camera's blind spot round the container), "near" (off the table on the arm's side,
-        within its breadth) or "off" (anything else: unseen table, past the breadth)."""
+        "blind" (unseen, in the camera's blind spot round the container; or not clear within OWN_RED_M of it), "near"
+        (off the table on the arm's side, within its breadth) or "off" (anything else: unseen table, past the
+        breadth)."""
         xy = np.asarray(xy, dtype=float)
         keys = _keys(xy)
         out = np.full(len(xy), "off", dtype=object)
@@ -76,7 +87,9 @@ class FreeMap:
         out[clear], out[blocked] = "clear", "blocked"
         rest = ~clear & ~blocked
         c2 = np.asarray(c, dtype=float)[:2]
-        blind = rest & (np.linalg.norm(xy - c2, axis=1) < BLIND_SPOT_M)
+        d = np.linalg.norm(xy - c2, axis=1)
+        out[blocked & (d < OWN_RED_M)] = "blind"
+        blind = rest & (d < BLIND_SPOT_M)
         out[blind] = "blind"
         rest &= ~blind
         if rest.any() and len(self.seen_xy) and np.linalg.norm(c2) > 1e-6:
@@ -89,7 +102,11 @@ class FreeMap:
                 if not (lo_s + EDGE_MARGIN_M <= ps <= hi_s - EDGE_MARGIN_M):
                     continue  # past the breadth: a wall, a fridge
                 band = np.abs(seen_s - ps) < NEAR_EDGE_BAND_M
-                if band.any() and pr < seen_r[band].min() - EDGE_MARGIN_M:
+                if not band.any():
+                    continue
+                edge = seen_r[band].min()
+                inside = lo_s + EDGE_END_M <= ps <= hi_s - EDGE_END_M
+                if pr < edge - EDGE_MARGIN_M or (inside and pr < edge + EDGE_BAND_M):
                     out[i] = "near"
         return out
 
@@ -97,7 +114,7 @@ class FreeMap:
         """Per point (N, 2): free for the gripper (classify: clear, blind or near). Without `c`, clear table only."""
         if c is None:
             return self.on_clear(xy)
-        return np.isin(self.classify(xy, c), ("clear", "blind", "near"))
+        return np.isin(self.classify(xy, c), FREE_KINDS)
 
 
 def _keys(xy):
@@ -161,10 +178,8 @@ def rank(fm, c, angles):
     for around in angles:
         pts = corridor(c, around)
         kinds = fm.classify(pts, c) if len(pts) else np.array([], dtype=object)
-        frac = float(np.isin(kinds, ("clear", "blind", "near")).mean()) if len(pts) else 0.0
-        share = {
-            k: float((kinds == k).mean()) if len(pts) else 0.0 for k in ("clear", "blind", "near", "blocked", "off")
-        }
+        frac = float(np.isin(kinds, FREE_KINDS).mean()) if len(pts) else 0.0
+        share = {k: float((kinds == k).mean()) if len(pts) else 0.0 for k in (*FREE_KINDS, "blocked", "off")}
         out.append({"around": around, "free_fraction": frac, "free": frac >= FREE_FRACTION - 1e-9, **share})
     return out
 

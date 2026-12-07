@@ -96,8 +96,11 @@ from the table's free space (`grab_container/free_space.py`):
    that angle. A
    point is free when it is on clear table; or unseen within 16 cm of the container's centre
    (the scene camera's blind spot round the container, which the gripper reaches into anyway);
-   or off the table on the arm's side, before the table's near edge and within its breadth
-   (where the arm comes from, over the edge nearest the chair).
+   or not clear within 14.4 cm of its centre (the container's own footprint, with odom3d's margin
+   and depth noise); or off the table on the arm's side, before the table's near edge (or within
+   2 cm past it, where the cells straddle the edge, except within 12 cm of the table's ends) and
+   within its breadth (where the arm comes from, over the edge nearest the chair). The arm parked
+   over the table is not counted: odom3d leaves the robot's links out of table_clear.
 1. Anything else is blocked, never assumed free: what stands on the table, the table's far part
    the camera does not see, and past the table's breadth on either side (a wall, a fridge or a
    microwave beside the counter).
