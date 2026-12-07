@@ -85,6 +85,7 @@ import numpy as np
 
 from box_opening import LOGGER as log
 from box_opening.constants import (
+    AIM_MOVING_ENV,
     AIR_ACCEL,
     AIR_CONTROL_ENV,
     AIR_DECEL,
@@ -2707,6 +2708,304 @@ def _lid_z(button_z, up_mm):
     return None if up_mm is None else float(button_z) - float(up_mm) / 1000.0
 
 
+# THE AIM WITHOUT A STOP FOR IT (owner 2026-12-07: "create ... 24"). The look's aim stood the arm at the look pose for
+# its frames: wait_still, the look frame (lid_under_look), then the aim (_aim: REACH_AIM_HITS agreeing hits, up to
+# REACH_AIM_S; 0.9 s of run 4's 4.1 s there, 2026-12-04, at full speed). Its frames are taken while the look flies
+# instead (moving_look, hosted on reach:look after the look's lookahead: what flight that leaves), each placed by the
+# arm's joints at its own stamp (button_aim, THE AIM WHILE THE ARM FLIES), and the aim so taken is USED only where it
+# proves itself: MOVING_HITS hits from poses of their own agreeing within MOVING_AGREE_M, each with the camera under
+# MOVING_SPEED_MAX_MPS at the button, within PRIOR_MAX_M of the find's button, and its lid within LID_PRIOR_TOL_M of
+# the look frame's top where that frame has one (_moving_holds). Anything less: the standing aim, exactly as before.
+# The node's `aim_moving` (constants.AIM_MOVING_ENV, aim_moving_mode): "shadow" (the default) takes it and records it
+# beside the standing aim, which is done and used as before, and how far apart the two are (row 'aim_moving'); "on"
+# uses it where it proves itself; "off" takes none. The owner turns it on from the TUI once the shadow rows agree.
+# What still stands the arm at the look pose with it on: the look frame (lid_under_look: a still arm and a frame, its
+# finder; 0.2-0.6 s), and with the free air in the joint impedance the sight's plan (its wait_still and the lens read
+# at rest, then its own stop and frames at the sight pose: its accuracy). Its knob recheck (judge_knob) is a standing
+# aim, as before. Not flown
+AIM_MOVING_MODES = ("shadow", "on", "off")
+AIM_MOVING_TAG = "reach-aim-moving"
+# After the look's own end (the driver's progress at 1) frames still land that were shot as it ended (a wrist frame
+# arrives ~36 ms after its stamp, and judging one takes 45-75 ms): they are taken for this long more. The arm stands
+# then; a frame from where it stands is no new pose (MOVING_POSE_*)
+AIM_MOVING_TAIL_S = 0.1
+# With no progress heard from the driver the frames stop this many times the look's re-timed flight after it was sent
+# (a run at a quarter speed flies it four times as long), and a second more
+AIM_MOVING_BACKSTOP = 4.0
+
+
+def aim_moving_mode(env=None):
+    """The node's `aim_moving` for this run (constants.AIM_MOVING_ENV): "on" or "off" where it says so; anything else,
+    unset too, "shadow". Read at each call: a run's environment is its own."""
+    value = str((os.environ if env is None else env).get(AIM_MOVING_ENV, "")).strip().lower()
+    return value if value in ("on", "off") else "shadow"
+
+
+@dataclass
+class MovingLook:
+    """The look's aim taken while the arm flies (THE AIM WITHOUT A STOP FOR IT): `mode` (aim_moving_mode), `aimer` (a
+    button_aim.MovingAimer, None where none could be: `why`), `left_s` how much of the look's re-timed flight was left
+    when its frames began, `took_s` how long they were taken for, `past_end_s` how long after the look's end (the
+    driver's progress at 1) the last was judged (None: none after it), `t0` when they began (time.monotonic()),
+    `broke` what raised while they were taken (then none is taken)."""
+
+    mode: str
+    aimer: object = None
+    why: str = None
+    left_s: float = None
+    took_s: float = None
+    past_end_s: float = None
+    t0: float = None
+    broke: str = None  # what raised while its frames were taken: then it is none
+
+    def fix(self):
+        return None if self.aimer is None or self.broke else self.aimer.fix()
+
+    def why_not(self):
+        """Why it did not prove itself, or None where it did."""
+        if self.broke:
+            return self.broke
+        if self.aimer is None:
+            return self.why
+        if self.t0 is None:
+            return "no frames taken while the look flew (%s)" % (self.why or "the look hosted none")
+        return self.aimer.why_not()
+
+    def record(self, standing=None, used=False, why=None):
+        """The run record's 'aim_moving': what was taken in flight and whether it was used (`used`; `why` not), and,
+        `standing` the standing aim's measured point (shadow), how far apart the two are."""
+        fx = self.fix()
+        a = self.aimer
+        hits = [] if a is None else a.hits
+        t0 = hits[0].t if hits else None
+        row = dict(
+            mode=self.mode,
+            proven=fx is not None,
+            used=bool(used),
+            why=why if why is not None else self.why_not(),
+            frames=None if a is None else a.frames,
+            # each hit: where, the camera's speed at the button, kept under the bound, its stamp after the first's
+            hits=[
+                dict(
+                    xyz=[round(v, 4) for v in h.xyz],
+                    speed_mm_s=round(1000 * h.speed_mps, 1) if math.isfinite(h.speed_mps) else None,
+                    kept=h.kept,
+                    at_s=round(h.t - t0, 3),
+                )
+                for h in hits
+            ],
+            fix_hits=None if fx is None else list(fx.hits),
+            measured=None if fx is None else [round(v, 4) for v in fx.measured],
+            press_xyz=None if fx is None else [round(v, 4) for v in fx.xyz],
+            rejects=None if a is None else dict(a.rejects.most_common(8)),
+            left_s=None if self.left_s is None else round(self.left_s, 3),
+            took_s=None if self.took_s is None else round(self.took_s, 3),
+            past_end_s=None if self.past_end_s is None else round(self.past_end_s, 3),
+        )
+        if standing is not None:
+            row["standing"] = [round(float(v), 4) for v in standing]
+            if fx is not None:
+                row["apart_mm"] = round(
+                    1000 * math.hypot(fx.measured[0] - standing[0], fx.measured[1] - standing[1]), 1
+                )
+                row["dz_mm"] = round(1000 * (fx.measured[2] - float(standing[2])), 1)
+            # every hit's distance from the standing aim, beside its speed: what the stamp's error is
+            row["hit_apart_mm"] = [
+                round(1000 * math.hypot(h.xyz[0] - standing[0], h.xyz[1] - standing[1]), 1) for h in hits
+            ]
+        return row
+
+
+def camera_by_joints(lens):
+    """fk_cam for button_aim.pose_from_joints: the wrist camera's (rot, trans) at joints q, the arm's own kinematics
+    (approach._chain) and `lens` (depth_press.lens_in_hand's: the lens from the tool frame and its axes, in the
+    hand's), read with the arm at rest: TF's own placement of the camera, at the joints given."""
+    from box_opening.runtime import approach
+
+    off = np.asarray(lens[0], float)
+    r_hand = np.asarray(lens[1], float)
+
+    def fk_cam(q):
+        R, t = approach._chain().fk(q)
+        R = np.asarray(R, float)
+        return R @ r_hand, np.asarray(t, float) + R @ off
+
+    return fk_cam
+
+
+def moving_look(ctx, watcher, lens, prior_button, mode=None):
+    """The MovingLook for the look's aim at `prior_button` (the find's: its xy, its top the lid it is judged by, as the
+    standing aim's without a look frame), on the watcher's table, `lens` the lens in the hand read at rest (None: no
+    aim in flight). None where `mode` (aim_moving_mode's, by default) is "off"."""
+    from box_opening.perception.button_aim import MovingAimer, pose_from_joints
+
+    mode = aim_moving_mode() if mode is None else mode
+    if mode == "off":
+        return None
+    out = MovingLook(mode)
+    grab = getattr(watcher, "grab", None)
+    if grab is None:
+        out.why = "no wrist camera"
+    elif lens is None:
+        out.why = "no lens in the hand read at rest"
+    elif getattr(watcher, "table_z", None) is None:
+        out.why = "no table to judge the lid on"
+    else:
+        fk_cam = camera_by_joints(lens)
+        client = ctx.client
+
+        def pose_at(t):
+            return pose_from_joints(client.joint_history(), t, fk_cam)
+
+        out.aimer = MovingAimer(
+            grab, ctx.model, watcher.table_z, pose_at, lid_z=prior_button[2], prior_xy=prior_button[:2]
+        )
+    return out
+
+
+def fly_moving_aim(node, client, moving, flight_s):
+    """`moving`'s frames (a MovingLook) while the goal client.execute is flying runs (its last_execution: when it was
+    sent, the driver's progress): from now, what the look's lookahead left of its flight, until the aim proves itself
+    or the look ends (progress 1) and AIM_MOVING_TAIL_S more, or AIM_MOVING_BACKSTOP times the look's re-timed
+    `flight_s` with no progress heard. Spins `node` (frames, joints, the driver's feedback). An abort asked for returns
+    at once (client.execute cancels); a Ctrl+C goes on up."""
+    from box_opening.tasks.press_demo import _spin_detect
+
+    if moving is None or moving.aimer is None:
+        return
+    info = getattr(client, "last_execution", None) or {}
+    t0 = time.monotonic()
+    sent = float(info.get("sent_at", t0))
+    moving.t0 = t0
+    moving.left_s = max(0.0, float(flight_s) - (t0 - sent))
+    backstop = sent + AIM_MOVING_BACKSTOP * float(flight_s) + 1.0
+    ab = getattr(client, "_abort", None)
+    ended = None
+    while True:
+        now = time.monotonic()
+        if ab is not None and ab.requested:
+            break
+        if ended is None and float(info.get("progress", 0.0) or 0.0) >= 1.0:
+            ended = now
+        if (ended is not None and now - ended >= AIM_MOVING_TAIL_S) or now >= backstop:
+            break
+        _spin_detect(node)
+        n0 = moving.aimer.frames
+        if moving.aimer.tick():
+            break
+        if moving.aimer.frames == n0:
+            time.sleep(0.005)
+    end = time.monotonic()
+    moving.took_s = end - t0
+    moving.past_end_s = None if ended is None else end - ended
+
+
+def _moving_holds(moving, look):
+    """Why the aim taken in flight (`moving`, a MovingLook) is not the look's aim (THE AIM WITHOUT A STOP FOR IT), or
+    None where it is: it proved itself, and its lid stands within LID_PRIOR_TOL_M of the look frame's top (`look`,
+    lid_under_look's; None: no such frame)."""
+    from box_opening.perception.button_aim import LID_PRIOR_TOL_M
+
+    if moving is None:
+        return "none taken"
+    fx = moving.fix()
+    if fx is None:
+        return moving.why_not()
+    if look is not None and math.isfinite(fx.lid_z) and abs(fx.lid_z - float(look)) > LID_PRIOR_TOL_M:
+        return "its lid %.0f mm from the look frame's top" % (1000 * (fx.lid_z - float(look)))
+    return None
+
+
+def _moving_aim(watcher, moving, yaw, runner, tag="reach-aim"):
+    """The look's aim as _aim returns it — ((the press point moved AIM_FORWARD_M out, yaw), status, the knob over its
+    lid in mm, the press point as measured) — from the aim taken in flight (`moving`, proven: _moving_holds), with
+    the standing aim's AIM line, its frame saved and the watcher's aim kept as aim_button_at_staging keeps them (the
+    newest of its hits' frame, placed by the joints at its stamp), and its row (`tag`, moving=True)."""
+    from box_opening.perception.button_aim import MOVING_AGREE_M, MOVING_SPEED_MAX_MPS
+    from box_opening.tasks.press_demo import (
+        _table_offset_words,
+        save_aim_frame,
+        table_offset_warning,
+    )
+
+    fx = moving.fix()
+    a = moving.aimer
+    newest = a.hits[max(fx.hits)]
+    s = newest.sighting
+    up_mm = None if fx.above_m is None else 1000.0 * fx.above_m
+    status = "%d of %d hits agree in %d frames, taken while the look flew" % (len(fx.hits), len(a.hits), a.frames)
+    log.info(
+        "[press_demo] AIM: button circle at pixel (%.0f, %.0f) r %.0f px, %.0f mm across, %s above its own lid%s; "
+        "pressing its centre; %d hits from poses of their own agree within %.0f mm, the camera under %.0f mm/s at "
+        "the button (%d hits, %d frames, taken while the look flew)"
+        % (
+            s.uv[0],
+            s.uv[1],
+            s.r_px,
+            1000 * s.diameter_m,
+            "height unknown" if up_mm is None else "%+.1f mm" % up_mm,
+            _table_offset_words(fx.table_off, fx.table_raw),
+            len(fx.hits),
+            1000 * MOVING_AGREE_M,
+            1000 * MOVING_SPEED_MAX_MPS,
+            len(a.hits),
+            a.frames,
+        )
+    )
+    warn = table_offset_warning(fx.table_raw)
+    if warn is not None:
+        log.info(warn)
+    judged = (newest.frame, newest.cam, {})
+    folder = save_aim_frame(watcher.grab, s, tag, frame=judged)
+    watcher.last_aim_frame = (tag, judged, fx.table_raw)  # the lid's room map (reach_lid_off.aim_cloud)
+    watcher.last_aim, watcher.last_aim_capture = tuple(float(v) for v in fx.xyz), folder
+    if runner is not None:
+        runner.note(
+            tag,
+            moving=True,
+            seam_uv=[round(v, 1) for v in s.uv],
+            r_px=round(s.r_px, 1),
+            diameter_mm=round(1000 * s.diameter_m, 1),
+            press_xyz=[round(v, 4) for v in fx.xyz],
+            measured_z=round(fx.measured[2], 4),
+            button_above_lid_mm=None if up_mm is None else round(up_mm, 1),
+            table_offset_mm=round(1000 * fx.table_off, 1) if math.isfinite(fx.table_off) else None,
+            table_offset_raw_mm=round(1000 * fx.table_raw, 1) if math.isfinite(fx.table_raw) else None,
+            table_offset_warn=warn is not None,
+            hits=len(a.hits),
+            frames=a.frames,
+            agreeing=list(fx.hits),
+            capture=None if folder is None else str(folder),
+        )
+    return (aim_forward(fx.xyz), yaw), status, up_mm, tuple(float(v) for v in fx.measured)
+
+
+def look_aim(node, watcher, yaw, prior_button, runner, look, moving):
+    """The look's aim (_aim's four), THE AIM WITHOUT A STOP FOR IT: the one taken in flight (`moving`, a MovingLook or
+    None) where its mode is "on" and it holds (_moving_holds), else the standing aim (_aim) exactly as before, judged
+    by `look` (lid_under_look's top) as ever; the 'aim_moving' row says which and why, and in "shadow" how far the
+    two aims are apart."""
+    if moving is not None and moving.mode == "on":
+        why = _moving_holds(moving, look)
+        if why is None:
+            log.info("[press_demo] AIM: taken while the look flew (aim_moving on): no stand at the look pose for it")
+            got = _moving_aim(watcher, moving, yaw, runner)
+            runner.note("aim_moving", **moving.record(used=True))
+            return got
+        log.info("[press_demo] AIM: not the one taken while the look flew (%s) — aiming from the look pose" % why)
+    lid_z, by_look = _aim_heights(prior_button, look)
+    got = _aim(node, watcher, yaw, lid_z, prior_button[:2], runner, "reach-aim", **by_look)
+    if moving is not None:
+        row = moving.record(standing=got[3], why=_moving_holds(moving, look) if moving.mode == "on" else None)
+        runner.note("aim_moving", **row)
+        if moving.mode == "shadow" and row.get("apart_mm") is not None:
+            log.info(
+                "[press_demo] AIM (shadow): the aim taken while the look flew is %.1f mm from the standing one "
+                "(%+.1f mm in height); the standing one decides" % (row["apart_mm"], row["dz_mm"])
+            )
+    return got
+
+
 # THE PRESS'S TOP (owner 2026-12-04: implement all speed-ups — the press's slow band at the real lid top). A compliant
 # press goes by the highest top it has: the cameras' (the scene camera's, the wrist's own find, the aim's) and the
 # button's top as the container's own model stands it on the table the cameras measured (model_top: its
@@ -4628,7 +4927,33 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
         def ahead_fn(end):
             return look_ahead(ctx, cfg, runner, proven_plan, end, grab, lens)
 
-    res = runner.run([plan.look_leg], execute=True, **({} if ahead_fn is None else {"lookahead": ahead_fn}))
+    # THE AIM WITHOUT A STOP FOR IT: the look's aim taken in flight too, after the lookahead, in what flight it leaves
+    # (aim_moving: shadow, on or off), the lens in the hand read here, the arm at rest
+    moving = None
+    if soft and aim_moving_mode() != "off":
+        from box_opening.tasks import depth_press as dp_moving  # imports this module: not at the top
+
+        lens_now = None
+        try:
+            if getattr(watcher, "grab", None) is not None:
+                lens_now = dp_moving.lens_in_hand(ctx, watcher.grab)
+        except Exception as e:  # noqa: BLE001 - no lens read at rest: no aim in flight, the standing aim decides
+            log.info("[press_demo] (no lens in the hand read for the aim in flight: %s)" % e)
+        moving = moving_look(ctx, watcher, lens_now, prior_button)
+    look_hook = ahead_fn
+    if moving is not None and moving.aimer is not None:  # (none: its row says why, and nothing more is hosted)
+
+        def look_hook(end, _ahead=ahead_fn):
+            out = None if _ahead is None else _ahead(end)
+            try:
+                # the look's flight as the runner re-timed it (look_ahead's)
+                flight = float((getattr(runner, "last_retime", None) or {}).get("duration_s") or 0.0)
+                fly_moving_aim(node, ctx.client, moving, flight)
+            except Exception as e:  # noqa: BLE001 - an aim in flight that raised is none: the standing aim decides
+                moving.broke = "its frames raised %s: %s" % (type(e).__name__, e)
+            return out
+
+    res = runner.run([plan.look_leg], execute=True, **({} if look_hook is None else {"lookahead": look_hook}))
     if ahead_fn is not None and isinstance(getattr(runner, "lookahead_result", None), LookAhead):
         ahead = runner.lookahead_result
         runner.note("look_ahead", **ahead.record(getattr(runner, "lookahead_stood_s", None)))
@@ -4657,8 +4982,8 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
 
     # the lid top by the look's own frame, where it shows one under the look: what the look's aims judge it by
     look = lid_under_look(node, ctx, runner, watcher, prior_button)
-    lid_z, by_look = _aim_heights(prior_button, look)
-    got, status, up_mm, measured = _aim(node, watcher, yaw, lid_z, prior_button[:2], runner, "reach-aim", **by_look)
+    # the aim taken while the look flew where aim_moving is on and it proved itself, else the standing aim as before
+    got, status, up_mm, measured = look_aim(node, watcher, yaw, prior_button, runner, look, moving)
     relooks, no_more = 0, None
     # a compliant run only: a guarded one references its guards at the look pose it flew to (at_look)
     clock = rlo.RunClock(runner) if got is None and soft else None

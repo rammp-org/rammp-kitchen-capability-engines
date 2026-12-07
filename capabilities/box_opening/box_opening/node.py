@@ -60,7 +60,7 @@ from rammp_orchestrator_interfaces.msg import ActionAvailability
 from rammp_orchestrator_interfaces.srv import Control
 
 from . import LOGGER, guide, line_up, ui_text
-from .constants import AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_dir
+from .constants import AIM_MOVING_ENV, AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_dir
 from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
 from .runtime.abort import EXIT_HALTED, EXIT_LINE_UP_HOLDS, EXIT_NOT_LINED_UP
@@ -128,6 +128,13 @@ PARAMS = {
     # one motion to under the button, as flown on 2026-11-12. In position it follows its path closely and
     # does not give way to what it meets in the air. Not flown
     "air_control": "position",
+    # the look's aim taken while the arm flies to the look pose (constants.AIM_MOVING_ENV, tasks/reach_press: THE AIM
+    # WITHOUT A STOP FOR IT; owner 2026-12-07): "shadow" (the default), taken and recorded beside the aim from the
+    # look pose, which decides as before (the run record's aim_moving rows say how far apart the two are); "on", the
+    # one taken in flight decides where it proves itself (3 hits from poses of their own agreeing within 3 mm, the
+    # camera slow enough at each), else the aim from the look pose as before, the arm then not standing for it;
+    # "off", none taken in flight. Anything else reads as "shadow". Not flown
+    "aim_moving": "shadow",
     # the scene camera checked against the wrist camera (constants.CAMERA_CHECK_ENV, perception/camera_check):
     # "run" (the default), wherever both cameras are known to have the same container the run measures how
     # far apart they have it and turns its own reading of the scene camera by that for the rest of the run;
@@ -3010,6 +3017,7 @@ class Capability(CapabilityEngine):
         if self._param("state_dir"):
             env["BOX_OPENING_STATE"] = self._param("state_dir")
         env[AIR_CONTROL_ENV] = self._air_control()
+        env[AIM_MOVING_ENV] = str(self._param("aim_moving") or PARAMS["aim_moving"])
         env[CAMERA_CHECK_ENV] = self._camera_check()
         for name, var in (("planner_worlds_as", PLANNER_WORLDS_AS_ENV), ("planner_worlds_dir", PLANNER_WORLDS_DIR_ENV)):
             if self._param(name):  # unset: whatever the node's own environment says, as BOX_OPENING_BODY_LAYERS

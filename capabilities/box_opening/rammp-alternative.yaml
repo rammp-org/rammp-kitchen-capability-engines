@@ -122,6 +122,12 @@ params:
   # "impedance" (every leg in the driver's joint impedance, one motion to under the button, as flown
   # 2026-11-12). "position" is not flown yet. Any other value is refused before anything runs
   air_control: position
+  # the look's aim taken while the arm flies to the look pose (docs/interface.md, "The aim in flight"):
+  # "shadow" (the default: taken and recorded beside the aim from the look pose, which decides as before;
+  # the run record's aim_moving rows say how far apart the two are), "on" (the one taken in flight decides
+  # where it proves itself, else the aim from the look pose as before) or "off" (none taken in flight).
+  # Turn it "on" from the TUI once the shadow rows agree. Anything else reads as "shadow". Not flown
+  aim_moving: shadow
   # the UI bridge's node: the base class's panel calls (ctx.update_user_panel) go to its
   # request_user_input, with the token each execution's goal carries
   ui_bridge_node_name: ui_bridge_node

@@ -33,6 +33,11 @@ MISSION_FRAMES_ENV = "BOX_OPENING_MISSION_FRAMES"
 # the scene camera is turned by it for the rest of that run; "none", the scene camera as its mount has it,
 # as before 2026-11-20. Nothing is carried from one run to the next.
 CAMERA_CHECK_ENV = "BOX_OPENING_CAMERA_CHECK"
+# The look's aim taken while the arm flies (the node's `aim_moving`, tasks/reach_press.aim_moving_mode; owner
+# 2026-12-07: "create ... 24"): "shadow" (unset, or anything else, too), the aim taken in flight computed and recorded
+# beside the standing aim, which decides as before; "on", the one taken in flight decides where it proves itself,
+# else the standing aim; "off", none taken in flight, as before 2026-12-07
+AIM_MOVING_ENV = "BOX_OPENING_AIM_MOVING"
 
 
 def _env_on(name, env=None):

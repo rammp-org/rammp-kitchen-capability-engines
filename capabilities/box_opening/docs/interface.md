@@ -1432,6 +1432,7 @@ passes them as a params file.
 | `ui_line_up_s`        | `0.0`                  | How long (s) a line-up of a goal from the UI waits for the person. Above `0` it is the deployment's word that its orchestrator restarts its 120 s at every progress item (rammp-orchestrator e17c625 and later); the package's fragment says `300.0`. `0.0`: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s of the goal). See "How long a line-up may take" for where it is `0.0` whatever is set                                                                                                                                                                                         |
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `air_control`         | `"position"`           | How the arm flies the free air: `position` (the default since 2026-12-04, owner: "implement all" the speed-ups), the looks, the way in's free-air lines and home in position control, fast and close to their path, a short stand while the springs come in before the press, then the press, the grip's contact and the set-down on them as ever; `impedance`, every leg in the driver's joint impedance (as flown 2026-11-12 to 12-04). `position` is not flown                                                                                                                                                                            |
+| `aim_moving`          | `"shadow"`             | The look's aim taken while the arm flies to the look pose (see "The aim in flight"): `"shadow"`, taken and recorded beside the aim from the look pose, which decides as before; `"on"`, the one taken in flight decides where it proves itself, else the aim from the look pose; `"off"`, none taken in flight. Anything else reads as `"shadow"`. Not flown |
 | `check_open`          | `false`                | After the press, whether the run looks at the knob: `false` (owner 2026-12-03: "after the press, assume the box opened"), one press, then the grip straight from its hold, with no look from over the lid or from the look pose and no press once more; where no hold felt the button, or that grip missed, the grip from the look pose with no look, its own regrip its only retry. `true`: the look after the press, and the press once more where the knob reads flush, as flown to 2026-12-03. `false` is not flown                                                                                                                      |
 | `allow_execute`       | `false`                | `true` only for attended runs; `false`: `open_box` unavailable, nothing runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `container`           | `"ankou_pink.yaml"`    | The container's config, in the image's `config/containers`, or a path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -1483,6 +1484,35 @@ pressed, and the arm leaves up and back clear of the box before home, as it
 does where the stroke's own goal does not start. The default, `impedance`, is
 the run as flown; any other value is refused before anything runs
 (`bad_config`). `position` has not been flown.
+
+### The aim in flight
+
+At the look pose the arm used to stand for the aim: a still arm, the look's own
+frame, then wrist frames until two hits agree (0.9 s of a full-speed run's 4.1 s
+there, run 4 of 2026-12-04). With `aim_moving` the aim's frames are also taken
+while the look flies its last stretch, in what flight the look's lookahead
+leaves, each placed by the arm's measured joints at the frame's own stamp
+(the driver's `/joint_states` either side of it, interpolated; never the
+newest joints) through the lens in the hand read before the look, with the arm
+at rest. That aim is taken only where it proves itself: 3 hits from camera
+poses of their own (2 mm or 0.01 rad apart) agreeing within 3 mm, the camera
+under 50 mm/s at the button at each (a frame's stamp may be ~30 ms from its
+pixels: 1.5 mm at that speed), within the standing aim's 150 mm of the
+scene camera's button, and its lid within 30 mm of the look frame's top.
+Anything less, and the aim from the look pose as before.
+
+- `shadow` (the default): both are made, the one from the look pose decides,
+  and the run record's `aim_moving` row says what was taken in flight (each
+  hit, its speed, its distance from the standing aim) and how far apart the
+  two aims are (`apart_mm`, `dz_mm`).
+- `on`: where the aim in flight proves itself it decides (`reach-aim` row with
+  `moving: true`, the `AIM:` line saying "taken while the look flew"), and the
+  arm does not stand for the aim; else the aim from the look pose.
+- `off`: none taken in flight.
+
+The look's own frame (the lid under the look) and, with `air_control:
+impedance`, the sight's plan still stand the arm at the look pose. A knob read
+neither flush nor up is still looked at once more from there. Not flown.
 
 ### The sight before the press
 

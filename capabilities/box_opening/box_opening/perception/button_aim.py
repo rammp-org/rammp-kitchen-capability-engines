@@ -1115,6 +1115,22 @@ class StillDepth:
         self.cam, self.depths = None, []
 
 
+def agreed_table_offset(pairs, raw=False):
+    """The wrist's table against the one it was given (m) over hits' (accepted, raw) offsets (ButtonSighting's):
+    the median of the accepted ones when at least two agree within TABLE_AGREE_M (the most that do), else nan
+    (ButtonAimer.table_offset_m); `raw`, the median of the raw ones, accepted or not."""
+    if raw:
+        vals = [v for _a, v in pairs if np.isfinite(v)]
+        return float(np.median(vals)) if vals else float("nan")
+    vals = sorted(a for a, _v in pairs if np.isfinite(a))
+    best = []
+    for i, lo in enumerate(vals):
+        near = [v for v in vals[i:] if v - lo <= TABLE_AGREE_M]
+        if len(near) > len(best):
+            best = near
+    return float(np.median(best)) if len(best) >= 2 else float("nan")
+
+
 _NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
 
@@ -1310,17 +1326,7 @@ class ButtonAimer:
         most that do), else nan — a hit whose offset was not accepted counts
         for nothing. raw: the median of their raw offsets, accepted or not,
         for the aim's note: drift shows there before it fails a run."""
-        pairs = [self.table_offsets[i] for i in self._judged()]
-        if raw:
-            vals = [v for _a, v in pairs if np.isfinite(v)]
-            return float(np.median(vals)) if vals else float("nan")
-        vals = sorted(a for a, _v in pairs if np.isfinite(a))
-        best = []
-        for i, lo in enumerate(vals):
-            near = [v for v in vals[i:] if v - lo <= TABLE_AGREE_M]
-            if len(near) > len(best):
-                best = near
-        return float(np.median(best)) if len(best) >= 2 else float("nan")
+        return agreed_table_offset([self.table_offsets[i] for i in self._judged()], raw=raw)
 
     def fix(self, measured=False):
         """The press point when enough hits agree (agreeing_fix: the median
@@ -1351,4 +1357,293 @@ class ButtonAimer:
             self.hits,
             self.frames,
             "" if self.last_why is None else " (last reject: %s)" % self.last_why,
+        )
+
+
+# THE AIM WHILE THE ARM FLIES (owner 2026-12-07: "create ... 24"; tasks/reach_press, aim_moving). The look's aim
+# stood the arm at the look pose for its frames (run 4 of 2026-12-04 at full speed: 0.9 s of its 4.1 s there). Its
+# frames are taken while the look flies its last stretch instead, each placed by the arm's measured joints AT ITS OWN
+# STAMP: the driver's /joint_states readings either side of it (stamped when the arm was measured, client
+# .JointSample), interpolated (joints_at), never the newest joints, through the lens in the hand read with the arm at
+# rest (depth_press.lens_in_hand). TF's pose at a stamp is /tf's 16 Hz interpolated, where /joint_states comes at 49.
+# The aim is TAKEN only where it proves itself (MovingAimer.fix); anything less, and the look's standing aim decides.
+MOVING_HITS = 3  # at least this many hits, each from a camera pose of its own (MOVING_POSE_*) ...
+# ... agreeing pairwise in base xy within this: the brief's LOOK_AGREE_M (depth_press's look, 3 mm), the stricter of it
+# and the standing aim's own AGREE_M (4 mm), so hits that agree here agree there
+MOVING_AGREE_M = 0.003
+# Hits from one pose are one look, three times: they say nothing of the placement. A hit counts as its own pose where
+# the lens stands this far from every other's or is turned this far from it (half the still test's 4 mm / 0.02 rad)
+MOVING_POSE_M = 0.002
+MOVING_POSE_RAD = 0.01
+# How far a frame's stamp may stand from the moment its pixels show (s). The OAK stamps its capture, not the middle
+# of its exposure: half an indoor auto exposure (up to ~33 ms at its frame rate: 17 ms), its device clock synced to
+# the host's (a few ms), and the camera's lag against the arm that the camera's stamp_offset_s has never had
+# measured (0.0 in both camera configs): 30 ms in all. The shadow rows (reach_press, aim_moving) say each hit's
+# speed beside its distance from the standing aim: they measure it.
+MOVING_STAMP_ERR_S = 0.030
+# The error one hit's place may carry: half MOVING_AGREE_M, so two hits each that far off still agree, and the fix,
+# their median, is within it of where it is
+MOVING_PLACE_M = 0.5 * MOVING_AGREE_M
+# The camera's speed at the button (m/s: the lens's own speed plus its turn rate times the range) a hit may be taken
+# at: MOVING_PLACE_M over MOVING_STAMP_ERR_S, 50 mm/s. The blur of a moving camera (its speed times the exposure,
+# 1.7 mm at 50 mm/s and 33 ms) is centred on the exposure's middle: it softens the circle's seam, it does not move
+# its centre. The depth paired with the colour (depth_source.PAIR_TOL_S, 40 ms) reads its disc at most 2 mm off
+# where the colour has it at this speed: on a 44 mm button, the disc's median the same
+MOVING_SPEED_MAX_MPS = MOVING_PLACE_M / MOVING_STAMP_ERR_S
+# The /joint_states readings either side of a stamp at most this far apart (s): 20 ms at the driver's 49 Hz, one
+# reading dropped 41 ms. Interpolated over that at the look's decelerations (~1 m/s^2 at the hand) a reading is
+# off by a.dt^2/8, 0.3 mm
+MOVING_JOINT_GAP_S = 0.05
+MOVING_WINDOW = 8  # a fix is sought among the newest this many hits taken
+
+
+def _stamp_of(stamp):
+    """A header stamp (sec, nanosec) in seconds."""
+    return float(stamp.sec) + 1e-9 * float(stamp.nanosec)
+
+
+def joints_at(samples, t, gap_max=MOVING_JOINT_GAP_S):
+    """The arm's joints at stamp `t` (s, the driver's clock) from `samples` (client.JointSample, oldest first),
+    interpolated between the two readings either side of it by their stamps, a continuous joint the short way round:
+    (q, (reading before, reading after), None, False), or (None, None, why, wait) — `wait` True where no reading after
+    `t` has been heard yet (the frame is asked again once one is). Never the newest joints: a stamp past the newest
+    reading waits, one before the oldest, or between two readings over `gap_max` apart, is refused. Readings with no
+    stamp (heard, not measured) are not used."""
+    from box_opening.geometry import ang_diff
+
+    kept = [s for s in samples if getattr(s, "stamp", None)]
+    if not kept:
+        return None, None, "no stamped joints heard", True
+    if t > kept[-1].stamp:
+        return None, None, "no joints heard after its stamp yet", True
+    if t < kept[0].stamp:
+        return None, None, "its stamp is older than the joints kept", False
+    if len(kept) < 2:
+        return None, None, "one stamped reading of the joints", True
+    i = next(k for k in range(1, len(kept)) if kept[k].stamp >= t)
+    a, b = kept[i - 1], kept[i]
+    gap = b.stamp - a.stamp
+    if not 0.0 < gap <= gap_max:
+        return None, None, "the joints either side of its stamp are %.0f ms apart" % (1000 * gap), False
+    f = (t - a.stamp) / gap
+    return [float(qa) + f * ang_diff(qb, qa) for qa, qb in zip(a.q, b.q, strict=False)], (a, b), None, False
+
+
+def _turn_rad(ra, rb):
+    """The angle (rad) between two rotations."""
+    r = np.asarray(ra, float).T @ np.asarray(rb, float)
+    return float(np.arccos(np.clip((float(np.trace(r)) - 1.0) / 2.0, -1.0, 1.0)))
+
+
+def pose_from_joints(samples, t, fk_cam, gap_max=MOVING_JOINT_GAP_S):
+    """The camera's pose at stamp `t` by the arm's joints then (joints_at) through `fk_cam(q)` -> (rot, trans), and its
+    motion between the readings either side: ((rot, trans), (lens speed m/s, turn rate rad/s), None, False), or
+    (None, None, why, wait) as joints_at."""
+    q, pair, why, wait = joints_at(samples, t, gap_max)
+    if q is None:
+        return None, None, why, wait
+    rot, trans = fk_cam(q)
+    a, b = pair
+    dt = float(b.stamp) - float(a.stamp)
+    ra, ta = fk_cam(a.q)
+    rb, tb = fk_cam(b.q)
+    v = float(np.linalg.norm(np.asarray(tb, float) - np.asarray(ta, float))) / dt
+    return (np.asarray(rot, float), np.asarray(trans, float)), (v, _turn_rad(ra, rb) / dt), None, False
+
+
+@dataclass
+class MovingHit:
+    """One frame's button while the arm flew (MovingAimer): `xyz` the press point, `above` the knob over its lid,
+    `lid_z` the lid ring's height, `table` (accepted, raw) the table offset (ButtonSighting's); `cam` (rot, trans) the
+    camera by the joints at its stamp `t` (s); `speed_mps` the camera's speed at the button (lens speed + turn rate x
+    range), `kept` whether it was under the bound (MOVING_SPEED_MAX_MPS); `sighting` and `frame` (the snapshot) for the
+    aim's capture."""
+
+    xyz: tuple
+    above: float
+    lid_z: float
+    table: tuple
+    cam: tuple
+    t: float
+    speed_mps: float
+    kept: bool
+    sighting: object = None
+    frame: object = None
+
+
+@dataclass
+class MovingFix:
+    """A moving aim that proved itself (MovingAimer.fix): `xyz` the press point with its z raised by the agreed table
+    offset as ButtonAimer.fix's, `measured` as the hits measured it, `above_m` the knob over its lid (median, None
+    where none said), `lid_z` the lid ring (median), `table_off`/`table_raw` (agreed_table_offset), `hits` the
+    indices into MovingAimer.hits it is made of."""
+
+    xyz: tuple
+    measured: tuple
+    above_m: float
+    lid_z: float
+    table_off: float
+    table_raw: float
+    hits: list
+
+
+class MovingAimer:
+    """The look's aim from frames shot while the arm flies (THE AIM WHILE THE ARM FLIES): each new frame (colour with
+    its own depth, never fused: no two are from one pose) placed by `pose_at(t)` (pose_from_joints' return for the
+    frame's stamp plus the grabber's stamp_offset_s), judged as the standing aim judges it (find_button, `lid_z`,
+    `prior_xy`, on `table_z`), its hit kept only under MOVING_SPEED_MAX_MPS at the button. A fix (fix) is MOVING_HITS
+    kept hits from poses of their own agreeing within MOVING_AGREE_M, within PRIOR_MAX_M of `prior_xy`: nothing less."""
+
+    def __init__(self, grab, model, table_z, pose_at, lid_z=None, prior_xy=None):
+        self.grab = grab
+        self.model = model
+        self.table_z = float(table_z)
+        self.pose_at = pose_at
+        self.lid_z = None if lid_z is None else float(lid_z)
+        self.prior_xy = None if prior_xy is None else (float(prior_xy[0]), float(prior_xy[1]))
+        self.frames = 0
+        self.hits = []  # every hit, kept or too fast (MovingHit)
+        self.rejects = Counter()  # why frames were turned down (reject_kind), once a frame and reason
+        self.last_why = None
+        self._last_stamp = None
+        self._last_depth_stamp = None
+        self._last_reject = None
+        self._fix = None
+
+    def _reject(self, why, stamp):
+        self.last_why = why
+        kind = reject_kind(why)
+        if (stamp, kind) != self._last_reject:
+            self._last_reject = (stamp, kind)
+            self.rejects[kind] += 1
+        return False
+
+    def tick(self):
+        """One frame if there is a new one: True once the aim has proved itself (fix)."""
+        from box_opening.perception.d405 import frame_snapshot
+        from box_opening.perception.depth_source import depth_key, depth_paired
+
+        if self._fix is not None:
+            return True
+        g = self.grab
+        f = frame_snapshot(g)
+        if f.color is None or f.depth is None or f.k is None or f.color_stamp is None:
+            return self._reject("no wrist frame yet", None)
+        stamp = (f.color_stamp.sec, f.color_stamp.nanosec)
+        if stamp == self._last_stamp:
+            return False
+        paired, why = depth_paired(f, self._last_depth_stamp)
+        if not paired:
+            return self._reject(why, stamp)  # not consumed: its depth may land yet (ButtonAimer.tick)
+        t = _stamp_of(f.color_stamp) + float(getattr(g, "stamp_offset_s", 0.0) or 0.0)
+        cam, speed, why, wait = self.pose_at(t)
+        if cam is None and wait:
+            return self._reject(why, stamp)  # not consumed: the joints after its stamp land in a moment
+        self._last_stamp = stamp
+        self._last_depth_stamp = depth_key(f)
+        self.frames += 1
+        if cam is None:
+            return self._reject(why, stamp)
+        rot, trans = cam
+        s, why = find_button(
+            f.color,
+            f.depth,
+            f.k,
+            rot,
+            trans,
+            self.table_z,
+            self.model,
+            dist=f.dist,
+            lid_z=self.lid_z,
+            prior_xy=self.prior_xy,
+        )
+        if s is None:
+            return self._reject(why, stamp)
+        v, w = speed
+        at_button = float(v) + float(w) * float(s.range_m)
+        kept = bool(np.isfinite(at_button) and at_button <= MOVING_SPEED_MAX_MPS)
+        self.hits.append(
+            MovingHit(
+                xyz=tuple(float(c) for c in s.xyz),
+                above=float(s.above_lid_m),
+                lid_z=float(s.lid_z_m),
+                table=(float(s.table_offset_m), float(s.table_offset_raw_m)),
+                cam=(rot, trans),
+                t=t,
+                speed_mps=at_button,
+                kept=kept,
+                sighting=s,
+                frame=f,
+            )
+        )
+        if not kept:
+            return self._reject(
+                "the camera at %.0f mm/s at the button (over %.0f)" % (1000 * at_button, 1000 * MOVING_SPEED_MAX_MPS),
+                stamp,
+            )
+        self._fix = self._prove()
+        return self._fix is not None
+
+    def _apart(self, i, j):
+        """Whether hits i and j were seen from camera poses of their own (MOVING_POSE_*)."""
+        (ra, ta), (rb, tb) = self.hits[i].cam, self.hits[j].cam
+        moved = float(np.linalg.norm(np.asarray(ta, float) - np.asarray(tb, float)))
+        return moved >= MOVING_POSE_M or _turn_rad(ra, rb) >= MOVING_POSE_RAD
+
+    def _agree(self, i, j):
+        a, b = self.hits[i].xyz, self.hits[j].xyz
+        return math.hypot(a[0] - b[0], a[1] - b[1]) <= MOVING_AGREE_M
+
+    def _prove(self):
+        kept = [i for i, h in enumerate(self.hits) if h.kept][-MOVING_WINDOW:]
+        for c in sorted(itertools.combinations(kept, MOVING_HITS), key=lambda c: c[::-1], reverse=True):
+            if all(self._agree(i, j) and self._apart(i, j) for i, j in itertools.combinations(c, 2)):
+                return self._fix_of(list(c))
+        return None
+
+    def _fix_of(self, idx):
+        hs = [self.hits[i] for i in idx]
+        measured = tuple(float(v) for v in np.median(np.asarray([h.xyz for h in hs], float), axis=0))
+        if self.prior_xy is not None:
+            if math.hypot(measured[0] - self.prior_xy[0], measured[1] - self.prior_xy[1]) > PRIOR_MAX_M:
+                return None  # (every hit was within it already: find_button_oblique's own cut)
+        off = agreed_table_offset([h.table for h in hs])
+        raw = agreed_table_offset([h.table for h in hs], raw=True)
+        xyz = (measured[0], measured[1], measured[2] - off) if np.isfinite(off) and off < 0.0 else measured
+        ups = [h.above for h in hs if np.isfinite(h.above)]
+        lids = [h.lid_z for h in hs if np.isfinite(h.lid_z)]
+        return MovingFix(
+            xyz=xyz,
+            measured=measured,
+            above_m=float(np.median(ups)) if ups else None,
+            lid_z=float(np.median(lids)) if lids else float("nan"),
+            table_off=off,
+            table_raw=raw,
+            hits=list(idx),
+        )
+
+    def fix(self):
+        """The MovingFix where the aim has proved itself, else None."""
+        return self._fix
+
+    def why_not(self):
+        """Why there is no fix yet, in the run's words."""
+        kept = [h for h in self.hits if h.kept]
+        if self._fix is not None:
+            return None
+        if len(kept) < MOVING_HITS:
+            return "%d hit%s under %.0f mm/s at the button (%d in all, %d frames), %d needed%s" % (
+                len(kept),
+                "" if len(kept) == 1 else "s",
+                1000 * MOVING_SPEED_MAX_MPS,
+                len(self.hits),
+                self.frames,
+                MOVING_HITS,
+                "" if self.last_why is None else "; last reject: %s" % self.last_why,
+            )
+        return "no %d of its %d hits under %.0f mm/s agree within %.0f mm from poses of their own" % (
+            MOVING_HITS,
+            len(kept),
+            1000 * MOVING_SPEED_MAX_MPS,
+            1000 * MOVING_AGREE_M,
         )
