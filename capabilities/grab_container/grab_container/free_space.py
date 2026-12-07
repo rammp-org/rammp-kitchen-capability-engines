@@ -201,7 +201,7 @@ def free_angles(table_clear, camera, c, angles, log, wait_s=WAIT_S):
         best = max(ranked, key=lambda r: r["free_fraction"])
         raise Abort(
             f"no clear approach on the table between {min(angles):+.0f}° and {max(angles):+.0f}° round the container "
-            f"(best {best['around']:+.0f}°: {best['free_fraction']:.0%} of its corridor on clear table) -- "
+            f"(best {best['around']:+.0f}°: {best['free_fraction']:.0%} of its corridor free) -- "
             "move what is beside it, or the container"
         )
     return free, ranked

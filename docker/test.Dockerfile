@@ -37,13 +37,13 @@ RUN printf '%s\n' '#!/bin/sh' 'set -e' \
 WORKDIR /ws
 RUN mkdir src \
     && fetch-commit rammp-org/rammp-interfaces-ros2 ${INTERFACES_REF} /tmp/interfaces \
-    && cp -r /tmp/interfaces/rammp_arm_interfaces /tmp/interfaces/rammp_base_interfaces \
+    && cp -R /tmp/interfaces/rammp_arm_interfaces /tmp/interfaces/rammp_base_interfaces \
         /tmp/interfaces/rammp_common_interfaces /tmp/interfaces/rammp_orchestrator_interfaces \
         /tmp/interfaces/rammp_ui_bridge_interfaces src/ \
     && fetch-commit rammp-org/RAMMP-CuRobo ${CUROBO_REF} /tmp/curobo \
-    && cp -r /tmp/curobo/rammp_curobo_interfaces src/ \
+    && cp -R /tmp/curobo/rammp_curobo_interfaces src/ \
     && fetch-commit rammp-org/kinova-gen3-ros2 ${KINOVA_REF} /tmp/kinova \
-    && cp -r /tmp/kinova/kinova_gen3_description src/ \
+    && cp -R /tmp/kinova/kinova_gen3_description src/ \
     && rm -rf /tmp/interfaces /tmp/curobo /tmp/kinova
 
 RUN . /opt/ros/humble/setup.sh && colcon build --event-handlers console_direct-
@@ -53,7 +53,7 @@ RUN git clone -q --filter=blob:none --no-checkout https://github.com/dhyi-svg/fe
     && git -C /tmp/fd sparse-checkout set src/feeding_deployment/assets/robot \
     && git -C /tmp/fd checkout -q ${CORNELL_REF} \
     && mkdir -p /fixtures \
-    && cp -r /tmp/fd/src/feeding_deployment/assets/robot /fixtures/cornell \
+    && cp -R /tmp/fd/src/feeding_deployment/assets/robot /fixtures/cornell \
     && rm -rf /tmp/fd
 
 # One URDF per robot, rendered from its mount.yaml exactly as description.launch.py does.
