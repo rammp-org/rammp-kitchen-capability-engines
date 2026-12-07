@@ -380,15 +380,29 @@ class Capability(CapabilityEngine):
         params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
         object) on the door's own opened state, written by execute() below on a real success: open_door_ui refused
         once it's already open, close_door_ui refused while it isn't -- unknown (never touched) counts as closed,
-        matching a microwave that starts shut (box_opening's own gate, same pattern)."""
+        matching a microwave that starts shut (box_opening's own gate, same pattern). `open` additionally refuses
+        while the gripper holds anything (rammp-kitchen-capability-engines#86); `close` has no such check -- the
+        gripper may be empty or already holding food placed inside, and closing with food in it is fine.
+
+        `world_state_checking_bypass` (rammp-orchestrator#15), true by default, skips both the opened and the
+        gripper checks -- a dev/debug convenience for iterating on world-state criteria one capability at a time."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        if world_state.get("world_state_checking_bypass", True):
+            return offered
         opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        holding = (world_state.get("gripper") or {}).get("holding")
         action_of = {"open_door_ui": "open", "close_door_ui": "close"}
         out = []
         for a in offered:
             wants_open = action_of[a.action_id] == "open"
-            why = "the microwave door is already open" if wants_open and opened else ""
-            why = why or ("the microwave door is already closed" if not wants_open and not opened else "")
+            if wants_open and holding:
+                why = f"the gripper holds {holding}: empty it before opening the door"
+            elif wants_open and opened:
+                why = "the microwave door is already open"
+            elif not wants_open and not opened:
+                why = "the microwave door is already closed"
+            else:
+                why = ""
             out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
         return out
 

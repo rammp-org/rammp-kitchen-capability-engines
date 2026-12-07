@@ -44,12 +44,16 @@ EngineError, Cancelled = engine_classes()
 class FakeCtx:
     def __init__(self):
         self.progressed = []
+        self.updated_objects = []
 
     def checkpoint(self):
         pass
 
     def progress(self, action_id, pct, message="", pausable=True):
         self.progressed.append((pct, message, pausable))
+
+    def update_object(self, instance_id, **fields):
+        self.updated_objects.append((instance_id, fields))
 
     def cancelled(self):
         return False
@@ -75,6 +79,7 @@ def node(scope, mock_fail_repeat=1):
     n.mock = True
     n.cfg = {"allow_execute": True, "base_max_speed": 1.0, "mock_fail_repeat": mock_fail_repeat}
     n._mock_attempts = {}
+    n.instance_id = "fridge_1"
     n.get_logger = Mock(return_value=Mock())
     return n
 
@@ -96,9 +101,11 @@ def test_cycles_through_every_open_failure_then_always_succeeds(scope):
         assert raised.value.error_code == kind
         if kind == "refused":
             assert message in str(raised.value)
+    assert ctx.updated_objects == []  # no failure ever updates the object state
     # every entry has had its turn: the mock succeeds unconditionally
     result = run_open(n, ctx)
     assert result == {"executed": False, "mock": True}
+    assert ctx.updated_objects == [("fridge_1", {"opened": True})]
 
 
 def test_close_cycles_through_every_failure_then_succeeds(scope):
@@ -108,6 +115,15 @@ def test_close_cycles_through_every_failure_then_succeeds(scope):
             run_close(n, ctx)
         assert raised.value.error_code == kind
     assert run_close(n, ctx) == {"executed": False, "mock": True}
+    assert ctx.updated_objects == [("fridge_1", {"opened": False})]
+
+
+def test_mock_dry_run_does_not_update_the_object_state(scope):
+    """execute=False (a dry run, mocked just as a real one): nothing moved, so the object state is left alone --
+    mirrors the real (non-mock) path's own `if execute:` gate."""
+    n, ctx = node(scope, mock_fail_repeat=0), FakeCtx()
+    assert n._execute("open", {"execute": False}, ctx) == {"executed": False, "mock": True}
+    assert ctx.updated_objects == []
 
 
 def test_repeat_2_fires_each_failure_twice_before_the_next(scope):

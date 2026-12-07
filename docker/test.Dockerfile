@@ -35,6 +35,7 @@ RUN printf '%s\n' '#!/bin/sh' 'set -e' \
     && chmod +x /usr/local/bin/fetch-commit
 
 WORKDIR /ws
+# hadolint ignore=SC2336
 RUN mkdir src \
     && fetch-commit rammp-org/rammp-interfaces-ros2 ${INTERFACES_REF} /tmp/interfaces \
     && cp -r /tmp/interfaces/rammp_arm_interfaces /tmp/interfaces/rammp_base_interfaces \
@@ -49,6 +50,7 @@ RUN mkdir src \
 RUN . /opt/ros/humble/setup.sh && colcon build --event-handlers console_direct-
 
 # Cornell arm model (URDF + meshes), straight from the students' repo.
+# hadolint ignore=SC2336
 RUN git clone -q --filter=blob:none --no-checkout https://github.com/dhyi-svg/feeding-deployment /tmp/fd \
     && git -C /tmp/fd sparse-checkout set src/feeding_deployment/assets/robot \
     && git -C /tmp/fd checkout -q ${CORNELL_REF} \

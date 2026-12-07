@@ -744,7 +744,10 @@ class FoodPicker:
 
     def _plan_drink_grasp(self, model, q0, point):
         """Placeholder: a drink (cup/bottle) is picked the same way as a food container for now.
-        TODO: drink-specific grasp (e.g. a side grip around the body, instead of a brim pinch)."""
+        TODO: drink-specific grasp (e.g. a side grip around the body, instead of a brim pinch).
+        TODO: once this is real, confirm run()'s gripper.holding write (below, by instance id)
+        still fires for a drink pick the same as it does for food -- it is written generically,
+        not keyed off grasp_strategy, so it should need no change here, but re-check."""
         return self._plan_food_grasp(model, q0, point)
 
     def _tracked_frame(self, still_ns):
@@ -903,6 +906,14 @@ class FoodPicker:
         tool = model.fk(np.asarray(self._arm.raw_joints(), dtype=float))[:3, 3]
         log(f"pick done: holding the container, tool at {np.round(tool, 3).tolist()}")
         ctx.progress("leave", 100.0, f"holding {taking} outside the fridge")
+        # world state: record what the gripper now holds, by instance id -- a tracked id takes
+        # priority (plan() checked tracking before a tap), else whichever was tapped. Neither is
+        # set only for a one-shot SAM3-prompt pick (no tap, no tracked label) -- CLI/dev-only, not
+        # reachable from the touchscreen (the one button is `peer`, and its tap always hands off a
+        # tracked-or-tapped id to `pick`), so there is nothing to skip for in the real UI flow.
+        held = plan["summary"].get("tracked_instance") or plan["summary"].get("tapped")
+        if held:
+            ctx.write_world_state(gripper={"holding": held})
         return jsonable(
             {
                 **out,

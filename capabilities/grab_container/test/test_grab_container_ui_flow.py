@@ -714,7 +714,11 @@ def test_availability_refuses_grab_while_the_gripper_already_holds_something(sco
     """Not merely omitted (it still applies to this object) -- refused with a reason, box_opening's own gate,
     so a second tupperware stays blocked until the first is let go elsewhere."""
     node = scope["Capability"]()
-    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
+    world_state = {
+        "objects": {"obj": {"perception_class": "food_container"}},
+        "gripper": {"holding": "fd1"},
+        "world_state_checking_bypass": False,
+    }
     offered = node.availability("obj", world_state)
     assert [a.action_id for a in offered] == ["grab_by_brim"]
     assert offered[0].available is False
@@ -723,7 +727,18 @@ def test_availability_refuses_grab_while_the_gripper_already_holds_something(sco
 
 def test_availability_allows_grab_when_the_gripper_holds_nothing(scope):
     node = scope["Capability"]()
-    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": None}}
+    world_state = {
+        "objects": {"obj": {"perception_class": "food_container"}},
+        "gripper": {"holding": None},
+        "world_state_checking_bypass": False,
+    }
+    offered = node.availability("obj", world_state)
+    assert offered[0].available is True
+
+
+def test_world_state_checking_bypass_defaults_true_and_ignores_gripper_holding(scope):
+    node = scope["Capability"]()
+    world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
     offered = node.availability("obj", world_state)
     assert offered[0].available is True
 
