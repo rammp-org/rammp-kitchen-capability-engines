@@ -55,9 +55,13 @@ EDGE_MARGIN_M = 0.01  # a point counts as within a facing side's length by this 
 OWN_RED_M = RING_RADIUS_M + 0.06  # from the container's centre: its own not-clear ring (brim, odom3d's 2 cm
 #   margin, a cell's rounding, depth noise: gen_1_5's bowl marked cells 13.6 cm out). Not the 16 cm blind spot:
 #   demo-twin's cups beside the container fall inside that
-EDGE_BAND_M = 0.02  # unseen points this far inside a facing side of the table's box still count as over the edge
+EDGE_BAND_M = 0.06  # unseen points this far inside a facing side of the table's box still count as over the edge:
+#   odom3d leaves the counter's last few cm before its front edge out of the top (gen_1_5, 18 placements on the
+#   microwave counter, 2026-12-07: 2 cm found a free heading in 14 of them over -45..+45, 6 cm in 16)
 EDGE_END_M = 0.12  # ... except this close to the side's ends (demo-twin: the fridge bay's post beside the counter)
 FREE_KINDS = ("clear", "blind", "near")
+# the node's free_space_* parameters set the constants above (corridor, free fraction, blind spot, own ring, edge band
+# and ends): node.FREE_SPACE_PARAMS
 SWEEP_DEG = (0.0, 90.0)  # the angles round the brim tried, counter-clockwise from the point nearest the arm
 #   (negative: clockwise, toward the arm's side of the chair)
 STEP_DEG = 15.0
@@ -240,10 +244,11 @@ def rank(fm, c, angles):
     return out
 
 
-def free_angles(table_clear, camera, c, angles, log, wait_s=WAIT_S):
+def free_angles(table_clear, camera, c, angles, log, wait_s=WAIT_S, after=None):
     """The approach angles (largest first) whose corridor is on clear table, and every angle's ranking. Abort when
-    no table_clear comes (odom3d down) or no angle is free: nothing is assumed free."""
-    msg = table_clear.wait(wait_s)
+    no table_clear comes (odom3d down) or no angle is free: nothing is assumed free. `after` (time.monotonic()): only
+    a table_clear received after it counts (the arm just moved out of the scene camera's view)."""
+    msg = table_clear.wait(wait_s, after=after)
     if msg is None:
         raise Abort(f"no {TABLE_CLEAR_TOPIC} -- is odom3d up? (the table's free space picks the approach)")
     R, t = camera._raw_pose_in_base(frame=msg.header.frame_id)

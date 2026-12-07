@@ -64,6 +64,19 @@ params:
   approach_sweep_deg: [0.0, 90.0]
   approach_step_deg: 15.0
   table_clear_topic: /perception/table_clear
+  # An executing grab goes home before it reads the free space, and uses a table_clear from after it got there: an
+  # arm parked low over the table hides it from the scene camera and reads as an obstacle. false: read it where the
+  # arm is (the orchestrator's selection then goes straight to the view).
+  free_space_from_home: true
+  # The corridor each angle needs free, and what counts as free in it (m from the brim's edge or the container's
+  # centre; docs/interface.md, "Approach angle"). Floats: write 0.25, not a bare integer.
+  free_space_corridor_length_m: 0.25   # back from the brim's edge along the approach
+  free_space_corridor_width_m: 0.12    # across it
+  free_space_free_fraction: 1.0        # of its points free: all of them
+  free_space_blind_spot_m: 0.1643      # unseen table this close to the container's centre is free
+  free_space_own_red_m: 0.1443         # not-clear table this close to it is the container's own
+  free_space_edge_band_m: 0.06         # unseen table this far inside the table box's near side is over the edge
+  free_space_edge_end_m: 0.12          # ... except this close to that side's ends (a cabinet or a post beside it)
   # The streamed approach's and raise's speeds (and the approach's turning rate) x this.
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.
