@@ -162,3 +162,29 @@ def test_fitted_mouth_selects_home_before_camera_detection():
     take.follow_view.assert_called_once_with(model, home, reference, (0.90, 0.35), check, log)
     take.prepare_home.assert_called_once_with(node.arm, shifted, True, 0.3, ctx, log)
     camera.WristCamera.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["_finish_grasp", "_move_to_grasp"])
+@pytest.mark.parametrize("cavity_model", [False, True])
+def test_staged_grasp_refuses_missing_or_incompatible_plan_before_arm_calls(tmp_path, method, cavity_model):
+    refused = type("Refused", (Exception,), {})
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {method, "_staged_plan"},
+        json=json,
+        place_motion=SimpleNamespace(Refused=refused),
+    )
+    node = cls()
+    node.arm = Mock()
+    node.state_dir = tmp_path
+    node.cfg = {"cavity_model": cavity_model}
+    if cavity_model:
+        # A prior legacy staging record must not make this cavity action resumable.
+        plan = tmp_path / "plans/first_insertion_latest.json"
+        plan.parent.mkdir()
+        plan.write_text(json.dumps({"summary": {"cavity_model": False}}))
+    reason = "cannot resume a cavity-model take-out" if cavity_model else "no staged first-insertion plan"
+    with pytest.raises(refused, match=reason):
+        getattr(node, method)(Mock(), True, Mock(), Mock())
+    assert node.arm.mock_calls == []

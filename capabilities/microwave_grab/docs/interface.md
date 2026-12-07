@@ -346,6 +346,11 @@ layer geometry for the PyBullet checks used by `move_to_grasp` and `finish_grasp
 The capability reads this robot configuration locally. cuRobo manages its own robot
 collision scene and receives only the added microwave boxes.
 
+These actions require a deliberately staged legacy insertion and
+`cavity_model: false`. A stopped cavity-model take-out may be holding the
+container inside the oven. The staged actions refuse that state and require
+operator assistance.
+
 ### Cavity-registered door and retrieval HOME
 
 The door's saved handle-to-hinge span and height supply its dimensions. Its

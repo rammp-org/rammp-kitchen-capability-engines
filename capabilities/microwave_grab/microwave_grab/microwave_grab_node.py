@@ -742,9 +742,15 @@ class Capability(CapabilityEngine):
         return result
 
     def _staged_plan(self):
-        """The last take_out stop_after_first_insertion record. Refused if it was planned with the cavity model: the
-        staged actions rebuild a level, open-handed grasp and check it with padded boxes (cavity_model:=false only)."""
-        saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        """Load a deliberately staged legacy insertion. Cavity attempts cannot use the staged actions."""
+        if self.cfg.get("cavity_model"):
+            raise place_motion.Refused(
+                "the staged grasp actions require cavity_model:=false; cannot resume a cavity-model take-out"
+            )
+        try:
+            saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        except FileNotFoundError as error:
+            raise place_motion.Refused("no staged first-insertion plan to continue") from error
         if saved["summary"].get("cavity_model"):
             raise place_motion.Refused(
                 "the saved first insertion was planned with the cavity model (pitched hand, gripper part-closed): the "
