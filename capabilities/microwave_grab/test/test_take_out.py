@@ -547,3 +547,22 @@ def test_explicit_motion_scale_uses_driver_trajectory_without_legacy_move(motion
     assert execute.call_args.args[2] is plan
     assert execute.call_args.args[4] == 0.3
     arm.move_joints.assert_not_called()
+
+
+def test_fk_flange_and_tip_follow_the_live_tool_offset():
+    """Model.fk reads rammp_arm.TOOL_Z when called: self.arm sets it from the robot's URDF after import
+    (0.134 on gen_1_5, 0.120 the default), so a value captured at import is 14 mm off."""
+    from scipy.spatial.transform import Rotation
+
+    tree = ast.parse((Path(__file__).parents[1] / "microwave_grab/place_motion.py").read_text())
+    model = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Model")
+    fk = next(n for n in model.body if isinstance(n, ast.FunctionDef) and n.name == "fk")
+    arm_api = SimpleNamespace(TOOL_Z=0.120)
+    sim = SimpleNamespace(tool_pose=lambda scene, rb, q: ([0.5, 0.0, 0.3], [0.0, 0.0, 0.0, 1.0]))
+    scope = dict(np=np, Rotation=Rotation, sim=sim, rammp_arm=arm_api)
+    exec(compile(ast.Module(body=[fk], type_ignores=[]), "fk", "exec"), scope)
+    me = SimpleNamespace(scene=None, rb=None, flange_to_tip=0.25)
+    arm_api.TOOL_Z = 0.134  # as self.arm does once it has the URDF
+    assert scope["fk"](me, None, "flange")[2, 3] == pytest.approx(0.3 - 0.134)
+    assert scope["fk"](me, None, "tip")[2, 3] == pytest.approx(0.3 + 0.25 - 0.134)
+    assert scope["fk"](me, None)[2, 3] == pytest.approx(0.3)
