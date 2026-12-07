@@ -41,7 +41,7 @@ params:
   # The arm driver's contact thresholds (N.m, joints 1..7) while an executed open holds or pushes the door, during
   # the close's arm motion and during close_base's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes
   # back afterwards. A value above the driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused
-  # and the action runs on the default.
+  # and the action runs on the thresholds the driver has.
   open_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
   close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   close_base_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]

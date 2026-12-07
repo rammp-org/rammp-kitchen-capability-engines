@@ -83,8 +83,14 @@ at the handle, before the gripper closes. It asks for the driver's default,
 follows the pull is over, and when the action ends, whether it finished,
 failed or was cancelled. The look, the approach and a grasp retry's retreat
 run on the default. `release_only` and the push after a wheelchair move raise
-them for the whole action. If the default does not come back, the node logs
-an error and asks again when the next action starts. The values are the
+them for the whole action. What follows the pull stays raised to its end: a
+push-open's wheelchair move, a pull-only open's moves round the door, and the
+move to `open_hook_home_preset` when that is set. If the default does not
+come back, the node logs an error and asks again when the next action starts.
+An open that stops with the hand on the handle has the default back while the
+door may still load the wrist. The driver's contact stop also watches a still
+arm: if that load is over the default, the arm stops on contact and needs
+`/clear_faults` before `release_only` can open the gripper. The values are the
 default with joints 5 and 6 at the driver's ceiling of 7. They come from the four December 6 pulls,
 with the driver's observer replayed over each run's joint states at about
 23 Hz. The two that finished peaked at 5.3 N·m on joint 5 and 5.5 on joint 6.
@@ -93,6 +99,8 @@ profile the open used then. Joints 1–4 peaked at 8.8, 7.6, 6.7 and 7.4, and
 joint 7 at 0.9. The close's arm motion runs on `close_contact_thresholds`,
 the default with joints 5 and 6 at the 6 N·m the loose profile gave them:
 over two closes that day no joint passed 3.4 N·m, and joint 6 reached 1.4.
+That motion is one joined trajectory, so its moves to the push start are
+raised as well.
 `close_base` has not been recorded. Its push and the back-off off the door
 run on `close_base_contact_thresholds`, the same values; the reach around the
 door before it and the move home after it run on the default.

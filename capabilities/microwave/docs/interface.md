@@ -40,8 +40,10 @@ The measured peaks are the driver's observer replayed over each run's joint stat
 23 Hz; the driver's own 1 kHz monitor can see higher ones. Joints 5 and 6 are at the driver's
 `contact_thresholds_ceiling` of 7. The driver refuses a value above its ceiling, and one it
 refuses or doesn't answer never stops the action: it runs on the thresholds the driver has.
-A failed open that ends with the hand on the handle has the default back while the door
-still loads the wrist.
+An open that ends with the hand on the handle (one that failed there, or one with `push_open`
+false) has the default back while the door still loads the wrist. The driver's contact stop
+also watches a still arm: if that load is over the default, the arm stops on contact and
+needs `/clear_faults` before the gripper can open.
 
 ## Publishes
 
