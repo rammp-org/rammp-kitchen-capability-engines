@@ -26,10 +26,7 @@ def panel_text(phase: str, message: str = "") -> str:
     if phase == "searching":
         if message.startswith("fridge detected"):
             return "Fridge found. Let go of the joystick: the arm moves in front of it by itself."
-        return (
-            "In front of the fridge. Its back wall isn't detected yet: move the joystick to look "
-            "around."
-        )
+        return "The fridge's back wall isn't detected yet: move the joystick to look around."
     if phase == "teleop":
         return "Move the joystick to look around. Let go to hold the camera still."
     if phase in ("detect", "plan", "grasp"):  # take_out: its own messages read well
