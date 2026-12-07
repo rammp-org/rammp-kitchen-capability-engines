@@ -41,16 +41,19 @@ How it works:
    depth poorly: the control panel, 3.8 cm right of the opening and 1.9 cm (`RECESS`) proud of the
    frame, hides the opening's right side from the scene camera on the chair's right (on the robot's
    frames of 2026-12-06 the mask alone was 2 to 6 deg off). Where depth sees the panel's face (at
-   least 300 points on one upright plane, 4.8 to 11 cm right of the fitted opening and within 12 deg
+   least 150 points on one upright plane, 4.8 to 11 cm right of the fitted opening and within 12 deg
    of its turn), that plane gives the turn and, `RECESS` behind it, the frame plane; only the
-   opening's place across and up is then fitted to the mask, with the part the panel's edge hides
-   left out of the rectangle. Without it the mask's fit stands. `fit` reports `panel_points` (`None`:
-   not used) and `mask_yaw_deg`.
+   opening's place across and up is then fitted to the mask. Both fits leave the part of the opening
+   the panel's edge hides out of the projected rectangle. Without the face the mask's fit stands,
+   and the frame's depth (next step) decides whether it is good enough. `fit` reports `panel_points`
+   (`None`: not used) and `mask_yaw_deg`.
 1. **Depth checks the fit.** The camera must be in front of the opening; at least 90% of what is
    seen through it (the mask 1.5 cm in from its edge, at least 50 depth points) must lie between 1 cm
    and the oven's depth plus 3 cm behind the fitted plane; and when the frame around the opening has
    at least 50 depth points (a ring just outside the mask, leaving out points more than 5 cm in front
-   of the plane, such as the arm), their median must be within 5 cm of the plane.
+   of the plane, such as the arm), their median must be within 1.5 cm of the plane (with the panel's
+   face it was within 0.6 cm on every robot frame; a mask-only fit that is centimetres off, as seen
+   from far to the side, is refused here).
 1. **The point** follows from the dimensions: centred sideways, `DEPTH / 2` behind the frame plane,
    `FLOOR` above the opening's bottom edge.
 
@@ -139,9 +142,10 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    margin over `clear_min`, from each joint's radius; the samples skipped are clear by that bound); the
    tilt stays within `tilt_max_deg` of the start on the side shift, the transit, the line in and the
    line down; cuRobo's end is on the pre-insert pose and the line in stays on its line and ends on the
-   target (1 cm, 2 deg); the line down must reach 1 cm below where the box's bottom meets the glass.
-   From where the box's bottom meets the glass on the line down (where the model has the lowering
-   stop), the release is planned: the hand pitched `RELEASE_TILT_DEG` (10 deg) nose-down about the
+   target (1 cm, 2 deg). The line down ends at the release height: the container's base (5.9 cm under
+   the tool) `release_above_m` over the glass, the hand's underside 2 cm over it (with
+   `release_above_m` \< 0 it must instead reach 1 cm below where the box's bottom meets the glass, and
+   the contact stop ends it). From the line's end the release is planned: the hand pitched `RELEASE_TILT_DEG` (10 deg) nose-down about the
    tool frame, and from there the level line back out along the heading to above the pre-insert pose's
    x, y at that height, the hand's orientation kept (only that it stays on its line is checked).
    With `cavity_model`, **every leg is then checked at true size** (`check_route`, joint steps of at
@@ -149,8 +153,7 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    container (level and sagging) at least `clear_min` from the cavity's boxes and the door, except that
    the sagging container is not held to the glass (it may brush it on the way in). On the lowering,
    the release tilt and the back-out (fingers at `RELEASE_OPEN`, no container) nothing is held to the
-   cavity's floor, which the lowering stops on; everything else still is. The model has the lowering
-   stop where the level container's base meets the glass (tool 5.9 cm over it). Without `cavity_model`
+   cavity's floor; everything else still is. Without `cavity_model`
    none of this is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
    the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
@@ -162,8 +165,13 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    `insert_speed` peak nothing turns faster than about 37 deg/s. Only its end is checked: within 1 cm /
    2 deg of the target. The line down is the checked one when the arm is within `REUSE_TOL_DEG` (0.3
    deg) of it, otherwise planned again from where the arm is (its tilt checked). Then Walter's
-   lowering: settle in joint impedance for `settle_s`, down until the glass stops it (the lower finger
-   touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
+   lowering: settle in joint impedance for `settle_s`, then down the line to the release height and
+   hold there. Reaching the line's end without a contact is the normal case: in the twin (2026-12-07)
+   a sagging container's far edge is on the glass about 2 cm before, it levels as the hand comes down,
+   and nothing stalls the arm, so the contact stop never fired and the release was withheld. The
+   contact stop is kept as a guard: a contact ends the line early (hold `hold_press` below it), and a
+   hand that ends more than `early_stop` above where the base meets the glass lets nothing go. The
+   descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
    recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
@@ -324,6 +332,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `depth_topic`, `camera_info_topic`, `detections_topic`              | the scene camera's                          | locate's topics (the 3D detections are not used)                                                                                                                                                                                  |
 | `above`                                                             | 0.09                                        | m, the tool over the glass at the end of the line in                                                                                                                                                                              |
 | `descent_m`                                                         | 0.20                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                                                                    |
+| `release_above_m`                                                   | 0.01                                        | m, the lowering ends with the container's base (5.9 cm under the tool) this far over the glass and lets go there; the contact stop only ends it early. \< 0: lower until the contact stop (`descent_m`)                           |
 | `closer`                                                            | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                                                      |
 | `side_shifts_cm`                                                    | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                                                                                                                                      |
 | `heading_offsets_deg`                                               | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                                                                    |

@@ -324,3 +324,73 @@ def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_pl
     record.write_text("{}")
     with pytest.raises(Refused, match="can't build the microwave's collision model"):
         scope["_cavity_obstacles"](node, oven)
+
+
+def lowering(release_above, stops_at=None):
+    """place_motion.lower on a one-joint arm whose joint is its tool height: the line down from 0.30 to the release
+    at 0.279 over glass at 0.21 (base 5.9 cm under the tool, 1 cm over the glass), no contact stop. `stops_at`: where
+    the arm ends instead of the line's end. Returns (the hold's joints, the log)."""
+
+    class Refused(Exception):
+        pass
+
+    def fk(q, link=None):
+        T = np.eye(4)
+        T[2, 3] = float(np.ravel(q)[0])
+        return T
+
+    arm = SimpleNamespace(q=np.array([0.30]), last_error="")
+    arm.raw_joints = lambda: arm.q
+    arm.ee_state = lambda: SimpleNamespace(position=[0.0, 0.0, float(arm.q[0])], linear=[0.0, 0.0, 0.0])
+
+    def move_joints(line, **kwargs):
+        arm.q = np.array([line[-1][0] if stops_at is None else stops_at])
+        return True
+
+    arm.move_joints = move_joints
+    scope = dict(
+        np=np,
+        time=SimpleNamespace(monotonic=lambda: 0.0),
+        Refused=Refused,
+        SUCCESSFUL=0,
+        SETTLE_WAIT_S=1.0,
+        SETTLE_STILL_S=0.2,
+        STILL_AFTER_S=1.0,
+        _unwrap_from=lambda q, qs: np.asarray(qs, dtype=float),
+        hold_goal=lambda arm, q, gains, hold_s=0.5: SimpleNamespace(error_code=0, error_string=""),
+        wait_still=lambda *args, **kwargs: True,
+        exit_impedance=lambda arm, log: None,
+        descent_speed_scale=lambda meet, speed, cart: 1.0,
+        rammp_arm=SimpleNamespace(CART_SPEED=0.16, joint_trajectory=lambda q, line, lengths, scale: ([0.0, 1.0],)),
+        VzContact=lambda stop: SimpleNamespace(update=lambda vz: False),
+        contact_gate=lambda *args: True,
+        compliant=lambda gains: gains,
+        hold_point=lambda line, line_z, z: None,
+    )
+    production(["lower"], scope)
+    zs = np.arange(0.30, 0.279 - 1e-9, -0.002)
+    cfg = dict(gains=dict(kq=[80.0]), settle_s=0.2, table_z=0.21, bowl_depth=0.059, lower_speed=0.12, vz_stop=-0.01)
+    cfg.update(hold_press=0.003, early_stop=0.03, release_above_m=release_above)
+    log = []
+    rec = SimpleNamespace(phase="", poll=lambda arm: (arm.ee_state(), True))
+    model = SimpleNamespace(fk=fk)
+    return scope, lambda: scope["lower"](arm, model, (zs, zs.reshape(-1, 1)), cfg, rec, log.append), log
+
+
+def test_lowering_lets_go_at_the_release_height_without_a_contact():
+    _, lower, log = lowering(0.01)
+    hold = lower()
+    assert hold[0] == pytest.approx(0.28, abs=0.0021)
+    assert any("release height" in line for line in log)
+
+
+def test_lowering_without_a_release_height_still_needs_the_contact():
+    scope, lower, _ = lowering(-1.0)
+    with pytest.raises(scope["Refused"], match="without stopping on anything"):
+        lower()
+
+
+def test_lowering_held_up_well_above_the_glass_does_not_let_go():
+    scope, lower, _ = lowering(0.01, stops_at=0.31)
+    with pytest.raises(scope["Refused"], match="NOT letting go"):
+        lower()

@@ -494,7 +494,9 @@ def exit_impedance(arm, log):
 def lower(arm, model, descent, cfg, rec, log):
     """Lower along `descent` (plan.plan_descent's (zs, qs)) until contact, then hold. Returns the
     hold's joints (where the release starts). Raises Refused (nothing let go) if it didn't settle,
-    nothing stopped it, or it stopped well above the table; the arm is then out of impedance."""
+    nothing stopped it, or it stopped well above the table; the arm is then out of impedance. With
+    release_above_m >= 0 the line ends at the release height: reaching its end without a contact is the
+    normal case (hold there), and the contact stop only ends it early."""
     zs, qs = descent
     gains = cfg["gains"]
     line = _unwrap_from(arm.raw_joints(), qs)  # the short way round from the measured joints
@@ -547,16 +549,20 @@ def lower(arm, model, descent, cfg, rec, log):
         f"where the table should be ({meet * 100:.0f}% down); contact = vz back up to {cfg['vz_stop'] * 100:+.1f} cm/s"
     )
     ok = arm.move_joints(line[1:], cart_lengths=lengths, speed_scale=scale, impedance=compliant(gains), monitor=monitor)
-    if state["z"] is None:
+    if state["z"] is None and not (ok and cfg.get("release_above_m", -1.0) >= 0):
         raise fail(
             f"went down {length * 100:.0f} cm without stopping on anything"
             if ok
             else f"the descent failed ({arm.last_error})"
         )
 
-    # 3. hold a little below the contact point
-    q = hold_point(line, line_z, state["z"] - lag - cfg["hold_press"])
-    hold_q = np.asarray(arm.raw_joints() if q is None else q, dtype=float)
+    # 3. hold a little below the contact point, or at the line's end (the release height)
+    if state["z"] is None:
+        log(f"at the release height ({length * 100:.1f} cm down) without a contact stop")
+        hold_q = np.asarray(line[-1], dtype=float)
+    else:
+        q = hold_point(line, line_z, state["z"] - lag - cfg["hold_press"])
+        hold_q = np.asarray(arm.raw_joints() if q is None else q, dtype=float)
     hold_goal(arm, hold_q, gains)
     wait_still(arm, STILL_AFTER_S, rec=rec)
     z_tool = float(model.fk(arm.raw_joints())[2, 3])
@@ -566,7 +572,7 @@ def lower(arm, model, descent, cfg, rec, log):
             f"STOPPED: the hand stopped at tool z={z_tool:.3f}, {rest * 100:.0f} cm above where the bottom meets "
             "the table -- it hit something else; NOT letting go (holding in impedance)"
         )
-    log(f"contact at tool z={z_tool:.3f}")
+    log(f"holding at tool z={z_tool:.3f}, {rest * 100:+.1f} cm from where the bottom meets the table")
     return hold_q
 
 
@@ -1036,11 +1042,19 @@ def line_floor(floor_z):
     return floor_z + max(BOX_BELOW - PRESS_BELOW, MIN_TOOL_HEIGHT)
 
 
-def plan_down(model, q, floor_z, log=None, length=0.0):
+def plan_down(model, q, floor_z, log=None, length=0.0, release_above=-1.0):
     """The straight line down from q (plan_descent), required to reach DESCENT_BELOW_MEET below where the
     box's bottom meets the glass; and its part above that meeting point (what the check covers: the lower
     finger touches the glass ~1.3 cm before the box does on the arm model). `length` > 0 aims the line that far
-    below q's tool (descent_m) instead of at line_floor: the contact stop, not the line's end, ends it."""
+    below q's tool (descent_m) instead of at line_floor: the contact stop, not the line's end, ends it.
+    `release_above` >= 0 (release_above_m) instead ends the line where the container's base, CONTAINER_BELOW under
+    the tool, is that far over the glass: the release height, all of it checked."""
+    if release_above >= 0:
+        end_z = floor_z + CONTAINER_BELOW + release_above
+        zs, qs = _stage("descent", plan_descent, model, q, end_z, log=log)
+        if zs[-1] > end_z + PATH_STEP:
+            raise StageFailed("descent", f"the line down reaches tool z {zs[-1]:.3f}, not the release at {end_z:.3f}")
+        return (zs, qs), list(qs), len(zs) - 1
     end_z = float(model.fk(np.asarray(q, dtype=float))[2, 3]) - length if length > 0 else line_floor(floor_z)
     zs, qs = _stage("descent", plan_descent, model, q, end_z, log=log)
     meet = floor_z + BOX_BELOW
@@ -1075,7 +1089,9 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
     end_off, end_turn = end_pose_error(model, line[-1], target, h)
     if end_off > END_TOL or end_turn > END_TOL_DEG:
         raise StageFailed("check", f"the line in ends {end_off * 100:.1f} cm / {end_turn:.1f} deg off the target")
-    descent, upper, _ = plan_down(model, line[-1], floor_z, log, cfg.get("descent_m", 0.0))
+    descent, upper, _ = plan_down(
+        model, line[-1], floor_z, log, cfg.get("descent_m", 0.0), cfg.get("release_above_m", -1.0)
+    )
     check_tilt(model, [("descent", upper, LINE_STEP_DEG)], R0, tilt_max)
     # the release and back-out, from where the model has the lowering stop
     i_hold = contact_index(descent, floor_z, BOX_BELOW if held is None else CONTAINER_BELOW)
@@ -1287,7 +1303,9 @@ def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts
         descent=dict(
             from_z=round(float(zs[0]), 3),
             to_z=round(float(zs[-1]), 3),
-            meets_glass_z=round(oven.floor_z + BOX_BELOW, 3),
+            meets_glass_z=round(
+                oven.floor_z + (CONTAINER_BELOW if c.get("release_above_m", -1.0) >= 0 else BOX_BELOW), 3
+            ),
         ),
         attempts=attempts,
     )
@@ -1387,17 +1405,20 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
             descent = res["descent"]
             log(f"line down: as checked (the arm within {REUSE_TOL_DEG:g} deg of its start)")
         else:
-            descent, upper, _ = plan_down(model, q_in, floor_z, log, c.get("descent_m", 0.0))
+            descent, upper, _ = plan_down(
+                model, q_in, floor_z, log, c.get("descent_m", 0.0), c.get("release_above_m", -1.0)
+            )
             check_tilt(model, [("descent", upper, LINE_STEP_DEG)], R0, c["tilt_max_deg"])
     except Refused as e:
         raise Refused(f"STOPPED in the oven, holding the container, not lowering: {e}") from e
     zs = descent[0]
+    below = CONTAINER_BELOW if c.get("release_above_m", -1.0) >= 0 else BOX_BELOW
     log(
-        f"line down: tool z {zs[0]:.3f} -> {zs[-1]:.3f}; the box meets the glass at tool z "
-        f"{floor_z + BOX_BELOW:.3f} (the lower finger touches ~1.3 cm before it)"
+        f"line down: tool z {zs[0]:.3f} -> {zs[-1]:.3f}; the container's base meets the glass at tool z "
+        f"{floor_z + below:.3f}"
     )
     rec = Recorder()
-    cfg = {**c, "table_z": floor_z, "bowl_depth": BOX_BELOW}
+    cfg = {**c, "table_z": floor_z, "bowl_depth": below}
     path = None
     try:
         ctx.progress("lower", 0.0)
