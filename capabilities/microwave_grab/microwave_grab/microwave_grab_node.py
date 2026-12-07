@@ -73,7 +73,7 @@ from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 
-from . import collision_world, microwave_detection, place_motion, rim_detection, take_out, ui_text
+from . import collision_world, dock_zone, microwave_detection, place_motion, rim_detection, take_out, ui_text
 
 # the fridge take-out's own settings: take_out's setting <- this node's parameter
 FRIDGE_TAKE = {
@@ -105,6 +105,7 @@ PARAMS = {
     # take_out with the whole cavity in cuRobo's world (collision_world, "the whole cavity"): the floor, glass,
     # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
     "cavity_model": True,
+    "dock_check": True,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
     # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
     # holder's brim; 20 deg leaves 7.6 mm in the PyBullet check, twin run 2026-12-04)
@@ -327,7 +328,7 @@ def _hand_note(action_id, phase, site="microwave"):
 
 
 @contextmanager
-def _started(what):
+def _started(what, inside_dock=False):
     """Around the part of an action that runs the arm: any refusal from it reads "STOPPED ..." (the arm may have
     moved, so a UI action never offers it again), whatever its own wording (e.g. a check after the approach)."""
     try:
@@ -335,7 +336,12 @@ def _started(what):
     except place_motion.Refused as e:
         if str(e).startswith("STOPPED"):
             raise
-        raise place_motion.Refused(f"STOPPED during the {what}: {e}") from e
+        detail = (
+            f"The chair is in the zone; the planner refused: {e}"
+            if inside_dock and "cuRobo refused:" in str(e)
+            else str(e)
+        )
+        raise place_motion.Refused(f"STOPPED during the {what}: {detail}") from e
 
 
 class _PhaseCtx:
@@ -383,6 +389,7 @@ class Capability(CapabilityEngine):
 
     def __init__(self, **node_kwargs):
         super().__init__("microwave_grab", **node_kwargs)
+        from rclpy.parameter import Parameter
         from rclpy.qos import DurabilityPolicy, QoSProfile
         from sensor_msgs.msg import Image
 
@@ -391,6 +398,10 @@ class Capability(CapabilityEngine):
             Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        for axis in dock_zone.AXES:
+            name = f"dock_{axis}"
+            # The deployment supplies the bounds. An unset typed parameter has no value.
+            self.cfg[name] = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -532,7 +543,9 @@ class Capability(CapabilityEngine):
                 return self._move_to_grasp(model, execute, ctx, log)
             if action_id == "take_out":
                 if site == "microwave":
-                    with self._grab_collision_world(ctx, log, bool(params.get("use_saved_scene", False))) as scene:
+                    with self._grab_collision_world(
+                        ctx, log, bool(params.get("use_saved_scene", False)), check_dock=True
+                    ) as scene:
                         checker = place_motion.Checker(model, scene["metadata"]["obstacles"])
                         try:
 
@@ -1044,13 +1057,17 @@ class Capability(CapabilityEngine):
                 insert_speed=0.16 * scale,
                 impedance_speed=0.16 * scale,
             )
+        inside_dock = bool(scene and scene.get("dock", {}).get("inside"))
         ctx.checkpoint()
         try:
             q0 = take_out.prepare_home(
                 self.arm, c["take_home_joints"], execute, c["take_approach_speed_scale"], ctx, log
             )
         except (place_motion.Refused, ArmRefused) as error:
-            raise EngineError("home_failed", _site_words(str(error), site), recoverable=True) from error
+            message = _site_words(str(error), site)
+            if inside_dock and message.startswith("take-out home failed:"):
+                message = f"The chair is in the zone; the planner refused: {message}"
+            raise EngineError("home_failed", message, recoverable=True) from error
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
@@ -1080,7 +1097,12 @@ class Capability(CapabilityEngine):
         ctx.progress("plan", 0.0)
         ctx.checkpoint()
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
-        legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
+        try:
+            legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
+        except place_motion.Refused as error:
+            if inside_dock:
+                raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
+            raise
         if stop_after_first_insertion:
             summary = dict(
                 stopped_at="first_insertion",
@@ -1101,7 +1123,7 @@ class Capability(CapabilityEngine):
             )
             if not execute:
                 return {"executed": False, "plan": summary}
-            with _started("first-insertion"):
+            with _started("first-insertion", inside_dock):
                 result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
             return {**result, "plan": summary}
         T_pre = model.fk(legs["approach"][-1])
@@ -1155,19 +1177,49 @@ class Capability(CapabilityEngine):
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
-        with _started("take-out"):
+        with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         return {**result, "plan": summary}
 
+    def _check_dock(self, fit, log):
+        pose = dock_zone.pose_from_fit(fit)
+        bounds = [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
+        if not self.cfg["dock_check"] and all(pair is None for pair in bounds):
+            record = dict(pose=dict(zip(dock_zone.AXES, pose, strict=True)), inside=None, margins=None, advice=None)
+        else:
+            record = dock_zone.assess(pose, bounds)
+        record["check_enabled"] = self.cfg["dock_check"]
+        log(f"dock: {json.dumps(record)}")
+        self._save("last_dock.json", record)
+        if record["advice"] and record["check_enabled"]:
+            raise EngineError(
+                "refused",
+                record["advice"],
+                recoverable=True,
+                payload={"suggestions": [record["advice"]], "dock": record},
+            )
+        return record
+
     @contextmanager
-    def _grab_collision_world(self, ctx, log, use_saved_scene=False):
+    def _grab_collision_world(self, ctx, log, use_saved_scene=False, *, check_dock=False):
         """Observe the shell before HOME; keep it in cuRobo until retrieval ends."""
         c = self.cfg
         if use_saved_scene:
             metadata = collision_world.read_saved_scene(self.state_dir / "grasp_reached_scene.json")
             log("using verified static microwave scene")
+            dock = {}
+            if check_dock:
+                if "opening_corners" in metadata:
+                    fit = metadata
+                    if "insertion_axis" not in fit:
+                        # Legacy records retained the ordered bottom-right and bottom-left corners.
+                        right, left = fit["opening_corners"][:2]
+                        fit = {**fit, "insertion_axis": [left[1] - right[1], right[0] - left[0], 0.0]}
+                    dock = self._check_dock(fit, log)
+                else:
+                    log("dock pose unavailable: saved microwave scene has no opening corners")
             with collision_world.loaded_obstacles(self.arm, metadata["obstacles"], log) as message:
-                yield dict(message=message, metadata=metadata)
+                yield dict(message=message, metadata=metadata, dock=dock)
             return
         ctx.checkpoint()
         ctx.progress("microwave_model", 0.0)
@@ -1187,6 +1239,7 @@ class Capability(CapabilityEngine):
             )
             self._run_save("cavity_locate", loc)  # the fit and its frame: depth, SAM3 mask, K, camera pose
             ctx.checkpoint()
+            dock = self._check_dock(loc["fit"], log) if check_dock else {}
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(
                 microwave_detection.OPENING,
@@ -1235,6 +1288,7 @@ class Capability(CapabilityEngine):
             metadata = dict(
                 outer_bounds=outer,
                 opening_corners=loc["fit"]["opening_corners"],
+                insertion_axis=loc["fit"]["insertion_axis"],
                 door_file=c["door_geometry_file"],
                 door_angle_deg=c["door_open_angle_deg"],
                 door_angle_source="configured assumption",
@@ -1254,7 +1308,7 @@ class Capability(CapabilityEngine):
         )
         ctx.checkpoint()
         with collision_world.loaded_obstacles(self.arm, boxes, log) as message:
-            scene = dict(message=message, metadata=metadata)
+            scene = dict(message=message, metadata=metadata, dock=dock)
             if cavity:
                 scene["cavity"] = dict(oven=oven, outer=outer, door_box=door_box, **planner)
             yield scene

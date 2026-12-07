@@ -22,6 +22,21 @@ make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": false}'
 
 The copied implementation and configuration are documented below.
 
+## Docking for microwave take-out
+
+The cavity fit is checked before the starting view move or any planner request.
+Outside the configured zone, the run returns a recoverable refusal such as
+“Move the chair back, about 10 cm.” The panel offers Grab Tupperware again.
+Follow the single instruction and retry to get a fresh fit. For a planner
+refusal inside the zone, the panel says “The chair is in the zone; the planner
+refused” and includes the planning error.
+
+The capability logs the pose, signed margins to the nearest faces and any
+advice, and writes them to `last_dock.json` and the run record. The deployment
+fragments supply the three bounds. Set them as double arrays for a standalone
+real run. Use `dock_check: false` to continue outside the zone and keep recording
+the advice when bounds are configured.
+
 ## Copied capability reference
 
 Put the tupperware the gripper is already holding (after `grab_container`) into the open microwave
@@ -302,6 +317,10 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | Parameter                                                  | Default                                     | Meaning                                                                                                      |
 | ---------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `allow_execute`                                            | false                                       | true lets `execute` goals move the arm (attended runs only)                                                  |
+| `dock_check`                                               | `true`                                      | Refuse take-out outside the zone. Disable to record guidance and continue.                                   |
+| `dock_depth_m`                                             | deployment fragment                         | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                |
+| `dock_lateral_m`                                           | deployment fragment                         | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                          |
+| `dock_yaw_deg`                                             | deployment fragment                         | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                   |
 | `frames`                                                   | 3                                           | locate: this many consecutive detected frames must agree                                                     |
 | `agree_m`, `agree_deg`                                     | 0.01, 2.0                                   | ... within this of their median                                                                              |
 | `timeout_s`                                                | 20.0                                        | locate (with the "microwave" frame): give up after this                                                      |

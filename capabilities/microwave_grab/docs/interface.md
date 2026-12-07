@@ -96,6 +96,20 @@ The engine uses the direct UI bridge API (`ctx.update_user_panel()` / `ctx.poll_
 `ui_bridge_node_name` (default `ui_bridge_node`) selects `/ui_bridge_node/request_user_input` and its `/update`
 service. JSON shapes are documented in [UI_JSON_SCHEMA.md](../../../docs/UI_JSON_SCHEMA.md).
 
+### Microwave take-out docking
+
+An out-of-zone cavity fit returns recoverable `refused` before any arm move or
+planner request, for both dry runs and executing goals. The error message and
+retry panel give one instruction, for example “Move the chair back, about
+10 cm.” A planning refusal inside the zone says “The chair is in the zone;
+the planner refused” with the error and gives no chair instruction.
+
+The three bounds come from the deployment fragment. The node logs and saves
+`last_dock.json` with the pose, signed margins and instruction even with the
+check disabled. A verified saved scene uses its saved geometry, so take a
+fresh fit after moving the chair. A legacy obstacles-only saved scene has no
+dock pose to check.
+
 ### take_out from the fridge (direct goals): the collision gap
 
 `take_out` with `"site": "fridge"` is the microwave take-out with the fridge's settings:
@@ -122,6 +136,10 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | Name                                                       | Default                                       | Meaning                                                                                                                             |
 | ---------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                       |
+| `dock_check`                                               | `true`                                        | Refuse microwave take-out outside the dock zone, including dry runs. Disable to record guidance and continue.                       |
+| `dock_depth_m`                                             | deployment fragment                           | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                       |
+| `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                 |
+| `dock_yaw_deg`                                             | deployment fragment                           | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                          |
 | `state_dir`                                                | `/config/microwave_grab`                      | Plans and the descent recordings                                                                                                    |
 | `frames`                                                   | `3`                                           | Locate: this many consecutive detected frames must agree                                                                            |
 | `agree_m`, `agree_deg`                                     | `0.01`, `2.0`                                 | ... within this of their median                                                                                                     |

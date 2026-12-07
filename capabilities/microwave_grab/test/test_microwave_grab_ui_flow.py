@@ -250,6 +250,7 @@ def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, p
     [
         ("retrieve", EngineError("home_failed", "take-out home failed: PLANNING_FAILED", True)),
         ("retrieve", EngineError("refused", "no container found in 60 s", True)),
+        ("retrieve", EngineError("refused", "Move the chair back, about 10 cm", True)),
         ("retrieve", EngineError("refused", "take-out approach: cuRobo refused: no plan", True)),
     ],
 )
