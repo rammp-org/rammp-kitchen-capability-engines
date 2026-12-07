@@ -460,7 +460,7 @@ def test_partial_run_stops_before_impedance_close_and_retreat(motion, monkeypatc
     forbidden.assert_not_called()
 
 
-def test_explicit_straight_final_insertion_keeps_pose_planned_first_segment(motion, monkeypatch):
+def test_explicit_straight_insertion_plans_both_segments_locally(motion, monkeypatch):
     take, pm = motion
     q = np.zeros(7)
     model, arm = Mock(), Mock()
@@ -481,10 +481,9 @@ def test_explicit_straight_final_insertion_keeps_pose_planned_first_segment(moti
         arm,
     )
     assert len(result["insertion_plans"]) == 2
-    assert planner.call_count == 2  # final insertion, then lift
-    pm.check_line.assert_called_once()
-    arm.plan_to_pose.assert_called_once()
-    assert arm.plan_to_pose.call_args.args[3] == take.HOLD_FIXED
+    assert planner.call_count == 3  # both insertion segments, then lift
+    assert pm.check_line.call_count == 2
+    arm.plan_to_pose.assert_not_called()
 
 
 def test_explicit_motion_scale_uses_driver_trajectory_without_legacy_move(motion, monkeypatch):

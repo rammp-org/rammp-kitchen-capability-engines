@@ -127,7 +127,9 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     """cuRobo insertion in two checked segments, followed by the existing local lift.
 
     Insertion may follow a curved cuRobo path within the orientation and collision bounds.
-    No local IK fallback is allowed if cuRobo cannot plan it.
+    No local IK fallback is allowed if cuRobo cannot plan it. With `straight_insertion` both
+    segments are local straight lines instead, under the same checks: cuRobo's held plan for
+    these short moves is often rejected (acceleration limit, hold bent past 2 deg).
     """
     T = model.fk(np.asarray(q_pre, dtype=float))
     distance = float(np.linalg.norm(T[:3, 3] - cand["pre"]))
@@ -144,7 +146,7 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     if cfg.get("stop_after_first_insertion", False):
         goals = goals[:1]
     for label, goal in goals:
-        if cfg.get("straight_insertion", False) and label == "impedance insertion":
+        if cfg.get("straight_insertion", False):
             begin = model.fk(start)[:3, 3]
             qs_line = pm.plan_line(model, start, goal - begin, label, step=pm.LINE_STEP)
             pm.check_line(model, qs_line, begin, goal, None, label)
