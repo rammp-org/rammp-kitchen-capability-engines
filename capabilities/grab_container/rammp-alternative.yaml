@@ -62,6 +62,18 @@ params:
   grasp_source: ring
   # GPD's CPU threads, for the second or two it runs at the view.
   gpd_threads: 4
+  # The streamed grab's preflight (route_check.py): each candidate approach angle's view, approach and raise
+  # checked against cuRobo's world, the joint limits and joint 6's clearance of the wrist singularity, before the
+  # arm moves. false skips it.
+  check_streamed_route: true
+  # The approach's angle round the brim from the table's free space (odom3d's /perception/table_clear): the
+  # largest angle in approach_sweep_deg (degrees, counter-clockwise from the point nearest the arm's base, seen
+  # from above) whose corridor on the table is clear, largest first into the preflight. Only clear table counts:
+  # past the table's edge (a wall, a fridge) is blocked. false: the fixed grasp_around_deg.
+  approach_free_space: true
+  approach_sweep_deg: [0.0, 90.0]
+  approach_step_deg: 15.0
+  table_clear_topic: /perception/table_clear
   # The driver's impedance profile for `impedance` goals: default, soft, medium or stiff.
   impedance_gains: default
   # the mock only (mock: true): every failure grab can really report, cycled through once each (in the order
@@ -138,3 +150,4 @@ subscribes:
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
+  - /perception/table_clear

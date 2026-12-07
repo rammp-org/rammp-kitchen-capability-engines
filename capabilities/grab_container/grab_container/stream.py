@@ -24,9 +24,13 @@ import time
 
 import numpy as np
 import rammp_arm
+from scipy.interpolate import CubicHermiteSpline
 from scipy.spatial.transform import Rotation
 
 TWIST_CONTROLLER = "ee_twist"
+JOINT_CONTROLLER = "joint_velocity"
+JOINT_GAIN = 3.0  # 1/s, on the measured joint error
+STOP_JOINT_DEG = 4.0
 RATE_HZ = 100.0  # setpoint rate (10x self.arm's stream timeout, 0.1 s)
 ROT_SPEED_RADPS = 0.15  # average turning rate: a move with a big turn takes longer than its length asks
 MIN_MOVE_S = 1.0
@@ -110,10 +114,37 @@ def tool_state(arm):
     return np.asarray(ee.position) + R.apply([0.0, 0.0, rammp_arm.TOOL_Z]), R, np.asarray(ee.force)
 
 
-def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RADPS):
+class JointReference:
+    """Sample the accepted joint path with its min-jerk clock scaled to the move duration."""
+
+    def __init__(self, checked):
+        self.duration = checked.t[-1] - checked.t[0]
+        self.path = CubicHermiteSpline(checked.t - checked.t[0], checked.q, checked.qd)
+        self.derivative = self.path.derivative()
+        self.maximum = np.zeros(7)
+
+    def velocity(self, elapsed, move_duration, joints):
+        fraction = min(elapsed / move_duration, 1.0)
+        path_time = fraction * self.duration
+        expected = self.path(path_time)
+        error = (expected - joints + np.pi) % (2 * np.pi) - np.pi
+        self.maximum = np.maximum(self.maximum, np.abs(error))
+        feedforward = self.derivative(path_time) * (self.duration / move_duration)
+        return (feedforward if elapsed < move_duration else 0.0) + JOINT_GAIN * error
+
+    def log(self, write, label, worst_m, worst_deg, goal_error_m):
+        degrees = np.degrees(self.maximum)
+        write(
+            f"{label} joint deviation max {degrees.max():.2f}°; J1–J7 maxima {degrees.round(2).tolist()}°; "
+            f"tool max {worst_m * 1000:.2f} mm / {worst_deg:.2f}°; goal error {goal_error_m * 1000:.2f} mm"
+        )
+
+
+def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RADPS, *, checked=None):
     """Move the tool along `path` (FilletPath) at `speed` m/s on average (turning at `rot_speed` rad/s
     at most, on average), turning to `quat_goal`
-    (xyzw) by the path's turn_end, on the driver's ee_twist stream. Raises Abort (session closed,
+    (xyzw) by the path's turn_end. Checked moves follow the accepted joints on joint_velocity.
+    Other moves use ee_twist. Raises Abort (session closed,
     the driver holding) when the arm is not at the path's start, the path is too long, or a stop
     trips. Returns the move's numbers."""
     arm.get_state()  # reads rammp_arm.TOOL_Z from the driver's model (once per process)
@@ -131,40 +162,57 @@ def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RAD
     T = max(path.length / speed, angle / rot_speed, MIN_MOVE_S)
     tool_r = np.array([0.0, 0.0, rammp_arm.TOOL_Z])
     worst_m = worst_deg = peak_f = 0.0
-    with arm.stream(TWIST_CONTROLLER) as s:
-        t0 = time.monotonic()
-        while True:
-            t = time.monotonic() - t0
-            p, R, f = tool_state(arm)
-            u, du = min_jerk(t / T)
-            sp, sdot = u * path.length, du / T * path.length
-            p_ref, tangent = path.at(sp)
-            sig, dsig = min_jerk(sp / s_turn)
-            dsig = dsig / s_turn * sdot if sp < s_turn else 0.0
-            R_ref = Rotation.from_rotvec(sig * turn_v) * R0
-            e_p = p_ref - p
-            e_r = (R_ref * R.inv()).as_rotvec()
-            worst_m = max(worst_m, float(np.linalg.norm(e_p)))
-            worst_deg = max(worst_deg, float(np.degrees(np.linalg.norm(e_r))))
-            peak_f = max(peak_f, float(np.linalg.norm(f - f0)))
-            where = f"at {sp / path.length:.0%} of {path.length * 100:.0f} cm"
-            if peak_f > STOP_FORCE_N:
-                raise Abort(f"{label}: force {peak_f:.1f} N off its start {where} -- stopped, HOLDING HERE")
-            if worst_m > STOP_TRACK_M or worst_deg > STOP_TRACK_DEG:
-                raise Abort(
-                    f"{label}: {worst_m * 1000:.0f} mm / {worst_deg:.1f} deg off the path {where} -- stopped, "
-                    "HOLDING HERE"
-                )
-            if t >= T:
+    err_end = np.linalg.norm(path.p1 - p)
+    reference = JointReference(checked) if checked is not None else None
+    controller = JOINT_CONTROLLER if reference is not None else TWIST_CONTROLLER
+    try:
+        with arm.stream(controller) as s:
+            t0 = time.monotonic()
+            while True:
+                t = time.monotonic() - t0
+                p, R, f = tool_state(arm)
+                u, du = min_jerk(t / T)
+                if reference is not None:
+                    qd_ref = reference.velocity(t, T, arm.raw_joints())
+                sp, sdot = u * path.length, du / T * path.length
+                p_ref, tangent = path.at(sp)
+                sig, dsig = min_jerk(sp / s_turn)
+                dsig = dsig / s_turn * sdot if sp < s_turn else 0.0
+                R_ref = Rotation.from_rotvec(sig * turn_v) * R0
                 err_end = np.linalg.norm(path.p1 - p)
-                if err_end < END_TOL_M and np.degrees(np.linalg.norm((R1 * R.inv()).as_rotvec())) < END_TOL_DEG:
-                    break
-                if t > T + SETTLE_S:
-                    raise Abort(f"{label}: {err_end * 1000:.1f} mm short after {t:.1f} s -- stopped, HOLDING HERE")
-            w = dsig * turn_v + ROT_GAIN * e_r
-            v = sdot * tangent + GAIN * e_p - np.cross(w, R.apply(tool_r))
-            s.send(np.concatenate([v, w]))
-            time.sleep(1.0 / RATE_HZ)
+                e_p = p_ref - p
+                e_r = (R_ref * R.inv()).as_rotvec()
+                worst_m = max(worst_m, float(np.linalg.norm(e_p)))
+                worst_deg = max(worst_deg, float(np.degrees(np.linalg.norm(e_r))))
+                peak_f = max(peak_f, float(np.linalg.norm(f - f0)))
+                where = f"at {sp / path.length:.0%} of {path.length * 100:.0f} cm"
+                if peak_f > STOP_FORCE_N:
+                    raise Abort(f"{label}: force {peak_f:.1f} N off its start {where} -- stopped, HOLDING HERE")
+                if worst_m > STOP_TRACK_M or worst_deg > STOP_TRACK_DEG:
+                    raise Abort(
+                        f"{label}: {worst_m * 1000:.0f} mm / {worst_deg:.1f} deg off the path {where} -- stopped, "
+                        "HOLDING HERE"
+                    )
+                if reference is not None and np.degrees(reference.maximum.max()) > STOP_JOINT_DEG:
+                    raise Abort(
+                        f"{label}: joint error {np.degrees(reference.maximum.max()):.1f}° {where}"
+                        " -- stopped, HOLDING HERE"
+                    )
+                if t >= T:
+                    if err_end < END_TOL_M and np.degrees(np.linalg.norm((R1 * R.inv()).as_rotvec())) < END_TOL_DEG:
+                        break
+                    if t > T + SETTLE_S:
+                        raise Abort(f"{label}: {err_end * 1000:.1f} mm short after {t:.1f} s -- stopped, HOLDING HERE")
+                if reference is not None:
+                    s.send(qd_ref)
+                else:
+                    w = dsig * turn_v + ROT_GAIN * e_r
+                    v = sdot * tangent + GAIN * e_p - np.cross(w, R.apply(tool_r))
+                    s.send(np.concatenate([v, w]))
+                time.sleep(1.0 / RATE_HZ)
+    finally:
+        if reference is not None:
+            reference.log(log, label, worst_m, worst_deg, err_end)
     out = {
         "length_m": path.length,
         "radius_m": path.radius,
@@ -173,6 +221,7 @@ def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RAD
         "worst_track_m": worst_m,
         "worst_track_deg": worst_deg,
         "peak_force_n": peak_f,
+        **({"end_error_m": float(err_end), "duration_s": T} if reference is not None else {}),
     }
     log(
         f"{label:16s} streamed {path.length * 100:.1f} cm (fillet r {path.radius * 100:.1f} cm, turn "
