@@ -77,6 +77,7 @@ PARAMS = {
     "open_profile": "standard",
     "open_hook_fallback": True,
     "open_speed": 0.7,
+    "close_speed": constants.CLOSE_SPEED,  # the close with no 'speed' in its goal (the UI's Close buttons)
     "open_grasp_offset_m": 0.0,
     "open_base_moves": True,
     "open_execute": False,
@@ -1133,6 +1134,8 @@ class Capability(CapabilityEngine):
         default_speed = constants.CLOSE_SPEED if action_id == "close" else 0.7 if fast else 1.0
         if action_id == "open":
             default_speed = self.cfg.get("open_speed", default_speed)
+        if action_id == "close":
+            default_speed = self.cfg.get("close_speed", default_speed)
         speed = float(params.get("speed", default_speed))
         if not 0.0 < speed <= 1.0:
             raise EngineError("bad_params", "'speed' must be in (0, 1]", recoverable=True)

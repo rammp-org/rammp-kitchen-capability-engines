@@ -796,7 +796,17 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
         flow.node.execute("open", {}, flow.ctx)
     ((execute, settings),) = args
     assert execute is allow_execute
-    assert settings["hook"] and settings["speed"] == 0.6
+    assert settings["hook"] and settings["speed"] == 0.5
     assert not settings["hook_fallback"] and not settings["base_moves"]
     assert settings["grasp_offset"] == 0.02
     assert settings["drive_chair"] is None
+
+
+def test_the_close_button_runs_at_the_deployments_close_speed():
+    f = DriveFlow(0.0)
+    speeds, run = [], f.close_door.run
+    f.close_door.run = lambda *a, speed, **k: speeds.append(speed) or run(*a, speed=speed, **k)
+    f.press("close_door_ui")
+    f.node.cfg["close_speed"] = 1.0
+    f.press("close_door_ui")
+    assert speeds == [0.7, 1.0]
