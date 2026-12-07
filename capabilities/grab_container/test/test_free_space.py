@@ -102,6 +102,22 @@ def test_an_object_on_the_counter_clockwise_side_blocks_those_angles():
     assert free[0.0] and free[15.0]
 
 
+def test_a_cup_beside_the_container_on_the_arms_side_blocks_only_the_headings_past_it():
+    """gen_1_5's counter: a cup (4 cm radius, odom3d's 2 cm margin) 18 cm from the container's centre, round the brim
+    at -75 deg (the arm's side). Over -90..+90, the headings whose corridor passes it are blocked; the far side and
+    0 deg stay free, and the default sweep (0..+90) never comes near it."""
+    R, t = scene_camera()
+    yaw = np.radians(grasp.approach_yaw(C, -75.0))
+    cup = C[:2] - 0.18 * np.array([np.cos(yaw), np.sin(yaw)])
+    near_cup = lambda xy: np.linalg.norm(xy - cup, axis=1) < 0.04 + 0.02  # noqa: E731
+    fm = free_space.free_map(message(R, t, big_table, near_cup), K, R, t)
+    ranked = {r["around"]: r for r in free_space.rank(fm, C, free_space.sweep(-90, 90, 15))}
+    for a in (-90.0, -75.0, -60.0):
+        assert not ranked[a]["free"] and ranked[a]["blocked"] > 0.05, ranked[a]
+    for a in (-15.0, 0.0, 15.0, 45.0, 90.0):
+        assert ranked[a]["free"] and ranked[a]["blocked"] == 0.0, ranked[a]
+
+
 def test_past_the_tables_edge_is_never_free():
     """The table ends just past the container on the counter-clockwise side (beyond it: a wall, a fridge -- not
     seen as clear table): the angles whose corridor runs off the edge are blocked, though nothing stands there."""
