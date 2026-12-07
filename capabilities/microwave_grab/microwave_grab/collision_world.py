@@ -119,15 +119,25 @@ def read_door(path):
 CLEAR_S = 3.0
 
 
+def install_obstacles(arm, obstacles):
+    """Install the scene or report the planner's refusal to the action."""
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    try:
+        ok, message = arm.set_obstacles(obstacles)
+    except ArmRefused as error:
+        raise InvalidGeometry(f"could not set microwave planner obstacles: {error}") from error
+    if not ok:
+        raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
+    return message
+
+
 @contextmanager
 def loaded_obstacles(arm, boxes, log):
     """Install microwave boxes for a block and attempt cleanup even if the update is unanswered."""
     outgoing = [{**box, "name": f"microwave_grab_{box['name']}"} for box in boxes]
     try:
-        ok, message = arm.set_obstacles(outgoing)
-        if not ok:
-            raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
-        yield message
+        yield install_obstacles(arm, outgoing)
     finally:
         try:
             ok, message = arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)

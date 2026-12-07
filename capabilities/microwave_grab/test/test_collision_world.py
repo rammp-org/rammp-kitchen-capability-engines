@@ -11,6 +11,8 @@ from unittest.mock import ANY, Mock, call
 import numpy as np
 import pytest
 
+from capability_engine.driver_state import Refused as ArmRefused
+
 PACKAGE = Path(__file__).parents[1] / "microwave_grab"
 spec = importlib.util.spec_from_file_location("grab_collision_world", PACKAGE / "collision_world.py")
 world = importlib.util.module_from_spec(spec)
@@ -129,7 +131,7 @@ def test_obstacle_update_and_cleanup(fail_at, monkeypatch):
     original = {**box, "name": "top"}
     replies = {
         "refused": (False, "invalid dimensions"),
-        "unanswered": RuntimeError("update unanswered"),
+        "unanswered": ArmRefused("update unanswered"),
     }
     arm = SimpleNamespace(set_obstacles=Mock(side_effect=[replies.get(fail_at, (True, "loaded")), (True, "clear")]))
     entered = []
@@ -142,6 +144,9 @@ def test_obstacle_update_and_cleanup(fail_at, monkeypatch):
 
     if fail_at == "refused":
         with pytest.raises(world.InvalidGeometry, match="invalid dimensions"):
+            plan()
+    elif fail_at == "unanswered":
+        with pytest.raises(world.InvalidGeometry, match="could not set microwave planner obstacles: update unanswered"):
             plan()
     elif fail_at:
         with pytest.raises(RuntimeError):
@@ -422,10 +427,19 @@ def test_cavity_world_pre_shrinks_by_the_names_the_planner_holds(oven):
         np.testing.assert_allclose(np.asarray(sent["microwave_grab_" + b["name"]]["dims"]) + grown, b["dims"])
 
 
-def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven):
-    node, scene, _ = _cavity_node(oven, (False, "box too thin"))
+@pytest.mark.parametrize(
+    "reply,reason",
+    [
+        ((False, "box too thin"), "cuRobo refused microwave obstacles: box too thin"),
+        (ArmRefused("update unanswered"), "could not set microwave planner obstacles: update unanswered"),
+    ],
+)
+def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven, reply, reason):
+    node, scene, _ = _cavity_node(oven, reply)
+    if isinstance(reply, ArmRefused):
+        node.arm.set_obstacles.side_effect = reply
     node._save.side_effect = lambda *_: node.arm.set_obstacles.assert_not_called()  # saved before it is sent
-    with pytest.raises(world.InvalidGeometry, match="cuRobo refused microwave obstacles: box too thin"):
+    with pytest.raises(world.InvalidGeometry, match=reason):
         _cavity_world_method()(node, scene, 0.0, 0.0, Mock())
     (sent,) = node.arm.set_obstacles.call_args.args
     assert node._save.call_args.args[1]["obstacles"] == sent

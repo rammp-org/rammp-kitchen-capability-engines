@@ -1342,9 +1342,7 @@ class Capability(CapabilityEngine):
             CAVITY_OBSTACLES_FILE,
             dict(obstacles=pushed, sphere_compensation_m=[comp_down, comp_up], planner_padding_m=padding),
         )
-        ok, message = self.arm.set_obstacles(pushed)
-        if not ok:
-            raise collision_world.InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
+        message = collision_world.install_obstacles(self.arm, pushed)
         log(
             f"cavity for cuRobo: floor -{comp_down * 100:.1f} cm, ceiling +{comp_up * 100:.1f} cm, unpadded via "
             f"-{padding * 100:.0f} cm per side ({message})"
