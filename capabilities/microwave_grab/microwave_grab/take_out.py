@@ -10,7 +10,7 @@ gripper open).
      short stop, and the rest of the line in in the driver's joint impedance (take_gains, at impedance_speed);
   3. impedance off (the position setpoint on the current joints), then the gripper closed on the brim (grab_container's
      force), checked: the fingers stopped and closed sufficiently;
-  4. straight up `take_lift`;
+  4. lift `take_lift`, pitching nose-up with a fitted cavity to raise the far side of the holder;
   5. local fixed-heading level withdrawal at lifted height, past the mouth for a fitted cavity.
 Steps 3-5 use position control. HOME and approach use cuRobo collision checking;
 local insertion, lift and withdrawal retain IK and are gated against the microwave
@@ -36,6 +36,7 @@ LIFT_SPEED = 0.05  # m/s peak, the straight lift off the glass
 IMP_END_TOL = 0.03  # m: in impedance the hand lags its setpoint; this far off the grasp at most, or it does not close
 CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured reach_in
 CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
+CAVITY_LIFT_PITCH_DEG = -11.0  # reduce nose-down pitch as the far edge of the holder rises
 
 
 def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
@@ -181,10 +182,21 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     end = pm.end_pose_error(model, line[-1], cand["target"], cand["heading"])
     if end[0] > pm.END_TOL or end[1] > pm.END_TOL_DEG:
         raise pm.Refused(f"the line in ends {end[0] * 100:.1f} cm / {end[1]:.1f} deg off the grasp")
-    lift = pm.plan_line(model, line[-1], np.r_[0.0, 0.0, cfg["take_lift"]], "lift", step=pm.LINE_STEP)
+    lift = _plan_lift(model, line[-1], cfg)
     check_local(cfg, "insertion", line)
     check_local(cfg, "lift", lift)
     return dict(line=line, lift=lift, end=end, insertion_plans=plans)
+
+
+def _plan_lift(model, q_grasp, cfg):
+    delta = np.r_[0.0, 0.0, cfg["take_lift"]]
+    pitch = cfg.get("lift_pitch_deg", 0.0)
+    if not pitch:
+        return pm.plan_line(model, q_grasp, delta, "lift", step=pm.LINE_STEP)
+    lift = pm.plan_line(model, q_grasp, delta, "lift", step=pm.LINE_STEP, pitch_deg=pitch)
+    start = model.fk(q_grasp)[:3, 3]
+    pm.check_line(model, lift, start, start + delta, None, "lift")
+    return lift
 
 
 def plan_exit(arm, model, q_start, pre, cfg):
@@ -572,7 +584,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.progress("lift", 0.0)
     log(f"-> raise {c['take_lift'] * 100:.0f} cm (position control)")
     q = np.asarray(arm.raw_joints(), dtype=float)
-    lift = pm.plan_line(model, q, np.r_[0.0, 0.0, c["take_lift"]], "lift", step=pm.LINE_STEP)
+    lift = _plan_lift(model, q, c)
     check_local(c, "measured-start lift", lift)
     # Account for impedance tracking error before committing to the lift.
     ctx.checkpoint()

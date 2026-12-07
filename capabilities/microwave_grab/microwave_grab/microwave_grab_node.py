@@ -118,7 +118,7 @@ PARAMS = {
     # ~43 mm apart round the 3.8 mm brim
     "cavity_grip_open": 0.5,
     # ... the raise after the close (m): 2 cm brings the closed hand within ~4 mm of the ceiling
-    "cavity_lift": 0.01,
+    "cavity_lift": 0.024,
     # ... the hull at least this far (m) off the glass and the ceiling at the chosen tool height
     "cavity_margin": 0.005,
     # ... the detected container point at most this far (m) from the brim height the microwave model gives
@@ -1442,6 +1442,7 @@ class Capability(CapabilityEngine):
             **c,
             "grip_open": float(c["cavity_grip_open"]),
             "take_lift": float(c["cavity_lift"]),
+            "lift_pitch_deg": take_out.CAVITY_LIFT_PITCH_DEG,
             "grip_measured": grip_measured,
         }
         return cand, c, info

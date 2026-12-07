@@ -446,9 +446,11 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 
 ## Take-out withdrawal
 
-After the vertical lift, local IK generates a fixed-heading, level withdrawal.
-With a fitted cavity, it travels at least far enough for the measured brim's
-entire diameter to clear the mouth. The path is checked before approach,
+After the lift, local IK generates a fixed-heading, level withdrawal.
+With a fitted cavity, the wrist pitches 11° nose-up over the 24 mm rise to lift
+the far edge of a container held by its front brim. The withdrawal travels
+at least far enough for the measured brim's entire diameter to clear the mouth.
+The path is checked before approach,
 insertion and lift and regenerated from measured joints before retreat. The
 local clearance gate uses true-size microwave boxes. HOME and approach use
 cuRobo with the configured collision layers.

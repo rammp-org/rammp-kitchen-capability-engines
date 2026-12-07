@@ -56,7 +56,7 @@ params:
   cavity_pitch_deg: 20.0  # the hand nose-down for the reach in
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
   cavity_grasp_depth: -0.015  # the tool short of the brim's front edge
-  cavity_lift: 0.01  # the raise after the close
+  cavity_lift: 0.024  # the vertical rise with the nose-up lift after the close
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
   cavity_brim_tol: 0.04  # detected container point vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)

@@ -249,15 +249,25 @@ def check_line(model, qs, a, b, axis, name):
             )
 
 
-def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP):
+def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP, *, pitch_deg=0.0):
     """Joint waypoints every `step` along the straight line `delta` (m) from q_start's tool pose,
-    orientation kept; the first entry is q_start. Refused where the arm can't follow it."""
+    optionally pitching about the horizontal left axis. The first entry is q_start."""
     T = model.fk(q_start)
-    quat = Rotation.from_matrix(T[:3, :3]).as_quat()
+    initial = Rotation.from_matrix(T[:3, :3])
+    quat = initial.as_quat()
     length = float(np.linalg.norm(delta))
     n = max(1, int(np.ceil(length / step)))
+    if pitch_deg:
+        forward = np.r_[T[:2, 2], 0.0]
+        norm = float(np.linalg.norm(forward))
+        if norm < 1e-6:
+            raise Refused(f"{name}: a vertical tool has no level heading for pitch")
+        pitch = np.radians(pitch_deg) * np.cross(UP, forward / norm)
+        n = max(n, int(np.ceil(abs(pitch_deg) / (TILT_STEP_DEG / 2))))
     qs, seed = [np.asarray(q_start, dtype=float)], np.asarray(q_start, dtype=float)
     for k in range(1, n + 1):
+        if pitch_deg:
+            quat = (Rotation.from_rotvec(k / n * pitch) * initial).as_quat()
         q = model.ik(T[:3, 3] + k / n * np.asarray(delta, dtype=float), quat, seed, restarts=0, stay=0.01)
         if q is None or np.max(np.abs(wrap_deg(q - seed))) > 3.0 * step / PATH_STEP:
             raise Refused(f"{name}: the arm can't go straight {k / n * length * 100:.0f} cm of {length * 100:.0f}")

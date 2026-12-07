@@ -140,6 +140,43 @@ def test_cavity_refuses_withdrawal_beyond_range_before_planning(motion):
     arm.plan_to_pose.assert_not_called()
 
 
+def test_lift_raises_tool_and_pitches_nose_up_in_checked_steps(motion, monkeypatch):
+    take, pm = motion
+    from scipy.spatial.transform import Rotation
+
+    tree = ast.parse((Path(__file__).parents[1] / "microwave_grab/place_motion.py").read_text())
+    plan_line = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "plan_line")
+    scope = dict(
+        np=np,
+        Rotation=Rotation,
+        UP=np.array([0, 0, 1]),
+        TILT_STEP_DEG=2.0,
+        RETREAT_STEP=pm.LINE_STEP,
+        PATH_STEP=pm.LINE_STEP,
+        Refused=pm.Refused,
+        wrap_deg=pm.wrap_deg,
+    )
+    exec(compile(ast.Module(body=[plan_line], type_ignores=[]), "plan_line", "exec"), scope)
+    monkeypatch.setattr(pm, "plan_line", scope["plan_line"], raising=False)
+
+    class PoseModel:
+        def fk(self, q):
+            pose = np.eye(4)
+            pose[:3, :3] = Rotation.from_quat(q[3:]).as_matrix()
+            pose[:3, 3] = q[:3]
+            return pose
+
+        def ik(self, pos, quat, seed, **kwargs):
+            return np.r_[pos, quat]
+
+    q0 = np.r_[0.8, -0.25, 0.28, Rotation.from_euler("y", 110, degrees=True).as_quat()]
+    lift = take._plan_lift(PoseModel(), q0, dict(take_lift=0.024, lift_pitch_deg=-11.0))
+    np.testing.assert_allclose(lift[-1][:3], [0.8, -0.25, 0.304])
+    rotations = Rotation.from_quat(np.asarray(lift)[:, 3:])
+    np.testing.assert_allclose((rotations[0].inv() * rotations[-1]).as_rotvec(degrees=True), [0, -11, 0], atol=1e-10)
+    assert (rotations[:-1].inv() * rotations[1:]).magnitude().max() <= np.radians(1) + 1e-12
+
+
 @pytest.mark.parametrize("speed", [0, -1, float("nan"), float("inf"), 1.1])
 def test_invalid_speed_refused_before_planning(motion, speed):
     take, pm = motion
