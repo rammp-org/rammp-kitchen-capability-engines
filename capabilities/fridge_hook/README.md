@@ -38,7 +38,8 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_lags_deg`                             | `[65, 60, 55, 45]`. Try those end angles between the hand and door in order.                            |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.02`. Grasp 2 cm above the middle of the bar.                                                         |
-| `open_speed`                                     | `0.6`. Default trajectory speed scale.                                                                  |
+| `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
+| `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
 | `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
@@ -52,6 +53,8 @@ and a planned straight withdrawal from the settled arm pose.
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales
 0.3–0.7, with 6–12 s of planning and about 4.5 s of pulling. The
 pull-then-push open took 124 s that day. Speed 1.0 did not improve on 0.7.
+On December 6, 2026, on the gen_1_5 chair, two pulls at 0.6 stopped on the
+driver's contact stop with the door near 30° and two at 0.5 completed.
 In the earlier tilt comparison, 25° completed 4 of 5 pulls at 0.05 and 0
 of 3 at 0.02. At 5° and 0.02, one pull was attempted and completed. These
 are small samples.
