@@ -348,29 +348,18 @@ class Run:
         st = self.arm.state()
         grip = float(st.get("gripper_pos", -1))
         problems, info = self.arm.status()
+        present = self.arm.gripper_present()
         for line in info:
             say(f"  {line}")
         say(
             f"  gripper_pos    : {grip:.3f}  ({'closed' if grip > GRIPPER_CLOSED_ABOVE else 'NOT closed'})"
-            f"{'' if self.arm.gripper_present() else '  -- gripper NOT present'}"
+            f"{'' if present else '  -- gripper NOT present'}"
         )
         say(
             f"  tool xyz       : {np.round(st['ee_pos'][:3], 3)}  "
             f"joints (deg) {np.round(np.degrees(st['position']), 1)}"
         )
-        # Speed: no Kortex preset under RAMMP -- PressArm times every leg (CART_SPEED / JOINT_SPEED).
-        if grip <= GRIPPER_CLOSED_ABOVE and self.arm.gripper_present():
-            # Preflight closes it (added 2026-10-13 at the user's request). Only once everything
-            # read so far is fine, and only on an execute run: a dry run moves nothing.
-            if not a.execute:
-                say("  gripper        : open -- an execute run closes it here (dry run: left as it is)")
-            elif problems:
-                problems.append("gripper is open (not closed: fix the problems above first)")
-            else:
-                say("  gripper        : open -- closing it (keep clear of the fingers)")
-                grip = self.arm.close_gripper()  # MotionFailed / Abort: the run ends here
-                say(f"  gripper_pos    : {grip:.3f}  (closed)")
-        elif grip <= GRIPPER_CLOSED_ABOVE:
+        if grip <= GRIPPER_CLOSED_ABOVE and not present:
             problems.append("gripper must be CLOSED (this presses with the closed fingertips)")
         say("  waiting for camera_info ...")
         if self.per.wait("info", 5, None) is None:
@@ -383,6 +372,14 @@ class Run:
             say(f"  tf {rammp_arm.FRAME} <- {a.camera_frame}: ok (camera +z in base = {np.round(R_bc[:, 2], 3)})")
         except Abort as e:
             problems.append(str(e))
+
+        if grip <= GRIPPER_CLOSED_ABOVE and present and not problems:
+            if a.execute:
+                say("  gripper        : open -- closing it (keep clear of the fingers)")
+                grip = self.arm.close_gripper()
+                say(f"  gripper_pos    : {grip:.3f}  (closed)")
+            else:
+                say("  gripper        : open -- an execute run closes it here (dry run: left as it is)")
 
         start_joints = self.arm.joints()
         self.seed_posture = start_joints
