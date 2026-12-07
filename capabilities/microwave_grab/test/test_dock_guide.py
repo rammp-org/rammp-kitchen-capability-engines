@@ -12,7 +12,7 @@ from test_microwave_grab_ui_flow import EngineError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from microwave_grab import dock_guide as G
-from microwave_grab import dock_zone
+from microwave_grab import dock_zone, microwave_detection
 
 BOUNDS = ((0.80, 0.90), (0.20, 0.30), (-5, 5))
 POSE_B = (0.790, -0.252, 1.2)
@@ -224,3 +224,18 @@ def test_stillness_requires_fresh_odometry():
     assert not odom.still_since(6, 5.01)
     odom.observe(6.1, 0.0, 0.0)
     assert not odom.still_since(6.1, 5.01)
+
+
+@pytest.mark.parametrize("frames", [1, 3])
+def test_a_completed_fit_leaves_no_extra_detector_request(monkeypatch, frames):
+    detector = Mock()
+    detector.collect.return_value = (dict(depth_m=None, K=None, world_T_cam=None, mask=None), None)
+    fit = dict(point=TARGET, insertion_axis=[1.0, 0.0, 0.0], floor_z=0.23)
+    fitting = Mock(side_effect=[microwave_detection.NotDetected("view cut off"), *[fit] * frames])
+    monkeypatch.setattr(microwave_detection, "fit_interior", fitting)
+
+    result = microwave_detection.locate(None, "arm_mount", (), frames, 3.0, 0.01, 2.0, Mock(), camera=detector)
+
+    assert result["frames"] == frames
+    assert detector.request.call_count == frames + 1
+    detector.cancel.assert_not_called()

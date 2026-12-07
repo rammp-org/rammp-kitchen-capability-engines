@@ -491,7 +491,7 @@ def locate(
     running action of `engine`. topics: (depth, camera_info, object_detections_3d); the 3D detections
     are not used. Detects continuously: each round asks SAM3 (sam3_service) for sam3_prompt on the next
     color frame, pairs its mask with the depth frame of the same stamp, and fits that with the camera pose
-    from TF at the stamp (fit_interior); the next frame's call is sent before the current one is fitted. It
+    from TF at the stamp (fit_interior). When more frames are needed, the next call can overlap fitting. It
     stops at the first `frames` consecutive detected frames that agree: every point within agree_m of
     their median, every insertion axis within agree_deg of their median heading. Frames that are not
     detected are skipped. None such within timeout_s: NotLocated. With extra_prompt (the oven's body,
@@ -540,22 +540,27 @@ def locate(
         if shot is None and why is None:
             break
         asked += 1
-        pending = camera.request(prompts)  # SAM3 works on the next frame while this one is fitted
         if shot is None:
             misses.append(why)
+            pending = camera.request(prompts)
             continue
+        # A request dropped by the client still occupies the detector. Prefetch
+        # only when this frame alone cannot complete the fit.
+        if len(found) + 1 < frames:
+            pending = camera.request(prompts)
         try:
             found.append((fit_interior(shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]), shot))
         except NotDetected as e:
             misses.append(str(e))
             log(f"frame not detected: {e}")
-            continue
         if len(found) >= frames:
             last = found[-frames:]
             _, _, off_m, off_deg = medians(last)
             if np.all(off_m <= agree_m) and np.all(off_deg <= agree_deg):
                 window = last
                 break
+        if pending is None:
+            pending = camera.request(prompts)
     if pending is not None:
         camera.cancel(pending)
     if window is None:
