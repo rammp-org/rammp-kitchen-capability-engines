@@ -65,6 +65,7 @@ subscribes:
   - /rosout
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
+  - /base/odom
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw
