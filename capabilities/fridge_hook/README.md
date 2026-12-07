@@ -22,8 +22,10 @@ and a direct `open` still plans from wherever the arm is. In commissioning
 Both closes from `fridge` are available. `close` pushes the door most of the
 way shut with the arm. `close_base` looks with the scene camera, reaches round
 the door's free edge and pushes it shut while the base drives forward (its
-goal settings are `base_close.SETTINGS`). On its button, a close that ends
-anywhere other than on the seated door is shown as a failure.
+goal settings are `base_close.SETTINGS`). cuRobo plans the reach with the
+door, as that look saw it, in its world; the back-off and the move home are
+planned without it. On its button, a close that ends anywhere other than on
+the seated door is shown as a failure.
 
 Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
 includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.

@@ -6,6 +6,11 @@ pushes it shut along a straight line to the middle of the fridge front while the
 chair's front stays clear of the door and the cabinet (the hand stays on its room-fixed line throughout); then the hand
 backs off and the arm goes home.
 
+cuRobo plans the reach-round with the door in its world (door_box, through the node's PlannerWorld), as the look saw
+it. 12-06: with no door in the world, the reach-round's plan from home took the wrist through the open door and shoved
+it further open. The back-off and the way home are planned without it: the hand starts them on the door, where the
+planner refuses a start (a replay of the 12-06 runs: 3 and 72 mm inside the box after the back-off).
+
 The push (Close): a joint-velocity impedance stream at 100 Hz. The line is fixed in the room through the base's pose,
 taken from a smooth estimate (BaseEstimate: the commanded base profile, delayed by the base's measured start-up lag, run
 forward and pulled slowly onto odometry), not from raw odometry: the 12-02 runs, on raw odometry, swung the hand's room
@@ -42,6 +47,10 @@ CONTACT_IN_DOOR = np.array(
 )
 CONTACT_Z_M = 0.62  # arm_mount z of the push: above the handle bar (z 0.24-0.49)
 PRE_M = 0.06  # pre-push: this far off the back skin
+# the door's box in cuRobo's world stops this far short of the back skin, where the hand comes to push: with the
+# planner's 2 cm padding and its hand model, a box out to the skin leaves the pre-push pose no valid goal (12-06 runs
+# replayed on the chair's planner: no goal at 0 and 1 cm, a 2-3 s detour or none at 2 cm, the direct 0.6 s leg from 3)
+BOX_BACK_M = 0.03
 WAYPOINT_PAST_M = 0.12  # the reach-round passes this far beyond the free edge
 WAYPOINT_BLEND_M = 0.06
 # the chair's outline in arm_mount (x forward, y left), from the twin's chair boxes (casters, footrest), and the
@@ -288,6 +297,23 @@ def hand_angle_deg(door, p):
     sh = door["shut"]
     a = math.degrees(math.atan2(v[0] * sh[1] - v[1] * sh[0], v @ sh)) * math.copysign(1, door["open_deg"])
     return float(np.clip(a, 0.0, abs(door["open_deg"])))
+
+
+def door_box(door):
+    """The door as the look saw it, as a box of cuRobo's world (arm_mount; the planner pads it): from the hinge to the
+    free edge, from the front face to BOX_BACK_M short of the back skin, over the height the look saw."""
+    along = (door["E"] - door["H"]) / DOOR_WIDTH_M
+    front = np.array([-along[1], along[0]])
+    front *= math.copysign(1.0, front @ door["n"][:2])
+    depth = -DOOR_BACK_M - BOX_BACK_M
+    centre = door["H"] + along * DOOR_WIDTH_M / 2 - front * depth / 2
+    z0, z1 = door["z"]
+    return {
+        "name": "door",
+        "position": [float(centre[0]), float(centre[1]), float(z0 + z1) / 2],
+        "rpy_deg": [0.0, 0.0, math.degrees(math.atan2(front[1], front[0]))],
+        "dims": [depth, DOOR_WIDTH_M, float(z1 - z0)],
+    }
 
 
 def chair_clear(door, start, goal, base_m, base_speed=SETTINGS["base_speed"]):
@@ -643,6 +669,7 @@ def run(
         )
     }
     close = None
+    world = node._planner_world()
     still = threading.Event()
 
     def keep_still():
@@ -725,6 +752,7 @@ def run(
         ctx.progress("close_base", 50.0, summary)
         with node._contact_expected(execute):
             ctx.checkpoint()
+            world.push([door_box(door)], "close_base: the reach-round, the door as the look saw it")
             if not arm.go_to_ee_poses(
                 [
                     PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
@@ -732,6 +760,7 @@ def run(
                 ]
             ):
                 raise dc.Refused("the arm stopped during the reach around the door")
+            world.push([], "close_base: the push, the back-off and home, no door (the hand is on it)")
             ctx.checkpoint()
             actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
             offset = np.linalg.norm(actual - pre["pre"][:3, 3])
@@ -782,4 +811,5 @@ def run(
                 if close is not None:
                     csv.writer(trace).writerows(close.trace)
         finally:
+            world.clear()
             motion._stop_bag(bag)

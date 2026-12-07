@@ -40,6 +40,38 @@ def test_door_thickness_extends_from_back_skin_towards_front(door):
     assert depth.max() == pytest.approx(0.08, abs=0.001)
 
 
+def _in_box(box, pts, margin=0.0):
+    """Which of the 2D points are inside the box's footprint grown by `margin`."""
+    yaw = np.radians(box["rpy_deg"][2])
+    axes = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+    local = (pts - box["position"][:2]) @ axes.T
+    return np.all(np.abs(local) <= np.array(box["dims"][:2]) / 2 + margin, axis=1)
+
+
+def test_door_box_is_the_slab_the_chair_check_uses(door):
+    box = bc.door_box(door)
+    assert box["dims"] == pytest.approx([0.04, bc.DOOR_WIDTH_M, 0.7], abs=0.02)  # the height: the look's 1-99 %
+    assert box["position"][2] == pytest.approx(0.35, abs=0.01)
+    # door_points is the same slab with 1 cm more on each skin and 2 cm past the free edge; the box stops BOX_BACK_M
+    # short of the back skin, the side the points' first row is on
+    pts = bc.door_points(door, abs(door["open_deg"]))
+    assert _in_box(box, pts, margin=0.01 + bc.BOX_BACK_M + 0.001).all()
+    assert not _in_box(box, pts[:24], margin=bc.BOX_BACK_M).any()
+    assert _in_box(box, pts[-24:-2], margin=0.011).all()
+
+
+def test_door_box_blocks_the_way_through_the_open_door_but_not_the_reach_round(door):
+    box = bc.door_box(door)
+    through = np.array([[0.8, -0.05], [0.8, 0.01], [0.8, 0.035], [0.8, 0.06], [0.8, 0.12]])
+    assert _in_box(box, through).tolist() == [False, True, True, False, False]  # the back skin is at y 0.07
+    # the pre-push pose and the reach-round's waypoint, as plan_prepush places them: further than PRE_M from the box
+    # with the planner's 2 cm on it
+    pre = (door["F"] @ bc.CONTACT_IN_DOOR)[:2, 3] + door["F"][:2, 1] * bc.PRE_M
+    along = (door["H"] - door["E"]) / bc.DOOR_WIDTH_M
+    waypoint = pre - along * ((pre - door["E"]) @ along + bc.WAYPOINT_PAST_M)
+    assert not _in_box(box, np.array([pre, waypoint]), margin=0.02 + bc.PRE_M).any()
+
+
 @pytest.mark.parametrize("distance", [0.0, 0.025, 0.25, 0.35])
 def test_trapezoid_covers_distance(distance):
     profile = bc.Trapezoid(distance, 0.06)
