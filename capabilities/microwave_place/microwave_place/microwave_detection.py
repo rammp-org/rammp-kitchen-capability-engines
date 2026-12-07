@@ -51,7 +51,8 @@ FLOOR = 0.0159  # floor (turntable glass top) above the opening's bottom edge [5
 RING = (3, 0.04)  # ring outside the mask: from this many px (the frame's stereo depth spreads ~1 cm into
 # the opening; the ring needs only the frame itself) to this far (m) out
 RING_MIN = 50  # with at least this many depth points on the frame around the opening ...
-RING_TOL = 0.015  # ... their median must be within this of the fitted plane
+RING_TOL = 0.015  # ... the depth most of them lie at must be within this of the fitted plane ...
+RING_BIN = 0.005  # ... found as the fullest bin of this width
 IN_FRONT = 0.05  # depth points this far in front of the fitted plane are something in front of the oven (the
 # arm reaching toward it), not its frame: the frame check leaves them out
 BEHIND = (0.01, DEPTH + 0.03)  # what is seen through the opening lies this far behind the plane ...
@@ -165,6 +166,13 @@ def _filled(mask):
     out = np.zeros_like(m)
     cv2.drawContours(out, cs, -1, 1, -1)
     return out > 0
+
+
+def _ring_depth(off):
+    """Where most of the frame's depth points lie (m behind the fitted plane): the fullest RING_BIN of them, not
+    their median, which the open door, a cabinet's side or the arm in front of part of the frame pulls forward."""
+    count, edge = np.histogram(off, np.arange(-IN_FRONT, max(IN_FRONT, off.max()) + RING_BIN, RING_BIN))
+    return float(np.median(off[np.abs(off - edge[np.argmax(count)] - RING_BIN / 2) < RING_BIN]))
 
 
 def fit_interior(depth_m, K, world_T_cam, cavity_mask):
@@ -299,7 +307,7 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
     on &= (Pr - b) @ n > -IN_FRONT
     frame_off = None
     if on.sum() >= RING_MIN:
-        frame_off = float(np.median((Pr[on] - b) @ n))
+        frame_off = _ring_depth((Pr[on] - b) @ n)
         if abs(frame_off) > RING_TOL:
             raise NotDetected(
                 f"the best fit ({best_overlap:.2f} overlap): the frame's depth is {frame_off * 100:+.1f} cm "

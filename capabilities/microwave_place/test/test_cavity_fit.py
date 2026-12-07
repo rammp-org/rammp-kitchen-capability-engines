@@ -112,3 +112,13 @@ def test_without_the_panel_in_view_the_mask_fit_stands():
     turn = np.degrees(np.arctan2(fit["insertion_axis"][1], fit["insertion_axis"][0]))
     assert turn == pytest.approx(fit["fit"]["mask_yaw_deg"], abs=0.01)
     assert errors(fit, centre, -5.0)[0] < 0.03
+
+
+def test_frame_depth_is_where_most_of_the_ring_lies():
+    """Half the ring on something up to 5 cm in front of the frame (the twin's left dock: the cabinet's side and
+    the door): the frame's depth is still the frame's, where the median reads 1.6 cm in front."""
+    rng = np.random.default_rng(0)
+    off = np.r_[rng.uniform(-det.IN_FRONT, -0.015, 1000), rng.normal(0.003, 0.001, 900)]
+    assert np.median(off) < -0.015
+    assert det._ring_depth(off) == pytest.approx(0.003, abs=0.001)
+    assert det._ring_depth(off + 0.08) == pytest.approx(0.083, abs=0.001)  # a plane 8 cm off is still read as such
