@@ -552,6 +552,55 @@ def test_cavity_rechecks_the_planned_paths_at_the_reported_opening_before_moving
     arm.execute_joint_trajectory.assert_not_called()
 
 
+def test_cavity_checks_measured_start_lift_at_reported_closure(motion, monkeypatch):
+    take, pm = motion
+    q = np.zeros(7)
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    success = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    arm.execute_joint_trajectory.return_value = success
+    line = [q, q, q]
+    plans = [SimpleNamespace(q=line[:2]), SimpleNamespace(q=line[1:])]
+    monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.49))
+    monkeypatch.setattr(take, "close_on_brim", Mock(return_value=0.95))
+    monkeypatch.setattr(
+        take, "plan_from_pregrasp", Mock(return_value=dict(line=line, lift=line, insertion_plans=plans))
+    )
+    monkeypatch.setattr(take, "plan_withdrawal", Mock())
+    monkeypatch.setattr(take, "run_insertion_plan", Mock())
+    monkeypatch.setattr(pm, "hold_goal", Mock(return_value=success), raising=False)
+    monkeypatch.setattr(pm, "wait_still", Mock(), raising=False)
+    monkeypatch.setattr(pm, "exit_impedance", Mock(), raising=False)
+    monkeypatch.setattr(pm, "end_pose_error", Mock(return_value=(0.0, 0.0)), raising=False)
+    monkeypatch.setattr(pm, "plan_line", Mock(return_value=line), raising=False)
+    for name in ("SETTLE_WAIT_S", "SETTLE_STILL_S", "STILL_AFTER_S"):
+        monkeypatch.setattr(pm, name, 0.0, raising=False)
+    measured = []
+
+    def check(phase, samples):
+        if phase == "measured-start lift":
+            assert measured == [0.49, 0.95]
+            raise pm.Refused("clearance refused")
+
+    cfg = dict(
+        grip_open=0.5,
+        grip_measured=measured.append,
+        collision_check=check,
+        take_approach_speed_scale=0.3,
+        insert_speed=0.08,
+        impedance_in=0.1,
+        take_gains={"kq": [400, 400, 400, 400, 200, 200, 200]},
+        settle_s=0.2,
+        impedance_speed=0.08,
+        take_lift=0.01,
+    )
+    legs = dict(approach_t=[0, 1], approach=line[:2], approach_qd=line[:2])
+    cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
+    with pytest.raises(pm.Refused, match="clearance refused"):
+        take.run_take_out(arm, Mock(), q, cand, legs, cfg, Mock(), Mock())
+    arm.move_joints.assert_not_called()
+
+
 def test_set_gripper_returns_the_reported_position(motion, monkeypatch):
     take, pm = motion
     pm.OPEN_WAIT_S = 1.0

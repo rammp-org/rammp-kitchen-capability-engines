@@ -522,6 +522,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.checkpoint()
     ctx.progress("close", 0.0)
     pos = close_on_brim(arm, log)
+    if "grip_measured" in c:
+        c["grip_measured"](pos)
     ctx.checkpoint()
     ctx.progress("lift", 0.0)
     log(f"-> raise {c['take_lift'] * 100:.0f} cm (position control)")

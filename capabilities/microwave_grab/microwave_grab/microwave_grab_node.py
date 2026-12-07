@@ -1426,8 +1426,8 @@ class Capability(CapabilityEngine):
         scene["fingers"] = (knuckle, True)
 
         def grip_measured(position):
-            # the gripper may stop more open than asked (take_out.set_gripper accepts OPEN_EXTRA more): from here on
-            # the in-cavity paths are checked at the opening it reports (run_take_out re-checks the planned ones)
+            # Use the reported aperture during insertion and the reported closure during lift and retreat.
+            # Also check full closure in case the fingers finish closing.
             scene["fingers"] = (float(position) * GRIPPER_FULL_RAD, True)
 
         c = {
