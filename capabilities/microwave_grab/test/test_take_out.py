@@ -93,6 +93,53 @@ def test_dry_plan_seeds_insertion_from_curobo_endpoint(motion, monkeypatch):
     arm.move_joints.assert_not_called()
 
 
+def test_cavity_stand_off_retries_complete_route(motion, monkeypatch):
+    take, pm = motion
+    candidates = []
+
+    def plan(arm, model, start, candidate, cfg):
+        candidates.append(candidate)
+        if len(candidates) == 1:
+            raise pm.Refused("withdrawal hits door")
+        return {"out": [start]}
+
+    monkeypatch.setattr(take, "plan_take_out", plan)
+    checkpoint = Mock()
+    start = np.zeros(7)
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]))
+    cfg = dict(reach_in=0.30, impedance_in=0.10, straight_insertion=True)
+    selected, legs = take.plan_cavity_take_out(Mock(), Mock(), start, cand, cfg, 0.28, checkpoint, Mock())
+
+    assert checkpoint.call_count == 2
+    assert selected is candidates[-1]
+    np.testing.assert_allclose([c["pre"][0] for c in candidates], [0.52, 0.57])
+    assert selected["minimum_withdrawal_m"] == 0.28
+    assert legs["out"][0] is start
+
+
+def test_cavity_goal_anchors_required_withdrawal_at_measured_grasp(motion):
+    take, _ = motion
+    model = Mock()
+    pose = np.eye(4)
+    pose[:3, 3] = [0.80, -0.25, 0.29]
+    model.fk.return_value = pose
+    cand = dict(
+        pre=np.array([0.62, -0.24, 0.29]),
+        heading=np.array([1.0, 0.0, 0.0]),
+        minimum_withdrawal_m=0.28,
+    )
+    np.testing.assert_allclose(take._withdrawal_goal(model, np.zeros(7), cand), [0.52, -0.25, 0.29])
+
+
+def test_cavity_refuses_withdrawal_beyond_range_before_planning(motion):
+    take, pm = motion
+    arm = Mock()
+    cfg = dict(reach_in=0.20, impedance_in=0.10)
+    with pytest.raises(pm.Refused, match="withdrawal limit 30.0 cm"):
+        take.plan_cavity_take_out(arm, Mock(), np.zeros(7), {}, cfg, 0.32, Mock(), Mock())
+    arm.plan_to_pose.assert_not_called()
+
+
 @pytest.mark.parametrize("speed", [0, -1, float("nan"), float("inf"), 1.1])
 def test_invalid_speed_refused_before_planning(motion, speed):
     take, pm = motion

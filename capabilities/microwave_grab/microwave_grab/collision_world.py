@@ -215,10 +215,22 @@ def check_local_path(
 # r 83.8 mm, the wall under it at r <= 60.3 mm): its mid-plane over the glass the holder stands on, and its thickness.
 BRIM_ABOVE_GLASS = 0.059
 BRIM_THICKNESS = 0.0038
+BRIM_DIAMETER = 0.1676
 THICK = (
     0.06  # every cavity box grown outward (into the shell, the counter) to at least this, so pre-shrinking leaves a box
 )
 GRIPPER_PREFIX = "arm_robotiq_85_"
+
+
+def minimum_withdrawal(oven, brim_point, heading, mouth_clearance):
+    """Bound the distance needed to bring the far edge of the holder past the mouth."""
+    outward_progress = float(np.dot(heading, oven.n))
+    if outward_progress <= 0.0:
+        raise InvalidGeometry("the grasp heading does not withdraw through the microwave opening")
+    # The detector point may be anywhere on the brim. The farthest part of
+    # the holder can therefore be a full diameter further into the oven.
+    inward = float(np.dot(brim_point - oven.b0, oven.n)) + BRIM_DIAMETER
+    return max(0.0, inward + mouth_clearance) / outward_progress
 
 
 def cavity_boxes(oven, opening, depth, recess, floor, outer, wall, comp_down=0.0, comp_up=0.0, thick=THICK):

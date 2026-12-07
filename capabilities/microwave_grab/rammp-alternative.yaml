@@ -146,7 +146,7 @@ params:
   grasp_depth: 0.0
   # ... and this far (m) above it
   grasp_up: 0.035
-  # the pre-grasp pose this far (m) back from the grasp along the hand's level heading: the line in's length
+  # pre-grasp stand-off in metres: the longest tried with a fitted cavity
   reach_in: 0.30
   # the gripper's opening for the reach in (0 = fully open .. 1 closed)
   grip_open: 0.0

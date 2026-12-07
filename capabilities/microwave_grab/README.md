@@ -446,18 +446,18 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 
 ## Take-out withdrawal
 
-After the 3 cm vertical lift, local IK generates a fixed-heading, level straight
-retreat to pre-grasp x/y at the measured lifted height, then stops. The local
-path is previewed before approach, insertion and lift, and regenerated from
-measured joints before retreat. This preserves the tested insertion/lift/retreat
-geometry. These local paths are not collision-checked against the cuRobo world;
-HOME and approach still use cuRobo with the configured collision layers.
+After the vertical lift, local IK generates a fixed-heading, level withdrawal.
+With a fitted cavity, it travels at least far enough for the measured brim's
+entire diameter to clear the mouth. The path is checked before approach,
+insertion and lift and regenerated from measured joints before retreat. The
+local clearance gate uses true-size microwave boxes. HOME and approach use
+cuRobo with the configured collision layers.
 
 A fully closed gripper reading does not establish an empty grasp and does not
 block lifting or retreat. Finger motion and insufficient closure still refuse.
-Run results report `exit_collision_checked: false` and record the actual arm
-states. The experimental cuRobo exit helpers and `take_exit_speed_scale` /
-`take_pullback_m` settings are retained but are not used for removal.
+Run results record the actual arm states and whether local exit clearance was
+checked. The local gate checks the arm and fingers. The brim estimate sets the
+withdrawal distance.
 
 ## Microwave retrieval collision model
 
@@ -566,15 +566,15 @@ The surrounding frame median depth may disagree with the fitted opening plane by
 up to 0.05 m (5 cm). Mask overlap, interior depth and multi-frame agreement checks
 remain unchanged. This changes model acceptance, not a motion clearance margin.
 
-### cuRobo insertion
+### Cavity insertion
 
-Insertion now requests two fixed-orientation cuRobo plans: pre-grasp to the
-impedance transition, then to the grasp. Both are planned before approach and
-replanned from measured pre-grasp joints before insertion. Every path retains
-the straight-line, endpoint and local microwave-clearance gates; no local IK
-fallback is used for insertion. Execution preserves cuRobo samples, timing and
-velocities, slowed for the configured speed, with the final segment in impedance.
-Lift and withdrawal retain their existing locally generated, checked paths.
+With a fitted cavity, take-out tries the configured stand-off and the shorter
+25, 20 and 15 cm stand-offs in descending order. It selects the first complete
+approach, insertion, lift and withdrawal that passes planning and clearance.
+The two insertion segments use local straight-line IK by default and are
+replanned from measured pre-grasp joints. The final segment runs in impedance.
+Set the goal's `straight_insertion` to false to request fixed-orientation cuRobo
+insertion. Both modes check orientation and true-size microwave clearance.
 
 The retrieval microwave model includes only the top, left side, right/control-panel side and open door. Bottom and back are excluded. The previous hardware run used a planner configuration that exempted four microwave boxes from padding. The new prefixed boxes use the running planner's padding.
 
@@ -594,8 +594,8 @@ ros2 action send_goal --feedback /microwave_grab/execute_action \
 
 These options must be supplied explicitly for the validated sequence. Omit
 `stop_after_first_insertion` for the complete task; set it true for the earlier staged stop.
-The node's take_lift default is now 0.02 m. Normal take_out still defaults to fresh microwave
-modeling and cuRobo insertion unless the explicit options select otherwise.
+The node's take_lift default is 0.02 m. Normal take-out uses fresh microwave
+fitting and the configured collision model.
 
 `use_saved_scene` reads `state_dir/grasp_reached_scene.json`. After verifying a scene, save
 its `last_microwave_scene.json` metadata under that name. Legacy records can still read

@@ -250,18 +250,15 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 
 ## Take-out withdrawal
 
-After the 3 cm vertical lift, local IK generates a fixed-heading, level straight
-retreat to pre-grasp x/y at the measured lifted height, then stops. The local
-path is previewed before approach, insertion and lift, and regenerated from
-measured joints before retreat. This preserves the tested insertion/lift/retreat
-geometry. These local paths are not collision-checked against the cuRobo world;
-HOME and approach still use cuRobo with the configured collision layers.
+After lifting, local IK plans a fixed-heading, level withdrawal. With a fitted
+cavity, the endpoint clears the mouth by the distance estimated from the brim
+point and holder diameter. The path is checked before approach, insertion and
+lift, then regenerated from measured joints. Local paths use true-size
+microwave clearance checks. HOME and approach use cuRobo's collision layers.
 
 A fully closed gripper reading does not establish an empty grasp and does not
 block lifting or retreat. Finger motion and insufficient closure still refuse.
-Run results report `exit_collision_checked: false` and record the actual arm
-states. The experimental cuRobo exit helpers and `take_exit_speed_scale` /
-`take_pullback_m` settings are retained but are not used for removal.
+Run results record the actual arm states and whether local exit clearance was checked.
 
 ## Microwave retrieval collision model
 

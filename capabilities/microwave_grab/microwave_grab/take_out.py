@@ -11,7 +11,7 @@ gripper open).
   3. impedance off (the position setpoint on the current joints), then the gripper closed on the brim (grab_container's
      force), checked: the fingers stopped and closed sufficiently;
   4. straight up `take_lift`;
-  5. local fixed-heading level withdrawal to pre-grasp x/y at lifted height.
+  5. local fixed-heading level withdrawal at lifted height, past the mouth for a fitted cavity.
 Steps 3-5 use position control. HOME and approach use cuRobo collision checking;
 local insertion, lift and withdrawal retain IK and are gated against the microwave
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
@@ -34,6 +34,8 @@ SET_TOL = 0.05  # the gripper may end at most this much more closed than asked .
 OPEN_EXTRA = 0.15  # ... and at most this much more open
 LIFT_SPEED = 0.05  # m/s peak, the straight lift off the glass
 IMP_END_TOL = 0.03  # m: in impedance the hand lags its setpoint; this far off the grasp at most, or it does not close
+CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured reach_in
+CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
 
 
 def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
@@ -275,12 +277,12 @@ def plan_withdrawal(arm, model, q_start, pre, cfg):
 
 
 def execute_withdrawal(arm, model, pre, cfg, ctx, log):
-    """Preserve fixed-heading local retreat to above pre-grasp, then stop."""
+    """Preserve fixed-heading local retreat to the checked target, then stop."""
     ctx.checkpoint()
     q = np.asarray(arm.raw_joints(), dtype=float)
     route = plan_withdrawal(arm, model, q, pre, cfg)
     ctx.progress("retract", 0.0)
-    log("-> local straight retreat to pre-grasp x/y at lifted height (no cuRobo collision check)")
+    log("-> local straight retreat at lifted height (no cuRobo collision check)")
     move_timed(
         arm,
         model,
@@ -294,6 +296,46 @@ def execute_withdrawal(arm, model, pre, cfg, ctx, log):
     if np.linalg.norm(actual - route["out_target"]) > pm.END_TOL:
         raise pm.Refused("STOPPED holding container: local retreat endpoint tracking error")
     return route
+
+
+def _withdrawal_goal(model, q_grasp, cand):
+    if "minimum_withdrawal_m" not in cand:
+        return cand["pre"]
+    grasp = model.fk(np.asarray(q_grasp, dtype=float))[:3, 3]
+    heading = cand["heading"]
+    to_pre = float(np.dot(grasp - cand["pre"], heading))
+    return grasp - max(to_pre, cand["minimum_withdrawal_m"]) * heading
+
+
+def plan_cavity_take_out(arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log):
+    """Choose the longest stand-off with a complete checked plan before commanding any motion."""
+    configured = float(cfg["reach_in"])
+    impedance = float(cfg["impedance_in"])
+    if not np.isfinite([configured, impedance]).all() or not 0.0 < impedance < configured:
+        raise pm.Refused("take-out requires 0 < impedance_in < reach_in")
+    if not cfg.get("stop_after_first_insertion", False):
+        limit = max(configured, CAVITY_WITHDRAWAL_LIMIT)
+        if minimum_withdrawal_m > limit:
+            raise pm.Refused(
+                f"the holder needs {minimum_withdrawal_m * 100:.1f} cm to clear the mouth "
+                f"(withdrawal limit {limit * 100:.1f} cm)"
+            )
+        cand = {**cand, "minimum_withdrawal_m": minimum_withdrawal_m}
+    reaches = (configured, *(reach for reach in CAVITY_STAND_OFFS if impedance < reach < configured))
+    failures = []
+    for reach in reaches:
+        checkpoint()
+        candidate = {**cand, "pre": cand["target"] - reach * cand["heading"]}
+        try:
+            legs = plan_take_out(arm, model, q0, candidate, cfg)
+        except pm.Refused as error:
+            failure = f"{reach * 100:g} cm stand-off: {error}"
+            log(failure)
+            failures.append(failure)
+        else:
+            log(f"cavity take-out: {reach * 100:g} cm stand-off")
+            return candidate, legs
+    raise pm.Refused("no checked cavity take-out route. " + " | ".join(failures))
 
 
 def plan_take_out(arm, model, q0, cand, cfg):
@@ -313,7 +355,8 @@ def plan_take_out(arm, model, q0, cand, cfg):
     legs = plan_from_pregrasp(model, approach.q[-1], cand, cfg, arm=arm)
     if cfg.get("stop_after_first_insertion", False):
         return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
-    exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], cand["pre"], cfg)
+    withdrawal = _withdrawal_goal(model, legs["lift"][0], cand)
+    exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], withdrawal, cfg)
     return dict(
         approach=approach.q,
         approach_t=approach.t,
@@ -466,7 +509,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     # Refuse before insertion if the new local lift endpoint has no valid exit.
     ctx.checkpoint()
-    plan_withdrawal(arm, model, insertion["lift"][-1], cand["pre"], c)
+    withdrawal = _withdrawal_goal(model, insertion["lift"][0], cand)
+    plan_withdrawal(arm, model, insertion["lift"][-1], withdrawal, c)
     line = [np.asarray(q, dtype=float) for q in insertion["line"]]
     position_plan, impedance_plan = insertion["insertion_plans"]
     k = len(position_plan.q) - 1
@@ -532,7 +576,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     check_local(c, "measured-start lift", lift)
     # Account for impedance tracking error before committing to the lift.
     ctx.checkpoint()
-    plan_withdrawal(arm, model, lift[-1], cand["pre"], c)
+    withdrawal = _withdrawal_goal(model, q, cand)
+    plan_withdrawal(arm, model, lift[-1], withdrawal, c)
     move_timed(
         arm,
         model,
@@ -544,7 +589,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     )
     ctx.checkpoint()
     ctx.progress("retract", 0.0)
-    exit_plan = execute_withdrawal(arm, model, cand["pre"], c, ctx, log)
+    exit_plan = execute_withdrawal(arm, model, withdrawal, c, ctx, log)
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
     log(f"Done: holding the container outside the oven, tool at {np.round(T[:3, 3], 3).tolist()}")
     return {

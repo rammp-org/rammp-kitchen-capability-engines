@@ -49,6 +49,15 @@ def door():
     )
 
 
+def test_minimum_withdrawal_counts_full_brim_and_heading_projection(oven):
+    heading = np.array([0.8, -0.6, 0.0])
+    point = np.array([0.08, 0.02, 0.24])
+    withdrawal = world.minimum_withdrawal(oven, point, heading, 0.015)
+    assert withdrawal * 0.8 == pytest.approx(0.08 + 0.1676 + 0.015)
+    with pytest.raises(world.InvalidGeometry, match="does not withdraw"):
+        world.minimum_withdrawal(oven, point, -heading, 0.015)
+
+
 def inside(box, p):
     a = np.radians(box["rpy_deg"][2])
     R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])

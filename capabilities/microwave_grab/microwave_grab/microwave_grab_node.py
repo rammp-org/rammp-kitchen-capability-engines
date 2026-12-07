@@ -231,7 +231,7 @@ PARAMS = {
     # placed by hand at the right height, tool z 0.332, over the rim the wrist camera found at z 0.302; +0.5 cm
     # after the first runs)
     "grasp_up": 0.035,
-    # the pre-grasp pose this far (m) back from the grasp along the hand's level heading: the line in's length
+    # pre-grasp stand-off in metres: the longest tried with a fitted cavity
     "reach_in": 0.30,
     # the gripper's opening for the reach in (0 = fully open .. 1 closed)
     "grip_open": 0.0,
@@ -255,7 +255,10 @@ TAKE_OUT = {
         "execute": {"type": "boolean", "default": False},
         "stop_after_first_insertion": {"type": "boolean", "default": False},
         "height_offset_m": {"type": "number", "default": -0.020},
-        "straight_insertion": {"type": "boolean", "default": False},
+        "straight_insertion": {
+            "type": "boolean",
+            "description": "Use local straight insertion. Default with a cavity.",
+        },
         "use_saved_scene": {"type": "boolean", "default": False},
         "motion_speed_scale": {"type": "number", "minimum": 0.01, "maximum": 1.0},
         # where from: the microwave's settings, or the fridge's (FRIDGE_TAKE)
@@ -1047,7 +1050,8 @@ class Capability(CapabilityEngine):
                 raise place_motion.Refused(f"refused before anything moved: {FRIDGE_DOOR_GAP}")
             log(f"take-out from the fridge settings. WARNING: {FRIDGE_DOOR_GAP.split('. Set')[0]}")
         motion_params = motion_params or {}
-        c = {**c, "straight_insertion": bool(motion_params.get("straight_insertion", False))}
+        cavity = scene and scene.get("cavity")
+        c = {**c, "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity)))}
         if "motion_speed_scale" in motion_params:
             scale = float(motion_params["motion_speed_scale"])
             if not np.isfinite(scale) or not 0.01 <= scale <= 1.0:
@@ -1091,7 +1095,7 @@ class Capability(CapabilityEngine):
         if not np.isfinite(height_offset_m):
             raise place_motion.Refused("height_offset_m must be finite")
         cavity_info = None
-        if scene and "cavity" in scene:
+        if cavity:
             cand, c, cavity_info = self._cavity_grasp(model, q0, rim, scene, c, log)
         else:
             log(f"grasp height: {c['grasp_up']:.3f} m + {height_offset_m:.3f} m offset")
@@ -1102,7 +1106,13 @@ class Capability(CapabilityEngine):
         ctx.checkpoint()
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
         try:
-            legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
+            if cavity:
+                minimum = collision_world.minimum_withdrawal(
+                    cavity["oven"], np.asarray(rim["point"]), cand["heading"], place_motion.END_TOL + 0.005
+                )
+                cand, legs = take_out.plan_cavity_take_out(self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log)
+            else:
+                legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
         except place_motion.Refused as error:
             if inside_dock:
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
