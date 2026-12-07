@@ -3,6 +3,7 @@ are in test_ui_flow.py."""
 
 import ast
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -11,9 +12,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from microwave_grab import dock_zone
-
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "capabilities/microwave_grab"))
+from microwave_grab import dock_zone  # noqa: E402
 
 
 def load_class(path, name, methods=None, **scope):
