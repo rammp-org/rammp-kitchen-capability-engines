@@ -48,6 +48,35 @@ def test_small_change_keeps_message_and_axis_hysteresis():
     assert g.update(3, (0.73, 0.17, 0)) == "Move the chair back, about 12 cm"
 
 
+def test_large_sideways_miss_backs_up_before_moving_right():
+    bounds = ((0.80, 0.90), (0.30, 0.40), (-5, 5))
+    g = G.Guide(0, 120, bounds, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, POSE_B) == "Move the chair back, about 26 cm"
+    assert g.update(2, (1.049, POSE_B[1], POSE_B[2])) == "Move the chair back, about 1 cm"
+    assert g.update(3, (1.05, POSE_B[1], POSE_B[2])) == "Move the chair to the right, about 60 cm"
+    assert g.update(3.9, (0.7, 0.15, 55), still=False) == "Move the chair to the right, about 60 cm"
+    assert g.update(4, (1.05, 0.35, 0)) == "Move the chair closer, about 20 cm"
+    assert g.update(5, (0.85, 0.35, 0)) == G.HOLD
+    assert g.update(6, (0.85, 0.35, 0)) == G.READY
+
+
+def test_retreat_first_keeps_small_corrections_and_handles_both_sides():
+    g = G.Guide(0, 120, BOUNDS, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, (0.85, 0.16, 0)) == "Move the chair to the right, about 9 cm"
+    assert g.update(2, (0.85, 0.55, 0)) == "Move the chair back, about 20 cm"
+    assert g.update(3, (1.06, 0.55, 0)) == "Move the chair to the left, about 30 cm"
+
+
+def test_off_square_route_corrects_heading_at_the_backed_off_depth():
+    bounds = ((0.80, 0.90), (0.30, 0.40), (-5, 5))
+    g = G.Guide(0, 120, bounds, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, (0.807, -0.234, -6.5)) == "Move the chair back, about 25 cm"
+    assert g.update(2, (1.05, -0.234, -6.5)) == "Turn the chair to the right, about 6 deg"
+    assert g.update(3, (1.05, -0.10, 0)) == "Move the chair to the right, about 45 cm"
+    assert g.update(4, (1.05, 0.29, 0)) == "Move the chair to the right, about 6 cm"
+    assert g.update(5, (1.05, 0.35, 0)) == "Move the chair closer, about 20 cm"
+
+
 def test_small_overshoot_waits_before_reversing_and_lost_view_keeps_instruction():
     g = guide()
     assert g.update(1, (0.85, 0.19, 0)) == "Move the chair to the right, about 6 cm"

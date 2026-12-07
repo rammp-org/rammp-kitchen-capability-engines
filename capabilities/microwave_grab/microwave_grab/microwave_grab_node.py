@@ -125,6 +125,7 @@ PARAMS = {
     "cavity_model": True,
     "dock_check": True,
     "dock_line_up_s": 120.0,
+    "dock_back_up_m": 0.0,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
     # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
     # holder's brim; 20 deg leaves 7.6 mm in the PyBullet check, twin run 2026-12-04)
@@ -1509,7 +1510,14 @@ class Capability(CapabilityEngine):
         """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
         cfg = self.cfg
         bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
-        guide = dock_guide.Guide(time.monotonic(), cfg["dock_line_up_s"], bounds, cfg["agree_m"], cfg["agree_deg"])
+        guide = dock_guide.Guide(
+            time.monotonic(),
+            cfg["dock_line_up_s"],
+            bounds,
+            cfg["agree_m"],
+            cfg["agree_deg"],
+            back_up_m=cfg.get("dock_back_up_m", 0.0),
+        )
         ui = getattr(ctx, "dock_ui", None)
         stillness = dock_guide.ChairStillness()
         shown = None

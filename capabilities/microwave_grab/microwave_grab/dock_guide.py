@@ -1,7 +1,7 @@
 """State and wording for lining up with a stationary microwave."""
 
 from collections import deque
-from math import hypot, isfinite, radians
+from math import ceil, hypot, isfinite, radians
 from statistics import median
 
 from . import dock_zone
@@ -29,6 +29,7 @@ PAIRING_MISS_WINDOWS = 3
 NO_ODOMETRY = "no chair odometry, judging stillness from the fits"
 STILL_LINEAR_M_S = 0.001
 STILL_YAW_RAD_S = radians(0.5)
+LARGE_LATERAL_MISS_M = 0.15
 
 
 def locate_fault(error):
@@ -67,11 +68,15 @@ class ChairStillness:
 
 
 class Guide:
-    def __init__(self, start, duration, bounds, agree_m, agree_deg):
+    def __init__(self, start, duration, bounds, agree_m, agree_deg, *, back_up_m=0.0):
         self.start = start
         self.deadline = start + duration
         self.fit_periods = deque(maxlen=3)
         self.bounds = bounds
+        if not isfinite(back_up_m) or back_up_m < 0:
+            raise ValueError("dock_back_up_m must be finite and nonnegative")
+        self.back_up_m = back_up_m
+        self.repositioning = False
         self.agree_m, self.agree_deg = agree_m, agree_deg
         self.message, self.shown_at = LOOKING, start
         self.last_seen = None
@@ -130,6 +135,37 @@ class Guide:
             self.message, self.shown_at = message, now
         return self.message
 
+    def _assess(self, pose, prefer_axis):
+        record = dock_zone.assess(pose, self.bounds, prefer_axis=prefer_axis)
+        if self.back_up_m <= 0:
+            return record
+        lateral, yaw = (record["margins"][axis] for axis in ("lateral_m", "yaw_deg"))
+        if lateral >= 0 and yaw >= 0:
+            self.repositioning = False
+        elif lateral < -LARGE_LATERAL_MISS_M:
+            self.repositioning = True
+        if not self.repositioning:
+            return record
+
+        back = self.bounds[0][1] + self.back_up_m - pose[0]
+        record.pop("turn_shift_m", None)
+        if back > 0:
+            cm = ceil(round(back * 100, 9))
+            record.update(axis=0, direction=-1, advice=f"Move the chair back, about {cm} cm")
+        elif yaw < 0:
+            turn = (pose[2] - sum(self.bounds[2]) / 2 + 180) % 360 - 180
+            deg = max(1, round(abs(turn)))
+            direction = "left" if turn > 0 else "right"
+            record.update(
+                axis=2, direction=1 if turn > 0 else -1, advice=f"Turn the chair to the {direction}, about {deg} deg"
+            )
+        else:
+            side = pose[1] - sum(self.bounds[1]) / 2
+            cm = max(1, round(abs(side) * 100))
+            direction = "to the left" if side > 0 else "to the right"
+            record.update(axis=1, direction=1 if side > 0 else -1, advice=f"Move the chair {direction}, about {cm} cm")
+        return record
+
     def update(self, now, pose=None, fault=False, locating=False, *, still=True, fit_only=False, stamp=None):
         if now >= self.deadline:
             return self._show(TIMEOUT, now)
@@ -155,7 +191,11 @@ class Guide:
         self.fit_only = fit_only
         self.last_seen, self.loss_since = now, None
         axis = self.instruction["axis"] if self.instruction else None
-        record = dock_zone.assess(pose, self.bounds, prefer_axis=axis)
+        if self.repositioning and not still:
+            if self.instruction and self.message == self.instruction["advice"]:
+                return self.message
+            return self._show(HOLD, now)
+        record = self._assess(pose, axis)
         if record["inside"]:
             if not still:
                 self.anchor = self.ready_since = None

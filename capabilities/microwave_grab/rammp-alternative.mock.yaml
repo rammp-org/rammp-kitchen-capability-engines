@@ -12,6 +12,7 @@ container:
 params:
   dock_check: true
   dock_line_up_s: 120.0
+  dock_back_up_m: 0.17
   # Dock shared with microwave_place, in arm_mount: the mouth left of the arm so the open door is out of reach.
   dock_depth_m: [0.80, 0.90]
   dock_lateral_m: [0.30, 0.40]

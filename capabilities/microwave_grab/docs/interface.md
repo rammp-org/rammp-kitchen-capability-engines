@@ -112,6 +112,11 @@ six seconds, including the confirmation fit. Motion during confirmation
 prevents the take-out from continuing. The recurring fit budget and
 freshness window adapt to the observed fit period.
 
+For a lateral miss over 15 cm, the deployment guide asks the operator to
+back up 17 cm beyond the far depth bound before turning or moving sideways.
+Stop after each instruction so the guide can use a fresh fit. Set
+`dock_back_up_m` to zero to disable the retreat instruction.
+
 Set `dock_line_up_s` to zero for a recoverable one-shot refusal. A time limit
 also returns a recoverable refusal with the last guidance. Inside the zone,
 a planner refusal includes the planning cause and gives no chair instruction.
@@ -150,6 +155,7 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                       |
 | `dock_check`                                               | `true`                                        | Refuse microwave take-out outside the dock zone, including dry runs. Disable to record guidance and continue.                       |
 | `dock_line_up_s`                                           | `120.0`                                       | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                        |
+| `dock_back_up_m`                                           | `0.17` (fragment)                             | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                           |
 | `dock_depth_m`                                             | deployment fragment                           | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                       |
 | `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                 |
 | `dock_yaw_deg`                                             | deployment fragment                           | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                          |
