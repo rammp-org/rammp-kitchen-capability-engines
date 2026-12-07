@@ -625,7 +625,9 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         )
         pm.wait_still(arm, pm.STILL_AFTER_S)
     finally:
-        pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
+        in_position = pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
+    if not in_position:
+        raise pm.Refused("STOPPED in the oven, gripper open: the arm did not return to position control -- not closing")
     q_in = np.asarray(arm.raw_joints(), dtype=float)
     d, turn = pm.end_pose_error(model, q_in, cand["target"], cand["heading"])
     log(f"at the grasp: {d * 100:.1f} cm, {turn:.1f} deg from it")

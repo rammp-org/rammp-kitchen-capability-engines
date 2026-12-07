@@ -479,7 +479,7 @@ def wait_still(arm, timeout_s, hold_s=0.2, rec=None):
 def exit_impedance(arm, log):
     """Back to POSITION control without a jump: in impedance the arm sits a few cm off its
     setpoint, so switching on that setpoint would pull it there. Wait until still, then a POSITION
-    goal whose setpoint IS the current joints."""
+    goal whose setpoint IS the current joints. Returns whether the driver took that goal."""
     wait_still(arm, EXIT_SETTLE_S)
     q = arm.raw_joints()
     res = arm.execute_joint_trajectory(
@@ -489,6 +489,7 @@ def exit_impedance(arm, log):
         "impedance off: position setpoint = the current joints"
         + ("" if res.error_code == SUCCESSFUL else f" ({res.error_string})")
     )
+    return res.error_code == SUCCESSFUL
 
 
 def lower(arm, model, descent, cfg, rec, log):

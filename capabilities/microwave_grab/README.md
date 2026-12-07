@@ -233,6 +233,7 @@ from the hand's own heading.
    at `impedance_speed` peak.
    It must end within 3 cm of the target. Impedance is switched off (`exit_impedance`: the position
    setpoint on the measured joints, so nothing jumps) before the gripper closes, whatever happened.
+   If the driver does not take that position goal the take-out stops there with the gripper open.
    Then, in position control: the gripper closes with `grab_container`'s force and is checked (the
    fingers stopped, closed past 0.6, not to 1.0 = on nothing; otherwise it stops in the oven without
    lifting), and the hand goes straight up `take_lift`. The exit is replanned with cuRobo
