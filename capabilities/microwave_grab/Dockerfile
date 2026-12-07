@@ -15,13 +15,6 @@
 # token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
 # and CONTACT_STOP were added), so self.arm speaks them exactly.
-# The optional YOLO brim detector uses the Jetson CUDA torch. Keep the base's
-# torch, torchvision and numpy at their installed versions, as in grab_container.
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
-    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
-    && rm /tmp/keep.txt
-
 # rammp_curobo_interfaces it does not carry.
 FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
 
