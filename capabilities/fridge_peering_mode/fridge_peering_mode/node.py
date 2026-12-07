@@ -44,8 +44,10 @@ from . import geometry as geo
 from .streaming import PeerSession, facing, follow_params
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
+from .sam3_tracking import TrackingSession
 from .take_out import TakeOutSession
 from .ui_panels import DONE, START, Narrated
+from .wrist_feed import WristFeed
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
@@ -177,6 +179,17 @@ PARAMS = {
     "wrist_depth_topic": "/wrist_camera/aligned_depth_to_color/image_raw",
     "wrist_camera_info_topic": "/wrist_camera/color/camera_info",
     "take_sam3_threshold": 0.4,
+    # peer, once the arm is in front of the fridge: the wrist colour image on the UI's camera feed
+    # at ui_overlay_hz (0: no feed), with what SAM 3 tracks boxed on it (track_enabled): one
+    # tracking session for track_prompts above track_sam3_threshold, re-detecting every
+    # track_redetect_s, up to track_max_objects, lease track_lease_s (renewed while peer runs)
+    "ui_overlay_hz": 10.0,
+    "track_enabled": True,
+    "track_prompts": ["food", "drink"],
+    "track_sam3_threshold": 0.5,
+    "track_redetect_s": 2.0,
+    "track_max_objects": 10,
+    "track_lease_s": 10.0,
     "take_mask_erode_px": 2,
     "take_depth_range_m": [0.1, 1.2],
     "take_frames": 3,
@@ -324,7 +337,8 @@ def _problems(cfg) -> list[str]:
                  "corridor_back_m", "take_fridge_tf_wait_s", "take_fridge_plane_max_age_s"):
         if cfg[name] < 0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
-    for name in ("grip_open", "grip_force", "grip_empty_above", "take_sam3_threshold"):
+    for name in ("grip_open", "grip_force", "grip_empty_above", "take_sam3_threshold",
+                 "track_sam3_threshold"):
         if not 0.0 <= cfg[name] <= 1.0:
             out.append(f"{name} must be in [0, 1], got {cfg[name]}")
     tz = list(cfg["take_depth_range_m"])
@@ -432,11 +446,20 @@ class Capability(CapabilityEngine):
         use_base = self.fpm_cfg["base_shared"] and not self.mock
         self.fpm_base = SharedBase(self, self.fpm_cfg) if use_base else None
         self._fpm_base_held = False
+        # SAM 3's tracking session for the camera feed (sam3_tracking.py): its clients and timer
+        self.fpm_tracking = None
+        if self.fpm_cfg["track_enabled"] and not self.mock:
+            self.fpm_tracking = TrackingSession(self, self.fpm_cfg)
         moves = self.fpm_cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
             + ("the arm WILL move on execute goals" if moves else "every goal is a dry run")
         )
+
+    def destroy_node(self):
+        if self.fpm_tracking is not None:
+            self.fpm_tracking.shutdown()  # with SAM 3's leases off nothing else would stop it
+        return super().destroy_node()
 
     def execute(self, action_id, params, ctx):
         speed = float(params.get("speed", 1.0))
@@ -505,13 +528,17 @@ class Capability(CapabilityEngine):
         return self.fpm_base.check() if self._fpm_base_held else ""
 
     def _fpm_run(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
+        feed = None
         try:
             if action_id == "take_out":
                 session = TakeOutSession(self, ctx, self.fpm_cfg, execute=execute, speed=speed)
                 out = session.run(label)
             else:
                 # Its joystick subscription, tf buffer and debug publishers are this action's.
-                session = PeerSession(self, ctx, self.fpm_cfg, execute=execute, speed=speed)
+                feed = WristFeed(self, ctx, self.fpm_cfg, self.fpm_tracking)
+                session = PeerSession(
+                    self, ctx, self.fpm_cfg, execute=execute, speed=speed, feed=feed
+                )
                 out = session.run(
                     teleop=bool(params.get("teleop", True)), max_teleop_s=max_teleop_s
                 )
@@ -519,6 +546,9 @@ class Capability(CapabilityEngine):
             raise EngineError(
                 _error_code(e), f"{e} -- the arm holds where it is", recoverable=True
             ) from e
+        finally:
+            if feed is not None:
+                feed.stop()
         return {"executed": execute, "note": note, **out}
 
 

@@ -133,6 +133,15 @@ params:
   wrist_depth_topic: "/wrist_camera/aligned_depth_to_color/image_raw"
   wrist_camera_info_topic: "/wrist_camera/color/camera_info"
   take_sam3_threshold: 0.4
+  # peer, once in front of the fridge: the wrist colour image on the UI's camera feed at
+  # ui_overlay_hz (0 = no feed), with the food and drink SAM 3 tracks boxed on it (track_enabled).
+  ui_overlay_hz: 10.0
+  track_enabled: true
+  track_prompts: [food, drink]
+  track_sam3_threshold: 0.5
+  track_redetect_s: 2.0
+  track_max_objects: 10
+  track_lease_s: 10.0
   take_mask_erode_px: 2
   take_depth_range_m: [0.1, 1.2]
   take_frames: 3
@@ -205,3 +214,5 @@ subscribes:
   - /scene_camera/color/camera_info
   - /wrist_camera/aligned_depth_to_color/image_raw
   - /wrist_camera/color/camera_info
+  - /wrist_camera/color/image_raw
+  - /perception/sam3/object_detections

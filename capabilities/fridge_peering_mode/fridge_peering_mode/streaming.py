@@ -188,8 +188,9 @@ def search_frame(R_SE: np.ndarray, p_SE: np.ndarray, optical_E, up_S) -> np.ndar
 class PeerSession:
     """The state of one `peer` action. Make it inside execute() (its entities are the action's)."""
 
-    def __init__(self, engine, ctx, cfg, *, execute: bool, speed: float):
+    def __init__(self, engine, ctx, cfg, *, execute: bool, speed: float, feed=None):
         self._node = engine
+        self._feed = feed  # wrist_feed.WristFeed: started once in front of the fridge
         self._arm = engine.arm
         self._ctx = ctx
         self._log = engine.get_logger()
@@ -317,6 +318,8 @@ class PeerSession:
         search_when_no_fridge) until one appears, then home on it by itself."""
         self._wait_arm_tf()
         scene_homed = self.scene_homing and self._scene_home()
+        if self._feed is not None:  # in the peer position (or as near as it got): the UI's feed
+            self._feed.start()
         homes, searches, teleop_s, deadline = 0, 0, 0.0, None
         while True:
             found, why = self._wait_for_fridge()

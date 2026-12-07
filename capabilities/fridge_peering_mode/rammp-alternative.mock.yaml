@@ -32,3 +32,5 @@ subscribes:
   - /scene_camera/color/camera_info
   - /wrist_camera/aligned_depth_to_color/image_raw
   - /wrist_camera/color/camera_info
+  - /wrist_camera/color/image_raw
+  - /perception/sam3/object_detections
