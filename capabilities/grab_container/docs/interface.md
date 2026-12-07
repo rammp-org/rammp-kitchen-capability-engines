@@ -32,6 +32,8 @@ the run starts with the first two steps below and finds the container itself.
    farther around the rim. After wrist detection, the approach IK favors the Gen3 elbow-up rest
    posture to keep the forearm above the work surface. A route with at least 20° from joint 6 to zero through the
    streamed moves is preferred. If no route passes, the arm holds at home.
+   With `approach_free_space` (the default) the candidates are the angles the table's free space
+   leaves (see [Approach angle](#approach-angle)), not the fixed order above.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
    which was trained on upright views.
@@ -77,6 +79,26 @@ the run starts with the first two steps below and finds the container itself.
 ![The wrist camera's frames with the old point (red X, on the inner edge) and the
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
 two points' jitter over 157 still frames](ring_detection.jpg)
+
+## Approach angle
+
+With `approach_free_space` (the default), the route check's candidate angles round the brim come
+from the table's free space (`grab_container/free_space.py`):
+
+1. odom3d's `/perception/table_clear` (each table's top as a "table clear" and a "table" mask,
+   with the table's box) is cast onto the table's top plane in `arm.frame`, in 2 cm cells.
+1. For each angle in `approach_sweep_deg` (by `approach_step_deg`, the farthest from 0 first),
+   the corridor the gripper sweeps low over the table, from the brim's edge 15 cm back along the
+   approach, 10 cm wide, without the container and its margin, must be at least 95% on clear
+   table.
+1. Only clear table counts: a corridor past the table's edge (a wall, a fridge) or over a part the
+   scene camera does not see is blocked, never assumed free.
+1. The free angles, in that order, are the route check's candidates; it takes the first that
+   passes reach and the joint-6 margin, as above.
+
+No `table_clear` (odom3d down), no clear table, or no free angle refuses the grab at home, before
+the view; the log gives each angle's share of clear corridor (`free space: +90° 41%, +75° 97%, ...`).
+The result's `free_space` lists every angle's `free_fraction` and `free`.
 
 ## Grasp point
 
@@ -149,6 +171,7 @@ Under `grab_by_brim` they are made by its first try and kept for its retries, un
 | `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Scene intrinsics                      |
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Scene depth aligned to colour         |
 | `/perception/object_detections_raw`  | `rammp_perception_interfaces/ObjectDetections` | yes      | The scene segmenter's masks           |
+| `/perception/table_clear`            | `rammp_perception_interfaces/ObjectDetections` | yes      | The table's free space (odom3d)       |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes      | `arm.frame` \<- `camera_frame`        |
 
 ## Orchestrator interface
@@ -268,6 +291,10 @@ passes them as a params file.
 | `grasp_offset_m`          | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                       |
 | `grasp_around_deg`        | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially              |
 | `check_streamed_route`    | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                            |
+| `approach_free_space`     | `true`                                 | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
+| `approach_sweep_deg`      | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                               |
+| `approach_step_deg`       | `15.0`                                 | Their step                                                                                                                                            |
+| `table_clear_topic`       | `"/perception/table_clear"`            | odom3d's table free space                                                                                                                             |
 | `stream_speed_scale`      | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\]              |
 | `detect_frames`           | `5`                                    | New frames whose brim edges must agree                                                                                                                |
 | `grasp_source`            | `"ring"`                               | `ring`: the ring detector; `gpd` (opt-in): GPD in the gripper's plane, the ring detector when it finds no grasp. A goal's `grasp_source` overrides it |

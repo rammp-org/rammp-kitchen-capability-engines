@@ -70,7 +70,7 @@ def test_no_candidate_keeps_arm_at_home(monkeypatch, description):
     node = SimpleNamespace(
         mock=False,
         arm=arm,
-        cfg={"check_streamed_route": True, "grasp_around_deg": -45.0},
+        cfg={"check_streamed_route": True, "grasp_around_deg": -45.0, "approach_free_space": False},
     )
     monkeypatch.setattr(
         route_check.scene,

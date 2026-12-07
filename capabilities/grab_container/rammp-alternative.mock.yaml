@@ -27,3 +27,4 @@ subscribes:
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
+  - /perception/table_clear

@@ -1,0 +1,166 @@
+"""free_space: odom3d's table_clear masks cast onto the table's top, the approach corridor, and which angles round
+the container are free -- only clear table counts: past the table's edge (a wall, a fridge) is blocked."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from grab_container import free_space, grasp
+
+W, H = 640, 400
+K = (283.8, 283.7, 316.8, 196.5)  # the scene camera's
+TOP = 0.70  # the table's top (arm frame z)
+C = np.array([0.70, -0.20, TOP + 0.07])  # the container: its coarse point (the brim's height)
+
+
+def scene_camera():
+    """The scene camera (R, t) in the arm's frame: beside the arm, 0.45 m above the top, looking at the container."""
+    t = np.array([0.10, -0.10, TOP + 0.45])
+    z = np.r_[C[:2], TOP] - t
+    z /= np.linalg.norm(z)
+    x = np.cross(z, [0.0, 0.0, 1.0])
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(z, x), z]), t
+
+
+def message(R, t, on_table, obstacle=lambda xy: np.zeros(len(xy), bool)):
+    """A table_clear message: per pixel, its ray cast onto the top; on the table (`on_table(xy)`) it is "table
+    clear", or "table" (not clear) where `obstacle(xy)` or within the container's disk (odom3d marks the
+    container's footprint not clear)."""
+    fx, fy, cx, cy = K
+    v, u = np.mgrid[0:H, 0:W]
+    rays = np.stack([(u - cx) / fx, (v - cy) / fy, np.ones_like(u, float)], -1) @ R.T
+    s = (TOP - t[2]) / rays[..., 2]
+    xy = (t[:2] + s[..., None] * rays[..., :2]).reshape(-1, 2)
+    ok = (s.ravel() > 0) & on_table(xy)
+    near = np.linalg.norm(xy - C[:2], axis=1) < grasp.RING_RADIUS_M + 0.02
+    blocked = ok & (obstacle(xy) | near)
+    labels = np.zeros(H * W, np.uint16)
+    labels[ok & ~blocked], labels[blocked] = 2, 1
+    # the table's box in the camera frame: its top at TOP (centre half its 0.04 m thickness below)
+    centre = R.T @ (np.array([0.9, 0.0, TOP - 0.02]) - t)
+    pose = SimpleNamespace(position=SimpleNamespace(x=centre[0], y=centre[1], z=centre[2]))
+    size = SimpleNamespace(x=1.2, y=1.6, z=0.04)
+    obj = lambda cls, mid: SimpleNamespace(  # noqa: E731
+        perception_class=cls,
+        instance_id=f"table_1{'_clear' if mid == 2 else ''}",
+        mask_id=mid,
+        has_pose=True,
+        pose=pose,
+        size=size,
+    )
+    img = SimpleNamespace(height=H, width=W, step=2 * W, data=labels.tobytes())
+    return SimpleNamespace(
+        header=SimpleNamespace(frame_id="scene_camera_color_optical_frame"),
+        objects=[obj("table", 1), obj("table clear", 2)],
+        label_image=img,
+    )
+
+
+def big_table(xy):
+    return (xy[:, 0] > 0.30) & (xy[:, 0] < 1.50) & (np.abs(xy[:, 1]) < 0.80)
+
+
+def test_the_corridor_runs_back_from_the_brim_along_the_approach():
+    for around in (0.0, 45.0, 90.0):
+        pts = free_space.corridor(C, around)
+        yaw = np.radians(grasp.approach_yaw(C, around))
+        a = np.array([np.cos(yaw), np.sin(yaw)])
+        s = (pts - C[:2]) @ a  # along the approach, from the container's centre
+        assert s.max() < -grasp.RING_RADIUS_M + 1e-6  # behind the brim's edge
+        assert s.min() >= -grasp.RING_RADIUS_M - free_space.CORRIDOR_LENGTH_M - 1e-6
+        lat = (pts - C[:2]) @ np.array([-a[1], a[0]])
+        assert np.abs(lat).max() <= free_space.CORRIDOR_WIDTH_M / 2 + 1e-6
+        assert np.linalg.norm(pts - C[:2], axis=1).min() > grasp.RING_RADIUS_M  # not the container
+
+
+def test_sweep_is_the_largest_turn_first_on_either_side():
+    assert free_space.sweep(0, 90, 15) == [90.0, 75.0, 60.0, 45.0, 30.0, 15.0, 0.0]
+    assert free_space.sweep(-90, 0, 30) == [-90.0, -60.0, -30.0, 0.0]
+
+
+def test_a_clear_table_frees_every_angle():
+    R, t = scene_camera()
+    fm = free_space.free_map(message(R, t, big_table), K, R, t)
+    assert fm.tables and fm.tables[0][1] == pytest.approx(TOP)
+    ranked = free_space.rank(fm, C, free_space.sweep())
+    assert all(r["free"] for r in ranked), ranked
+
+
+def test_an_object_on_the_counter_clockwise_side_blocks_those_angles():
+    """A box on the table beside the container, where the large angles' corridors run: those are blocked, the
+    small ones stay free."""
+    R, t = scene_camera()
+    yaw90 = np.radians(grasp.approach_yaw(C, 90.0))
+    behind90 = C[:2] - (grasp.RING_RADIUS_M + 0.08) * np.array([np.cos(yaw90), np.sin(yaw90)])
+    box = lambda xy: np.linalg.norm(xy - behind90, axis=1) < 0.07  # noqa: E731
+    fm = free_space.free_map(message(R, t, big_table, box), K, R, t)
+    free = {r["around"]: r["free"] for r in free_space.rank(fm, C, free_space.sweep())}
+    assert not free[90.0] and not free[75.0]
+    assert free[0.0] and free[15.0]
+
+
+def test_past_the_tables_edge_is_never_free():
+    """The table ends just past the container on the counter-clockwise side (beyond it: a wall, a fridge -- not
+    seen as clear table): the angles whose corridor runs off the edge are blocked, though nothing stands there."""
+    R, t = scene_camera()
+    yaw90 = np.radians(grasp.approach_yaw(C, 90.0))
+    a90 = np.array([np.cos(yaw90), np.sin(yaw90)])
+    edge = lambda xy: big_table(xy) & (((xy - C[:2]) @ -a90) < grasp.RING_RADIUS_M + 0.04)  # noqa: E731
+    fm = free_space.free_map(message(R, t, edge), K, R, t)
+    free = {r["around"]: r["free"] for r in free_space.rank(fm, C, free_space.sweep())}
+    assert not free[90.0]
+    assert free[0.0]
+
+
+class FakeTableClear:
+    def __init__(self, msg):
+        self.msg = msg
+
+    def wait(self, timeout):
+        return self.msg
+
+
+class FakeCamera:
+    def __init__(self, R, t):
+        self.R, self.t = R, t
+
+    def _raw_pose_in_base(self, stamp=None, frame=None):
+        return self.R, self.t
+
+    def intrinsics(self):
+        return K
+
+
+def test_free_angles_is_largest_first_and_logs_every_angle():
+    R, t = scene_camera()
+    logs = []
+    free, ranked = free_space.free_angles(
+        FakeTableClear(message(R, t, big_table)), FakeCamera(R, t), C, free_space.sweep(), logs.append
+    )
+    assert free == free_space.sweep() and len(ranked) == 7
+    assert logs and logs[0].startswith("free space: +90°")
+
+
+def test_no_table_clear_refuses():
+    R, t = scene_camera()
+    with pytest.raises(grasp.Abort, match="is odom3d up"):
+        free_space.free_angles(FakeTableClear(None), FakeCamera(R, t), C, free_space.sweep(), lambda m: None)
+
+
+def test_no_clear_table_refuses():
+    R, t = scene_camera()
+    nothing = message(R, t, lambda xy: np.zeros(len(xy), bool))
+    with pytest.raises(grasp.Abort, match="no clear table"):
+        free_space.free_angles(FakeTableClear(nothing), FakeCamera(R, t), C, free_space.sweep(), lambda m: None)
+
+
+def test_no_free_angle_refuses_and_says_the_best():
+    R, t = scene_camera()
+    ring = lambda xy: np.linalg.norm(xy - C[:2], axis=1) < grasp.RING_RADIUS_M + 0.3  # noqa: E731
+    walled = message(R, t, big_table, ring)  # everything round the container not clear
+    with pytest.raises(
+        grasp.Abort, match=r"no clear approach on the table between \+0° and \+90° round the container \(best"
+    ):
+        free_space.free_angles(FakeTableClear(walled), FakeCamera(R, t), C, free_space.sweep(), lambda m: None)

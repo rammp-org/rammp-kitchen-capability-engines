@@ -54,6 +54,15 @@ params:
   grasp_around_deg: -45.0
   # Set false to opt out of whole-route preflight for executing streamed grabs.
   check_streamed_route: true
+  # The approach's angle round the brim from the table's free space (odom3d's /perception/table_clear): the
+  # angles in approach_sweep_deg (degrees round the brim from the point nearest the arm's base, counter-clockwise
+  # from above; the farthest from 0 first) whose corridor on the table is clear go into the preflight, in that
+  # order. Only clear table counts: past the table's edge (a wall, a fridge) is blocked. false: the preflight's
+  # own order from grasp_around_deg.
+  approach_free_space: true
+  approach_sweep_deg: [0.0, 90.0]
+  approach_step_deg: 15.0
+  table_clear_topic: /perception/table_clear
   # The streamed approach's and raise's speeds (and the approach's turning rate) x this.
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.
@@ -140,3 +149,4 @@ subscribes:
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
+  - /perception/table_clear

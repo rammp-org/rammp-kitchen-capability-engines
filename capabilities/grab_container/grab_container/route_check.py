@@ -199,13 +199,14 @@ def candidate_angles(preferred):
     return [preferred, *(angle for angle in (*side, *range(0, 91, 15)) if angle != preferred)]
 
 
-def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, log):
-    """Prefer the first valid route with wrist clearance, keeping a valid fallback."""
+def select(arm, model, point, tool_camera, home, preferred, radius, checkpoint, log, candidates=None):
+    """Prefer the first valid route with wrist clearance, keeping a valid fallback. `candidates`: the angles to try,
+    in order (the free ones, largest first: free_space.free_angles); None: candidate_angles(preferred)."""
     home_position = model.fk(home)[0]
     fallback = None
     reasons = []
     started = time.monotonic()
-    for around in candidate_angles(preferred):
+    for around in candidate_angles(preferred) if candidates is None else candidates:
         checkpoint()
         attempt = time.monotonic()
         yaw = grasp.approach_yaw(point, around)
