@@ -24,6 +24,8 @@ ODOM_FRESH_S = 0.5
 ODOM_START_WAIT_S = 2.0
 FIT_ONLY_SPAN_S = 6.0
 FIT_ONLY_FRAMES = 3
+PAIRING_MISS = "no depth frame or camera_info at SAM3's frame"
+PAIRING_MISS_WINDOWS = 3
 NO_ODOMETRY = "no chair odometry, judging stillness from the fits"
 STILL_LINEAR_M_S = 0.001
 STILL_YAW_RAD_S = radians(0.5)
@@ -31,9 +33,9 @@ STILL_YAW_RAD_S = radians(0.5)
 
 def locate_fault(error):
     """Whether the locator reported missing infrastructure rather than a missing opening."""
+    reason = str(error).replace(PAIRING_MISS, "")
     return any(
-        marker in str(error)
-        for marker in ("not available", "no depth frame", "no TF", "encoding", "px, the depth image")
+        marker in reason for marker in ("not available", "no depth frame", "no TF", "encoding", "px, the depth image")
     )
 
 
@@ -82,9 +84,23 @@ class Guide:
         self.loss_since = start
         self.last_advice = None
         self.last_status = LOOKING
+        self.pairing_loss = None
 
     def observe_fit(self, elapsed, asked):
         self.fit_periods.append(elapsed / max(1, asked))
+        self.pairing_loss = None
+
+    def locate_problem(self, now, error):
+        """Return fault and pending flags for a completed locate window."""
+        reason = str(error)
+        if reason != PAIRING_MISS and not reason.endswith(f"last reasons: {PAIRING_MISS})"):
+            self.pairing_loss = None
+            return locate_fault(reason), reason.endswith("last reasons: -)")
+        started, misses = self.pairing_loss or (now, 0)
+        misses += 1
+        self.pairing_loss = started, misses
+        fault = misses >= PAIRING_MISS_WINDOWS and now - started >= self.lost_after
+        return fault, not fault
 
     @property
     def fit_period(self):

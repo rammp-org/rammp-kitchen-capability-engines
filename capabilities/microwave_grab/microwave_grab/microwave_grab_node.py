@@ -1318,8 +1318,8 @@ class Capability(CapabilityEngine):
                 )
             except microwave_detection.NotLocated as error:
                 log(f"dock fit unavailable: {error}")
-                waiting = str(error).endswith("last reasons: -)")
-                return None, dock_guide.locate_fault(error), waiting
+                fault, waiting = guide.locate_problem(time.monotonic(), error)
+                return None, fault, waiting
             ctx.checkpoint()
             guide.observe_fit(time.monotonic() - start, loc.get("asked", frames))
             return loc, False, False

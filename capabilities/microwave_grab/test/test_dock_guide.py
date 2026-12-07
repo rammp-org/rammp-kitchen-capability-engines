@@ -133,6 +133,8 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), per
         pose = next(poses)
         if pose is None:
             raise detector.NotLocated("last reasons: SAM3 found no 'microwave cavity'")
+        if isinstance(pose, str):
+            raise detector.NotLocated(pose)
         if panel and ctx.dock_ui.send.call_args.args[0] == G.READY:
             ctx.dock_press = clock.now - 0.25
         return {"fit": fit_at(*pose), "scene": {"stamp": clock.now}, "asked": args[3]}
@@ -288,6 +290,32 @@ def test_a_pending_slow_reply_does_not_report_a_vision_fault():
     assert g.update(4, TARGET) == G.HOLD
     assert g.update(8, locating=True) == G.HOLD
     assert g.update(8.1, TARGET) == G.READY
+
+
+def test_pairing_losses_follow_fit_cadence_and_a_fit_resets_them():
+    g = guide()
+    g.observe_fit(3.5, 1)
+    reason = f"no 1 consecutive detected frames (last reasons: {G.PAIRING_MISS})"
+    assert [g.locate_problem(t, reason) for t in (1.0, 2.0, 7.9)] == [(False, True)] * 3
+    assert g.locate_problem(8.0, reason) == (True, False)
+    g.observe_fit(3.5, 1)
+    assert g.locate_problem(12.0, reason) == (False, True)
+    assert g.locate_problem(16.0, reason) == (False, True)
+    assert g.locate_problem(16.5, f"last reasons: no cavity mask; {G.PAIRING_MISS})") == (False, False)
+    assert g.locate_problem(22.0, reason) == (False, True)
+    assert g.locate_problem(22.1, "last reasons: no TF arm_mount <- scene_camera") == (True, False)
+
+
+def test_two_missed_pairs_after_an_occlusion_do_not_speak_a_vision_fault():
+    reason = f"no 1 consecutive detected frames (last reasons: {G.PAIRING_MISS})"
+    poses = iter([POSE_B, None, reason, reason, TARGET, TARGET, TARGET])
+    node, ctx, log, _ = scripted(poses, period=2.5)
+    with node._grab_collision_world(ctx, log, check_dock=True):
+        pass
+    messages = [entry.args[0] for entry in log.call_args_list]
+    assert f"dock guide: {G.FAULT}" not in messages
+    assert f"dock guide: {G.READY}" in messages
+    assert node.arm.set_obstacles.call_count == 2
 
 
 def test_confirmation_fit_spans_four_seconds_and_skips_a_creeping_sequence(monkeypatch):
