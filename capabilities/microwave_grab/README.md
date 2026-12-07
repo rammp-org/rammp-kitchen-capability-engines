@@ -24,18 +24,24 @@ The copied implementation and configuration are documented below.
 
 ## Docking for microwave take-out
 
-The cavity fit is checked before the starting view move or any planner request.
-Outside the configured zone, the run returns a recoverable refusal such as
-“Move the chair back, about 10 cm.” The panel offers Grab Tupperware again.
-Follow the single instruction and retry to get a fresh fit. For a planner
-refusal inside the zone, the panel says “The chair is in the zone; the planner
-refused” and includes the planning error.
+With the cavity model and dock check enabled, take-out checks the scene-camera
+fit before asking the arm to move or sending obstacles to the planner. If the
+chair starts outside the zone, the panel updates its instruction while you
+drive, for example “Move the chair to the right, about 50 cm.” Once the dock is
+steady it asks “Ready. Take out the container?” Press **Take out** and hold
+still for a fresh fit, or press **Stop** to cancel. A chair already inside the
+zone on the first steady fit proceeds directly.
 
-The capability logs the pose, signed margins to the nearest faces and any
-advice, and writes them to `last_dock.json` and the run record. The deployment
-fragments supply the three bounds. Set them as double arrays for a standalone
-real run. Use `dock_check: false` to continue outside the zone and keep recording
-the advice when bounds are configured.
+A standalone goal logs the same instructions and proceeds automatically after
+the dock is inside and steady for one second, followed by a fresh fit. The
+default line-up budget is 120 seconds. Set `dock_line_up_s` to `0.0` for a
+recoverable one-shot refusal, or set `dock_check` to `false` to record the
+pose and advice and continue. The deployment fragments supply the three bounds.
+Set them as double arrays for a standalone real run.
+
+The capability records the pose, signed margins and guidance in the log,
+`last_dock.json` and the run record. A planner refusal inside the zone says
+“The chair is in the zone; the planner refused” and includes the cause.
 
 ## Copied capability reference
 
@@ -319,6 +325,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | ---------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `allow_execute`                                            | false                                        | true lets `execute` goals move the arm (attended runs only)                                                  |
 | `dock_check`                                               | `true`                                       | Refuse take-out outside the zone. Disable to record guidance and continue.                                   |
+| `dock_line_up_s`                                           | `120.0`                                      | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                 |
 | `dock_depth_m`                                             | deployment fragment                          | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                |
 | `dock_lateral_m`                                           | deployment fragment                          | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                          |
 | `dock_yaw_deg`                                             | deployment fragment                          | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                   |

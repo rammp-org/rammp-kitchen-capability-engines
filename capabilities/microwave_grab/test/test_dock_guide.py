@@ -1,0 +1,173 @@
+"""Offline dock line-up with a scripted camera and a fake clock."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from test_dock_zone import apply_instruction, dock_node, fit_at, load_node
+from test_microwave_grab_ui_flow import EngineError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from microwave_grab import dock_guide as G
+from microwave_grab import dock_zone
+
+BOUNDS = ((0.80, 0.90), (0.20, 0.30), (-5, 5))
+POSE_B = (0.790, -0.252, 1.2)
+TARGET = (0.85, 0.25, 0)
+MOVE = "Move the chair to the right, about 50 cm"
+
+
+def guide():
+    return G.Guide(0, 120, BOUNDS, 0.01, 2)
+
+
+def test_guide_states_and_fresh_confirmation():
+    g = guide()
+    assert g.update(0) == G.LOOKING
+    assert g.update(1, POSE_B) == MOVE
+    assert g.update(2, TARGET) == G.HOLD
+    assert g.update(3, TARGET) == G.READY
+    assert not g.accepts(2.9, 3.1)
+    assert g.accepts(3.1, 3.2)
+    assert not g.accepts(3.1, 6.1)
+    assert g.update(4) == G.HOLD
+    assert not g.accepts(4.1, 4.2)
+    assert g.update(8) == G.UNSEEN
+    assert g.update(120) == G.TIMEOUT
+    assert MOVE in g.timeout_message()
+
+
+def test_small_change_keeps_message_and_axis_hysteresis():
+    g = guide()
+    assert g.update(1, (0.79, 0.16, 0)) == "Move the chair to the right, about 9 cm"
+    assert g.update(1.3, (0.77, 0.17, 0)) == "Move the chair to the right, about 9 cm"
+    assert g.update(2, (0.775, 0.17, 0)) == "Move the chair to the right, about 8 cm"
+    assert g.update(3, (0.73, 0.17, 0)) == "Move the chair back, about 12 cm"
+
+
+def test_small_overshoot_waits_before_reversing_and_lost_view_keeps_instruction():
+    g = guide()
+    assert g.update(1, (0.85, 0.19, 0)) == "Move the chair to the right, about 6 cm"
+    assert g.update(2) == g.last_advice
+    assert g.update(3, (0.85, 0.31, 0)) == G.HOLD
+    assert g.update(4, (0.85, 0.31, 0)) == G.HOLD
+    assert g.update(5, (0.85, 0.31, 0)) == "Move the chair to the left, about 6 cm"
+
+
+def test_missing_observation_differs_from_missing_camera():
+    g = guide()
+    assert g.update(0, fault=True) == G.FAULT
+    assert g.update(5) == G.UNSEEN
+    assert G.locate_fault("last reasons: no TF arm_mount <- scene_camera")
+    assert G.locate_fault("SAM3 service /sam3/detect not available")
+    assert not G.locate_fault("last reasons: SAM3 found no 'microwave cavity'")
+
+
+def test_pose_b_first_move_reduces_lateral_miss_under_rigid_transform():
+    fit = fit_at(*POSE_B)
+    moved = dock_zone.pose_from_fit(apply_instruction(fit, MOVE))
+    assert BOUNDS[1][0] <= moved[1] <= BOUNDS[1][1]
+    assert moved[0] == pytest.approx(POSE_B[0])
+    assert moved[2] == pytest.approx(POSE_B[2])
+
+
+class Cancelled(Exception):
+    pass
+
+
+def scripted(poses, *, panel=False, cancel_at=None, duration=120):
+    clock = SimpleNamespace(now=0)
+    cls = load_node(
+        {"_grab_collision_world", "_check_dock", "_line_up_dock"},
+        dock_guide=G,
+        time=SimpleNamespace(monotonic=lambda: clock.now),
+        UI_MOVING={"retrieve": "Grabbing the tupperware: the arm is moving."},
+    )
+    node = dock_node(cls, fit_at(*POSE_B))
+    node.cfg.update(cavity_model=True, dock_line_up_s=duration, frames=3, cavity_heading="oven", planner_config="")
+    node.cfg.update({f"dock_{axis}": pair for axis, pair in zip(dock_zone.AXES, BOUNDS, strict=True)})
+    scope = cls._grab_collision_world.__wrapped__.__globals__
+    detector = scope["microwave_detection"]
+    detector.SceneCamera = Mock()
+    detector.FLOOR = 0.016
+    scope["collision_world"].planner_settings = Mock(return_value=(0, "", set()))
+    scope["collision_world"].robot_spheres = Mock()
+    scope["collision_world"].cavity_boxes = Mock(return_value=[])
+    ctx = SimpleNamespace(dock_ui=Mock() if panel else None, dock_press=None, progress=Mock())
+
+    def checkpoint():
+        if cancel_at is not None and clock.now >= cancel_at:
+            raise Cancelled()
+
+    ctx.checkpoint = checkpoint
+
+    def next_fit(*args, **kwargs):
+        # Planning can start only once line-up gave back a fresh final fit.
+        assert node.arm.mock_calls == []
+        clock.now += 1
+        kwargs["checkpoint"]()
+        pose = next(poses)
+        if pose is None:
+            raise detector.NotLocated("last reasons: SAM3 found no 'microwave cavity'")
+        if panel and ctx.dock_ui.send.call_args.args[0] == G.READY:
+            ctx.dock_press = clock.now - 0.25
+        return {"fit": fit_at(*pose), "scene": {"stamp": clock.now}}
+
+    detector.locate.side_effect = next_fit
+    return node, ctx, Mock(), detector
+
+
+@pytest.mark.parametrize("panel", [False, True])
+def test_node_guides_from_pose_b_and_refits_before_planner(panel):
+    poses = [POSE_B, (0.85, -0.03, 0), (0.85, 0.15, 0), TARGET, TARGET, TARGET]
+    if panel:
+        poses.append(TARGET)
+    node, ctx, log, detector = scripted(iter(poses), panel=panel)
+    with node._grab_collision_world(ctx, log, check_dock=True) as scene:
+        assert scene["dock"]["inside"]
+    messages = [call.args[0] for call in log.call_args_list]
+    assert messages.index(MOVE) < messages.index(G.HOLD) < messages.index(G.READY)
+    assert "Move the chair to the right, about 30 cm" in messages
+    frames_calls = [call.args[3] for call in detector.locate.call_args_list]
+    assert frames_calls == [3] + [1] * (5 if panel else 4) + [3]
+    assert detector.SceneCamera.call_count == 1
+    assert node.arm.set_obstacles.call_count == 2
+    if panel:
+        assert any(
+            call.args
+            == (G.READY, [{"button_id": "take_out", "label": "Take out"}, {"button_id": "stop", "label": "Stop"}])
+            for call in ctx.dock_ui.send.call_args_list
+        )
+
+
+def test_start_inside_bypasses_ready_and_extra_fits():
+    node, ctx, log, detector = scripted(iter([TARGET]), panel=True)
+    with node._grab_collision_world(ctx, log, check_dock=True):
+        pass
+    assert detector.locate.call_count == 1
+    assert G.READY not in [call.args[0] for call in ctx.dock_ui.send.call_args_list]
+
+
+def test_cancel_mid_fit_keeps_arm_and_planner_untouched():
+    node, ctx, log, _ = scripted(iter([POSE_B]), cancel_at=2)
+    with pytest.raises(Cancelled), node._grab_collision_world(ctx, log, check_dock=True):
+        pytest.fail("line-up continued after cancel")
+    assert node.arm.mock_calls == []
+
+
+def test_timeout_keeps_last_advice_and_never_contacts_planner():
+    node, ctx, log, _ = scripted(iter([POSE_B, None, None]), duration=3)
+    with pytest.raises(EngineError, match=MOVE) as error, node._grab_collision_world(ctx, log, check_dock=True):
+        pytest.fail("line-up continued after timeout")
+    assert error.value.recoverable
+    assert node.arm.mock_calls == []
+
+
+def test_moved_after_confirmation_cannot_reach_planner():
+    outside = (0.85, 0.15, 0)
+    node, ctx, log, _ = scripted(iter([POSE_B, TARGET, TARGET, TARGET, outside, outside]), panel=True, duration=6)
+    with pytest.raises(EngineError, match=G.TIMEOUT), node._grab_collision_world(ctx, log, check_dock=True):
+        pytest.fail("a moved chair was accepted")
+    assert node.arm.mock_calls == []

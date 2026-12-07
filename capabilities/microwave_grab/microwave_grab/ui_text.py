@@ -46,7 +46,9 @@ def reason(raw, where="microwave"):
     """(what happened, what to do or None) for the failure message `raw` of a run at `where` ("microwave",
     "fridge", or "any": the UI's grab, which names no place)."""
     text = " ".join(str(raw or "").split())
-    if text.startswith(("Move the chair ", "Turn the chair ")):
+    if text.startswith(
+        ("Move the chair ", "Turn the chair ", "Time ran out while lining up", "The arm's vision is not working")
+    ):
         return text, None
     dock_planner_refusal = "The chair is in the zone; the planner refused:"
     if dock_planner_refusal in text:

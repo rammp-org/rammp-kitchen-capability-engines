@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,7 +50,7 @@ GLOBALS = {
     "UI_RETRYABLE",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "availability", "_take_out"}
+METHODS = {"_ui_run", "_live_dock", "availability", "_take_out"}
 
 
 class Cancelled(Exception):
@@ -106,6 +107,8 @@ def load(**extra):
         "Action": Action,
         "EngineError": EngineError,
         "RunUI": RunUI,
+        "dock_guide": SimpleNamespace(CONFIRM="take_out", LOOKING="Looking for the open microwave"),
+        "time": time,
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "place_motion": SimpleNamespace(Refused=Refused),
         "ArmRefused": type("ArmRefused", (Exception,), {}),
@@ -536,3 +539,13 @@ def test_the_ui_grab_names_no_place(scope):
         "STOPPED at the tupperware: the gripper only closed to 0.400"
     )
     assert "fridge" in scope["_hand_note"]("take_out", "lift", "fridge")  # direct goals keep their place
+
+
+def test_dock_confirmation_reaches_the_line_up_and_stop_reaches_run_ui(scope):
+    ctx = FakeCtx()
+    wrapped = scope["_PhaseCtx"](ctx)
+    ctx.tap("take_out")
+    assert wrapped.poll_ui_event() is None
+    assert wrapped.dock_press is not None
+    ctx.tap("stop")
+    assert wrapped.poll_ui_event()["button_id"] == "stop"

@@ -73,7 +73,16 @@ from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 
-from . import collision_world, dock_zone, microwave_detection, place_motion, rim_detection, take_out, ui_text
+from . import (
+    collision_world,
+    dock_guide,
+    dock_zone,
+    microwave_detection,
+    place_motion,
+    rim_detection,
+    take_out,
+    ui_text,
+)
 
 # the fridge take-out's own settings: take_out's setting <- this node's parameter
 FRIDGE_TAKE = {
@@ -106,6 +115,7 @@ PARAMS = {
     # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
     "cavity_model": True,
     "dock_check": True,
+    "dock_line_up_s": 120.0,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
     # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
     # holder's brim; 20 deg leaves 7.6 mm in the PyBullet check, twin run 2026-12-04)
@@ -355,6 +365,15 @@ class _PhaseCtx:
     def __init__(self, ctx):
         self._ctx = ctx
         self.phase = ""
+        self.dock_ui = None
+        self.dock_press = None
+
+    def poll_ui_event(self):
+        event = self._ctx.poll_ui_event()
+        if event and event.get("type") == "button" and event.get("button_id") == dock_guide.CONFIRM:
+            self.dock_press = time.monotonic()
+            return None
+        return event
 
     def progress(self, phase, *args, **kwargs):
         self.phase = phase
@@ -484,7 +503,8 @@ class Capability(CapabilityEngine):
         # the UI's grab is one action wherever the tupperware is: its notes name no place ("any"); place names the oven
         site = params.get("site", "any" if action_id == "take_out" else "microwave")
         title = UI_TITLE[ui_id]
-        ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ctx = _PhaseCtx(ctx)
+        ui = RunUI(run_ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         if not self.mock and not self.cfg["allow_execute"]:
             message = f"{title} is disabled: launch with allow_execute:=true for an attended run."
             ui.refuse(ui_text.disabled(title))
@@ -495,10 +515,12 @@ class Capability(CapabilityEngine):
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
         while True:
             ctx.checkpoint()
-            run_ctx = _PhaseCtx(ctx)
+            run_ctx.phase, run_ctx.dock_press = "", None
+            live_dock = not self.mock and site != "fridge" and self._live_dock()
+            run_ctx.dock_ui = ui if live_dock and getattr(self, "orchestrated", True) else None
             try:
                 result = ui.motion(
-                    UI_MOVING[ui_id],
+                    dock_guide.LOOKING if live_dock else UI_MOVING[ui_id],
                     lambda run_ctx=run_ctx: self.execute(action_id, dict(params), run_ctx),
                     stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase, site),
                 )
@@ -1195,7 +1217,10 @@ class Capability(CapabilityEngine):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         return {**result, "plan": summary}
 
-    def _check_dock(self, fit, log):
+    def _live_dock(self):
+        return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
+
+    def _check_dock(self, fit, log, *, refuse=True):
         pose = dock_zone.pose_from_fit(fit)
         bounds = [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
         if not self.cfg["dock_check"] and all(pair is None for pair in bounds):
@@ -1205,7 +1230,7 @@ class Capability(CapabilityEngine):
         record["check_enabled"] = self.cfg["dock_check"]
         log(f"dock: {json.dumps(record)}")
         self._save("last_dock.json", record)
-        if record["advice"] and record["check_enabled"]:
+        if refuse and record["advice"] and record["check_enabled"]:
             raise EngineError(
                 "refused",
                 record["advice"],
@@ -1213,6 +1238,113 @@ class Capability(CapabilityEngine):
                 payload={"suggestions": [record["advice"]], "dock": record},
             )
         return record
+
+    def _line_up_dock(self, ctx, log, topics):
+        """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
+        cfg = self.cfg
+        bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
+        guide = dock_guide.Guide(time.monotonic(), cfg["dock_line_up_s"], bounds, cfg["agree_m"], cfg["agree_deg"])
+        ui = getattr(ctx, "dock_ui", None)
+        shown = None
+
+        def show(message):
+            nonlocal shown
+            if shown == message:
+                return
+            shown = message
+            log(message)
+            if ui is not None:
+                buttons = [{"button_id": "stop", "label": "Stop"}]
+                if message == dock_guide.READY:
+                    buttons.insert(0, {"button_id": dock_guide.CONFIRM, "label": "Take out"})
+                ui.send(message, buttons)
+
+        def checkpoint():
+            ctx.checkpoint()
+            if guide.message == dock_guide.READY and time.monotonic() - guide.last_seen > dock_guide.FRESH_S:
+                show(guide.update(time.monotonic(), locating=True))
+
+        def locate(camera, frames, wait):
+            checkpoint()
+            remaining = guide.deadline - time.monotonic()
+            if remaining <= 0:
+                return None, False
+            try:
+                loc = microwave_detection.locate(
+                    self,
+                    rammp_arm.FRAME,
+                    topics,
+                    frames,
+                    min(wait, remaining),
+                    cfg["agree_m"],
+                    cfg["agree_deg"],
+                    log,
+                    camera=camera,
+                    checkpoint=checkpoint,
+                )
+            except microwave_detection.NotLocated as error:
+                log(f"dock fit unavailable: {error}")
+                return None, dock_guide.locate_fault(error)
+            ctx.checkpoint()
+            return loc, False
+
+        show(dock_guide.LOOKING)
+        try:
+            camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        except microwave_detection.NotLocated as error:
+            log(f"dock camera unavailable: {error}")
+            raise EngineError("refused", dock_guide.FAULT, recoverable=True) from error
+
+        frames = int(cfg["frames"])
+        initial = True
+        stamp = None
+        while time.monotonic() < guide.deadline:
+            wait = cfg["timeout_s"] if initial else min(cfg["timeout_s"], dock_guide.FIT_WAIT_S)
+            loc, fault = locate(camera, frames if initial else 1, wait)
+            if loc is not None:
+                new_stamp = loc.get("scene", {}).get("stamp")
+                if new_stamp is not None and stamp is not None and new_stamp <= stamp:
+                    loc = None
+                else:
+                    stamp = new_stamp
+            now = time.monotonic()
+            if now >= guide.deadline:
+                break
+            if loc is None:
+                show(guide.update(now, fault=fault))
+                initial = False
+                continue
+            record = self._check_dock(loc["fit"], log, refuse=False)
+            pose = tuple(record["pose"].values())
+            if initial and record["inside"]:
+                return loc, record
+            initial = False
+            press = ctx.dock_press if ui is not None else None
+            ready = guide.accepts(press, now) if press is not None else False
+            message = guide.update(now, pose)
+            show(message)
+            if message != dock_guide.READY or (ui is not None and not ready):
+                continue
+            if ui is not None:
+                ctx.dock_press = None
+            show(dock_guide.HOLD)
+            final, fault = locate(camera, frames, cfg["timeout_s"])
+            if final is not None and time.monotonic() < guide.deadline:
+                final_record = self._check_dock(final["fit"], log, refuse=False)
+                final_pose = tuple(final_record["pose"].values())
+                final_stamp = final.get("scene", {}).get("stamp")
+                if (
+                    final_record["inside"]
+                    and (stamp is None or final_stamp is None or final_stamp > stamp)
+                    and dock_guide.agrees(pose, final_pose, cfg["agree_m"], cfg["agree_deg"])
+                ):
+                    return final, final_record
+            # Confirmation never carries over to a different or lost dock.
+            guide.update(time.monotonic(), fault=fault)
+
+        message = guide.timeout_message()
+        show(message)
+        raise EngineError("refused", message, recoverable=True)
 
     @contextmanager
     def _grab_collision_world(self, ctx, log, use_saved_scene=False, *, check_dock=False):
@@ -1240,20 +1372,26 @@ class Capability(CapabilityEngine):
         try:
             door = collision_world.read_door(c["door_geometry_file"])
             topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-            loc = microwave_detection.locate(
-                self,
-                rammp_arm.FRAME,
-                topics,
-                int(c["frames"]),
-                c["timeout_s"],
-                c["agree_m"],
-                c["agree_deg"],
-                log,
-                checkpoint=ctx.checkpoint,
-            )
+            if check_dock and self._live_dock():
+                loc, dock = self._line_up_dock(ctx, log, topics)
+            else:
+                loc = microwave_detection.locate(
+                    self,
+                    rammp_arm.FRAME,
+                    topics,
+                    int(c["frames"]),
+                    c["timeout_s"],
+                    c["agree_m"],
+                    c["agree_deg"],
+                    log,
+                    checkpoint=ctx.checkpoint,
+                )
+                dock = self._check_dock(loc["fit"], log) if check_dock else {}
             self._run_save("cavity_locate", loc)  # the fit and its frame: depth, SAM3 mask, K, camera pose
             ctx.checkpoint()
-            dock = self._check_dock(loc["fit"], log) if check_dock else {}
+            ui = getattr(ctx, "dock_ui", None)
+            if check_dock and self._live_dock() and ui is not None:
+                ui.moving(UI_MOVING["retrieve"])
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(
                 microwave_detection.OPENING,

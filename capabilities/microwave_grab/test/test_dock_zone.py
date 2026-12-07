@@ -197,7 +197,7 @@ def load_node(methods, **extra):
         place_motion=Mock(Refused=type("Refused", (Exception,), {})),
         rim_detection=SimpleNamespace(NotDetected=type("NotDetected", (Exception,), {})),
     )
-    return load_class(NODE, "Capability", methods, **{**scope, **extra})
+    return load_class(NODE, "Capability", methods | {"_live_dock"}, **{**scope, **extra})
 
 
 def dock_node(cls, fit, enabled=True):
