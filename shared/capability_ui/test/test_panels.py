@@ -53,6 +53,15 @@ class FakeCtx:
         with self._lock:
             self._event = {"type": "object_tapped", "instance_id": instance_id}
 
+    def tap_image(self, tap_point, image_size, stream_id="engine/overlay"):
+        with self._lock:
+            self._event = {
+                "type": "image_tapped",
+                "stream_id": stream_id,
+                "tap_point": tap_point,
+                "image_size": image_size,
+            }
+
     def cancel(self):
         self._cancelled.set()
 
@@ -315,6 +324,17 @@ def test_object_taps_go_to_on_tap_and_do_not_end_the_question():
     answer = ui.ask("Tap a spot.", [{"button_id": "place", "label": "Place here"}], objects=objects, on_tap=taps.append)
     assert answer == "place" and taps == ["spot_3"]
     assert ctx.sent[-1]["objects"] == objects
+
+
+def test_image_taps_go_to_on_image_tap_and_do_not_end_the_question():
+    ui, ctx, clock = make()
+    taps = []
+    clock.script = [(0.5, lambda: ctx.tap_image([232.6, 300.1], [640, 360])), (1.0, lambda: ctx.tap("place"))]
+    answer = ui.ask("Tap a spot.", [{"button_id": "place", "label": "Place here"}], on_image_tap=taps.append)
+    assert answer == "place"
+    assert taps == [
+        {"type": "image_tapped", "stream_id": "engine/overlay", "tap_point": [232.6, 300.1], "image_size": [640, 360]}
+    ]
 
 
 def test_select_object_highlights_and_updates_the_message_without_changing_buttons_or_objects():

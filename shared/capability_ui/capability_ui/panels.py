@@ -300,9 +300,10 @@ class RunUI:
 
     # -- waiting for a tap -------------------------------------------------------------------------------------------
 
-    def _wait(self, wanted, timeout_s, on_tap=None, raise_on_cancel=True):
+    def _wait(self, wanted, timeout_s, on_tap=None, raise_on_cancel=True, on_image_tap=None):
         """The id of the first tapped button in `wanted`, or None after `timeout_s`. Stop cancels the action and
-        raises (via ctx.checkpoint()). `on_tap(instance_id)` handles object taps."""
+        raises (via ctx.checkpoint()). `on_tap(instance_id)` handles object taps, `on_image_tap(event)` taps on a
+        camera image away from every object."""
         self.quiet()
         deadline = self._clock() + timeout_s
         refresh_at = self._clock() + REFRESH_S
@@ -330,6 +331,8 @@ class RunUI:
                         raise RuntimeError("Stop pressed but the action wasn't cancelled")
                 elif event.get("type") == "object_tapped" and on_tap is not None:
                     on_tap(event.get("instance_id"))
+                elif event.get("type") == "image_tapped" and on_image_tap is not None:
+                    on_image_tap(event)
             now = self._clock()
             if now >= deadline:
                 return None
@@ -338,15 +341,30 @@ class RunUI:
                 refresh_at = now + REFRESH_S
             self._sleep(POLL_S)
 
-    def ask(self, message, buttons, timeout_s=PROMPT_TIMEOUT_S, title=None, objects=None, on_tap=None, style=None):
+    def ask(
+        self,
+        message,
+        buttons,
+        timeout_s=PROMPT_TIMEOUT_S,
+        title=None,
+        objects=None,
+        on_tap=None,
+        style=None,
+        on_image_tap=None,
+    ):
         """A question with `buttons` plus Stop. Returns the tapped button's id, or None when there is no UI
         (standalone) or no answer within `timeout_s`. Stop cancels the action (raises `Cancelled`). With `objects`:
         `on_tap(instance_id)` runs on every object tap (the user may tap several before deciding) -- call
-        `select_object()` from it so the panel visibly reflects the tap, not just a tap the UI bridge accepted."""
+        `select_object()` from it so the panel visibly reflects the tap, not just a tap the UI bridge accepted.
+        `on_image_tap(event)` runs on every tap on the camera overlay's image away from the objects, for pointing
+        at a place that has no box: `event["tap_point"]` is `[x, y]` in pixels of the `event["image_size"]`
+        (`[width, height]`) frame of `event["stream_id"]` ("engine/overlay" for this run's own overlay feed,
+        "camera/scene/color" when the user switched the overlay to the scene camera). Show the overlay first."""
         buttons = [b for b in buttons if b["button_id"] != STOP["button_id"]] + [STOP]
         if not self.send(message, buttons, title=title, objects=objects, style=style):
             return None
-        return self._wait({b["button_id"] for b in buttons} - {STOP["button_id"]}, timeout_s, on_tap)
+        wanted = {b["button_id"] for b in buttons} - {STOP["button_id"]}
+        return self._wait(wanted, timeout_s, on_tap, on_image_tap=on_image_tap)
 
     def retry(self, message, label, title=None, style="warning"):
         """'<message> Press <label> to try again.' with <label> and Stop. True to try again."""
