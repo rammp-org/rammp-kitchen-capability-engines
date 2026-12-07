@@ -1717,7 +1717,10 @@ def test_the_paced_mock_rehearses_the_ui_its_panel_and_cancel(ros, monkeypatch):
         nrows = len(node.MOCK_RUN_SCRIPT)
         assert nrows * 0.3 <= time.monotonic() - t0 < nrows * 0.3 + 3.0
         lid = _lid_id(ctx)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
+        assert out["lid_off"] and ctx.objects == {
+            "c1": {"opened": True},
+            lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+        }
         run = [p for p in ctx.panels if "progress" in p]  # the run's panels, then its Done notice
         order = ["locate", "look", "press", "grip", "carry", "release", "home"]
         phases_shown = [p["progress"]["phase"] for p in run]
@@ -1781,7 +1784,10 @@ def test_the_mock_lines_up_first_and_runs_only_on_open(ros, monkeypatch):
         nrows = len(node.MOCK_RUN_SCRIPT)
         assert 3.2 <= time.monotonic() - t0 < 3.2 + (nrows + 1) * 0.2 + 2.0
         lid = _lid_id(ctx)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
+        assert out["lid_off"] and ctx.objects == {
+            "c1": {"opened": True},
+            lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+        }
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
         assert lining[-3:] == ["Hold still, checking", "Ready. Open the container?", "Opening the container"]
@@ -1886,7 +1892,10 @@ def test_with_no_ui_the_mock_lines_up_on_the_console_and_runs_only_on_a_y(ros, m
         out = cap.execute("open_box", {}, ctx)
         assert 3.2 <= time.monotonic() - t0 < 3.2 + (len(node.MOCK_RUN_SCRIPT) + 1) * 0.2 + 2.0  # (its rows: #76)
         lid = _lid_id(ctx)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
+        assert out["lid_off"] and ctx.objects == {
+            "c1": {"opened": True},
+            lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+        }
         assert ctx.panels == []  # no UI: nothing was sent to one
         lining = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
         assert lining[0].startswith("Move closer") and any(m.startswith("Move left") for m in lining)
@@ -4333,7 +4342,10 @@ def test_under_such_an_orchestrator_a_line_up_outlasts_the_120_s_rule_and_the_en
         t0 = time.monotonic()
         out = cap.execute("open_box", {}, ctx)
         lid = _lid_id(ctx)
-        assert out["lid_off"] and ctx.objects == {"c1": {"opened": True}, lid: {"perception_class": node.LID_PERCEPTION_CLASS}}
+        assert out["lid_off"] and ctx.objects == {
+            "c1": {"opened": True},
+            lid: {"perception_class": node.LID_PERCEPTION_CLASS},
+        }
         assert time.monotonic() - t0 >= 3.2 + 1.0  # ... the notice's 1 s, never tapped, included
         done = node.wrap("Mock: " + ui_text.DONE + " No arm motion.")  # the mock's words for it
         assert ctx.panels[-1] == {"title": node.PANEL_TITLE, "message": done, "buttons": [DONE]}
