@@ -111,8 +111,12 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    Outside the zone nothing is planned and the arm holds still while the chair is **lined up live**
    (`dock_guide.py`, `_line_up_dock`: `microwave_grab`'s loop, copied): every new fit updates one
    instruction on the panel ("Move the chair to the right, about 60 cm", rounded to 5 cm above 20 cm;
-   "Turn the chair to the left, about 10 deg"; "Hold still, checking"), and once the mouth has been
-   inside the zone and steady for a second, "Ready. Put the container in?" with a Put in button. The
+   "Turn the chair to the left, about 10 deg"; "Hold still, checking"), and once the mouth is inside the
+   zone and the chair has stopped, "Ready. Put the container in?" with a Put in button. Stopped is read
+   from `/base/odom` (a read-only subscription for the action), also during the final fit; with no
+   odometry after two seconds, or a stale reading, it is at least three consecutive fits over six seconds
+   that agree. Fit deadlines and how long a fit stays fresh follow the detector's observed period (2 to
+   3.5 s a fit on the robot). The
    place then continues on a fresh fit taken after the press (without a panel: as soon as it is ready),
    and only if that fit is inside the zone and agrees with the one confirmed. A chair that starts
    inside goes straight on. After `dock_line_up_s` (120 s) it refuses, recoverably, with the last

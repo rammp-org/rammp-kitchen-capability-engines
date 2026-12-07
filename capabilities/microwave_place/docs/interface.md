@@ -36,15 +36,16 @@ is preserved. No rim masks or rim query are used.
 
 ## Subscribes
 
-| Topic                                | Type                                           | Required | Meaning                                          |
-| ------------------------------------ | ---------------------------------------------- | -------- | ------------------------------------------------ |
-| `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes      | The scene camera's pose in `arm_mount`           |
-| `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Depth aligned to color, paired with SAM3's frame |
-| `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Intrinsics                                       |
-| `/perception/object_detections_3d`   | `rammp_perception_interfaces/ObjectDetections` | no       | Declared for the locate topics; not used         |
-| `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for whole-container detection     |
-| `/wrist_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | take_out | Depth aligned to color                           |
-| `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                       |
+| Topic                                | Type                                           | Required | Meaning                                                                                                                 |
+| ------------------------------------ | ---------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes      | The scene camera's pose in `arm_mount`                                                                                  |
+| `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Depth aligned to color, paired with SAM3's frame                                                                        |
+| `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Intrinsics                                                                                                              |
+| `/perception/object_detections_3d`   | `rammp_perception_interfaces/ObjectDetections` | no       | Declared for the locate topics; not used                                                                                |
+| `/base/odom`                         | `nav_msgs/Odometry`                            | no       | The live line-up's test that the chair has stopped (read during a place only; without it, camera fits over six seconds) |
+| `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for whole-container detection                                                                            |
+| `/wrist_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | take_out | Depth aligned to color                                                                                                  |
+| `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                                                                                              |
 
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompts "inside of
 microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out, `container_prompt` on

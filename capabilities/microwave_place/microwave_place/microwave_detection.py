@@ -348,7 +348,7 @@ SAM3_IMAGE_TOPIC = "/scene_camera/color/image_raw"
 SAM3_THRESHOLD = 0.5  # SAM3 keeps objects scoring at least this (the cavity scored 0.82-0.95 in the recordings)
 SAM3_WAIT_S = 2.0  # the SAM3 service must be up within this
 PAIR_MAX_S = 0.01  # the depth frame paired with SAM3's color frame: stamps this close (the camera stamps both alike)
-DEPTH_KEEP = 60  # depth frames kept for pairing (~2 s at 30 Hz; a SAM3 call takes a few hundred ms)
+DEPTH_KEEP = 180  # retain up to 6 s at 30 Hz for pairing with a slow detector reply
 
 
 class NotLocated(Exception):
@@ -494,17 +494,21 @@ def locate(
     camera=None,
     extra_prompt=None,
     checkpoint=lambda: None,
+    min_span_s=0.0,
+    max_sample_gap_s=None,
 ):
     """The interior in `frame` (gravity-aligned, z up: arm_mount) from the scene camera, inside a
     running action of `engine`. topics: (depth, camera_info, object_detections_3d); the 3D detections
     are not used. Detects continuously: each round asks SAM3 (sam3_service) for sam3_prompt on the next
     color frame, pairs its mask with the depth frame of the same stamp, and fits that with the camera pose
-    from TF at the stamp (fit_interior); the next frame's call is sent before the current one is fitted. It
+    from TF at the stamp (fit_interior). When more frames are needed, the next call can overlap fitting. It
     stops at the first `frames` consecutive detected frames that agree: every point within agree_m of
     their median, every insertion axis within agree_deg of their median heading. Frames that are not
     detected are skipped. None such within timeout_s: NotLocated. With extra_prompt (the oven's body,
     "microwave", for the obstacles): one frame of it first (SAM3 can't return it in the same call: the
     cavity lies inside it), returned as "body". camera: a SceneCamera to use (None: one is made).
+    With min_span_s > 0, require fits over that span and compare each against the first fit's pose.
+    Samples can miss a frame; with max_sample_gap_s set, a longer gap restarts the agreement window.
 
     Returns {point, insertion_axis, floor_z (medians of the frames used), frames (used), detected,
     spread_m, spread_deg, fit (the used frame's fit_interior result nearest the median point), scene (that
@@ -548,22 +552,49 @@ def locate(
         if shot is None and why is None:
             break
         asked += 1
-        pending = camera.request(prompts)  # SAM3 works on the next frame while this one is fitted
         if shot is None:
             misses.append(why)
+            pending = camera.request(prompts)
             continue
+        if min_span_s and found:
+            gap = shot["stamp"] - found[-1][1]["stamp"]
+            if gap <= 0.0:
+                pending = camera.request(prompts)
+                continue
+            if max_sample_gap_s is not None and gap > max_sample_gap_s:
+                found.clear()
+        # A request dropped by the client still occupies the detector. Prefetch
+        # only when this frame alone cannot complete the fit.
+        if len(found) + 1 < frames:
+            pending = camera.request(prompts)
         try:
             found.append((fit_interior(shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]), shot))
         except NotDetected as e:
             misses.append(str(e))
             log(f"frame not detected: {e}")
-            continue
         if len(found) >= frames:
-            last = found[-frames:]
-            _, _, off_m, off_deg = medians(last)
-            if np.all(off_m <= agree_m) and np.all(off_deg <= agree_deg):
-                window = last
-                break
+            first = len(found) - frames
+            if min_span_s:
+                oldest_required = found[-1][1]["stamp"] - min_span_s
+                while first >= 0 and found[first][1]["stamp"] > oldest_required:
+                    first -= 1
+            if first >= 0:
+                last = found[first:]
+                _, _, off_m, off_deg = medians(last)
+                steady = True
+                if min_span_s:
+                    points = np.asarray([fit["point"] for fit, _ in last])
+                    axes = np.asarray([fit["insertion_axis"] for fit, _ in last])
+                    yaws = np.arctan2(axes[:, 1], axes[:, 0])
+                    turns = np.degrees(np.abs((yaws - yaws[0] + np.pi) % (2 * np.pi) - np.pi))
+                    steady = np.all(np.linalg.norm(points - points[0], axis=1) <= agree_m) and np.all(
+                        turns <= agree_deg
+                    )
+                if steady and np.all(off_m <= agree_m) and np.all(off_deg <= agree_deg):
+                    window = last
+                    break
+        if pending is None:
+            pending = camera.request(prompts)
     if pending is not None:
         camera.cancel(pending)
     if window is None:
@@ -584,6 +615,7 @@ def locate(
         floor_z=float(np.median([r["floor_z"] for r, _ in window])),
         frames=len(window),
         detected=len(found),
+        asked=asked,
         spread_m=float(np.max(off_m)),
         spread_deg=float(np.max(off_deg)),
         fit=fit,
