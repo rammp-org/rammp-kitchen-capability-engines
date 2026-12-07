@@ -32,10 +32,12 @@ steady it asks “Ready. Take out the container?” Press **Take out** and hold
 still for a fresh fit, or press **Stop** to cancel. A chair already inside the
 zone on the first steady fit proceeds directly. Live line-up reads
 `/base/odom` to confirm the chair has stopped, including during the final fit.
-Stale or unavailable odometry prevents line-up from starting arm motion.
+If odometry is missing or stale, the guide checks at least three consecutive
+camera fits over at least four seconds for motion. Fit deadlines and readiness
+freshness follow the observed detector cadence.
 
 A standalone goal logs the same instructions and proceeds automatically after
-the dock is inside and steady for one second, followed by a fresh fit. The
+the dock is inside and steady, followed by a fresh fit. The
 default line-up budget is 120 seconds. Set `dock_line_up_s` to `0.0` for a
 recoverable one-shot refusal, or set `dock_check` to `false` to record the
 pose and advice and continue. The deployment fragments supply the three bounds.

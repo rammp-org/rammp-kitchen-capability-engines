@@ -1,6 +1,8 @@
 """State and wording for lining up with a stationary microwave."""
 
-from math import isfinite, radians
+from collections import deque
+from math import hypot, isfinite, radians
+from statistics import median
 
 from . import dock_zone
 
@@ -12,13 +14,17 @@ READY = "Ready. Take out the container?"
 TIMEOUT = "Time ran out while lining up"
 CONFIRM = "take_out"
 
-FIT_WAIT_S = 3.0
+FIT_WAIT_S = 5.0
 FRESH_S = 3.0
 LOST_S = 4.0
 STEADY_S = 1.0
 MIN_SAY_S = 0.75
 REVERSE_S = 1.5
 ODOM_FRESH_S = 0.5
+ODOM_START_WAIT_S = 2.0
+FIT_ONLY_SPAN_S = 4.0
+FIT_ONLY_FRAMES = 3
+NO_ODOMETRY = "no chair odometry, judging stillness from the fits"
 STILL_LINEAR_M_S = 0.001
 STILL_YAW_RAD_S = radians(0.5)
 
@@ -27,7 +33,7 @@ def locate_fault(error):
     """Whether the locator reported missing infrastructure rather than a missing opening."""
     return any(
         marker in str(error)
-        for marker in ("not available", "no depth frame", "no TF", "encoding", "px, the depth image", "last reasons: -")
+        for marker in ("not available", "no depth frame", "no TF", "encoding", "px, the depth image")
     )
 
 
@@ -51,27 +57,55 @@ class ChairStillness:
             last_moving = now
         self.sample = now, last_moving
 
+    def available(self, now):
+        return self.sample is not None and now - self.sample[0] <= ODOM_FRESH_S
+
     def still_since(self, now, since):
-        if self.sample is None:
-            return False
-        observed, last_moving = self.sample
-        return now - observed <= ODOM_FRESH_S and last_moving < since
+        return self.available(now) and self.sample[1] < since
 
 
 class Guide:
     def __init__(self, start, duration, bounds, agree_m, agree_deg):
+        self.start = start
         self.deadline = start + duration
+        self.fit_periods = deque(maxlen=3)
         self.bounds = bounds
         self.agree_m, self.agree_deg = agree_m, agree_deg
         self.message, self.shown_at = LOOKING, start
         self.last_seen = None
         self.ready_since = None
         self.anchor = None
+        self.fit_only = False
+        self.steady_frames = 0
         self.instruction = None
         self.reverse = None
         self.loss_since = start
         self.last_advice = None
         self.last_status = LOOKING
+
+    def observe_fit(self, elapsed, asked):
+        self.fit_periods.append(elapsed / max(1, asked))
+
+    @property
+    def fit_period(self):
+        return median(self.fit_periods) if self.fit_periods else 0.0
+
+    @property
+    def fit_wait(self):
+        return max(FIT_WAIT_S, 1.5 * self.fit_period + 0.5)
+
+    @property
+    def freshness(self):
+        return max(FRESH_S, 2.5 * self.fit_period)
+
+    @property
+    def lost_after(self):
+        return max(LOST_S, 2 * self.fit_period)
+
+    def steady_agreement(self, first, second):
+        if self.fit_only and hypot(first[0] - second[0], first[1] - second[1]) > self.agree_m:
+            return False
+        return agrees(first, second, self.agree_m, self.agree_deg)
 
     def _show(self, message, now):
         if message != TIMEOUT:
@@ -80,25 +114,29 @@ class Guide:
             self.message, self.shown_at = message, now
         return self.message
 
-    def update(self, now, pose=None, fault=False, locating=False, *, still=True):
+    def update(self, now, pose=None, fault=False, locating=False, *, still=True, fit_only=False, stamp=None):
         if now >= self.deadline:
             return self._show(TIMEOUT, now)
         if pose is None:
-            if locating and self.last_seen is not None and now - self.last_seen <= FRESH_S:
-                return self.message
+            if locating:
+                if self.last_seen is None or now - self.last_seen <= self.freshness:
+                    return self.message
+                self.ready_since = self.anchor = None
+                return self._show(HOLD if self.message in (HOLD, READY) else LOOKING, now)
             self.ready_since = self.anchor = None
             if self.loss_since is None:
                 self.loss_since = now
             seen = self.last_seen if self.last_seen is not None else self.loss_since
-            if fault and (self.last_seen is None or now - seen >= LOST_S):
+            if fault and (self.last_seen is None or now - seen >= self.lost_after):
                 return self._show(FAULT, now)
-            if now - seen < LOST_S:
+            if now - seen < self.lost_after:
                 return self._show(HOLD, now) if self.message == READY else self.message
             self.instruction = self.reverse = None
             return self._show(UNSEEN, now)
 
-        if self.last_seen is not None and now - self.last_seen > FRESH_S:
+        if fit_only != self.fit_only or (self.last_seen is not None and now - self.last_seen > self.freshness):
             self.anchor = self.ready_since = None
+        self.fit_only = fit_only
         self.last_seen, self.loss_since = now, None
         axis = self.instruction["axis"] if self.instruction else None
         record = dock_zone.assess(pose, self.bounds, prefer_axis=axis)
@@ -106,9 +144,16 @@ class Guide:
             if not still:
                 self.anchor = self.ready_since = None
                 return self._show(HOLD, now)
-            if self.anchor is None or not agrees(self.anchor[1], pose, self.agree_m, self.agree_deg):
-                self.anchor, self.ready_since = (now, pose), None
-            if now - self.anchor[0] >= STEADY_S:
+            sample_stamp = now if stamp is None else stamp
+            if self.anchor is None or not self.steady_agreement(self.anchor[1], pose):
+                self.anchor, self.ready_since = (now, pose, sample_stamp), None
+                self.steady_frames = 0
+            self.steady_frames += 1
+            if fit_only:
+                steady = self.steady_frames >= FIT_ONLY_FRAMES and sample_stamp - self.anchor[2] >= FIT_ONLY_SPAN_S
+            else:
+                steady = now - self.anchor[0] >= max(STEADY_S, self.fit_period)
+            if steady:
                 if self.ready_since is None:
                     self.ready_since = now
                 self.instruction = self.reverse = None
@@ -139,8 +184,8 @@ class Guide:
     def accepts(self, pressed_at, now):
         return (
             self.ready_since is not None
-            and self.ready_since <= pressed_at <= self.last_seen + FRESH_S
-            and now - self.last_seen <= FRESH_S
+            and self.ready_since <= pressed_at <= self.last_seen + self.freshness
+            and now - self.last_seen <= self.freshness
             and now < self.deadline
         )
 

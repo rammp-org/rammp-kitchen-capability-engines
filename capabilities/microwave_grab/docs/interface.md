@@ -103,11 +103,14 @@ any arm move or planner request. The panel shows one instruction at a time
 while new scene fits arrive. Once inside and steady, it shows “Ready. Take out
 the container?” with **Take out** and **Stop**. A fresh steady fit is required
 after confirmation. Standalone goals use the same checks and proceed
-automatically after the dock is steady for one second. An initial steady fit
+automatically after the dock is steady. An initial steady fit
 inside the zone proceeds directly. Both executing goals and dry runs check
 the dock. Live line-up uses fresh `/base/odom` velocity readings together
-with camera fit agreement. Motion during the confirmation fit prevents the
-take-out from continuing.
+with camera fit agreement. With no odometry after two seconds, or after a
+stale reading, it falls back to at least three consecutive fits spanning
+four seconds, including the confirmation fit. Motion during confirmation
+prevents the take-out from continuing. The recurring fit budget and
+freshness window adapt to the observed fit period.
 
 Set `dock_line_up_s` to zero for a recoverable one-shot refusal. A time limit
 also returns a recoverable refusal with the last guidance. Inside the zone,

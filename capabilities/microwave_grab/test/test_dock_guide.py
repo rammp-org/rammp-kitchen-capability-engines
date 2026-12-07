@@ -82,7 +82,7 @@ class Cancelled(Exception):
     pass
 
 
-def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=()):
+def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), period=None):
     clock = SimpleNamespace(now=0)
     speeds = iter(speeds)
     cls = load_node(
@@ -90,13 +90,16 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=()):
         dock_guide=G,
         hypot=hypot,
         Odometry=object,
+        ODOM_TOPIC="/base/odom",
         qos_profile_sensor_data=object(),
         time=SimpleNamespace(monotonic=lambda: clock.now),
         UI_MOVING={"retrieve": "Grabbing the tupperware: the arm is moving."},
     )
     node = dock_node(cls, fit_at(*POSE_B))
     node.create_action_subscription = Mock()
-    node.cfg.update(cavity_model=True, dock_line_up_s=duration, frames=3, cavity_heading="oven", planner_config="")
+    node.cfg.update(
+        cavity_model=True, dock_line_up_s=duration, frames=3, timeout_s=20.0, cavity_heading="oven", planner_config=""
+    )
     node.cfg.update({f"dock_{axis}": pair for axis, pair in zip(dock_zone.AXES, BOUNDS, strict=True)})
     scope = cls._grab_collision_world.__wrapped__.__globals__
     detector = scope["microwave_detection"]
@@ -120,16 +123,19 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=()):
         velocity = SimpleNamespace(linear=SimpleNamespace(x=speed, y=0.0), angular=SimpleNamespace(z=0.0))
         odom = SimpleNamespace(twist=SimpleNamespace(twist=velocity))
         callback = node.create_action_subscription.call_args.args[2]
-        for _ in range(4):
+        wait = 1.0 if period is None else period * args[3]
+        for _ in range(round(wait * 4)):
             clock.now += 0.25
-            callback(odom)
+            if speed is not None:
+                callback(odom)
+        assert wait <= args[4] or duration < 5
         kwargs["checkpoint"]()
         pose = next(poses)
         if pose is None:
             raise detector.NotLocated("last reasons: SAM3 found no 'microwave cavity'")
         if panel and ctx.dock_ui.send.call_args.args[0] == G.READY:
             ctx.dock_press = clock.now - 0.25
-        return {"fit": fit_at(*pose), "scene": {"stamp": clock.now}}
+        return {"fit": fit_at(*pose), "scene": {"stamp": clock.now}, "asked": args[3]}
 
     detector.locate.side_effect = next_fit
     return node, ctx, Mock(), detector
@@ -238,4 +244,66 @@ def test_a_completed_fit_leaves_no_extra_detector_request(monkeypatch, frames):
 
     assert result["frames"] == frames
     assert detector.request.call_count == frames + 1
+    detector.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("initial_odom", [None, 0.0])
+def test_no_odometry_falls_back_once_and_waits_for_confirmation_span(initial_odom):
+    poses = [POSE_B, *[TARGET] * 6]
+    node, ctx, log, detector = scripted(iter(poses), speeds=[initial_odom, *[None] * 6])
+    with node._grab_collision_world(ctx, log, check_dock=True):
+        pass
+    assert log.call_args_list.count(((f"dock guide: {G.NO_ODOMETRY}",), {})) == 1
+    assert len(detector.locate.call_args_list) == 7
+    assert detector.locate.call_args.kwargs["min_span_s"] == 4.0
+    assert node.arm.set_obstacles.call_count == 2
+
+
+def test_fit_only_needs_three_camera_stamps_and_does_not_accept_crawl():
+    g = guide()
+    for i in range(9):
+        assert g.update(i, (0.88 - 0.003 * i, 0.25, 0), fit_only=True, stamp=float(i)) == G.HOLD
+    assert g.update(9, TARGET, fit_only=True, stamp=9.0) == G.HOLD
+    assert g.update(12, TARGET, fit_only=True, stamp=11.0) == G.HOLD
+    g.observe_fit(3.0, 1)
+    assert g.update(13, TARGET, fit_only=True, stamp=13.0) == G.READY
+
+
+@pytest.mark.parametrize("period", [2.0, 3.5])
+def test_slow_fits_reach_ready_without_false_camera_fault(period):
+    node, ctx, log, _ = scripted(iter([POSE_B, TARGET, TARGET, TARGET]), period=period)
+    with node._grab_collision_world(ctx, log, check_dock=True):
+        pass
+    messages = [entry.args[0] for entry in log.call_args_list]
+    assert f"dock guide: {G.HOLD}" in messages and f"dock guide: {G.READY}" in messages
+    assert not any(word in messages for word in (f"dock guide: {G.UNSEEN}", f"dock guide: {G.FAULT}"))
+    assert node.arm.set_obstacles.call_count == 2
+
+
+def test_a_pending_slow_reply_does_not_report_a_vision_fault():
+    g = guide()
+    g.observe_fit(10.5, 3)
+    assert not G.locate_fault("no 1 consecutive detected frames (last reasons: -)")
+    assert g.update(4, TARGET) == G.HOLD
+    assert g.update(8, locating=True) == G.HOLD
+    assert g.update(8.1, TARGET) == G.READY
+
+
+def test_confirmation_fit_spans_four_seconds_and_skips_a_creeping_sequence(monkeypatch):
+    stamps = iter(range(9))
+    detector = Mock()
+    detector.collect.side_effect = lambda *_: (
+        dict(depth_m=None, K=None, world_T_cam=None, mask=None, stamp=next(stamps)),
+        None,
+    )
+    points = [(0.88 - 0.003 * t, 0.25, 0.0) for t in range(5)] + [(0.868, 0.25, 0.0)] * 4
+    fitting = Mock(side_effect=[dict(point=point, insertion_axis=[1.0, 0.0, 0.0], floor_z=0.23) for point in points])
+    monkeypatch.setattr(microwave_detection, "fit_interior", fitting)
+
+    result = microwave_detection.locate(
+        None, "arm_mount", (), 3, 10.0, 0.01, 2.0, Mock(), camera=detector, min_span_s=4.0
+    )
+
+    assert result["asked"] == 6
+    assert result["frames"] == 5
     detector.cancel.assert_not_called()
