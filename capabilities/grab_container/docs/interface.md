@@ -244,7 +244,7 @@ passes them as a params file.
 | `mock`                    | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                                  |
 | `ui_bridge_node_name`     | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                                        |
 | `allow_execute`           | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                                          |
-| `model_path`              | `"/models/best.pt"`                    | YOLO segmentation weights with the `grabber` class                                                                                                    |
+| `model_path`              | the image's weights (`models/`)        | YOLO segmentation weights with the `grabber` class                                                                                                    |
 | `color_topic`             | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                                          |
 | `camera_info_topic`       | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                                        |
 | `depth_topic`             | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                                          |
@@ -323,8 +323,8 @@ engine id, so each capability sends its goals under its own name.
 ## Hardware
 
 The arm and gripper (through the arm driver), the wrist camera, and the GPU for
-the detector (`gpus: all`). The detector's weights are mounted from
-`/home/snorlax/oxo` at `/models` (`model_path`).
+the detector (`gpus: all`). The detector's weights ship in the image
+(`models/`, the default `model_path`).
 
 ## Alternatives
 
