@@ -10,6 +10,7 @@ setup(
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
+        (f"share/{package_name}/models", ["models/food_container_brim_seg.pt"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
