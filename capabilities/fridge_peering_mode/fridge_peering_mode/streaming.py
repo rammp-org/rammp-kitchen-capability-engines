@@ -376,7 +376,10 @@ class PeerSession:
                     ) from exc
                 self._ctx.checkpoint()
                 time.sleep(WAIT_STEP_S)
-        # go_to_ee_pose places the tool frame: the flange (W) + arm.tool_z along its z.
+        # go_to_ee_pose places the tool frame: the flange (W) + arm.tool_z along its z. self.arm
+        # reads TOOL_Z from the driver's model on its first state read: do one first, or the
+        # first peer after start plans with the arm.tool_z parameter instead (0.120 vs 0.134).
+        self._arm.get_state()
         T_WG = geo.make_transform(np.eye(3), (0.0, 0.0, rammp_arm.TOOL_Z))
         self._T_EG = geo.invert_transform(self._T_WE) @ T_WG
         self._log.info(

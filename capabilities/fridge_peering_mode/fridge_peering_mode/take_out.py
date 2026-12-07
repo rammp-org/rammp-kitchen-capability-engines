@@ -364,6 +364,7 @@ class TakeOutSession:
 
     def run(self, label: str) -> dict:
         T_WE = self._wait_lookup(self.driver_ee_frame, self.ee_link)
+        self._arm.get_state()  # loads TOOL_Z from the driver's model (see streaming._wait_arm_tf)
         T_WG = geo.make_transform(np.eye(3), (0.0, 0.0, rammp_arm.TOOL_Z))
         self._T_EG = geo.invert_transform(T_WE) @ T_WG
         up = self._wait_lookup(self._frame, self.up_frame)[:3, :3] @ self._up_U
