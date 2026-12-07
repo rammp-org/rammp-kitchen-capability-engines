@@ -42,7 +42,7 @@ class Guide:
         self.anchor = None
         self.instruction = None
         self.reverse = None
-        self.loss_since = None
+        self.loss_since = start
         self.last_advice = None
         self.last_status = LOOKING
 
@@ -62,9 +62,9 @@ class Guide:
             self.ready_since = self.anchor = None
             if self.loss_since is None:
                 self.loss_since = now
-            if fault:
-                return self._show(FAULT, now)
             seen = self.last_seen if self.last_seen is not None else self.loss_since
+            if fault and (self.last_seen is None or now - seen >= LOST_S):
+                return self._show(FAULT, now)
             if now - seen < LOST_S:
                 return self._show(HOLD, now) if self.message == READY else self.message
             self.instruction = self.reverse = None

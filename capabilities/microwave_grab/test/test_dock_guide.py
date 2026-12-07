@@ -63,6 +63,10 @@ def test_missing_observation_differs_from_missing_camera():
     assert G.locate_fault("last reasons: no TF arm_mount <- scene_camera")
     assert G.locate_fault("SAM3 service /sam3/detect not available")
     assert not G.locate_fault("last reasons: SAM3 found no 'microwave cavity'")
+    assert guide().update(5) == G.UNSEEN
+    assert g.update(6, POSE_B) == MOVE
+    assert g.update(7, fault=True) == MOVE
+    assert g.update(11, fault=True) == G.FAULT
 
 
 def test_pose_b_first_move_reduces_lateral_miss_under_rigid_transform():
