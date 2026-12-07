@@ -42,7 +42,6 @@ ui_text = _ui_text()
 UI_NAMES = {
     "UI_DRIVE",
     "UI_START_SPEED",
-    "UI_GRIPPER_CLOSED",
     "CLOSE_BASE_SEATED",
     "UI_ACTIONS",
     "UI_TITLE",
@@ -54,7 +53,6 @@ UI_NAMES = {
 UI_METHODS = {
     "_ui_run",
     "_ui_close_base",
-    "_ui_hand_closed",
     "_ui_close_move",
     "_ui_can_retry",
     "_ui_maybe_holding",
@@ -194,7 +192,6 @@ class Flow:
         node.mock, node.cfg = mock, {"allow_execute": allow_execute}
         node.log = Mock()
         node.get_logger = lambda: node.log
-        node.arm = types.SimpleNamespace(gripper_state=lambda: types.SimpleNamespace(position=0.0))
         self.ctx = node.ctx = FakeCtx(answers, session)
         self.calls = []
         _with_outcomes(self, *outcomes)
@@ -254,6 +251,13 @@ def test_open_runs_both_legs_under_one_moving_panel(button, open_call):
     moving_panel, done = f.ctx.sent
     assert moving_panel["buttons"] == [STOP]
     assert done["message"] == "Fridge door opened." and done["buttons"] == [DONE]
+
+
+def test_open_goes_on_when_the_arm_is_already_at_the_start_pose():
+    f = Flow({"executed": False, "note": "already at the fridge start pose: nothing moved"}, OK)
+    assert f.press("open_door") == OK
+    assert f.calls == [START_CALL, ("open", {"execute": True, "speed": 0.7})]
+    assert f.ctx.messages()[-1] == "Fridge door opened."
     assert f.clock.t < 1.0
 
 
@@ -450,15 +454,13 @@ class DriveFlow(Flow):
             {
                 "allow_execute": True,
                 "base_max_speed": 0.15,
-                "base_max_distance": 0.35,
                 "chair_back_dir": (0, 0, 1),
             },
         )
         node.log = Mock()
         node.get_logger = lambda: node.log
-        node.arm = types.SimpleNamespace(gripper_state=lambda: types.SimpleNamespace(position=0.0))
         node.ctx = self.ctx
-        node.base = node.sam3 = None
+        node.arm = node.base = node.sam3 = None
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
         node.cfg.update(
             start_joints_deg=[0.0] * 7,
@@ -613,19 +615,6 @@ def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
     assert failed["title"] == "Couldn't move to the fridge"
     assert failed["buttons"] == [DONE]
     assert "holding the handle" not in failed["message"]
-
-
-@pytest.mark.parametrize("button", ["open_door", "open_door_drive"])
-def test_open_refuses_before_moving_if_the_gripper_is_closed(button):
-    f = Flow()
-    f.node.arm.gripper_state = lambda: types.SimpleNamespace(position=0.3)
-    with pytest.raises(EngineError) as raised:
-        f.press(button)
-    assert raised.value.error_code == "refused" and f.calls == []
-    moving, failed = f.ctx.sent
-    assert moving["buttons"] == [STOP]
-    assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
-    assert "still be holding the handle" in failed["message"]
 
 
 @pytest.mark.parametrize("why", ["contact at 14 N", "line end"])

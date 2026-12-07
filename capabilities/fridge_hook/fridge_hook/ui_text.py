@@ -151,12 +151,6 @@ _REFUSALS = (
         None,
         "Check that the gripper works and isn't holding anything, then try again.",
     ),
-    (
-        r"the gripper is closed: the hand may be holding the handle",
-        "The gripper is closed, so the arm did not move to the fridge.",
-        None,
-        HOLDING_TODO,
-    ),
     (r"Did not reach the grasp", "The arm didn't reach the handle.", "The gripper is open.", "Try again."),
     (
         r"Tracking (?P<cm>[\d.]+) cm at the grasp",

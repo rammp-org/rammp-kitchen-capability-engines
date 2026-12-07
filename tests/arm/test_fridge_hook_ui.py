@@ -158,7 +158,6 @@ def engine(*outcomes, mock=False, allow_execute=True):
             raise out
         return out
 
-    cap.arm = types.SimpleNamespace(gripper_state=lambda: types.SimpleNamespace(position=0.0))
     cap._execute = _execute
     return cap
 

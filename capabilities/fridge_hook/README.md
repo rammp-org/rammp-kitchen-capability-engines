@@ -54,7 +54,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_grasp_offset_m`                            | `0.02`. Grasp 2 cm above the middle of the bar.                                                         |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
 | `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
-| `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
+| `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |

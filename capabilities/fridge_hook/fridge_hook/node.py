@@ -250,7 +250,6 @@ PARAMS = {
 # (drive_base) within the goal.
 UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
 UI_START_SPEED = 0.5
-UI_GRIPPER_CLOSED = 0.2  # gripper position above this: closed (the open's own check, open_door.run)
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
     "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
@@ -622,14 +621,6 @@ class Capability(CapabilityEngine):
 
         def run():
             if start_first and not params.get("chair_moved"):
-                if self._ui_hand_closed():
-                    raise EngineError(
-                        "refused",
-                        "the gripper is closed: the hand may be holding the handle (an open that stopped) -- not "
-                        "moving to the start pose, the arm holds where it is",
-                        recoverable=True,
-                        payload={"possibly_holding": True},
-                    )
                 leg[0] = "go_to_start"
                 self._execute("go_to_start", {"execute": True, "speed": UI_START_SPEED}, ctx)
                 leg[0] = action_id
@@ -679,10 +670,6 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
-
-    def _ui_hand_closed(self):
-        """Whether the gripper is closed (UI_GRIPPER_CLOSED), as an open that stopped leaves it on the handle."""
-        return float(self.arm.gripper_state().position) > UI_GRIPPER_CLOSED
 
     def _ui_close_base(self, params, ctx):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
@@ -1191,8 +1178,6 @@ class Capability(CapabilityEngine):
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         drive_base = bool(params.get("drive_base", False))
         base_speed = float(params.get("base_speed", base_drive.SPEED_DEFAULT))
-        if drive_base and self.cfg["base_max_distance"] <= 0.0:
-            raise EngineError("base_disabled", "Fridge base motion is disabled.", recoverable=True)
         if drive_base and not 0.0 < base_speed <= self.cfg["base_max_speed"]:
             raise EngineError(
                 "bad_params", f"'base_speed' must be in (0, {self.cfg['base_max_speed']}] m/s", recoverable=True
