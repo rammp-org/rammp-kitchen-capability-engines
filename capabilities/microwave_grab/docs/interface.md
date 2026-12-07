@@ -183,6 +183,10 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `grip_open`                                                | `0.0`                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                   |
 | `impedance_in`, `impedance_speed`                          | `0.10`, `0.08`                                | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                         |
 | `take_impedance_kq`, `take_impedance_zeta`                 | `[400]*4 + [200]*3`, `0.7`                    | take_out: that joint impedance (torque limits: `impedance_torque_limit`)                                                            |
+| `cavity_brim_height_m`                                     | `0.059`                                       | Fitted-cavity grasp target height above the turntable glass (m).                                                                    |
+| `cavity_pitch_deg`                                         | `20.0`                                        | Fitted-cavity insertion pitch, positive nose-down (deg).                                                                            |
+| `cavity_lift`                                              | `0.024`                                       | Nominal fitted-cavity rise after close (m). The measured-start lift limits rise above the grasp target.                             |
+| `cavity_lift_pitch_deg`                                    | `-14.0`                                       | Relative fitted-cavity lift pitch in degrees, negative nose-up.                                                                     |
 | `take_lift`                                                | `0.03`                                        | take_out: straight up this far after the close (m)                                                                                  |
 
 The capability engine itself also reads `use_orchestrator` (default `true`; `false` runs standalone: no

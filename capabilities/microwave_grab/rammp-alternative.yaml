@@ -54,10 +54,12 @@ params:
   # whole cavity"); false: the shell without floor and back. Reads the planner config and its robot.yaml (the
   # /config/robot mount above)
   cavity_model: true
-  cavity_pitch_deg: 20.0  # the hand nose-down for the reach in
+  cavity_pitch_deg: 16.0  # the hand nose-down for the reach in
+  cavity_brim_height_m: 0.064  # the tool over the fitted glass at the grasp
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
   cavity_grasp_depth: -0.015  # the tool short of the brim's front edge
-  cavity_lift: 0.024  # the nominal vertical rise with the 14-degree nose-up lift
+  cavity_lift: 0.024  # nominal vertical rise after closing
+  cavity_lift_pitch_deg: -22.0  # the nose-up turn during the rise
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
   cavity_brim_tol: 0.04  # detected container point vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)

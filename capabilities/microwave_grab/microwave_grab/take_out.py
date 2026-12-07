@@ -36,7 +36,6 @@ LIFT_SPEED = 0.05  # m/s peak, the straight lift off the glass
 IMP_END_TOL = 0.03  # m: in impedance the hand lags its setpoint; this far off the grasp at most, or it does not close
 CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured reach_in
 CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
-CAVITY_LIFT_PITCH_DEG = -14.0  # reduce nose-down pitch as the far edge of the holder rises
 CAVITY_MIN_LIFT_M = 0.010  # preserve a rise even when the measured grasp started above the target
 VIEW_SHIFT_LIMIT_M = 0.15
 VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians

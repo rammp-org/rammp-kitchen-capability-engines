@@ -396,6 +396,53 @@ def _cavity_world_method():
     return names["_cavity_world"]
 
 
+@pytest.mark.parametrize("brim_height,lift_pitch", [(0.059, -14.0), (0.064, -22.0)])
+def test_cavity_grasp_uses_configured_height_and_lift_pitch(monkeypatch, oven, brim_height, lift_pitch):
+    tree = ast.parse((PACKAGE / "microwave_grab_node.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_cavity_grasp")
+
+    def grasp_pose(model, q0, point, *_):
+        return dict(target=point, quat=np.array([0.0, 0.0, 0.0, 1.0]))
+
+    names = dict(
+        np=np,
+        json=json,
+        collision_world=world,
+        microwave_detection=SimpleNamespace(OPENING=CAVITY[0]),
+        take_out=SimpleNamespace(grasp_pose=grasp_pose),
+        GRIPPER_FULL_RAD=0.8,
+        CAVITY_OBSTACLES_FILE="last_cavity_obstacles.json",
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "microwave_grab_node.py", "exec"), names)
+    node = SimpleNamespace(_cavity_world=Mock(return_value="boxes"), _run_save=Mock())
+    model = SimpleNamespace(ik=Mock(return_value=np.zeros(7)))
+    monkeypatch.setattr(world, "hand_extent", lambda *_: (0.04, 0.04, 0.04, 0.04))
+    monkeypatch.setattr(world, "finger_gap", lambda *_: 0.045)
+    scene = dict(cavity=dict(oven=oven, spheres=[]))
+    cfg = dict(
+        cavity_brim_height_m=brim_height,
+        cavity_lift_pitch_deg=lift_pitch,
+        cavity_brim_tol=0.04,
+        cavity_heading="oven",
+        cavity_pitch_deg=16.0,
+        cavity_grasp_depth=-0.015,
+        cavity_grip_open=0.5,
+        cavity_margin=0.005,
+        cavity_lift=0.024,
+        reach_in=0.30,
+    )
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.054]))
+
+    grasp, motion, info = names["_cavity_grasp"](node, model, np.zeros(7), rim, scene, cfg, Mock())
+
+    assert grasp["target"][2] == pytest.approx(oven.floor_z + brim_height)
+    assert motion["lift_pitch_deg"] == lift_pitch
+    assert motion["take_lift"] == 0.024
+    assert info["lift_pitch_deg"] == lift_pitch
+    assert info["detected_point_minus_brim_m"] == pytest.approx(0.054 - brim_height)
+
+
 def _cavity_node(oven, reply, no_pad=frozenset()):
     door_box = dict(name="microwave_open_door", position=[0, 0.3, 0.1], rpy_deg=[0, 0, 90], dims=[0.05, 0.4, 0.3])
     node = SimpleNamespace(

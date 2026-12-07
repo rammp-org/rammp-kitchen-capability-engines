@@ -19,6 +19,9 @@ params:
   container_detector: sam3
   brim_model_path: ""  # empty: packaged weights
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
+  cavity_pitch_deg: 16.0
+  cavity_brim_height_m: 0.064
+  cavity_lift_pitch_deg: -22.0
   door_geometry_file: /microwave_data/door.json
   planner_config: /config/robot/curobo/planner.yaml
   door_open_angle_deg: 90.0

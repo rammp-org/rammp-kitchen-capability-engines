@@ -212,8 +212,7 @@ def check_local_path(
 # without changing the planner's config); the true-size cavity goes to the PyBullet check of every in-cavity path.
 
 # The container holder's flat brim (BasicRAMMPContainerHolder.STL: a 3.8 mm flange 57.2-61.0 mm over its base, out to
-# r 83.8 mm, the wall under it at r <= 60.3 mm): its mid-plane over the glass the holder stands on, and its thickness.
-BRIM_ABOVE_GLASS = 0.059
+# r 83.8 mm, the wall under it at r <= 60.3 mm).
 BRIM_THICKNESS = 0.0038
 BRIM_DIAMETER = 0.1676
 THICK = (

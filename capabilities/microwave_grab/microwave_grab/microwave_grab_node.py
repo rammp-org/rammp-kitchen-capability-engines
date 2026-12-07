@@ -131,8 +131,11 @@ PARAMS = {
     # ... the gripper closed to this (0 open .. 1 closed) before the reach in: 0.5 = knuckle 0.4 rad, fingertips
     # ~43 mm apart round the 3.8 mm brim
     "cavity_grip_open": 0.5,
-    # ... the raise after the close (m): 2 cm brings the closed hand within ~4 mm of the ceiling
+    # ... the tool's target height over the fitted turntable glass, in metres
+    "cavity_brim_height_m": 0.059,
+    # ... nominal vertical rise and relative pitch during the lift after close
     "cavity_lift": 0.024,
+    "cavity_lift_pitch_deg": -14.0,
     # ... the hull at least this far (m) off the glass and the ceiling at the chosen tool height
     "cavity_margin": 0.005,
     # ... the detected container point at most this far (m) from the brim height the microwave model gives
@@ -1542,7 +1545,7 @@ class Capability(CapabilityEngine):
     def _cavity_grasp(self, model, q0, rim, scene, c, log):
         """The take-out's grasp with the whole cavity modelled: (cand, cfg, info).
 
-        The tool goes to the brim's mid-plane, BRIM_ABOVE_GLASS over the model's glass (the detection only checks that
+        The tool goes to cavity_brim_height_m over the model's glass (the detection only checks that
         height and gives the brim's front: wrist-camera depth on the black brim is too thin to trust for height), the
         hand pitched cavity_pitch_deg nose-down with the gripper closed to cavity_grip_open, the line in along the
         oven's axis. The hull of that hand must fit between the glass and the ceiling there with cavity_margin, and the
@@ -1552,13 +1555,17 @@ class Capability(CapabilityEngine):
         oven = scene["cavity"]["oven"]
         glass_z = float(oven.floor_z)
         ceiling_z = float(oven.b0[2] + microwave_detection.OPENING[1])
-        brim_z = glass_z + collision_world.BRIM_ABOVE_GLASS
+        brim_height = float(c["cavity_brim_height_m"])
+        lift_pitch = float(c["cavity_lift_pitch_deg"])
+        if not np.isfinite([brim_height, lift_pitch]).all() or brim_height <= 0:
+            raise place_motion.Refused("cavity grasp needs a positive finite brim height and a finite lift pitch")
+        brim_z = glass_z + brim_height
         point = np.asarray(rim["point"], dtype=float)
         off = float(point[2] - brim_z)
         if abs(off) > c["cavity_brim_tol"]:
             raise place_motion.Refused(
                 f"the container's detected point is {off * 100:+.1f} cm off the brim height the microwave model gives "
-                f"(glass + {collision_world.BRIM_ABOVE_GLASS * 100:.1f} cm): not standing on the glass, or a wrong "
+                f"(glass + {brim_height * 100:.1f} cm): not standing on the glass, or a wrong "
                 "microwave fit -- not reaching in"
             )
         heading = oven.n if c["cavity_heading"] == "oven" else None
@@ -1586,6 +1593,7 @@ class Capability(CapabilityEngine):
             brim_z=round(brim_z, 4),
             detected_point_minus_brim_m=round(off, 4),
             pitch_deg=float(c["cavity_pitch_deg"]),
+            lift_pitch_deg=lift_pitch,
             grip_open=float(c["cavity_grip_open"]),
             fingertip_gap_m=round(gap, 4),
             hull_down_up_m=[round(extent[0], 4), round(extent[1], 4)],
@@ -1622,7 +1630,7 @@ class Capability(CapabilityEngine):
             **c,
             "grip_open": float(c["cavity_grip_open"]),
             "take_lift": float(c["cavity_lift"]),
-            "lift_pitch_deg": take_out.CAVITY_LIFT_PITCH_DEG,
+            "lift_pitch_deg": lift_pitch,
             "grip_measured": grip_measured,
         }
         return cand, c, info

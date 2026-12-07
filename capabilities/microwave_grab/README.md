@@ -382,6 +382,18 @@ Then average the nearest 50 surviving samples per frame, refusing fewer than 50.
 The existing three-frame pairwise mask-IoU agreement and frame-point averaging remain unchanged.
 The overlay displays exactly the filtered samples used by the estimator.
 
+## Fitted-cavity grasp and lift
+
+For take-out with the fitted cavity, `cavity_brim_height_m` sets the tool's
+height above the fitted glass. The wrist point provides the horizontal grasp
+location and must agree with that height within `cavity_brim_tol`. The
+`cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
+`cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The
+lift is planned again from the measured joints after close and checked
+against the cavity before execution. The deployment fragments use 16°
+nose-down for insertion, a 64 mm target height and a 22° nose-up lift
+rotation.
+
 ## Take-out starting home
 
 `take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order.
