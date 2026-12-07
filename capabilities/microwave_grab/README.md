@@ -33,7 +33,7 @@ still for a fresh fit, or press **Stop** to cancel. A chair already inside the
 zone on the first steady fit proceeds directly. Live line-up reads
 `/base/odom` to confirm the chair has stopped, including during the final fit.
 If odometry is missing or stale, the guide checks at least three consecutive
-camera fits over at least four seconds for motion. Fit deadlines and readiness
+camera fits over at least six seconds for motion. Fit deadlines and readiness
 freshness follow the observed detector cadence.
 
 A standalone goal logs the same instructions and proceeds automatically after

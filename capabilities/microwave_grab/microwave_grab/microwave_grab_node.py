@@ -1308,6 +1308,7 @@ class Capability(CapabilityEngine):
                     camera=camera,
                     checkpoint=checkpoint,
                     min_span_s=min_span,
+                    max_sample_gap_s=guide.freshness,
                 )
             except microwave_detection.NotLocated as error:
                 log(f"dock fit unavailable: {error}")

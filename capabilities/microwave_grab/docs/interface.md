@@ -108,7 +108,7 @@ inside the zone proceeds directly. Both executing goals and dry runs check
 the dock. Live line-up uses fresh `/base/odom` velocity readings together
 with camera fit agreement. With no odometry after two seconds, or after a
 stale reading, it falls back to at least three consecutive fits spanning
-four seconds, including the confirmation fit. Motion during confirmation
+six seconds, including the confirmation fit. Motion during confirmation
 prevents the take-out from continuing. The recurring fit budget and
 freshness window adapt to the observed fit period.
 

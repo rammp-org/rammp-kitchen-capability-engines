@@ -487,6 +487,7 @@ def locate(
     extra_prompt=None,
     checkpoint=lambda: None,
     min_span_s=0.0,
+    max_sample_gap_s=None,
 ):
     """The interior in `frame` (gravity-aligned, z up: arm_mount) from the scene camera, inside a
     running action of `engine`. topics: (depth, camera_info, object_detections_3d); the 3D detections
@@ -498,8 +499,8 @@ def locate(
     detected are skipped. None such within timeout_s: NotLocated. With extra_prompt (the oven's body,
     "microwave", for the obstacles): one frame of it first (SAM3 can't return it in the same call: the
     cavity lies inside it), returned as "body". camera: a SceneCamera to use (None: one is made).
-    With min_span_s > 0, use consecutive successful camera captures over that span and require the
-    opening point to stay within agree_m of the first point in the window.
+    With min_span_s > 0, require fits over that span and compare each against the first fit's pose.
+    Samples can miss a frame; with max_sample_gap_s set, a longer gap restarts the agreement window.
 
     Returns {point, insertion_axis, floor_z (medians of the frames used), frames (used), detected,
     spread_m, spread_deg, fit (the used frame's fit_interior result nearest the median point), scene (that
@@ -545,13 +546,15 @@ def locate(
         asked += 1
         if shot is None:
             misses.append(why)
-            if min_span_s:
+            pending = camera.request(prompts)
+            continue
+        if min_span_s and found:
+            gap = shot["stamp"] - found[-1][1]["stamp"]
+            if gap <= 0.0:
+                pending = camera.request(prompts)
+                continue
+            if max_sample_gap_s is not None and gap > max_sample_gap_s:
                 found.clear()
-            pending = camera.request(prompts)
-            continue
-        if min_span_s and found and shot["stamp"] <= found[-1][1]["stamp"]:
-            pending = camera.request(prompts)
-            continue
         # A request dropped by the client still occupies the detector. Prefetch
         # only when this frame alone cannot complete the fit.
         if len(found) + 1 < frames:
@@ -561,8 +564,6 @@ def locate(
         except NotDetected as e:
             misses.append(str(e))
             log(f"frame not detected: {e}")
-            if min_span_s:
-                found.clear()
         if len(found) >= frames:
             first = len(found) - frames
             if min_span_s:

@@ -249,13 +249,13 @@ def test_a_completed_fit_leaves_no_extra_detector_request(monkeypatch, frames):
 
 @pytest.mark.parametrize("initial_odom", [None, 0.0])
 def test_no_odometry_falls_back_once_and_waits_for_confirmation_span(initial_odom):
-    poses = [POSE_B, *[TARGET] * 6]
-    node, ctx, log, detector = scripted(iter(poses), speeds=[initial_odom, *[None] * 6])
+    poses = [POSE_B, *[TARGET] * 8]
+    node, ctx, log, detector = scripted(iter(poses), speeds=[initial_odom, *[None] * 8])
     with node._grab_collision_world(ctx, log, check_dock=True):
         pass
     assert log.call_args_list.count(((f"dock guide: {G.NO_ODOMETRY}",), {})) == 1
-    assert len(detector.locate.call_args_list) == 7
-    assert detector.locate.call_args.kwargs["min_span_s"] == 4.0
+    assert len(detector.locate.call_args_list) == 9
+    assert detector.locate.call_args.kwargs["min_span_s"] == 6.0
     assert node.arm.set_obstacles.call_count == 2
 
 
@@ -266,7 +266,8 @@ def test_fit_only_needs_three_camera_stamps_and_does_not_accept_crawl():
     assert g.update(9, TARGET, fit_only=True, stamp=9.0) == G.HOLD
     assert g.update(12, TARGET, fit_only=True, stamp=11.0) == G.HOLD
     g.observe_fit(3.0, 1)
-    assert g.update(13, TARGET, fit_only=True, stamp=13.0) == G.READY
+    assert g.update(13, TARGET, fit_only=True, stamp=13.0) == G.HOLD
+    assert g.update(15, TARGET, fit_only=True, stamp=15.0) == G.READY
 
 
 @pytest.mark.parametrize("period", [2.0, 3.5])
@@ -307,3 +308,22 @@ def test_confirmation_fit_spans_four_seconds_and_skips_a_creeping_sequence(monke
     assert result["asked"] == 6
     assert result["frames"] == 5
     detector.cancel.assert_not_called()
+
+
+def test_camera_confirmation_tolerates_a_missed_pair_but_requires_fresh_fits(monkeypatch):
+    detector = Mock()
+
+    def make_shot(stamp):
+        return dict(depth_m=None, K=None, world_T_cam=None, mask=None, stamp=stamp), None
+
+    detector.collect.side_effect = [make_shot(0.0), (None, "no depth frame"), make_shot(2.0), make_shot(4.0)]
+    monkeypatch.setattr(
+        microwave_detection,
+        "fit_interior",
+        Mock(return_value=dict(point=TARGET, insertion_axis=[1, 0, 0], floor_z=0.23)),
+    )
+    result = microwave_detection.locate(
+        None, "arm_mount", (), 3, 10.0, 0.01, 2.0, Mock(), camera=detector, min_span_s=4.0, max_sample_gap_s=2.5
+    )
+    assert result["asked"] == 4
+    assert result["frames"] == 3
