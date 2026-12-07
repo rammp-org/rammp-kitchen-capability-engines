@@ -1252,7 +1252,7 @@ class Capability(CapabilityEngine):
             if shown == message:
                 return
             shown = message
-            log(message)
+            log(f"dock guide: {message}")
             if ui is not None:
                 buttons = [{"button_id": "stop", "label": "Stop"}]
                 if message == dock_guide.READY:

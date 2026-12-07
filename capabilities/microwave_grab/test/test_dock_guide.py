@@ -131,7 +131,11 @@ def test_node_guides_from_pose_b_and_refits_before_planner(panel):
     node, ctx, log, detector = scripted(iter(poses), panel=panel)
     with node._grab_collision_world(ctx, log, check_dock=True) as scene:
         assert scene["dock"]["inside"]
-    messages = [call.args[0] for call in log.call_args_list]
+    messages = [
+        call.args[0].removeprefix("dock guide: ")
+        for call in log.call_args_list
+        if call.args[0].startswith("dock guide: ")
+    ]
     assert messages.index(MOVE) < messages.index(G.HOLD) < messages.index(G.READY)
     assert "Move the chair to the right, about 30 cm" in messages
     frames_calls = [call.args[3] for call in detector.locate.call_args_list]
