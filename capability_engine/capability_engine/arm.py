@@ -1287,6 +1287,8 @@ class ArmInterface:
                 path,
                 tick=None if fingers is None else fingers.tick,
             )
+            # Read before end_goal() lets the next trajectory in: it resets the flag.
+            stopped = monitor is not None and self.monitor_stopped
         finally:
             self._driver.end_goal()
         # HALTED under our token: control taken, unless the driver e-stopped (an e-stop drops
@@ -1299,7 +1301,6 @@ class ArmInterface:
             self._driver.on_goal_halted()
             self._check_command()  # raises ControlTaken: another sender took the arm from us
         # Not after a monitor stopped the move, even when the driver had just finished it.
-        stopped = monitor is not None and self.monitor_stopped
         if fingers is not None and res.error_code == SUCCESSFUL and not stopped:
             fingers.finish(label)
         return res

@@ -203,7 +203,7 @@ def test_fingers_still_moving_get_nothing_past_their_limit(arm_env, monkeypatch)
     fake.gripper_stroke(5.0)
     arm.begin_action(FakeCtx(), None)
     assert arm.go_to_joint_config(Q, gripper=0.6) is True
-    assert len(fake.setpoints[GRIPPER]) <= 7  # 0.1 s at 50 Hz, not the 0.8 s of the move
+    assert 1 <= len(fake.setpoints[GRIPPER]) <= 7  # 0.1 s at 50 Hz, not the 0.8 s of the move
 
 
 def test_a_bad_gripper_target_is_refused_before_the_arm_moves(arm_env):

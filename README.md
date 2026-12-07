@@ -345,6 +345,8 @@ self.arm.go_to_ee_pose(pos, quat, "over the door", gripper=1.0)
 - If the move fails or is cancelled, the call does not wait for the fingers.
   Fingers that have started finish their stroke, as after a cancelled
   `gripper()`.
+- The fingers get 4 s to stop, as in `gripper()`. After that the call returns
+  without them.
 - As with `gripper()`, "stopped" does not mean "reached the position": fingers
   that close on an object stop short of it. Read `gripper_state()` to judge a
   grasp.
