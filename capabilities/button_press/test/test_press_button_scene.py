@@ -249,6 +249,25 @@ def test_far_defaults_to_the_scene_camera():
     assert a.far == "scene" and a.scene_ns == "/scene_camera"
 
 
+def test_dome_fit_without_a_panel_plane_reports_the_depth_error(monkeypatch):
+    per = argparse.Namespace(
+        bridge=None,
+        get=lambda *_: object(),
+        intrinsics=lambda: (400.0, 400.0, 320.0, 200.0),
+    )
+    run = argparse.Namespace(per=per, log=lambda _: None, checkpoint=lambda: None)
+
+    def fail_plane(*_):
+        raise pb.PlaneFitError("only 3 valid panel depth pixels")
+
+    monkeypatch.setattr(pb, "to_bgr_depth", lambda *_: (None, None))
+    monkeypatch.setattr(pb.dome_pattern, "detect", lambda *_, **__: object())
+    monkeypatch.setattr(pb.dome_pattern, "panel_plane", fail_plane)
+
+    with pytest.raises(Abort, match="panel plane fit failed: only 3 valid panel depth pixels"):
+        pb.measure_panel_frame_domes(run, "start_30s")
+
+
 # ---- measure_panel_frame_scene: the frames' searches --------------------------------------------
 
 

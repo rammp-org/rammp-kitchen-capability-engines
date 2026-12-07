@@ -614,7 +614,8 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
             continue
         try:
             n, dd, _, _ = dome_pattern.panel_plane(bgr, d, fit, (fx, fy, cx, cy))
-        except PlaneFitError:
+        except PlaneFitError as e:
+            reasons.append(f"panel plane fit failed: {e}")
             continue
         fits.append((np.array(fit.px[target]), n, dd, fit, color.header.stamp))
     pxs = np.array([f[0] for f in fits]) if fits else np.zeros((0, 2))
