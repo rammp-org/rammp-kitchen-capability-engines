@@ -242,7 +242,7 @@ def dock(
 ):
     """Return the last camera observation and number of corrections executed."""
     deadline = clock() + MAX_TIME
-    remaining_d = min(0.35, cfg["base_max_distance"])
+    remaining_d = base_drive.MAX_DISTANCE_M
     linear_limit = cfg.get("docking_max_linear_speed", 0.05)
     yaw_speed = cfg.get("docking_max_yaw_speed", MAX_YAW_SPEED)
     if not 0 < linear_limit <= 0.15 or not 0 < yaw_speed <= 0.30:
@@ -283,7 +283,7 @@ def dock(
         with timing.span("arrival_depth_guard"):
             back = stationary_look(base, arm, arrival_check, odom_to_axle, mode_entered=False)
         if back:
-            if not math.isfinite(back) or not 0 < back <= min(arrival.MAX_REVERSE_M, cfg["base_max_distance"]):
+            if not math.isfinite(back) or not 0 < back <= min(arrival.MAX_REVERSE_M, base_drive.MAX_DISTANCE_M):
                 raise Refused(arrival.REPARK)
 
             def hold_arm():
@@ -343,7 +343,7 @@ def dock(
                 geom,
                 guard,
                 detour=arrival_check is not None,
-                max_leg=cfg["base_max_distance"],
+                max_leg=base_drive.MAX_DISTANCE_M,
             )
         except Refused as error:
             if arrival_check is None:

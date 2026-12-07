@@ -19,11 +19,12 @@ PERIOD_S = 0.05  # a twist every 50 ms: the MIB stops the base 300 ms after the 
 SETTLE_S = 0.5  # zero twists for this long before the end is measured
 PROGRESS_S = 1.0  # while driving, the distance so far is logged this often
 
-# node ROS parameters, per robot: the goal's base_speed limit, the longest move, how close to the distance it must
-# end, how long past distance / speed it may take, and the MIB's drive profile while it drives
+MAX_DISTANCE_M = 0.35  # the longest move
+
+# node ROS parameters, per robot: the goal's base_speed limit, how close to the distance it must end, how long past
+# distance / speed it may take, and the MIB's drive profile while it drives
 PARAMS = {
     "base_max_speed": 0.15,  # m/s
-    "base_max_distance": 0.35,  # m
     "base_tolerance": 0.01,  # m
     "base_timeout_margin": 5.0,  # s
     "base_profile": "low",
@@ -50,12 +51,12 @@ def check(base, arm):
 def move_chair(base, arm, ctx, move, *, speed, cfg, execute, mode_entered=False, keep_heading=False):
     """Drive the wheelchair straight `move` m (+ back, away from the fridge; - forward). Returns how far it really moved
     (m, + back), within cfg's base_tolerance of `move`. Refuses (nothing moved) unless `execute`, over
-    base_max_distance or base_max_speed, or with the arm e-stopped."""
+    MAX_DISTANCE_M or base_max_speed, or with the arm e-stopped."""
     dist, tol = abs(move), cfg["base_tolerance"]
     sign = -1.0 if move > 0 else 1.0  # back is -x in base_link
     if not execute:
         raise Refused("drive_base: a dry run never drives the base.")
-    if dist > cfg["base_max_distance"]:
+    if dist > MAX_DISTANCE_M:
         raise Refused(f"drive_base: {dist * 100:.0f} cm is over base_max_distance -- nothing moved.")
     if not 0.0 < speed <= cfg["base_max_speed"]:
         raise Refused(f"drive_base: base_speed {speed} is not in (0, {cfg['base_max_speed']}] -- nothing moved.")

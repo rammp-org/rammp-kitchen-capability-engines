@@ -3,13 +3,27 @@
 This experimental alternative opens the fridge with one pull. The hand grasps
 the bar from the front and pivots about it as the door swings. The existing
 `fridge` capability pulls partway, releases, goes around the door, and pushes
-it open. The hook package uses the same `fridge` engine and UI entries.
+it open. The hook package uses the same `fridge` engine id.
+
+The touchscreen has four buttons, one press each:
+
+| Button id                 | Label                                | What it runs                                                     |
+| ------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
+| `open_door`               | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press        |
+| `open_door_drive`         | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs |
+| `close_door`              | Close Fridge Door                    | `close`, at `close_speed`                                        |
+| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`, at its default settings                            |
+
+The open looks for the handle from the start pose, so the button goes there
+first; there is no separate button for it. `go_to_start` stays a direct goal,
+and a direct `open` still plans from wherever the arm is. In commissioning
+(`open_step_through`) the button does not move to the start pose by itself.
 
 Both closes from `fridge` are available. `close` pushes the door most of the
 way shut with the arm. `close_base` looks with the scene camera, reaches round
 the door's free edge and pushes it shut while the base drives forward (its
-goal settings are `base_close.SETTINGS`). `close_base` is a direct goal with no
-touchscreen button.
+goal settings are `base_close.SETTINGS`). On its button, a close that ends
+anywhere other than on the seated door is shown as a failure.
 
 Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
 includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.
@@ -17,7 +31,7 @@ The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
 Start one fridge engine per ROS domain. The image uses `allow_execute: false`
 by default. For an attended run with someone at the e-stop, enable
 `allow_execute` in Sheppy's parameter panel. Send `open` with no goal
-options or press **Open Fridge Door** after **Go to Fridge**.
+options with the arm at the start pose, or press **Open Fridge Door**.
 
 The arm looks twice, fits the bar and door in the arm mount frame, and checks
 the full sweep against the planner's collision world. It closes firmly and
@@ -40,7 +54,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_grasp_offset_m`                            | `0.02`. Grasp 2 cm above the middle of the bar.                                                         |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
 | `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
-| `open_base_moves` / `base_max_distance`          | `false` / `0.0`. Keep the wheelchair stationary.                                                        |
+| `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |

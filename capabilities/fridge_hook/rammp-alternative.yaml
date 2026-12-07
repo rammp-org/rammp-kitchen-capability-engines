@@ -71,7 +71,6 @@ params:
   cabinet_bay_file: ""
   cabinet_inflation_m: 0.0
   side_counter_body_gap_m: 0.0
-  base_max_distance: 0.0
   base_max_speed: 0.15
   base_tolerance: 0.01
   base_timeout_margin: 5.0

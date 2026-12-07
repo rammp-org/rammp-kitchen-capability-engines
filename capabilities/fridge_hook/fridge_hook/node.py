@@ -242,42 +242,47 @@ PARAMS = {
     "docking_odom_to_axle_xy": list(docking.ODOM_TO_AXLE),
 }
 
-# The UI's buttons (one press each, no settings): the action each runs, with what. Go to Fridge: the start pose
-# (start_joints_deg) at 0.7; the hook open at its configured speed; the close at its default 0.7.
-# A wheelchair move the open's push or the close
-# needs is asked for on the UI (Continue, then the rest with chair_moved), or, on the "wheelchair drives" buttons,
-# driven by the base (drive_base) within the goal.
+# The UI's buttons (one press each, no settings): the action each runs, with what. An open first moves the arm to the
+# start pose (start_joints_deg: where the wrist camera sees the handle) at UI_START_SPEED, then opens: the hook at its
+# configured speed. The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its
+# own settings (base_close.SETTINGS). A wheelchair move the open's push or the close needs is asked for on the UI
+# (Continue, then the rest with chair_moved), or, on the open's "wheelchair drives" button, driven by the base
+# (drive_base) within the goal.
 UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
+UI_START_SPEED = 0.5
 UI_ACTIONS = {
-    "go_to_start_ui": ("go_to_start", "Go to Fridge", {"execute": True, "speed": 0.7}),
-    "open_door_ui": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
-    "open_door_drive_ui": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
-    "close_door_ui": ("close", "Close Fridge Door", {"execute": True}),
-    "close_door_drive_ui": ("close", "Close Fridge Door (wheelchair drives)", {"execute": True, **UI_DRIVE}),
+    "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
+    "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
+    "close_door": ("close", "Close Fridge Door", {"execute": True}),
+    "close_door_with_driving": ("close_base", "Close Fridge Door (with driving)", {"execute": True}),
 }
 # The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
 # Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
 # record yet (no executed open since the orchestrator started) both are offered. Post: an executed open that finished
 # writes `opened` true (_execute); a close (its seal is unverified), a dry run, a refusal, a stop or an open still
-# waiting on its push write nothing. go_to_start has neither.
-UI_DOOR_NEEDS = {"open": False, "close": True}  # the `opened` each action needs
-UI_TITLE = {"go_to_start": "Go to fridge", "open": "Open fridge", "close": "Close fridge"}
+# waiting on its push write nothing. go_to_start (the open's first leg, and a direct goal) has neither.
+UI_DOOR_NEEDS = {"open": False, "close": True, "close_base": True}  # the `opened` each action needs
+UI_TITLE = {"open": "Open fridge", "close": "Close fridge", "close_base": "Close fridge"}
 UI_MOVING = {
-    "go_to_start": "Moving the arm to the fridge.",
     "open": "Opening the fridge door. The arm is moving.",
     "close": "Closing the fridge door. The arm is moving.",
+    "close_base": "Closing the fridge door. The arm and the wheelchair are moving.",
 }
-UI_DONE = {
-    "go_to_start": "The arm is in front of the fridge.",
-    "open": "Fridge door opened.",
-    "close": "Fridge door closed.",
-}
+UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
 UI_NOT_MOVED = {
-    "go_to_start": "Mock: the move to the fridge planned. No arm motion.",
     "open": "Mock: fridge door opened. No arm motion.",
     "close": "Mock: fridge door closed. No arm motion.",
+    "close_base": "Mock: fridge door closed. No arm or wheelchair motion.",
 }
-UI_WHAT = {"open": "open the fridge", "close": "close the fridge", "go_to_start": "move to the fridge"}
+# a failure's title: "Couldn't ..." (go_to_start: the open's first leg)
+UI_WHAT = {
+    "open": "open the fridge",
+    "close": "close the fridge",
+    "close_base": "close the fridge",
+    "go_to_start": "move to the fridge",
+}
+# close_base's `why` when the door seated (the hand met it, or its line ended): any other end is shown as a failure
+CLOSE_BASE_SEATED = ("contact", "line end")
 # A failed goal on the UI: its own reason in plain words, what state it leaves things in and what to do (ui_text; the
 # full message stays in the log)
 BASE_CONTROL_STATUS_TOPIC = "/base/control_status"  # the MIB's rt/base/control_status (rammp-rtps control_message.hpp)
@@ -524,8 +529,8 @@ class Capability(CapabilityEngine):
 
     def availability(self, instance_id, world_state):
         """The UI is offered only its buttons (UI_ACTIONS), each available only while the door meets its
-        pre-condition (_ui_unavailable); go_to_start / open / close stay callable directly, unchecked (their settings
-        are available through the one-press actions)."""
+        pre-condition (_ui_unavailable); go_to_start / open / close / close_base stay callable directly, unchecked
+        (their settings are available through the one-press actions)."""
         offered = []
         for a in super().availability(instance_id, world_state):
             if a.action_id not in UI_ACTIONS:
@@ -560,17 +565,24 @@ class Capability(CapabilityEngine):
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS), with panels (capability_ui.RunUI): what it is doing, with
         Stop (it cancels this run as the orchestrator's cancel does: the arm and base stop, then a "Stopped" notice);
-        a wheelchair move it needs (Continue / Stop; the "wheelchair drives" buttons drive it instead); a recoverable
+        a wheelchair move it needs (Continue / Stop; the "wheelchair drives" button drives it instead); a recoverable
         refusal (its reason, the same button to try again, Stop); and how it ended (Done). A failure that may have left
         the hand on the handle, or any other, is shown with Done only and not retried. Every wait is bounded (Done
         UI_NOTICE_TIMEOUT_S, a question UI_PROMPT_TIMEOUT_S, then no_answer). With no UI session (no token) nothing is
-        shown or waited for: a move or retry it would ask for ends the goal as the direct action would."""
+        shown or waited for: a move or retry it would ask for ends the goal as the direct action would.
+
+        An open goes to the start pose first (go_to_start at UI_START_SPEED, then the open, in the one press): the
+        open looks from there. Not in commissioning (open_step_through: every motion there is confirmed), and not
+        when the press continues an open whose pull is done (chair_moved). A failure of that first leg is shown and
+        retried as go_to_start's: it never touches the door. With the gripper closed the press refuses before that
+        leg: an open that stopped leaves the hand closed on the handle, and moving from there would pull on the door."""
         action_id, label, ui_params = UI_ACTIONS[ui_id]
         params = dict(ui_params)
-        if ui_id == "open_door_ui" and self.cfg.get("open_step_through"):
+        if ui_id == "open_door" and self.cfg.get("open_step_through"):
             params.update(profile="standard", speed=0.2, base_moves=False)
-        if ui_id == "open_door_ui" and self.cfg.get("open_profile") == "hook" and not self.cfg.get("open_step_through"):
+        if ui_id == "open_door" and self.cfg.get("open_profile") == "hook" and not self.cfg.get("open_step_through"):
             params.pop("speed")  # use the same deployment default as a direct goal
+        start_first = action_id == "open" and not self.cfg.get("open_step_through")
         title = UI_TITLE[action_id]
         log = self.get_logger()
         # the clock is this module's `time`, so a test can run the waits on a fake one
@@ -583,7 +595,7 @@ class Capability(CapabilityEngine):
             self._ui_failed(ui, action_id, error)
             raise error
         if action_id != "open" and self.cfg.get("open_step_through"):
-            # commissioning: Close and Go to Fridge would move the arm at their own speed with no confirmations
+            # commissioning: a close would move the arm at its own speed with no confirmations
             error = EngineError(
                 "commissioning_open_only",
                 "open_step_through is on (commissioning): the UI runs only Open Fridge Door",
@@ -596,7 +608,7 @@ class Capability(CapabilityEngine):
             parking
             and not self.mock
             and self.cfg.get("guided_docking_enabled")
-            and (action_id == "go_to_start" or (action_id == "open" and params.get("drive_base")))
+            and action_id == "open"  # either open goes to the start pose first
         ):
             pressed = ui.ask(
                 f"{parking} Stop the wheelchair, then press Continue.",
@@ -605,16 +617,24 @@ class Capability(CapabilityEngine):
             )
             if not self._ui_answer(ui, "parking at the fridge", pressed, "continue"):
                 raise EngineError("parking_required", parking, recoverable=True)
+        leg = [action_id]  # the action a failure or a Stop belongs to: go_to_start during the open's first leg
+
+        def run():
+            if start_first and not params.get("chair_moved"):
+                leg[0] = "go_to_start"
+                self._execute("go_to_start", {"execute": True, "speed": UI_START_SPEED}, ctx)
+                leg[0] = action_id
+            if action_id == "close_base":
+                return self._ui_close_base(params, ctx)
+            return self._execute(action_id, dict(params), ctx)
+
         while True:
             ctx.checkpoint()
             self._drove = False  # a Stop before _execute runs mustn't read the last goal's
             self._guided = False
+            leg[0] = action_id
             try:
-                result = ui.motion(
-                    UI_MOVING[action_id],
-                    lambda: self._execute(action_id, dict(params), ctx),
-                    stopped_note=lambda: self._ui_stopped_note(action_id),
-                )
+                result = ui.motion(UI_MOVING[action_id], run, stopped_note=lambda: self._ui_stopped_note(leg[0]))
             except Cancelled:
                 raise
             except EngineError as error:
@@ -628,15 +648,15 @@ class Capability(CapabilityEngine):
                     params["chair_moved"] = True
                     continue
                 log.error(f"{ui_id}: {error}")
-                if self._ui_can_retry(action_id, error):
-                    if not self._ui_ask_retry(ui, action_id, label, error):
+                if self._ui_can_retry(leg[0], error):
+                    if not self._ui_ask_retry(ui, leg[0], label, error):
                         raise
                     continue
-                self._ui_failed(ui, action_id, error)
+                self._ui_failed(ui, leg[0], error)
                 raise
             except Exception:  # a bug: shown, then failed as the engine reports it
                 if not ui.user_stopped:
-                    self._ui_failed(ui, action_id, None)
+                    self._ui_failed(ui, leg[0], None)
                 raise
             move = push_open.NEXT_MOVE if action_id == "open" and result.get("executed") else 0.0
             if move and not params.get("chair_moved"):  # the pull is done; the push needs the wheelchair moved first
@@ -650,6 +670,21 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
+
+    def _ui_close_base(self, params, ctx):
+        """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
+        the seated door (CLOSE_BASE_SEATED) is a failure here, where the direct goal reports it in its result."""
+        result = self._close_base(dict(params), ctx)
+        why = str(result.get("why", ""))
+        if result.get("executed") and not why.startswith(CLOSE_BASE_SEATED):
+            raise EngineError(
+                "stopped",
+                f"the close with the wheelchair ended early ({why}) -- the base is stopped and the arm holds where it "
+                "is",
+                recoverable=True,
+                payload=result,
+            )
+        return result
 
     @staticmethod
     def _ui_close_move(action_id, error, params):
@@ -688,8 +723,8 @@ class Capability(CapabilityEngine):
         return error.error_code == "refused" and any(t in str(error) for t in ("on the handle", "holding the handle"))
 
     def _ui_stopped_note(self, action_id):
-        """What the Stopped notice adds: the hand may be on the handle (an open; the close pushes with the hand and
-        go_to_start never touches the door), and the wheelchair has moved (drive_base)."""
+        """What the Stopped notice adds: the hand may be on the handle (an open; the closes push with the hand and
+        go_to_start never touches the door), and the wheelchair has moved (drive_base, close_base)."""
         note = ui_text.STOPPED_OPEN if action_id == "open" else ""
         if getattr(self, "_drove", False):
             note += f" {ui_text.DROVE} {ui_text.DROVE_TODO}"
@@ -1143,8 +1178,6 @@ class Capability(CapabilityEngine):
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         drive_base = bool(params.get("drive_base", False))
         base_speed = float(params.get("base_speed", base_drive.SPEED_DEFAULT))
-        if drive_base and self.cfg["base_max_distance"] <= 0.0:
-            raise EngineError("base_disabled", "Fridge base motion is disabled.", recoverable=True)
         if drive_base and not 0.0 < base_speed <= self.cfg["base_max_speed"]:
             raise EngineError(
                 "bad_params", f"'base_speed' must be in (0, {self.cfg['base_max_speed']}] m/s", recoverable=True
