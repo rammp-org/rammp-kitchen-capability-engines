@@ -1443,7 +1443,9 @@ class Runner:
             )
         lead = guarded[0] if guarded else group[0]
         guard_spec = lead.guard
-        if lead.guard is None or len(group) > 1:
+        if (lead.guard is None and lead.warp is None) or len(group) > 1:
+            # (an unguarded leg flown alone whose timing its caller baked in, Leg.warp: as timed, dilated by slow
+            # mode below — the grip's one move, reach_lid_off.grip_one_move, whose slow apex a profile here undoes)
             # ONE profile over the whole group — ease out, cruise at each
             # leg's speed fraction, flow through the junctions, long ease in
             # — baked into the timestamps, flown at the 1.0 sentinel.
