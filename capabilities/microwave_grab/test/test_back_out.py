@@ -86,6 +86,7 @@ def back_out():
         plan_line=line,
         check_line=Mock(),
         ready=Mock(),
+        exit_impedance=Mock(side_effect=lambda arm, log: (events.append("position hold"), True)[1]),
     )
     geometry = SimpleNamespace(
         InvalidGeometry=type("InvalidGeometry", (ValueError,), {}),
@@ -101,7 +102,9 @@ def back_out():
         set_gripper=Mock(side_effect=open_gripper),
         move_timed=Mock(side_effect=move),
     )
-    unavailable = SimpleNamespace(NotLocated=type("NotLocated", (Exception,), {}))
+    unavailable = SimpleNamespace(
+        NotLocated=type("NotLocated", (Exception,), {}), OPENING=(0.3048, 0.1905), DEPTH=0.3048
+    )
     node = load_class(
         NODE,
         "Capability",
@@ -152,7 +155,7 @@ def back_out():
 def test_no_stopped_grasp_refuses_before_loading_model(back_out):
     node, pm, _, _, _, events = back_out
     node._stopped_grasp = None
-    with pytest.raises(EngineError, match="stopped before lifting") as error:
+    with pytest.raises(EngineError, match="stopped during insertion or before lift") as error:
         node._execute_behavior("release_and_back_out", {"execute": True}, Mock())
     assert error.value.error_code == "refused"
     pm.Model.assert_not_called()
@@ -270,3 +273,51 @@ def test_settled_joints_must_clear_before_wider_opening(back_out):
     take.set_gripper.assert_not_called()
     take.move_timed.assert_not_called()
     assert node._stopped_grasp is None
+
+
+def open_insertion(node, plant):
+    record = node._stopped_grasp
+    plant.q = record.pop("before_close").copy()
+    record.pop("after_close")
+    record.pop("closure")
+    plant.jaw = record["aperture"]
+
+
+def test_open_insertion_requires_position_hold_and_skips_gripper(back_out):
+    node, pm, _, take, plant, events = back_out
+    open_insertion(node, plant)
+    preview = node._execute_behavior("release_and_back_out", {"execute": False}, Mock())
+    assert not preview["back_out_from_predicted_joints"]
+    assert preview["brim_release"] is None
+    pm.exit_impedance.assert_not_called()
+    assert events == ["back out"]
+    events.clear()
+    result = node._execute_behavior("release_and_back_out", {"execute": True}, Mock())
+    assert result["executed"]
+    assert result["brim_release"] is None
+    assert events == ["back out", "install", "back out", "position hold", "back out", "move", "clear"]
+    node.arm.gripper.assert_not_called()
+    take.set_gripper.assert_not_called()
+
+
+def test_open_insertion_stays_still_if_driver_refuses_position_hold(back_out):
+    node, pm, _, take, plant, events = back_out
+    open_insertion(node, plant)
+    pm.exit_impedance.side_effect = None
+    pm.exit_impedance.return_value = False
+    with pytest.raises(EngineError, match="did not accept a position hold"):
+        node._execute_behavior("release_and_back_out", {"execute": True}, Mock())
+    assert events[-1] == "clear"
+    take.move_timed.assert_not_called()
+    node.arm.gripper.assert_not_called()
+
+
+def test_open_insertion_requires_the_hand_to_be_inside_the_cavity(back_out):
+    node, pm, _, take, plant, events = back_out
+    open_insertion(node, plant)
+    plant.q[0] = 0.79
+    with pytest.raises(EngineError, match="outside the recorded cavity"):
+        node._execute_behavior("release_and_back_out", {"execute": True}, Mock())
+    assert not events
+    pm.exit_impedance.assert_not_called()
+    take.move_timed.assert_not_called()

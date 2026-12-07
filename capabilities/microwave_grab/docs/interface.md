@@ -223,17 +223,19 @@ The overlay displays exactly the filtered samples used by the estimator.
 
 Direct `ExecuteAction` goal with `{"execute": false}` for a dry run or
 `{"execute": true}` for an attended recovery. The action requires a recorded
-stop after close and before lift in this node process, with the measured arm
-and gripper still at that grasp. Verify container support and keep the chair
-and door fixed. A dry run returns the initial opening sweep, the target and a
-predicted reverse line from the recorded pre-close joints. Execution first
+fitted-cavity insertion or pre-lift stop in this node process, with the
+measured hand inside the cavity. Keep the chair and door fixed. With the hand
+open, recovery keeps its measured aperture and requires an accepted position
+hold before the checked reversal. Verify container support before releasing a
+closed grasp. For a closed grasp, the dry run returns the initial opening sweep, the target
+and a predicted reverse line from the recorded pre-close joints. Execution first
 opens enough to increase the fingertip gap by roughly 3 mm. It waits for the
 arm to settle and only opens to the recorded insertion aperture if the
 measured pose and predicted reverse line clear the recorded cavity and door.
 It then checks the reverse line from the measured open-hand pose and returns
 to the saved pre-grasp in position control. A refusal before opening
-preserves the held state. After opening starts, a refusal or cancel leaves the
-arm where it stopped and consumes the action's recovery state.
+preserves the held state. Opening or starting the reverse motion consumes the recovery state. On a
+refusal or cancel the arm remains where it stopped.
 
 ## Take-out starting home
 

@@ -418,10 +418,12 @@ it needs the wrist observation from the viewing configuration. The
 
 ## Back out after a refused lift
 
-`release_and_back_out` is a direct action for an operator after a fitted-cavity
-take-out successfully closes the hand and then refuses before starting the
-lift. Confirm that the container is supported by the glass and that the chair,
-door and oven have stayed in place since the take-out. The check uses that
+`release_and_back_out` is a direct action for an operator when a fitted-cavity
+take-out stops with the hand still inside. Keep the chair, door and oven where
+they were at the take-out. If the hand is holding the container, confirm that
+the glass supports it. An interrupted insertion with the hand open uses the
+same checked reverse line with its measured aperture. It requires the driver
+to accept a position hold at the current joints before starting the return. The check uses that
 run's recorded obstacle geometry and insertion path. Run the action with
 `execute: false` to inspect the reverse route and modeled clearances. With
 `execute: true` and `allow_execute` enabled, it checks the opening sweep,
@@ -429,9 +431,9 @@ makes a checked small opening to free the brim, waits for the arm to settle,
 and measures the joints again. From there it checks opening to the recorded
 insertion aperture and the reverse route. It re-plans from the measured
 open-hand pose before driving to the saved pre-grasp. The stopped state is
-held for the lifetime of the node and is consumed when opening starts.
-The dry route uses the recorded pre-close joints to predict the unloaded
-pose.
+held for the lifetime of the node and is consumed when recovery starts opening
+the hand or driving the reverse route. For a closed grasp, the dry route uses
+the recorded pre-close joints to predict the unloaded pose.
 
 ## Per-run recording
 

@@ -782,7 +782,7 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
         settle_s=0.2,
         impedance_speed=0.08,
         take_lift=0.01,
-        save_stopped_grasp=recovery,
+        save_back_out=recovery,
     )
     legs = dict(approach_t=[0, 1], approach=line[:2], approach_qd=line[:2])
     cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
@@ -792,14 +792,21 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     arm.move_joints.assert_not_called()
     if checked_lift_refused:
         move_lift.assert_not_called()
-        insertion, before, stopped, aperture, closure = recovery.call_args.args
+        assert len(recovery.call_args_list) == 3
+        insertion, aperture = recovery.call_args_list[0].args
         np.testing.assert_array_equal(insertion, line)
-        np.testing.assert_array_equal(before, q)
-        np.testing.assert_array_equal(stopped, q)
-        assert (aperture, closure) == (0.49, 0.95)
+        assert aperture == 0.49
+        assert not recovery.call_args_list[0].kwargs
+        assert not recovery.call_args_list[1].args
+        insertion, aperture = recovery.call_args.args
+        np.testing.assert_array_equal(insertion, line)
+        np.testing.assert_array_equal(recovery.call_args.kwargs["before_close"], q)
+        np.testing.assert_array_equal(recovery.call_args.kwargs["after_close"], q)
+        assert aperture == 0.49 and recovery.call_args.kwargs["closure"] == 0.95
     else:
         move_lift.assert_called_once()
-        recovery.assert_not_called()
+        assert len(recovery.call_args_list) == 2
+        assert not recovery.call_args.args
 
 
 def test_no_close_when_the_arm_does_not_return_to_position_control(motion, monkeypatch):

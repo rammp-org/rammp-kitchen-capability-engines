@@ -418,7 +418,7 @@ class Capability(CapabilityEngine):
         Action("move_to_grasp", "Continue to saved grasp point, leaving gripper open", params_schema=EXECUTE),
         Action(
             "release_and_back_out",
-            "Release the supported container and back out of the microwave",
+            "Back out of the microwave after a stopped grasp or insertion",
             params_schema=EXECUTE,
         ),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
@@ -584,7 +584,9 @@ class Capability(CapabilityEngine):
             ):
                 self._stopped_grasp = None
             if action_id == "release_and_back_out" and getattr(self, "_stopped_grasp", None) is None:
-                raise place_motion.Refused("release and back out requires a cavity take-out stopped before lifting")
+                raise place_motion.Refused(
+                    "release and back out requires a cavity take-out stopped during insertion or before lift"
+                )
             model = place_motion.Model(self.cfg["flange_to_tip"])
             if action_id == "release_and_back_out":
                 return {**self._release_and_back_out(model, execute, ctx, log), "note": note}
@@ -1175,6 +1177,24 @@ class Capability(CapabilityEngine):
             if inside_dock:
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
             raise
+        if cavity and execute:
+
+            def save_back_out(line=None, aperture=None, **grasp):
+                if line is None:
+                    self._stopped_grasp = None
+                    return
+                record = dict(
+                    scene=scene["metadata"],
+                    insertion=line,
+                    aperture=aperture,
+                    speed=c["insert_speed"],
+                    speed_scale=c["take_approach_speed_scale"],
+                    **grasp,
+                )
+                self._stopped_grasp = record
+                self._run_save("stopped_grasp" if grasp else "open_insertion", record)
+
+            c["save_back_out"] = save_back_out
         if stop_after_first_insertion:
             summary = dict(
                 stopped_at="first_insertion",
@@ -1248,56 +1268,48 @@ class Capability(CapabilityEngine):
         if not execute:
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
-        c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
-        if cavity:
-
-            def save_stopped_grasp(line, before_close, after_close, opened, closed):
-                record = dict(
-                    scene=scene["metadata"],
-                    insertion=line,
-                    before_close=before_close,
-                    after_close=after_close,
-                    aperture=opened,
-                    closure=closed,
-                    speed=c["insert_speed"],
-                    speed_scale=c["take_approach_speed_scale"],
-                )
-                self._stopped_grasp = record
-                self._run_save("stopped_grasp", record)
-
-            c["save_stopped_grasp"] = save_stopped_grasp
         with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         return {**result, "plan": summary}
 
     def _release_and_back_out(self, model, execute, ctx, log):
-        """Release at the stopped pre-lift grasp and re-solve the recorded insertion in reverse."""
+        """Return from an interrupted insertion or pre-lift grasp along a checked reverse line."""
         record = self._stopped_grasp
-        advice = "Keep the chair still and ask an operator to support the container and back the arm out manually."
+        holding = "after_close" in record
+        advice = (
+            "Keep the chair still and ask an operator to support the container and back the arm out manually."
+            if holding
+            else "Keep the chair still and ask an operator to back the arm out manually."
+        )
 
-        def held_grasp():
+        def measured_grasp():
             ctx.checkpoint()
             try:
                 q = np.asarray(self.arm.joint_states().position, dtype=float)
                 jaw = float(self.arm.gripper_state().position)
             except ArmError as error:
                 raise place_motion.Refused(f"cannot read the stopped grasp: {error}. {advice}") from error
-            if (
-                q.shape != (7,)
-                or not np.isfinite(q).all()
-                or not np.isfinite(jaw)
-                or abs(jaw - record["closure"]) > take_out.SET_TOL
-                or jaw <= record["aperture"]
-                or np.max(np.abs(place_motion.wrap_deg(q - record["after_close"]))) > place_motion.START_TOL_DEG
-            ):
-                raise place_motion.Refused(f"the arm or gripper moved since the stopped grasp. {advice}")
+            if q.shape != (7,) or not np.isfinite(q).all() or not np.isfinite(jaw):
+                raise place_motion.Refused(f"the measured joints or aperture are unavailable. {advice}")
+            if holding:
+                if (
+                    abs(jaw - record["closure"]) > take_out.SET_TOL
+                    or jaw <= record["aperture"]
+                    or np.max(np.abs(place_motion.wrap_deg(q - record["after_close"]))) > place_motion.START_TOL_DEG
+                ):
+                    raise place_motion.Refused(f"the arm or gripper moved since the stopped grasp. {advice}")
+            elif not record["aperture"] - take_out.OPEN_EXTRA <= jaw <= record["aperture"] + take_out.SET_TOL:
+                raise place_motion.Refused(
+                    f"the gripper is no longer at the recorded open insertion aperture. {advice}"
+                )
             return q, jaw
 
-        current, aperture = held_grasp()
+        current, aperture = measured_grasp()
         metadata = record["scene"]
         boxes = metadata["obstacles"]
         entrance = np.asarray(metadata["opening_corners"], dtype=float)[:2].mean(axis=0)
         inward = np.asarray(metadata["insertion_axis"], dtype=float)
+        left = np.array([-inward[1], inward[0], 0.0])
         target = model.fk(record["insertion"][0])[:3, 3]
         checker = place_motion.Checker(model, boxes)
         clearances = []
@@ -1320,97 +1332,126 @@ class Capability(CapabilityEngine):
             count = 1 + int(np.ceil((more_closed - more_open) / step))
             check(phase, qs, np.linspace(more_open, more_closed, count))
 
+        def inside_cavity(start):
+            offset = start - entrance
+            width, height = microwave_detection.OPENING
+            return (
+                0 < offset @ inward < microwave_detection.DEPTH
+                and abs(offset @ left) < width / 2
+                and 0 < offset[2] < height
+            )
+
         def reverse(q, openings):
             start = model.fk(q)[:3, 3]
-            if (start - entrance) @ inward <= 0 or (target - entrance) @ inward >= 0:
-                raise place_motion.Refused("the measured start and saved pre-grasp do not span the cavity mouth")
+            if not inside_cavity(start) or (target - entrance) @ inward >= 0:
+                raise place_motion.Refused("the arm is outside the recorded cavity or the saved pre-grasp is inside")
             path = place_motion.plan_line(model, q, target - start, "back out", step=place_motion.LINE_STEP)
             place_motion.check_line(model, path, start, target, None, "back out")
             check("back out", path, openings)
             return path
 
         try:
-            lower = max(0.0, record["aperture"] - take_out.OPEN_EXTRA)
-            initial_gap = collision_world.finger_gap(model, current, aperture * GRIPPER_FULL_RAD)
-            for release in np.arange(aperture - BRIM_RELEASE_STEP, record["aperture"], -BRIM_RELEASE_STEP):
-                gap = collision_world.finger_gap(model, current, release * GRIPPER_FULL_RAD)
-                if gap - initial_gap >= BRIM_RELEASE_GAP_M:
-                    break
-            else:
-                raise place_motion.Refused("cannot increase the finger gap enough to release the brim")
-            # Work down from a smaller command: the observed opening can travel past its setpoint.
-            first_command = min(aperture - BRIM_RELEASE_STEP, release + BRIM_RELEASE_TRACKING_TOL)
-            commands = np.linspace(
-                first_command, release, 1 + int(np.ceil((first_command - release) / BRIM_RELEASE_STEP))
-            )
-            first_floor = max(0.0, first_command - BRIM_RELEASE_TRACKING_TOL)
-            if first_floor < record["aperture"]:
-                raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
-            sweep("initial brim release", [current, record["before_close"]], first_floor, aperture)
-            band = (lower, record["aperture"] + take_out.SET_TOL)
+            if not inside_cavity(model.fk(current)[:3, 3]):
+                raise place_motion.Refused("the measured hand is outside the recorded cavity")
+            release = None
+            if holding:
+                lower = max(0.0, record["aperture"] - take_out.OPEN_EXTRA)
+                initial_gap = collision_world.finger_gap(model, current, aperture * GRIPPER_FULL_RAD)
+                for release in np.arange(aperture - BRIM_RELEASE_STEP, record["aperture"], -BRIM_RELEASE_STEP):
+                    gap = collision_world.finger_gap(model, current, release * GRIPPER_FULL_RAD)
+                    if gap - initial_gap >= BRIM_RELEASE_GAP_M:
+                        break
+                else:
+                    raise place_motion.Refused("cannot increase the finger gap enough to release the brim")
+                # Work down from a smaller command: the observed opening can travel past its setpoint.
+                first_command = min(aperture - BRIM_RELEASE_STEP, release + BRIM_RELEASE_TRACKING_TOL)
+                commands = np.linspace(
+                    first_command, release, 1 + int(np.ceil((first_command - release) / BRIM_RELEASE_STEP))
+                )
+                first_floor = max(0.0, first_command - BRIM_RELEASE_TRACKING_TOL)
+                if first_floor < record["aperture"]:
+                    raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+                sweep("initial brim release", [current, record["before_close"]], first_floor, aperture)
+                band = (lower, record["aperture"] + take_out.SET_TOL)
             if not execute:
-                planned = reverse(record["before_close"], band)
-                sweep("predicted insertion aperture", [record["before_close"]], lower, aperture)
+                if holding:
+                    planned = reverse(record["before_close"], band)
+                    sweep("predicted insertion aperture", [record["before_close"]], lower, aperture)
+                else:
+                    planned = reverse(current, (aperture,))
                 result = dict(
                     executed=False,
                     target=target.tolist(),
                     joints=np.asarray(planned).tolist(),
                     clearances=clearances,
-                    brim_release=float(release),
-                    back_out_from_predicted_joints=True,
+                    brim_release=None if release is None else float(release),
+                    back_out_from_predicted_joints=holding,
                 )
                 self._run_save("back_out_plan", result)
                 return result
+            if not holding:
+                reverse(current, (aperture,))
             place_motion.ready(self.arm)
             ctx.checkpoint()
             with collision_world.loaded_obstacles(self.arm, boxes, log):
-                rechecked, aperture_now = held_grasp()
+                rechecked, aperture_now = measured_grasp()
                 if np.max(np.abs(place_motion.wrap_deg(rechecked - current))) > place_motion.LINE_STEP_DEG or (
                     abs(aperture_now - aperture) > take_out.STILL_TOL
                 ):
                     raise place_motion.Refused("the stopped grasp changed during back-out planning")
-                current, released = rechecked, aperture_now
-                for command in commands:
-                    if released <= release:
-                        break
-                    if command >= released:
-                        continue
-                    checked_opening = max(0.0, command - BRIM_RELEASE_TRACKING_TOL)
-                    if checked_opening < record["aperture"]:
-                        raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
-                    # Check the jaw range while loaded and as the tool rebounds toward its pre-close pose.
-                    sweep("brim release", [current, record["before_close"]], checked_opening, released)
-                    ctx.checkpoint()
-                    self._stopped_grasp = None
-                    ctx.progress("release-brim", 0.0)
-                    if not self.arm.gripper(float(command), speed=BRIM_RELEASE_SPEED):
-                        raise place_motion.Refused("the small opening to release the brim did not complete")
-                    ctx.checkpoint()
-                    if not place_motion.wait_still(self.arm, place_motion.SETTLE_WAIT_S, hold_s=take_out.STILL_CHECK_S):
-                        raise place_motion.Refused("the arm did not settle after the small opening")
-                    ctx.checkpoint()
-                    released = float(self.arm.gripper_state().position)
-                    if not checked_opening <= released <= aperture + take_out.STILL_TOL:
+                released = None
+                if holding:
+                    current, released = rechecked, aperture_now
+                    for command in commands:
+                        if released <= release:
+                            break
+                        if command >= released:
+                            continue
+                        checked_opening = max(0.0, command - BRIM_RELEASE_TRACKING_TOL)
+                        if checked_opening < record["aperture"]:
+                            raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+                        # Check the jaw range while loaded and as the tool rebounds toward its pre-close pose.
+                        sweep("brim release", [current, record["before_close"]], checked_opening, released)
+                        ctx.checkpoint()
+                        self._stopped_grasp = None
+                        ctx.progress("release-brim", 0.0)
+                        if not self.arm.gripper(float(command), speed=BRIM_RELEASE_SPEED):
+                            raise place_motion.Refused("the small opening to release the brim did not complete")
+                        ctx.checkpoint()
+                        if not place_motion.wait_still(
+                            self.arm, place_motion.SETTLE_WAIT_S, hold_s=take_out.STILL_CHECK_S
+                        ):
+                            raise place_motion.Refused("the arm did not settle after the small opening")
+                        ctx.checkpoint()
+                        released = float(self.arm.gripper_state().position)
+                        if not checked_opening <= released <= aperture + take_out.STILL_TOL:
+                            raise place_motion.Refused(
+                                f"the small opening reached {released:.3f} outside its checked "
+                                f"range {checked_opening:.3f}..{aperture + take_out.STILL_TOL:.3f}"
+                            )
+                        current = np.asarray(self.arm.joint_states().position, dtype=float)
+                        log(f"initial brim release reached {released:.3f} (asked {command:.3f})")
+                    if released > release:
                         raise place_motion.Refused(
-                            f"the small opening reached {released:.3f} outside its checked "
-                            f"range {checked_opening:.3f}..{aperture + take_out.STILL_TOL:.3f}"
+                            f"the small opening did not free the brim: measured {released:.3f}, needs {release:.3f}"
                         )
+                    log("initial brim release settled; checking the insertion aperture from measured joints")
+                    sweep("insertion aperture", [current], lower, released)
+                    reverse(current, band)
+                    ctx.checkpoint()
+                    ctx.progress("open", 0.0)
+                    opened = take_out.set_gripper(self.arm, record["aperture"], log, "opened for back-out")
+                    ctx.checkpoint()
                     current = np.asarray(self.arm.joint_states().position, dtype=float)
-                    log(f"initial brim release reached {released:.3f} (asked {command:.3f})")
-                if released > release:
-                    raise place_motion.Refused(
-                        f"the small opening did not free the brim: measured {released:.3f}, needs {release:.3f}"
-                    )
-                log("initial brim release settled; checking the insertion aperture from measured joints")
-                sweep("insertion aperture", [current], lower, released)
-                reverse(current, band)
-                ctx.checkpoint()
-                ctx.progress("open", 0.0)
-                opened = take_out.set_gripper(self.arm, record["aperture"], log, "opened for back-out")
-                ctx.checkpoint()
-                current = np.asarray(self.arm.joint_states().position, dtype=float)
+                else:
+                    reverse(rechecked, (aperture_now,))
+                    ctx.checkpoint()
+                    if not place_motion.exit_impedance(self.arm, log):
+                        raise place_motion.Refused("the driver did not accept a position hold for the open hand")
+                    current, opened = measured_grasp()
                 path = reverse(current, (opened,))
                 ctx.checkpoint()
+                self._stopped_grasp = None
                 ctx.progress("back-out", 0.0)
                 log("-> checked straight back-out to the saved pre-grasp (position control)")
                 take_out.move_timed(

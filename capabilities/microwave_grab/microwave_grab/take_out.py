@@ -558,8 +558,11 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.checkpoint()
     q_pre = np.asarray(arm.raw_joints(), dtype=float)
     insertion = plan_from_pregrasp(model, q_pre, cand, c, arm=arm)
+    save_back_out = c.get("save_back_out")
     if c.get("stop_after_first_insertion", False):
         ctx.checkpoint()
+        if save_back_out is not None:
+            save_back_out(insertion["insertion_plans"][0].q, insertion_aperture)
         ctx.progress("reach", 0.0)
         run_insertion_plan(
             arm,
@@ -585,6 +588,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     line = [np.asarray(q, dtype=float) for q in insertion["line"]]
     position_plan, impedance_plan = insertion["insertion_plans"]
     k = len(position_plan.q) - 1
+    if save_back_out is not None:
+        save_back_out(line, insertion_aperture)
     ctx.progress("reach", 0.0)
     log(f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)")
     run_insertion_plan(
@@ -637,6 +642,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     # 3. close on the brim, 4. raise, 5. the level retract: position control
     ctx.checkpoint()
+    if save_back_out is not None:
+        save_back_out()
     ctx.progress("close", 0.0)
     pos = close_on_brim(arm, log)
     if "grip_measured" in c:
@@ -653,9 +660,9 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         withdrawal = _withdrawal_goal(model, q, cand)
         plan_withdrawal(arm, model, lift[-1], withdrawal, c)
     except pm.Refused:
-        if "save_stopped_grasp" in c:
+        if save_back_out is not None:
             ctx.checkpoint()
-            c["save_stopped_grasp"](line, q_in, q, insertion_aperture, pos)
+            save_back_out(line, insertion_aperture, before_close=q_in, after_close=q, closure=pos)
         raise
     ctx.checkpoint()
     move_timed(
