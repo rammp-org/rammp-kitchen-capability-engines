@@ -721,50 +721,52 @@ def run(
             return report
 
         ctx.progress("close_base", 50.0, summary)
-        with node._contact_expected(execute, "close_base"):
-            ctx.checkpoint()
-            if not arm.go_to_ee_poses(
-                [
-                    PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
-                    PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
-                ]
-            ):
-                raise dc.Refused("the arm stopped during the reach around the door")
-            ctx.checkpoint()
-            actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
-            offset = np.linalg.norm(actual - pre["pre"][:3, 3])
-            if offset > 0.02:
-                raise dc.Refused(f"the tool is {100 * offset:.1f} cm from the planned pre-push pose")
-            if not chair_clear(door, actual, goal, distance, base_speed):
-                raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
-            base.request_mode("autonomous", profile=node.cfg["base_profile"])
-            close = Close(
-                fk,
-                actual,
-                goal,
-                quat,
-                odom_pose(base.odometry()),
-                distance,
-                base_speed,
-                force_stop_n,
-                hold_force_n,
-                base_cap=base_max_m,
-            )
-            node._drove = True
+        ctx.checkpoint()
+        if not arm.go_to_ee_poses(
+            [
+                PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
+                PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
+            ]
+        ):
+            raise dc.Refused("the arm stopped during the reach around the door")
+        ctx.checkpoint()
+        actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+        offset = np.linalg.norm(actual - pre["pre"][:3, 3])
+        if offset > 0.02:
+            raise dc.Refused(f"the tool is {100 * offset:.1f} cm from the planned pre-push pose")
+        if not chair_clear(door, actual, goal, distance, base_speed):
+            raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
+        base.request_mode("autonomous", profile=node.cfg["base_profile"])
+        close = Close(
+            fk,
+            actual,
+            goal,
+            quat,
+            odom_pose(base.odometry()),
+            distance,
+            base_speed,
+            force_stop_n,
+            hold_force_n,
+            base_cap=base_max_m,
+        )
+        node._drove = True
+        with node._contact_expected(execute, "close_base"):  # the push, and the back-off off the door it pressed on
             why = stream_close(arm, base, close, paused=ctx.paused)
             threading.Thread(target=keep_still, daemon=True).start()
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
-            if home and why.startswith(("contact", "force", "line end", "no progress")):
+            go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
+            if go_home:
                 ctx.checkpoint()
                 pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
                 mount_rot, _ = close.mount_pose()
                 back = pos - BACK_OFF_M * (mount_rot.T @ close.u_o)
                 if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed):
                     raise dc.Refused("the arm stopped during the back-off")
-                ctx.checkpoint()
-                if not arm.go_to_preset("home", speed_scale=arm_speed):
-                    raise dc.Refused("the arm stopped on the way home")
+        if go_home:
+            ctx.checkpoint()
+            if not arm.go_to_preset("home", speed_scale=arm_speed):
+                raise dc.Refused("the arm stopped on the way home")
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:

@@ -40,7 +40,7 @@ def real():
     n.cfg = defaultdict(str, allow_execute=True, open_contact_thresholds=OPEN, close_contact_thresholds=CLOSE)
     n._fk = Mock()
     n._say = Mock()
-    n._contact = Mock()
+    n._contact = Mock()  # (its restore() asks the driver only where a raise is outstanding: test_contact.py)
     n.get_logger = Mock(return_value=Mock())
     n.arm = Mock()
     return n, open_door, close_door
@@ -50,18 +50,19 @@ def test_open_raises_before_the_grasp_and_restores_at_the_release(real):
     n, open_door, _ = real
 
     def run(*args, before_grasp, on_hold, **kwargs):
-        assert n._contact.mock_calls == []  # the view pose, the detection and the way in: the driver's default
+        # the action's start asks for the default in case the last action's did not come back; then nothing is
+        # raised for the view pose, the detection and the way in
+        assert n._contact.mock_calls == [call.restore()]
         before_grasp()
         on_hold(True)
-        assert n._contact.mock_calls == [call.raise_to(OPEN)]  # the grasp and the swing
+        assert n._contact.mock_calls[1:] == [call.raise_to(OPEN)]  # the grasp and the swing
         on_hold(False)
-        assert n._contact.mock_calls == [call.raise_to(OPEN), call.restore()]  # the push-open: the default again
+        assert n._contact.mock_calls[1:] == [call.raise_to(OPEN), call.restore()]  # the push-open: the default again
         return True
 
     open_door.run.side_effect = run
     n.execute("open", {"execute": True, "push_open": True}, FakeCtx())
-    assert n._contact.mock_calls[0] == call.raise_to(OPEN)
-    assert n._contact.mock_calls[-1] == call.restore()
+    assert n._contact.mock_calls == [call.restore(), call.raise_to(OPEN), call.restore(), call.restore()]
 
 
 def test_open_that_stops_holding_the_handle_restores_the_default(real):
@@ -75,7 +76,7 @@ def test_open_that_stops_holding_the_handle_restores_the_default(real):
     open_door.run.side_effect = run
     with pytest.raises(EngineError):
         n.execute("open", {"execute": True}, FakeCtx())
-    assert n._contact.mock_calls == [call.raise_to(OPEN), call.restore()]
+    assert n._contact.mock_calls == [call.restore(), call.raise_to(OPEN), call.restore()]
 
 
 def test_close_raises_for_its_push_only(real):
@@ -84,7 +85,7 @@ def test_close_raises_for_its_push_only(real):
     assert n._contact.during.call_count == 0  # close_door.run enters it around the streamed lines
     close_door.run.call_args.kwargs["pushing"]()
     assert n._contact.during.mock_calls == [call(CLOSE)]
-    assert n._contact.restore.call_count == 1  # the action's end: asks nothing where nothing is raised
+    assert n._contact.mock_calls == [call.restore(), call.restore(), call.during(CLOSE)]  # the start, the end
 
 
 def test_the_mock_asks_the_driver_nothing(real):

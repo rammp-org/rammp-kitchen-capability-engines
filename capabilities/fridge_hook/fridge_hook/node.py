@@ -45,12 +45,13 @@ from .planning import Planner
 from .tee_logger import TeeLogger
 from .world import PlannerWorld, chair_stand_in
 
-# The arm driver's contact stop (door_common.contact): an executed action that loads the arm past the driver's default
-# thresholds, [16, 16, 12, 12, 4, 4, 4] N.m, raises the ones it needs (PARAMS' <action>_contact_thresholds) and puts
-# the default back afterwards, whatever happens. The close has none: it runs on the default (12-06: at most 3.4 N.m
-# on J3 and 1.4 on J6 over two closes). Observe / off: the driver refuses the switch or stops nothing; either way
+# The arm driver's contact stop (door_common.contact): while an executed action is in contact with the door it raises
+# the driver's default thresholds, [16, 16, 12, 12, 4, 4, 4] N.m, to PARAMS' <action>_contact_thresholds, and puts the
+# default back when the contact ends, whatever happens. The open: from the hand at the handle, before the gripper
+# closes, until what follows the pull (the back-off, or the push-open) is over. The close: its arm motion. close_base:
+# its push and the back-off off the door. Observe / off: the driver refuses the switch or stops nothing; either way
 # the action runs as before.
-CONTACT_THRESHOLDS = ("open", "close_base")
+CONTACT_THRESHOLDS = ("open", "close", "close_base")
 
 COMMON = {
     "execute": {"type": "boolean", "default": False},
@@ -78,12 +79,15 @@ PARAMS = {
     "open_hook_fallback": True,
     "open_speed": 0.7,
     "close_speed": constants.CLOSE_SPEED,  # the close with no 'speed' in its goal (the UI's Close buttons)
-    # the arm driver's contact thresholds (N.m, joints 1..7) while an executed open runs: the default with the wrist's
-    # J5 and J6 at the driver's ceiling of 7. 12-06, the hook pull at 0.5: J5 5.3 and J6 5.5 at most over two pulls
-    # that finished (J1..J4 at most 8.8, 7.6, 6.7, 7.4; J7 0.9); two at 0.6 stopped as J6 passed the loose profile's 6
+    # the arm driver's contact thresholds (N.m, joints 1..7) while an executed open holds or pushes the door: the
+    # default with the wrist's J5 and J6 at the driver's ceiling of 7. 12-06, the hook pull at 0.5: J5 5.3 and J6 5.5
+    # at most over two pulls that finished (J1..J4 at most 8.8, 7.6, 6.7, 7.4; J7 0.9); two at 0.6 stopped as J6
+    # passed the loose profile's 6
     "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
-    # ... and during close_base's push (never recorded; it stops at 12 N on the hand): the default, with the wrist's
-    # J5 and J6 left at the 6 the loose profile gave them
+    # ... during the close's arm motion: the default, with J5 and J6 left at the 6 the loose profile gave them
+    # (12-06, two closes: no joint past 3.4 N.m, J6 1.4) ...
+    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0],
+    # ... and during close_base's push (never recorded; it stops at 12 N on the hand): the same
     "close_base_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0],
     "open_grasp_offset_m": 0.0,
     "open_base_moves": True,
@@ -850,10 +854,18 @@ class Capability(CapabilityEngine):
         return self._ui_answer(ui, "try again", pressed, "retry")
 
     def _contact_expected(self, execute, action_id):
-        """An executed open / close_base: its contact thresholds for its length, the driver's default after."""
-        if not execute or self.mock or action_id not in CONTACT_THRESHOLDS:
+        """`action_id`'s contact thresholds for the length of the block, the driver's default after. A dry run and
+        the mock ask the driver nothing."""
+        if not execute or self.mock:
             return contextlib.nullcontext()
         return self._contact.during(self.cfg[f"{action_id}_contact_thresholds"])
+
+    def _open_contact(self, on):
+        """The open's contact with the door starts (its thresholds) or is over (the driver's default)."""
+        if on:
+            self._contact.raise_to(self.cfg["open_contact_thresholds"])
+        else:
+            self._contact.restore()
 
     def _open_scene_camera(self, camera, checkpoint):
         topics = tuple(self.cfg[k] for k in ("scene_color_topic", "scene_camera_info_topic", "scene_depth_topic"))
@@ -1059,6 +1071,7 @@ class Capability(CapabilityEngine):
         return detected if autonomous else confirm(detected)
 
     def _close_base(self, params, ctx):
+        self._contact.restore()  # asks only if the default did not come back when the last action ended
         settings = {key: params.get(key, default) for key, default in base_close.SETTINGS.items()}
         if not isinstance(params.get("execute", False), bool) or not isinstance(settings["home"], bool):
             raise EngineError("bad_params", "'execute' and 'home' must be booleans", recoverable=True)
@@ -1113,6 +1126,7 @@ class Capability(CapabilityEngine):
         return {**report, "note": note}
 
     def _execute(self, action_id, params, ctx):
+        self._contact.restore()  # asks only if the default did not come back when the last action ended
         if action_id != "open" or not self.cfg.get("open_timing_enabled", False):
             return self._execute_action(action_id, params, ctx)
         with timing.record() as trace:
@@ -1290,7 +1304,6 @@ class Capability(CapabilityEngine):
                 with self._ui_driving(action_id, move):  # a UI button's panel says the wheelchair is driving
                     return move_chair(move, mode_entered=mode_entered)
 
-        contact = contextlib.ExitStack()  # the open's contact thresholds while an executed open runs
         try:
             # before the arm moves, if this goal may drive the base: its odometry and the arm's e-stop status are there
             may_dock = (docking_requested or guidance_requested) and execute
@@ -1304,10 +1317,8 @@ class Capability(CapabilityEngine):
                 may_drive = params.get("chair_back") is None or float(params["chair_back"]) != 0
             if (drive_base and may_drive) or may_dock:
                 base_drive.check(self.base, self.arm)
-            if not may_dock:
-                contact.enter_context(self._contact_expected(execute, action_id))
 
-            def dock_then_contact(preview=None):
+            def dock_open(preview=None):
                 if guidance_requested:
                     detected = self._dock_open(
                         ctx,
@@ -1323,7 +1334,6 @@ class Capability(CapabilityEngine):
                     detected = self._dock_open(
                         ctx, world, camera, base_speed, base_cfg, planner=planner, preview=preview
                     )
-                contact.enter_context(self._contact_expected(execute, action_id))
                 return detected
 
             def start_wrist():
@@ -1362,7 +1372,7 @@ class Capability(CapabilityEngine):
                     dc.set_camera(camera)
 
             if action_id == "open":
-                detect_open = dock_then_contact if may_dock else None
+                detect_open = dock_open if may_dock else None
                 if (
                     detect_open is None
                     and self.cfg.get("open_scene_fallback_enabled")
@@ -1403,6 +1413,7 @@ class Capability(CapabilityEngine):
                     hook=profile == "hook",
                     hook_fallback=bool(params.get("hook_fallback", True)),
                     predictive=fast and may_dock and docking_requested and not guidance_requested,
+                    on_contact=None if self.mock else self._open_contact,  # the mock has no driver to ask
                 )
                 if ok and execute:  # the door file is true now: the view the close re-detects the fridge against
                     relocalize.capture_reference(self.arm)
@@ -1419,6 +1430,7 @@ class Capability(CapabilityEngine):
                     speed=speed,
                     log_args=log_args,
                     drive_chair=drive_chair,
+                    pushing=partial(self._contact_expected, execute, "close"),
                     **settings,
                 )
                 chair_back = close_door.LAST_CHAIR_BACK or 0.0  # the move the plan used
@@ -1465,7 +1477,7 @@ class Capability(CapabilityEngine):
                 recoverable=True,
             ) from e
         finally:
-            contact.close()  # the default contact thresholds back, also after a refusal, a failure or a cancel
+            self._open_contact(False)  # the default contact thresholds back, also after a refusal or a cancel
             world.clear()  # clear the action's boxes, also after a refusal or cancel
             dc.set_output(None)
             dc.set_camera(None)

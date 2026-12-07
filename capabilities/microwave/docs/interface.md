@@ -28,7 +28,8 @@ passes its threshold. Its default is `[16, 16, 12, 12, 4, 4, 4]` N·m for joints
 door loads the wrist past that. While it is in contact with the door the node raises the
 thresholds through `/set_contact_thresholds` (`PROFILE_CUSTOM`). It asks for `PROFILE_DEFAULT`
 again when the contact ends and when the action ends, whether that finished, failed or was
-cancelled. Every other move runs on the default.
+cancelled. If the default does not come back, the node logs an error and asks again when the
+next action starts. Every other move runs on the default.
 
 | Action  | Raised                                                                                                | Thresholds (N·m)                                        | Chosen from                                                                                                                                                                                                 |
 | ------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

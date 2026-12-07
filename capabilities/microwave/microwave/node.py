@@ -416,6 +416,7 @@ class Capability(CapabilityEngine):
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
 
         ctx.checkpoint()
+        self._contact.restore()  # asks only if the default did not come back when the last action ended
         if self.mock:  # no real camera/tf subscriptions to make; open_door/close_door run exactly as a real call
             # would (ai.* is itself mock-aware) -- only the wrist/scene cameras' detections are swapped, at the
             # exact point the real ones would be read (open_door.MOCK_DOOR_FACE/door_common's MOCK_HANDLE etc.)

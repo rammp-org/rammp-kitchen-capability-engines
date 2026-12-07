@@ -7,7 +7,9 @@ a task raises the thresholds it needs for its contact phase only (PROFILE_CUSTOM
 back when the phase ends, however it ends: the driver holds a setting until the next call, across goals.
 
 A driver that refuses (contact_detection off; a value over its contact_thresholds_ceiling, which it refuses rather
-than clamps) or doesn't answer never stops the task: it runs on the thresholds it has, and the log says so.
+than clamps), doesn't answer, or a call that fails never stops the task: it runs on the thresholds the driver has,
+and the log says so. A default that did not come back is asked for again by the next restore(): a node calls it
+when each action starts as well as when its contact ends.
 """
 
 import contextlib
@@ -44,24 +46,30 @@ class ContactThresholds:
             from rammp_arm_interfaces.srv import SetContactThresholds
         except ImportError:
             return False, "these interfaces have no SetContactThresholds (rammp_arm_interfaces too old)"
-        if self._client is None:
-            self._client = self.node.create_client(SetContactThresholds, SERVICE)
-        if not self._client.wait_for_service(timeout_sec=WAIT_S):
-            return False, f"{SERVICE} does not answer"
-        req = SetContactThresholds.Request()
-        req.profile = req.PROFILE_DEFAULT if custom is None else req.PROFILE_CUSTOM
-        req.custom = [] if custom is None else [float(v) for v in custom]
-        token = getattr(getattr(self.arm, "_driver", None), "token", None)
-        if token is not None:
-            req.token = list(token)
-        future = self._client.call_async(req)
-        deadline = time.monotonic() + WAIT_S
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not future.done():
-            return None, f"{SERVICE} did not answer in {WAIT_S:.0f} s"
-        got = future.result()
-        return bool(got.accepted), str(got.message or "") or f"thresholds now {list(got.thresholds)} N.m"
+        sent = False
+        try:
+            if self._client is None:
+                self._client = self.node.create_client(SetContactThresholds, SERVICE)
+            if not self._client.wait_for_service(timeout_sec=WAIT_S):
+                return False, f"{SERVICE} does not answer"
+            req = SetContactThresholds.Request()
+            req.profile = req.PROFILE_DEFAULT if custom is None else req.PROFILE_CUSTOM
+            req.custom = [] if custom is None else [float(v) for v in custom]
+            token = getattr(getattr(self.arm, "_driver", None), "token", None)
+            if token is not None:
+                req.token = list(token)
+            future = self._client.call_async(req)
+            sent = True
+            deadline = time.monotonic() + WAIT_S
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not future.done():
+                self._client.remove_pending_request(future)  # a late answer has nobody waiting for it
+                return None, f"{SERVICE} did not answer in {WAIT_S:.0f} s"
+            got = future.result()
+            return bool(got.accepted), str(got.message or "") or f"thresholds now {list(got.thresholds)} N.m"
+        except Exception as error:  # noqa: BLE001 -- the thresholds never stop a task, nor hide how it ended
+            return (None if sent else False), f"{SERVICE} failed: {error!r}"
 
     def raise_to(self, thresholds):
         """The contact phase starts: the driver's thresholds to `thresholds` (N.m, joints 1..7)."""

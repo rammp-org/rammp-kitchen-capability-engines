@@ -20,6 +20,8 @@ class _Future:
         return self._result is not None
 
     def result(self):
+        if isinstance(self._result, Exception):
+            raise self._result
         return self._result
 
 
@@ -34,7 +36,12 @@ class _Client:
 
     def call_async(self, request):
         self.requests.append(request)
-        return _Future(self.answer(request))
+        self.pending = _Future(self.answer(request))
+        return self.pending
+
+    def remove_pending_request(self, future):
+        assert future is self.pending
+        self.removed = True
 
 
 class _Log:
@@ -134,6 +141,33 @@ def test_an_unanswered_raise_is_still_put_back(monkeypatch):
     with thresholds.during(DOOR):
         pass
     assert [r.profile for r in client.requests] == [CUSTOM, DEFAULT]  # the driver may have applied it
+    assert client.removed  # the request that timed out is not left pending on the client
+
+
+def test_a_call_that_fails_does_not_stop_the_task_and_is_still_put_back(monkeypatch):
+    client = _Client(lambda request: RuntimeError("the call failed") if request.profile == CUSTOM else _accept(request))
+    thresholds, node = _thresholds(client, monkeypatch)
+    with thresholds.during(DOOR):
+        pass
+    assert "the call failed" in node.log.lines[0][1]
+    assert [r.profile for r in client.requests] == [CUSTOM, DEFAULT]  # it was sent: the driver may have applied it
+
+
+def test_a_restore_that_fails_does_not_hide_how_the_task_ended(monkeypatch):
+    client = _Client(lambda request: _accept(request) if request.profile == CUSTOM else RuntimeError("shut down"))
+    thresholds, node = _thresholds(client, monkeypatch)
+    with pytest.raises(KeyError), thresholds.during(DOOR):
+        raise KeyError("the task's own error")
+    assert node.log.lines[-1][0] == "error"
+
+
+def test_a_client_that_cannot_be_made_does_not_stop_the_task(monkeypatch):
+    thresholds, node = _thresholds(_Client(_accept), monkeypatch)
+    node.create_client = lambda *a: (_ for _ in ()).throw(RuntimeError("context is shut down"))
+    with thresholds.during(DOOR):
+        pass
+    assert "context is shut down" in node.log.lines[0][1]
+    assert len(node.log.lines) == 1  # nothing was sent, so there is nothing to put back
 
 
 def test_a_default_that_does_not_come_back_is_an_error(monkeypatch):
