@@ -97,8 +97,20 @@ def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
         raise pm.Refused(f"dry run: arm is {off:.1f} deg from take_home_joints; move home before detecting")
     ctx.progress("home", 0.0)
     log("-> cuRobo to configured take-out home, gripper unchanged")
-    if not arm.go_to_joint_config(home, "take-out home", speed_scale=speed_scale):
-        raise pm.Refused(f"take-out home failed: {arm.last_error}")
+    plan = arm.plan_to_joints(home, q)
+    if not plan.success:
+        raise pm.Refused(f"take-out home failed: {plan.message}")
+    if len(plan.q) < 2:
+        raise pm.Refused("take-out home failed: the planner returned no trajectory")
+    ctx.checkpoint()
+    current = np.asarray(arm.raw_joints(), dtype=float)
+    if np.max(np.abs(pm.wrap_deg(current - plan.q[0]))) > pm.START_TOL_DEG:
+        raise pm.Refused("take-out home failed: measured joints differ from the planned start")
+    result = arm.execute_joint_trajectory(
+        rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
+    )
+    if result.error_code != pm.SUCCESSFUL:
+        raise pm.Refused(f"take-out home failed: {result.error_string}")
     ctx.checkpoint()
     q = np.asarray(arm.raw_joints(), dtype=float)
     off = float(np.max(np.abs(pm.wrap_deg(q - home))))

@@ -319,7 +319,8 @@ def test_home_already_reached_does_not_move(motion):
     arm.raw_joints.return_value = np.zeros(7)
     q = take.prepare_home(arm, [0.0] * 7, True, 0.3, Mock(), Mock())
     np.testing.assert_array_equal(q, np.zeros(7))
-    arm.go_to_joint_config.assert_not_called()
+    arm.plan_to_joints.assert_not_called()
+    arm.execute_joint_trajectory.assert_not_called()
 
 
 def test_dry_run_off_home_refuses_without_moving(motion):
@@ -328,37 +329,61 @@ def test_dry_run_off_home_refuses_without_moving(motion):
     arm.raw_joints.return_value = np.ones(7)
     with pytest.raises(pm.Refused, match="dry run"):
         take.prepare_home(arm, [0.0] * 7, False, 0.3, Mock(), Mock())
-    arm.go_to_joint_config.assert_not_called()
+    arm.plan_to_joints.assert_not_called()
+    arm.execute_joint_trajectory.assert_not_called()
 
 
-def test_home_move_uses_configured_target_and_verifies_endpoint(motion):
-    take, _ = motion
+def joint_home_plan(start, home):
+    return SimpleNamespace(success=True, q=np.array([start, home]), t=[0.0, 2.0], qd=np.zeros((2, 7)))
+
+
+def test_home_plans_to_configured_target_and_executes_the_checked_samples(motion):
+    take, pm = motion
     arm = Mock()
     home = np.arange(7, dtype=float) / 10
-    arm.raw_joints.side_effect = [np.ones(7), home]
-    arm.go_to_joint_config.return_value = True
+    start = np.ones(7)
+    arm.raw_joints.side_effect = [start, start, home]
+    arm.plan_to_joints.return_value = joint_home_plan(start, home)
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
     np.testing.assert_array_equal(take.prepare_home(arm, home, True, 0.3, Mock(), Mock()), home)
-    np.testing.assert_array_equal(arm.go_to_joint_config.call_args.args[0], home)
-    assert arm.go_to_joint_config.call_args.kwargs["speed_scale"] == 0.3
+    goal, seed = arm.plan_to_joints.call_args.args
+    np.testing.assert_array_equal(goal, home)
+    np.testing.assert_array_equal(seed, start)
+    points = list(arm.execute_joint_trajectory.call_args.args[1])
+    np.testing.assert_array_equal(points[-1][1], home)
+    assert points[-1][0] == 2.0 and arm.execute_joint_trajectory.call_args.kwargs["speed_scale"] == 0.3
 
 
-def test_home_move_failure_refuses(motion):
+def test_home_plan_failure_refuses_without_execution(motion):
     take, pm = motion
     arm = Mock()
     arm.raw_joints.return_value = np.ones(7)
-    arm.go_to_joint_config.return_value = False
-    arm.last_error = "collision"
+    arm.plan_to_joints.return_value = SimpleNamespace(success=False, message="collision")
     with pytest.raises(pm.Refused, match="collision"):
         take.prepare_home(arm, [0.0] * 7, True, 0.3, Mock(), Mock())
+    arm.execute_joint_trajectory.assert_not_called()
+
+
+def test_home_requires_the_planned_start_to_still_match(motion):
+    take, pm = motion
+    arm = Mock()
+    start, home = np.ones(7), np.zeros(7)
+    arm.raw_joints.side_effect = [start, start + 0.2]
+    arm.plan_to_joints.return_value = joint_home_plan(start, home)
+    with pytest.raises(pm.Refused, match="differ from the planned start"):
+        take.prepare_home(arm, home, True, 0.3, Mock(), Mock())
+    arm.execute_joint_trajectory.assert_not_called()
 
 
 def test_home_tracking_error_refuses(motion):
     take, pm = motion
     arm = Mock()
-    arm.raw_joints.return_value = np.ones(7)
-    arm.go_to_joint_config.return_value = True
+    start, home = np.ones(7), np.zeros(7)
+    arm.raw_joints.return_value = start
+    arm.plan_to_joints.return_value = joint_home_plan(start, home)
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
     with pytest.raises(pm.Refused, match="not detecting"):
-        take.prepare_home(arm, [0.0] * 7, True, 0.3, Mock(), Mock())
+        take.prepare_home(arm, home, True, 0.3, Mock(), Mock())
 
 
 class ExitModel:
