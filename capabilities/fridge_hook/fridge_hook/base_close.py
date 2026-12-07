@@ -653,6 +653,7 @@ def run(
                 return
 
     def move_chair(distance):
+        node._drove = True  # the UI's Stopped and failure notices then say the wheelchair moved, and never retry
         return base_drive.move_chair(base, arm, ctx, distance, speed=base_speed, cfg=base_cfg, execute=execute)
 
     bag = motion._start_bag(run_dir)
@@ -749,6 +750,7 @@ def run(
                 hold_force_n,
                 base_cap=base_max_m,
             )
+            node._drove = True
             why = stream_close(arm, base, close, paused=ctx.paused)
             threading.Thread(target=keep_still, daemon=True).start()
             report["why"] = why

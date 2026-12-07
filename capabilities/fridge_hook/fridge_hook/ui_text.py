@@ -11,7 +11,7 @@ import re
 from capability_ui import explain, failure_text, sentence
 
 # what each action's button is called on the UI (node.UI_ACTIONS), for "open the door with ... first"
-BUTTON = {"open": "Open Fridge Door", "close": "Close Fridge Door", "go_to_start": "Go to Fridge"}
+BUTTON = {"open": "Open Fridge Door", "close": "Close Fridge Door"}
 
 HOLDING = "The hand may still be holding the handle."
 HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
@@ -21,7 +21,7 @@ STOPPED_OPEN = HOLDING_TODO
 
 
 def driving(move):
-    """The moving panel while the base drives the wheelchair `move` m (+ back) on a "(wheelchair drives)" button."""
+    """The moving panel while the base drives the wheelchair `move` m (+ back) on the "(wheelchair drives)" button."""
     way = "back, away from the fridge" if move > 0 else "forward, toward the fridge"
     return f"The wheelchair is driving itself straight {way}, about {abs(move) * 100:.0f} cm. Press Stop to stop it."
 
@@ -116,8 +116,8 @@ _REFUSALS = (
         r"NO DETECTION",
         "The wrist camera couldn't find the fridge handle.",
         None,
-        "Make sure the arm is in front of the fridge (Go to Fridge) and nothing blocks the camera's view of the "
-        "handle, then try again.",
+        "Make sure the wheelchair is in front of the fridge and nothing blocks the camera's view of the handle, then "
+        "try again.",
     ),
     (
         r"No two of (?P<n>\d+) detections agreed within (?P<cm>\d+) cm",
@@ -150,6 +150,12 @@ _REFUSALS = (
         "The gripper didn't open before reaching for the handle.",
         None,
         "Check that the gripper works and isn't holding anything, then try again.",
+    ),
+    (
+        r"the gripper is closed: the hand may be holding the handle",
+        "The gripper is closed, so the arm did not move to the fridge.",
+        None,
+        HOLDING_TODO,
     ),
     (r"Did not reach the grasp", "The arm didn't reach the handle.", "The gripper is open.", "Try again."),
     (
@@ -235,7 +241,26 @@ _REFUSALS = (
         None,
         "Put the container down first, or close the door by hand.",
     ),
-    # -- the wheelchair driving itself (the "(wheelchair drives)" buttons) ------------------------------------------
+    # -- the close with driving (close_base) ---------------------------------------------------------------------
+    (
+        r"could not find the fridge door and cabinet front",
+        "The scene camera couldn't find the open fridge door.",
+        None,
+        "Make sure the open door and the front of the fridge are in the camera's view, then try again.",
+    ),
+    (
+        r"^move the chair closer",
+        "The arm can't reach round the door from where the wheelchair is.",
+        None,
+        "Move the wheelchair closer to the fridge, then try again.",
+    ),
+    (
+        r"chair is inside the planned door clearance",
+        "The wheelchair is too close for the door to swing shut.",
+        None,
+        "Move the wheelchair back, then try again.",
+    ),
+    # -- the wheelchair driving itself (the "(wheelchair drives)" button) -------------------------------------------
     (
         r"drive_base: (?P<cm>\d+) cm is over base_max_distance",
         "The wheelchair would have to drive {cm} cm, more than it may drive on its own.",
