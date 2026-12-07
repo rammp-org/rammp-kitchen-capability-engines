@@ -39,8 +39,8 @@ params:
   take_approach_speed_scale: 0.3
   take_exit_speed_scale: 0.3
   take_pullback_m: 0.05
-  # Measured successful tupperware-detection pose, 2026-11-18.
-  take_home_joints: [0.5830700922169674, -0.746675268515478, -1.6893474753519921, -2.0094160288537477, -1.0276813740962787, -1.7364811655886498, -3.0368779584762042]
+  # Wrist detection view for the common positive-lateral microwave dock.
+  take_home_joints: [0.55145353, -1.00945444, -1.95349939, -2.04062570, -0.92051287, -1.77323541, 3.12339825]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door

@@ -384,13 +384,17 @@ The overlay displays exactly the filtered samples used by the estimator.
 
 ## Take-out starting home
 
-`take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order,
-captured from the viewing pose on 2026-11-11. Executing take-out first uses cuRobo
-to reach this configuration before starting wrist detection (unless already within
-1 degree per joint). It uses `take_approach_speed_scale` and the confirmed flatbot
-collision world. This home step leaves the gripper unchanged. A dry run refuses
-when off-home because it cannot observe the future camera view without moving.
-The explicit `allow_execute` and goal `execute` gates apply to this move too.
+`take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order.
+The deployment fragments use the viewing pose for the common positive-lateral
+dock. It shifts the tool 12 cm toward arm_mount +y and turns it 20° about +z from
+the earlier view.
+
+Executing take-out uses cuRobo to reach this configuration before wrist
+detection when the arm is more than 1° per joint from it. The move uses
+`take_approach_speed_scale` and the configured planner collision world and
+leaves the gripper position unchanged. A dry run refuses off-home because
+it needs the wrist observation from the viewing configuration. The
+`allow_execute` and goal `execute` gates apply to the home move.
 
 ## Per-run recording
 
