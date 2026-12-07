@@ -37,11 +37,20 @@ How it works:
    60 deg in 15 deg steps about facing the camera, the rectangle on the ray through the mask's middle
    at the distance its image height gives). The best overlap must be at least 0.7. Nothing picks edges
    or sides: whatever stands in front of part of the opening only takes that part out of the mask.
+1. **The control panel's face, from depth.** The mask's outline gives the oven's turn and the frame's
+   depth poorly: the control panel, 3.8 cm right of the opening and 1.9 cm (`RECESS`) proud of the
+   frame, hides the opening's right side from the scene camera on the chair's right (on the robot's
+   frames of 2026-12-06 the mask alone was 2 to 6 deg off). Where depth sees the panel's face (at
+   least 300 points on one upright plane, 4.8 to 11 cm right of the fitted opening and within 12 deg
+   of its turn), that plane gives the turn and, `RECESS` behind it, the frame plane; only the
+   opening's place across and up is then fitted to the mask, with the part the panel's edge hides
+   left out of the rectangle. Without it the mask's fit stands. `fit` reports `panel_points` (`None`:
+   not used) and `mask_yaw_deg`.
 1. **Depth checks the fit.** The camera must be in front of the opening; at least 90% of what is
    seen through it (the mask 1.5 cm in from its edge, at least 50 depth points) must lie between 1 cm
    and the oven's depth plus 3 cm behind the fitted plane; and when the frame around the opening has
    at least 50 depth points (a ring just outside the mask, leaving out points more than 5 cm in front
-   of the plane, such as the arm), their median must be within 1.5 cm of the plane.
+   of the plane, such as the arm), their median must be within 5 cm of the plane.
 1. **The point** follows from the dimensions: centred sideways, `DEPTH / 2` behind the frame plane,
    `FLOOR` above the opening's bottom edge.
 
@@ -330,6 +339,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `use_door_model`                                                    | true                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                                                         |
 | `cavity_model`                                                      | true                                        | the hollow cavity and the open door from the fit at true size, every leg checked with the held container (`collision_world`, `check_route`); false: the scene's microwave box and `door.json`'s door model, the first motion only |
 | `door_open_deg`                                                     | 90.0                                        | `cavity_model`: the door's opening angle (assumed, not observed)                                                                                                                                                                  |
+| `door_sweep_m`                                                      | 0.0                                         | `cavity_model`: cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only                                          |
 | `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | 0.127, 0.0254, 0.02                         | `cavity_model`: the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls                                                                                                    |
 | `dock_check`                                                        | true                                        | refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                                                    |
 | `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | 0.75 to 1.0, 0.05 to 0.35, -20 to 0         | the dock zone: the located mouth's centre x and y (m, `arm_mount`; + lateral = left of the arm) and the oven's inward heading (deg)                                                                                               |

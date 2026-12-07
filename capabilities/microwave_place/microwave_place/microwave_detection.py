@@ -111,6 +111,48 @@ def _upright_rect(yaw, cx, cy, cz):
     return dict(bl=b + half, br=b - half, tl=b + half + up, tr=b - half + up), n, w
 
 
+PANEL_GAP = 0.038  # m: the control panel's face starts this far right of the opening's right edge, RECESS proud of
+# the frame (the strip between is at the frame's depth; the robot's scene depth, 2026-12-06)
+PANEL = (PANEL_GAP + 0.01, 0.11)  # m: the face is looked for from this to this right of the opening's right edge
+PANEL_NEAR = 0.06  # ... within this (m) of where the mask fit has it (RECESS in front of the frame plane) ...
+PANEL_TOL = 0.004  # ... as the plane most depth points lie within this (m) of ...
+PANEL_MIN = 300  # ... at least this many, or the mask fit stands as it is
+PANEL_MAX_TILT_DEG = 3.0  # that plane must be upright ...
+PANEL_MAX_TURN_DEG = 12.0  # ... and within this of the mask fit's heading
+
+
+def _panel_plane(P, p):
+    """The control panel's face from depth, for the opening pose p of the mask fit: (the level unit normal into the
+    oven, a point on the face, the number of depth points on it), or None when it isn't seen well enough. P: the
+    frame's depth points in world. The face is parallel to the opening's frame and RECESS in front of it."""
+    _, n, w = _upright_rect(*p)
+    rel = P - np.asarray(p[1:])
+    a, s, z = rel @ w, rel @ n, rel[:, 2]
+    right = -OPENING[0] / 2
+    near = (a < right - PANEL[0]) & (a > right - PANEL[1]) & (z > 0.03) & (z < OPENING[1] - 0.03)
+    Q = P[near & (np.abs(s + RECESS) < PANEL_NEAR)]
+    if len(Q) < PANEL_MIN:
+        return None
+    rng, best = np.random.default_rng(0), None
+    for _ in range(100):
+        t = Q[rng.choice(len(Q), 3, replace=False)]
+        m = np.cross(t[1] - t[0], t[2] - t[0])
+        if np.linalg.norm(m) < 1e-9:
+            continue
+        on = np.abs((Q - t[0]) @ (m / np.linalg.norm(m))) < PANEL_TOL
+        if best is None or on.sum() > best.sum():
+            best = on
+    if best is None or best.sum() < PANEL_MIN:
+        return None
+    c = Q[best].mean(axis=0)
+    m = np.linalg.svd(Q[best] - c)[2][-1]
+    m = m if m @ n > 0 else -m
+    level = np.r_[m[:2], 0.0] / np.linalg.norm(m[:2])
+    if abs(m[2]) > np.sin(np.radians(PANEL_MAX_TILT_DEG)) or level @ n < np.cos(np.radians(PANEL_MAX_TURN_DEG)):
+        return None
+    return level, c, int(best.sum())
+
+
 AREA_STARTS_DEG = tuple(range(-60, 61, 15))  # the fit's starting turns, about facing the camera
 AREA_MIN_OVERLAP = 0.7  # the best fit must overlap the cavity mask at least this much (intersection / union)
 AREA_PAD_PX = 40  # the overlap is computed in the mask's box grown by this
@@ -172,8 +214,16 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
     m_sum = float(m.sum())
     shift = 4  # sub-pixel bits for the polygon's corners
 
-    def overlap(p):
-        C = _upright_rect(*p)[0]
+    def overlap(p, panel_edge=False):
+        C, n, w = _upright_rect(*p)
+        if panel_edge:
+            # the panel's edge, RECESS proud of the frame and PANEL_GAP right of the opening, hides the opening's right
+            # side from a camera far enough to the right of it
+            ahead, across = (cam - p[1:]) @ n, (cam - p[1:]) @ w
+            if ahead < -2 * RECESS:
+                k, right = RECESS / -ahead, -OPENING[0] / 2
+                hidden = float(np.clip((right - PANEL_GAP - across * k) / (1 - k) - right, 0.0, OPENING[0] / 2))
+                C = dict(C, br=C["br"] + hidden * w, tr=C["tr"] + hidden * w)
         X = np.array([C["bl"], C["br"], C["tr"], C["tl"]])
         pc = X @ cTw[:3, :3].T + cTw[:3, 3]
         if np.any(pc[:, 2] < 0.05):
@@ -205,6 +255,30 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
         raise NotDetected(
             f"the known-size opening overlaps the cavity mask {best_overlap:.2f} at best (need {AREA_MIN_OVERLAP})"
         )
+
+    # 1b. where depth sees the control panel's face, it gives the oven's turn and the frame's depth: the mask's
+    # outline gives them poorly (on the robot's frames of 2026-12-06 its turn was 2 to 6 deg off the face's, the
+    # panel's edge hiding the opening's right side). Then only the opening's place across and up is left to the mask.
+    yaw_mask, panel = float(p[0]), _panel_plane(Pw[valid].astype(float), p)
+    if panel is not None:
+        n1, face, panel_points = panel
+        yaw1 = float(np.arctan2(n1[1], n1[0]))
+        w1 = np.array([-np.sin(yaw1), np.cos(yaw1), 0.0])
+        b1 = p[1:] + n1 * (RECESS - n1 @ (p[1:] - face))  # onto the frame plane, RECESS behind the face
+
+        def placed(q):
+            return np.r_[yaw1, b1 + q[0] * w1 + np.array([0.0, 0.0, q[1]])]
+
+        r = minimize(
+            lambda q: 1.0 - overlap(placed(q), panel_edge=True),
+            np.zeros(2),
+            method="Nelder-Mead",
+            options=dict(initial_simplex=np.array([[0.0, 0.0], [0.02, 0.0], [0.0, 0.02]]), xatol=1e-4, fatol=1e-5),
+        )
+        if 1.0 - r.fun >= AREA_MIN_OVERLAP:
+            p, best_overlap = placed(r.x), 1.0 - float(r.fun)
+        else:
+            panel = None
 
     # 2. depth checks that fit
     C, n, w = _upright_rect(*p)
@@ -247,6 +321,9 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
             behind_share=share,
             frame_off_cm=None if frame_off is None else round(frame_off * 100, 2),
             frame_depth_points=int(on.sum()),
+            # the control panel's face (None: not seen, the mask fit stands) and the turn the mask alone gave
+            panel_points=None if panel is None else panel_points,
+            mask_yaw_deg=round(float(np.degrees(yaw_mask)), 2),
         ),
         edges=[],
     )
