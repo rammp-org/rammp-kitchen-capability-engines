@@ -50,8 +50,10 @@ def door_box(oven, door, angle_deg, position_tol, yaw_tol_deg, opening, outer, r
     """Keep saved door dimensions, registering its inner edge to the live cavity left/front edge.
 
     A left-hinged door opens outward at the configured angle (90 degrees by
-    default). The angle is assumed, not newly observed. Saved coordinates
-    supply dimensions only; placement and heading come from the live cavity.
+    default). The angle is assumed, not newly observed: the saved
+    door_open_deg is not read (the opener's last write may be stale). Saved
+    coordinates supply dimensions only; placement and heading come from the
+    live cavity.
     """
     opening_width, opening_height = opening
     n = _vector(door["closed_normal"], "closed_normal")
@@ -75,9 +77,6 @@ def door_box(oven, door, angle_deg, position_tol, yaw_tol_deg, opening, outer, r
     # Use the saved relative span only to size the door. Its absolute hinge,
     # normal and heights are not registration constraints on the live cavity.
     face = grasp - n * face_off
-    saved_angle = float(door["door_open_deg"])
-    if not np.isfinite(saved_angle) or abs(saved_angle - angle_deg) > 10:
-        raise InvalidGeometry("saved door opening does not match configured angle; finish opening/re-detect")
     span = hinge - face
     along = span - n * float(span @ n)
     width = float(np.linalg.norm(along[:2])) + past

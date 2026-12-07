@@ -102,7 +102,6 @@ def test_geometry_rotates_and_translates_with_the_microwave(oven, door):
         ("closed_normal", [0, 1, 0]),
         ("door_z", None),
         ("door_z", [0.5, 0.8]),
-        ("door_open_deg", 50),
         ("closed_grasp_pos", [np.nan, 0, 0]),
     ],
 )
@@ -430,3 +429,15 @@ def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven):
         _cavity_world_method()(node, scene, 0.0, 0.0, Mock())
     (sent,) = node.arm.set_obstacles.call_args.args
     assert node._save.call_args.args[1]["obstacles"] == sent
+
+
+def test_door_box_does_not_read_the_saved_opening_angle(oven, door):
+    def box():
+        return world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+
+    expected = box()
+    for saved in (0.0, 50, None):
+        door["door_open_deg"] = saved
+        assert box() == expected
+    del door["door_open_deg"]
+    assert box() == expected
