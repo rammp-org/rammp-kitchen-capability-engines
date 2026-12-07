@@ -45,6 +45,11 @@ def motion(monkeypatch):
     monkeypatch.setitem(sys.modules, "capability_engine.arm", interface)
     arm_api = ModuleType("rammp_arm")
     arm_api.JOINTS = [f"arm_joint_{i}" for i in range(1, 8)]
+    arm_source = Path(__file__).parents[3] / "capability_engine/rammp_arm.py"
+    arm_tree = ast.parse(arm_source.read_text())
+    unwrap = next(item for item in arm_tree.body if isinstance(item, ast.FunctionDef) and item.name == "_unwrap_from")
+    arm_api.__dict__.update(np=np, CONTINUOUS=[0, 2, 4, 6])
+    exec(compile(ast.Module(body=[unwrap], type_ignores=[]), "unwrap", "exec"), arm_api.__dict__)
     for name, module in ((package.__name__, package), (pm.__name__, pm), ("rammp_arm", arm_api)):
         monkeypatch.setitem(sys.modules, name, module)
     spec = importlib.util.spec_from_file_location(
@@ -175,6 +180,17 @@ def test_lift_raises_tool_and_pitches_nose_up_in_checked_steps(motion, monkeypat
     rotations = Rotation.from_quat(np.asarray(lift)[:, 3:])
     np.testing.assert_allclose((rotations[0].inv() * rotations[-1]).as_rotvec(degrees=True), [0, -11, 0], atol=1e-10)
     assert (rotations[:-1].inv() * rotations[1:]).magnitude().max() <= np.radians(1) + 1e-12
+
+
+def test_straight_plan_uses_short_joint_path_across_pi(motion):
+    take, pm = motion
+    pm.pose_lengths = lambda *args: [0.01, 0.01]
+    pm.minjerk_time = lambda s: s
+    q = np.zeros((3, 7))
+    q[:, 0] = [np.pi - 0.01, -np.pi, -np.pi + 0.01]
+    plan = take.straight_plan(Mock(), q)
+    np.testing.assert_allclose(plan.q[:, 0], np.pi + np.array([-0.01, 0.0, 0.01]))
+    assert 0.0 < plan.qd[1, 0] < 1.0
 
 
 @pytest.mark.parametrize("speed", [0, -1, float("nan"), float("inf"), 1.1])

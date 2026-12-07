@@ -110,7 +110,9 @@ def straight_plan(model, qs):
     """Driver trajectory for a Cartesian path; nominal peak 0.16 m/s before speed scaling."""
     from types import SimpleNamespace
 
-    qs = np.asarray(qs, dtype=float)
+    # IK wraps continuous joints to ±pi. Differentiate the short joint path
+    # so the driver receives velocities consistent with the checked geometry.
+    qs = np.asarray(rammp_arm._unwrap_from(qs[0], qs), dtype=float)
     distances = np.asarray(pm.pose_lengths(model, qs))
     length = float(np.sum(distances))
     if length < 1e-6:
