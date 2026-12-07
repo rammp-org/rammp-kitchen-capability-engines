@@ -85,7 +85,9 @@ SETTINGS = {
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
     "arm_speed": 0.7,  # speed_scale of the reach-round, the back-off and home
-    "push_z_m": 0.45,  # arm_mount height of the push on the door (12-03: 0.62 closed it; the plan reaches down to 0.30)
+    # arm_mount height of the push on the door: above the handle bar, which was extended (12-06: at 0.45 the hand was
+    # at the bar's height and the arm stopped on contact going home; 0.60 is the tool height the user set on the arm)
+    "push_z_m": 0.60,
     "home": True,
     "look_back_max_m": 0.30,  # back up at most this far to see the whole door
 }
