@@ -1,6 +1,7 @@
 """Offline dock line-up with a scripted camera and a fake clock."""
 
 import sys
+from math import hypot
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -81,15 +82,20 @@ class Cancelled(Exception):
     pass
 
 
-def scripted(poses, *, panel=False, cancel_at=None, duration=120):
+def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=()):
     clock = SimpleNamespace(now=0)
+    speeds = iter(speeds)
     cls = load_node(
         {"_grab_collision_world", "_check_dock", "_line_up_dock"},
         dock_guide=G,
+        hypot=hypot,
+        Odometry=object,
+        qos_profile_sensor_data=object(),
         time=SimpleNamespace(monotonic=lambda: clock.now),
         UI_MOVING={"retrieve": "Grabbing the tupperware: the arm is moving."},
     )
     node = dock_node(cls, fit_at(*POSE_B))
+    node.create_action_subscription = Mock()
     node.cfg.update(cavity_model=True, dock_line_up_s=duration, frames=3, cavity_heading="oven", planner_config="")
     node.cfg.update({f"dock_{axis}": pair for axis, pair in zip(dock_zone.AXES, BOUNDS, strict=True)})
     scope = cls._grab_collision_world.__wrapped__.__globals__
@@ -110,7 +116,13 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120):
     def next_fit(*args, **kwargs):
         # Planning can start only once line-up gave back a fresh final fit.
         assert node.arm.mock_calls == []
-        clock.now += 1
+        speed = next(speeds, 0.0)
+        velocity = SimpleNamespace(linear=SimpleNamespace(x=speed, y=0.0), angular=SimpleNamespace(z=0.0))
+        odom = SimpleNamespace(twist=SimpleNamespace(twist=velocity))
+        callback = node.create_action_subscription.call_args.args[2]
+        for _ in range(4):
+            clock.now += 0.25
+            callback(odom)
         kwargs["checkpoint"]()
         pose = next(poses)
         if pose is None:
@@ -179,3 +191,36 @@ def test_moved_after_confirmation_cannot_reach_planner():
     with pytest.raises(EngineError, match=G.TIMEOUT), node._grab_collision_world(ctx, log, check_dock=True):
         pytest.fail("a moved chair was accepted")
     assert node.arm.mock_calls == []
+
+
+def test_crawl_below_camera_agreement_does_not_start_motion():
+    # Camera poses agree to 1 cm, but the chair creeps at 3 mm/s.
+    poses = [POSE_B, (0.880, 0.25, 0), (0.877, 0.25, 0), (0.874, 0.25, 0), *[TARGET] * 4]
+    speeds = [0.0, 0.003, 0.003, 0.003]
+    node, ctx, log, detector = scripted(iter(poses), speeds=speeds)
+    with node._grab_collision_world(ctx, log, check_dock=True):
+        pass
+    frames_calls = [call.args[3] for call in detector.locate.call_args_list]
+    assert frames_calls == [3] + [1] * 6 + [3]
+    assert node.arm.set_obstacles.call_count == 2
+
+
+def test_odometry_motion_during_refit_blocks_arm_even_when_fits_match():
+    node, ctx, log, _ = scripted(
+        iter([POSE_B, TARGET, TARGET, TARGET, TARGET]), speeds=[0.0, 0.0, 0.0, 0.003, 0.0], duration=4.5
+    )
+    with pytest.raises(EngineError, match=G.TIMEOUT), node._grab_collision_world(ctx, log, check_dock=True):
+        pytest.fail("world loaded while the chair was moving")
+    assert node.arm.mock_calls == []
+
+
+def test_stillness_requires_fresh_odometry():
+    odom = G.ChairStillness()
+    assert not odom.still_since(5, 4)
+    odom.observe(5, 0.003, 0.0)
+    odom.observe(5.1, 0.0, 0.0)
+    assert not odom.still_since(5.1, 4)
+    assert odom.still_since(5.1, 5.01)
+    assert not odom.still_since(6, 5.01)
+    odom.observe(6.1, 0.0, 0.0)
+    assert not odom.still_since(6.1, 5.01)

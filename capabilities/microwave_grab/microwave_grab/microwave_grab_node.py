@@ -65,6 +65,7 @@ hand was left holding.
 import json
 import time
 from contextlib import contextmanager
+from math import hypot
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,8 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
 
 from . import (
     collision_world,
@@ -1245,7 +1248,14 @@ class Capability(CapabilityEngine):
         bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
         guide = dock_guide.Guide(time.monotonic(), cfg["dock_line_up_s"], bounds, cfg["agree_m"], cfg["agree_deg"])
         ui = getattr(ctx, "dock_ui", None)
+        stillness = dock_guide.ChairStillness()
         shown = None
+
+        def observe_odometry(msg):
+            twist = msg.twist.twist
+            stillness.observe(time.monotonic(), hypot(twist.linear.x, twist.linear.y), twist.angular.z)
+
+        self.create_action_subscription(Odometry, "/base/odom", observe_odometry, qos_profile_sensor_data)
 
         def show(message):
             nonlocal shown
@@ -1300,6 +1310,7 @@ class Capability(CapabilityEngine):
         stamp = None
         while time.monotonic() < guide.deadline:
             wait = cfg["timeout_s"] if initial else min(cfg["timeout_s"], dock_guide.FIT_WAIT_S)
+            fit_started = time.monotonic()
             loc, fault = locate(camera, frames if initial else 1, wait)
             if loc is not None:
                 new_stamp = loc.get("scene", {}).get("stamp")
@@ -1316,20 +1327,24 @@ class Capability(CapabilityEngine):
                 continue
             record = self._check_dock(loc["fit"], log, refuse=False)
             pose = tuple(record["pose"].values())
-            if initial and record["inside"]:
+            steady_since = min(guide.anchor[0], fit_started) if guide.anchor else fit_started
+            still = stillness.still_since(now, steady_since)
+            if initial and record["inside"] and still:
                 return loc, record
             initial = False
             press = ctx.dock_press if ui is not None else None
             ready = guide.accepts(press, now) if press is not None else False
-            message = guide.update(now, pose)
+            message = guide.update(now, pose, still=still)
             show(message)
             if message != dock_guide.READY or (ui is not None and not ready):
                 continue
             if ui is not None:
                 ctx.dock_press = None
             show(dock_guide.HOLD)
+            final_started = time.monotonic()
             final, fault = locate(camera, frames, cfg["timeout_s"])
-            if final is not None and time.monotonic() < guide.deadline:
+            now = time.monotonic()
+            if final is not None and now < guide.deadline and stillness.still_since(now, final_started):
                 final_record = self._check_dock(final["fit"], log, refuse=False)
                 final_pose = tuple(final_record["pose"].values())
                 final_stamp = final.get("scene", {}).get("stamp")

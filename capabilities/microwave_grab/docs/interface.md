@@ -105,7 +105,9 @@ the container?” with **Take out** and **Stop**. A fresh steady fit is required
 after confirmation. Standalone goals use the same checks and proceed
 automatically after the dock is steady for one second. An initial steady fit
 inside the zone proceeds directly. Both executing goals and dry runs check
-the dock.
+the dock. Live line-up uses fresh `/base/odom` velocity readings together
+with camera fit agreement. Motion during the confirmation fit prevents the
+take-out from continuing.
 
 Set `dock_line_up_s` to zero for a recoverable one-shot refusal. A time limit
 also returns a recoverable refusal with the last guidance. Inside the zone,

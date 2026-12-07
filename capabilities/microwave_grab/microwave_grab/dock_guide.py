@@ -1,5 +1,7 @@
 """State and wording for lining up with a stationary microwave."""
 
+from math import isfinite, radians
+
 from . import dock_zone
 
 LOOKING = "Looking for the open microwave"
@@ -16,6 +18,9 @@ LOST_S = 4.0
 STEADY_S = 1.0
 MIN_SAY_S = 0.75
 REVERSE_S = 1.5
+ODOM_FRESH_S = 0.5
+STILL_LINEAR_M_S = 0.001
+STILL_YAW_RAD_S = radians(0.5)
 
 
 def locate_fault(error):
@@ -29,6 +34,28 @@ def locate_fault(error):
 def agrees(first, second, agree_m, agree_deg):
     yaw_delta = (first[2] - second[2] + 180) % 360 - 180
     return max(abs(first[0] - second[0]), abs(first[1] - second[1])) <= agree_m and abs(yaw_delta) <= agree_deg
+
+
+class ChairStillness:
+    """Fresh read-only odometry to distinguish small creep from agreed camera fits."""
+
+    def __init__(self):
+        self.sample = None
+
+    def observe(self, now, speed, yaw_rate):
+        previous, last_moving = self.sample or (now, float("-inf"))
+        moving = (
+            not isfinite(speed) or not isfinite(yaw_rate) or speed > STILL_LINEAR_M_S or abs(yaw_rate) > STILL_YAW_RAD_S
+        )
+        if moving or now - previous > ODOM_FRESH_S:
+            last_moving = now
+        self.sample = now, last_moving
+
+    def still_since(self, now, since):
+        if self.sample is None:
+            return False
+        observed, last_moving = self.sample
+        return now - observed <= ODOM_FRESH_S and last_moving < since
 
 
 class Guide:
@@ -53,7 +80,7 @@ class Guide:
             self.message, self.shown_at = message, now
         return self.message
 
-    def update(self, now, pose=None, fault=False, locating=False):
+    def update(self, now, pose=None, fault=False, locating=False, *, still=True):
         if now >= self.deadline:
             return self._show(TIMEOUT, now)
         if pose is None:
@@ -76,6 +103,9 @@ class Guide:
         axis = self.instruction["axis"] if self.instruction else None
         record = dock_zone.assess(pose, self.bounds, prefer_axis=axis)
         if record["inside"]:
+            if not still:
+                self.anchor = self.ready_since = None
+                return self._show(HOLD, now)
             if self.anchor is None or not agrees(self.anchor[1], pose, self.agree_m, self.agree_deg):
                 self.anchor, self.ready_since = (now, pose), None
             if now - self.anchor[0] >= STEADY_S:

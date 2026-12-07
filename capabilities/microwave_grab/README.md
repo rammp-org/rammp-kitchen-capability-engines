@@ -30,7 +30,9 @@ chair starts outside the zone, the panel updates its instruction while you
 drive, for example “Move the chair to the right, about 50 cm.” Once the dock is
 steady it asks “Ready. Take out the container?” Press **Take out** and hold
 still for a fresh fit, or press **Stop** to cancel. A chair already inside the
-zone on the first steady fit proceeds directly.
+zone on the first steady fit proceeds directly. Live line-up reads
+`/base/odom` to confirm the chair has stopped, including during the final fit.
+Stale or unavailable odometry prevents line-up from starting arm motion.
 
 A standalone goal logs the same instructions and proceeds automatically after
 the dock is inside and steady for one second, followed by a fresh fit. The
