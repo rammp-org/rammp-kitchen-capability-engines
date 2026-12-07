@@ -514,7 +514,9 @@ def apply_speed_scale(runner, args):
         sys.exit("--speed-scale must be in (0, 1]")
     runner.time_scale = scale
     if scale < 1.0:
-        log.info("[runner] SLOW MODE: every motion dilated by 1/%.2f" % scale)
+        # owner 2026-12-04 (all speed-ups): a re-timed motion has its speeds AND accelerations capped at the scale
+        # (retime: one profile), no longer its time stretched; a guarded stroke alone is still dilated
+        log.info("[runner] SLOW MODE: every motion's speeds and accelerations capped at %.2f of full" % scale)
 
 
 def run_task(args, build_legs, with_runner=False):

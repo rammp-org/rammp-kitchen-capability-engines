@@ -8512,9 +8512,22 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
             home_flies=bool(home_legs),  # ... and flies from where this retreat is planned to end
         )
         said_flies = bool(home_legs)
+    # how home flies is its legs' own (core.as_home: at full speed in position where the run has the chair and
+    # user's body model, else slow in MEDIUM impedance, owner 2026-12-04); none in hand yet: said when planned
+    how = ""
+    if home_legs:
+        how = (
+            ", slow, in MEDIUM impedance"
+            if any(getattr(lg, "compliant", False) for lg in home_legs)
+            else (", at full speed, in position")
+        )
     log.info(
-        "[press_demo] RELEASE as the retreat starts (%s), then HOME, slow, in MEDIUM impedance%s"
-        % (", ".join(lg.name for lg in up), ": %s" % ", ".join(lg.name for lg in home_legs) if home_legs else "")
+        "[press_demo] RELEASE as the retreat starts (%s), then HOME%s%s"
+        % (
+            ", ".join(lg.name for lg in up),
+            how,
+            ": %s" % ", ".join(lg.name for lg in home_legs) if home_legs else "",
+        )
     )
     _video(ctx, "RELEASE as the retreat starts, then HOME")
     # no home in hand (none was planned ahead: the spot chosen after the lift, whose set-down hosts no planning;
