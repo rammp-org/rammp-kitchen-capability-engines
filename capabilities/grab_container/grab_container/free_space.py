@@ -9,8 +9,17 @@ table's top plane (its box's top, in the arm's base frame), into CELL_M cells: f
 An approach at `around` degrees round the brim (grasp.approach_yaw: counter-clockwise from the point nearest the
 arm's base, seen from above) is free when its corridor is: the strip the gripper sweeps low over the table, from
 the brim's edge back CORRIDOR_LENGTH_M along the approach, CORRIDOR_WIDTH_M wide. At least FREE_FRACTION of it
-must lie on clear table; the container's own disk is left out. Only clear table counts as free: a corridor off the
-table's edge (a wall, a fridge beside it) or over a part the camera does not see is blocked, never assumed free.
+must be free; the container's own disk is left out. A corridor point is free when it is:
+
+- on a cell seen as clear table (and on none seen as not clear); or
+- unseen, within BLIND_SPOT_M of the container: the scene camera's blind spot behind and beside the container
+  itself (it hides that much of the table), which the gripper reaches into anyway; or
+- off the table on the arm's side of it: nearer the arm than the table's near edge (along the arm -> container
+  direction), within the table's breadth (across it). That is where the arm comes from.
+
+Anything else is blocked, never assumed free: a cell seen as not clear (something on the table), the table's far
+part the camera does not see, and past the table's breadth on either side (a wall, a fridge or a microwave beside
+the counter).
 """
 
 import numpy as np
@@ -27,7 +36,10 @@ CORRIDOR_LENGTH_M = 0.15  # back from the brim's edge: the pre-grasp's 10 cm and
 CORRIDOR_WIDTH_M = 0.10  # the gripper's body across the approach (fingers stacked vertically), and a margin
 CONTAINER_CLEARANCE_M = 0.05  # the container's disk, left out of the corridor: brim radius + this (odom3d marks
 #   clear_margin_m = 2 cm round it, its tracked box, not clear; and a cell's rounding)
-FREE_FRACTION = 0.95  # of the corridor's samples on clear table
+FREE_FRACTION = 0.95  # of the corridor's samples free
+BLIND_SPOT_M = RING_RADIUS_M + 0.08  # from the container's centre: the camera's blind spot round it, reachable
+NEAR_EDGE_BAND_M = 0.04  # the table's near edge at a point: its seen cells within this across, nearest the arm
+EDGE_MARGIN_M = 0.01  # a point counts as before the near edge (or within the breadth) by this much
 SWEEP_DEG = (0.0, 90.0)  # the angles round the brim tried, counter-clockwise from the point nearest the arm
 #   (negative: clockwise, toward the arm's side of the chair)
 STEP_DEG = 15.0
@@ -38,11 +50,48 @@ class FreeMap:
 
     def __init__(self, clear, blocked, tables):
         self.clear, self.blocked, self.tables = clear, blocked, tables  # cell-key sets; [(id, top z)]
+        seen = list(clear | blocked)
+        self.seen_xy = (np.array(seen, dtype=float) + 0.5) * CELL_M if seen else np.zeros((0, 2))
 
-    def free(self, xy):
+    def on_clear(self, xy):
         """Per point (N, 2): on a cell seen as clear table, and on none seen as not clear."""
         keys = _keys(np.asarray(xy, dtype=float))
         return np.array([k in self.clear and k not in self.blocked for k in keys], dtype=bool)
+
+    def classify(self, xy, c):
+        """Per point (N, 2) round a container at `c`: "clear" (seen clear table), "blocked" (seen not clear),
+        "blind" (unseen, in the camera's blind spot round the container), "near" (off the table on the arm's side,
+        within its breadth) or "off" (anything else: unseen table, past the breadth)."""
+        xy = np.asarray(xy, dtype=float)
+        keys = _keys(xy)
+        out = np.full(len(xy), "off", dtype=object)
+        blocked = np.array([k in self.blocked for k in keys], dtype=bool)
+        clear = np.array([k in self.clear for k in keys], dtype=bool) & ~blocked
+        out[clear], out[blocked] = "clear", "blocked"
+        rest = ~clear & ~blocked
+        c2 = np.asarray(c, dtype=float)[:2]
+        blind = rest & (np.linalg.norm(xy - c2, axis=1) < BLIND_SPOT_M)
+        out[blind] = "blind"
+        rest &= ~blind
+        if rest.any() and len(self.seen_xy) and np.linalg.norm(c2) > 1e-6:
+            r = c2 / np.linalg.norm(c2)  # the arm -> container direction (the arm's base is the frame's origin)
+            sdir = np.array([-r[1], r[0]])  # across it: the table's breadth
+            seen_r, seen_s = self.seen_xy @ r, self.seen_xy @ sdir
+            lo_s, hi_s = np.percentile(seen_s, 1), np.percentile(seen_s, 99)
+            for i in np.nonzero(rest)[0]:
+                pr, ps = xy[i] @ r, xy[i] @ sdir
+                if not (lo_s + EDGE_MARGIN_M <= ps <= hi_s - EDGE_MARGIN_M):
+                    continue  # past the breadth: a wall, a fridge
+                band = np.abs(seen_s - ps) < NEAR_EDGE_BAND_M
+                if band.any() and pr < seen_r[band].min() - EDGE_MARGIN_M:
+                    out[i] = "near"
+        return out
+
+    def free(self, xy, c=None):
+        """Per point (N, 2): free for the gripper (classify: clear, blind or near). Without `c`, clear table only."""
+        if c is None:
+            return self.on_clear(xy)
+        return np.isin(self.classify(xy, c), ("clear", "blind", "near"))
 
 
 def _keys(xy):
@@ -105,8 +154,12 @@ def rank(fm, c, angles):
     out = []
     for around in angles:
         pts = corridor(c, around)
-        frac = float(fm.free(pts).mean()) if len(pts) else 0.0
-        out.append({"around": around, "free_fraction": frac, "free": frac >= FREE_FRACTION})
+        kinds = fm.classify(pts, c) if len(pts) else np.array([], dtype=object)
+        frac = float(np.isin(kinds, ("clear", "blind", "near")).mean()) if len(pts) else 0.0
+        share = {
+            k: float((kinds == k).mean()) if len(pts) else 0.0 for k in ("clear", "blind", "near", "blocked", "off")
+        }
+        out.append({"around": around, "free_fraction": frac, "free": frac >= FREE_FRACTION, **share})
     return out
 
 

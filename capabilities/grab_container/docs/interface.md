@@ -91,16 +91,21 @@ from the table's free space (`grab_container/free_space.py`):
    with the table's box) is cast onto the table's top plane in `arm.frame`, in 2 cm cells.
 1. For each angle in `approach_sweep_deg` (by `approach_step_deg`, the farthest from 0 first),
    the corridor the gripper sweeps low over the table, from the brim's edge 15 cm back along the
-   approach, 10 cm wide, without the container and its margin, must be at least 95% on clear
-   table.
-1. Only clear table counts: a corridor past the table's edge (a wall, a fridge) or over a part the
-   scene camera does not see is blocked, never assumed free.
+   approach, 10 cm wide, without the container and its margin, must be at least 95% free. A
+   point is free when it is on clear table; or unseen within 16 cm of the container's centre
+   (the scene camera's blind spot round the container, which the gripper reaches into anyway);
+   or off the table on the arm's side, before the table's near edge and within its breadth
+   (where the arm comes from, over the edge nearest the chair).
+1. Anything else is blocked, never assumed free: what stands on the table, the table's far part
+   the camera does not see, and past the table's breadth on either side (a wall, a fridge or a
+   microwave beside the counter).
 1. The free angles, in that order, are the route check's candidates; it takes the first that
    passes reach and the joint-6 margin, as above.
 
 No `table_clear` (odom3d down), no clear table, or no free angle refuses the grab at home, before
 the view; the log gives each angle's share of clear corridor (`free space: +90° 41%, +75° 97%, ...`).
-The result's `free_space` lists every angle's `free_fraction` and `free`.
+The result's `free_space` lists every angle's `free_fraction`, `free`, and the shares of its
+corridor that are `clear`, `blind`, `near`, `blocked` and `off`.
 
 ## Grasp point
 

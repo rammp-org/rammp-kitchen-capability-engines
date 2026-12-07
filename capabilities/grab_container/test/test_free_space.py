@@ -186,3 +186,49 @@ def test_the_panel_words_these_refusals_without_topics_or_parameters(raw):
     for word in ("/perception", "table_clear", "approach_free_space", "odom3d", "IK_FAIL", "Details"):
         assert word not in what + (todo or ""), (raw, what, todo)
     assert todo
+
+
+def near_edge_table(margin=0.02):
+    """A table whose near edge (toward the arm) is just in front of the container: the approaches from the arm's
+    side hang over it."""
+    r = C[:2] / np.linalg.norm(C[:2])
+    return lambda xy: big_table(xy) & ((xy @ r) > (C[:2] @ r) - grasp.RING_RADIUS_M - margin)
+
+
+def test_over_the_near_edge_from_the_arms_side_is_free():
+    """The container at the table's near edge: the approaches from the arm's side reach in over the edge, from where
+    the arm is. That space (before the near edge, within the table's breadth) is free."""
+    R, t = scene_camera()
+    fm = free_space.free_map(message(R, t, near_edge_table()), K, R, t)
+    ranked = {r["around"]: r for r in free_space.rank(fm, C, free_space.sweep())}
+    assert ranked[0.0]["free"] and ranked[0.0]["near"] > 0.3, ranked[0.0]
+    assert ranked[0.0]["off"] == 0.0
+
+
+def test_past_the_tables_breadth_stays_blocked_beside_the_near_edge():
+    """Off the table sideways (past its breadth: a wall, a fridge beside the counter) is never free, even next to
+    the near edge."""
+    R, t = scene_camera()
+    r = C[:2] / np.linalg.norm(C[:2])
+    s = np.array([-r[1], r[0]])
+    narrow = lambda xy: near_edge_table()(xy) & (np.abs((xy - C[:2]) @ s) < grasp.RING_RADIUS_M + 0.03)  # noqa: E731
+    fm = free_space.free_map(message(R, t, narrow), K, R, t)
+    pts = C[:2] - 0.3 * r + 0.4 * s  # before the near edge, but far past the breadth
+    assert fm.classify(pts[None], C)[0] == "off"
+    pts = C[:2] - 0.3 * r  # before the near edge, within the breadth
+    assert fm.classify(pts[None], C)[0] == "near"
+
+
+def test_the_blind_spot_round_the_container_is_reachable_but_unseen_table_is_not():
+    """Unseen cells next to the container (the camera's blind spot behind it) are free; unseen table farther out,
+    and cells seen as not clear, are not."""
+    R, t = scene_camera()
+    fm = free_space.free_map(message(R, t, big_table), K, R, t)
+    fm.clear -= set(free_space._keys(free_space.corridor(C, 90.0)))  # as if the camera saw none of that corridor
+    kinds = fm.classify(free_space.corridor(C, 90.0), C)
+    d = np.linalg.norm(free_space.corridor(C, 90.0) - C[:2], axis=1)
+    assert set(kinds[d < free_space.BLIND_SPOT_M - 0.01]) <= {"blind"}
+    assert "off" in set(kinds[d > free_space.BLIND_SPOT_M + 0.03])
+    box = C[:2] + np.array([0.0, 0.25])
+    fm.blocked |= set(free_space._keys(box[None]))
+    assert fm.classify(box[None], C)[0] == "blocked"
