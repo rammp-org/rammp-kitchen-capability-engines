@@ -15,6 +15,8 @@ params:
   dock_depth_m: [0.84, 0.94]
   dock_lateral_m: [-0.30, -0.20]
   dock_yaw_deg: [-5.0, 5.0]
+  container_detector: sam3
+  brim_model_path: ""  # empty: packaged weights
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   door_geometry_file: /microwave_data/door.json
   planner_config: /config/robot/curobo/planner.yaml

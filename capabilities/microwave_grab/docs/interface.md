@@ -29,9 +29,9 @@ The grasp offsets and local insertion/lift are retained. Both approach and exit 
 | `/microwave_grab/status` | `std_msgs/String` | 1 Hz | Health topic: JSON `state` (idle/executing/paused), `action`, `instance_id`, `mode`, `registered`, `mock` |
 
 The `/microwave_grab/sam3_overlay` debug topic (`sensor_msgs/Image`, RGB8) is advertised while the capability runs and updates during
-take-out detection. Cyan shows the container mask, yellow dots show its 50 nearest filtered
+take-out detection. Cyan shows the selected container or brim mask, yellow dots show its 50 nearest filtered
 valid depth samples, and a banner shows the score and sample count. The original color header
-is preserved. No rim masks or rim query are used.
+is preserved.
 
 ## Subscribes
 
@@ -41,12 +41,12 @@ is preserved. No rim masks or rim query are used.
 | `/scene_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | yes      | Depth aligned to color, paired with SAM3's frame |
 | `/scene_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | yes      | Intrinsics                                       |
 | `/perception/object_detections_3d`   | `rammp_perception_interfaces/ObjectDetections` | no       | Declared for the locate topics; not used         |
-| `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for whole-container detection     |
+| `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for container detection           |
 | `/wrist_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | take_out | Depth aligned to color                           |
 | `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                       |
 
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompts "inside of
-microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out, `container_prompt` on
+microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out with `container_detector: sam3`, `container_prompt` on
 `/wrist_camera/color/image_raw`). Through `self.arm` it also uses the arm driver and
 the cuRobo planner (`plan_to_pose` with `HOLD_LEVEL` for place, no hold for take-out approach and `HOLD_FIXED` for exit,
 and `set_obstacles` for task-owned boxes). The planner keeps its robot collision scene.
@@ -162,8 +162,9 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `fridge_grasp_up`, `fridge_reach_in`                       | `0.035`, `0.30`                               | take_out site fridge: `grasp_up` and `reach_in` (m); the microwave's values, untuned for the fridge                                 |
 | `fridge_accept_unmodeled_door`                             | `false`                                       | Lets an executing fridge take-out run although nothing it plans knows the fridge or its open door (attended runs only)              |
 | `wrist_topics`                                             | the wrist camera's colour, depth, camera_info | take_out: the camera the rim is found on                                                                                            |
+| `container_detector`, `brim_model_path`                    | `sam3`, empty                                 | take_out uses SAM3 or `brim_yolo` (confidence cutoff 0.50). An empty path selects the installed weights.                            |
 | `container_prompt`, `sam3_threshold`                       | the container with its blue sleeve; `0.5`     | take_out: SAM3's prompts and score threshold                                                                                        |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | `3`, `0.85`, `60.0`                           | take_out: historical parameter names; consecutive whole-container masks must overlap this much (IoU), at most this long (s)         |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | `3`, `0.85`, `60.0`                           | take_out: historical parameter names; consecutive masks must overlap this much (IoU), at most this long (s)                         |
 | `grasp_depth`, `grasp_up`                                  | `0.0`, `0.035`                                | take_out: the tool frame this far along the hand's heading (- = short of it) and above the rim point (m)                            |
 | `reach_in`                                                 | `0.30`                                        | take_out: the pre-grasp pose this far back from the grasp (m)                                                                       |
 | `grip_open`                                                | `0.0`                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                   |

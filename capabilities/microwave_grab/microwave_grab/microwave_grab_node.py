@@ -210,16 +210,18 @@ PARAMS = {
     # ... an executing fridge take-out is refused unless this is true: nothing it plans or runs knows the fridge, its
     # shelves or its open door (FRIDGE_DOOR_GAP). Attended runs only
     "fridge_accept_unmodeled_door": False,
-    # take_out: whole-container detection on the wrist camera (colour, aligned depth, camera_info)
+    # take_out: container detection on the wrist camera (colour, aligned depth, camera_info)
     "wrist_topics": [
         "/wrist_camera/color/image_raw",
         "/wrist_camera/depth/image_rect_raw",
         "/wrist_camera/color/camera_info",
     ],
+    "container_detector": "sam3",
+    "brim_model_path": "",  # empty: the weights installed in the package share directory
     # SAM3 prompt: the whole container with its sleeve
     "container_prompt": "food container together with its blue sleeve",
     "sam3_threshold": 0.5,
-    # Historical parameter names: agreement of whole-container masks; no rim detection.
+    # Agreement of consecutive masks from the selected detector.
     "rim_frames": 3,
     "rim_mask_iou": 0.85,
     "rim_timeout_s": 60.0,
@@ -1071,7 +1073,9 @@ class Capability(CapabilityEngine):
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(self, rammp_arm.FRAME, list(c["wrist_topics"]))
+        wrist = rim_detection.WristCamera(
+            self, rammp_arm.FRAME, c["wrist_topics"], c["container_detector"], c["brim_model_path"], ctx.checkpoint
+        )
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],

@@ -85,3 +85,73 @@ def test_frame_averaging_and_agreement_reset(disagree):
     assert all(len(d) == 50 for d in result["info"]["depths_m"])
     if disagree:
         assert result["rejected"]["masks disagree with the streak"] == 2
+
+
+def test_brim_detector_selects_the_best_brim_and_restores_raw_pixel_coordinates():
+    from unittest.mock import Mock
+
+    image = np.arange(6).reshape(2, 3, 1)
+    expected = np.array([[0, 1, 0], [0, 0, 1]])
+    masks = Mock()
+    masks.data = {2: Mock()}
+    masks.data[2].cpu().numpy.return_value = np.rot90(expected)
+    model = Mock()
+    model.predict.return_value = [
+        SimpleNamespace(
+            masks=masks,
+            names={0: "lid", 1: "grabber"},
+            boxes=SimpleNamespace(cls=np.array([0, 1, 1]), conf=np.array([0.97, 0.71, 0.81])),
+        )
+    ]
+    pose = np.eye(4)
+    pose[2, :3] = [1.0, 0.0, 0.0]
+
+    mask, score = detection.brim_mask(model, image, pose)
+
+    np.testing.assert_array_equal(model.predict.call_args.args[0], np.rot90(image))
+    assert model.predict.call_args.kwargs == dict(conf=0.5, retina_masks=True, verbose=False)
+    np.testing.assert_array_equal(mask, expected)
+    assert score == pytest.approx(0.81)
+
+
+def test_brim_detector_rejects_a_lid_without_a_brim():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.predict.return_value = [
+        SimpleNamespace(masks=object(), names={0: "lid"}, boxes=SimpleNamespace(cls=np.array([0])))
+    ]
+    assert detection.brim_mask(model, np.zeros((2, 3, 3)), np.eye(4)) is None
+
+
+def test_yolo_agreement_cannot_reuse_the_same_rgb_or_depth(monkeypatch):
+    from unittest.mock import Mock
+
+    camera = detection.WristCamera.__new__(detection.WristCamera)
+    camera.detector = "brim_yolo"
+    camera._bridge = Mock()
+    camera._load_brim_model = Mock()
+    camera._checkpoint = Mock()
+    camera._brim_model = None
+    camera._lock = detection.threading.Lock()
+    camera._after_color = camera._after_depth = -1
+    camera._pose = Mock(return_value=np.eye(4))
+    camera._depth_shot = Mock(return_value=("shot", None))
+
+    def message(ns):
+        return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=ns)))
+
+    camera._colors = [message(5)]
+    camera._depths = [message(5)]
+    mask = Mock(return_value=(np.ones((2, 3), bool), 0.8))
+    monkeypatch.setattr(detection, "brim_mask", mask)
+    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == ("shot", None)
+
+    # A new color alone does not constitute a fresh RGB-D pair.
+    camera._colors.append(message(10))
+    assert camera.shot("", 0.5, detection.time.monotonic() + 0.02) == (None, None)
+    camera._depths.append(message(10))
+    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == ("shot", None)
+    # A fresh pair reuses the already loaded model.
+    camera._load_brim_model.assert_called_once()
+    assert mask.call_count == 2

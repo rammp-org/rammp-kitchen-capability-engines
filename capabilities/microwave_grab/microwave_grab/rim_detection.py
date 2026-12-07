@@ -1,7 +1,7 @@
-"""Take-out grasp point from the wrist camera's whole tupperware mask.
+"""Take-out grasp point from the wrist camera's container or brim mask.
 
-Single SAM3 query per frame. Keep the existing mask-IoU agreement streak and
-average 50 nearest locally consistent depths per frame, then the points across frames.
+Require mask-IoU agreement and average 50 nearest locally consistent depths
+per frame, then average the points across frames.
 Read-only: this module never commands the arm. The filename is historical.
 """
 
@@ -23,6 +23,9 @@ DEPTH_OUTLIER_MAD_SCALE = 3.0 * 1.4826  # three robust standard deviations
 PAIR_MAX_NS = 100_000_000  # SAM3's frame and the buffered colour and depth: within 100 ms
 KEEP = 180  # colour and depth frames buffered (12 s at 15 Hz)
 SAM3_WAIT_S = 2.0
+BRIM_CONF = 0.5
+BRIM_CLASS = "grabber"
+BRIM_WEIGHTS = "food_container_brim_seg.pt"
 
 
 class NotDetected(Exception):
@@ -119,18 +122,41 @@ def overlay_image(rgb, container, pixels, status):
     return out
 
 
+def brim_mask(model, bgr, arm_T_camera):
+    """Predict on the nearest upright quarter-turn and return a mask in the raw image."""
+    # As in grab_container: choose where image up (-y) points nearest to arm_mount up.
+    camera_z = arm_T_camera[2, :2]
+    turns = int(np.argmax([-camera_z[1], camera_z[0], camera_z[1], -camera_z[0]]))
+    upright = np.ascontiguousarray(np.rot90(bgr, turns))
+    result = model.predict(upright, conf=BRIM_CONF, retina_masks=True, verbose=False)[0]
+    if result.masks is None:
+        return None
+    candidates = [
+        i for i, class_id in enumerate(result.boxes.cls.tolist()) if result.names[int(class_id)] == BRIM_CLASS
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda i: float(result.boxes.conf[i]))
+    mask = result.masks.data[best].cpu().numpy() > 0.5
+    return np.rot90(mask, -turns), float(result.boxes.conf[best])
+
+
 class WristCamera:
     """The wrist camera inside a running action of `engine`: buffered colour and depth, camera_info, TF, and the
-    SAM3 client. Its subscriptions, publisher and client end with the action."""
+    selected detector. Subscriptions and the SAM3 client end with the action."""
 
-    def __init__(self, engine, frame, topics):
+    def __init__(self, engine, frame, topics, detector="sam3", brim_model_path="", checkpoint=lambda: None):
         from cv_bridge import CvBridge
-        from rammp_perception_interfaces.srv import Detect
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
 
+        if detector not in ("sam3", "brim_yolo"):
+            raise NotDetected(f"unknown container_detector {detector!r}; use sam3 or brim_yolo")
+        self.detector = detector
+        self._checkpoint = checkpoint
         self.frame, self.color_topic = frame, topics[0]
-        self._Detect, self._bridge, self._lock = Detect, CvBridge(), threading.Lock()
+        self._bridge, self._lock = CvBridge(), threading.Lock()
+        self._after_color = self._after_depth = -1
         self._colors, self._depths, self._info = deque(maxlen=KEEP), deque(maxlen=KEEP), None
 
         def keep(buf):
@@ -149,9 +175,65 @@ class WristCamera:
         self._overlay = engine.sam3_overlay
         self._log = engine.get_logger()
         self._tf = engine.create_action_tf_buffer()
-        self._sam3 = engine._action_scope().create_client(Detect, SAM3_SERVICE)
-        if not self._sam3.wait_for_service(timeout_sec=SAM3_WAIT_S):
-            raise NotDetected(f"SAM3 service {SAM3_SERVICE} not available within {SAM3_WAIT_S:.0f} s")
+        if detector == "sam3":
+            from rammp_perception_interfaces.srv import Detect
+
+            self._Detect = Detect
+            self._sam3 = engine._action_scope().create_client(Detect, SAM3_SERVICE)
+            if not self._sam3.wait_for_service(timeout_sec=SAM3_WAIT_S):
+                raise NotDetected(f"SAM3 service {SAM3_SERVICE} not available within {SAM3_WAIT_S:.0f} s")
+        else:
+            self._brim_model_path = brim_model_path
+            self._brim_model = None
+
+    def _load_brim_model(self):
+        from pathlib import Path
+
+        from ament_index_python.packages import get_package_share_directory
+        from ultralytics import YOLO
+
+        path = (
+            Path(self._brim_model_path)
+            if self._brim_model_path
+            else (Path(get_package_share_directory("microwave_grab")) / "models" / BRIM_WEIGHTS)
+        )
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return YOLO(str(path))
+
+    def _brim_shot(self, deadline):
+        # Count only new RGB-D pairs toward the mask agreement streak.
+        while time.monotonic() < deadline:
+            self._checkpoint()
+            with self._lock:
+                color = self._colors[-1] if self._colors else None
+            if color is not None and _stamp(color) > self._after_color:
+                pair = self._pair(_stamp(color))
+                if pair is not None and _stamp(pair[1]) > self._after_depth:
+                    color, depth = pair
+                    break
+            time.sleep(0.01)
+        else:
+            return None, None
+
+        self._after_color, self._after_depth = _stamp(color), _stamp(depth)
+        try:
+            pose = self._pose(depth)
+        except Exception as error:  # noqa: BLE001 -- tf2 lookup errors can recover on the next frame
+            return None, f"no wrist TF for brim YOLO ({type(error).__name__})"
+        try:
+            if self._brim_model is None:
+                self._brim_model = self._load_brim_model()
+            best = brim_mask(self._brim_model, self._bridge.imgmsg_to_cv2(color, "bgr8"), pose)
+        except Exception as error:  # noqa: BLE001 -- surface model, image and runtime errors as an action refusal
+            raise NotDetected(f"brim YOLO failed: {error}") from error
+        self._checkpoint()
+        if time.monotonic() >= deadline:
+            return None, None
+        if best is None:
+            self._publish_overlay(color, status="YOLO found no brim mask")
+            return None, f"YOLO found no brim at score >= {BRIM_CONF}"
+        return self._depth_shot(color, depth, best)
 
     def _call(self, prompt, image_topic, threshold, deadline):
         fut = self._sam3.call_async(
@@ -196,11 +278,13 @@ class WristCamera:
             message.header = color.header
             self._overlay.publish(message)
         except Exception as e:  # noqa: BLE001 -- optional visualization cannot interrupt detection
-            self._log.warning(f"SAM3 overlay unavailable: {e}")
+            self._log.warning(f"Container overlay unavailable: {e}")
 
     def shot(self, whole_prompt, threshold, deadline):
         """One frame: (dict(container, depth_m, depth_msg, score), None), or (None, why), or
         (None, None) when `deadline` passed first."""
+        if self.detector == "brim_yolo":
+            return self._brim_shot(deadline)
         r1 = self._call(whole_prompt, self.color_topic, threshold, deadline)
         if r1 is None:
             return None, None
@@ -216,16 +300,23 @@ class WristCamera:
         if best is None:
             self._publish_overlay(color, status="No container mask")
             return None, f"SAM3 found no {whole_prompt!r}"
+        return self._depth_shot(color, depth, best)
+
+    def _depth_shot(self, color, depth, best):
         container, score = best
         depth_m = self._bridge.imgmsg_to_cv2(depth, "passthrough").astype(np.float32)
         if depth.encoding in ("16UC1", "mono16"):
             depth_m /= 1000.0
         if depth_m.shape != container.shape:
-            raise NotDetected(f"wrist depth {depth_m.shape[::-1]} px, SAM3's masks {container.shape[::-1]}")
+            raise NotDetected(f"wrist depth {depth_m.shape[::-1]} px, {self.detector} mask {container.shape[::-1]}")
         ys, xs, stats = select_depth_pixels(depth_m, container)
         pixels = np.column_stack((xs, ys)).tolist()
         self._publish_overlay(
-            color, container, pixels, f"Samples {len(pixels)}/{NEAREST_POINTS}; rejected {stats['depth_outliers_px']}"
+            color,
+            container,
+            pixels,
+            f"{self.detector} {score:.2f}; samples {len(pixels)}/{NEAREST_POINTS}; "
+            f"rejected {stats['depth_outliers_px']}",
         )
         return dict(container=container, depth_m=depth_m, depth_msg=depth, score=score), None
 
