@@ -830,7 +830,7 @@ def test_grab_approaches_at_the_largest_free_angle_on_the_table(scope):
     sweep handed over largest first), and the result carries every angle's ranking."""
     ctx = FakeCtx()
     node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
-    ranked = [{"around": a, "free_fraction": f, "free": f >= 0.95} for a, f in ((90.0, 0.4), (75.0, 0.97), (60.0, 1.0))]
+    ranked = [{"around": a, "free_fraction": f, "free": f >= 1.0} for a, f in ((90.0, 0.97), (75.0, 1.0), (60.0, 1.0))]
     asked = []
 
     def free_angles(table_clear, camera, c, angles, log):

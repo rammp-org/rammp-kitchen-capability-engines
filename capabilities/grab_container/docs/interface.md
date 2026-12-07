@@ -90,17 +90,34 @@ from the table's free space (`grab_container/free_space.py`):
 1. odom3d's `/perception/table_clear` (each table's top as a "table clear" and a "table" mask,
    with the table's box) is cast onto the table's top plane in `arm.frame`, in 2 cm cells.
 1. For each angle in `approach_sweep_deg` (by `approach_step_deg`, the farthest from 0 first),
-   the corridor the gripper sweeps low over the table, from the brim's edge 15 cm back along the
-   approach, 10 cm wide, without the container and its margin, must be at least 95% on clear
-   table.
-1. Only clear table counts: a corridor past the table's edge (a wall, a fridge) or over a part the
-   scene camera does not see is blocked, never assumed free.
+   the corridor the gripper sweeps low over the table, from the brim's edge 25 cm back along the
+   approach (the hand and the wrist behind the pinch point at the pre-grasp), 12 cm wide, without
+   the container and its margin, must be free all along: a single blocked or off point refuses
+   that angle. A
+   point is free when it is on clear table; or unseen within 16 cm of the container's centre
+   (the scene camera's blind spot round the container, which the gripper reaches into anyway);
+   or not clear within 14.4 cm of its centre (the container's own footprint, with odom3d's margin
+   and depth noise); or off the table on the arm's side: outside the table's box (odom3d's turned
+   box, in `table_clear`), past its near edge (the side the arm's base is past; off a corner of
+   the table, the side it is farther past) and within that side's length (where the arm comes
+   from, over the edge nearest the chair). The table's other sides, its end beside a cabinet
+   say, never count. The edge is measured along the
+   box's own axis. Unseen table inside the box, behind something standing at the edge, is not over
+   it; only the 2 cm just inside a facing side is, where the cells straddle the edge, except
+   within 12 cm of that side's ends.
+   With rammp-org/rammp-perception#36 (not merged yet; the odom3d pin needs bumping after it),
+   odom3d also leaves the robot's own links out of `table_clear`, so the arm parked over the table
+   is not counted. Without it, the arm marks the table under it not clear.
+1. Anything else is blocked, never assumed free: what stands on the table, the table's far part
+   the camera does not see, and past the table's breadth on either side (a wall, a fridge or a
+   microwave beside the counter).
 1. The free angles, in that order, are the route check's candidates; it takes the first that
    passes reach and the joint-6 margin, as above.
 
 No `table_clear` (odom3d down), no clear table, or no free angle refuses the grab at home, before
 the view; the log gives each angle's share of clear corridor (`free space: +90° 41%, +75° 97%, ...`).
-The result's `free_space` lists every angle's `free_fraction` and `free`.
+The result's `free_space` lists every angle's `free_fraction`, `free`, and the shares of its
+corridor that are `clear`, `blind`, `near`, `blocked` and `off`.
 
 ## Grasp point
 
