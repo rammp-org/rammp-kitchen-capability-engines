@@ -143,6 +143,7 @@ def exit_impedance(arm, log):
         "impedance off: position setpoint = the current joints"
         + ("" if res.error_code == SUCCESSFUL else f" ({res.error_string})")
     )
+    return res
 
 
 def lower(arm, model, descent, cfg, rec, log):

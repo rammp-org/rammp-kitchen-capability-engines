@@ -66,6 +66,9 @@ ARM_MOVED = 1794074180.0  # 2026-11-07T17:56:20Z
 # deg: after the carry, the planned line down is used if the arm is within this of its first joints
 # (lower() starts the line from the measured joints, so this much is a smooth start, not a jump)
 REPLAN_DEG = 1.0
+# Check the back-out from slightly below nominal contact as well, so a small
+# contact or tracking error does not leave the elbow against its joint limit.
+CUROBO_BACK_OUT_BELOW_M = 0.01
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
@@ -129,7 +132,10 @@ PARAMS = {
     # trajectory run; then straight down (flatbot 2026-11-12: a joint-space carry from a home-based start
     # flipped the arm and tipped the container 70-90 deg); "joints" = through OUR planned joints
     # (go_to_joint_configs, blended, cuRobo's path unchecked); "pose" = hand poses, cuRobo picks the joints
-    # -- on 2026-11-10 it chose another posture at the spot (J1 +101, J3 -147 deg from the start)
+    # -- on 2026-11-10 it chose another posture at the spot (J1 +101, J3 -147 deg from the start); "curobo" = cuRobo
+    # plans the carry (HOLD_LEVEL), one plan per hand_angles_deg, straight to the container's bottom lower_from over
+    # the table, so the posture is chosen where it goes down; then level's line down, lowering and back-out
+    # (gen_1_5 2026-12-05: level took ~30 s to plan; straight out from the base can't reach the table ~0.76 m out)
     "carry_targets": "level",
     # the retreat's peak speed (m/s; was 0.03)
     # the level place's scripted back-out, right after the gripper opens: this far straight back along the hand's
@@ -480,6 +486,8 @@ class Capability(CapabilityEngine):
             run_ui.refuse(ui.REFUSED_OFF_UI)
             raise EngineError("refused", ui.REFUSED_OFF, recoverable=True)
         given = {k: params[k] for k in ("x", "y", "table_z") if k in params}
+        if given and "table" in params:  # the table box for carry_targets curobo, as a picked spot carries it
+            given["table"] = params["table"]
         note = ""
         while True:
             choice = given or self._pick_spot(pctx, run_ui, note)
@@ -579,7 +587,8 @@ class Capability(CapabilityEngine):
                         f"place_here: spot {spot['id']} x={spot['x']:.3f} y={spot['y']:.3f}, table z "
                         f"{table_z:.3f} (incl. +{self.cfg['table_z_bias']:.3f} bias), from the {search.source}"
                     )
-                    return dict(x=spot["x"], y=spot["y"], table_z=table_z)
+                    table = table_view.table_box(search.inliers, table_z)
+                    return dict(x=spot["x"], y=spot["y"], table_z=table_z, table=table)
                 note = ui.table_note(why)
 
     def _find_spots(self, pctx, marked):
@@ -676,7 +685,8 @@ class Capability(CapabilityEngine):
                         f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
                         f"+{self.cfg['table_z_bias']:.3f} bias), from the segmenter's table over {view.frames} frames"
                     )
-                    return dict(x=spot["x"], y=spot["y"], table_z=table_z)
+                    table = table_view.table_box(view.inliers, table_z)
+                    return dict(x=spot["x"], y=spot["y"], table_z=table_z, table=table)
         finally:
             overlay.close()
 
@@ -957,6 +967,10 @@ class Capability(CapabilityEngine):
             )
         if self.cfg["blend"] and self.cfg["carry_targets"] == "level":
             return self._place_level(model, spot, table_z, q_now, execute, ctx, log)
+        if self.cfg["blend"] and self.cfg["carry_targets"] == "curobo":
+            # the table for cuRobo: as the picker saw it, else a square round the spot (a marked spot, a CLI goal)
+            table = params.get("table") or table_view.table_box(None, table_z, around=spot)
+            return self._place_curobo(model, spot, table_z, table, q_now, execute, ctx, log)
         moves, descent, info = plan.plan_place(
             model,
             q_now,
@@ -1013,7 +1027,9 @@ class Capability(CapabilityEngine):
             self._carry_separately(model, moves, ctx, log)
         return self._lower_and_let_go(model, spot, table_z, q_now, descent, info, ctx, log)
 
-    def _lower_and_let_go(self, model, spot, table_z, q_now, descent, info, ctx, log, up_tool=None):
+    def _lower_and_let_go(
+        self, model, spot, table_z, q_now, descent, info, ctx, log, up_tool=None, *, check_back_out_before_open=False
+    ):
         """After the carrying motion (and the approach): the container's level checked above the spot,
         the line down (again from where the arm IS when it ended elsewhere), then lower.py's impedance
         lowering, letting go and backing out (or the blended return)."""
@@ -1054,14 +1070,29 @@ class Capability(CapabilityEngine):
         try:
             ctx.progress("lower", 0.0)
             hold_q = lower.lower(self.arm, model, descent, cfg, rec, log)
+            back = None
+            if check_back_out_before_open:
+                # The support force disappears when the jaws open. In impedance this can shift the
+                # hand into a posture with no way back. Hold the measured contact pose in position
+                # control and check the actual back-out before opening.
+                result = lower.exit_impedance(self.arm, log)
+                if result.error_code != SUCCESSFUL:
+                    raise plan.Refused(f"STOPPED at contact, nothing let go: {result.error_string}")
+                q = np.asarray(self.arm.raw_joints(), dtype=float)
+                try:
+                    back, _ = self._plan_back_out(model, q, table_z)
+                except plan.Refused as e:
+                    raise plan.Refused(f"STOPPED at contact, nothing let go: {e}") from e
             ctx.progress("open", 0.0)
             lower.let_go(self.arm, rec, log)
             drop = self.cfg["release_drop"]
             if up_tool is not None:  # the level place: no sink, no pause, the scripted back-out
                 ctx.progress("retreat", 0.0)
-                lower.exit_impedance(self.arm, log)
+                if back is None:
+                    lower.exit_impedance(self.arm, log)
                 q = np.asarray(self.arm.raw_joints(), dtype=float)
-                back, _ = self._plan_back_out(model, q, table_z)
+                if back is None or np.max(np.abs(plan.wrap_deg(q - back[1][0]))) > REPLAN_DEG:
+                    back, _ = self._plan_back_out(model, q, table_z)
                 log(
                     f"-> back-out: {self.cfg['back_out_back_m'] * 100:.0f} cm back, then "
                     f"{self.cfg['back_out_up_m'] * 100:.0f} cm up (position control, {back[0][-1]:.1f} s)"
@@ -1411,6 +1442,149 @@ class Capability(CapabilityEngine):
                 )
         info = {"floor_z": floor_z}
         return self._lower_and_let_go(model, spot, table_tool, q_now, descent, info, ctx, log, up_tool=up)
+
+    def _place_curobo(self, model, spot, table_z, table, q_now, execute, ctx, log):
+        """carry_targets curobo: cuRobo plans the carry, one plan_to_pose (HOLD_LEVEL) per hand direction, straight to
+        where the container's bottom is lower_from over the table with the container over the spot. The arm's posture
+        is chosen there, where the container goes down, not 30 cm above it. The table (`table`, a box: the picker's,
+        or a square round the spot) is in cuRobo's world for those plans only. The line down, the back-out and the
+        contact zone are then planned as the level place plans them; the first hand direction whose whole place plans
+        runs: exactly cuRobo's checked trajectory, then the level place's lowering, letting go and back-out."""
+        chair = self._chair(model)
+        q0 = np.asarray(self.arm.raw_joints(), dtype=float)  # as the driver reports them: the plan starts here
+        up = level_path.up_in_tool(model.fk(q0)[:3, :3])
+        speed = self.cfg["go_to_speed_scale"]
+        t_plan, tried = time.monotonic(), []
+        log(
+            f"the table in cuRobo's world: {np.round(table['dims'], 2).tolist()} m box, top at z={table_z:.3f}, "
+            f"centre {np.round(table['position'][:2], 3).tolist()}, yaw {table['rpy_deg'][2]:.0f} deg"
+        )
+        table_active = False
+        try:
+            for name, heading in self._hand_headings(spot):
+                ctx.checkpoint()
+                if not table_active:
+                    table_active = True  # even a timed-out update may still land
+                    ok, why = self.arm.set_obstacles([table])
+                    if not ok:
+                        raise plan.Refused(f"cuRobo refused the table box: {why} -- nothing moved")
+                try:
+                    carry = self._plan_curobo_carry(model, q0, up, spot, table_z, heading)
+                    p = self._plan_curobo_at(model, chair, up, spot, table_z, carry)
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+                    continue
+
+                # The straight line down ends past contact. Its cuRobo check
+                # needs the chair world, with the temporary table box removed.
+                ok, why = self.arm.set_obstacles([], even_if_cancelled=True)
+                if not ok:
+                    raise plan.Refused(f"cuRobo could not clear the table box: {why} -- nothing moved")
+                table_active = False
+                ctx.checkpoint()
+                try:
+                    self._check_contact_zone(model, p.descent, p.table_tool, log, q_retreat=p.q_retreat)
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+                    continue
+                break
+            else:
+                raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
+        finally:
+            if table_active:
+                self.arm.set_obstacles([], even_if_cancelled=True)
+        zs = p.descent[0]
+        log(
+            f"hand {name}: plans in {time.monotonic() - t_plan:.1f} s"
+            + (f" (after {len(tried)} other angle(s) refused)" if tried else "")
+            + f"; carry: cuRobo, {p.carry.t[-1] / speed:.1f} s at speed x{speed}, the container's bottom >= "
+            f"{p.bottom * 100:.0f} cm over the table; lower: from z={zs[0]:.3f} down to at most {zs[-1]:.3f} in "
+            f"impedance until it feels the table; tilt {p.s_line['tilt_deg']:.1f} deg, >= "
+            f"{p.s_line['clear_m'] * 100:.1f} cm from the boxes. The table is NOT in cuRobo's world: keep the way clear"
+        )
+        steps = [
+            dict(name="carry", tool=np.round(model.fk(p.carry.q[-1])[:3, 3], 3).tolist()),
+            dict(name="lower", from_z=round(float(zs[0]), 3), to_z=round(float(zs[-1]), 3)),
+        ]
+        if not execute:
+            log("DRY RUN -- all checks passed, nothing commanded")
+            return {"executed": False, "plan": steps, "hand": name}
+
+        self._ready()
+        off = float(np.degrees(np.max(np.abs(plan.wrap(np.asarray(self.arm.raw_joints()) - q0)))))
+        if off > 0.5:
+            raise plan.Refused(
+                f"the arm moved {off:.1f} deg while the place was planned -- nothing moved; run it again"
+            )
+        self._save("start.json", dict(q=[float(v) for v in q_now], time=time.time()))
+        ctx.progress("carry", 0.0)
+        log(f"-> carry: cuRobo's plan as planned (execute_joint_trajectory, speed x{speed})")
+        res = self.arm.execute_joint_trajectory(
+            rammp_arm.JOINTS,
+            list(zip(p.carry.t, p.carry.q, p.carry.qd, strict=True)),
+            path_tolerance=rammp_arm.PATH_TOL_RAD,
+            speed_scale=speed,
+        )
+        if res.error_code != SUCCESSFUL:
+            top = model.fk(p.carry.q[-1])[:3, 3]
+            raise plan.Refused(
+                "STOPPED in the carry, nothing let go: "
+                + plan.explain_failure(f"carry ended {res.error_code} {res.error_string}", ["carry"], {"carry": top})
+            )
+        info = {"floor_z": p.floor_z}
+        return self._lower_and_let_go(
+            model, spot, p.table_tool, q_now, p.descent, info, ctx, log, up_tool=up, check_back_out_before_open=True
+        )
+
+    def _plan_curobo_carry(self, model, q0, up, spot, table_z, heading):
+        """cuRobo's carry with the hand pointing `heading` over the spot (the table in its world), and what cuRobo
+        doesn't model checked along it: the container's tilt and its bottom over the table. (Plan, lowest bottom);
+        Refused."""
+        lower_from = self.cfg["lower_from"]
+        pos, R = level_path.pre_place(model, q0, spot, table_z, heading, lower_from)
+        carry = self.arm.plan_to_pose(pos, Rotation.from_matrix(R).as_quat(), q0, hold=HOLD_LEVEL)
+        if not carry.success or len(carry.q) == 0:
+            raise plan.Refused(f"cuRobo: {carry.message or 'a plan with no samples'}")
+        # The start may hold it lower than lower_from (taken as it is); the carry must not take it lower
+        least = min(lower_from, level_path.bottom_z(model, q0) - table_z) - 0.01
+        bottom, _ = level_path.check_planned_carry(model, carry.q, up, table_z, least)
+        return carry, bottom
+
+    def _plan_curobo_at(self, model, chair, up, spot, table_z, planned):
+        """Check the descent and back-out locally before cuRobo checks the contact zone."""
+        carry, bottom = planned
+        chair.set_container(up)  # the line down is checked with it; _plan_back_out (an empty hand) clears it
+        q_top = np.asarray(carry.q[-1], dtype=float)
+        # the lip is at the fingertips, below the tool frame by the hand's pitch (as _plan_level_at)
+        table_tool = table_z + level_path.tip_drop(model, q_top)
+        floor_z = table_tool + max(plan.BOWL_DEPTH - plan.PRESS_BELOW, plan.MIN_TOOL_HEIGHT)
+        descent = level_path.descent_line(model, chair, q_top, floor_z)
+        if not plan.reaches(descent, table_tool):
+            raise plan.Refused(plan.reach_refusal(descent, table_tool, spot) + " -- nothing moved")
+        slow = (None, descent[1], np.zeros_like(descent[1]))  # the lowering is slow (lower_speed): no speed check
+        s_line = level_path.check_samples(
+            model, chair, slow, up, table_z, "line down", self.cfg["go_to_speed_scale"], min_bottom=None, vertical=True
+        )
+        q_meet = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH)
+        q_meet = np.asarray(descent[1][-1] if q_meet is None else q_meet, dtype=float)
+        back, _ = self._plan_back_out(model, q_meet, table_z)
+        q_below = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH - CUROBO_BACK_OUT_BELOW_M)
+        if q_below is not None:
+            try:
+                self._plan_back_out(model, q_below, table_z)
+            except plan.Refused as e:
+                raise plan.Refused(f"back-out 1 cm below expected contact: {e}") from e
+        return SimpleNamespace(
+            carry=carry,
+            bottom=bottom,
+            table_tool=table_tool,
+            floor_z=floor_z,
+            descent=descent,
+            s_line=s_line,
+            q_retreat=back[1][-1],
+        )
 
     def _hand_headings(self, spot):
         """[(name, unit horizontal heading)]: hand_angles_deg in order (deg about vertical in arm_mount, 0 =
