@@ -27,7 +27,7 @@ from capability_engine import sim
 from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL
 from capability_engine.driver_state import EStopped
 from capability_engine.driver_state import Refused as ArmRefused
-from rammp_arm import CONTINUOUS, JOINTS, TOOL_Z, _unwrap_from
+from rammp_arm import CONTINUOUS, JOINTS, _unwrap_from
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
@@ -138,7 +138,7 @@ class Model:
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat(quat).as_matrix()
         T[:3, 3] = pos
-        offset = {"tool": 0.0, "flange": -TOOL_Z, "tip": self.flange_to_tip - TOOL_Z}[link]
+        offset = {"tool": 0.0, "flange": -rammp_arm.TOOL_Z, "tip": self.flange_to_tip - rammp_arm.TOOL_Z}[link]
         T[:3, 3] += offset * T[:3, 2]
         return T
 
