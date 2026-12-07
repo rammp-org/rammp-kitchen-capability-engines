@@ -1531,3 +1531,65 @@ def test_a_probe_told_to_quit_keeps_its_grid_and_one_that_does_not_end_is_ended_
         assert kept.read_text() == "the grid" and 0.4 <= took < line_up.PROBE_QUIT_S
     else:
         assert not kept.exists() and line_up.PROBE_QUIT_S <= took < line_up.PROBE_QUIT_S + line_up.STOP_WAIT_S
+
+
+# -- the arm's speed turned down on its driver (the brief of 2026-12-07, item 19) ---------------------------------
+class Slowed(MockApproach):
+    """The mock's box, from a source whose run says the arm driver's speed scale (`driver_scale`)."""
+
+    def __init__(self, scale, **kw):
+        super().__init__(**kw)
+        self.driver_scale = scale
+
+
+def _slowed(scale, say_speed=True):
+    clock = Clock()
+    ctx = Ctx(clock, [(5.0, OPEN_PRESS)])
+    said = []
+    lining = LineUp(
+        ctx,
+        lambda: True,
+        Slowed(scale, pace_s=0.0),
+        40.0,
+        on_say=said.append,
+        clock=clock,
+        sleep=clock.sleep,
+        say_speed=say_speed,
+    )
+    return lining.run(), ctx, said
+
+
+def test_the_line_ups_panel_says_the_arms_speed_is_turned_down_and_still_asks_and_goes():
+    """The driver's global_speed_scale at 0.5 (the arm control panel's slider, 50 % by default): every panel of the
+    line-up says, under its own words, that the arm will move slowly; nothing else of it changes (the question, its
+    buttons, the go). At 1.0 (or not heard) the panels are exactly as before, and so with the switch off."""
+    from box_opening import ui_text
+
+    note = "The arm's speed is turned down to 50 %. It will move slowly."
+    assert ui_text.slow_arm(0.5) == note
+    assert ui_text.slow_arm(1.0) == ui_text.slow_arm(None) == ui_text.slow_arm("half") == ""
+    outcome, ctx, said = _slowed(0.5)
+    assert outcome == GO
+    assert ctx.messages() == [m + " " + note for m in ("Hold still, checking", guide.ASK, "Opening the container")]
+    asked = [p for _t, p in ctx.panels if p["message"].startswith(guide.ASK)]
+    assert [b["button_id"] for b in asked[0]["buttons"]] == ["open", "cancel"]
+    assert [s.message for s in said] == ["Hold still, checking", guide.ASK, "Opening the container"]  # (the words)
+    plain = ["Hold still, checking", guide.ASK, "Opening the container"]
+    for scale, on in ((1.0, True), (None, True), (0.5, False)):
+        outcome, ctx, _said = _slowed(scale, say_speed=on)
+        assert outcome == GO and ctx.messages() == plain
+
+
+def test_the_runs_word_on_the_drivers_speed_is_the_sources_and_no_other_word_is_taken():
+    source, watch, _probe = _source()
+    assert source.driver_scale is None
+    watch.says(1.0, {"speed": 0.5})
+    source.look(1.1)
+    assert source.driver_scale == 0.5
+    for bad in (0.0, 1.5, "half", None):
+        watch.says(2.0, {"speed": bad})
+        source.look(2.1)
+        assert source.driver_scale == 0.5
+    watch.says(3.0, {"speed": 1.0})
+    source.look(3.1)
+    assert source.driver_scale == 1.0

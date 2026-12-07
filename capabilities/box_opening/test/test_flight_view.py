@@ -1414,3 +1414,18 @@ def test_the_knob_read_from_over_the_lid_is_the_check_and_the_grip_comes_down_fr
         "note no look from over the lid: the lens 0 mm back: the line up there (a joint limit 68 mm down the line)",
         "4 CHECK ok knob is up: the box is open 7.0 s",
     ]
+
+
+def test_the_arms_speed_turned_down_on_its_driver_is_said_to_the_person_watching():
+    """Item 19 of 2026-12-07: the run's WARNING that the arm driver plays every motion below its full speed (its
+    global_speed_scale, the arm control panel's slider) is a note on the console: the arm will move slowly."""
+    warn = (
+        P
+        + "WARNING: the arm driver plays every motion at 0.50 of its speed at the run's start (its global_speed_scale: "
+        "the arm control panel's Speed scale, or a parameter set); with this run's own speed scale 1.00 the arm "
+        "flies at 0.50x. Not refused: set it back to 1.0 on the panel for a run at full speed"
+    )
+    out = _view([(0, warn)], 0)
+    note = "the arm's speed is turned down to 50 % on its driver's panel: it will move slowly"
+    assert out[1] == "%13s%-5s %s" % ("", "note", note)  # (under the find's start)
+    assert not [line for line in _view([], 0) if "speed" in line]  # (no such line: nothing said)

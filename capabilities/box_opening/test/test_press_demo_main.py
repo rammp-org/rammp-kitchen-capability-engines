@@ -707,14 +707,167 @@ def test_a_driver_that_plays_below_full_speed_is_said_as_a_warning_and_kept_in_t
             self.notes.append((kind, fields))
 
     runner = Notes()
+    # (a run by hand: no budget handed. Since 2026-12-07 (item 19) each row says what became of the run's budget)
+    handed = {"budget": "as handed", "why": "no budget handed: nothing times this run"}
     assert press_demo.driver_speed(Client(0.5), runner) == 0.5
     out = capsys.readouterr().out
     assert "WARNING: the arm driver plays every motion at 0.50 of its speed" in out and "flies at 0.25x" in out
-    assert runner.notes == [("driver_speed", {"scale": 0.5, "when": "at the run's start"})]
+    assert runner.notes == [("driver_speed", dict(handed, scale=0.5, when="at the run's start"))]
     assert press_demo.driver_speed(Client(0.5), runner, said=0.5, when="at the go") == 0.5  # said already: not again
     assert press_demo.driver_speed(Client(1.0), runner) == 1.0 and "WARNING" not in capsys.readouterr().out
-    assert runner.notes[1:] == [("driver_speed", {"scale": 1.0, "when": "at the run's start"})]
-    assert press_demo.driver_speed(Client(None), runner) is None and len(runner.notes) == 2  # unheard: nothing
+    full = {"budget": "as handed", "why": "full speed"}
+    assert runner.notes[1:] == [("driver_speed", dict(full, scale=1.0, when="at the run's start"))]
+    # unheard: nothing said, and at the run's start a row that says so (its budget as handed); later, nothing
+    assert press_demo.driver_speed(Client(None), runner, wait_s=1.2) is None
+    assert runner.notes[2:] == [
+        (
+            "driver_speed",
+            {
+                "scale": None,
+                "when": "at the run's start",
+                "budget": "as handed",
+                "why": "the driver's speed scale was not heard in 1.2 s",
+            },
+        )
+    ]
+    assert (
+        press_demo.driver_speed(Client(None), runner, said=0.5, when="before home") is None and len(runner.notes) == 3
+    )
+
+
+def _speed_client(scale):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale)
+
+
+class _Notes:
+    time_scale = 1.0
+
+    def __init__(self):
+        self.notes = []
+
+    def note(self, kind, **fields):
+        self.notes.append((kind, fields))
+
+
+def test_the_runs_own_budget_follows_the_drivers_speed_as_the_engine_counts_it(monkeypatch, capsys):
+    """Item 19 of 2026-12-07: a run the orchestrator does not bind whole is handed its budget with how it follows the
+    driver's speed (node.budget_env's "driver"); as the run hears the driver at 0.5 its own budget (the one
+    reach_lid_off.RunClock reads) is the engine's for 0.5: RUN_BUDGET_S at full speed over the run's speed times the
+    driver's, the smallest scale heard counting and the budget never shrinking. A timed run, or an engine that does
+    not count it: the budget as handed, and the row says why."""
+    import os
+
+    from box_opening import node
+    from box_opening.tasks import press_demo
+    from box_opening.tasks import reach_lid_off as rlo
+
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 1.0), False, speed_scale=1.0)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    runner = _Notes()
+    assert press_demo.driver_speed(_speed_client(0.5), runner) == 0.5
+    told = json.loads(os.environ[rlo.RUN_BUDGET_ENV])
+    assert told["s"] == node.run_budget_s(False, 0.0, 1.0, 0.5) == 2 * node.RUN_BUDGET_S and told["go"] is True
+    assert rlo.RunClock().s == 2 * node.RUN_BUDGET_S  # the run's own clock reads it
+    assert runner.notes[-1][1] == {"scale": 0.5, "when": "at the run's start", "budget": "scaled", "budget_s": 180.0}
+    assert "the run's budget follows the arm driver's speed: 180 s" in capsys.readouterr().out
+    # the same scale again (said at the go, after a line-up's stand-in was put back): nothing more
+    assert press_demo.driver_speed(_speed_client(0.5), runner, said=0.5, when="at the go") == 0.5
+    assert len(runner.notes) == 1
+    # back up to 0.8 mid-run: said, the budget kept (the smaller scale counts)
+    press_demo.driver_speed(_speed_client(0.8), runner, said=0.5, when="before home")
+    assert runner.notes[-1][1]["budget"] == "as handed" and json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == 180.0
+    # down to 0.2 mid-run: the slowest counted (SLOWEST_BUDGET_SCALE), as the engine's
+    press_demo.driver_speed(_speed_client(0.2), runner, said=0.8, when="before lid:carry")
+    assert runner.notes[-1][1]["budget_s"] == node.run_budget_s(False, 0.0, 1.0, 0.2) == 360.0
+    # with the run's own speed scale 0.5 too: the product, as the engine's
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 0.5), False, speed_scale=0.5)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.8) == {"budget": "scaled", "budget_s": node.run_budget_s(False, 0, 0.5, 0.8)}
+    # a timed run (the orchestrator's 120 s): as handed, and why
+    env = node.budget_env({}, node.run_budget_s(True, 0.0, 1.0), True, speed_scale=1.0)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert "driver" not in json.loads(env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.5) == {
+        "budget": "as handed",
+        "why": "the orchestrator's 120 s bind this run: its time cannot grow",
+    }
+    assert json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == node.RUN_BUDGET_S
+    # the switch off: the engine hands no "driver", and the run's budget is as handed
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 1.0, 0.5), False, speed_scale=1.0)
+    told = json.loads(env[rlo.RUN_BUDGET_ENV])
+    assert "driver" not in told and told["s"] == node.RUN_BUDGET_S
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.5)["budget"] == "as handed"
+    assert json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == node.RUN_BUDGET_S
+    # what cannot be read: as handed, and why
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, json.dumps({"s": 90.0, "from": 0.0, "go": True, "driver": {"full_s": 9}}))
+    said = press_demo.budget_follows(0.5)
+    assert said["budget"] == "as handed" and said["why"].startswith("the budget handed cannot be read")
+
+
+def test_the_drivers_speed_is_read_again_before_each_motion_and_said_where_it_changed(monkeypatch):
+    """A teammate may lower the driver's slider while the arm flies: the run reads the client's newest word before
+    each motion it flies (no wait) and says it where it changed, so that the engine's budget (its rows) and the
+    run's own follow the smallest. A plan that does not fly reads nothing; box opening never sets the scale."""
+    from types import SimpleNamespace
+
+    from box_opening.runtime.runner import Runner
+    from box_opening.tasks import press_demo
+
+    monkeypatch.delenv("BOX_OPENING_RUN_BUDGET", raising=False)
+    scale = [1.0]
+    client = SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale[0])
+    flown = []
+    monkeypatch.setattr(Runner, "run", lambda self, legs, execute, *a, **k: flown.append([leg.name for leg in legs]))
+    runner = press_demo.GoRunner.__new__(press_demo.GoRunner)
+    notes = []
+    runner.note = lambda kind, **fields: notes.append(fields)
+    runner.time_scale = 1.0
+    runner.speed_client, runner.speed_said = client, 1.0
+    runner.run([SimpleNamespace(name="reach:look")], True)
+    assert notes == []  # unchanged since the start
+    scale[0] = 0.5
+    runner.run([SimpleNamespace(name="lid:carry")], False)
+    assert notes == []  # (not flown: not read)
+    runner.run([SimpleNamespace(name="lid:carry")], True)
+    assert [(n["scale"], n["when"]) for n in notes] == [(0.5, "before lid:carry")] and runner.speed_said == 0.5
+    runner.run([SimpleNamespace(name="home")], True)
+    assert len(notes) == 1 and flown == [["reach:look"], ["lid:carry"], ["lid:carry"], ["home"]]
+    # nothing of box opening sets a parameter of another node (the driver's global_speed_scale is a teammate's)
+    from pathlib import Path
+
+    for f in Path(press_demo.__file__).resolve().parents[1].rglob("*.py"):
+        assert "SetParameters" not in f.read_text(), f
+
+
+def test_the_line_up_watch_tells_the_engine_the_drivers_speed_where_it_changed():
+    """The line-up's panel says the arm will move slowly (line_up.BoxSource, ui_text.slow_arm): the run's watch says
+    the driver's scale to the engine ({"speed"}) as it begins and on each look where it changed; a client that
+    cannot say it says nothing."""
+    import io
+    import threading
+    from types import SimpleNamespace
+
+    from box_opening.tasks import press_demo
+
+    scale = [0.5]
+    watch = press_demo.LineUpWatch.__new__(press_demo.LineUpWatch)
+    watch.ctx = SimpleNamespace(client=SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale[0]))
+    watch.out, watch._lock, watch.refused, watch.speed_said = io.StringIO(), threading.Lock(), {}, None
+    watch.speed()
+    watch.speed()  # unchanged: not again
+    scale[0] = 1.0
+    watch.speed()
+    scale[0] = None
+    watch.speed()  # not heard: nothing
+    lines = watch.out.getvalue().splitlines()
+    assert [json.loads(ln[len(press_demo.LINE_UP_MARK) :]) for ln in lines] == [{"speed": 0.5}, {"speed": 1.0}]
+    watch.ctx = SimpleNamespace(client=SimpleNamespace())  # an older client: nothing, never a raise
+    watch.speed()
+    assert watch.out.getvalue().splitlines() == lines
 
 
 def _answers(codes):

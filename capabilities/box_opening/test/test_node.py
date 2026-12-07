@@ -242,6 +242,13 @@ if os.environ.get("WAIT"):
     except KeyboardInterrupt:
         sys.stdout.write("[press_demo] stopped by Ctrl+C\\n")
         sys.exit(130)
+# what it writes after the wait (ROWS_AFTER, SAY_AFTER): the way home after a set-down, say
+with open(runs / "run-20261030-140000.jsonl", "a") as f:
+    for row in json.loads(os.environ.get("ROWS_AFTER", "[]")):
+        f.write(json.dumps(row) + "\\n")
+for line in json.loads(os.environ.get("SAY_AFTER", "[]")):
+    sys.stdout.write(line + "\\n")
+sys.stdout.flush()
 code = int(os.environ["EXIT"])
 if code < 0:  # killed by that signal, as the node's kill ends a run that does not stop
     os.kill(os.getpid(), -code)
@@ -5004,3 +5011,192 @@ def test_a_run_not_bound_by_the_orchestrator_has_its_budget_scaled_by_its_speed(
     assert bn.run_budget_s(False, 20.0, 1.0) == bn.RUN_BUDGET_S
     assert bn.run_budget_s(False, 0.0, 0.5) == 2 * bn.RUN_BUDGET_S
     assert bn.run_budget_s(False, 0.0, 0.1) == bn.RUN_BUDGET_S / bn.SLOWEST_BUDGET_SCALE
+
+
+# -- the arm driver's speed turned down (the brief of 2026-12-07, item 19) ----------------------------------------
+DRIVER_HALF = {"leg": "driver_speed", "kind": "note", "scale": 0.5, "when": "at the run's start"}
+
+
+def test_the_budget_of_a_run_not_bound_by_the_orchestrator_follows_the_drivers_speed_too(monkeypatch):
+    """The driver's global_speed_scale multiplies the run's own: at 0.5 (the slider's default) the run flies at half
+    its plan and needs twice its time. A timed goal is as before; the slowest counted is SLOWEST_BUDGET_SCALE in
+    all; not heard (None) is today's; the switch off is today's."""
+    assert node.run_budget_s(False, 0.0, 1.0, 0.5) == 2 * node.RUN_BUDGET_S
+    assert node.run_budget_s(False, 0.0, 0.5, 0.5) == node.RUN_BUDGET_S / node.SLOWEST_BUDGET_SCALE
+    assert node.run_budget_s(False, 0.0, 1.0, 0.1) == node.RUN_BUDGET_S / node.SLOWEST_BUDGET_SCALE
+    assert node.run_budget_s(True, 20.0, 1.0, 0.5) == node.RUN_BUDGET_S - 20.0
+    assert node.run_budget_s(False, 0.0, 0.5, None) == node.run_budget_s(False, 0.0, 0.5) == 2 * node.RUN_BUDGET_S
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    assert node.run_budget_s(False, 0.0, 1.0, 0.5) == node.RUN_BUDGET_S
+
+
+def test_the_runs_driver_speed_rows_are_counted_whenever_written_the_smallest_counting():
+    track = node.Tracker("open_box")
+    track.from_go(time.time() + 100.0)  # (rows of before a line-up's yes count too)
+    assert track.driver_scale is None
+    assert track.add(dict(DRIVER_HALF, t=time.time())) is None and track.driver_scale == 0.5
+    track.add({"leg": "driver_speed", "kind": "note", "scale": 0.8})
+    track.add({"leg": "driver_speed", "kind": "note", "scale": None, "budget": "as handed"})
+    track.add({"leg": "driver_speed", "kind": "note", "scale": True})
+    assert track.driver_scale == 0.5
+    track.add({"leg": "driver_speed", "kind": "note", "scale": 0.3})
+    assert track.driver_scale == 0.3
+
+
+def _slow_run(engine, monkeypatch, rows):
+    """A run that takes 3 s, of a budget of 2 s at full speed (RUN_BUDGET_S), whose `rows` may say the driver plays
+    it at half speed."""
+    monkeypatch.setattr(node, "RUN_BUDGET_S", 2.0)
+    given(monkeypatch, list(rows) + FULL_RUN, wait=True)
+    monkeypatch.setenv("WAIT_S", "3.0")
+    t0 = time.monotonic()
+    try:
+        return engine.execute("open_box", {}, FakeCtx())
+    finally:
+        assert time.monotonic() - t0 < 6.0
+
+
+def test_a_run_the_driver_slows_is_given_the_time_it_needs_and_is_not_cut(engine, monkeypatch):
+    """2026-12-04 the driver stood at 0.5 and a run ran out of its 90 s on its way home. The run's row says the
+    driver's scale and the engine's budget grows by it (4 s here): the 3 s run ends its own way."""
+    out = _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert out["lid_off"] and out["duration_s"] >= 3.0
+
+
+def test_a_slowed_run_is_cut_at_its_budget_as_before_where_not_heard_timed_or_switched_off(engine, monkeypatch):
+    # not heard: the budget as it was
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [])
+    assert e.value.error_code == "timeout" and "longer than 2 s" in str(e.value)
+    # the orchestrator's 120 s bind it (a timed goal): its budget cannot grow
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert e.value.error_code == "timeout"
+    # the switch off: as at 8d470b2
+    monkeypatch.setattr(engine, "_ui_live", lambda: False)
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert e.value.error_code == "timeout" and "longer than 2 s" in str(e.value)
+
+
+# -- "Done" when the lid is down (the brief of 2026-12-07, item 22) -----------------------------------------------
+SET_DOWN_SAID = [
+    "[press_demo] SET-DOWN CONTACT: the lid met the table +4 mm from where the plan put it; the touch stopped there, "
+    "12 mm short of its planned end, and lets go",
+    "[press_demo] RELEASE as the retreat starts (place:retreat), then HOME, slow, in MEDIUM impedance: home",
+]
+HOME_SAID = (
+    "[press_demo] DONE — box open, lid on the table at [0.60, -0.07], let go where the arm felt it meet the table"
+)
+HOME_FAILED = "[press_demo] STOP: the way home stopped during home (aborted) — the arm holds where it stopped"
+
+
+def _lid_down_then(monkeypatch, rows_after, say_after, code=0, wait_s="1.5"):
+    """A run that sets the lid down and lets it go (its rows to the set-down, its SET-DOWN and RELEASE lines), flies
+    home for `wait_s`, then writes `rows_after` and says `say_after` and exits `code`."""
+    given(monkeypatch, FULL_RUN[:12], SET_DOWN_SAID, code=code, wait=True)
+    monkeypatch.setenv("WAIT_S", wait_s)
+    monkeypatch.setenv("ROWS_AFTER", json.dumps(rows_after))
+    monkeypatch.setenv("SAY_AFTER", json.dumps(say_after))
+
+
+def test_the_tracker_says_the_container_open_once_as_the_lid_is_let_go_and_the_way_home_after_it():
+    track = node.Tracker("open_box")
+    for row in FULL_RUN[:12]:
+        track.add(row)
+    assert track.open_said(False) is None  # (the rows: no release yet; the lines have not said it)
+    assert track.open_said(True, slipped=True) is None  # the lid slipped on the way: not a lid let go on the table
+    said = track.open_said(True)
+    assert said == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME) and track.open_said(True) is None
+    retreat, release, home = FULL_RUN[12:]
+    assert track.add(retreat) == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME)
+    assert track.add(release) == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME)
+    assert track.add(dict(retreat, ok=False)) == ("home", node.OPEN_SAID_PCT, "letting go of the lid: stopped")
+    assert track.add(home) == ("home", 1.0, "going home")
+    # with no lines, the rows say it (place:open, after the retreat); never of another action
+    track = node.Tracker("open_box")
+    for row in FULL_RUN[:14]:
+        track.add(row)
+    assert track.open_said(False) == said
+    assert node.Tracker("close_box").open_said(True) is None
+
+
+def test_the_panel_says_the_container_is_open_as_the_lid_is_let_go_and_the_action_ends_when_the_arm_is_home(
+    engine, monkeypatch
+):
+    """Item 22: the run said the lid met the table and let it go; the panel says the container is open and that the
+    arm is going back to rest, near its end, Stop still on it, for the way home; the action ends when the run does,
+    with its Done."""
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID])
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    seen = _panels_as_sent(ctx)
+    t0 = time.monotonic()
+    out = engine.execute("open_box", {}, ctx)
+    assert out["lid_off"] and time.monotonic() - t0 >= 1.5  # (the way home flown whole)
+    said = [(p, pct, m) for p, pct, m, _pausable in ctx.said]
+    early = said.index(("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME))
+    assert said[-1] == ("home", 1.0, "going home") and early < len(said) - 1
+    assert "letting go of the lid" not in [m for _p, _pct, m in said[early:]]
+    shown = [(m, b) for _t, m, b in seen]
+    assert (node.wrap(ui_text.OPEN_GOING_HOME), ["cancel"]) in shown  # Stop still there: the arm is moving
+    (notice,) = _notices(ctx)
+    assert notice["message"] == node.wrap(ui_text.DONE) and shown.index((notice["message"], ["done"])) > shown.index(
+        (node.wrap(ui_text.OPEN_GOING_HOME), ["cancel"])
+    )
+
+
+def test_a_way_home_that_fails_after_the_early_words_is_said_as_that_failure(engine, monkeypatch):
+    home = dict(FULL_RUN[14], ok=False, outcome="aborted")
+    _lid_down_then(monkeypatch, FULL_RUN[12:14] + [home], [HOME_FAILED], code=1)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, ctx)
+    assert e.value.error_code == "arm_holds" and not e.value.recoverable
+    messages = [p["message"] for p in ctx.panels]
+    assert node.wrap(ui_text.OPEN_GOING_HOME) in messages
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: failed" and "holding still where" in notice["message"]
+    assert ctx.said[-1][:3] == ("home", 1.0, "going home: stopped")
+
+
+def test_a_cancel_after_the_early_words_is_a_cancel(engine, monkeypatch):
+    import threading
+
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID], wait_s="20")
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+
+    def cancel_once_said():
+        t0 = time.monotonic()
+        # (once the panel with the early words is SENT: the progress says them a tick before the panel goes out)
+        shown = node.wrap(ui_text.OPEN_GOING_HOME)
+        while time.monotonic() - t0 < 10.0 and shown not in [p["message"] for p in list(ctx.panels)]:
+            time.sleep(0.02)
+        ctx.events.append({"type": "button", "button_id": "cancel"})  # Stop on the panel
+
+    threading.Thread(target=cancel_once_said, daemon=True).start()
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        engine.execute("open_box", {}, ctx)
+    assert time.monotonic() - t0 < 10.0
+    messages = [p["message"] for p in ctx.panels]
+    early = messages.index(node.wrap(ui_text.OPEN_GOING_HOME))
+    assert node.wrap(node.PANEL_CANCELLED) in messages[early:]
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: stopped"  # (the end is the cancel's, not the early words)
+
+
+def test_with_the_switch_off_the_panel_goes_home_as_before(engine, monkeypatch):
+    monkeypatch.setattr(node, "SAY_OPEN_AT_LID_DOWN", False)
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID])
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    out = engine.execute("open_box", {}, ctx)
+    assert out["lid_off"]
+    messages = [m for _p, _pct, m, _pausable in ctx.said]
+    assert ui_text.OPEN_GOING_HOME not in messages and "letting go of the lid" in messages
+    assert node.wrap(ui_text.OPEN_GOING_HOME) not in [p["message"] for p in ctx.panels]

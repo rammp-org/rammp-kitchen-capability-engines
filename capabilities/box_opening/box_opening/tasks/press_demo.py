@@ -1666,6 +1666,7 @@ class LineUpWatch:
         self.last_none = 0.0  # when a look's word on having no container was last said
         self.judge = self._judge if getattr(args, "instance_id", None) else None
         self._lock = threading.Lock()  # one line at a time on stdout (a planning run says from two threads)
+        self.speed_said = None  # the arm driver's speed scale as last said to the engine (speed)
 
     def say(self, msg):
         if msg.get("fix", {}).get("by") == "wrist":
@@ -1678,8 +1679,22 @@ class LineUpWatch:
             self.out.write(LINE_UP_MARK + json.dumps(msg) + "\n")
             self.out.flush()
 
+    def speed(self):
+        """The arm driver's speed scale said to the engine ({"speed": scale}) where it is heard and changed since it was
+        last said: the line-up's panel says the arm will move slowly while it is below 1.0 (line_up.BoxSource,
+        ui_text.slow_arm; the brief of 2026-12-07, item 19). The client's newest word, no wait; never raises."""
+        try:
+            scale = self.ctx.client.driver_speed_scale()
+        except Exception:  # noqa: BLE001 - a client without it (a test's, an older build): nothing is said
+            return
+        if isinstance(scale, int | float) and not isinstance(scale, bool) and scale != self.speed_said:
+            self.speed_said = scale
+            self.say({"speed": round(float(scale), 3)})
+
     def scene_look(self):
-        """The scene camera's own look: (its fix or None, why it has none where it says)."""
+        """The scene camera's own look: (its fix or None, why it has none where it says); the driver's speed said
+        first where it changed (speed: every line-up's looks come here, the wrist's watch_front's too)."""
+        self.speed()
         locator = self.locator
         fix = None if locator is None else locator.locate(LINE_UP_LOOK_S)
         return fix, (str(locator.last_why) if locator is not None and fix is None and locator.last_why else None)
@@ -1788,6 +1803,7 @@ class LineUpWatch:
         urdf = cli_common.arm_urdf_file()
         robot = {"robot": {"urdf": str(urdf) if urdf.is_file() else None, "root": ctx.worlds.base_frame}}
         self.say(dict(robot, plans=True) if self.plans else robot)
+        self.speed()  # (the panel's first words say it where it is turned down)
         if self.locator is not None:
             self.locator.on_sighting = self._told
         asked = bool(getattr(args, "wrist_first", False)) and bool(args.execute)
@@ -1974,12 +1990,24 @@ class GoRunner(Runner):
     it returns to let them fly, or raises). None: the Runner it always was."""
 
     before_motion = None
+    # the arm driver's speed scale, read again before each motion it flies (the client's newest word, no wait) and
+    # said where it changed since it was last said (driver_speed, the brief of 2026-12-07, item 19: the engine's
+    # budget and the run's own follow the smallest): `speed_client` the run's client (None: not read), `speed_said`
+    speed_client = None
+    speed_said = None
 
     def run(self, legs, execute, *args, **kwargs):
         wait, self.before_motion = self.before_motion, None
         if wait is not None and execute:
             wait(legs)
+        if execute and self.speed_client is not None:
+            self.speed_check("before %s" % (getattr(legs[0], "name", "a motion") if legs else "a motion"))
         return super().run(legs, execute, *args, **kwargs)
+
+    def speed_check(self, when):
+        heard = driver_speed(self.speed_client, self, said=self.speed_said, when=when)
+        if heard is not None:
+            self.speed_said = heard
 
 
 def plans_before_go(args, locator):
@@ -2215,7 +2243,10 @@ class PlannedLineUp:
         # the go's row (reach_lid_off.RunClock counts a by-hand run's time from the newest): whether its plan flies
         self.runner.note("line_up", stage="go", wrist=False, held=False, **fields)
         if self._client is not None:
-            driver_speed(self._client, self.runner, said=self._said_scale, when="at the go")
+            said = getattr(self.runner, "speed_said", None)
+            heard = driver_speed(self._client, self.runner, said=said or self._said_scale, when="at the go")
+            if heard is not None and hasattr(self.runner, "speed_said"):
+                self.runner.speed_said = heard
         if not flies:
             self.place = None
         shut_fingers(self.watch.ctx, self.runner, self.watch.args.execute)
@@ -2270,23 +2301,74 @@ class PlannedLineUp:
 # driver_speed_scale): every motion of a run plays at it, times the run's own speed_scale. 2026-12-04 21:15:40 UTC it
 # was lowered to 0.50 (the arm control panel's slider, whose page default is 50 %, or a `ros2 param set`: the driver
 # does not log who) and stayed there; the four runs after it flew at 0.25x of their plan without a word of it in their
-# own logs (speed-arm-capabilities.md, 2026-12-04). Said at the run's start, and again at a line-up's go where it
-# changed meanwhile: a WARNING below 1.0, and in the record. Nothing is refused for it (the brief of 2026-12-04, S3)
+# own logs (speed-arm-capabilities.md, 2026-12-04). Said at the run's start, again at a line-up's go, and before any
+# motion where it changed meanwhile (GoRunner.speed_check, the brief of 2026-12-07, item 19): a WARNING below 1.0, and
+# in the record. Nothing is refused for it (the brief of 2026-12-04, S3), and nothing here ever sets it (a teammate
+# may have lowered it on purpose). Where the engine hands a budget that follows it (node.DRIVER_SPEED_FOLLOWED: the
+# "driver" field of the run's budget), the run's own count of its time grows as the engine's does (budget_follows)
 DRIVER_SPEED_WAIT_S = 1.2  # its diagnostics come once a second each: one period and a little, where none was heard yet
+DRIVER_SPEED_START = "at the run's start"
 
 
-def driver_speed(client, runner, said=None, when="at the run's start", wait_s=0.0):
+def budget_follows(scale):
+    """The run's own budget (RUN_BUDGET_ENV, which reach_lid_off.RunClock reads) made to count the arm driver's speed
+    scale `scale` as the engine's count of it does (node.run_budget_s), where the engine says how (its "driver"
+    field: the seconds at full speed, the run's own speed scale, the slowest counted, the driver's scale counted so
+    far) and `scale` is smaller than what it counts: the smallest heard counts, and the budget never shrinks.
+    Returns the record's word on it: {"budget": "scaled", "budget_s": s} or {"budget": "as handed", "why": ...}.
+    A RunClock made before this keeps what it read (the smaller budget: it starts fewer further spots, never more)."""
+    from box_opening.tasks.reach_lid_off import RUN_BUDGET_ENV
+
+    raw = os.environ.get(RUN_BUDGET_ENV)
+    if raw is None:
+        return {"budget": "as handed", "why": "no budget handed: nothing times this run"}
+    try:
+        told = json.loads(raw)
+        how = told.get("driver")
+        if how is None:
+            why = (
+                "the orchestrator's 120 s bind this run: its time cannot grow"
+                if told.get("go") is False
+                else "the engine does not count the driver's speed in it (its switch off, or an older engine)"
+            )
+            return {"budget": "as handed", "why": why}
+        full, speed, floor = float(how["full_s"]), float(how["speed"]), float(how["floor"])
+        counted = float(how.get("scale", 1.0))
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        return {"budget": "as handed", "why": "the budget handed cannot be read (%s)" % e}
+    if not 0.0 < float(scale) < counted:
+        return {"budget": "as handed", "why": "it counts the driver at %.2f already" % counted}
+    s = full / max(speed * float(scale), floor)
+    told["s"] = round(max(s, float(told.get("s", 0.0))), 1)
+    told["driver"] = dict(how, scale=round(float(scale), 4))
+    os.environ[RUN_BUDGET_ENV] = json.dumps(told)
+    return {"budget": "scaled", "budget_s": told["s"]}
+
+
+def driver_speed(client, runner, said=None, when=DRIVER_SPEED_START, wait_s=0.0):
     """The arm driver's applied speed scale (client.driver_speed_scale, waiting up to `wait_s` for its first word),
-    said and noted ('driver_speed') where it is heard and is not `said` (what was said of it already): a WARNING in
-    the run's words where it is below 1.0. Returns it (None: not heard). Never raises: it is a word, not a check."""
+    said and noted ('driver_speed') where it is heard and is not `said` (what was said of it already), or where the
+    run's budget grows by it (budget_follows): a WARNING in the run's words where it is below 1.0. Not heard at the
+    run's start: noted so, the budget as handed. Returns it (None: not heard). Never raises: a word, not a check."""
     try:
         scale = client.driver_speed_scale(timeout_s=wait_s)
     except Exception:  # noqa: BLE001 - a client without it (a test's, an older build): nothing is heard
         return None
-    if scale is None or scale == said:
+    if scale is None:
+        if said is None and when == DRIVER_SPEED_START:
+            runner.note(
+                "driver_speed",
+                scale=None,
+                when=when,
+                budget="as handed",
+                why="the driver's speed scale was not heard in %.1f s" % wait_s,
+            )
+        return None
+    budget = budget_follows(scale) if scale < 1.0 else {"budget": "as handed", "why": "full speed"}
+    if scale == said and budget["budget"] != "scaled":
         return scale
-    runner.note("driver_speed", scale=round(float(scale), 3), when=when)
-    if scale < 1.0:
+    runner.note("driver_speed", scale=round(float(scale), 3), when=when, **budget)
+    if scale < 1.0 and scale != said:
         log.info(
             "[press_demo] WARNING: the arm driver plays every motion at %.2f of its speed %s (its global_speed_scale: "
             "the arm control panel's Speed scale, or a parameter set); with this run's own speed scale %.2f the arm "
@@ -2297,6 +2379,11 @@ def driver_speed(client, runner, said=None, when="at the run's start", wait_s=0.
                 float(getattr(runner, "time_scale", 1.0)),
                 scale * float(getattr(runner, "time_scale", 1.0)),
             )
+        )
+    if budget["budget"] == "scaled":
+        log.info(
+            "[press_demo] the run's budget follows the arm driver's speed: %.0f s, as the engine counts it"
+            % budget["budget_s"]
         )
     return scale
 
@@ -3642,6 +3729,9 @@ def main():
             sys.exit(0 if scene_detect_report(locator) else 2)
         # the arm driver's own speed scale, which every motion of the run plays at (driver_speed): said and kept
         said_scale = driver_speed(client, runner, wait_s=DRIVER_SPEED_WAIT_S) if args.execute else None
+        if args.execute:
+            # ... and read again before each motion, said where it changed (GoRunner.speed_check)
+            runner.speed_client, runner.speed_said = client, said_scale
         # THE FIRST MOTION: the arm to its exact rest pose, when it is not
         # already there (home_first) — every run starts from the same place.
         # A compliant run starts from the spring's hold it finds within

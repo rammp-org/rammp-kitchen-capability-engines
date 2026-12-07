@@ -117,6 +117,10 @@ CAMERAS_APART = re.compile(
 CAMERAS_WARN = re.compile(r"^WARNING: the scene camera's mount looks (\d+) deg off \(it puts the container (\d+) mm")
 CAMERAS_UNPAIRED = re.compile(r"^CAMERAS: the two cameras' places are not measured against each other: ")
 HEIGHTS_WARN = re.compile(r"^WARNING: on this robot the two cameras read heights (\d+) mm apart \(the wrist's (\w+)")
+# the arm driver plays every motion below its full speed (press_demo.driver_speed: its global_speed_scale, the arm
+# control panel's slider): said to the person watching, once each time the run says it (the brief of 2026-12-07,
+# item 19); the run's budget grows by it
+DRIVER_SLOW = re.compile(r"^WARNING: the arm driver plays every motion at ([\d.]+) of its speed")
 TURN = re.compile(r"^TURN: (\d+) deg short")
 PRESS_START = re.compile(r"^(?:PRESS (\d+) of \d+: )?ONE MOTION from the look pose to below the button")
 PRESS_LEAN = re.compile(r"^PRESS \(compliant\), the hand leaning (\d+) deg")
@@ -577,6 +581,11 @@ class FlightView:
             return
         if CAMERAS_UNPAIRED.match(s):
             return  # (nothing was measured: the run's full lines say why)
+        m = DRIVER_SLOW.match(s)
+        if m:
+            pct = round(100.0 * float(m.group(1)))
+            self._note("the arm's speed is turned down to %d %% on its driver's panel: it will move slowly" % pct)
+            return
         m = HEIGHTS_WARN.match(s)
         if m:
             self._note("the two cameras read heights %s mm apart on this robot (the wrist's %s)" % m.groups())

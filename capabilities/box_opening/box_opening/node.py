@@ -241,14 +241,30 @@ LINE_UP_S = RUN_BUDGET_S - RUN_LONGEST_S  # 35 s
 # out 4 s into the way home (locate and spot 9 s, look 10, press 18, grip 19, lift 4, carry and set-down 23). The
 # slowest speed counted is SLOWEST_BUDGET_SCALE's
 SLOWEST_BUDGET_SCALE = 0.25
+# ... and as slowed by the arm DRIVER's own speed scale too (its live global_speed_scale: the arm control panel's
+# slider, 50 % by default, which anyone may lower at any time; client.driver_speed_scale), which multiplies every
+# motion the run flies. 2026-12-04 it stood at 0.5 and the runs flew at 0.25x; one ran out of its 90 s (the brief of
+# 2026-12-07, item 19). The run says the scale as it starts, at a line-up's go and before any motion where it changed
+# (its 'driver_speed' rows: press_demo.driver_speed), and where it is below 1.0: the budget grows by it, the smallest
+# heard in the run counting (Capability._follow, Tracker.driver_scale), and the run's own RunClock with it (the
+# "driver" field budget_env hands it: press_demo.budget_follows); the line-up's panel says it (line_up.LineUp,
+# ui_text.slow_arm). A timed goal is as before (its 120 s cannot grow). Box opening never SETS the driver's scale: a
+# teammate may have lowered it on purpose. Off: the budget follows speed_scale alone and nothing is said on the
+# panel, as at 8d470b2 (the run's WARNING and its rows stay). Not flown
+DRIVER_SPEED_FOLLOWED = True
 
 
-def run_budget_s(timed, lined_up_s, speed_scale):
+def run_budget_s(timed, lined_up_s, speed_scale, driver_scale=None):
     """The run's own time: under the orchestrator's 120 s (`timed`), RUN_BUDGET_S less the line-up's
-    `lined_up_s`; else RUN_BUDGET_S at full speed, scaled up as `speed_scale` slows its motions."""
+    `lined_up_s`; else RUN_BUDGET_S at full speed, scaled up as `speed_scale` slows its motions, and as the arm
+    driver's own `driver_scale` slows them too (DRIVER_SPEED_FOLLOWED; None: not heard, counted as 1.0), down to
+    SLOWEST_BUDGET_SCALE of full speed in all."""
     if timed:
         return RUN_BUDGET_S - float(lined_up_s)
-    return RUN_BUDGET_S / max(min(float(speed_scale), 1.0), SLOWEST_BUDGET_SCALE)
+    slow = min(float(speed_scale), 1.0)
+    if DRIVER_SPEED_FOLLOWED and driver_scale is not None:
+        slow *= min(max(float(driver_scale), 0.0), 1.0)
+    return RUN_BUDGET_S / max(slow, SLOWEST_BUDGET_SCALE)
 
 
 # The run is told the time it has, in its environment as it is started (budget_env). Its stop at the budget
@@ -553,6 +569,17 @@ LEG_PHASES = (
     ("place:", "release", 0.9, "letting go of the lid"),
     ("home", "home", 1.0, "going home"),
 )
+# The panel's word that the container is open, as the lid is let go on the table, while the arm goes back to rest
+# (the brief of 2026-12-07, item 22): the run's SET-DOWN and RELEASE lines (as the flight view reads them) or its rows
+# (Tracker.lid_down) say the lid is down and let go, and the panel says ui_text.OPEN_GOING_HOME at OPEN_SAID_PCT, the
+# Stop button still on it (the arm is still moving). The action itself ends as before, when the run ends with the arm
+# home: its result and its final notice are the run's real end (a way home that fails after the word is that failure;
+# a cancel is a cancel), and nothing releases the arm before that. The run of 2026-12-05 23:42 (console-20261205-234226
+# .log): its SET-DOWN CONTACT line at 23:43:19.08, the release at 19.23, its place:open row 3 s later (after the
+# retreat), its DONE with the arm home at 30.40: 11 s of a panel saying "letting go of the lid", then "going home", of
+# a container already open. Off: the panel as at 8d470b2. Not flown
+SAY_OPEN_AT_LID_DOWN = True
+OPEN_SAID_PCT = 0.95
 # notes that say a run is past its start: it has looked for the container, or given up on it. A home row before
 # any of them (and before any leg above but the last) is the run's FIRST motion, to its start pose where the arm
 # does not rest there; from one of them on, a home row is the way home (Tracker.add)
@@ -776,7 +803,7 @@ def config_path(name, *where):
     return name if os.path.isabs(name) else share("config", *where, name)
 
 
-def budget_env(env, budget_s, timed):
+def budget_env(env, budget_s, timed, speed_scale=None):
     """`env` with the run's own time in it (RUN_BUDGET_ENV), for the run started now: JSON, "s" the seconds
     until this node stops it (Capability._follow's budget_s), "from" the time.monotonic() they count from
     (now: the run's start, on the clock Run.started and _follow count by — the node and its run are
@@ -784,8 +811,19 @@ def budget_env(env, budget_s, timed):
     time.time() until the review of 2026-11-19), and "go" whether they start again, whole, at each go the
     run is given — a goal sent by hand (not `timed`), whose budget _follow counts from its last go; under
     the orchestrator's 120 s it never moves. The run's side of it is tasks/reach_lid_off.RunClock. A copy:
-    the line-up's other children (reach_probe, the watch) are started on `env` as it was."""
+    the line-up's other children (reach_probe, the watch) are started on `env` as it was. `speed_scale`: the run's
+    own, where its budget is to follow the driver's speed scale too ("driver": DRIVER_SPEED_FOLLOWED; never timed)."""
     told = {"s": round(float(budget_s), 1), "from": round(time.monotonic(), 3), "go": not timed}
+    if speed_scale is not None and not timed and DRIVER_SPEED_FOLLOWED:
+        # how the run makes its own count of it follow the driver's speed scale as it hears it (press_demo.
+        # budget_follows), as this node's does (run_budget_s): the seconds at full speed, the run's own speed scale,
+        # the slowest counted, and the driver's scale counted in "s" so far (1.0: none yet)
+        told["driver"] = {
+            "full_s": RUN_BUDGET_S,
+            "speed": round(min(float(speed_scale), 1.0), 4),
+            "floor": SLOWEST_BUDGET_SCALE,
+            "scale": 1.0,
+        }
     return dict(env, **{RUN_BUDGET_ENV: json.dumps(told)})
 
 
@@ -1347,10 +1385,22 @@ class Tracker:
         # what the run's NO BOX was, where its row says (guide.K_*: press_demo.no_container_kind), for the
         # final notice's own words on how the action ended (ui_text.SAYS)
         self.no_box = None
+        # the arm driver's speed scale, the smallest the run's 'driver_speed' rows said (None: none heard): what
+        # its budget counts (Capability._follow, DRIVER_SPEED_FOLLOWED)
+        self.driver_scale = None
+        # the panel said the container is open, the lid let go on the table, the arm on its way to rest
+        # (Capability._said_open, SAY_OPEN_AT_LID_DOWN): the rows of the way home say so too from then on
+        self.said_open = False
 
     def add(self, row):
         """The (phase, %, message) this row says, or None."""
         leg, kind = str(row.get("leg", "")), row.get("kind")
+        if kind == "note" and leg == "driver_speed":
+            # (whenever written, a line-up's before its yes too: the smallest scale of the run counts)
+            scale = row.get("scale")
+            if isinstance(scale, int | float) and not isinstance(scale, bool) and 0.0 < scale <= 1.0:
+                self.driver_scale = scale if self.driver_scale is None else min(self.driver_scale, scale)
+            return None
         if self._of_before_the_yes(row):
             # read late: the chair was guided and the person has said yes since (went). What the row says
             # (that no press plans, that the arm goes to rest) was true before that, and is not said after it
@@ -1389,8 +1439,26 @@ class Tracker:
                 else:
                     self.past_start = True
                 self.pct = max(self.pct, pct)
+                if self.said_open and phase == "release":
+                    # the panel said the container is open as the lid was let go (Capability._said_open): the
+                    # retreat's and the release's rows (written as the retreat ends) are of the way home it said,
+                    # not "letting go of the lid" again. A leg that stopped says so, as ever; the home row, written
+                    # as the arm arrives, says what it always said
+                    return "home", self.pct, ui_text.OPEN_GOING_HOME if ok else f"{doing}: stopped"
                 return phase, self.pct, doing if ok else f"{doing}: stopped"
         return None
+
+    def open_said(self, let_go, slipped=False):
+        """The (phase, %, message) that tells the panel the container is open and the arm on its way back to rest,
+        the once, as the lid is let go on the table: `let_go`, the run's own lines say so (the flight view's reading
+        of its SET-DOWN and RELEASE lines), or its rows do (lid_down: a second or more later, after the retreat).
+        None before that, after it was said, of an action that is not open_box, and where the run's lines say the lid
+        slipped out of the fingers on the way (`slipped`): what was let go then was no lid on the table."""
+        if self.said_open or self.action_id != "open_box" or slipped or not (let_go or self.lid_down()):
+            return None
+        self.said_open = True
+        self.pct = max(self.pct, OPEN_SAID_PCT)
+        return "home", self.pct, ui_text.OPEN_GOING_HOME
 
     def went(self, asked_at=None):
         """The person's yes to a line-up in the middle of the run (Capability._follow), and the progress
@@ -1881,7 +1949,8 @@ class Capability(CapabilityEngine):
         # (its time: the whole budget from here, the line-up inside it; by hand, from its go: budget_env. Slowed by
         # speed_scale as _execute's own count of it is: until 2026-12-04 it was told RUN_BUDGET_S whatever the
         # speed, and at 0.5 chose its lid's spots on 90 s of the 180 it had)
-        told = budget_env(env, run_budget_s(ask.timed, 0.0, self._param("speed_scale")), ask.timed)
+        speed = self._param("speed_scale")
+        told = budget_env(env, run_budget_s(ask.timed, 0.0, speed), ask.timed, speed_scale=speed)
         try:
             run_ = Run(argv, told, PlanLines(LOGGER.log, ask.view), talk=True)
         except OSError as e:
@@ -2230,6 +2299,7 @@ class Capability(CapabilityEngine):
                 again=None if ask.ui else CONSOLE_AGAIN,
                 on_unasked=unasked,
                 again_unseen=None if ask.ui else CONSOLE_AGAIN_UNSEEN,
+                say_speed=DRIVER_SPEED_FOLLOWED,  # the arm's speed turned down on its driver: said under the words
             )
             outcome = lining.run()
             went = outcome == line_up.GO
@@ -2598,7 +2668,8 @@ class Capability(CapabilityEngine):
                 # --guide: where it finds no press from where the chair stands it asks to be guided and waits on
                 # its stdin, as a run that lines up first does (_follow)
                 # (told the time it has, as it is counted below: what a line-up before it left of the budget)
-                run_env = budget_env(env, run_budget_s(timed, lined_up_s, self._param("speed_scale")), timed)
+                speed = self._param("speed_scale")
+                run_env = budget_env(env, run_budget_s(timed, lined_up_s, speed), timed, speed_scale=speed)
                 run_ = Run(
                     self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
                 )
@@ -2608,9 +2679,25 @@ class Capability(CapabilityEngine):
         # RUN_BUDGET_S from the line-up's go, so that a slow line-up never cuts the run it lets go
         budget_s = run_budget_s(timed, lined_up_s, self._param("speed_scale"))
         since = run_.started if (timed or went_at is None) else went_at
+        # ... and, for a goal the orchestrator does not bind whole, longer as the arm driver's own speed scale slows
+        # it (the run's 'driver_speed' rows: _follow), so that a slowed arm is not cut on its way home
+        speed = self._param("speed_scale")
+        budget_at = None if timed else (lambda scale: run_budget_s(False, 0.0, speed, scale))
         code = None
         try:
-            code = self._follow(run_, log, track, ctx, world, panel, budget_s, since=since, guide=(ask, env, action_id))
+            code = self._follow(
+                run_,
+                log,
+                track,
+                ctx,
+                world,
+                panel,
+                budget_s,
+                since=since,
+                guide=(ask, env, action_id),
+                budget_at=budget_at,
+                view=None if self.mock else view,
+            )
         finally:
             self._run = None
             if run_.proc.poll() is None:
@@ -2651,6 +2738,7 @@ class Capability(CapabilityEngine):
             result["mock"] = True
         error = None
         if run_.timed_out:
+            budget_s = getattr(run_, "budget_s", None) or budget_s  # (as _follow last counted it)
             error = EngineError(
                 "timeout",
                 f"the run took longer than {budget_s:.0f} s and was stopped its own way (Ctrl+C)",
@@ -2682,7 +2770,20 @@ class Capability(CapabilityEngine):
                 )
         return result
 
-    def _follow(self, run_, log, track, ctx, world, panel, budget_s=RUN_BUDGET_S, since=None, guide=None):
+    def _follow(
+        self,
+        run_,
+        log,
+        track,
+        ctx,
+        world,
+        panel,
+        budget_s=RUN_BUDGET_S,
+        since=None,
+        guide=None,
+        budget_at=None,
+        view=None,
+    ):
         """Progress from the run's rows until it ends, on `panel` too; a cancel (the orchestrator's, the
         panel's Stop, which is made the orchestrator's, or the person's n on ~/answer) is its Ctrl+C. Its
         exit code. The world-state writes the rows call for are `world`'s, never this loop's to wait on.
@@ -2695,9 +2796,17 @@ class Capability(CapabilityEngine):
         way has ended the run, safely, before it raises out of here. Under the orchestrator's 120 s the
         run's budget is not moved by it (the line-up is given only where a long run still fits after it:
         Asking.left_s); for a goal sent by hand the budget starts again at the go, RUN_BUDGET_S whole: the
-        time a person takes to move a chair is none of the run's, and no budget may cut a motion short."""
+        time a person takes to move a chair is none of the run's, and no budget may cut a motion short.
+
+        `budget_at(scale)`: the budget for the arm driver's speed scale `scale` (run_budget_s; None: a timed goal,
+        whose budget never moves): where the run's rows say the driver plays it slower than the budget counts
+        (Tracker.driver_scale, the smallest the run heard), the budget grows to it, said in this node's log, and
+        stands there (run_.budget_s, for the timeout's words). `view`: the goal's flight view, whose reading of
+        the run's lines tells the panel the container is open as the lid is let go on the table (_said_open)."""
         sent = escalated = None
         since = run_.started if since is None else since
+        counted = None  # the driver's speed scale budget_s counts (None: none, as handed)
+        run_.budget_s = budget_s
         while run_.proc.poll() is None:
             self._progress(log, track, ctx, panel)
             if panel.tick():
@@ -2706,6 +2815,16 @@ class Capability(CapabilityEngine):
             cancelled = ctx.cancelled() or panel.pressed  # the press itself, whatever the base class made of it
             if not cancelled:
                 self._sync_world(track, ctx, world)
+                self._said_open(track, ctx, panel, view)
+            scale = track.driver_scale
+            if budget_at is not None and sent is None and scale is not None and scale != counted:
+                counted, was = scale, budget_s
+                budget_s = run_.budget_s = max(budget_s, budget_at(scale))
+                if budget_s != was:
+                    self.get_logger().warning(
+                        f"the arm driver plays this run at {scale:.2f} of its speed (its global_speed_scale): the "
+                        f"run's budget is {budget_s:.0f} s, not {was:.0f} (box opening never sets the driver's scale)"
+                    )
             asked = run_.take_guide() if guide is not None else None
             if asked is not None and sent is None and not cancelled:
                 ask, env, action_id = guide
@@ -2740,7 +2859,11 @@ class Capability(CapabilityEngine):
                 panel.say(*again)
                 panel.again()
                 if not ask.timed:
-                    since, budget_s = time.monotonic(), RUN_BUDGET_S
+                    # (RUN_BUDGET_S at full speed: slowed as the run's own budget is, where it follows the driver)
+                    heard = budget_at is not None and DRIVER_SPEED_FOLLOWED and track.driver_scale is not None
+                    whole = budget_at(track.driver_scale) if heard else None
+                    since, budget_s = time.monotonic(), whole or RUN_BUDGET_S
+                    run_.budget_s = budget_s
                 continue
             now = time.monotonic()
             if cancelled and sent is None:
@@ -2794,6 +2917,23 @@ class Capability(CapabilityEngine):
         self._sync_held(track, ctx, world)
         if track.lid_down():
             self._mark_opened(track, ctx, world)
+
+    def _said_open(self, track, ctx, panel, view):
+        """The panel and the progress say the container is open and the arm on its way back to rest, the once, as the
+        run says the lid is let go on the table (Tracker.open_said; SAY_OPEN_AT_LID_DOWN). `view`: the goal's flight
+        view, whose reading of the run's lines says it first (None: the rows alone). Said in this node's log."""
+        if not SAY_OPEN_AT_LID_DOWN:
+            return
+        let_go = view is not None and view.lid == "on the table"
+        said = track.open_said(let_go, slipped=view is not None and bool(view.slipped))
+        if said is None:
+            return
+        ctx.progress(*said, pausable=False)
+        panel.say(*said)
+        self.get_logger().info(
+            "the lid is let go on the table (the run's %s): the panel says the container is open while the arm goes "
+            "back to rest; the action ends when the run does" % ("SET-DOWN and RELEASE lines" if let_go else "rows")
+        )
 
     @staticmethod
     def _mark_opened(track, ctx, world):

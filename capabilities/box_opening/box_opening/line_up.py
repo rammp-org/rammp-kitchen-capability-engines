@@ -19,6 +19,10 @@ where the box was last seen and what the boundary says of that place, is a `sour
     source.standing                                      a kind that is what watches' own state whatever
                                                          the other camera sees (the wrist's camera at
                                                          fault, the watch fallen silent), else ""
+    source.driver_scale                                  (where it has one) the arm driver's speed scale as
+                                                         the run last said it (None: not said): below
+                                                         1.0 the panel says the arm will move slowly
+                                                         (LineUp's `say_speed`, ui_text.slow_arm)
 
 It ends one of five ways: GO (Open pressed on a fresh "Ready. Open the container?"), CANCELLED (the
 panel's Cancel, or the orchestrator's), TIMED_OUT (the time for lining up ran out: the panel says to press
@@ -53,7 +57,7 @@ import threading
 import time
 from collections import deque
 
-from box_opening import guide
+from box_opening import guide, ui_text
 from box_opening.reach_zone import Zone
 
 GO, CANCELLED, TIMED_OUT, GONE, UNABLE = "go", "cancelled", "timed_out", "gone", "unable"
@@ -115,7 +119,10 @@ class LineUp:
     flicker for both: guide.HOLD_AFTER_MOVE_S). `answers`: an Answers, for the y or n of a person with no
     panel (None: the panel alone). `again`: what it says last where the time runs out (None: the panel's
     words); `again_unseen`: ... where the container was never seen in that time (None: the panel's).
-    `on_unasked()`: called for a y that came with nothing asked, which is no yes."""
+    `on_unasked()`: called for a y that came with nothing asked, which is no yes. `say_speed`: while the source's
+    `driver_scale` (the arm driver's speed scale, as the run says it) is below 1.0, every panel says under its words
+    that the arm will move slowly (ui_text.slow_arm; node.DRIVER_SPEED_FOLLOWED): a word, never a refusal, no state
+    of its own, and nothing it says holds back the question."""
 
     def __init__(
         self,
@@ -131,8 +138,10 @@ class LineUp:
         again=None,
         on_unasked=None,
         again_unseen=None,
+        say_speed=False,
     ):
         self._ctx = ctx
+        self._say_speed = bool(say_speed)
         self._live = live
         self._source = source
         self._clock = clock
@@ -193,7 +202,7 @@ class LineUp:
                 self._told_hint = None if say.hint is None else say.hint[0]
                 if self._on_say is not None:
                     self._on_say(say)
-        panel = say.panel()
+        panel = say.panel(ui_text.slow_arm(getattr(self._source, "driver_scale", None)) if self._say_speed else "")
         if self._tried_at is None or now - self._tried_at >= REFRESH_S:
             due = True
         elif self._sent is None or panel == self._sent:
@@ -547,6 +556,7 @@ class BoxSource:
         self._asked = None  # the request for its plans in flight: ((x, y, lid z), when it was sent)
         self._again_at = None  # ... and, after one answered with no plan, when it may be asked again
         self._track = []  # (t, x, y) of the sightings handed on, for whether the box holds still (guide.still)
+        self.driver_scale = None  # the arm driver's speed scale as the run last said it ({"speed"}), None: not said
 
     def _hear(self):
         """What the children have said since the last tick. True where there is a new sighting."""
@@ -560,6 +570,15 @@ class BoxSource:
                         self._start_probe()
             elif "planned" in msg:
                 self._answered(t, msg["planned"] if isinstance(msg["planned"], dict) else {})
+            elif "speed" in msg:
+                # the arm driver's speed scale, said by the run as it starts and wherever it changes (press_demo.
+                # LineUpWatch.speed); a word that is no scale in (0, 1] is not taken
+                try:
+                    scale = float(msg["speed"])
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 < scale <= 1.0:
+                    self.driver_scale = scale
             elif "fix" in msg:
                 f = msg["fix"]
                 by_wrist = f.get("by") == "wrist"
