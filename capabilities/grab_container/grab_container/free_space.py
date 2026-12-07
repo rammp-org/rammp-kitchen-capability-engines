@@ -8,8 +8,8 @@ table's top plane (its box's top, in the arm's base frame), into CELL_M cells: f
 
 An approach at `around` degrees round the brim (grasp.approach_yaw: counter-clockwise from the point nearest the
 arm's base, seen from above) is free when its corridor is: the strip the gripper sweeps low over the table, from
-the brim's edge back CORRIDOR_LENGTH_M along the approach, CORRIDOR_WIDTH_M wide. At least FREE_FRACTION of it
-must be free; the container's own disk is left out. A corridor point is free when it is:
+the brim's edge back CORRIDOR_LENGTH_M along the approach, CORRIDOR_WIDTH_M wide. All of it must be free
+(FREE_FRACTION); the container's own disk is left out. A corridor point is free when it is:
 
 - on a cell seen as clear table (and on none seen as not clear); or
 - unseen, within BLIND_SPOT_M of the container: the scene camera's blind spot behind and beside the container
@@ -32,11 +32,17 @@ CELL_M = 0.02  # the free-space grid's cell
 STRIDE = 2  # every STRIDE-th mask pixel each way is cast
 WAIT_S = 3.0  # for a fresh /perception/table_clear (odom3d computes it only while subscribed)
 
-CORRIDOR_LENGTH_M = 0.15  # back from the brim's edge: the pre-grasp's 10 cm and the fillet's last straight
-CORRIDOR_WIDTH_M = 0.10  # the gripper's body across the approach (fingers stacked vertically), and a margin
+CORRIDOR_LENGTH_M = 0.25  # back from the brim's edge: the hand and the wrist behind the pinch point at the
+#   pre-grasp (10 cm back), which reach 22-26 cm behind the brim (demo-twin: a 15 cm corridor let the wrist into
+#   a microwave beside the counter)
+CORRIDOR_WIDTH_M = 0.12  # the gripper's body across the approach (fingers stacked vertically, the bracelet ~9 cm),
+#   and a margin
 CONTAINER_CLEARANCE_M = 0.05  # the container's disk, left out of the corridor: brim radius + this (odom3d marks
 #   clear_margin_m = 2 cm round it, its tracked box, not clear; and a cell's rounding)
-FREE_FRACTION = 0.95  # of the corridor's samples free
+FREE_FRACTION = 1.0  # of the corridor's samples free: all of them. In demo-twin's cluttered counters (184
+#   scenes, a gripper swept along each heading as ground truth) any allowance let a cup, a box or the wall beside
+#   the counter clip the corridor's edge: at 95%, 20% of the chosen headings collided; at 100% (and this
+#   corridor), 2%, at the cost of refusing a third of those scenes
 BLIND_SPOT_M = RING_RADIUS_M + 0.08  # from the container's centre: the camera's blind spot round it, reachable
 NEAR_EDGE_BAND_M = 0.04  # the table's near edge at a point: its seen cells within this across, nearest the arm
 EDGE_MARGIN_M = 0.01  # a point counts as before the near edge (or within the breadth) by this much
@@ -159,7 +165,7 @@ def rank(fm, c, angles):
         share = {
             k: float((kinds == k).mean()) if len(pts) else 0.0 for k in ("clear", "blind", "near", "blocked", "off")
         }
-        out.append({"around": around, "free_fraction": frac, "free": frac >= FREE_FRACTION, **share})
+        out.append({"around": around, "free_fraction": frac, "free": frac >= FREE_FRACTION - 1e-9, **share})
     return out
 
 

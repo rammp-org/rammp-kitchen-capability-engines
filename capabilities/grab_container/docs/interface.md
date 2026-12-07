@@ -90,8 +90,10 @@ from the table's free space (`grab_container/free_space.py`):
 1. odom3d's `/perception/table_clear` (each table's top as a "table clear" and a "table" mask,
    with the table's box) is cast onto the table's top plane in `arm.frame`, in 2 cm cells.
 1. For each angle in `approach_sweep_deg` (by `approach_step_deg`, the farthest from 0 first),
-   the corridor the gripper sweeps low over the table, from the brim's edge 15 cm back along the
-   approach, 10 cm wide, without the container and its margin, must be at least 95% free. A
+   the corridor the gripper sweeps low over the table, from the brim's edge 25 cm back along the
+   approach (the hand and the wrist behind the pinch point at the pre-grasp), 12 cm wide, without
+   the container and its margin, must be free all along: a single blocked or off point refuses
+   that angle. A
    point is free when it is on clear table; or unseen within 16 cm of the container's centre
    (the scene camera's blind spot round the container, which the gripper reaches into anyway);
    or off the table on the arm's side, before the table's near edge and within its breadth

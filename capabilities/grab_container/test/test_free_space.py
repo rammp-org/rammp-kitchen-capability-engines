@@ -118,6 +118,36 @@ def test_a_cup_beside_the_container_on_the_arms_side_blocks_only_the_headings_pa
         assert ranked[a]["free"] and ranked[a]["blocked"] == 0.0, ranked[a]
 
 
+def _beside_the_corridor(around, back, lateral, radius):
+    """An obstacle's footprint test `back` m behind the brim's edge along heading `around`, `lateral` m across it."""
+    yaw = np.radians(grasp.approach_yaw(C, around))
+    a = np.array([np.cos(yaw), np.sin(yaw)])
+    p = C[:2] - (grasp.RING_RADIUS_M + back) * a + lateral * np.array([-a[1], a[0]])
+    return lambda xy: np.linalg.norm(xy - p, axis=1) < radius
+
+
+def test_an_obstacle_clipping_only_the_corridors_edge_blocks_it():
+    """demo-twin: a cup whose footprint takes a few percent of the corridor's edge still meets the gripper's body;
+    no share of the corridor may be blocked."""
+    R, t = scene_camera()
+    cup = _beside_the_corridor(0.0, 0.10, free_space.CORRIDOR_WIDTH_M / 2 + 0.025, 0.03)
+    fm = free_space.free_map(message(R, t, big_table, cup), K, R, t)
+    r = {r["around"]: r for r in free_space.rank(fm, C, [0.0])}[0.0]
+    assert 0 < r["blocked"] < 0.05, r  # a sliver of the corridor
+    assert not r["free"]
+
+
+def test_an_obstacle_behind_the_pre_grasp_blocks_the_heading():
+    """The wrist reaches 22-26 cm behind the brim at the pre-grasp (demo-twin: into a microwave beside the
+    counter): something 20 cm back along the approach blocks it."""
+    R, t = scene_camera()
+    box = _beside_the_corridor(0.0, 0.20, 0.0, 0.04)
+    fm = free_space.free_map(message(R, t, big_table, box), K, R, t)
+    free = {r["around"]: r["free"] for r in free_space.rank(fm, C, free_space.sweep())}
+    assert not free[0.0]
+    assert free[90.0]
+
+
 def test_past_the_tables_edge_is_never_free():
     """The table ends just past the container on the counter-clockwise side (beyond it: a wall, a fridge -- not
     seen as clear table): the angles whose corridor runs off the edge are blocked, though nothing stands there."""
