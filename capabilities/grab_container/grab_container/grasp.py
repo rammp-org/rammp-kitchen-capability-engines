@@ -41,10 +41,7 @@ GRAB_CLASS = "grabber"
 # ============================================================
 # ---- SIDE PINCH of the flat black brim: reach in horizontally, one finger above
 #      the brim, one below. Tune these three while watching a dry/slow run. ----
-GRASP_AROUND_DEG = 30.0  # where round the brim to grasp: this far from the point nearest the arm's
-#   base, counter-clockwise seen from above. The gripper reaches radially, so its approach yaw is the
-#   base -> container direction plus this. At 0 the elbow folds to joint 4's limit for a container
-#   ~0.8 m out (gen_1_5 2026-12-02, cuRobo: no IK at 0, 0.10 rad margin at -15, ~0.5 rad at +30).
+GRASP_AROUND_DEG = -45.0  # clockwise from the nearest point on the brim, toward the arm's side of the chair
 APPROACH_TILT_DEG = 80.0  # 0 = straight top-down pinch, 90 = pure horizontal side approach.
 #   Was 75; 80 is the hand-placed grasp that held the brim on gen_1_5 (2026-12-02, 79.8).
 FINGER_ROLL_DEG = 90.0  # roll the fingers about the approach axis. If they come out stacked
@@ -261,10 +258,10 @@ def locate_edge(
     return edge, "ring", gpd_ev, ring
 
 
-def approach_yaw(c):
+def approach_yaw(c, around_deg=None):
     """The approach's yaw (deg, base frame) for a container at `c`: GRASP_AROUND_DEG round the brim
     from the point nearest the base."""
-    return float(np.degrees(np.arctan2(c[1], c[0]))) + GRASP_AROUND_DEG
+    return float(np.degrees(np.arctan2(c[1], c[0]))) + (GRASP_AROUND_DEG if around_deg is None else around_deg)
 
 
 def grasp_orientation(yaw_deg):
@@ -346,6 +343,7 @@ def grab(
     mock_outcome=None,
     pace=lambda: None,
     held=lambda: None,
+    check_route=None,
     container=None,
     grasp_source=GRASP_SOURCES[0],
     get_model=None,
@@ -403,6 +401,10 @@ def grab(
         "ring": ring,
     }
     if route == "streamed":
+        checked = None
+        if check_route is not None:
+            checked = check_route(pre, p_grasp, p_raise, R)
+            result["checked_stream_min_abs_j6_deg"] = checked.wrist_deg
         return _grab_streamed(
             arm,
             execute,
@@ -419,6 +421,7 @@ def grab(
             mock_outcome,
             pace,
             held,
+            checked,
         )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
@@ -467,13 +470,32 @@ def grab(
     return result
 
 
+def approach_path(view, pre, target, radius):
+    return stream.FilletPath(view, pre, target, radius, APPROACH_STRAIGHT_M)
+
+
 def _grab_streamed(
-    arm, execute, log, progress, result, view, pre, p_grasp, p_raise, quat, radius, mock, mock_outcome, pace, held
+    arm,
+    execute,
+    log,
+    progress,
+    result,
+    view,
+    pre,
+    p_grasp,
+    p_raise,
+    quat,
+    radius,
+    mock,
+    mock_outcome,
+    pace,
+    held,
+    checked,
 ):
     """grab's streamed route from the view: one move view -> (pre-grasp, rounded) -> grasp, close, and a
-    straight raise, both on the driver's ee_twist stream (stream.stream_move). mock, mock_outcome, pace,
+    straight raise, using the validated joints when checked. mock, mock_outcome, pace,
     held: grab's."""
-    approach = stream.FilletPath(view, pre, p_grasp, radius, APPROACH_STRAIGHT_M)
+    approach = approach_path(view, pre, p_grasp, radius)
     lift = stream.FilletPath(p_grasp, None, p_raise)
     result["approach_path"] = {"length_m": approach.length, "radius_m": approach.radius}
     if not execute:
@@ -495,7 +517,14 @@ def _grab_streamed(
             {"mock": True}
             if mock
             else stream.stream_move(
-                arm, approach, quat, k * STREAM_APPROACH_SPEED_MPS, "approach", log, k * stream.ROT_SPEED_RADPS
+                arm,
+                approach,
+                quat,
+                k * STREAM_APPROACH_SPEED_MPS,
+                "approach",
+                log,
+                k * stream.ROT_SPEED_RADPS,
+                **({"checked": checked.approach} if checked is not None else {}),
             )
         )
     except stream.Abort as e:
@@ -510,7 +539,15 @@ def _grab_streamed(
         result["raise_stream"] = (
             {"mock": True}
             if mock
-            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+            else stream.stream_move(
+                arm,
+                lift,
+                quat,
+                STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS,
+                "raise",
+                log,
+                **({"checked": checked.raise_plan} if checked is not None else {}),
+            )
         )
         result["raised"] = True
         log("raised + holding")
