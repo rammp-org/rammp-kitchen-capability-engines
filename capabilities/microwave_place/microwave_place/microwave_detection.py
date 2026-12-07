@@ -51,7 +51,7 @@ FLOOR = 0.0159  # floor (turntable glass top) above the opening's bottom edge [5
 RING = (3, 0.04)  # ring outside the mask: from this many px (the frame's stereo depth spreads ~1 cm into
 # the opening; the ring needs only the frame itself) to this far (m) out
 RING_MIN = 50  # with at least this many depth points on the frame around the opening ...
-RING_TOL = 0.05  # ... their median must be within this of the fitted plane (microwave_grab's value)
+RING_TOL = 0.015  # ... their median must be within this of the fitted plane
 IN_FRONT = 0.05  # depth points this far in front of the fitted plane are something in front of the oven (the
 # arm reaching toward it), not its frame: the frame check leaves them out
 BEHIND = (0.01, DEPTH + 0.03)  # what is seen through the opening lies this far behind the plane ...
@@ -116,7 +116,7 @@ PANEL_GAP = 0.038  # m: the control panel's face starts this far right of the op
 PANEL = (PANEL_GAP + 0.01, 0.11)  # m: the face is looked for from this to this right of the opening's right edge
 PANEL_NEAR = 0.06  # ... within this (m) of where the mask fit has it (RECESS in front of the frame plane) ...
 PANEL_TOL = 0.004  # ... as the plane most depth points lie within this (m) of ...
-PANEL_MIN = 300  # ... at least this many, or the mask fit stands as it is
+PANEL_MIN = 150  # ... at least this many, or the mask fit stands as it is
 PANEL_MAX_TILT_DEG = 3.0  # that plane must be upright ...
 PANEL_MAX_TURN_DEG = 12.0  # ... and within this of the mask fit's heading
 
@@ -243,7 +243,7 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
         p0 = np.r_[facing + np.radians(s), mid[0], mid[1], mid[2] - OPENING[1] / 2]
         simplex = np.array([p0] + [p0 + e for e in np.diag([np.radians(8.0), 0.02, 0.02, 0.02])])
         r = minimize(
-            lambda q: 1.0 - overlap(q),
+            lambda q: 1.0 - overlap(q, panel_edge=True),
             p0,
             method="Nelder-Mead",
             options=dict(initial_simplex=simplex, xatol=1e-4, fatol=1e-5, maxfev=600),
