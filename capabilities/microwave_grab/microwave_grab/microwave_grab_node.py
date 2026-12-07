@@ -411,6 +411,11 @@ class Capability(CapabilityEngine):
         Action("diagnose_grasp", "Diagnose saved grasp without moving", params_schema=EXECUTE),
         Action("finish_grasp", "Close, lift 2 cm, and retract from saved grasp", params_schema=EXECUTE),
         Action("move_to_grasp", "Continue to saved grasp point, leaving gripper open", params_schema=EXECUTE),
+        Action(
+            "release_and_back_out",
+            "Release the supported container and back out of the microwave",
+            params_schema=EXECUTE,
+        ),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
         *(
             Action(ui_id, label, perception_classes=list(classes))
@@ -445,6 +450,7 @@ class Capability(CapabilityEngine):
             "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
         }
         self.state_dir = Path(self.cfg["state_dir"])
+        self._stopped_grasp = None
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -567,7 +573,16 @@ class Capability(CapabilityEngine):
         if site not in SITES:
             raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}", recoverable=True)
         try:
+            if execute and (
+                action_id in ("take_out", "place")
+                or (action_id in ("finish_grasp", "move_to_grasp") and not self.cfg.get("cavity_model"))
+            ):
+                self._stopped_grasp = None
+            if action_id == "release_and_back_out" and getattr(self, "_stopped_grasp", None) is None:
+                raise place_motion.Refused("release and back out requires a cavity take-out stopped before lifting")
             model = place_motion.Model(self.cfg["flange_to_tip"])
+            if action_id == "release_and_back_out":
+                return {**self._release_and_back_out(model, execute, ctx, log), "note": note}
             if action_id == "compare_alignment":
                 return self._compare_alignment(ctx, log)
             if action_id == "diagnose_grasp":
@@ -1229,9 +1244,133 @@ class Capability(CapabilityEngine):
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
+        if cavity:
+
+            def save_stopped_grasp(line, before_close, after_close, opened, closed):
+                record = dict(
+                    scene=scene["metadata"],
+                    insertion=line,
+                    before_close=before_close,
+                    after_close=after_close,
+                    aperture=opened,
+                    closure=closed,
+                    speed=c["insert_speed"],
+                    speed_scale=c["take_approach_speed_scale"],
+                )
+                self._stopped_grasp = record
+                self._run_save("stopped_grasp", record)
+
+            c["save_stopped_grasp"] = save_stopped_grasp
         with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         return {**result, "plan": summary}
+
+    def _release_and_back_out(self, model, execute, ctx, log):
+        """Release at the stopped pre-lift grasp and re-solve the recorded insertion in reverse."""
+        record = self._stopped_grasp
+        advice = "Keep the chair still and ask an operator to support the container and back the arm out manually."
+
+        def held_grasp():
+            ctx.checkpoint()
+            try:
+                q = np.asarray(self.arm.raw_joints(), dtype=float)
+                jaw = float(self.arm.gripper_state().position)
+            except ArmRefused as error:
+                raise place_motion.Refused(f"cannot read the stopped grasp: {error}. {advice}") from error
+            if (
+                q.shape != (7,)
+                or not np.isfinite(q).all()
+                or not np.isfinite(jaw)
+                or abs(jaw - record["closure"]) > take_out.SET_TOL
+                or jaw <= record["aperture"]
+                or np.max(np.abs(place_motion.wrap_deg(q - record["after_close"]))) > place_motion.START_TOL_DEG
+            ):
+                raise place_motion.Refused(f"the arm or gripper moved since the stopped grasp. {advice}")
+            return q, jaw
+
+        current, aperture = held_grasp()
+        metadata = record["scene"]
+        boxes = metadata["obstacles"]
+        entrance = np.asarray(metadata["opening_corners"], dtype=float)[:2].mean(axis=0)
+        inward = np.asarray(metadata["insertion_axis"], dtype=float)
+        target = model.fk(record["insertion"][0])[:3, 3]
+        checker = place_motion.Checker(model, boxes)
+        clearances = []
+
+        def check(phase, qs, openings):
+            collision_world.check_local_path(
+                checker,
+                qs,
+                place_motion.dense,
+                place_motion.LINE_STEP_DEG,
+                self.cfg["take_clear_min"],
+                ctx.checkpoint,
+                phase,
+                clearances.append,
+                fingers=tuple(float(value) * GRIPPER_FULL_RAD for value in openings),
+            )
+
+        def reverse(q, openings):
+            start = model.fk(q)[:3, 3]
+            if (start - entrance) @ inward <= 0 or (target - entrance) @ inward >= 0:
+                raise place_motion.Refused("the measured start and saved pre-grasp do not span the cavity mouth")
+            path = place_motion.plan_line(model, q, target - start, "back out", step=place_motion.LINE_STEP)
+            place_motion.check_line(model, path, start, target, None, "back out")
+            check("back out", path, openings)
+            return path
+
+        try:
+            lower = max(0.0, record["aperture"] - take_out.OPEN_EXTRA)
+            step = np.radians(place_motion.LINE_STEP_DEG) / GRIPPER_FULL_RAD
+            openings = np.linspace(lower, aperture, 1 + int(np.ceil((aperture - lower) / step)))
+            # Unloading can return the tool toward the pose before close.
+            check("gripper release", [current, record["before_close"]], openings)
+            band = (lower, record["aperture"] + take_out.SET_TOL)
+            planned = reverse(current, band)
+            reverse(record["before_close"], band)
+            result = dict(
+                executed=False, target=target.tolist(), joints=np.asarray(planned).tolist(), clearances=clearances
+            )
+            self._run_save("back_out_plan", result)
+            if not execute:
+                return result
+            place_motion.ready(self.arm)
+            ctx.checkpoint()
+            with collision_world.loaded_obstacles(self.arm, boxes, log):
+                rechecked, aperture_now = held_grasp()
+                if np.max(np.abs(place_motion.wrap_deg(rechecked - current))) > place_motion.LINE_STEP_DEG or (
+                    aperture_now > aperture + take_out.STILL_TOL
+                ):
+                    raise place_motion.Refused("the stopped grasp changed during back-out planning")
+                ctx.checkpoint()
+                self._stopped_grasp = None
+                ctx.progress("open", 0.0)
+                opened = take_out.set_gripper(self.arm, record["aperture"], log, "opened for back-out")
+                ctx.checkpoint()
+                current = np.asarray(self.arm.raw_joints(), dtype=float)
+                path = reverse(current, (opened,))
+                ctx.checkpoint()
+                ctx.progress("back-out", 0.0)
+                log("-> checked straight back-out to the saved pre-grasp (position control)")
+                take_out.move_timed(
+                    self.arm,
+                    model,
+                    path,
+                    "back out",
+                    record["speed"],
+                    "gripper open in the microwave",
+                    max_scale=record["speed_scale"],
+                )
+                ctx.checkpoint()
+                end = model.fk(np.asarray(self.arm.raw_joints(), dtype=float))[:3, 3]
+                if (end - entrance) @ inward >= 0 or np.linalg.norm(end - target) > place_motion.END_TOL:
+                    raise place_motion.Refused("the open hand did not reach the saved pre-grasp")
+            log(f"Done: open hand at the saved pre-grasp {np.round(end, 3).tolist()}")
+            return {**result, "executed": True, "joints": np.asarray(path).tolist(), "gripper": opened}
+        except (place_motion.Refused, collision_world.InvalidGeometry, ArmRefused) as error:
+            raise place_motion.Refused(f"back-out stopped: {error}. {advice}") from error
+        finally:
+            checker.close()
 
     def _live_dock(self):
         return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0

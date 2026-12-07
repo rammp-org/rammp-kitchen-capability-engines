@@ -219,6 +219,19 @@ Then average the nearest 50 surviving samples per frame, refusing fewer than 50.
 The existing three-frame pairwise mask-IoU agreement and frame-point averaging remain unchanged.
 The overlay displays exactly the filtered samples used by the estimator.
 
+## `release_and_back_out`
+
+Direct `ExecuteAction` goal with `{"execute": false}` for a dry run or
+`{"execute": true}` for an attended recovery. The action requires a recorded
+stop after close and before lift in this node process, with the measured arm
+and gripper still at that grasp. Verify container support and keep the chair
+and door fixed. A dry run returns the planned joints, target and clearance
+checks. Execution opens to the recorded insertion aperture, rechecks a line
+from the measured unloaded joints against the recorded cavity and door, and
+returns to the saved pre-grasp in position control. A refusal before opening
+preserves the held state. After opening starts, a refusal or cancel leaves the
+arm where it stopped and consumes the action's recovery state.
+
 ## Take-out starting home
 
 `take_home_joints` stores the reference wrist view as seven angles in radians

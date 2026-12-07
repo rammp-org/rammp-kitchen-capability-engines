@@ -526,6 +526,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     ctx.progress("gripper", 0.0)
     pos = set_gripper(arm, c["grip_open"], log, "opened for the brim")
+    insertion_aperture = pos
     if "grip_measured" in c:
         # the paths were checked at the asked opening; the gripper may have stopped more open (set_gripper's
         # OPEN_EXTRA): the planned ones checked again at the opening it reports, and every later check uses it
@@ -644,12 +645,19 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.progress("lift", 0.0)
     log("-> lift from measured grasp (position control)")
     q = np.asarray(arm.raw_joints(), dtype=float)
-    lift = _plan_lift(model, q, c, cand["target"])
-    check_local(c, "measured-start lift", lift)
-    # Account for impedance tracking error before committing to the lift.
+    try:
+        lift = _plan_lift(model, q, c, cand["target"])
+        check_local(c, "measured-start lift", lift)
+        # Account for impedance tracking error before committing to the lift.
+        ctx.checkpoint()
+        withdrawal = _withdrawal_goal(model, q, cand)
+        plan_withdrawal(arm, model, lift[-1], withdrawal, c)
+    except pm.Refused:
+        if "save_stopped_grasp" in c:
+            ctx.checkpoint()
+            c["save_stopped_grasp"](line, q_in, q, insertion_aperture, pos)
+        raise
     ctx.checkpoint()
-    withdrawal = _withdrawal_goal(model, q, cand)
-    plan_withdrawal(arm, model, lift[-1], withdrawal, c)
     move_timed(
         arm,
         model,

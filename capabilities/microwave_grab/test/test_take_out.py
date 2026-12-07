@@ -736,7 +736,8 @@ def test_cavity_rechecks_the_planned_paths_at_the_reported_opening_before_moving
     arm.execute_joint_trajectory.assert_not_called()
 
 
-def test_cavity_checks_measured_start_lift_at_reported_closure(motion, monkeypatch):
+@pytest.mark.parametrize("checked_lift_refused", [True, False])
+def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, checked_lift_refused):
     take, pm = motion
     q = np.zeros(7)
     arm = Mock()
@@ -760,11 +761,15 @@ def test_cavity_checks_measured_start_lift_at_reported_closure(motion, monkeypat
     for name in ("SETTLE_WAIT_S", "SETTLE_STILL_S", "STILL_AFTER_S"):
         monkeypatch.setattr(pm, name, 0.0, raising=False)
     measured = []
+    recovery = Mock()
+    move_lift = Mock(side_effect=pm.Refused("the lift started then stopped"))
+    monkeypatch.setattr(take, "move_timed", move_lift)
 
     def check(phase, samples):
         if phase == "measured-start lift":
             assert measured == [0.49, 0.95]
-            raise pm.Refused("clearance refused")
+            if checked_lift_refused:
+                raise pm.Refused("clearance refused")
 
     cfg = dict(
         grip_open=0.5,
@@ -777,12 +782,24 @@ def test_cavity_checks_measured_start_lift_at_reported_closure(motion, monkeypat
         settle_s=0.2,
         impedance_speed=0.08,
         take_lift=0.01,
+        save_stopped_grasp=recovery,
     )
     legs = dict(approach_t=[0, 1], approach=line[:2], approach_qd=line[:2])
     cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
-    with pytest.raises(pm.Refused, match="clearance refused"):
+    message = "clearance refused" if checked_lift_refused else "the lift started then stopped"
+    with pytest.raises(pm.Refused, match=message):
         take.run_take_out(arm, Mock(), q, cand, legs, cfg, Mock(), Mock())
     arm.move_joints.assert_not_called()
+    if checked_lift_refused:
+        move_lift.assert_not_called()
+        insertion, before, stopped, aperture, closure = recovery.call_args.args
+        np.testing.assert_array_equal(insertion, line)
+        np.testing.assert_array_equal(before, q)
+        np.testing.assert_array_equal(stopped, q)
+        assert (aperture, closure) == (0.49, 0.95)
+    else:
+        move_lift.assert_called_once()
+        recovery.assert_not_called()
 
 
 def test_no_close_when_the_arm_does_not_return_to_position_control(motion, monkeypatch):

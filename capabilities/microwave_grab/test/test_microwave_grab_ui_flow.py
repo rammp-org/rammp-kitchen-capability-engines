@@ -432,7 +432,16 @@ def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, o
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
     cap = scope["Capability"]
     ids = {a.action_id for a in cap.actions}
-    assert ids == {"place", "take_out", "retrieve"}
+    assert ids == {
+        "place",
+        "compare_alignment",
+        "diagnose_grasp",
+        "finish_grasp",
+        "move_to_grasp",
+        "release_and_back_out",
+        "take_out",
+        "retrieve",
+    }
     assert set(scope["UI_ACTIONS"]) == {"retrieve"}
     assert set(cap.perception_classes) == {"food_container", "food container"}
     labels = {a.action_id: a.label for a in cap.actions}

@@ -416,6 +416,19 @@ leaves the gripper position unchanged. A dry run refuses off-home because
 it needs the wrist observation from the viewing configuration. The
 `allow_execute` and goal `execute` gates apply to the home move.
 
+## Back out after a refused lift
+
+`release_and_back_out` is a direct action for an operator after a fitted-cavity
+take-out successfully closes the hand and then refuses before starting the
+lift. Confirm that the container is supported by the glass and that the chair,
+door and oven have stayed in place since the take-out. The check uses that
+run's recorded obstacle geometry and insertion path. Run the action with
+`execute: false` to inspect the reverse route and modeled clearances. With
+`execute: true` and `allow_execute` enabled, it checks the opening sweep,
+opens to the recorded insertion aperture, then remeasures and re-plans the
+reverse line before moving to the saved pre-grasp. The stopped state is held
+for the lifetime of the node and is consumed when the action starts opening.
+
 ## Per-run recording
 
 `record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
