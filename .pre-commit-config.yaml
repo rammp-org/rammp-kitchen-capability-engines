@@ -9,7 +9,7 @@ repos:
       - id: end-of-file-fixer
         exclude: '\.patch$'
       - id: check-added-large-files
-        exclude: '\.(dae|stl|obj|ply|fbx)$'
+        exclude: '\.(dae|stl|obj|ply|fbx|pt)$'
       - id: check-yaml
       - id: check-xml
       - id: pretty-format-json

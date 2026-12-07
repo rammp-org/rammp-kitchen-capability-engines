@@ -54,7 +54,7 @@ from . import grasp, scene, ui_text
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
 PARAMS = {
     "allow_execute": False,
-    "model_path": "/models/best.pt",
+    "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",

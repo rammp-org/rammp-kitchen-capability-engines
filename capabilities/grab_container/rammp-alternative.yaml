@@ -21,9 +21,6 @@ container:
   # args replace the CMD and the node never starts. Run the node's executable
   # (`ros2 run`), never `ros2 launch`, which rejects them.
   command: ["ros2", "run", "grab_container", "grab_container_node"]
-  # The ring detector's weights (model_path) on the flatbot; they are not in the image.
-  volumes:
-    - /home/snorlax/oxo:/models:ro
   # The ring detector's YOLO runs on the GPU (the mock has none and needs none).
   gpus: all
 # Defaults for every value a deployment may change per robot or from the sheppy
@@ -35,8 +32,8 @@ params:
   # false: every goal is a dry run (grab: detect and plan; park: report), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # The YOLO segmentation weights with the ring's `grabber` class (the volume above).
-  model_path: /models/best.pt
+  # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
+  model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the
   # colour image's frame_id.
   color_topic: /wrist_camera/color/image_raw

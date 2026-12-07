@@ -8,3 +8,5 @@
 build/
 install/
 log/
+# Tooling that never runs in an image.
+capabilities/grab_container/training/
