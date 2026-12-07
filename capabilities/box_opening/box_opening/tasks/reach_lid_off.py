@@ -339,6 +339,35 @@ GRIP_RISE_LEAST_M = 0.030
 GRIP_TOUCH = True
 GRIP_TOUCH_ARM_M = 0.008
 GRIP_TOUCH_CLEAR_M = 0.0015
+# ... and the grip straight from the press comes down that way fast, then slow (owner 2026-12-04, implement all
+# speed-ups: run 4 flew all 43 mm of it at TOUCH_SPEED). At the grip's own approach speed (cfg.grip_speed, as
+# grip_descent's 'grip:approach') to GRIP_SLOW_OVER_LID_M over the knob's base as the hold has it (grip_lid_z: the
+# lid GRIP_LID_ABOVE_HELD_M over where the hold held the pads), then the last ~12 mm at TOUCH_SPEED: ONE execution,
+# watched all the way as before (the same watch, armed GRIP_TOUCH_ARM_M below where the descent starts). Re-timed
+# offline on run 4's rise top (gen_1_5's URDF, today's compliant eases): 1.62 s -> 1.07 s. Not the free-air line
+# speed (0.55): on these ~31 mm it gains 0.04 s more but peaks at 79-90 mm/s and slows into the last stretch as the
+# set-down's way down did where it slowed for its touch — replayed through this watch armed above that slow
+# stretch, the three set-downs flown at full speed (2026-11-13 01:52, 01:53, 11-17 16:40) all read "met" 0-0.1 s
+# after it (the arm catching up with its slowing reference). At the grip's speed it peaks at 68 mm/s, slowing to
+# ~44 at the last stretch — about the press's own approach into its slow leg (25-51 mm/s 0.3 s before it), which
+# the press's watch, this one, never took for a contact in 25 presses. The open fingertips stand ~11 mm over the
+# closed pads: in the fast part they meet only a lid that rose more than ~20 mm over the hold's (8.2-9.6 mm on
+# record), seen there by the same watch, later. Not flown. 0: the whole way down at TOUCH_SPEED, as before.
+GRIP_SLOW_OVER_LID_M = 0.010
+
+
+def split_way_down(chain, down, slow_z):
+    """The grip's way down `down` (joint points, top first) split where its closed pads come down to `slow_z`:
+    (the fast part's points, the slow part's) sharing the point between, or (None, `down`) where it starts at
+    or below that or ends at or above it — the whole of it slow."""
+    from box_opening.tasks.press_contact import pads_z
+
+    k = next((i for i, q in enumerate(down) if pads_z(chain, q) <= slow_z), None)
+    if k is None or k < 1 or k > len(down) - 2:
+        return None, down
+    return down[: k + 1], down[k:]
+
+
 # ... and the fingers open on the way up once the pads, as the arm measures
 # them, stand this far over where the hold held them: off the popped knob,
 # its stroke and a margin over it (press_contact.PadsAbove, Leg.send_when).
@@ -526,6 +555,12 @@ SLIPPED_ON_LIFT = "the lid slipped out of the fingers on the lift"
 # .COUNTER_TOP_CLEAR_M stands 25 mm under the counter for THIS end, the
 # hand's spheres 17 mm under its top). A lid such a touch does not feel goes
 # back on the box; it is not dropped.
+# 2026-12-04, asked to start it ~35 mm over the plan (implement all speed-ups; run 4 flew 80 mm of it, mostly air):
+# not taken. Where the slow stretch begins the reference slows and the arm catches up with it (SETDOWN_SETTLE_S's
+# note), its pads then 8-14 mm under the reference on record: from 35 mm that rise begins inside
+# SETDOWN_CREDIBLE_M, and one that outlasts the settle is the table (the lid let go up to ~27 mm over the plan);
+# what stands 35-80 mm up is met unwatched at the free-air speed. Kept 45 mm or more over the band, it is never the
+# table, however long it lasts (the set-down watch's tests). See the grip build's report of that day.
 SETDOWN_SLOW_M = 0.08
 SETDOWN_PAST_M = 0.008
 # What the watch takes for the lid meeting the table (SetdownContact):
@@ -3932,10 +3967,27 @@ def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, firs
             )
         )
     carry.gains = dp.COMPLIANT_GAINS
-    lines = []
-    q = carry.goal_joints
-    k_z = None
-    z_at = {"place:down": contact[2] + SETDOWN_SLOW_M, "place:touch": contact[2] - SETDOWN_PAST_M}
+    lines, k_z, why = _setdown_lines(chain, carry.goal_joints, hover, contact[2], quat)
+    if lines is None:
+        return None, why
+    if later:
+        # a leaning hand's own body, down the lines it flies, and what stands on the table (LaterWay.descent)
+        why = way.descent(drop, lines[0] + lines[1])
+        if why is not None:
+            return None, "the set-down (%s)" % why
+    return Carry(
+        _carry_legs(ctx, cfg, carry, lines, quat, world), lines[2], quat, drop, over_m=SETDOWN_PAST_M, k_z=k_z
+    ), None
+
+
+def _setdown_lines(chain, q, hover, contact_z, quat):
+    """The set-down's straight lines from joints `q` (where the carry ends), the hand at `quat`, at the tool's x
+    and y of `hover`: 'place:down' to SETDOWN_SLOW_M over `contact_z` (where the plan has the lid meet the table),
+    'place:touch' on to SETDOWN_PAST_M under it, and the retreat back up to the hover's height — each joint
+    points, a line the runner flies (depth_press.line_refusal) — and the hand's spring straight down where the
+    slow stretch begins, N/m, for the record: (lines, k_z, None) or (None, None, why)."""
+    lines, k_z = [], None
+    z_at = {"place:down": contact_z + SETDOWN_SLOW_M, "place:touch": contact_z - SETDOWN_PAST_M}
     for name in ("place:down", "place:touch", "place:retreat"):
         if name == "place:touch":  # the hand's spring where the slow stretch begins, for the record
             k_z = float(dp.fingertip_stiffness_z(chain, q))
@@ -3944,21 +3996,79 @@ def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, firs
         if pts is not None:
             why = dp.line_refusal(chain, pts)
         if pts is None or why is not None:
-            return None, "%s (%s)" % (name, why)
+            return None, None, "%s (%s)" % (name, why)
         lines.append([[float(v) for v in p] for p in pts])
         q = lines[-1][-1]
-    if later:
-        # a leaning hand's own body, down the lines it flies, and what stands on the table (LaterWay.descent)
-        why = way.descent(drop, lines[0] + lines[1])
-        if why is not None:
-            return None, "the set-down (%s)" % why
+    return lines, k_z, None
+
+
+def _carry_legs(ctx, cfg, carry, lines, quat, world):
+    """The carry's one execution: the carry leg, then 'place:down' (the set-down's first line) at the free-air
+    lines' speed or setdown_speed, the faster, and 'place:touch' at PLACE_TOUCH_SPEED."""
     down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
-    legs = [
+    return [
         carry,
         dp.compliant_line(ctx, "place:down", lines[0], quat, down_speed, world),
         dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED, world),
     ]
-    return Carry(legs, lines[2], quat, drop, over_m=SETDOWN_PAST_M, k_z=k_z), None
+
+
+# THE CARRY AND HOME PLANNED BEFORE THE PRESS, FLOWN (owner 2026-12-04, implement all speed-ups; run 4 of 12-04 stood
+# 2.2 s at the rise's top while the planner planned again the carry and home choose_spot_before_press had planned).
+# They are flown as planned wherever the lift planned from the grip as it is now ends within DRIFT_REPLAN_RAD of
+# where the carry was planned to start, every joint — the runner's own "planned from here": it flies any planned leg
+# from where the arm stands that near its start (runner._drifted), and the carry planned ahead of the lift has flown
+# so since 2026-10-29 (_choose_spot). Merged behind the clear the carry must start exactly where the clear ends, so
+# its path is bent onto that over its first half (REUSE_BEND, the offset fading out evenly along it), and asked
+# again all that plan_carry asked it, of the grip as it is now: the sanity gate, the chair and its user, the canister
+# under the lid as this grip takes it, the carry's height and what stands (LaterWay). The set-down's lines are solved
+# again from where the carry ends, down to where the plan now has the lid meet the table (setdown_table_z of this
+# grip) and back up, home after them as planned. Anything that does not hold: planned again, as before (the reason in
+# the lid_spot row's 'reused'). Not flown.
+REUSE_BEND = 0.5
+
+
+def reuse_carry(ctx, cfg, planned, q_from, drop, way, q_grip=None):
+    """The carry `planned` (plan_carry's, made before the press) flown from joints `q_from` — where the lift
+    planned from the grip as it is now ends — to `drop`, the spot as the set-down goes to it now (chosen_spot):
+    the comment above. `way`: the LaterWay its path is asked of; `q_grip`: the joints the knob is gripped at
+    (None: the lift's). Returns (Carry, how far its start was bent, rad, None) or (None, that, why)."""
+    from box_opening.runtime import approach
+    from box_opening.runtime import kinematics as kin
+
+    chain = approach._chain()
+    world = _full_world(ctx)
+    lead = planned.legs[0]
+    if lead.traj is None or not lead.traj.points:
+        return None, None, "no path planned"
+    q_from = [float(v) for v in q_from]
+    traj = approach.on_branch_of(lead.traj, q_from)
+    pts = np.array([[float(v) for v in p.positions] for p in traj.points], float)
+    delta = np.asarray(q_from, float) - pts[0]
+    off = float(np.abs(delta).max())
+    if off > DRIFT_REPLAN_RAD:
+        why = "it starts %.3f rad from where the lift now ends (%.2f is planned from there)" % (off, DRIFT_REPLAN_RAD)
+        return None, off, why
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+    fade = np.clip(1.0 - s / max(REUSE_BEND * float(s[-1]), 1e-9), 0.0, 1.0) if s[-1] > 0.0 else np.ones(len(s))
+    bent = [[float(v) for v in p] for p in pts + fade[:, None] * delta]
+    names = list(getattr(traj, "joint_names", None) or ctx.client.joint_names)
+    leg = dataclasses.replace(lead, traj=approach.line_trajectory(names, bent))
+    bad = sanity_violations(leg.traj, SANITY_MARGIN_RAD)
+    why = "the trajectory sanity gate (%s)" % "; ".join(bad) if bad else kin.body_refusal(chain, bent)
+    if why is None:
+        why = lid_low_over_box(ctx, bent, q_from, q_grip=q_grip) or way.path(bent)
+    if why is not None:
+        return None, off, "bent onto where the lift now ends, %s" % why
+    _quat, contact, _hover = setdown_poses(ctx, drop, held=q_from, q_grip=q_grip)
+    _R, top = chain.fk(lead.goal_joints)
+    if float(top[2]) < contact[2] + SETDOWN_SLOW_M + 0.01:
+        return None, off, "it ends %.0f mm over where the lid now meets the table" % (1000 * (top[2] - contact[2]))
+    lines, k_z, why = _setdown_lines(chain, lead.goal_joints, [float(v) for v in top], contact[2], planned.quat)
+    if lines is None:
+        return None, off, "the set-down from where it ends: %s" % why
+    legs = _carry_legs(ctx, cfg, leg, lines, planned.quat, world)
+    return Carry(legs, lines[2], planned.quat, drop, over_m=SETDOWN_PAST_M, k_z=k_z), off, None
 
 
 def carry_refusal(carry):
@@ -4337,13 +4447,19 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
 
     chain = approach._chain()
     top_z = pads_z(chain, rise[-1])
+    # the way down fast to GRIP_SLOW_OVER_LID_M over the knob's base, then slow, watched all the way (grip_down)
+    fast, slow = split_way_down(chain, down, lid_z + GRIP_SLOW_OVER_LID_M) if GRIP_SLOW_OVER_LID_M > 0 else (None, down)
     log.info(
         "[press_demo] GRIP STRAIGHT FROM THE PRESS: up %.0f mm, the fingers opening round the knob once the pads "
-        "are %.1f mm over the hold (else at the top), then down to the knob — to where the open fingertips meet the "
+        "are %.1f mm over the hold (else at the top), then down to the knob%s — to where the open fingertips meet the "
         "lid, or the closed pads %.0f mm under the lid at %.3f (%.0f mm over where the press held them)"
         % (
             1000 * (top_z - pads_z(chain, seen["held_joints"])),
             1000 * GRIP_OPEN_ABOVE_HELD_M,
+            ""
+            if fast is None
+            else ", at the grip's speed to %.0f mm over the knob's base, then slowly, watched all the way"
+            % (1000 * GRIP_SLOW_OVER_LID_M),
             1000 * GRIP_BELOW_LID_M,
             lid_z,
             1000 * GRIP_LID_ABOVE_HELD_M,
@@ -4430,7 +4546,17 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
         return _MISSED if _way_back(ctx, cfg, runner, way, q_top, dp.DepthPress(free=True)) is None else 1
     touch = None
     if GRIP_TOUCH:
-        res, touch = grip_down(ctx, runner, chain, down, quat, world, 0, held_z=held_z)
+        res, touch = grip_down(
+            ctx,
+            runner,
+            chain,
+            slow,
+            quat,
+            world,
+            0,
+            held_z=held_z,
+            fast=None if fast is None else (fast, cfg.grip_speed),
+        )
     else:
         lower = dp.compliant_line(ctx, "grip:down", down, quat, dp.TOUCH_SPEED, world)
         res = runner.run(
@@ -4490,27 +4616,34 @@ def _grip_from_hold(ctx, cfg, runner, eyes, way, seen, room):
     return _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, 0, room, back_out, miss)
 
 
-def grip_down(ctx, runner, chain, down, quat, world, attempt, held_z=None):
+def grip_down(ctx, runner, chain, down, quat, world, attempt, held_z=None, fast=None):
     """Every grip's last stretch down to the knob, watched (GRIP_TOUCH): from where the arm stands at
     rest at `down`'s first joints (runner.wait_still first), 'grip:down' along `down` at TOUCH_SPEED, an
     execution of its own that hosts nothing, so its contact watch is polled from the first moment
-    (client.execute polls a stop_when only once what an execution hosts has run). The watch is a
-    PressContact on the closed pads' point, armed GRIP_TOUCH_ARM_M below where the descent starts, cut
-    where the open fingertips meet something (past 0): any contact is taken for the lid, and the very
-    next thing sent is 'grip:settle' (_grip_at_touch). Noted 'grip_watch': the attempt (0: straight
-    from the press), whether the wait for rest timed out, whether it met something and the watch's
-    record; `held_z` where the press held the pads, for the touch's note. Returns (the descent's results, the watch):
-    the settle's in place of the descent's where it started and stopped part way, the arm neither at the touch nor
-    up off it — the callers' STOP for a way down stopped part way, the springs let go, never the close."""
+    (client.execute polls a stop_when only once what an execution hosts has run). With `fast` (the
+    points of the way down above `down`, and the speed they fly at: the grip straight from the press,
+    GRIP_SLOW_OVER_LID_M), 'grip:approach' along those first, the same execution, from rest at their first
+    joints. The watch is a PressContact on the closed pads' point, armed GRIP_TOUCH_ARM_M below where the
+    descent starts, cut where the open fingertips meet something (past 0): any contact is taken for the
+    lid, and the very next thing sent is 'grip:settle' (_grip_at_touch). Noted 'grip_watch': the attempt
+    (0: straight from the press), whether the wait for rest timed out, whether it met something, how far
+    the fast part came down (`fast_mm`) and the watch's record; `held_z` where the press held the pads, for
+    the touch's note. Returns (the descent's results, the watch): the settle's in place of the descent's
+    where it started and stopped part way, the arm neither at the touch nor up off it — the callers' STOP
+    for a way down stopped part way, the springs let go, never the close."""
     from box_opening.tasks.press_contact import PressContact, pads_z
 
     still = runner.wait_still("grip:down")  # from rest: the pads lag a reference that starts from rest, armed below it
     lower = dp.compliant_line(ctx, "grip:down", down, quat, dp.TOUCH_SPEED, world)
-    top_z, end_z = pads_z(chain, down[0]), pads_z(chain, down[-1])
+    legs = [lower]
+    if fast is not None:
+        pts, speed = fast
+        legs = [dp.compliant_line(ctx, "grip:approach", pts, quat, speed, world), lower]
+    top_z, end_z = pads_z(chain, down[0] if fast is None else fast[0][0]), pads_z(chain, down[-1])
     # stopped where the open fingertips meet the lid (or a knob), nothing pressed on down past it
     touch = PressContact(chain, ctx.client, end_z, top_z - GRIP_TOUCH_ARM_M, 0.0, end_z, cut=True)
-    lower.stop_when = touch
-    res = runner.run([lower], execute=True)
+    legs[0].stop_when = touch
+    res = runner.run(legs, execute=True)
     settled = None
     if all(r.ok for r in res) and touch.contact is not None:
         settled, stopped = _grip_at_touch(ctx, runner, chain, touch, quat, world, attempt, held_z)
@@ -4524,6 +4657,7 @@ def grip_down(ctx, runner, chain, down, quat, world, attempt, held_z=None):
         still_timed_out=None if still is None else bool(still[1]),
         met=touch.contact is not None,
         settled=settled,
+        fast_mm=None if fast is None else round(1000 * (top_z - pads_z(chain, down[0])), 1),
         contact=touch.record(),
     )
     return res, touch
@@ -5157,6 +5291,130 @@ def _lift_top(ctx, cfg, runner, attempt):
     return False, pos >= GRIPPER_CMD_CLOSED - GripperWait.AT_TARGET_TOL, detail
 
 
+class LiftSlip:
+    """SLIP_CHECK on the way up (owner 2026-12-04, implement all speed-ups: run 4's lift stood 1.2 s with the
+    knuckle read at its top): where the lift flies in one execution with the clear, the carry and the set-down
+    (_close_and_carry, a carry planned ahead), the fingers are read as the lift and the clear fly, not standing at
+    the lift's top. It rides that execution's stop_when (riding: with the set-down's watch), polled ~20 Hz, each
+    poll taking the newest /joint_states knuckle and never waiting for one (client.knuckle_after, no timeout).
+    Judged as _lift_top judges it standing (fingers_at_rest, fingers_hold), over the readings it got: a reading
+    outside the grip `band` is the lid out of the fingers — the knob held 0.41-0.45 and a close on air 0.77-0.79,
+    100 mrad and more from the band's closed end, so no flicker does it; LIFT_TOP_STILL_READS in a row within
+    GripperWait.SETTLE_TOL of the first of them in the band is the lid held (and a reading outside it later still
+    a slip); not settled LIFT_TOP_READ_S after the first reading, a knuckle whose later half stands more than
+    SETTLE_TOL toward shut of its earlier half (`closing`) has not got the knob. A slip stops the flight there
+    (True), the lid taken to be on the box as at the lift's top. Read only until the reference reaches the end of
+    the lift's legs (`lifted`: how many, the carry's start in runner.last_retime's seg_start_fracs; not known, the
+    whole flight): past it the lid is away from the box, and a slip is found at the table, as before
+    (_release_and_home). There, a knuckle not yet settled is judged as at the bound: LIFT_TOP_STILL_READS readings
+    or more whose later half stands toward shut of their earlier half are a slip, seen there, the lid at the
+    clear's end; fewer, the band on the last of them. No reading at all: nothing says the lid left them
+    (fingers_hold), as at the top."""
+
+    def __init__(self, ctx, band, runner, lifted):
+        self.ctx, self.band, self.runner, self.lifted = ctx, [float(v) for v in band], runner, int(lifted)
+        self.after = time.monotonic()  # a reading from here on, as the close goes out
+        self.until = None  # the flight's fraction the reading ends at (False: not known — to its end)
+        self.reads = []  # (position, arrival stamp) of each newest reading a poll took
+        self.held = False  # settled in the band: from then on only the band is asked
+        self.slipped = False
+        self.closing_rad = None
+        self.detail = None
+        self.at = None  # the flight's fraction where the slip was seen
+        self.failed = None  # what reading the knuckle raised: nothing more is read, the lid judged at the table
+        self.ended = False  # the reading ended where the lift's legs do: judged once more there (_at_end)
+        self._ref, self._n = None, 0  # the reading a settle counts from, and how many in a row stand within it
+
+    def _until(self):
+        fracs = (getattr(self.runner, "last_retime", None) or {}).get("seg_start_fracs") or []
+        return float(fracs[self.lifted]) if len(fracs) > self.lifted else False
+
+    def __call__(self, progress):
+        if self.slipped:
+            return True
+        if self.until is None:
+            self.until = self._until()
+        if self.failed is not None or self.ended:
+            return False  # the lid away from the box, or the read failed: nothing more is read here
+        if self.until is not False and float(progress) >= self.until:
+            self.ended = True  # the lift's legs end: what was read is judged as at the bound, and no more read
+            why = self._at_end()
+            if why is not None:
+                self.slipped, self.detail, self.at = True, why, float(progress)
+            return self.slipped
+        try:
+            got = self.ctx.client.knuckle_after(self.after, 0.0)
+        except Exception as e:  # noqa: BLE001 -- never the flight's: said in its row, the lid judged at the table
+            self.failed = "%s: %s" % (type(e).__name__, e)
+            return False
+        if got is None:
+            return False
+        self.after = got[1]
+        self.reads.append((float(got[0]), float(got[1])))
+        why = self._judge()
+        if why is not None:
+            self.slipped, self.detail, self.at = True, why, float(progress)
+        return self.slipped
+
+    def _judge(self):
+        """Why the readings so far say the lid left the fingers, or None."""
+        pos, at = self.reads[-1]
+        if not fingers_hold(True, pos, self.band):
+            return "grip %.3f vs band %s on the way up" % (pos, self.band)
+        if self.held:
+            return None
+        if self._ref is None or abs(pos - self._ref) > GripperWait.SETTLE_TOL:
+            self._ref, self._n = pos, 1
+        else:
+            self._n += 1
+        if self._n >= LIFT_TOP_STILL_READS:
+            self.held = True  # settled in the band
+            return None
+        if at - self.reads[0][1] < LIFT_TOP_READ_S:
+            return None
+        return self._at_end()
+
+    def _at_end(self):
+        """The knuckle not settled at the bound (LIFT_TOP_READ_S, or where the reading ends): why it has not got
+        the knob — still closing toward shut over LIFT_TOP_STILL_READS readings or more — or None, the band on the
+        last reading (in it: every reading was asked)."""
+        if self.held or self.slipped or len(self.reads) < LIFT_TOP_STILL_READS:
+            return None
+        seen = [p for p, _t in self.reads]
+        half = len(seen) // 2
+        self.closing_rad = sum(seen[-half:]) / half - sum(seen[:half]) / half
+        if self.closing_rad > GripperWait.SETTLE_TOL:
+            return "grip %.3f on the way up, still closing toward shut (%.1f mrad over %.2f s)" % (
+                seen[-1],
+                1000 * self.closing_rad,
+                self.reads[-1][1] - self.reads[0][1],
+            )
+        self.held = True  # a flicker by a count: in the band on its last
+        return None
+
+    def riding(self, inner):
+        """The stop_when of the execution it reads in: this and `inner` (the set-down's watch, or None), both
+        asked at every poll (_Riding)."""
+        return _Riding(self, inner)
+
+    def record(self):
+        """What the 'lift_top' row keeps of the read on the way up (its keys as _lift_top's)."""
+        last = self.reads[-1][0] if self.reads else None
+        return dict(
+            knuckle=None if last is None else round(last, 3),
+            band=self.band,
+            held=not self.slipped,
+            settled=self.held and self.closing_rad is None,
+            closing=self.slipped and self.closing_rad is not None,
+            closing_mrad=None if self.closing_rad is None else round(1000 * self.closing_rad, 1),
+            reads=len(self.reads),
+            read_s=round(self.reads[-1][1] - self.reads[0][1], 3) if self.reads else 0.0,
+            on_the_way=True,  # read as the lift and the clear flew, not standing at the lift's top
+            at=None if self.at is None else round(self.at, 3),
+            **({"failed": self.failed} if self.failed is not None else {}),
+        )
+
+
 def grip_knob_circle(color):
     """The knob's circle in the wrist's close-up at the grip (BGR): (u, v,
     r) px — of HoughCircles' within GRIP_SHOT_R_PX, the one centred lowest
@@ -5622,17 +5880,19 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
     """The hand down round the knob, the fingers open, the hand at `quat`:
     the close, judged by the grip band, then the lift, the clear, the carry
     and the set-down, all planned while the hand came down (`ahead`,
-    grip_ahead's) — and the release and home (_release_and_home); where no
-    carry and home planned ahead, the lift and the clear alone and the spot
-    look there (choose_and_carry). With SLIP_CHECK the close and the lift
-    are ONE execution, the fingers are read at the lift's top (_lift_top),
-    and only a lid still in them goes on: the clear and what follows it as
-    ONE execution from there (the set-down's watch on it), or the clear
-    alone, the carry planned while it flies. Off: the close and all of it
-    ONE execution, as before. `back_out(why, opened=True)`: the
-    hand's way off the knob, nothing lifted — no lift to fly, or one that
-    did not start; `miss(detail, on_air, empty=False, lifted=False)`: a close that did not hold,
-    or (`lifted`) a lid that slipped out of the fingers on the lift. Each
+    grip_ahead's) — ONE execution after the close, the set-down's watch on
+    it, and with SLIP_CHECK the fingers read as the lift and the clear fly
+    (LiftSlip: a lid that leaves them stops it there) — then the release and
+    home (_release_and_home). Where no carry and home planned ahead: with
+    SLIP_CHECK the close and the lift, the fingers read standing at its top
+    (_lift_top), then the clear alone, the carry planned while it flies (a
+    watch on the way up could not be polled through that plan); off, the
+    close, the lift and the clear ONE execution, the carry planned while it
+    flies; and the spot's stop at the clear's end (choose_and_carry).
+    `back_out(why, opened=True)`: the hand's way off the knob, nothing
+    lifted — no lift to fly, or one that did not start; `miss(detail,
+    on_air, empty=False, lifted=False)`: a close that did not hold, or
+    (`lifted`) a lid that slipped out of the fingers on the lift. Each
     returns what this does: the exit code, or its caller's sentinel. A lift
     the runner refuses after the close, the arm standing past its drift gate
     from where the lift was planned from (the close pulled the hand, or the
@@ -5646,8 +5906,12 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         lift, why = plan_lift(ctx, cfg, ctx.client.joints(), quat)
     if lift is None:
         return back_out("the lid has no way off the box (%s) — not gripping it" % why, opened=closed)
-    # closed once the arm stands still: the hand where it came down to, not
-    # where it is settling past (Leg.send_when_still)
+    # The close goes out as the way down ends, as before blocking and judged by the grip band. It waited for
+    # the arm to stand still first (Leg.send_when_still: the hand where it came down to, not where it settles
+    # past); owner 2026-12-04 (implement all speed-ups: no standing wait longer than needed), no more: the pads
+    # take ~0.3 s from the pre-shape to the knob (the close on it 0.50 s in all, 12-03 21:41 and 12-04 21:31),
+    # longer than the hand's last millimetres of settling after a way down at TOUCH_SPEED, and the lift waits
+    # for the close. Not flown.
     close = _gripper_leg(
         ctx,
         PlanState(joints=None, chain=0),
@@ -5655,21 +5919,24 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         GRIPPER_CMD_CLOSED,
         world,
         verify=band_verify(cfg.grip_band),
-        send_when_still=True,
     )
-    shots = []  # the close-up, taken once the arm stands still (GRIP_SHOT_R_PX)
-    close.when_still = lambda: shots.append(_GripShot(eyes[1], ctx.model, attempt))
+
+    def shoot():
+        # the close-up (GRIP_SHOT_R_PX's record), taken as the close goes out, the fingers still open round the
+        # knob: the wrist's frame copied, kept and measured on threads (_GripShot), nothing stops for it; noted
+        # once the close and what flies with it are over
+        return [] if closed else [_GripShot(eyes[1], ctx.model, attempt)]
+
     # the spot, its carry and home after it planned while the hand came
     # down: the close, then the lid lifted, carried and set down without a
     # stop. A close that fails stops before anything lifts
     one = placed is not None and placed.carry is not None
-    # SLIP_CHECK: the close and the lift fly, and what follows the lift today flies from its top once the
-    # fingers there read the lid still in them (_lift_top)
+    # (where nothing was planned ahead, SLIP_CHECK: the close and the lift fly, and the clear flies from its top
+    # once the fingers there read the lid still in them, _lift_top)
     lifting = [*([] if closed else [close]), *lift.legs[:1]]  # (closed: the knob is held already)
     if one:
-        # the set-down's watch rides the execution that holds the touch: the lift's with the switch off, the
-        # clear's from the lift's top with it on
-        rides = [*lift.legs[1:], *placed.carry.legs] if SLIP_CHECK else [*lift.legs, *placed.carry.legs]
+        # the set-down's watch, and SLIP_CHECK's on the way up, ride the one execution from the lift on
+        rides = [*lift.legs, *placed.carry.legs]
         # the runner gates every leg before anything moves: a carry it would refuse is not flown merged with
         # the close and the lift (nothing would close), the lift goes alone and the carry is chosen after it
         gate = runner.refusal(placed.carry.legs)
@@ -5682,9 +5949,8 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         elif not _one_execution(rides):
             # a carry that would fly as another would set the lid down unwatched
             log.info(
-                "[press_demo] the %s and the carry planned ahead would not fly as one execution, which the "
+                "[press_demo] the lift and the carry planned ahead would not fly as one execution, which the "
                 "set-down's watch rides: the lift alone, then the carry planned at its top"
-                % ("clear" if SLIP_CHECK else "lift")
             )
             one = False
     gate = runner.refusal(lift.legs)
@@ -5692,12 +5958,12 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         return back_out("the lid has no way off the box (%s: %s) — not gripping it" % gate, opened=closed)
     carried = None
     search = None
+    slip = None  # SLIP_CHECK's read on the way up, where the lift flies with the carry (LiftSlip)
     if not SLIP_CHECK:
         ctx.lid_lifted = lift  # the lid's way back onto the box, for a STOP before the carry (put_lid_back)
     if one:
         carry, drop = placed.carry, placed.drop
         flying = [close, *lift.legs, *carry.legs]
-        from_top = [*lift.legs[1:], *carry.legs]
         # where this set-down feels no table the lid goes on to another spot, chosen on the map this one was
         search = SpotSearch(
             ctx,
@@ -5734,47 +6000,38 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             table=table_note(ctx, placed.table_z, placed.spot_z, placed.passed),
             pooled=pooled_note(ctx, runner, placed.room, drop),  # the wrist's look-pose frame pooled in: shadow
             spot=1,  # the run's first spot for the lid (a set-down that feels no table goes on to a second)
+            # the carry and home planned before the press, flown as planned (CarrySearch._reuse), or why not
+            reused=placed.reused,
         )
         _say_spot(ctx, eyes, (drop, placed.tier, placed.says), placed.refused, placed.tmap, placed.table_z)
+        log.info(
+            "[press_demo] CLOSE, then ONE MOTION: %s — %.0f mm straight up%s, %.0f mm back toward the arm, to "
+            "[%.2f, %.2f] and down onto the table, %s"
+            % (
+                ", ".join(lg.name for lg in flying[1:]),
+                1000 * _lift_m(ctx, lift),
+                ", the fingers read on the way up (a lid that leaves them stops it there)" if SLIP_CHECK else "",
+                1000 * lift.back_m,
+                drop.xyz[0],
+                drop.xyz[1],
+                _touch_says(carry, search.after_this()),
+            )
+        )
+        _video(
+            ctx,
+            "CLOSE on the knob, then ONE MOTION: LIFT%s, CLEAR, CARRY to [%.2f, %.2f] (%s) and SET DOWN, "
+            "let go where it meets the table"
+            % (" (the fingers read on the way)" if SLIP_CHECK else "", drop.xyz[0], drop.xyz[1], placed.tier),
+        )
+        watch_setdown(ctx, flying, carry)  # where the lid meets the table, watched
         if SLIP_CHECK:
-            log.info(
-                "[press_demo] CLOSE, then the LIFT %.0f mm straight up, the fingers read at its top; then ONE "
-                "MOTION: %s — %.0f mm back toward the arm, to [%.2f, %.2f] and down onto the table, %s"
-                % (
-                    1000 * _lift_m(ctx, lift),
-                    ", ".join(lg.name for lg in from_top),
-                    1000 * lift.back_m,
-                    drop.xyz[0],
-                    drop.xyz[1],
-                    _touch_says(carry, search.after_this()),
-                )
-            )
-            _video(
-                ctx,
-                "CLOSE on the knob, LIFT and read the fingers, then ONE MOTION: CLEAR, CARRY to [%.2f, %.2f] (%s) "
-                "and SET DOWN, let go where it meets the table" % (drop.xyz[0], drop.xyz[1], placed.tier),
-            )
-            res = runner.run(lifting, execute=True)
-        else:
-            log.info(
-                "[press_demo] CLOSE, then ONE MOTION: %s — %.0f mm straight up, %.0f mm back toward the arm, to "
-                "[%.2f, %.2f] and down onto the table, %s"
-                % (
-                    ", ".join(lg.name for lg in flying[1:]),
-                    1000 * _lift_m(ctx, lift),
-                    1000 * lift.back_m,
-                    drop.xyz[0],
-                    drop.xyz[1],
-                    _touch_says(carry, search.after_this()),
-                )
-            )
-            _video(
-                ctx,
-                "CLOSE on the knob, then ONE MOTION: LIFT, CLEAR, CARRY to [%.2f, %.2f] (%s) and SET DOWN, "
-                "let go where it meets the table" % (drop.xyz[0], drop.xyz[1], placed.tier),
-            )
-            watch_setdown(ctx, flying, carry)  # where the lid meets the table, watched
-            res = runner.run(flying, execute=True)
+            # the fingers read as the lift and the clear fly (LiftSlip), riding the execution's stop_when with the
+            # set-down's watch; nothing stands at the lift's top for them (owner 2026-12-04)
+            slip = LiftSlip(ctx, cfg.grip_band, runner, len(lift.legs))
+            lead = lift.legs[0]
+            lead.stop_when = slip.riding(lead.stop_when)
+        shots = shoot()
+        res = runner.run(flying, execute=True)
     else:
         if placed is not None and placed.carry is None:
             log.info(
@@ -5797,6 +6054,7 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
                 )
             )
             _video(ctx, "%sLIFT %.0f mm, read the fingers, CLEAR the box" % (then, 1000 * _lift_m(ctx, lift)))
+            shots = shoot()
             res = runner.run(lifting, execute=True)
         else:
             log.info(
@@ -5812,6 +6070,7 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             # best spot from where the clear ends (carry_ahead): flown after the
             # lift where the spot chosen there is the same
             _video(ctx, "%sLIFT %.0f mm and CLEAR the box" % (then, 1000 * _lift_m(ctx, lift)))
+            shots = shoot()
             res = runner.run(flying, execute=True, lookahead=lambda end: carry_ahead(ctx, cfg, eyes, end, room=room))
             carried = _lookahead(runner)
     grip = [r for r in res if r.leg_name in ("grip:open", "grip:close")]
@@ -5831,6 +6090,8 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         log.info("[press_demo] LID GRIPPED — %s" % grip[-1].detail)
     moves = [r for r in res if r.leg_name not in ("grip:open", "grip:close")]
     last = moves[-1] if moves else res[-1]
+    if slip is not None and slip.slipped:
+        return _slipped_on_the_way(ctx, runner, slip, attempt, miss)
     if not moves or not all(r.ok for r in moves):
         if not closed and len(moves) == 1 and last.outcome == "refused":
             # the runner refused the plan-free lift planned ahead (its drift gate): the arm stands past it from
@@ -5854,25 +6115,30 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
                 % (last.detail or last.outcome)
             )
         if SLIP_CHECK:
-            # stopped part way up, or lost word of, the fingers never read at a top: the knob was held at the
-            # close, and the record says the lid is in them, as it did with the close and all after it one
-            # execution
+            # stopped part way up, or lost word of, the fingers never read at a top (nor to a verdict on the way
+            # up): the knob was held at the close, and the record says the lid is in them, as it did with the
+            # close and all after it one execution
             said = gripped if closed else grip[-1].detail
             runner.note("reach_grip_result", ok=True, detail=said, attempt=attempt)
             log.info("[press_demo] LID GRIPPED — %s" % said)
         log.info(
             "[press_demo] STOP: the %s %s during %s (%s) — the arm holds the lid"
             % (
-                "lid's way from the box to the table" if one and not SLIP_CHECK else "lift",
+                "lid's way from the box to the table" if one else "lift",
                 "stopped" if moved else "did not start",
-                rp._in_flight(lifting if SLIP_CHECK else flying, last, runner.last_retime),
+                rp._in_flight(lifting if SLIP_CHECK and not one else flying, last, runner.last_retime),
                 last.detail or last.outcome,
             )
         )
         if moved:
             rp.let_go(ctx)
         return 1
-    if SLIP_CHECK:
+    if slip is not None:
+        # read on the way up and back, the lid still in the fingers: said once it is off the box and on the
+        # table, never before a lid that slipped out on the way could have stopped it
+        _held_on_the_way(ctx, runner, slip, attempt, gripped if closed else grip[-1].detail)
+        ctx.lid_lifted = lift  # the lid's way back onto the box, for a STOP after the set-down (put_lid_back)
+    elif SLIP_CHECK:
         held, shut, detail = _lift_top(ctx, cfg, runner, attempt)
         if not held:
             # the lid on the box, not lifted: a grip that held nothing. Nothing after the lift flies, and
@@ -5883,20 +6149,12 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         runner.note("reach_grip_result", ok=True, detail=said, attempt=attempt)
         log.info("[press_demo] LID GRIPPED — %s" % said)
         ctx.lid_lifted = lift  # the lid's way back onto the box, for a STOP before the carry (put_lid_back)
-        if one:
-            watch_setdown(ctx, from_top, carry)  # where the lid meets the table, watched
         # while the clear flies, the carry to the scene camera's best spot from where it ends (carry_ahead):
-        # flown after it where the spot chosen there is the same. Nothing is planned on the one-motion shape's,
-        # whose set-down's watch is polled from its first sample
-        res = runner.run(
-            from_top,
-            execute=True,
-            lookahead=None if one else (lambda end: carry_ahead(ctx, cfg, eyes, end, room=room)),
-        )
-        carried = None if one else _lookahead(runner)
+        # flown after it where the spot chosen there is the same
+        res = runner.run(from_top, execute=True, lookahead=lambda end: carry_ahead(ctx, cfg, eyes, end, room=room))
+        carried = _lookahead(runner)
         last = res[-1]
         if not all(r.ok for r in res):
-            way = "lid's way to the table" if one else "clear"
             if len(res) == 1 and not _started(last) and last.outcome == "refused":
                 # refused by the run's own checks before anything went out (the driver never saw it): the arm
                 # stands at the lift's top, holding the lid over the box, which goes back on it the way it came
@@ -5906,13 +6164,11 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
                     ctx,
                     cfg,
                     runner,
-                    "the %s from the lift's top was refused before it started (%s)"
-                    % (way, last.detail or last.outcome),
+                    "the clear from the lift's top was refused before it started (%s)" % (last.detail or last.outcome),
                 )
             log.info(
-                "[press_demo] STOP: the %s from the lift's top %s during %s (%s) — the arm holds the lid"
+                "[press_demo] STOP: the clear from the lift's top %s during %s (%s) — the arm holds the lid"
                 % (
-                    way,
                     "stopped" if _started(last) else "did not start",
                     rp._in_flight(from_top, last, runner.last_retime),
                     last.detail or last.outcome,
@@ -5921,12 +6177,59 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             if _started(last):
                 rp.let_go(ctx)
             return 1
-        flying = from_top
     if not one:
         return choose_and_carry(ctx, cfg, runner, eyes, ahead=carried)
     if last.flown_traj is not None:
         rp._note_flight(runner, "reach_carry_flight", [lg.name for lg in merge_groups(flying)[-1]], last)
     return _release_and_home(ctx, cfg, runner, carry, drop, placed.tier, placed.home, None, search=search)
+
+
+class _Riding:
+    """One execution's stop_when asking two watches at every poll: `inner` (the set-down's, SetdownContact, or
+    None) and `slip` (LiftSlip: the fingers read on the way up). True where either says the flight stops."""
+
+    def __init__(self, slip, inner):
+        self.slip, self.inner = slip, inner
+
+    def __call__(self, progress):
+        stop = bool(self.inner(progress)) if self.inner is not None else False
+        return self.slip(progress) or stop
+
+
+def _held_on_the_way(ctx, runner, slip, attempt, said):
+    """The lid read in the fingers as the lift and the clear flew (LiftSlip, no slip seen): noted 'lift_top' as
+    the read at the lift's top was, said on the console, and the grip noted held ('reach_grip_result')."""
+    got = slip.record()
+    runner.note("lift_top", attempt=attempt, **got)
+    if got["knuckle"] is None:
+        log.info(
+            "[press_demo] LIFT: no fresh knuckle reading came on the way up — the fingers cannot be read, taken as "
+            "holding the lid, as at the table"
+        )
+    else:
+        log.info(
+            "[press_demo] LIFT: grip %.3f vs band %s, read %d times on the way up — the lid was in the fingers"
+            % (got["knuckle"], got["band"], got["reads"])
+        )
+    runner.note("reach_grip_result", ok=True, detail=said, attempt=attempt)
+    log.info("[press_demo] LID GRIPPED — %s" % said)
+
+
+def _slipped_on_the_way(ctx, runner, slip, attempt, miss):
+    """The lid seen to leave the fingers as the lift or the clear flew (LiftSlip), the flight stopped there: as a
+    slip at the lift's top (_lift_top), the lid taken to be on the box, a grip that held nothing — miss(...,
+    lifted=True), the way back solved from where the arm stands. The fingers read once more, standing, once they
+    stop changing (fingers_at_rest): shut on nothing they back out shut, else they open first. Noted 'lift_top'."""
+    rest = fingers_at_rest(ctx)
+    pos = rest.pos if rest.pos is not None else slip.reads[-1][0]
+    runner.note("lift_top", attempt=attempt, **slip.record(), rest_knuckle=None if pos is None else round(pos, 3))
+    detail = "%s: %s" % (SLIPPED_ON_LIFT, slip.detail)
+    log.info(
+        "[press_demo] LID SLIPPED on the way up, %.0f%% of the flight (%s) — stopped there; the lid is taken to be on "
+        "the box: a grip that held nothing" % (100 * float(slip.at or 0.0), detail)
+    )
+    _video(ctx, "LID SLIPPED out of the fingers on the lift: the lid is on the box")
+    return miss(detail, True, pos >= GRIPPER_CMD_CLOSED - GripperWait.AT_TARGET_TOL, lifted=True)
 
 
 # ---- the lid's spot, before the press --------------------------------------
@@ -5969,43 +6272,83 @@ class PressSpot:
     refused: list = field(default_factory=list)
     turn: float = 0.0
     spent_s: float = 0.0
+    # what was planned to it before the press, flown after it where the grip is near enough where it was planned
+    # from (reuse_carry): the carry from where the lift was to end, home after its set-down (plan_home_after's
+    # legs), the joints the knob was to be gripped at
+    carry: object = None
+    home: list = None
+    q_grip: list = None
 
 
-def lift_before_press(ctx, cfg, stroke, top_z):
+# THE GRIP THE SPOT BEFORE THE PRESS IS PLANNED FROM (owner 2026-12-04, implement all speed-ups). The carry and home
+# chosen before the press fly after it as planned only where the grip after it ends the lift near where they were
+# planned from (reuse_carry), and the press holds the knob where the pads meet it, not where the cameras put the
+# top. Planned from the cameras' top, the grip of every run from 2026-12-02 19:21 to 12-04 21:31 (6) came 36-53 mm
+# over the one the plan before the press had — the cameras' top 12-29 mm under the button's, and the pads meeting
+# it FINGERS_PAST_MODEL_M past the point the heights go by — and none would have flown. Planned from where the hold
+# is likeliest: the higher of the cameras' top and the measured table and the container model's own height (its
+# dims: the lid's top over its base; the press's slow band goes by the same that day), as the pads meet it —
+# FINGERS_PAST_MODEL_M past that, and their lowest corner past their middle where the hand leans (met_top_z read
+# back); those 6 held -11..+6 mm from it. The spot's search, its carry and home are planned from that grip and the
+# table the set-down will go by with it (setdown_table_z), as they are planned again after the press. False: the
+# cameras' top, as before.
+GRIP_AT_EXPECTED_HOLD = True
+
+
+def expected_hold_z(ctx, stroke, top_z, table_z):
+    """Where the press's hold is likeliest to hold the pads (the point the heights go by) on the button: the
+    higher of the cameras' top `top_z` and the table `table_z` and the container model's height, as the pads of
+    `stroke`'s hand meet it (GRIP_AT_EXPECTED_HOLD's note)."""
+    top = max(float(top_z), float(table_z) + float(ctx.model.dims[2]))
+    return top + FINGERS_PAST_MODEL_M + fingers.pad_corner_below_m(dp._lean_deg(stroke.quat))
+
+
+def lift_before_press(ctx, cfg, stroke, lid_z):
     """The grip and the lift as they will be, before the press: the proof's stroke (`stroke`: the hand turned
-    down over the cameras' button at stroke.q0), at its own attitude, its way down onto the cameras' top `top_z`
-    (grip_descent), then the lift and the clear (plan_lift): (LiftOff, the joints the knob is held at, None) or
-    (None, None, why)."""
+    down over the cameras' button at stroke.q0), at its own attitude, one straight line from there to where its
+    closed pads stand GRIP_BELOW_LID_M under the lid at `lid_z` (grip_descent's end; down, or up where the grip
+    stands over the stroke's start: GRIP_AT_EXPECTED_HOLD), then the lift and the clear (plan_lift): (LiftOff,
+    the joints the knob is held at, None) or (None, None, why)."""
     from box_opening.runtime import approach
 
     chain = approach._chain()
     quat = [float(v) for v in stroke.quat]
-    grip, why = grip_descent(chain, cfg, [float(v) for v in stroke.q0], quat, top_z)
-    if grip is None:
-        return None, None, why
-    q_grip = [float(v) for v in grip.legs[-1][1][-1]]
+    q0 = [float(v) for v in stroke.q0]
+    R0, t0 = chain.fk(q0)
+    R0, t0 = np.asarray(R0, float), np.asarray(t0, float)
+    pad0 = t0 + R0 @ np.asarray(dp.DOWN_CONTACT_TOOL, float)
+    tool_z = float(t0[2]) + (float(lid_z) - GRIP_BELOW_LID_M - float(pad0[2]))  # the attitude held: tool as pads
+    pts, why = chain.straight_line(q0, [float(t0[0]), float(t0[1]), tool_z], quat)
+    if pts is None:
+        return None, None, "the grip's way down is not a straight line the arm can fly (%s)" % why
+    q_grip = [float(v) for v in pts[-1]]
     lift, why = plan_lift(ctx, cfg, q_grip, quat)
     if lift is None:
         return None, None, why
     return lift, q_grip, None
 
 
-def _carry_before_press(ctx, cfg, stroke, drop, tmap, table_z, plain):
+def _carry_before_press(ctx, cfg, stroke, drop, tmap, table_z, plain, spot_z=None):
     """The lid's way to `drop` as choose_spot_before_press asks it: from where the lift will end (`plain`:
     lift_before_press's (LiftOff, the joints the knob is held at), the grip at the stroke's own attitude), the
-    carry, the hand turning on it to the set-down's toward_bowl (plan_carry, its path asked as every carry's:
-    LaterWay), and home after its set-down (plan_home_after): (the hand's turn on the carry, rad: carry_turn;
-    None) or (that turn, why)."""
+    carry to it on the table the set-down will go by (`spot_z`, setdown_table_z's of that grip; None: the cameras'
+    `table_z`), as the set-down after the press goes to it (_on_table), the hand turning on it to the set-down's
+    toward_bowl (plan_carry, its path asked as every carry's: LaterWay), and home after its set-down
+    (plan_home_after): (the hand's turn on the carry, rad: carry_turn; the Carry, home's legs, None) or (that turn,
+    None, None, why) — kept, they fly after the press where reuse_carry finds them still its own."""
     _abort_check(ctx)
+    spot_z = float(table_z) if spot_z is None else float(spot_z)
+    drop = _on_table(ctx, drop, spot_z)
     turn = carry_turn(ctx, stroke.quat, drop)
     lift, q_grip = plain
     q_end = [float(v) for v in lift.legs[-1].goal_joints]
-    way = LaterWay.over(ctx, tmap, table_z, table_z, q_end, q_grip=q_grip)
+    way = LaterWay.over(ctx, tmap, table_z, spot_z, q_end, q_grip=q_grip)
     carry, why = plan_carry(ctx, cfg, q_end, drop, way=way, first=True)
+    home = None
     if carry is not None:
         _abort_check(ctx)  # a plan cut short by the Ctrl+C is no refusal: never the next spot
-        _home, why = plan_home_after(ctx, cfg, carry)
-    return turn, why
+        home, why = plan_home_after(ctx, cfg, carry)
+    return turn, (None if home is None else carry), home, why
 
 
 # The spot before the press is chosen only while the rest of the run still fits in its time (RunClock): the
@@ -6043,8 +6386,10 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
     passed, refused, offered = SpotsPassed(), [], set()
     rest = list(pd.rest_joints(cfg))
     seeds = (look_joints(rest), rest)
+    # the lid the grip is planned at (GRIP_AT_EXPECTED_HOLD), the table the set-down goes by with it, the grip
+    made = {"lid_z": None, "spot_z": table_z, "q_grip": None}
 
-    def end(why, drop=None, tier=None, says=None, turn=0.0, tmap=None):
+    def end(why, drop=None, tier=None, says=None, turn=0.0, tmap=None, carry=None, home=None):
         spent = time.monotonic() - t0
         runner.note(
             "lid_spot_before",
@@ -6056,22 +6401,34 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
             carry_turn_deg=round(math.degrees(turn), 1),  # the hand's turn on the carry, to toward_bowl
             mapped=tmap is not None,
             no_land=no_land_note(ctx, drop),
-            table=table_note(ctx, table_z, table_z, passed),
+            table=table_note(ctx, table_z, made["spot_z"], passed),
+            # the lid's height the grip was planned at, from where the hold is likeliest or the cameras' top
+            grip_lid_z=None if made["lid_z"] is None else round(made["lid_z"], 4),
+            grip_from="the expected hold" if GRIP_AT_EXPECTED_HOLD else "the cameras' top",
+            kept=carry is not None,  # the carry and home kept, to fly after the press (reuse_carry)
             spent_s=round(spent, 3),
         )
         if drop is not None:
-            ctx.lid_spot = PressSpot(drop, tier, says, tmap, table_z, passed, list(refused), turn, spent)
+            ctx.lid_spot = PressSpot(
+                drop, tier, says, tmap, table_z, passed, list(refused), turn, spent, carry, home, made["q_grip"]
+            )
         return why
 
     if stroke is None:
         return end("no press stroke was proven to grip from")
     tmap = microwave_in_map(ctx, spot_map(ctx, scene_fix, scene_q, table_z), scene_fix, table_z)
     runner.note("spot_map", path=save_spot_map(ctx, runner, tmap, table_z, scene_fix))  # (a failed run replayed)
-    plain, q_grip, why = lift_before_press(ctx, cfg, stroke, top_z)
+    lid_z = (
+        expected_hold_z(ctx, stroke, top_z, table_z) + GRIP_LID_ABOVE_HELD_M if GRIP_AT_EXPECTED_HOLD else float(top_z)
+    )
+    made["lid_z"] = lid_z
+    plain, q_grip, why = lift_before_press(ctx, cfg, stroke, lid_z)
     if plain is None:
         return end("the lid would have no way off the box from where the press will hold the knob (%s)" % why)
     q = [float(v) for v in plain.legs[-1].goal_joints]  # where the lift will end: each spot's reach judged from it
-    common = dict(seeds=seeds, spot_z=table_z, passed=passed)
+    spot_z, _moved = setdown_table_z(ctx, table_z, scene_fix, q_grip)  # the table the set-down goes by with it
+    made.update(spot_z=spot_z, q_grip=q_grip)
+    common = dict(seeds=seeds, spot_z=spot_z, passed=passed)
     searches = (
         ("the tiers", lambda: spot_candidates(ctx, tmap, table_z, q, reach=_Reach(q_grip=q_grip), **common)),
         (
@@ -6097,7 +6454,7 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
             if _spot_key(drop) in offered:
                 continue
             offered.add(_spot_key(drop))
-            turn, why = _carry_before_press(ctx, cfg, stroke, drop, tmap, table_z, (plain, q_grip))
+            turn, carry, home, why = _carry_before_press(ctx, cfg, stroke, drop, tmap, table_z, (plain, q_grip), spot_z)
             if why is None:
                 log.info(
                     "[press_demo] LID SPOT, chosen before the press on the scene camera's map: [%.2f, %.2f] — %.0f mm "
@@ -6114,7 +6471,7 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
                         "; the planner refused %s" % "; ".join(refused) if refused else "",
                     )
                 )
-                return end(None, drop, tier, says, turn, tmap)
+                return end(None, drop, tier, says, turn, tmap, carry, home)
             tries += 1
             refused.append("[%.2f, %.2f]: %s" % (drop.xyz[0], drop.xyz[1], why))
     on_counter = "; ".join(refused) or passed.says()
@@ -6126,7 +6483,7 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
         q,
         seeds,
         _Reach(q_grip=q_grip),
-        lambda d: _carry_before_press(ctx, cfg, stroke, d, tmap, table_z, (plain, q_grip)),
+        lambda d: _carry_before_press(ctx, cfg, stroke, d, tmap, table_z, (plain, q_grip), spot_z),
         late=lambda: _spot_before_late(clock),
     )
     if drop is None:
@@ -6135,7 +6492,8 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
         "[press_demo] LID SPOT: none on the counter — on top of the microwave at [%.2f, %.2f], its top at %.3f "
         "(%s; on the counter: %s)" % (drop.xyz[0], drop.xyz[1], drop.xyz[2], says, on_counter)
     )
-    return end(None, drop, "the microwave", says, carried[0], tmap)  # (carried: _carry_before_press's turn, why)
+    # (carried: _carry_before_press's turn, carry, home and why)
+    return end(None, drop, "the microwave", says, carried[0], tmap, carried[1], carried[2])
 
 
 # MICROWAVE FALLBACK (owner 2026-12-04: "if it fails to find a spot for the lid, we need to just make it set the
@@ -6309,8 +6667,13 @@ def save_spot_map(ctx, runner, tmap, table_z, scene_fix):
 def chosen_spot(ctx, spot, spot_z):
     """The spot chosen before the press (`spot`, a PressSpot) as the set-down goes to it now: on the table at
     `spot_z` (setdown_table_z's), the hand turned toward the box where the run has it now (toward_bowl)."""
-    d = spot.drop
-    z = float(spot_z) + float(getattr(d, "rise", 0.0))  # a TopSpot: the microwave's top, as far over that table
+    return _on_table(ctx, spot.drop, spot_z)
+
+
+def _on_table(ctx, d, spot_z):
+    """The spot `d` on the table at `spot_z` (a TopSpot: the microwave's top, as far over that table), the hand
+    turned toward the box where the run has it now (toward_bowl)."""
+    z = float(spot_z) + float(getattr(d, "rise", 0.0))
     return toward_bowl(ctx, dataclasses.replace(d, xyz=(float(d.xyz[0]), float(d.xyz[1]), z)))
 
 
@@ -6362,6 +6725,9 @@ class CarryAhead:
     room: object = None  # the Room it chose on (room_for's), None: judged here
     passed: object = None  # the spots passed over and why (SpotsPassed)
     spot_z: float = None  # the table's height the spots were made at (setdown_table_z)
+    # the carry and home planned before the press flown as planned (CarrySearch._reuse): how far the carry's start
+    # stood from where they were planned from; or why they were planned again; None: none planned before the press
+    reused: dict = None
 
 
 def _lookahead(runner):
@@ -6419,6 +6785,7 @@ class CarrySearch:
         self.ahead = None
         self._spots = self._next = None
         self._reach = None
+        self._reused = None  # (Carry, home's legs): the ones planned before the press, flown as planned (_reuse)
 
     def start(self):
         from box_opening.primitives.look import look_joints
@@ -6484,6 +6851,7 @@ class CarrySearch:
         why = still_a_spot(ctx, spot.tmap, drop, self.q) or self._reach(ctx, drop, self.q, seeds)
         if why is None:
             self._spots = iter([(drop, spot.tier, "%s, chosen before the press" % spot.says)])
+            self._reuse(spot, drop)
         else:
             self.ahead.refused.append("[%.2f, %.2f], chosen before the press: %s" % (drop.xyz[0], drop.xyz[1], why))
             self._spots = iter(())
@@ -6491,9 +6859,52 @@ class CarrySearch:
         self.ahead.spent_s += time.monotonic() - t0
         return self
 
+    def _reuse(self, spot, drop):
+        """The carry and home planned before the press to `spot` (a PressSpot), flown as planned where they
+        still hold from where the lift now ends (reuse_carry: THE CARRY AND HOME PLANNED BEFORE THE PRESS,
+        FLOWN), the set-down's lines solved again to `drop` as it is now; home where the retreat solved again
+        ends within DRIFT_REPLAN_RAD of where it was planned from, else home is planned while the retreat flies
+        (_release_and_home). Kept for finish(), which plans nothing then; why not in CarryAhead.reused, and
+        said, either way."""
+        from box_opening.geometry import ang_diff
+
+        ctx, ahead = self.ctx, self.ahead
+        if getattr(spot, "carry", None) is None:
+            return  # none kept before the press (a run that chose its spot so before 2026-12-04, a test's)
+        way = LaterWay.over(ctx, ahead.tmap, ahead.table_z, ahead.spot_z, self.q, q_grip=self.q_grip)
+        carry, off, why = reuse_carry(ctx, self.cfg, spot.carry, self.q, drop, way, q_grip=self.q_grip)
+        home = None
+        if carry is not None and self.home and spot.home and len(spot.home) > 1 and spot.home[1].traj is not None:
+            start = [float(v) for v in spot.home[1].traj.points[0].positions]
+            if max(abs(ang_diff(a, b)) for a, b in zip(carry.retreat[-1], start, strict=False)) <= DRIFT_REPLAN_RAD:
+                retreat = dp.compliant_line(
+                    ctx, "place:retreat", carry.retreat, carry.quat, rp.free_line_speed(ctx), _full_world(ctx)
+                )
+                home = [retreat, *spot.home[1:]]
+        ahead.reused = dict(
+            flown=carry is not None,
+            off_rad=None if off is None else round(off, 4),
+            home=home is not None,
+            why=why,
+        )
+        if carry is None:
+            log.info("[press_demo] the carry planned before the press is planned again: %s" % why)
+            return
+        self._reused = (carry, home)
+        log.info(
+            "[press_demo] the carry planned before the press flies as planned: the lift now ends %.0f mrad from "
+            "where it was planned from (its first stretch bent onto that, its path asked again), its set-down "
+            "solved again to %.3f, home after it %s"
+            % (1000 * off, drop.xyz[2], "as planned" if home is not None else "planned while the retreat flies")
+        )
+
     def finish(self):
         t0 = time.monotonic()
         ctx, ahead = self.ctx, self.ahead
+        if self._reused is not None and self._next is not None:
+            # the carry and home planned before the press, flown as planned (_reuse): nothing to plan
+            (ahead.drop, ahead.tier, ahead.says), (ahead.carry, ahead.home) = self._next, self._reused
+            self._next = None
         # the carry's own path asked on the map the spot was chosen on, the lid as it hangs where the clear
         # ends, the canister's floor the lid's top as this grip takes it (ctx.lid_lifted is not this grip's
         # yet, ahead of the close): what the carry chosen after the lift would be asked (SpotSearch.way,
@@ -7895,8 +8306,11 @@ def _next_spot(ctx, runner, search, verdict, was):
 
 # The retreat back up from the lid on the table flies from where the arm
 # stands at the release (retreat_from_live), its first RETREAT_HOLD_S
-# standing there: the fingers open on the knob before the hand rises
-RETREAT_HOLD_S = 0.25
+# standing there: the fingers open on the knob before the hand rises.
+# It was 0.25 s; owner 2026-12-04 (implement all speed-ups: 0.15 s): the pads leave the knob in the open's first
+# millimetres, and the retreat's first ones come slower than that out of rest. Run 4 of 12-04: the release and the
+# retreat 1.8 s at full speed, this hold in it. Not flown.
+RETREAT_HOLD_S = 0.15
 
 
 def retreat_from_live(ctx, carry, world):
