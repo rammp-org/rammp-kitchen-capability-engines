@@ -26,6 +26,7 @@ mod("capability_engine", ArmError=ArmError, EngineError=EngineError, StateTimeou
     Action=lambda *a, **k: None, CapabilityEngine=object, ControlTaken=ControlTaken, EStopped=EStopped,
     StreamClosed=StreamClosed, run=None)
 mod("capability_engine.driver_state", Refused=Refused)
+mod("capability_ui", RunUI=None, cancel_own_run=None, sentence=str)  # node.py's panels: not run here
 _KNOTS = {"refuse": None}
 def _cartesian_knots(sim, ee_start, q_start, traj, log=None):
     if _KNOTS["refuse"]:
