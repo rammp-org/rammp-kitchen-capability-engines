@@ -21,9 +21,6 @@ container:
   # args replace the CMD and the node never starts. Run the node's executable
   # (`ros2 run`), never `ros2 launch`, which rejects them.
   command: ["ros2", "run", "grab_container", "grab_container_node"]
-  # The ring detector's weights (model_path) on the flatbot; they are not in the image.
-  volumes:
-    - /home/snorlax/oxo:/models:ro
   # The ring detector's YOLO runs on the GPU (the mock has none and needs none).
   gpus: all
 # Defaults for every value a deployment may change per robot or from the sheppy
@@ -35,8 +32,8 @@ params:
   # false: every goal is a dry run (grab: detect and plan; park: report), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # The YOLO segmentation weights with the ring's `grabber` class (the volume above).
-  model_path: /models/best.pt
+  # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
+  model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the
   # colour image's frame_id.
   color_topic: /wrist_camera/color/image_raw
@@ -61,6 +58,12 @@ params:
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.
   detect_frames: 5
+  # Where the brim's edge comes from: ring (the YOLO ring detector) or gpd (GPD on the wrist depth, in the
+  # gripper's plane; the ring detector when it finds no grasp). gpd is opt-in until attended runs confirm it on
+  # the black-brim tupperware. A goal's grasp_source overrides it.
+  grasp_source: ring
+  # GPD's CPU threads, for the second or two it runs at the view.
+  gpd_threads: 4
   # The driver's impedance profile for `impedance` goals: default, soft, medium or stiff.
   impedance_gains: default
   # the mock only (mock: true): every failure grab can really report, cycled through once each (in the order

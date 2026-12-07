@@ -72,7 +72,11 @@ def test_no_candidate_keeps_arm_at_home(monkeypatch, description):
         arm=arm,
         cfg={"check_streamed_route": True, "grasp_around_deg": -45.0},
     )
-    monkeypatch.setattr(route_check.scene, "locate_container", lambda *_: (POINT, SimpleNamespace(instance_id="food_container_1", score=0.9)))
+    monkeypatch.setattr(
+        route_check.scene,
+        "locate_container",
+        lambda *_: (POINT, SimpleNamespace(instance_id="food_container_1", score=0.9)),
+    )
     monkeypatch.setattr(route_check.scene, "tool_T_cam", lambda *_: TOOL_CAMERA)
     with pytest.raises(grasp.Abort, match=r"0\.69 m.*back the chair up"):
         Capability._grab(node, None, None, None, True, Mock(), Mock(), {}, "streamed", 0.10, use_selection=False)

@@ -1,0 +1,102 @@
+{
+  "fridge": {
+    "asset": "fridge",
+    "center_y": -2.4,
+    "clutter_width": 29,
+    "depth": [
+      8.8,
+      43
+    ],
+    "doors": {
+      "door_1": [
+        [
+          -36.07,
+          38.8,
+          70.58
+        ],
+        -1
+      ],
+      "door_2": [
+        [
+          -36.07,
+          38.8,
+          6.79
+        ],
+        0
+      ],
+      "door_3": [
+        [
+          -36.07,
+          38.9,
+          32.41
+        ],
+        0
+      ],
+      "door_4": [
+        [
+          -36.07,
+          38.9,
+          75.24
+        ],
+        -1
+      ],
+      "door_5": [
+        [
+          -28.68,
+          -41.47,
+          175.9
+        ],
+        0
+      ]
+    },
+    "front": -34,
+    "lamp": [
+      25,
+      100
+    ],
+    "light_depth": 11,
+    "light_height": 15,
+    "light_y": -25,
+    "shelves": [
+      72.24,
+      97.82,
+      117.33,
+      156.84
+    ],
+    "shift": 16,
+    "yaw": 90
+  },
+  "microwave": {
+    "asset": "microwave_5",
+    "center_y": -5.4,
+    "clutter_width": 15,
+    "counter_top": 0,
+    "depth": [
+      10,
+      21
+    ],
+    "doors": {
+      "door_1": [
+        [
+          -13.72,
+          -25.85,
+          2.17
+        ],
+        1
+      ]
+    },
+    "front": -13.72,
+    "lamp": [
+      11,
+      48
+    ],
+    "light_depth": 10,
+    "light_height": 14,
+    "light_y": 13,
+    "shelves": [
+      7.34
+    ],
+    "shift": 6.4,
+    "yaw": 90
+  }
+}
