@@ -132,7 +132,7 @@ RETRY_BACKOFF_M = 0.03  # re-detect at staging failed: back straight out this fa
 # from the approach), back straight out this far along the panel normal first -- the approach
 # in reverse, sim-gated and at this package's own speed -- and back to the pre-press spot after an
 # aborted stroke in a straight line, never through cuRobo.
-RETREAT_OUT_M = 0.15
+RETREAT_OUT_M = 0.12
 HOME_TOL_DEG = 1.0  # go_home: the arm is home when every joint is within this of its start
 # The wrist camera: box-opening's D405 mount. Was "camera_color_optical_frame" (this package's own hand-eye
 # node); 2026-10-15 the restarted arm driver began publishing the Kinova vision module's frames under that
@@ -156,7 +156,7 @@ SCENE_MIN_FITS_DETECTED = 3  # ... when the segmenter's box narrowed the search 
 SCENE_MAX_SPREAD_M = 0.02  # and agree on the button to within this
 SCENE_MAX_NORMAL_SPREAD_DEG = 5.0  # and on the normal to within this
 SCENE_TIMEOUT_S = 8.0
-SCENE_STAGE_OUT_M = 0.08  # staging = pre-press this much further out: the fingertip ~10 cm in front of the
+SCENE_STAGE_OUT_M = 0.05  # staging = pre-press this much further out: the fingertip ~7 cm in front of the
 # panel (the pre-press fingertip is ~2 cm out), by the CORRECTED scene estimate
 # (SCENE_NORMAL_CORRECTION_M). The wrist camera is then ~25 cm away (domes: >= 22).
 # History 2026-10-15: 0.15 / 0.25 / 0.35 / 0.27 against the uncorrected estimate.

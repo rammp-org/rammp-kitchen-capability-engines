@@ -58,6 +58,7 @@ FRONT_SIZE_TOL = 0.15  # fraction: a partly hidden front fails here
 # The scene image itself reads the dome rows ~2 cm below 112. Refine both from staged runs with
 # tools/scene_offset_from_logs.py.
 FACE_CORNER_TO_START_MM = (-26.0, 112.0)
+SCENE_START_HEIGHT_CORRECTION_MM = -60.0  # scene aim only; keep the collision datum
 # The door window and the control strip, as fractions of the front's width from its left edge
 # (spot 1: the window spans ~0.11-0.65, the strip ~0.80-1.0 with the round display in it).
 WINDOW_BAND = (0.15, 0.60)
@@ -519,6 +520,7 @@ def find_microwave(
         return None, why
     fr = uniq[0]
     dx, dy = np.asarray(FACE_CORNER_TO_START_MM, dtype=float) / 1000.0
+    dy += SCENE_START_HEIGHT_CORRECTION_MM / 1000.0
     rel = (np.asarray(BUTTON_FROM_DISPLAY_MM[target]) - np.asarray(BUTTON_FROM_DISPLAY_MM["start_30s"])) / 1000.0
     button = fr["corner_br"] + (dx + rel[0]) * fr["ex"] + (dy + rel[1]) * fr["ey"]
     return MicrowaveFit(
