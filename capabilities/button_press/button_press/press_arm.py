@@ -612,5 +612,5 @@ class PressArm:
             f"holding {depth*1000:.1f} mm in after {t:.2f} s"
         )
         if stop[0] not in ("pressed", "stop"):
-            raise Abort(f"{name}: {stop[1]} -- session closed, HOLDING HERE")
+            raise Abort(f"{name}: {stop[1]}")
         return {"stop": stop[0], "touch_m": press.touch_m, "depth_m": depth, "peak_nm": peak, "t_s": t}
