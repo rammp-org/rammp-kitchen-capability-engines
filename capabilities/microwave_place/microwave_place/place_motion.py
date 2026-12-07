@@ -624,6 +624,9 @@ MICROWAVE_NEAR = dict(across=0.5, behind=0.7, below=0.15, above=0.5)  # m: the m
 # few of the open door's pixels have depth 1-2 m off (seen 2026-11-03), and they are not the oven
 DEPTH_RANGE = (0.15, 2.5)  # m, the scene depth used
 MICROWAVE = "microwave"  # the one obstacle box; only the first motion (side shift, transit) avoids it
+FLOOR = ("microwave_glass", "microwave_bottom")  # the cavity model's turntable glass, which the lowering stops on, and
+# the frame under it (collision_world.cavity_boxes)
+ROUTE_STEP_DEG = 1.0  # the route check interpolates every leg to at most this per joint
 RELEASE_TILT_DEG = 10.0  # after opening on the glass: the hand pitched this far nose-down (about the tool frame,
 # in joint impedance) so the container slides off the fingers; it backs out tilted
 TILT_STEP_DEG = 2.0  # between the tilt's joint waypoints
@@ -724,10 +727,89 @@ def finger_clearance(rb, q, bodies, closed):
     return best
 
 
+# The held container at true size (BasicRAMMPContainerHolder.STL and its lid), as (radius, bottom, top) from the
+# brim's mid-plane, which the pads hold at the tool's height: the body under the brim, the brim, the lid.
+CONTAINER_BELOW = 0.059  # m, the brim's mid-plane to the container's base (the box model's BOX_BELOW is 0.05)
+CONTAINER_PARTS = ((0.0603, -CONTAINER_BELOW, -0.002), (CONTAINER_RADIUS, -0.002, 0.002), (0.0603, 0.002, 0.045))
+# Held by the brim alone the container sags nose-down about the pads: 11.3 deg in the MuJoCo twin (2026-12-07; not
+# measured on the robot). Both are checked: level, and sagging about a level axis SAG_PIVOT ahead of the tool frame.
+SAG_DEG = 11.3
+SAG_PIVOT = 0.02
+
+
+class Held:
+    """The held container as bodies in the shared sim, level and sagging (CONTAINER_PARTS, SAG_DEG), for clearance
+    checks. close() removes them; use it in a finally."""
+
+    def __init__(self, model):
+        import pybullet as p
+
+        self.model, self.bodies = model, []
+        cid = model.rb.physics_client_id
+        for sag in (0.0, SAG_DEG):
+            for radius, low, high in CONTAINER_PARTS:
+                shape = p.createCollisionShape(p.GEOM_CYLINDER, radius=radius, height=high - low, physicsClientId=cid)
+                self.bodies.append((p.createMultiBody(0, shape, physicsClientId=cid), (low + high) / 2, sag))
+
+    def clearance(self, T, bodies, level_only=()):
+        """(smallest distance, "container vs box") with the tool at pose T (4x4, arm_mount) to `bodies`; the level
+        container also to `level_only` (the glass: a sagging one may brush it, and the lowering puts it there)."""
+        import pybullet as p
+
+        cid = self.model.rb.physics_client_id
+        z = T[:3, 2]
+        level = np.array([z[0], z[1], 0.0]) / np.linalg.norm(z[:2])
+        pivot = T[:3, 3] + SAG_PIVOT * level
+        best = (9.0, "")
+        for body, mid, sag in self.bodies:
+            R = Rotation.from_rotvec(np.radians(sag) * np.cross(UP, level))  # about the hand's level left: nose-down
+            centre = pivot + R.apply((CONTAINER_REACH - SAG_PIVOT) * level + mid * UP)
+            pos, orn = _world_pose(self.model, centre, R.as_quat())
+            p.resetBasePositionAndOrientation(body, pos, orn, physicsClientId=cid)
+            for bid, name in [*bodies, *(() if sag else level_only)]:
+                for pt in p.getClosestPoints(body, bid, sim.CLEARANCE_QUERY_M, physicsClientId=cid):
+                    if pt[8] < best[0]:
+                        best = (float(pt[8]), f"the {'sagging ' if sag else ''}container vs {name}")
+        return best
+
+    def close(self):
+        import pybullet as p
+
+        for body, _, _ in self.bodies:
+            p.removeBody(body, physicsClientId=self.model.rb.physics_client_id)
+        self.bodies = []
+
+
+def check_route(model, checker, held, legs, clear_min):
+    """Every leg of the place at true size (the cavity model): the arm and gripper, and the held container, against
+    the hollow cavity and the open door. legs: (name, joint waypoints, fingers (finger_clearance's `closed`),
+    carrying, on_floor). on_floor (the lowering and the release): nothing is held to the cavity's FLOOR, which stops
+    the lowering. Elsewhere the arm and the level container are held to everything, the sagging container to
+    everything but the glass (it may brush it on the way in).
+    Returns {leg: [smallest clearance, "what vs box"]}; raises StageFailed("route", ...) listing every leg under
+    clear_min."""
+    hard = [b for b in checker.bodies if b[1] not in FLOOR]
+    glass = [b for b in checker.bodies if b[1] == FLOOR[0]]
+    rest = [b for b in checker.bodies if b[1] != FLOOR[0]]
+    worst = {}
+    for name, qs, fingers, carrying, on_floor in legs:
+        best = (9.0, "")
+        for q in dense(qs, ROUTE_STEP_DEG):
+            best = min(best, finger_clearance(model.rb, q, hard if on_floor else checker.bodies, fingers))
+            if carrying:
+                best = min(best, held.clearance(model.fk(q), *((hard, ()) if on_floor else (rest, glass))))
+        worst[name] = [float(best[0]), best[1]]
+    problems = [
+        f"{n} clearance {d * 100:.1f} cm < {clear_min * 100:.1f} ({w})" for n, (d, w) in worst.items() if d < clear_min
+    ]
+    if problems:
+        raise StageFailed("route", "; ".join(problems))
+    return worst
+
+
 class Checker:
     """The obstacle boxes as bodies in the shared sim, for clearance checks (the arm and gripper; the held
-    container is not checked). close()
-    removes them; use it in a finally."""
+    container: Held). close() removes them; use it in a finally."""
 
     def __init__(self, model, boxes):
         self.model, self.bodies = model, []
@@ -972,14 +1054,16 @@ def plan_down(model, q, floor_z, log=None, length=0.0):
     return (zs, qs), upper or [qs[0]], int(np.argmin(np.abs(zs - meet)))
 
 
-def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None):
+def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=None, shift=None):
     """Everything after cuRobo's transit `Qs` for heading `cand`: the transit must end at the pre-insert pose and
     is densely checked (every link clear_min from the microwave box); the straight line in from there (not
     collision-checked) must end within END_TOL / END_TOL_DEG of the target; the tilt stays within tilt_max_deg of
     the start on both; the line down from the target, and from where the model has the lowering stop the
     release tilt (plan_tilt) and the level back-out (plan_level_back_out), none of them
-    collision-checked. Raises StageFailed. Returns the line in, the descent, the transit's clearance, the tilt,
-    the line in's end error and the release's numbers."""
+    collision-checked. With `held` (the cavity model: `checker` holds the hollow cavity and the open door at true
+    size, `held` the container, `shift` the side shift's joints) every leg, from the side shift to the back-out, is
+    then checked with the container in the hand (check_route). Raises StageFailed. Returns the line in, the descent,
+    the legs' clearances, the tilt, the line in's end error and the release's numbers."""
     pre, target, h, L = cand["pre"], cand["target"], cand["heading"], cand["insert_m"]
     clear_min, tilt_max = cfg["clear_min"], cfg["tilt_max_deg"]
     R0 = model.fk(q0)[:3, :3]
@@ -994,10 +1078,21 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None):
     descent, upper, _ = plan_down(model, line[-1], floor_z, log, cfg.get("descent_m", 0.0))
     check_tilt(model, [("descent", upper, LINE_STEP_DEG)], R0, tilt_max)
     # the release and back-out, from where the model has the lowering stop
-    i_hold = contact_index(descent, floor_z)
+    i_hold = contact_index(descent, floor_z, BOX_BELOW if held is None else CONTAINER_BELOW)
     q_hold = descent[1][i_hold]
     tilt_line = plan_tilt(model, q_hold)
-    plan_level_back_out(model, tilt_line[-1], pre)
+    back = plan_level_back_out(model, tilt_line[-1], pre)
+    if held is not None:
+        released = RELEASE_OPEN * GRIPPER_FULL_RAD
+        legs = [
+            ("side shift", shift, True, True, False),
+            ("transit", Qs, True, True, False),
+            ("line in", line, True, True, False),
+            ("descent", descent[1][: i_hold + 1], True, True, True),
+            ("tilt", tilt_line, released, False, True),
+            ("back-out", back, released, False, True),
+        ]
+        worst = check_route(model, checker, held, legs, clear_min)
     return dict(
         line=line,
         descent=descent,
@@ -1007,11 +1102,11 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None):
     )
 
 
-def contact_index(descent, floor_z):
-    """Where on the line down (zs, qs) the model has the lowering stop: the first waypoint where the box's bottom
-    meets the glass."""
+def contact_index(descent, floor_z, below=BOX_BELOW):
+    """Where on the line down (zs, qs) the model has the lowering stop: the first waypoint where the container's
+    bottom, `below` under the tool, meets the glass."""
     zs = descent[0]
-    meet = floor_z + BOX_BELOW
+    meet = floor_z + below
     return next((i for i, z in enumerate(zs) if z <= meet), len(zs) - 1)
 
 
@@ -1098,7 +1193,7 @@ def plan_side_shift(model, checker, q0, shift_m, cfg):
     return line
 
 
-def search_place(arm, model, checker, q0, oven, cfg, log):
+def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
     """For each of side_shifts_cm in turn (the hand moved that far level to its left, - = right, before the
     transit) and each of heading_offsets_deg: the side shift, the quick probe, cuRobo's transit from the
     shifted pose and plan_place_in. The first that passes every stage wins: (cand, with cand["shift"] the side
@@ -1119,7 +1214,9 @@ def search_place(arm, model, checker, q0, oven, cfg, log):
                     raise StageFailed("cuRobo", f"a plan of {len(plan.q)} samples")
                 travel = check_transit_travel(np.asarray(plan.q, dtype=float))
                 log(f"{tag}: cuRobo's transit, joint travel {np.round(travel, 0).tolist()} deg")
-                res = plan_place_in(model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log)
+                res = plan_place_in(
+                    model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log, held, shift
+                )
             except StageFailed as e:
                 attempts.append(dict(shift_cm=float(s_cm), offset_deg=float(off), stage=e.stage, reason=e.reason))
                 log(f"{tag}: FAILED at {e.stage}: {e.reason}")

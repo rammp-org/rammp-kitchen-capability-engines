@@ -72,9 +72,11 @@ params:
   agree_deg: 2.0
   # SAM3's prompt for the whole oven (its outside, for the obstacles)
   microwave_prompt: microwave
-  # the tool this far (m) over the turntable glass at the end of the line in, then lowered from there
-  # (0.075: the box's bottom 2.5 cm over the glass, its top 5 cm under the ceiling)
-  above: 0.075
+  # the tool this far (m) over the turntable glass on the line in, then lowered from there. The slot is tight:
+  # the hand's upper finger reaches 7.3 cm above the tool frame under a 17.5 cm ceiling, a level container hangs
+  # 5.9 cm under the tool and a sagging one 8.6 cm. 0.09: the finger 1.2 cm under the top, the level container
+  # 3.1 cm and the sagging one 0.4 cm over the glass
+  above: 0.09
   # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to 2 cm over the glass)
   descent_m: 0.20
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis

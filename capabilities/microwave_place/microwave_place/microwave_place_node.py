@@ -75,7 +75,7 @@ from capability_ui import RunUI, cancel_own_run
 from door_common import common as door_common
 from microwave import constants as microwave_constants
 
-from . import microwave_detection, place_motion, rim_detection, take_out, ui_text
+from . import collision_world, dock_zone, microwave_detection, place_motion, rim_detection, take_out, ui_text
 
 # the fridge take-out's own settings: take_out's setting <- this node's parameter
 FRIDGE_TAKE = {
@@ -125,6 +125,24 @@ PARAMS = {
     "door_data_dir": "/microwave_data",
     # false: plan the side shift and transit against the scene's microwave box only, without door.json's door model
     "use_door_model": True,
+    # place: the whole microwave from the cavity fit (collision_world): the hollow cavity and the open door at true
+    # size on the arm model, every leg from the side shift to the back-out checked against them with the container in
+    # the hand; cuRobo gets the oven's body and the door. door.json then gives the door's size only, not its place.
+    # false: the scene's microwave box and door.json's door model (use_door_model), the first motion only
+    "cavity_model": True,
+    # ... the door's opening angle (deg): assumed, not observed
+    "door_open_deg": 90.0,
+    # ... the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls
+    "microwave_panel_width_m": 0.127,
+    "microwave_border_m": 0.0254,
+    "microwave_wall_m": 0.02,
+    # place: where the chair must stand, as the located mouth in arm_mount: its centre's x (depth) and y (lateral, +
+    # = left of the arm) and the heading of the oven's inward axis (yaw). Outside it the place refuses before planning
+    # and says how to move the chair (dock_zone, microwave_grab's). dock_check false: recorded, never refused
+    "dock_check": True,
+    "dock_depth_m": [0.75, 1.0],
+    "dock_lateral_m": [0.05, 0.35],
+    "dock_yaw_deg": [-20.0, 0.0],
     # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
     "depth_topic": "/scene_camera/depth/image_rect_raw",
     "camera_info_topic": "/scene_camera/color/camera_info",
@@ -137,10 +155,11 @@ PARAMS = {
     "agree_deg": 2.0,
     # SAM3's prompt for the whole oven (its outside, for the obstacles)
     "microwave_prompt": "microwave",
-    # the tool this far (m) over the turntable glass at the end of the line in (the box's bottom
-    # place_motion.BOX_ABOVE lower), then lowered from there; 0.075 keeps the box 2.5 cm over the
-    # glass on the way in
-    "above": 0.075,
+    # the tool this far (m) over the turntable glass on the line in, then lowered from there. The slot is tight: the
+    # hand's upper finger reaches 7.3 cm above the tool frame and the cavity is 17.5 cm tall, a level container hangs
+    # 5.9 cm under the tool and a sagging one (place_motion.SAG_DEG) 8.6 cm. 0.09: the finger 1.2 cm under the top,
+    # the level container 3.1 cm and the sagging one 0.4 cm over the glass
+    "above": 0.09,
     # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to line_floor, ~5 cm)
     "descent_m": 0.20,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
@@ -293,12 +312,11 @@ MOCK_FAILURE_CYCLE = {
         ("refused", "STOPPED: the approach did not complete (driver fault)"),
         (
             "refused",
-            "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- "
-            "not lowering",
+            "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- not lowering",
         ),
         (
             "refused",
-            "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on " "anything",
+            "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on anything",
         ),
         (
             "refused",
@@ -309,7 +327,7 @@ MOCK_FAILURE_CYCLE = {
         ("refused", "STOPPED, gripper open, in the oven (position control): the tilt failed (driver fault)"),
         (
             "refused",
-            "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm " "of 8 cm",
+            "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm of 8 cm",
         ),
         ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
     ),
@@ -635,8 +653,14 @@ class Capability(CapabilityEngine):
             if not ok:
                 raise place_motion.Refused(f"cuRobo refused microwave obstacles: {message}")
             checker = place_motion.Checker(model, boxes)
+            held = place_motion.Held(model) if c["cavity_model"] else None
             try:
-                if c["use_door_model"]:
+                if c["cavity_model"]:
+                    ctx.progress("plan", 0.0)
+                    cand, plan, res, attempts = place_motion.search_place(
+                        self.arm, model, checker, q0, oven, c, log, held
+                    )
+                elif c["use_door_model"]:
                     door, open_grasp_pos, door_boxes, door_info = _shared_door_model(door_common.DOOR_FILE, door_common)
                     world_info["door_open_deg"] = door_info["open_deg"]
                     world_info["door_boxes"] = [box[0] for box in door_boxes]
@@ -689,6 +713,8 @@ class Capability(CapabilityEngine):
                 return {**result, "plan": summary}
             finally:
                 checker.close()
+                if held is not None:
+                    held.close()
 
     def _take_out(self, model, execute, ctx, log, site="microwave"):
         """Find the nearest container-mask point, approach, insert, close, lift and retract. `site` "fridge": with the
@@ -789,7 +815,7 @@ class Capability(CapabilityEngine):
             c["agree_deg"],
             log,
             camera=camera,
-            extra_prompt=c["microwave_prompt"],
+            extra_prompt=None if c["cavity_model"] else c["microwave_prompt"],
         )
         oven = place_motion.Oven(loc["fit"])
         log(
@@ -798,18 +824,76 @@ class Capability(CapabilityEngine):
             f"within {loc['spread_m'] * 100:.1f} cm, {loc['spread_deg']:.1f} deg)"
         )
 
+        self._check_dock(loc["fit"], log)
+
         # 3. obstacles
         ctx.progress("obstacles", 0.0)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if c["cavity_model"]:
+            boxes, curobo_boxes, world_info = self._cavity_obstacles(oven)
+            log(
+                f"world: the cavity and the open door ({c['door_open_deg']:g} deg, {world_info['door_width_cm']} cm "
+                "wide) from the fit, at true size on the arm model; the oven's body and the door in cuRobo's world"
+            )
+            return oven, loc, boxes, curobo_boxes, world_info, stamp
         shot = loc["body"]  # the locate's frame of SAM3's "microwave" (the oven's body)
         boxes, curobo_boxes, world_info = place_motion.microwave_obstacles(
             oven, shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]
         )
-        stamp = time.strftime("%Y%m%d_%H%M%S")
         log(
             f"world: the microwave as one box from {world_info['points']} depth points, in oven coordinates (cm) "
             f"along {world_info['along_cm']}, across {world_info['across_cm']}, up {world_info['up_cm']}"
         )
         return oven, loc, boxes, curobo_boxes, world_info, stamp
+
+    def _check_dock(self, fit, log):
+        """Refuse, with how to move the chair, when the located mouth is outside the dock zone (microwave_grab's
+        check, the same words)."""
+        record = dock_zone.assess(dock_zone.pose_from_fit(fit), [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES])
+        record["check_enabled"] = bool(self.cfg["dock_check"])
+        log(f"dock: {json.dumps(record)}")
+        self._save("last_dock.json", record)
+        if record["advice"] and record["check_enabled"]:
+            raise EngineError(
+                "refused",
+                record["advice"],
+                recoverable=True,
+                payload={"suggestions": [record["advice"]], "dock": record},
+            )
+
+    def _cavity_obstacles(self, oven):
+        """The cavity model's boxes for the located oven: (the hollow cavity and the open door at true size, for
+        the arm model; the oven's body and the door, for cuRobo; info). The door's width and height come from
+        door.json (the microwave capability's record of the closed door), its place from the fit."""
+        c = self.cfg
+        det = microwave_detection
+        try:
+            outer = collision_world.fixed_outer_bounds(
+                det.OPENING, c["microwave_panel_width_m"], c["microwave_border_m"], c["microwave_wall_m"]
+            )
+            door = collision_world.door_box(
+                oven,
+                collision_world.read_door(door_common.DOOR_FILE),
+                c["door_open_deg"],
+                det.OPENING,
+                outer,
+                det.RECESS,
+            )
+            cavity = collision_world.cavity_boxes(
+                oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, c["microwave_wall_m"]
+            )
+            body = collision_world.body_box(oven, det.DEPTH, det.RECESS, outer, c["microwave_wall_m"])
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise place_motion.Refused(
+                f"can't build the microwave's collision model from the fit and {door_common.DOOR_FILE}: {error}"
+            ) from error
+        info = dict(
+            cavity_model=True,
+            door_open_deg=float(c["door_open_deg"]),
+            door_width_cm=place_motion.cm(door["dims"][1]),
+            boxes_true_size=[box["name"] for box in [*cavity, door]],
+        )
+        return [*cavity, door], [body, door], info
 
     # -- state files -----------------------------------------------------------------------------
 
