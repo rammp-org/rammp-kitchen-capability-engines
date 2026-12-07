@@ -157,6 +157,7 @@ PARAMS = {
     # and says how to move the chair (dock_zone, microwave_grab's). dock_check false: recorded, never refused
     "dock_check": True,
     "dock_line_up_s": 120.0,
+    "dock_back_up_m": 0.0,
     "dock_depth_m": [0.80, 0.90],
     "dock_lateral_m": [0.30, 0.40],
     "dock_yaw_deg": [-5.0, 5.0],
@@ -925,7 +926,14 @@ class Capability(CapabilityEngine):
         """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
         cfg = self.cfg
         bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
-        guide = dock_guide.Guide(time.monotonic(), cfg["dock_line_up_s"], bounds, cfg["agree_m"], cfg["agree_deg"])
+        guide = dock_guide.Guide(
+            time.monotonic(),
+            cfg["dock_line_up_s"],
+            bounds,
+            cfg["agree_m"],
+            cfg["agree_deg"],
+            back_up_m=cfg.get("dock_back_up_m", 0.0),
+        )
         ui = getattr(ctx, "dock_ui", None)
         stillness = dock_guide.ChairStillness()
         shown = None
@@ -990,8 +998,8 @@ class Capability(CapabilityEngine):
                 )
             except microwave_detection.NotLocated as error:
                 log(f"dock fit unavailable: {error}")
-                waiting = str(error).endswith("last reasons: -)")
-                return None, dock_guide.locate_fault(error), waiting
+                fault, waiting = guide.locate_problem(time.monotonic(), error)
+                return None, fault, waiting
             ctx.checkpoint()
             guide.observe_fit(time.monotonic() - start, loc.get("asked", frames))
             return loc, False, False

@@ -116,7 +116,11 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    from `/base/odom` (a read-only subscription for the action), also during the final fit; with no
    odometry after two seconds, or a stale reading, it is at least three consecutive fits over six seconds
    that agree. Fit deadlines and how long a fit stays fresh follow the detector's observed period (2 to
-   3.5 s a fit on the robot). The
+   3.5 s a fit on the robot); a frame the detector could not pair with its depth counts as a camera
+   fault only after three such windows. With the mouth more than 15 cm to the side the instructions
+   come in a fixed order, one per stop of the chair: "Move the chair back" until the mouth is
+   `dock_back_up_m` (0.17 m) beyond the zone's far depth, then the turn, then the sideways move, then
+   closer, because the open door and the held container cross if the chair goes straight across. The
    place then continues on a fresh fit taken after the press (without a panel: as soon as it is ready),
    and only if that fit is inside the zone and agrees with the one confirmed. A chair that starts
    inside goes straight on. After `dock_line_up_s` (120 s) it refuses, recoverably, with the last
@@ -372,6 +376,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | 0.127, 0.0254, 0.02                         | `cavity_model`: the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls                                                                                                    |
 | `dock_check`                                                        | true                                        | refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                                                    |
 | `dock_line_up_s`                                                    | 120.0                                       | s, the live line-up's time limit; 0: refuse once with how to move the chair                                                                                                                                                       |
+| `dock_back_up_m`                                                    | 0.17 (fragment; 0.0 in the node)            | m, the line-up backs the chair up this far beyond the zone's far depth before a sideways move of more than 15 cm; 0: largest miss first                                                                                           |
 | `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | 0.80 to 0.90, 0.30 to 0.40, -5 to 5         | the dock zone: the located mouth's centre x and y (m, `arm_mount`; + lateral = left of the arm) and the oven's inward heading (deg); the same numbers as `microwave_grab`                                                         |
 | `state_dir`                                                         | /config/microwave_place                     | plans and the descent recordings                                                                                                                                                                                                  |
 | `take_approach_speed_scale`                                         | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                                                                |

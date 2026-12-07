@@ -79,6 +79,35 @@ def test_pose_b_first_move_reduces_lateral_miss_under_rigid_transform():
     assert moved[2] == pytest.approx(POSE_B[2])
 
 
+def test_large_sideways_miss_backs_up_before_moving_right():
+    bounds = ((0.80, 0.90), (0.30, 0.40), (-5, 5))
+    g = G.Guide(0, 120, bounds, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, POSE_B) == "Move the chair back, about 26 cm"
+    assert g.update(2, (1.049, POSE_B[1], POSE_B[2])) == "Move the chair back, about 1 cm"
+    assert g.update(3, (1.05, POSE_B[1], POSE_B[2])) == "Move the chair to the right, about 60 cm"
+    assert g.update(3.9, (0.7, 0.15, 55), still=False) == "Move the chair to the right, about 60 cm"
+    assert g.update(4, (1.05, 0.35, 0)) == "Move the chair closer, about 20 cm"
+    assert g.update(5, (0.85, 0.35, 0)) == G.HOLD
+    assert g.update(6, (0.85, 0.35, 0)) == G.READY
+
+
+def test_retreat_first_keeps_small_corrections_and_handles_both_sides():
+    g = G.Guide(0, 120, BOUNDS, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, (0.85, 0.16, 0)) == "Move the chair to the right, about 9 cm"
+    assert g.update(2, (0.85, 0.55, 0)) == "Move the chair back, about 20 cm"
+    assert g.update(3, (1.06, 0.55, 0)) == "Move the chair to the left, about 30 cm"
+
+
+def test_off_square_route_corrects_heading_at_the_backed_off_depth():
+    bounds = ((0.80, 0.90), (0.30, 0.40), (-5, 5))
+    g = G.Guide(0, 120, bounds, 0.01, 2, back_up_m=0.15)
+    assert g.update(1, (0.807, -0.234, -6.5)) == "Move the chair back, about 25 cm"
+    assert g.update(2, (1.05, -0.234, -6.5)) == "Turn the chair to the right, about 6 deg"
+    assert g.update(3, (1.05, -0.10, 0)) == "Move the chair to the right, about 45 cm"
+    assert g.update(4, (1.05, 0.29, 0)) == "Move the chair to the right, about 6 cm"
+    assert g.update(5, (1.05, 0.35, 0)) == "Move the chair closer, about 20 cm"
+
+
 class Cancelled(Exception):
     pass
 
@@ -116,6 +145,8 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), per
         pose = next(poses)
         if pose is None:
             raise NotLocated("last reasons: SAM3 found no 'inside of microwave'")
+        if isinstance(pose, str):
+            raise NotLocated(pose)
         if panel and ctx.dock_ui.send.call_args.args[0] == G.READY:
             ctx.dock_press = clock.now - 0.25
         return {"fit": fit_at(*pose), "scene": {"stamp": clock.now}, "asked": args[3]}
@@ -319,3 +350,25 @@ def test_camera_confirmation_tolerates_a_missed_pair_but_requires_fresh_fits(mon
     )
     assert result["asked"] == 4
     assert result["frames"] == 3
+
+
+def test_pairing_losses_follow_fit_cadence_and_a_fit_resets_them():
+    g = guide()
+    g.observe_fit(3.5, 1)
+    reason = f"no 1 consecutive detected frames (last reasons: {G.PAIRING_MISS})"
+    assert [g.locate_problem(t, reason) for t in (1.0, 2.0, 7.9)] == [(False, True)] * 3
+    assert g.locate_problem(8.0, reason) == (True, False)
+    g.observe_fit(3.5, 1)
+    assert g.locate_problem(12.0, reason) == (False, True)
+    assert g.locate_problem(16.0, reason) == (False, True)
+    assert g.locate_problem(16.5, f"last reasons: no cavity mask; {G.PAIRING_MISS})") == (False, False)
+    assert g.locate_problem(22.0, reason) == (False, True)
+    assert g.locate_problem(22.1, "last reasons: no TF arm_mount <- scene_camera") == (True, False)
+
+
+def test_two_missed_pairs_after_an_occlusion_do_not_speak_a_vision_fault():
+    reason = f"no 1 consecutive detected frames (last reasons: {G.PAIRING_MISS})"
+    line_up, _, log, _ = scripted([POSE_B, None, reason, reason, TARGET, TARGET, TARGET], period=2.5)
+    line_up()
+    messages = said(log)
+    assert G.FAULT not in messages and G.READY in messages
