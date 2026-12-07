@@ -2182,6 +2182,7 @@ class LookAhead:
     way_why: str = None
     way_ms: float = None
     skipped: list = dataclasses.field(default_factory=list)
+    learned: float = None  # the button's learned top the press went by then (depth_press.learned_top_of)
 
     def record(self, stood_s=None):
         """The run record's 'look_ahead': what was judged, in what time, and how long the arm stood at the look
@@ -2223,6 +2224,7 @@ def look_ahead(ctx, cfg, runner, plan, end, grab, lens):
 
     flight = float((getattr(runner, "last_retime", None) or {}).get("duration_s") or 0.0)
     out = LookAhead(tuple(float(v) for v in plan.button), [float(v) for v in end], dp.low_top_of(ctx), round(flight, 3))
+    out.learned = dp.learned_top_of(ctx)
     left, wanted = flight, _sight_wanted(grab)
     if wanted and lens is None:
         out.skipped.append("the sight: no lens in the hand read at rest")
@@ -2272,6 +2274,11 @@ def _ahead_holds(ctx, ahead, button):
     low = dp.low_top_of(ctx)
     if (low is None) != (ahead.low is None) or (low is not None and abs(low - ahead.low) > AHEAD_AGREE_M):
         return "the press reaches down to another top now"
+    learned = dp.learned_top_of(ctx)
+    if (learned is None) != (ahead.learned is None) or (
+        learned is not None and abs(learned - ahead.learned) > AHEAD_AGREE_M
+    ):
+        return "the press slows over another learned top now"
     gap = _joint_gap(ctx.client.joints(), ahead.q)
     if gap > AHEAD_START_RAD:
         return "the arm stands %.3f rad from where the look was to end" % gap
@@ -2763,6 +2770,7 @@ def press_top(ctx, runner, watcher, fix, button, cameras, said=True):
     from box_opening.tasks import depth_press as dp  # imports this module: not at the top
 
     ctx.press_low_top_z = None
+    learned_over(ctx, watcher, fix, cameras)
     z, table, why_not = model_over(ctx, watcher, fix, cameras)
     if said and (z is not None or why_not is not None):
         runner.note(
@@ -2787,6 +2795,40 @@ def press_top(ctx, runner, watcher, fix, button, cameras, said=True):
             % (MODEL_TOP_WHOSE, table, z, 1000 * (z - max(cameras)), max(cameras), 1000 * dp.TOUCH_SLOW_M)
         )
     return (float(button[0]), float(button[1]), z)
+
+
+# THE BUTTON'S LEARNED TOP (owner 2026-12-07: the robot learns from its own presses how high the button stands over
+# the table; tasks/press_learn): where the container's presses over this camera's table are enough, the stroke's slow
+# part starts over the highest of them on today's table (depth_press.slow_of), not TOUCH_SLOW_M over the press's top.
+# Which camera's table the press goes by is the fix's whose table it is (the run's table is the fix's own: main's
+# adopt_scene_table, look_again); a table no fix here measured (the world file's, another look's) is the run's own
+# pool. Not flown
+def _table_by(fix, table):
+    """Whose `table` (m) is: "wrist" or "scene" where it is `fix`'s own (its source's), else "run"."""
+    own = getattr(fix, "table_z_scene", None)
+    if isinstance(own, int | float) and math.isfinite(float(own)) and abs(float(own) - float(table)) < 1e-6:
+        return "wrist" if getattr(fix, "source", None) == "wrist" else "scene"
+    return "run"
+
+
+def learned_over(ctx, watcher, fix, cameras):
+    """ctx.press_learned (press_learn.expected) for the press onto the button whose tops the cameras give as `cameras`
+    (m), on the table model_top measured (THE BUTTON'S LEARNED TOP): None where none was measured, or no camera's top
+    judges it (a rough fix's). Never raises: a top not learned leaves the press's top as before."""
+    from box_opening.tasks import press_learn
+
+    ctx.press_learned = None
+    got = model_top(ctx, watcher, fix)
+    if got is None or not cameras:
+        return None
+    model_z, table = got
+    try:
+        ctx.press_learned = press_learn.expected(
+            press_learn.container_of(ctx), table, _table_by(fix, table), model_z, max(float(t) for t in cameras)
+        )
+    except Exception as e:  # noqa: BLE001 - the press goes by its top
+        log.info("[press_demo] (no learned top for this press: %s: %s)" % (type(e).__name__, e))
+    return ctx.press_learned
 
 
 def _stopped_by(res):
@@ -4749,7 +4791,9 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
     # the aim's (THE PRESS'S TOP, model_over; not over a rough fix's, as the proof went): nothing but the press goes
     # by it (not the open lid's estimate below)
     press_tops = list(tops)
+    ctx.press_learned = None  # (THE BUTTON'S LEARNED TOP: over the aim's top too, as the container's own)
     if soft and not rough:
+        learned_over(ctx, watcher, scene_fix, [z for z, _whose in tops] + [float(button[2])])
         model_z, _table, _why = model_over(ctx, watcher, scene_fix, [z for z, _whose in tops] + [float(button[2])])
         if model_z is not None:
             press_tops.append((model_z, MODEL_TOP_WHOSE))

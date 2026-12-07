@@ -46,6 +46,9 @@ os.environ.setdefault("BOX_OPENING_REST_POSE", "")
 # nor reads a robot's own camera mounts (perception/d405.robot_mount) unless it asks: a robot config
 # mounted where the tests run must not change what they measure
 os.environ.setdefault("BOX_OPENING_ROBOT_CAMERAS", "")
+# nor learns its container's button from its presses, or goes by what was learned (tasks/press_learn), unless it
+# asks: one test's presses must not move another's slow part
+os.environ.setdefault("BOX_OPENING_LEARN", "0")
 
 # The recorded fixtures (camera frames, flatbot's arm URDF and joint states, grip close-ups) are
 # kept out of this repo: no data files in git. Point BOX_OPENING_TEST_DATA at a copy, or put one

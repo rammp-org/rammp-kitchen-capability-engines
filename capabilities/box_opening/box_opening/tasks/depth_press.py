@@ -785,7 +785,10 @@ class StrokePlan:
     """The compliant press's stroke from the hand turned down at `q0`
     (compliant_stroke): `legs` [(name, joint points, speed)], 'depth:approach'
     at press_speed to TOUCH_SLOW_M above the button's top — none when the
-    hand already stands that low — then 'depth:press' at TOUCH_SPEED,
+    hand already stands that low; LEARNED_MARGIN_M of the real pads over
+    the button's learned top where the press goes by one: `slow_z`, the
+    point the heights go by there, `learned` whether it is the learned
+    top's) — then 'depth:press' at TOUCH_SPEED,
     straight down to the button's bottom and, `bent`, on in joint space to
     `q_end` (stroke_bend), where the springs push COMPLIANT_PRESS_N straight
     down at the pads held at the bottom; not bent, straight on down
@@ -805,6 +808,8 @@ class StrokePlan:
     bent: bool = False
     bend_m: float = 0.0  # how far the bend moves the pads' reference sideways from the bottom (m)
     bend_why: str = None  # why the stroke is not bent
+    slow_z: float = None  # where its slow part starts (the point the heights go by: TOUCH_SLOW_M over the top, or ...)
+    learned: bool = False  # ... LEARNED_MARGIN_M of the pads over the button's learned top (press_learn)
 
 
 def joint_arc(pts):
@@ -1332,11 +1337,13 @@ def spring_end(chain, q, force, kq=COMPLIANT_KQ, drop_within=None):
 LOW_TOP_REACH_MAX_M = 0.15
 
 
-def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ, low_top_z=None):
+def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ, low_top_z=None, learned_top_z=None):
     """press_compliant's stroke from the hand turned down at joints `q0`,
     holding `quat`, onto the button whose top is at `top_z`, as the arm's
-    own kinematics solves it: straight down to TOUCH_SLOW_M above the top,
-    then to the button's bottom (its last joints q_b), then the bend
+    own kinematics solves it: straight down to TOUCH_SLOW_M above the top
+    (`learned_top_z`, the button's top its container's presses learned on
+    this table: to where the real pads' lowest corner stands
+    LEARNED_MARGIN_M over that, slow_of), then to the button's bottom (its last joints q_b), then the bend
     (stroke_bend) on to where the springs under `kq` push COMPLIANT_PRESS_N
     straight down at the pads held at the bottom, as joint waypoints no
     joint moving more than BEND_STEP_RAD between two, in the same leg. No
@@ -1367,7 +1374,8 @@ def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ, low_top_z=Non
         pts, why = chain.straight_line(q, [float(t0[0]), float(t0[1]), tool_z], quat)
         return pts, (None if pts is not None else "the press stroke is not a straight line the arm can fly (%s)" % why)
 
-    approach, why = down_to(q0, float(top_z) + TOUCH_SLOW_M)
+    slow_z, learned = slow_of(top_z, quat, learned_top_z)
+    approach, why = down_to(q0, slow_z)
     if approach is None:
         return None, why
     q_a = approach[-1] if approach else q0
@@ -1417,8 +1425,34 @@ def compliant_stroke(chain, cfg, q0, quat, top_z, kq=COMPLIANT_KQ, low_top_z=Non
         if pts
     ]
     return StrokePlan(
-        legs, k, over, end_z, t0, pad0, q0, list(quat), [float(v) for v in q_end], bend_why is None, bend_m, bend_why
+        legs,
+        k,
+        over,
+        end_z,
+        t0,
+        pad0,
+        q0,
+        list(quat),
+        [float(v) for v in q_end],
+        bend_why is None,
+        bend_m,
+        bend_why,
+        slow_z,
+        learned,
     ), None
+
+
+def slow_of(top_z, quat, learned_top_z=None):
+    """(Where a compliant stroke onto the top `top_z`, the hand holding `quat`, starts its slow part, as the point
+    the heights go by; whether it is the learned top's): TOUCH_SLOW_M over `top_z`, or, with `learned_top_z` (the
+    button's top as its container's own presses found it on this table, press_learn.expected), where the real pads'
+    lowest corner stands press_learn.LEARNED_MARGIN_M over that (the inverse of reach_lid_off.met_top_z)."""
+    if learned_top_z is None:
+        return float(top_z) + TOUCH_SLOW_M, False
+    from box_opening.tasks.press_learn import LEARNED_MARGIN_M
+
+    corner = fingers.pad_corner_below_m(_lean_deg(quat)) if quat is not None else 0.0
+    return float(learned_top_z) + FINGERS_PAST_MODEL_M + corner + LEARNED_MARGIN_M, True
 
 
 def compliant_line(ctx, name, pts, quat, speed, world):
@@ -1520,9 +1554,21 @@ def low_top_of(ctx):
 
 
 def low_top_kw(ctx):
-    """compliant_stroke's low_top_z, only where there is one (a stroke planned as before otherwise)."""
-    low = low_top_of(ctx)
-    return {} if low is None else {"low_top_z": low}
+    """compliant_stroke's low_top_z and learned_top_z, only where there is one (a stroke planned as before
+    otherwise)."""
+    low, learned = low_top_of(ctx), learned_top_of(ctx)
+    return {
+        **({} if low is None else {"low_top_z": low}),
+        **({} if learned is None else {"learned_top_z": learned}),
+    }
+
+
+def learned_top_of(ctx):
+    """The button's top its container's presses learned on this run's table, where the press goes by it (reach_press
+    sets ctx.press_learned: press_learn.expected), or None."""
+    got = getattr(ctx, "press_learned", None)
+    z = got.get("top_z") if isinstance(got, dict) else None
+    return float(z) if isinstance(z, int | float) and math.isfinite(float(z)) else None
 
 
 def _low_top_extra(ctx, top_z):
@@ -1575,7 +1621,8 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
 
     if not legs or stroke is None or top_z is None:
         return None
-    slow_z = float(top_z) + TOUCH_SLOW_M
+    slow_z = float(top_z) + TOUCH_SLOW_M if getattr(stroke, "slow_z", None) is None else float(stroke.slow_z)
+    say_slow(ctx, stroke, top_z)
     start_z = float(np.asarray(stroke.pad0, float)[2]) if stroke.pad0 is not None else slow_z
     # a leaning hand's pads meet the top corner first, their middle (what the watch measures) that much
     # above it: the band above the top is as much wider, so the same top is judged the same at any lean
@@ -1609,6 +1656,94 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
         contact.ceiling = StrokeForce(contact.chain, ctx.client, COMPLIANT_PRESS_MAX_N - STROKE_STOP_MARGIN_N)
     legs[0].stop_when = contact
     return contact
+
+
+def slow_said(ctx, stroke, top_z):
+    """The run record's 'slow' (depth_compliant_press): where the stroke onto `top_z` started its slow part, by which
+    top, and how many presses of its container were learned over the table it went by (ctx.press_learned)."""
+    got = getattr(ctx, "press_learned", None)
+    got = got if isinstance(got, dict) else {}
+    slow_z = float(top_z) + TOUCH_SLOW_M if getattr(stroke, "slow_z", None) is None else float(stroke.slow_z)
+    return dict(
+        z=round(slow_z, 4),
+        by="learned" if getattr(stroke, "learned", False) else "top",
+        over_top_mm=round(1000 * (slow_z - float(top_z)), 1),
+        learned_n=got.get("n"),
+        table_by=got.get("table_by"),
+        learned_top_z=None if got.get("top_z") is None else round(float(got["top_z"]), 4),
+        why=got.get("why"),
+    )
+
+
+def say_slow(ctx, stroke, top_z):
+    """One line, as the stroke onto `top_z` goes out: which top its slow part starts over, and from how many of its
+    container's presses (press_learn)."""
+    from box_opening.tasks import press_learn
+
+    got = getattr(ctx, "press_learned", None)
+    got = got if isinstance(got, dict) else None
+    slow = slow_said(ctx, stroke, top_z)
+    if getattr(stroke, "learned", False) and got is not None:
+        log.info(
+            "[press_demo] SLOW: the stroke slows from %.3f, the pads %.0f mm over the button's top as %d presses of "
+            "this container found it (%.3f: %.0f mm over %s at %.3f, the highest of them), %+.0f mm from %.0f mm "
+            "over the press's top %.3f"
+            % (
+                slow["z"],
+                1000 * press_learn.LEARNED_MARGIN_M,
+                got["n"],
+                got["top_z"],
+                1000 * got["high_m"],
+                press_learn.table_words(got["table_by"]),
+                got["table_z"],
+                1000 * (slow["z"] - float(top_z) - TOUCH_SLOW_M),
+                1000 * TOUCH_SLOW_M,
+                float(top_z),
+            )
+        )
+        return
+    if got is None:
+        why = "no learned top to go by (no table measured, or no camera's top)"
+    elif got.get("why"):
+        why = "the top %d presses of this container learned stands %s" % (got["n"], got["why"])
+    else:
+        why = "%d press%s of this container learned its button over %s, %d needed" % (
+            got["n"],
+            "" if got["n"] == 1 else "es",
+            press_learn.table_words(got["table_by"]),
+            press_learn.LEARNED_MIN,
+        )
+    log.info(
+        "[press_demo] SLOW: the stroke slows from %.3f, %.0f mm over the press's top %.3f: %s"
+        % (slow["z"], 1000 * TOUCH_SLOW_M, float(top_z), why)
+    )
+
+
+def learn_from_press(ctx, met, quat):
+    """Keep where this press's pads met the button (`met`, its contact's record) as its container's button's top over
+    the table the press went by (ctx.press_learned's: press_learn.learn), where they met it inside the contact band
+    (met, not refused): the cameras' terms of reach_lid_off.met_top_z, the hand holding `quat`. Returns that top over
+    the table (mm) where it was kept, else None. Never raises: a press not learned stops nothing."""
+    try:
+        from box_opening.tasks import press_learn
+
+        got = getattr(ctx, "press_learned", None)
+        if not isinstance(got, dict) or not isinstance(met, dict) or not met.get("met") or met.get("verdict"):
+            return None
+        z = float(met["z"])
+        corner = fingers.pad_corner_below_m(_lean_deg(quat)) if quat is not None else 0.0
+        top = z - FINGERS_PAST_MODEL_M - corner - float(got["table_z"])
+        container = press_learn.container_of(ctx)
+        if not press_learn.learn(container, top, got["table_by"], contact_z=round(z, 4), table_z=got["table_z"]):
+            return None
+        log.info(
+            "[press_demo] LEARNED: the button's top stood %.0f mm over %s; kept for %s's presses"
+            % (1000 * top, press_learn.table_words(got["table_by"]), container)
+        )
+        return round(1000 * top, 1)
+    except Exception as e:  # noqa: BLE001 - a press not learned stops nothing
+        log.info("[press_demo] (this press's button top was not learned: %s: %s)" % (type(e).__name__, e))
+        return None
 
 
 def backstop_depth(chain, q, kq=None):
@@ -1941,6 +2076,9 @@ def compliant_hold(ctx, cfg, runner, stroke, top_z, seen, contact=None):
         facts["lean_deg"] = lean
     if met is not None:
         facts["contact"] = met
+    # where its slow part started, and what this press teaches of its container's button (press_learn)
+    facts["slow"] = slow_said(ctx, stroke, top_z)
+    facts["learned_top_mm"] = learn_from_press(ctx, met, stroke.quat)
     runner.note("depth_compliant_press", **facts)
     # What the button carried, by every reading: straight down (the driver's z, not the size of its whole
     # estimate: 17:55's 14.5 N held 10.1 N sideways, where it reads 8-11 N with nothing touched), and with

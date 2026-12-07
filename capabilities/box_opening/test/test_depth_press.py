@@ -5094,3 +5094,89 @@ def test_a_way_out_whose_home_does_not_plan_from_a_clear_takes_the_next_or_none(
         "50 mm back: home refused (MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION); "
         "150 mm back: home refused (MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION)"
     )
+
+
+# THE BUTTON'S LEARNED TOP (owner 2026-12-07): run 4 of 2026-12-04's table and cameras' top (the scene camera's), and
+# the button's top over that camera's table as the presses since 2026-12-03 met it (20:47, run 4, 12-05 23:42: the
+# run records' contact less FINGERS_PAST_MODEL_M and the table the run went by)
+LEARN_TABLE, LEARN_CAMERAS_TOP = 0.1495, 0.2463
+LEARN_TOPS = (0.1097, 0.1143, 0.1041)
+
+
+def _learning(ctx, monkeypatch, tmp_path):
+    from box_opening.runtime import approach
+
+    monkeypatch.setenv("BOX_OPENING_STATE", str(tmp_path))
+    monkeypatch.setenv("BOX_OPENING_LEARN", "1")
+    ctx.model, ctx.config_path = ContainerModel.load(PINK), PINK
+    arm = _Arm()
+    monkeypatch.setattr(approach, "_chain", lambda: arm)  # watch_press's
+    runner = SimpleNamespace(note=lambda kind, **kw: None)
+    q0 = [0.6, -0.4, LEARN_TABLE + 0.25] + TURNED_DOWN
+
+    def band(fix):
+        """The press's top for the scene camera's lid on `fix`'s table, and the stroke onto it from q0."""
+        top = rp.press_top(ctx, runner, SimpleNamespace(), fix, (0.6, -0.4, LEARN_CAMERAS_TOP), [LEARN_CAMERAS_TOP])
+        stroke, why = dp.compliant_stroke(arm, load_press_demo(PINK), q0, TURNED_DOWN, top[2], **dp.low_top_kw(ctx))
+        assert why is None
+        assert float(dp._pads(arm, stroke.legs[0][1][-1])[2]) == pytest.approx(stroke.slow_z)  # where it slows
+        return top[2], stroke
+
+    return band
+
+
+def test_the_press_slows_over_the_button_its_own_presses_found_from_the_third_on(ctx, monkeypatch, tmp_path):
+    """Owner 2026-12-07: the robot learns, from its own presses, how high the button stands over the table. Each press
+    met inside its band is kept for its container over the table it went by; with fewer than LEARNED_MIN the stroke
+    slows TOUCH_SLOW_M over the press's top exactly as before (P3: the container's own top on the measured table),
+    with three or more it slows where the real pads stand LEARNED_MARGIN_M over the highest of them on today's table:
+    6.7 mm lower here. The contact band still judges by the press's top; the watch's slow rule starts where the stroke
+    slows. A refused press, or one that met nothing, teaches nothing; the wrist camera's table is a pool of its own."""
+    from box_opening.tasks import press_learn
+
+    band = _learning(ctx, monkeypatch, tmp_path)
+    scene = SimpleNamespace(table_z_scene=LEARN_TABLE)
+    for n, over in enumerate(LEARN_TOPS):
+        top, stroke = band(scene)
+        assert top == pytest.approx(LEARN_TABLE + 0.121) and ctx.press_learned["n"] == n
+        assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M) and not stroke.learned  # today's band exactly
+        met = dict(met=True, verdict=None, z=LEARN_TABLE + over + FINGERS_PAST_MODEL_M)
+        assert dp.learn_from_press(ctx, met, TURNED_DOWN) == pytest.approx(1000 * over)
+    assert dp.learn_from_press(ctx, dict(met=True, verdict="early", z=0.40), TURNED_DOWN) is None
+    assert dp.learn_from_press(ctx, dict(met=False), TURNED_DOWN) is None
+    assert [p.name for p in (tmp_path / "learned").iterdir()] == ["ankou_pink.json"]  # written whole, nothing left
+    top, stroke = band(scene)
+    assert ctx.press_learned["n"] == 3 and ctx.press_learned["table_by"] == "scene" and stroke.learned
+    high = max(LEARN_TOPS)
+    assert stroke.slow_z == pytest.approx(LEARN_TABLE + high + FINGERS_PAST_MODEL_M + press_learn.LEARNED_MARGIN_M)
+    assert top + dp.TOUCH_SLOW_M - stroke.slow_z == pytest.approx(0.121 - high)
+    contact = dp.watch_press(ctx, [SimpleNamespace()], stroke, top)
+    assert contact.slow_z == pytest.approx(stroke.slow_z) and contact.top_z == pytest.approx(top)
+    assert dp.slow_said(ctx, stroke, top)["by"] == "learned"
+    # the wrist camera's table: none of its own learned, today's band
+    top, stroke = band(SimpleNamespace(table_z_scene=LEARN_TABLE, source="wrist"))
+    assert ctx.press_learned["n"] == 0 and not stroke.learned
+    assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M)
+
+
+def test_a_learned_file_absent_unreadable_or_unwritable_leaves_todays_band_and_stops_nothing(
+    ctx, monkeypatch, tmp_path
+):
+    """No file, one that is not JSON, one that holds nothing a press could have kept: the stroke slows TOUCH_SLOW_M
+    over the press's top, as before, nothing raised. A folder it cannot write: the press is not kept, and nothing
+    raised either."""
+    band = _learning(ctx, monkeypatch, tmp_path)
+    scene = SimpleNamespace(table_z_scene=LEARN_TABLE)
+    learned = tmp_path / "learned"
+    for text in (None, "{not json", '{"presses": [5, {"top_over_table_m": "x", "table_by": "scene"}, {}]}'):
+        if text is not None:
+            learned.mkdir(exist_ok=True)
+            (learned / "ankou_pink.json").write_text(text)
+        top, stroke = band(scene)
+        assert ctx.press_learned["n"] == 0 and dp.learned_top_of(ctx) is None and not stroke.learned
+        assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M)
+    (learned / "ankou_pink.json").unlink()
+    learned.rmdir()
+    learned.write_text("")  # a file where the folder goes: nothing can be written under it
+    met = dict(met=True, verdict=None, z=LEARN_TABLE + 0.11 + FINGERS_PAST_MODEL_M)
+    assert dp.learn_from_press(ctx, met, TURNED_DOWN) is None

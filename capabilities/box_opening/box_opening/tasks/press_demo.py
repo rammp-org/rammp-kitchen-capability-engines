@@ -2397,6 +2397,7 @@ def forget_scene(ctx, worlds, watcher):
     # (... and the lower camera's top the press stroke reaches on down to, which reach_press sets at its aim:
     # left, the next place's proof planned its stroke down to this place's lid. Review of 2026-12-02)
     ctx.press_low_top_z = None
+    ctx.press_learned = None  # (... and the button's learned top it slowed over: reach_press.learned_over)
     ctx.home_ahead = None
     worlds.table_top_z = None  # the world file's own again, where it names a table; else none until measured
     worlds.table_extent = None
@@ -3761,6 +3762,7 @@ def main():
             ctx.wrist_seen = ctx.side_seen = None  # (... and each wrist look, what it saw where it found none)
             ctx.scene_top_z = ctx.no_way_in_at = None  # (... and what the round before left of its lid and its refusal)
             ctx.press_low_top_z = None  # (... and of the lower camera's top its stroke reached down to: reach_press)
+            ctx.press_learned = None  # (... and the button's learned top it slowed over)
             if pre_go and scene_fix is None:
                 # no fix to plan on, before the go: the engine is told so and asks again; the person is guided by
                 # its own watch meanwhile, never from here
