@@ -811,5 +811,7 @@ def run(
                 if close is not None:
                     csv.writer(trace).writerows(close.trace)
         finally:
-            world.clear()
-            motion._stop_bag(bag)
+            try:
+                world.clear()
+            finally:
+                motion._stop_bag(bag)
