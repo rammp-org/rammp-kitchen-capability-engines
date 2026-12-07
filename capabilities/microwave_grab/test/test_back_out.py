@@ -180,6 +180,14 @@ def test_opening_clearance_refuses_before_open(back_out):
     assert node._stopped_grasp is not None
 
 
+def test_only_a_json_true_executes(back_out):
+    node, _, _, take, _, _ = back_out
+    dry = node._execute_behavior("release_and_back_out", {"execute": "false"}, Mock())
+    assert not dry["executed"]
+    take.set_gripper.assert_not_called()
+    node.arm.gripper.assert_not_called()
+
+
 def test_dry_plan_then_release_replans_from_unloaded_joints(back_out):
     node, _, _, take, plant, events = back_out
     dry = node._execute_behavior("release_and_back_out", {"execute": False}, Mock())

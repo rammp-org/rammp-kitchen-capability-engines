@@ -569,7 +569,8 @@ class Capability(CapabilityEngine):
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _execute_behavior(self, action_id, params, ctx):
-        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        # only a JSON true executes: a hand-written "false" (a string) must stay a dry run
+        execute = params.get("execute", False) is True and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
