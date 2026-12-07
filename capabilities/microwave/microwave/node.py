@@ -21,6 +21,8 @@ from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, 
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
 from door_common import open_door as shared_open
+from door_common.contact import ContactThresholds
+from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import close_door, open_door, recording, ui_text
@@ -103,6 +105,15 @@ PARAMS = {
     "wrist_infra1_info_topic": "",
     "wrist_infra2_topic": "",
     "wrist_infra2_info_topic": "",
+    # the arm driver's contact thresholds (N.m, joints 1..7) while the door loads the arm (door_common.contact): the
+    # driver's default, [16, 16, 12, 12, 4, 4, 4], with the wrist's J5 and J6 at its ceiling of 7; the default comes
+    # back when the contact ends. The open, from the gripper closing on the handle until it lets go: 11-19, six
+    # opens, J6 5.8 at most as the gripper closed (3.4 from then until it let go) and J5 3.3; J1..J4 at most 3.6,
+    # 8.6, 6.7, 5.2
+    "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
+    # ... and the close's streamed push (never recorded). From the plan's joints, the seat's 20 N (push_force_n) on
+    # the tool along the door's normal is 5.0 N.m on J6 and 6.7 on J4; its 25 N stop (force_stop_n) 6.2 and 8.4
+    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
 }
 
 
@@ -242,6 +253,9 @@ class Capability(CapabilityEngine):
         self.cfg = {
             k: "" if isinstance(v, str) and v.strip().lower() in ("null", "none") else v for k, v in self.cfg.items()
         }
+        for name in ("open_contact_thresholds", "close_contact_thresholds"):
+            self.cfg[name] = contact_parameter(name, self.cfg[name])
+        self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
@@ -442,6 +456,8 @@ class Capability(CapabilityEngine):
             leave it holding the door, so the step is not pausable and the result says so (and a UI Stop's notice)."""
             nonlocal holding
             holding = self._holding_handle = now
+            if not now:
+                self._contact.restore()  # the hand is off the handle: the push-open runs on the driver's default
             ctx.progress(action_id, 50.0, "holding the handle" if now else "let go of the handle", pausable=not now)
 
         held = " -- still holding the handle" if action_id == "open" else ""
@@ -478,6 +494,9 @@ class Capability(CapabilityEngine):
                     view_only=bool(params.get("view_only", False)),
                     on_hold=on_hold,
                     mock=self.mock,
+                    before_grasp=None  # the mock has no driver to ask
+                    if self.mock
+                    else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
                 )
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
@@ -490,7 +509,14 @@ class Capability(CapabilityEngine):
                     if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
                         self._fk = Chain(self.arm.robot_description())
                     ok = close_door.run(
-                        self.arm, self._fk, execute, speed=speed, log_args=log_args, mock=self.mock, **settings
+                        self.arm,
+                        self._fk,
+                        execute,
+                        speed=speed,
+                        log_args=log_args,
+                        mock=self.mock,
+                        pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
+                        **settings,
                     )
         except dc.Refused as e:
             raise EngineError(
@@ -501,6 +527,7 @@ class Capability(CapabilityEngine):
                 self.get_logger().error(f"{action_id} cancelled{held}; release it with open_door --release")
             raise
         finally:
+            self._contact.restore()  # the driver's default thresholds back, also after a refusal, a failure or a cancel
             dc.set_output(None)
             dc.set_camera(None)
             open_door.set_scene_camera(None)

@@ -54,6 +54,8 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_grasp_offset_m`                            | `0.02`. Grasp 2 cm above the middle of the bar.                                                         |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
 | `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
+| `open_contact_thresholds`                        | `[16, 16, 12, 12, 7, 7, 4]`. The driver's contact thresholds (N·m) for an executed open.                |
+| `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push.                                          |
 | `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
 | `open_hook_home_preset` / `cabinet_bay_file`     | Empty strings. Leave the arm at the withdrawn pose and use the standard collision world.                |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
@@ -72,6 +74,20 @@ driver's contact stop with the door near 30° and two at 0.5 completed.
 In the earlier tilt comparison, 25° completed 4 of 5 pulls at 0.05 and 0
 of 3 at 0.02. At 5° and 0.02, one pull was attempted and completed. These
 are small samples.
+
+An executed open raises the arm driver's contact thresholds to
+`open_contact_thresholds` through `/set_contact_thresholds` and asks for the
+driver's default, `[16, 16, 12, 12, 4, 4, 4]` N·m, when it ends, whether it
+finished, failed or was cancelled. The values are the default with joints 5
+and 6 at the driver's ceiling of 7. They come from the four December 6 pulls,
+with the driver's observer replayed over each run's joint states at about
+23 Hz. The two that finished peaked at 5.3 N·m on joint 5 and 5.5 on joint 6.
+The two that stopped did so as joint 6 passed 6, the threshold of the loose
+profile the open used then. Joints 1–4 peaked at 8.8, 7.6, 6.7 and 7.4, and
+joint 7 at 0.9. The close runs on the default: over two closes that day no
+joint passed 3.4 N·m, and joint 6 reached 1.4. `close_base` has not been
+recorded. Its push runs on `close_base_contact_thresholds`, the default with
+joints 5 and 6 at the 6 N·m the loose profile gave them.
 
 With `open_hook_hold_before_release` on, the node sends one 0.1 s position
 trajectory at the joints it has just measured before the hook's jaws open, so

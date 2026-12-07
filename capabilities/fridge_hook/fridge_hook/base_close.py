@@ -721,7 +721,7 @@ def run(
             return report
 
         ctx.progress("close_base", 50.0, summary)
-        with node._contact_expected(execute):
+        with node._contact_expected(execute, "close_base"):
             ctx.checkpoint()
             if not arm.go_to_ee_poses(
                 [

@@ -15,6 +15,8 @@ import rammp_arm
 from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine import arm as arm_module
 from capability_ui import RunUI, cancel_own_run
+from door_common.contact import ContactThresholds
+from door_common.contact import parameter as contact_parameter
 
 from fridge_hook._door import common as dc
 from fridge_hook._door import open_door as shared_open
@@ -43,14 +45,12 @@ from .planning import Planner
 from .tee_logger import TeeLogger
 from .world import PlannerWorld, chair_stand_in
 
-# The arm driver's contact stop (kinova-gen3-ros2, docs/interface.md "Contact stops"): with contact_detection enforce
-# it halts a goal (-11, "unexpected contact") once a joint's external torque passes its profile's threshold. Pulling
-# the door against its seal and pushing it crossed the default profile (11-12: the swing stopped 3 cm short, the hand
-# on the handle). As the driver's docs ask of a client expecting contact, an executed open or close switches to the
-# loose profile and back to the default afterwards, whatever happens. Observe / off: the driver refuses the switch
-# or stops nothing; either way the action runs as before.
-CONTACT_THRESHOLDS_SERVICE = "/set_contact_thresholds"
-CONTACT_SERVICE_WAIT_S = 2.0
+# The arm driver's contact stop (door_common.contact): an executed action that loads the arm past the driver's default
+# thresholds, [16, 16, 12, 12, 4, 4, 4] N.m, raises the ones it needs (PARAMS' <action>_contact_thresholds) and puts
+# the default back afterwards, whatever happens. The close has none: it runs on the default (12-06: at most 3.4 N.m
+# on J3 and 1.4 on J6 over two closes). Observe / off: the driver refuses the switch or stops nothing; either way
+# the action runs as before.
+CONTACT_THRESHOLDS = ("open", "close_base")
 
 COMMON = {
     "execute": {"type": "boolean", "default": False},
@@ -78,6 +78,13 @@ PARAMS = {
     "open_hook_fallback": True,
     "open_speed": 0.7,
     "close_speed": constants.CLOSE_SPEED,  # the close with no 'speed' in its goal (the UI's Close buttons)
+    # the arm driver's contact thresholds (N.m, joints 1..7) while an executed open runs: the default with the wrist's
+    # J5 and J6 at the driver's ceiling of 7. 12-06, the hook pull at 0.5: J5 5.3 and J6 5.5 at most over two pulls
+    # that finished (J1..J4 at most 8.8, 7.6, 6.7, 7.4; J7 0.9); two at 0.6 stopped as J6 passed the loose profile's 6
+    "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
+    # ... and during close_base's push (never recorded; it stops at 12 N on the hand): the default, with the wrist's
+    # J5 and J6 left at the 6 the loose profile gave them
+    "close_base_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0],
     "open_grasp_offset_m": 0.0,
     "open_base_moves": True,
     "open_execute": False,
@@ -478,6 +485,10 @@ class Capability(CapabilityEngine):
             )
         shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"])
         shared_perception.configure_sam3(self.cfg["sam3_timeout_s"], self.cfg["sam3_frame_keep_s"])
+        for action_id in CONTACT_THRESHOLDS:
+            name = f"{action_id}_contact_thresholds"
+            self.cfg[name] = contact_parameter(name, self.cfg[name])
+        self._contact = ContactThresholds(self, self.arm)
         if len(self.cfg["start_joints_deg"]) != len(constants.START_JOINTS_DEG):
             raise ValueError(f"start_joints_deg must be 7 joint angles (deg), not {self.cfg['start_joints_deg']!r}")
         if not 0.35 <= self.cfg["look_standoff_m"] <= 0.70 or not 0.0 <= self.cfg["look_height_m"] <= 0.40:
@@ -838,48 +849,11 @@ class Capability(CapabilityEngine):
         pressed = ui.ask(message, buttons, timeout_s=constants.UI_PROMPT_TIMEOUT_S, title=title, style="warning")
         return self._ui_answer(ui, "try again", pressed, "retry")
 
-    def _set_contact_profile(self, name):
-        """The arm driver's contact thresholds to `name` ("loose" / "default"). (accepted, what the driver said)."""
-        try:
-            from rammp_arm_interfaces.srv import SetContactThresholds
-        except ImportError:
-            return False, "these interfaces have no SetContactThresholds (rammp_arm_interfaces too old)"
-        if getattr(self, "_contact_client", None) is None:
-            self._contact_client = self.create_client(SetContactThresholds, CONTACT_THRESHOLDS_SERVICE)
-        if not self._contact_client.wait_for_service(timeout_sec=CONTACT_SERVICE_WAIT_S):
-            return False, f"{CONTACT_THRESHOLDS_SERVICE} does not answer"
-        req = SetContactThresholds.Request()
-        req.profile = {
-            "loose": SetContactThresholds.Request.PROFILE_LOOSE,
-            "default": SetContactThresholds.Request.PROFILE_DEFAULT,
-        }[name]
-        token = getattr(getattr(self.arm, "_driver", None), "token", None)
-        if token is not None:
-            req.token = list(token)
-        future = self._contact_client.call_async(req)
-        deadline = time.monotonic() + CONTACT_SERVICE_WAIT_S
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not future.done():
-            return False, f"{CONTACT_THRESHOLDS_SERVICE} did not answer in {CONTACT_SERVICE_WAIT_S:.0f} s"
-        got = future.result()
-        return bool(got.accepted), (str(got.message or "") or f"thresholds now {list(got.thresholds)} N.m")
-
-    @contextlib.contextmanager
-    def _contact_expected(self, execute):
-        """An executed open / close: the driver's loose contact profile for its length, the default after."""
-        if not execute or self.mock:
-            yield
-            return
-        ok, said = self._set_contact_profile("loose")
-        self.get_logger().info(f"contact stop: loose profile {'on' if ok else 'NOT set'} ({said})")
-        try:
-            yield
-        finally:
-            if ok:
-                back, said = self._set_contact_profile("default")
-                log = self.get_logger().info if back else self.get_logger().error
-                log(f"contact stop: default profile {'back' if back else 'NOT restored'} ({said})")
+    def _contact_expected(self, execute, action_id):
+        """An executed open / close_base: its contact thresholds for its length, the driver's default after."""
+        if not execute or self.mock or action_id not in CONTACT_THRESHOLDS:
+            return contextlib.nullcontext()
+        return self._contact.during(self.cfg[f"{action_id}_contact_thresholds"])
 
     def _open_scene_camera(self, camera, checkpoint):
         topics = tuple(self.cfg[k] for k in ("scene_color_topic", "scene_camera_info_topic", "scene_depth_topic"))
@@ -1316,7 +1290,7 @@ class Capability(CapabilityEngine):
                 with self._ui_driving(action_id, move):  # a UI button's panel says the wheelchair is driving
                     return move_chair(move, mode_entered=mode_entered)
 
-        contact = contextlib.ExitStack()  # the loose contact profile while an executed open / close runs
+        contact = contextlib.ExitStack()  # the open's contact thresholds while an executed open runs
         try:
             # before the arm moves, if this goal may drive the base: its odometry and the arm's e-stop status are there
             may_dock = (docking_requested or guidance_requested) and execute
@@ -1331,7 +1305,7 @@ class Capability(CapabilityEngine):
             if (drive_base and may_drive) or may_dock:
                 base_drive.check(self.base, self.arm)
             if not may_dock:
-                contact.enter_context(self._contact_expected(execute))
+                contact.enter_context(self._contact_expected(execute, action_id))
 
             def dock_then_contact(preview=None):
                 if guidance_requested:
@@ -1349,7 +1323,7 @@ class Capability(CapabilityEngine):
                     detected = self._dock_open(
                         ctx, world, camera, base_speed, base_cfg, planner=planner, preview=preview
                     )
-                contact.enter_context(self._contact_expected(execute))
+                contact.enter_context(self._contact_expected(execute, action_id))
                 return detected
 
             def start_wrist():
@@ -1491,7 +1465,7 @@ class Capability(CapabilityEngine):
                 recoverable=True,
             ) from e
         finally:
-            contact.close()  # the default contact profile back, also after a refusal, a failure or a cancel
+            contact.close()  # the default contact thresholds back, also after a refusal, a failure or a cancel
             world.clear()  # clear the action's boxes, also after a refusal or cancel
             dc.set_output(None)
             dc.set_camera(None)

@@ -472,7 +472,7 @@ class DriveFlow(Flow):
         )
         node._go_to_start = lambda ctx, execute, speed, note, step: OK
         node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
-        node._contact_expected = lambda execute: contextlib.nullcontext()
+        node._contact_expected = lambda execute, action_id: contextlib.nullcontext()
         self.ctx.progress = lambda *a, **k: None
         self.ctx.update_object = lambda *a, **k: None
 
