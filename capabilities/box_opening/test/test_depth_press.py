@@ -10,6 +10,7 @@ from conftest import fixture_path, flatbot_urdf
 from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, GAINS_STIFF, IMPEDANCE_KQ
 from box_opening.models.container import ContainerModel, load_press_demo
 from box_opening.perception.d405 import quat_to_mat
+from box_opening.runtime import driver as driver_mod
 from box_opening.tasks import depth_press as dp
 from box_opening.tasks import reach_press as rp
 
@@ -2584,6 +2585,13 @@ def _flies_on(ctx, button, hz=90.0, driver=DRIVER_TRUE):
     c = ctx.client
     c.push_starts, c.sent, c.ends, c.releases, c.wrench, c.carried = [], [], [], [], [], []
     c.holds, c.hold_ok = [], True
+    # (2026-12-07, item 21) how the client keeps the feedback: every `keep_every`-th sample heard kept (the real
+    # client's FEEDBACK_EVERY), each one handed as feedback_now; the reference running on `stop_lag_s` past a stop
+    # (the stop's time: the button carries what it does there, in .carried); and the driver's own contact monitor,
+    # where `enforce`, stopping the stroke under its thresholds where the button carries `trip_n` (its CONTACT_STOP
+    # taken as the touch: the watch's driver_stopped, as client.execute does)
+    c.keep_every, c.stop_lag_s, c.enforce, c.trip_n, c.driver_stops = 1, 0.0, False, None, []
+    c.driver_enforces = lambda: c.enforce
 
     def stand(q_ref):
         c.live = _wrapped(button.stand(q_ref))
@@ -2641,19 +2649,38 @@ def _flies_on(ctx, button, hz=90.0, driver=DRIVER_TRUE):
             button.settles.append(button.f.copy())
             c.ends.append(None if button.ref is None else button.ref.copy())
             return outcome, info
-        t = 50.0
+        t, k = 50.0, 0
         while True:
             frac = min(1.0, (t - 50.0) / T)
             stand(at(frac))
             hear()
             c.wrench.append((t, button.f.copy()))
             c.carried.append(float(button.f[2]))
-            info["feedback_q"].append((t, frac, list(c.live), None))
+            info["feedback_now"] = (t, frac, list(c.live))
+            if k % c.keep_every == 0 or frac >= 1.0:
+                info["feedback_q"].append((t, frac, list(c.live), None))
+            k += 1
             info["progress"] = frac
-            if stop_when(frac) or frac >= 1.0:
+            tripped = (
+                c.enforce
+                and frac < 1.0
+                and getattr(stop_when, "driver_thresholds_now", False)
+                and float(button.f[2]) >= c.trip_n
+            )
+            if tripped:
+                c.driver_stops.append(stop_when.driver_stopped(frac, why="joint 2"))
+                info["stop"] = {"by": "driver"}
+            if tripped or stop_when(frac) or frac >= 1.0:
+                outcome = "stopped" if frac < 1.0 or tripped else "arrived"
+                t_end = t + c.stop_lag_s
+                while frac < 1.0 and t + 1.0 / hz <= t_end + 1e-12:
+                    t += 1.0 / hz  # the reference runs on for the stop's time, then stands
+                    frac = min(1.0, (t - 50.0) / T)
+                    stand(at(frac))
+                    c.carried.append(float(button.f[2]))
                 button.settles.append(button.f.copy())
                 c.ends.append(button.ref.copy())
-                return ("stopped" if frac < 1.0 else "arrived"), info
+                return outcome, info
             t += 1.0 / hz
 
     def settled(*a, **k):
@@ -2733,7 +2760,10 @@ def _gen3_press(ctx, monkeypatch, tmp_path, gen3, above, **kw):
     runner.run's leg names, seen)."""
     import json
 
+    client = kw.pop("client", None) or {}
     cfg, top, pressed, runner_, flown = _on_gen3(ctx, monkeypatch, tmp_path, gen3, above, **kw)
+    for name, value in client.items():  # the harness client's own (_flies_on: keep_every, stop_lag_s, enforce, trip_n)
+        setattr(ctx.client, name, value)
     seen = {}
     result = dp.press_compliant(ctx, cfg, runner_, dp.DOWN_CONTACT_TOOL, seen, gen3[2], top)
     rows = [json.loads(line) for line in open(next(tmp_path.glob("run-*.jsonl")))]
@@ -5180,3 +5210,109 @@ def test_a_learned_file_absent_unreadable_or_unwritable_leaves_todays_band_and_s
     learned.write_text("")  # a file where the folder goes: nothing can be written under it
     met = dict(met=True, verdict=None, z=LEARN_TABLE + 0.11 + FINGERS_PAST_MODEL_M)
     assert dp.learn_from_press(ctx, met, TURNED_DOWN) is None
+
+
+# ---- a faster stop at the touch (2026-12-07, item 21) ----------------------------------------------------------
+#
+# The real client keeps every client.FEEDBACK_EVERY-th sample it hears; the harness's client below hears at 900 Hz
+# and keeps every 10th (keep_every), as the real one would at the driver's 1 kHz less what it does not hear.
+
+
+@pytest.mark.parametrize("every", [True, False])
+def test_the_touchs_force_is_read_on_every_sample_heard_and_stops_the_stroke_there(
+    ctx, monkeypatch, tmp_path, today, every
+):
+    """The touch's force ceiling read on each sample heard, not only the kept ones (press_contact.
+    CEILING_EVERY_SAMPLE): the stroke stops at the first sample whose force reads 12 N, between two kept ones,
+    one 900 Hz sample past it at most; the kept samples feed the rules and the free-air band as before. Off, only
+    the kept samples are read, and the stroke runs on to the next kept one: up to 10 samples further, the button
+    carrying more. Either way it is the touch, held there, PRESSED."""
+    from box_opening.tasks import press_contact as pc
+
+    monkeypatch.setattr(pc, "CEILING_EVERY_SAMPLE", every)
+    _r, _p, note, flown, _s = _gen3_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, hz=900.0, client={"keep_every": 10}
+    )
+    c, met = ctx.client, note["contact"]
+    stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.STROKE_STOP_MARGIN_N
+    assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and note["touch"]["held"]
+    assert met["ceiling"]["stopped"].startswith(("the springs read ", "the driver read "))
+    if every:
+        assert met["ceiling"]["between_read"] > 0 and met["ceiling"]["between_stopped"]
+        # stopped at the first sample whose force read 12 N (the harness's driver reads the button exactly)
+        assert all(n < stop_n for n in c.carried[:-1]) and c.carried[-1] >= stop_n - 0.3
+        assert (len(c.carried) - 1) % 10 != 0  # between two kept ones
+    else:
+        assert met["ceiling"]["between_read"] == 0 and not met["ceiling"]["between_stopped"]
+        assert (len(c.carried) - 1) % 10 == 0  # at a kept sample
+    assert max(c.carried) <= dp.COMPLIANT_PRESS_MAX_N
+
+
+def test_the_touchs_ceiling_read_between_kept_samples_stops_no_later_than_the_kept_alone(
+    ctx, monkeypatch, tmp_path, today
+):
+    """The same press read on every sample and on the kept only: the first stops no later, the button carrying
+    no more."""
+    from box_opening.tasks import press_contact as pc
+
+    def press(every, where):
+        where.mkdir()
+        monkeypatch.setattr(pc, "CEILING_EVERY_SAMPLE", every)
+        _gen3_press(ctx, monkeypatch, where, today, TODAY_ABOVE, hz=900.0, client={"keep_every": 10})
+        return len(ctx.client.carried), max(ctx.client.carried)
+
+    n_every, f_every = press(True, tmp_path / "every")
+    n_kept, f_kept = press(False, tmp_path / "kept")
+    assert n_every <= n_kept and f_every <= f_kept
+    assert n_kept - n_every < 10  # at most the kept samples' spacing sooner
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_the_drivers_contact_stop_on_the_stroke_is_the_touch_where_it_enforces_and_observing_nothing_changes(
+    ctx, monkeypatch, tmp_path, today, capsys, enforce
+):
+    """The driver's own contact monitor where its diagnostics say it ENFORCES (depth_press.DRIVER_TOUCH): the
+    stroke's slow part flies under thresholds of the torques the touch's 12 N puts on each joint
+    (touch_thresholds_of), and its CONTACT_STOP there is the touch (PressContact.driver_stopped, as
+    client.execute takes it): held there, PRESSED, and the run goes on (the rise), never a halt. Here the springs
+    and the driver's estimate read 0.3 of what the button carries, so the watch's own ceiling never reads 12 N:
+    enforcing, the driver stops it at 12 N; observing (gen_1_5 today) nothing is asked of the driver, and the
+    stroke stops at the depth backstop, exactly as it does today (test_a_force_that_never_reads_its_ceiling...)."""
+    real = dp.springs_pull
+    monkeypatch.setattr(dp, "springs_pull", lambda *a, **k: 0.3 * real(*a, **k))
+    asked = []
+    real_of = dp.touch_thresholds_of
+
+    def thresholds_of(*a):
+        asked.append(real_of(*a))
+        return asked[-1]
+
+    monkeypatch.setattr(dp, "touch_thresholds_of", thresholds_of)
+    stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.STROKE_STOP_MARGIN_N
+    result, _p, note, flown, _s = _gen3_press(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        today,
+        TODAY_ABOVE,
+        driver=(0.3, (0.0, 0.0, 0.0)),
+        hz=900.0,
+        client={"enforce": enforce, "trip_n": stop_n},
+    )
+    c, met = ctx.client, note["contact"]
+    assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and result.free
+    ((executed, _stills, q),) = c.holds
+    assert executed == 1 and q == pytest.approx(list(c.ends[0]), abs=1e-7)  # held where it stopped
+    out = capsys.readouterr().out
+    if enforce:
+        (th,) = asked
+        assert len(th) == 7 and all(0.0 < v <= cap for v, cap in zip(th, driver_mod.CONTACT_CEILING_NM, strict=True))
+        assert c.driver_stops == [True] and met["driver_stop"] == "the driver's contact monitor stopped it (joint 2)"
+        assert met["ceiling"]["stopped"] == met["driver_stop"] and note["touch"]["held"]
+        assert note["touch"]["by"] == met["driver_stop"] and result.press_n == pytest.approx(stop_n)
+        assert stop_n <= max(c.carried) <= stop_n + 0.3 and not met["backstop"]["stopped"]
+        assert "PRESSED at the touch, ~12 N (the driver's contact monitor stopped it (joint 2))" in out
+    else:
+        assert asked == [] and c.driver_stops == [] and "driver_stop" not in met
+        assert met["ceiling"]["stopped"] is None and met["backstop"]["stopped"] and note["backstop"]["held"]
+        assert " at the depth backstop, its force never at the ceiling" in out

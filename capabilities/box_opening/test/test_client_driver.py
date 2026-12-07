@@ -1816,3 +1816,268 @@ def test_the_drivers_thresholds_are_set_only_where_it_enforces_and_only_on_a_cha
     assert c.set_contact_profile("loose") == (True, "") and c.set_contact_profile("loose") is None
     assert c.set_contact_profile("default") == (True, "")
     assert srv.asked == [2, 0]  # LOOSE, then DEFAULT: once each
+
+
+# -- a faster stop at the touch (2026-12-07, item 21) ------------------------------------------------------------
+
+
+class _TouchWatch:
+    """A stop_when as the press's touch is one (press_contact.PressContact): it stops at its `at`-th poll (None:
+    never), asking to be held at `q` (stop_hold; `hold` False: it asks none), wants every sample, and carries
+    the driver's contact thresholds `thresholds`, to be asked from its `slow_from`-th poll on; driver_stopped
+    keeps what it was told."""
+
+    every_sample = True
+
+    def __init__(self, q, at=3, thresholds=None, slow_from=1, hold=True):
+        self.q, self.at, self.polls, self.hold = q, at, 0, hold
+        self.driver_thresholds, self.slow_from = thresholds, slow_from
+        self.taken, self.now = [], []
+
+    def __call__(self, progress):
+        self.polls += 1
+        return self.at is not None and self.polls >= self.at
+
+    @property
+    def stop_hold(self):
+        return list(self.q) if self.hold else None
+
+    @property
+    def driver_thresholds_now(self):
+        return self.driver_thresholds is not None and self.polls >= self.slow_from
+
+    def driver_stopped(self, progress, why=""):
+        self.taken.append((progress, why))
+        return True
+
+
+class _HoldDriver(_Driver):
+    """The stroke flies until it is cancelled or a LATEST_WINS goal displaces it: it then ends PREEMPTED (the
+    driver swaps the hold in on its next tick). `take`: whether the driver takes the hold. Each goal's feedback
+    gives the fraction and the joints measured."""
+
+    def __init__(self, take=True):
+        super().__init__()
+        self.stroke = _ScriptedHandle(_cresp(CancelGoal.Response.ERROR_NONE), _ended(5, -6))
+        self.take = take
+
+    def send_goal_async(self, goal, feedback_callback=None):
+        self.goals.append(goal)
+        if len(self.goals) == 1:
+            fb = ExecuteJointTrajectory.Feedback(fraction_complete=0.4)
+            fb.actual.positions = list(LIVE)
+            feedback_callback(SimpleNamespace(feedback=fb))
+            return _Future(self.stroke)
+        if not self.take:
+            return _Future(_Rejected())
+        if goal.preemption == client_mod.LATEST_WINS and not self.stroke.result_fut.done():
+            self.stroke.result_fut.settle(_ended(6, -6))  # PREEMPTED
+        return _Future(_GoalHandle(0, ""))
+
+
+def _touch_client(monkeypatch, d):
+    c = _client(d)
+    c.compliant = True
+    _flowing(monkeypatch, c)
+    _no_waiting(monkeypatch)
+    return c
+
+
+def test_the_touchs_stop_is_a_hold_that_replaces_the_stroke_at_once_with_no_cancel(monkeypatch):
+    """client.STOP_BY_HOLD: the touch's stop_when, stopping, asks to be held where it stopped (its stop_hold);
+    that hold goes out LATEST_WINS in place of the stroke, at rest, under the stroke's own gains — the driver
+    swaps it in on its next tick and the stroke ends PREEMPTED — and nothing is cancelled. Where it was, and
+    when, is in info["stop"]; the newest sample heard in info["feedback_now"]. The hold the press then asks for
+    at the same joints (depth_press.compliant_hold) sends nothing more; one elsewhere does."""
+    d = _HoldDriver()
+    c = _touch_client(monkeypatch, d)
+    at = [v + 0.01 for v in LIVE]
+    outcome, info = c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=_TouchWatch(at))
+    stroke, held = d.goals
+    assert outcome == "stopped" and d.stroke.cancels == 0 and stroke.preemption == client_mod.QUEUE
+    assert held.preemption == client_mod.LATEST_WINS and held.control_mode == client_mod.IMPEDANCE
+    assert held.gains == stroke.gains and [list(p.positions) for p in held.trajectory.points] == [at, at]
+    stop = info["stop"]
+    assert stop["by"] == "hold" and stop["result"] == "PREEMPTED"
+    assert 0.0 <= stop["asked_s"] <= stop["taken_s"] <= stop["ended_s"]
+    assert info["feedback_now"][1] == 0.4 and info["feedback_now"][2] == LIVE
+    assert c.hold(at) is True and len(d.goals) == 2  # already held there: nothing sent
+    assert c.hold([v + 0.02 for v in LIVE]) is True and len(d.goals) == 3  # elsewhere: sent
+    assert c.hold(at) is True and len(d.goals) == 4  # a goal went since: sent again
+
+
+@pytest.mark.parametrize("why", ["refused", "off", "none asked", "stale"])
+def test_a_stop_with_no_hold_taken_is_cancelled_as_before(monkeypatch, why):
+    """The touch's stop falls back on the cancel, as every stop was until 2026-12-07, where the driver does not
+    take the hold, STOP_BY_HOLD is off, the stop_when asks no hold (every other compliant stop: the set-down's,
+    a refused press), or no fresh /joint_states gates it; the record says why. The cancel confirmed, the leg is
+    "stopped" as before."""
+    d = _HoldDriver(take=why != "refused")
+    c = _touch_client(monkeypatch, d)
+    if why == "off":
+        monkeypatch.setattr(client_mod, "STOP_BY_HOLD", False)
+    if why == "stale":
+        monkeypatch.setattr(client_mod.rclpy, "spin_once", lambda node, timeout_sec=0.0: None)
+        c._eff_at = time.monotonic()  # fresh to send the stroke; stale once it flies
+        monkeypatch.setattr(c, "_fresh_joints", lambda timeout_s=1.0, max_age=None: None if d.goals else list(LIVE))
+    at = [v + 0.01 for v in LIVE]
+    outcome, info = c.execute(
+        _traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=_TouchWatch(at, hold=why != "none asked")
+    )
+    assert outcome == "stopped" and d.stroke.cancels == 1 and info["stop"]["by"] == "cancel"
+    said = {
+        "refused": "the hold was not taken: the driver did not take the hold",
+        "off": "STOP_BY_HOLD off",
+        "none asked": "no hold asked",
+        "stale": "the hold was not taken: no fresh /joint_states",
+    }[why]
+    assert info["stop"]["why"] == said
+    assert len(d.goals) == (2 if why == "refused" else 1)
+
+
+def test_a_position_stop_is_a_cancel_with_nothing_more_recorded():
+    """A stop_when in position control (the search's sweep) is cancelled as it always was; no hold, no record."""
+    driver = _FlyingDriver()
+    c = _client(driver)
+    outcome, info = c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=_TouchWatch(LIVE, at=1))
+    assert outcome == "stopped" and driver.handle.cancels == 1 and len(driver.goals) == 1 and "stop" not in info
+
+
+class _Srv:
+    """A service as the client sees one: `answer(req)` its response (None: it never answers)."""
+
+    def __init__(self, answer, ready=True):
+        self.answer, self.ready, self.asked = answer, ready, []
+
+    def wait_for_service(self, timeout_sec=None):
+        return self.ready
+
+    def call_async(self, req):
+        self.asked.append(req)
+        got = self.answer(req)
+        return _Future(got) if got is not None else _Pending()
+
+
+def _contact_mode(c, mode, joint=None):
+    kv = lambda k, v: SimpleNamespace(key=k, value=v)  # noqa: E731
+    values = [kv("detection", mode)] + ([kv("last_trip_joint", joint)] if joint else [])
+    c._diag_cb(
+        SimpleNamespace(status=[SimpleNamespace(name="kinova_gen3_node: Contact detection", message="", values=values)])
+    )
+
+
+class _ContactStopDriver(_HoldDriver):
+    """The stroke flies until the driver's contact monitor stops it: its result CONTACT_STOP at the `at`-th
+    spin (None: never; it then arrives at the 12th)."""
+
+    def __init__(self, c_spins, at=4):
+        super().__init__()
+        self.c_spins, self.at = c_spins, at
+
+    def spun(self):
+        n = self.c_spins["n"]
+        if not self.stroke.result_fut.done():
+            if self.at is not None and n >= self.at:
+                self.stroke.result_fut.settle(_ended(6, -11))
+            elif n >= 12:
+                self.stroke.result_fut.settle(_ended(4, 0))
+
+
+def _enforcing(monkeypatch, mode="enforce", thresholds_answer=True, cleared=True, at=4):
+    """A compliant client, the driver's monitor in `mode`, the run's profile LOOSE for the stroke; its
+    thresholds' service answering `thresholds_answer` (True: accepted; False: refused; None: never), its
+    /clear_faults `cleared`; the stroke stopped by the monitor at the `at`-th spin."""
+    srv_mod = pytest.importorskip("rammp_arm_interfaces.srv")
+    if not hasattr(srv_mod, "SetContactThresholds"):
+        pytest.skip("rammp_arm_interfaces < 2.0: no SetContactThresholds")
+    from std_srvs.srv import Trigger
+
+    R = srv_mod.SetContactThresholds.Response
+    spins = {"n": 0}
+    d = _ContactStopDriver(spins, at)
+    c = _client(d)
+    c.compliant = True
+    _contact_mode(c, mode, joint="2")
+    c._contact_profile = "loose" if mode == "enforce" else None  # the runner's, for the stroke's execution
+
+    def answer(req):
+        if req.profile != 3 or thresholds_answer is True:
+            return R(accepted=True, message="", profile=req.profile)
+        return None if thresholds_answer is None else R(accepted=False, message="joint 5 over its ceiling")
+
+    c._set_thresholds = _Srv(answer)
+    c._clear_faults = _Srv(lambda req: Trigger.Response(success=cleared, message="" if cleared else "still pressed"))
+
+    def spin(node, timeout_sec=0.0):
+        spins["n"] += 1
+        c._eff_at = time.monotonic()
+        d.spun()
+
+    monkeypatch.setattr(client_mod.rclpy, "spin_once", spin)
+    monkeypatch.setattr(
+        client_mod, "spin_until_done", lambda node, fut, timeout_s, abort=None: fut.result() if fut.done() else None
+    )
+    return c, d
+
+
+TOUCH_NM = [7.2, 7.9, 3.1, 4.4, 7.0, 7.0, 7.0]  # a stroke's thresholds (driver.touch_thresholds)
+
+
+def test_enforcing_the_drivers_contact_stop_on_the_stroke_is_the_touch_and_the_run_goes_on(monkeypatch):
+    """Where the driver's diagnostics say its contact monitor ENFORCES, the touch's thresholds (its
+    driver_thresholds) are asked as its slow part begins, never waited on; a CONTACT_STOP once they stand is
+    the touch, not a halt: the latch cleared (/clear_faults), the watch told where it stopped (driver_stopped,
+    the joint the driver named), held there at once (LATEST_WINS), "stopped" — nothing latched, the run goes
+    on — and the run's profile for the execution (LOOSE) put back."""
+    c, d = _enforcing(monkeypatch)
+    at = [v + 0.01 for v in LIVE]
+    w = _TouchWatch(at, at=None, thresholds=TOUCH_NM, slow_from=2)
+    outcome, info = c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=w)
+    assert outcome == "stopped" and getattr(c, "halted", None) is None
+    assert info["message"] == "the driver's contact monitor stopped it at the touch (joint 2)"
+    assert w.taken == [(0.4, "joint 2")] and len(c._clear_faults.asked) == 1
+    (custom, back) = c._set_thresholds.asked
+    assert custom.profile == 3 and list(custom.custom) == TOUCH_NM and back.profile == 2  # LOOSE again
+    stroke, held = d.goals
+    assert held.preemption == client_mod.LATEST_WINS and [list(p.positions) for p in held.trajectory.points] == [at, at]
+    assert info["stop"]["by"] == "driver" and info["stop"]["cleared"] and info["stop"]["taken"]
+    touch = info["driver_touch"]
+    assert touch["thresholds_nm"] == TOUCH_NM and touch["restored"] == "loose"
+    assert 0.0 <= touch["asked_s"] <= touch["in_force_s"]
+    assert c.hold(at) is True and len(d.goals) == 2  # the press's hold after it: already there
+
+
+@pytest.mark.parametrize("case", ["not in force", "refused", "not cleared"])
+def test_a_contact_stop_the_touch_cannot_take_halts_as_before(monkeypatch, case):
+    """A CONTACT_STOP before the touch's thresholds stand (their answer not yet come, or refused: the stroke
+    flew under the run's own LOOSE, so it met something hard) halts the run as every contact stop did; so does
+    one whose latch /clear_faults does not clear. The run's profile is put back either way."""
+    c, d = _enforcing(
+        monkeypatch,
+        thresholds_answer={"not in force": None, "refused": False, "not cleared": True}[case],
+        cleared=case != "not cleared",
+    )
+    w = _TouchWatch(LIVE, at=None, thresholds=TOUCH_NM, slow_from=1)
+    outcome, info = c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=w)
+    assert outcome == "halted" and "CONTACT_STOP" in info["message"] and c.halted == info["message"]
+    assert w.taken == [] and len(d.goals) == 1
+    assert [r.profile for r in c._set_thresholds.asked] == [3, 2]
+    if case == "not cleared":
+        assert "its latch was not cleared (still pressed)" in info["message"]
+    if case == "refused":
+        assert info["driver_touch"]["why"] == "the driver refused them: joint 5 over its ceiling"
+    with pytest.raises(client_mod.ArmHalted):
+        c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0)
+
+
+@pytest.mark.parametrize("mode", ["observe", "off", None])
+def test_observing_nothing_is_asked_of_the_drivers_monitor_and_the_stroke_flies_as_before(monkeypatch, mode):
+    """gen_1_5 today: contact_detection observe (a team-wide setting box opening never changes). The touch's
+    thresholds are never asked, nothing is cleared or put back: the stroke flies as it did (here to its end)."""
+    c, d = _enforcing(monkeypatch, mode=mode or "", at=None)
+    if mode is None:
+        c._driver_health = None  # nothing heard from the driver
+    w = _TouchWatch(LIVE, at=None, thresholds=TOUCH_NM, slow_from=1)
+    outcome, info = c.execute(_traj(LIVE, [v + 0.05 for v in LIVE]), 1.0, stop_when=w)
+    assert outcome == "arrived" and c._set_thresholds.asked == [] and c._clear_faults.asked == []
+    assert "driver_touch" not in info and len(d.goals) == 1

@@ -386,6 +386,14 @@ STROKE_J_EVERY_M = 0.005  # the pads' Jacobian is worked out again each time the
 # at that stiffness. 2 N past the touch's 12 N: a button that holds is stopped by its force first, and only a
 # force reading that reads low, or a button that gives that far, gets here. Not flown
 BACKSTOP_MARGIN_N = 1.0
+# The touch stopped by the driver's own contact monitor where it ENFORCES (2026-12-07, item 21: a faster stop at the
+# touch; runtime/driver.py's note): the stroke's slow part flies under thresholds of the torques the touch's force
+# (COMPLIANT_PRESS_MAX_N less STROKE_STOP_MARGIN_N, 12 N, straight up on the pads) puts on each joint where the pads
+# meet the button (driver.touch_thresholds at the stroke's joints nearest the top: touch_thresholds_of), and a
+# CONTACT_STOP there is the touch (client.execute, press_contact.PressContact.driver_stopped). Observing (gen_1_5
+# today, a team-wide setting box opening never changes), nothing is asked of the driver: the stroke as flown.
+# Never flown with the monitor enforcing. Off: nothing asked, enforcing or not
+DRIVER_TOUCH = True
 # A compliant reach-out's way back up from the hold (rise_back_up): the
 # stroke's own samples reversed, joined at the first one whose pads stand
 # this far above where the spring held them, the held arm's step to it no
@@ -1654,8 +1662,32 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
         # ... and the force on the button: the stroke stops where it reads the touch's, whether or not the rise
         # has been seen (STROKE_STOP_MARGIN_N's note). Off, as bc3c880 flew
         contact.ceiling = StrokeForce(contact.chain, ctx.client, COMPLIANT_PRESS_MAX_N - STROKE_STOP_MARGIN_N)
+        # read on every sample heard, held at once where it stops, and the driver's own monitor's thresholds for
+        # its slow part where that enforces (press_contact.CEILING_EVERY_SAMPLE, client.STOP_BY_HOLD, DRIVER_TOUCH)
+        contact.every_sample = contact.hold_first = True
+        enforces = getattr(ctx.client, "driver_enforces", lambda: False)
+        contact.driver_thresholds = (
+            touch_thresholds_of(contact.chain, stroke, top_z) if DRIVER_TOUCH and enforces() else None
+        )
     legs[0].stop_when = contact
     return contact
+
+
+def touch_thresholds_of(chain, stroke, top_z):
+    """The driver's contact thresholds for the touch of `stroke` onto the top `top_z` (DRIVER_TOUCH's note):
+    driver.touch_thresholds of the pads' Jacobian at the stroke's joints whose pads stand nearest the top, for
+    COMPLIANT_PRESS_MAX_N less STROKE_STOP_MARGIN_N. None where none can be worked out (no joints, no joint
+    the press turns): nothing is asked of the driver."""
+    from box_opening.runtime import driver
+
+    pts = [p for _name, leg, _speed in (getattr(stroke, "legs", None) or ()) for p in leg]
+    if not pts:
+        return None
+    try:
+        q = min(pts, key=lambda p: abs(_pads_z(chain, p) - float(top_z)))
+        return driver.touch_thresholds(fingertip_jacobian(chain, q), COMPLIANT_PRESS_MAX_N - STROKE_STOP_MARGIN_N)
+    except Exception:  # noqa: BLE001 -- no thresholds: the stroke as flown
+        return None
 
 
 def slow_said(ctx, stroke, top_z):
@@ -1875,8 +1907,9 @@ class StrokeForce:
     def reset(self):
         """A new execution, watched afresh (as PressContact is): nothing of the last one's is this one's."""
         self.kept.clear()
-        self.J = self._J_z = None
+        self.J = self._J_z = self._J_q = None
         self.peak_n = self.driver_peak_n = self.stopped = self.stopped_n = None
+        self._driver_at = self._driver_d = None  # the driver's estimate as read_between last read it, and its stamp
 
     def __call__(self, t, q, q_ref, z):
         from box_opening.runtime.branches import on_branch
@@ -1884,21 +1917,29 @@ class StrokeForce:
         q_ref = np.asarray(q_ref, float)
         q = np.asarray(on_branch(q, q_ref), float)
         if self.J is None or abs(float(z) - self._J_z) > STROKE_J_EVERY_M:
-            self.J, self._J_z = fingertip_jacobian(self.chain, q), float(z)
+            self.J, self._J_z, self._J_q = fingertip_jacobian(self.chain, q), float(z), q
         up = float(springs_pull(self.J, q, q_ref)[2])
+        n = self._less_hand(t, z, up)
+        self.kept.append((float(t), float(z), up))
+        while self.kept and self.kept[0][1] - z > FREE_AIR_ABOVE_M + FREE_AIR_SPAN_M:
+            self.kept.popleft()  # above the band, where the pads will not stand again under it
+        got = getattr(self.client, "ee_force", lambda **k: None)(span_s=DRIVER_SPAN_S)
+        return self._judge(n, None if not got else float(got["mean_n"][2]))
+
+    def _less_hand(self, t, z, up):
+        """What the button carries (N) by the springs' pull up `up` at a sample heard at `t`, the pads at `z`: less
+        the most they held the hand up in the band above them (STROKE_STOP_MARGIN_N's note)."""
         band = [
             u
             for heard, zk, u in self.kept
             if heard <= t - FREE_AIR_BEFORE_S and FREE_AIR_ABOVE_M <= zk - z <= FREE_AIR_ABOVE_M + FREE_AIR_SPAN_M
         ]
         hand = min(max(band), FREE_AIR_MAX_N) if band else FREE_AIR_MAX_N
-        n = max(hand, 0.0) - up + 0.0
-        self.kept.append((float(t), float(z), up))
-        while self.kept and self.kept[0][1] - z > FREE_AIR_ABOVE_M + FREE_AIR_SPAN_M:
-            self.kept.popleft()  # above the band, where the pads will not stand again under it
+        return max(hand, 0.0) - up + 0.0
+
+    def _judge(self, n, d):
+        """The springs' reading `n` and the driver's `d` (N; None: none) of one sample against the stop."""
         self.peak_n = n if self.peak_n is None else max(self.peak_n, n)
-        got = getattr(self.client, "ee_force", lambda **k: None)(span_s=DRIVER_SPAN_S)
-        d = None if not got else float(got["mean_n"][2])
         if d is not None:
             self.driver_peak_n = d if self.driver_peak_n is None else max(self.driver_peak_n, d)
         if n >= self.stop_n:
@@ -1906,6 +1947,36 @@ class StrokeForce:
         elif d is not None and d >= self.stop_n:
             self.stopped, self.stopped_n = "the driver read %.1f N" % d, d
         return self.stopped
+
+    def z_near(self, q):
+        """The pads' height with the arm at `q` (as reported), from where the Jacobian was last worked out by it (no
+        kinematics: within ~STROKE_J_EVERY_M of there, the stroke a straight line, linear is near enough)."""
+        from box_opening.runtime.branches import on_branch
+
+        q = np.asarray(on_branch(q, self._J_q), float)
+        return float(self._J_z + self.J[2] @ (q - self._J_q))
+
+    def read_between(self, t, q, q_ref):
+        """The force on a sample heard between the kept ones (press_contact.CEILING_EVERY_SAMPLE: PressContact.
+        judge_newest), heard at `t`, the joints `q` (as reported) and the reference `q_ref`: the springs' pull at the
+        Jacobian last worked out (none yet: nothing read), less the hand as the kept samples' band has it (nothing
+        added to the band), and the driver's estimate where a new one came since the last read here (the client's
+        ee_newest_t; one without it: read every time). Returns what read the stop, else None, as a kept sample's
+        reading does."""
+        from box_opening.runtime.branches import on_branch
+
+        if self.J is None:
+            return None
+        q_ref = np.asarray(q_ref, float)
+        q = np.asarray(on_branch(q, q_ref), float)
+        z = self._J_z + float(self.J[2] @ (q - self._J_q))
+        up = float(springs_pull(self.J, q, q_ref)[2])
+        newest = getattr(self.client, "ee_newest_t", None)
+        stamp = newest() if newest is not None else None
+        if stamp is None or stamp != self._driver_at:
+            got = getattr(self.client, "ee_force", lambda **k: None)(span_s=DRIVER_SPAN_S)
+            self._driver_at, self._driver_d = stamp, (None if not got else float(got["mean_n"][2]))
+        return self._judge(self._less_hand(t, z, up), self._driver_d)
 
     def record(self):
         """The run record's contact 'ceiling' (PressContact.record): its stop, the most each reading

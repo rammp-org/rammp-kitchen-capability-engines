@@ -138,6 +138,17 @@ SHADOW_SAMPLES = 1
 SCALE_SPAN_S = 0.2
 SCALE_CHANGE = 0.2
 SCALE_GAP_S = 0.03
+# The touch's force ceiling (its `ceiling`, depth_press.StrokeForce) judged on every feedback sample the client hears,
+# not only the kept ones (2026-12-07, item 21: a faster stop at the touch). The client keeps every
+# client.FEEDBACK_EVERY-th sample (~10 ms apart if it heard all of the driver's 1 kHz); on the 8 presses since
+# 2026-12-03 it heard them 18-30 ms apart (the median of the 40 before each stop; 54-59 ms at most), so the ceiling
+# was read up to that long after the force crossed it: 48 ms before run 4's stop (12-04 21:32, the springs 9.9 -> 12.0
+# N across it), 41 ms before 12-05 23:42's. Each sample heard in between is read too (judge_newest): the newest one
+# at each poll, the reference at its fraction, the pads' height from the last kept sample's by the stroke's own
+# Jacobian (no kinematics), the driver's estimate only when a new one came; the kept samples still feed the rules
+# and the free-air band exactly as before. Off: only the kept samples, as flown to 2026-12-05. A client that hands
+# no sample but the kept (one before this, a test's) is read as before
+CEILING_EVERY_SAMPLE = True
 
 
 def pads_z(chain, q):
@@ -273,6 +284,13 @@ class PressContact:
         # what the button carries, read at each sample judged (depth_press.StrokeForce; None: not read): the
         # stroke stops where it reads its ceiling (_at_ceiling)
         self.ceiling = None
+        # the touch (depth_press.watch_press): the ceiling read on every sample heard (CEILING_EVERY_SAMPLE), the
+        # stop held at once where it stopped there (stop_hold: client.execute replaces the goal with a hold), and
+        # the driver's own contact thresholds for the stroke where its monitor enforces (driver_thresholds, N·m a
+        # joint: client.execute sets them; driver_stopped takes its stop as the touch). False / None: as before
+        self.every_sample = False
+        self.hold_first = False
+        self.driver_thresholds = None
         self.traj = None
         self._sent = None  # the info whose trajectory self.traj is
         self._reset()
@@ -316,6 +334,15 @@ class PressContact:
         self.backstop_m = self.backstop_z = self.f_backstop = None
         self.backstopped = False
         self._q = None  # the joints of the newest sample judged (the depth backstop's stiffness, _met)
+        # the samples heard between the kept ones whose force was read (judge_newest): how many, the newest's
+        # heard time, and the heard time of the sample whose reading stopped the stroke (kept or not) and whether
+        # it was one of those
+        self.between_read = 0
+        self._between_t = None
+        self.ceiling_read_t = None
+        self.ceiling_between = False
+        # the driver's contact monitor stopped the stroke (driver_stopped): its words, None where it did not
+        self.driver_stop = None
 
     # -- the samples ------------------------------------------------------------------
     def feed(self, t, frac, q):
@@ -354,7 +381,40 @@ class PressContact:
         if self.ceiling is not None and self.verdict is None and (self.f_stop is None or frac < self.f_stop):
             over = self.ceiling(t, q, q_ref, z_meas)
             if over is not None:
+                if self.ceiling_read_t is None:
+                    self.ceiling_read_t = t
                 self._at_ceiling(t, frac, z_meas)
+
+    def judge_newest(self):
+        """The ceiling on the newest sample the client heard (client.last_execution's feedback_now: when, the
+        fraction, the joints), where it is newer than every kept one judged and than the last read so
+        (CEILING_EVERY_SAMPLE's note): the force read, not kept in the free-air band, the rules not run (they
+        judge the kept samples, as flown). Read only once the watch has armed and judged a kept sample (the
+        pads' height goes from it), the stroke not yet stopped or refused. Where it reads the ceiling the stroke
+        stops at this sample (_at_ceiling)."""
+        if not (self.every_sample and CEILING_EVERY_SAMPLE) or self.ceiling is None or self.traj is None:
+            return
+        if self.armed_t is None or self.verdict is not None or not self._win or self._q is None:
+            return
+        info = self._sent
+        now = info.get("feedback_now") if isinstance(info, dict) else None
+        if not now:
+            return  # a client that hands only the kept samples: read as before
+        t, frac, q = float(now[0]), float(now[1]), now[2]
+        if (self._last_t is not None and t <= self._last_t) or (self._between_t is not None and t <= self._between_t):
+            return
+        if self.f_stop is not None and frac >= self.f_stop:
+            return
+        self._between_t = t
+        self.between_read += 1
+        q_ref = self.traj.at(frac)
+        over = self.ceiling.read_between(t, q, q_ref)
+        if over is not None:
+            if self.ceiling_read_t is None:
+                self.ceiling_read_t, self.ceiling_between = t, True
+            z = self.ceiling.z_near(q)
+            self._q = q
+            self._at_ceiling(t, frac, z)
 
     def _arm(self, t, z_ref):
         """A sample with the reference's pads at `z_ref`, at or below where it arms: watched from
@@ -552,6 +612,7 @@ class PressContact:
             return self.abort_on_failure
         try:
             self._feed_new()
+            self.judge_newest()
         except Exception as e:  # noqa: BLE001 -- said; the press stops, the set-down flies as planned
             self.failed = "%s: %s" % (type(e).__name__, e)
             log.info(
@@ -577,6 +638,62 @@ class PressContact:
             and (self.ceiling is None or self.ceiling.stopped is None)
         )
         return True
+
+    @property
+    def stop_hold(self):
+        """Where client.execute holds the arm at rest the moment this watch stops the stroke (a hold sent
+        LATEST_WINS in place of the cancel: client.STOP_BY_HOLD), or None: cancelled as before. The touch's stop
+        only (hold_first), at its force ceiling or its depth backstop, where depth_press.compliant_hold holds it
+        anyway: the reference it was stopped at (held_ref). A refused press (early, late, failed) goes back up
+        as before."""
+        if not self.hold_first or self.verdict is not None or self.held_ref is None:
+            return None
+        return list(self.held_ref)
+
+    @property
+    def driver_thresholds_now(self):
+        """Whether the driver's contact thresholds for the touch (driver_thresholds) are to be asked now: the
+        stroke's slow part has begun (its reference below slow_z: what stands in the way from there on is the
+        button), nothing stopped or refused yet (a stop set ahead, the depth backstop's, still to come counts as
+        none). Before it the execution flies under the run's own profile."""
+        return bool(
+            self.driver_thresholds is not None
+            and self.slow_t is not None
+            and self.verdict is None
+            and self.stopped_frac is None
+        )
+
+    def driver_stopped(self, progress, why=""):
+        """The driver's own contact monitor stopped the stroke at `progress` (its CONTACT_STOP under this
+        stroke's thresholds, driver_thresholds; client.execute cleared its latch): taken as the touch. What was
+        heard up to there is judged first; then, unless that already stopped it, the stroke stopped here as at
+        its force ceiling (_at_ceiling: the contact the rise shows, judged against the band — met well off the
+        cameras' top, the press is refused there), held at the reference there (held_ref), its ceiling's
+        `stopped` the driver's words and its force the ceiling's (the thresholds are that force's torques).
+        Returns whether the stroke is the touch's (False: refused, or nothing to judge it by)."""
+        try:
+            self._feed_new()
+        except Exception as e:  # noqa: BLE001 -- said in its record; the press is refused
+            self.failed = self.failed or "%s: %s" % (type(e).__name__, e)
+        self.driver_stop = "the driver's contact monitor stopped it%s" % (" (%s)" % why if why else "")
+        if self.traj is None or self.failed is not None or self.armed_t is None or not self._win:
+            if self.verdict is None:
+                self.verdict = "failed"
+                self.failed = self.failed or "the driver stopped the stroke before its watch had judged a sample"
+            self.stopped_frac = float(progress)
+            self.held_ref = None if self.traj is None else [float(v) for v in self.traj.at(progress)]
+            return False
+        frac = float(progress)
+        if self.verdict is None:
+            if self.ceiling is not None and self.ceiling.stopped is None:
+                # stopped by the force, read by the driver: the touch's (its thresholds are that force's torques)
+                self.ceiling.stopped, self.ceiling.stopped_n = self.driver_stop, self.ceiling.stop_n
+            if self.f_stop is None or frac < self.f_stop:
+                t = self._last_t if self._last_t is not None else self._win[-1][0]
+                self._at_ceiling(t, frac, self._win[-1][2])
+        self.stopped_frac = frac
+        self.held_ref = [float(v) for v in self.traj.at(frac)]
+        return self.verdict is None
 
     def watch_beside(self, rise_m, window_s, rise_samples):
         """A shadow watch beside this one (self.shadow): the same press judged by the fast rule
@@ -670,6 +787,22 @@ class PressContact:
             out["shadow"] = self._shadow_record()
         if self.ceiling is not None:  # the force read on the stroke, and whether it stopped it
             out["ceiling"] = self.ceiling.record()
+            if self.every_sample:
+                # the samples heard between the kept ones read for it (CEILING_EVERY_SAMPLE), and whether one of
+                # them read the ceiling first
+                out["ceiling"]["between_read"] = self.between_read
+                out["ceiling"]["between_stopped"] = self.ceiling_between
+        stop = None if self._sent is None else self._sent.get("stop")
+        if isinstance(stop, dict):
+            # how the stroke was stopped (client.execute: a hold in place of the goal, or the cancel; the driver's
+            # contact monitor), and when (s after the goal went out): the ceiling read, the stop asked, the driver's
+            # word on it, the stroke's result. The time from the ceiling read to the arm held there is the measure
+            # item 21 of 2026-12-07 asks the next presses for
+            out["stop"] = dict(stop)
+            if self.ceiling_read_t is not None and sent is not None:
+                out["stop"]["read_s"] = round(self.ceiling_read_t - float(sent), 4)
+        if self.driver_stop is not None:
+            out["driver_stop"] = self.driver_stop
         if self.backstop is not None:  # the depth backstop, where it stops the reference, and whether it did
             out["backstop"] = dict(
                 mm=None if self.backstop_m is None else round(1000 * self.backstop_m, 1),
