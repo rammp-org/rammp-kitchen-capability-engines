@@ -447,8 +447,10 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 ## Take-out withdrawal
 
 After the lift, local IK generates a fixed-heading, level withdrawal.
-With a fitted cavity, the wrist pitches 11° nose-up over the 24 mm rise to lift
-the far edge of a container held by its front brim. The withdrawal travels
+With a fitted cavity, the wrist pitches 14° nose-up over a nominal 24 mm rise
+to lift the far edge of a container held by its front brim. The rise shortens
+to as little as 10 mm if the measured grasp starts above the planned grasp.
+The withdrawal travels
 at least far enough for the measured brim's entire diameter to clear the mouth.
 The path is checked before approach,
 insertion and lift and regenerated from measured joints before retreat. The

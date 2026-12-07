@@ -251,8 +251,9 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 ## Take-out withdrawal
 
 After lifting, local IK plans a fixed-heading, level withdrawal. With a fitted
-cavity, the tool pitches 11° nose-up as it rises 24 mm to raise the far edge of
-the held container. The withdrawal distance uses the brim point and holder
+cavity, the tool pitches 14° nose-up over a nominal 24 mm rise to raise the
+far edge of the held container. Planning from measured joints shortens the
+rise to as little as 10 mm to account for an elevated grasp. The withdrawal distance uses the brim point and holder
 diameter to clear the mouth. The path is checked before approach, insertion and
 lift, then regenerated from measured joints. Local paths use true-size
 microwave clearance checks. HOME and approach use cuRobo's collision layers.

@@ -193,6 +193,21 @@ def test_straight_plan_uses_short_joint_path_across_pi(motion):
     assert 0.0 < plan.qd[1, 0] < 1.0
 
 
+def test_lift_shortens_from_measured_grasp_above_target(motion, monkeypatch):
+    take, pm = motion
+    model = Mock()
+    pose = np.eye(4)
+    pose[2, 3] = 0.313
+    model.fk.return_value = pose
+    q = np.zeros(7)
+    line = Mock(return_value=[q, q])
+    monkeypatch.setattr(pm, "plan_line", line, raising=False)
+    monkeypatch.setattr(pm, "check_line", Mock())
+    take._plan_lift(model, q, dict(take_lift=0.024, lift_pitch_deg=-14.0), np.array([0.8, -0.25, 0.288]))
+    np.testing.assert_allclose(line.call_args.args[2], [0, 0, 0.010])
+    assert line.call_args.kwargs["pitch_deg"] == -14
+
+
 @pytest.mark.parametrize("speed", [0, -1, float("nan"), float("inf"), 1.1])
 def test_invalid_speed_refused_before_planning(motion, speed):
     take, pm = motion
