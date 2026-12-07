@@ -367,7 +367,7 @@ class Capability(CapabilityEngine):
             params_schema={
                 "type": "object",
                 "properties": {
-                    "execute": {"type": "boolean", "default": False},
+                    "execute": {"type": "boolean", "default": True},
                     # scales arm.go_to_speed_scale for the move to the standoff
                     "speed": {
                         "type": "number",
@@ -394,7 +394,7 @@ class Capability(CapabilityEngine):
                 "properties": {
                     # what to take, as SAM 3's prompt ("water bottle", "yogurt cup", ...)
                     "label": {"type": "string", "minLength": 1},
-                    "execute": {"type": "boolean", "default": False},
+                    "execute": {"type": "boolean", "default": True},
                     # scales take_speed
                     "speed": {
                         "type": "number",
@@ -443,7 +443,9 @@ class Capability(CapabilityEngine):
         max_teleop_s = params.get("max_teleop_s")
         if max_teleop_s is not None and not float(max_teleop_s) > 0.0:
             raise EngineError("bad_params", "'max_teleop_s' must be > 0 or null", recoverable=True)
-        execute = bool(params.get("execute", False)) and self.fpm_cfg["allow_execute"]
+        # Chair test build: a goal that does not say (a UI click sends no params) executes, so
+        # allow_execute alone decides. "execute": false still asks for a dry run.
+        execute = bool(params.get("execute", True)) and self.fpm_cfg["allow_execute"]
         note = ""
         if params.get("execute") and not execute:
             note = "allow_execute is false: ran as a DRY RUN"
