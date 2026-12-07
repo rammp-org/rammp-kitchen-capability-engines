@@ -430,6 +430,7 @@ class Capability(CapabilityEngine):
             name = f"dock_{axis}"
             # The deployment supplies the bounds. An unset typed parameter has no value.
             self.cfg[name] = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
+        self.cfg["take_home_dock_m"] = self.declare_parameter("take_home_dock_m", Parameter.Type.DOUBLE_ARRAY).value
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -1090,11 +1091,13 @@ class Capability(CapabilityEngine):
                 impedance_speed=0.16 * scale,
             )
         inside_dock = bool(scene and scene.get("dock", {}).get("inside"))
+        home = c["take_home_joints"]
         ctx.checkpoint()
         try:
-            q0 = take_out.prepare_home(
-                self.arm, c["take_home_joints"], execute, c["take_approach_speed_scale"], ctx, log
-            )
+            if cavity and c.get("take_home_dock_m") is not None:
+                mouth_xy = dock_zone.pose_from_fit(scene["metadata"])[:2]
+                home = take_out.follow_view(model, home, c["take_home_dock_m"], mouth_xy, scene["check_path"], log)
+            q0 = take_out.prepare_home(self.arm, home, execute, c["take_approach_speed_scale"], ctx, log)
         except (place_motion.Refused, ArmRefused) as error:
             message = _site_words(str(error), site)
             if inside_dock and message.startswith("take-out home failed:"):
@@ -1169,7 +1172,7 @@ class Capability(CapabilityEngine):
         T_pre = model.fk(legs["approach"][-1])
         summary = dict(
             site=site,
-            home_joints=list(c["take_home_joints"]),
+            home_joints=list(home),
             obstacle_update=scene["message"] if scene else None,
             microwave_collision_model=scene["metadata"] if scene else None,
             cavity_model=cavity_info,
@@ -1487,7 +1490,7 @@ class Capability(CapabilityEngine):
                 exterior_source="configured dimensions: right panel, top/bottom border, left wall",
                 panel_width_m=c["microwave_panel_width_m"],
                 border_m=c["microwave_border_m"],
-                home_source="measured successful tupperware-detection pose, 2026-11-18",
+                home_source="configured take-out wrist view",
                 obstacles=boxes,
             )
         except (OSError, ValueError, KeyError, TypeError) as error:

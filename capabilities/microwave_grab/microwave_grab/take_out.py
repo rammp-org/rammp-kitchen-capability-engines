@@ -38,6 +38,44 @@ CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured rea
 CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
 CAVITY_LIFT_PITCH_DEG = -14.0  # reduce nose-down pitch as the far edge of the holder rises
 CAVITY_MIN_LIFT_M = 0.010  # preserve a rise even when the measured grasp started above the target
+VIEW_SHIFT_LIMIT_M = 0.15
+VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians
+
+
+def follow_view(model, home, reference_dock, mouth_xy, collision_check, log):
+    """Select a nearby viewing goal with the reference orientation and height."""
+    if reference_dock is None:
+        return home
+    reference = np.asarray(reference_dock, dtype=float)
+    if reference.size == 0:
+        return home
+    if reference.shape != (2,) or not np.isfinite(reference).all():
+        log("take-out view: expected two finite dock coordinates, using the reference view")
+        return home
+    offset = np.asarray(mouth_xy) - reference
+    distance = np.linalg.norm(offset)
+    if distance < 1e-6:
+        return home
+    if not np.isfinite(distance) or distance > VIEW_SHIFT_LIMIT_M:
+        log(
+            f"take-out view: mouth offset {distance:.3f} m is outside the {VIEW_SHIFT_LIMIT_M:.2f} m bound, "
+            "using the reference view"
+        )
+        return home
+    seed = np.asarray(home, dtype=float)
+    if seed.shape != (7,) or not np.isfinite(seed).all():
+        return home  # prepare_home reports the invalid reference configuration
+    try:
+        target = pm.plan_line(model, seed, np.r_[offset, 0.0], "wrist view shift", step=pm.LINE_STEP)[-1]
+        for joint, (value, (lo, hi)) in enumerate(zip(target, model.limits, strict=True), start=1):
+            if lo < hi and min(value - lo, hi - value) < VIEW_JOINT_MARGIN_RAD:
+                raise pm.Refused(f"J{joint} is within {VIEW_JOINT_MARGIN_RAD:.2f} rad of its limit")
+        collision_check("shifted wrist view", [target])
+    except (pm.Refused, ValueError) as error:
+        log(f"take-out view: {error}, using the reference view")
+        return home
+    log(f"take-out view: following the mouth by ({offset[0]:+.3f}, {offset[1]:+.3f}) m in arm_mount")
+    return target
 
 
 def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):

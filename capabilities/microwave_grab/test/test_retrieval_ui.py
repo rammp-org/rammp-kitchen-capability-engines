@@ -11,6 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from microwave_grab import dock_zone
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -121,4 +123,42 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
         node._take_out(Mock(), True, Mock(), Mock(), scene={"message": "microwave already loaded"})
     node.arm.set_obstacles.assert_not_called()
     take.prepare_home.assert_called_once()
+    camera.WristCamera.assert_not_called()
+
+
+def test_fitted_mouth_selects_home_before_camera_detection():
+    refused = type("Refused", (Exception,), {})
+    shifted = [0.1] * 7
+    take = SimpleNamespace(follow_view=Mock(return_value=shifted), prepare_home=Mock(side_effect=refused("no transit")))
+    camera = Mock()
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_take_out"},
+        EngineError=EngineError,
+        ArmRefused=refused,
+        take_out=take,
+        place_motion=SimpleNamespace(Refused=refused),
+        rim_detection=camera,
+        dock_zone=dock_zone,
+        _site_words=lambda text, site: text,
+    )
+    node = cls()
+    home = [0.0] * 7
+    reference = [0.85, 0.35]
+    node.cfg = {"take_home_joints": home, "take_home_dock_m": reference, "take_approach_speed_scale": 0.3}
+    node.arm = Mock()
+    model, ctx, log, check = Mock(), Mock(), Mock(), Mock()
+    scene = {
+        "cavity": {"fitted": True},
+        "check_path": check,
+        "metadata": {
+            "opening_corners": [[0.90, 0.20, 0.25], [0.90, 0.50, 0.25], [0.90, 0.50, 0.40], [0.90, 0.20, 0.40]],
+            "insertion_axis": [1.0, 0.0, 0.0],
+        },
+    }
+    with pytest.raises(EngineError, match="no transit"):
+        node._take_out(model, True, ctx, log, scene=scene)
+    take.follow_view.assert_called_once_with(model, home, reference, (0.90, 0.35), check, log)
+    take.prepare_home.assert_called_once_with(node.arm, shifted, True, 0.3, ctx, log)
     camera.WristCamera.assert_not_called()

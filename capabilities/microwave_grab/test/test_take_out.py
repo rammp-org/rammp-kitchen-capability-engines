@@ -60,6 +60,50 @@ def motion(monkeypatch):
     return module, pm
 
 
+def test_view_follows_fitted_mouth_in_arm_mount(motion, monkeypatch):
+    take, pm = motion
+    reference = np.zeros(7)
+    target = np.full(7, 0.2)
+    model = SimpleNamespace(limits=[(1.0, -1.0), (-1.0, 1.0)] * 3 + [(1.0, -1.0)])
+    line = Mock(return_value=[reference, target])
+    monkeypatch.setattr(pm, "plan_line", line, raising=False)
+    check = Mock()
+    chosen = take.follow_view(model, reference, [0.85, 0.35], [0.90, 0.31], check, Mock())
+    assert chosen is target
+    np.testing.assert_allclose(line.call_args.args[2], [0.05, -0.04, 0.0])
+    assert line.call_args.kwargs == {"step": pm.LINE_STEP}
+    assert check.call_args.args[1][0] is target
+
+
+@pytest.mark.parametrize("cause", ["unset", "at reference", "too far", "ik", "joint margin", "cavity clearance"])
+def test_view_falls_back_to_reference(motion, monkeypatch, cause):
+    take, pm = motion
+    home = np.zeros(7)
+    model = SimpleNamespace(limits=[(-1.0, 1.0)] * 7)
+    reference, mouth = [0.85, 0.35], [0.90, 0.35]
+    target = np.full(7, 0.91 if cause == "joint margin" else 0.2)
+    line = Mock(return_value=[home, target])
+    monkeypatch.setattr(pm, "plan_line", line, raising=False)
+    check, log = Mock(), Mock()
+    if cause == "unset":
+        reference = None
+    elif cause == "at reference":
+        mouth = reference
+    elif cause == "too far":
+        mouth = [0.97, 0.46]
+    elif cause == "ik":
+        line.side_effect = pm.Refused("IK")
+    elif cause == "cavity clearance":
+        check.side_effect = ValueError("door clearance")
+    assert take.follow_view(model, home, reference, mouth, check, log) is home
+    if cause in ("unset", "at reference", "too far"):
+        line.assert_not_called()
+    if cause != "cavity clearance":
+        check.assert_not_called()
+    if cause not in ("unset", "at reference"):
+        assert "using the reference view" in log.call_args.args[0]
+
+
 def test_planner_failure_never_falls_back_to_local_ik(motion):
     take, pm = motion
     arm, model = Mock(), Mock()

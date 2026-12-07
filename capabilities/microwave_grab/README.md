@@ -385,11 +385,18 @@ The overlay displays exactly the filtered samples used by the estimator.
 ## Take-out starting home
 
 `take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order.
-The deployment fragments use a fixed wrist view for the common positive-lateral
-dock. The near brim of a centred holder is about 0.74 m along the calibrated
-wrist camera's optical axis at the reference dock (0.85 m, +0.35 m, 0°).
+The deployment fragments set this wrist view at the reference dock (0.85 m,
++0.35 m, 0°). The near brim of a centred holder is about 0.74 m along the
+calibrated wrist camera's optical axis there.
 
-Executing take-out uses cuRobo to reach this configuration before wrist
+When `take_home_dock_m` is set and a live cavity fit is available, take-out
+uses the fitted mouth's horizontal offset from the reference dock to translate
+the view in arm_mount. The camera keeps its reference height and orientation.
+The reference joints are used for offsets over 15 cm or when the translated
+goal fails local IK, the joint-limit margin, or the true-size cavity and door
+clearance check.
+
+Executing take-out uses cuRobo to reach the selected configuration before wrist
 detection when the arm is more than 1° per joint from it. The move uses
 `take_approach_speed_scale` and the configured planner collision world and
 leaves the gripper position unchanged. A dry run refuses off-home because
