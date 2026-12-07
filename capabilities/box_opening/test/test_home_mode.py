@@ -126,8 +126,15 @@ def test_with_the_chair_and_user_a_home_flies_at_full_speed_in_position_once_the
     (no wrist ceiling, eased at 6 / 3), where it hung 26-33 mm under MEDIUM. After a compliant run's retreat:
     two goals, the second in position, the arm waited still first (the retreat, in the joint impedance, ends
     still catching its spring up); the client's own mode put back after."""
+    from box_opening.constants import AIR_CONTROL_ENV
     from box_opening.runtime.retime import RetimeParams
 
+    # with air_control "impedance" (a deployment that keeps every leg as flown) the home is as flown too: slow,
+    # under MEDIUM, chair and user or not (review of rammp-deployments #283, 2026-12-07)
+    monkeypatch.setenv(AIR_CONTROL_ENV, "impedance")
+    kept = _home()
+    assert (kept.speed, kept.compliant, kept.gains) == (HOME_NO_BODY_SPEED, True, GAINS_MEDIUM)
+    monkeypatch.setenv(AIR_CONTROL_ENV, "position")
     home = _home()
     assert (home.speed, home.compliant, home.gains) == (HOME_SPEED, False, None) and HOME_SPEED == 1.0
     client = FakeClient()

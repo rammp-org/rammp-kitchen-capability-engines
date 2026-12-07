@@ -9,11 +9,13 @@ Ctx.last_pose / last_world track the most recent commanded tool pose and
 the world it was planned against.
 """
 
+import os
 import time
 from dataclasses import dataclass
 
 from box_opening import LOGGER as log
 from box_opening.constants import (
+    AIR_CONTROL_ENV,
     CONTACT_SPEED,
     GAINS_SOFT,
     GRIPPER_CMD_OPEN,
@@ -298,7 +300,12 @@ def as_home(leg):
     MEDIUM. Returns it."""
     from box_opening.runtime.approach import body_model
 
-    if body_model() is not None:
+    # ... and only where the run flies its free air in position at all (air_control "position",
+    # constants.AIR_CONTROL_ENV): a deployment that keeps "impedance" keeps every leg as flown, its homes among
+    # them (review of rammp-deployments #283, 2026-12-07: the manifest's "impedance" said every leg in the
+    # driver's impedance, and the home flew in position at full speed in both modes)
+    in_position = str(os.environ.get(AIR_CONTROL_ENV, "")).strip().lower() == "position"
+    if body_model() is not None and in_position:
         leg.speed, leg.compliant, leg.gains = HOME_SPEED, False, None
     else:
         leg.speed, leg.compliant, leg.gains = HOME_NO_BODY_SPEED, True, HOME_NO_BODY_GAINS
