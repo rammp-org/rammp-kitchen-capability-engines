@@ -255,6 +255,27 @@ def joint_caps(positions, vmax, params, steps=None):
     return cap, ds
 
 
+# Leg.step_cap's other form, (CRUISE_CAP, fraction): the leg cruises at no more than `fraction` x the per-joint
+# velocity cap of FULL speed, whatever the run's time_scale (cruise_caps) — an absolute ceiling, where every other
+# bound is scaled by it. The press stroke's (depth_press.STROKE_PROVEN_SCALE, 2026-12-07)
+CRUISE_CAP = "cruise"
+
+
+def cruise_caps(positions, seg, step_caps, vmax, margin):
+    """Per-sample path-speed cap from each leg's absolute cruise cap (Leg.step_cap (CRUISE_CAP, fraction)): on a
+    sample of a leg so capped, fraction x velocity_caps at the FULL-speed `vmax` (never scaled by time_scale); inf on
+    every other sample; None where no leg has one."""
+    if step_caps is None or not any(c is not None and c[0] == CRUISE_CAP for c in step_caps):
+        return None
+    full, _ds = velocity_caps(positions, vmax, margin)
+    cap = np.full(len(positions), np.inf)
+    for i in range(len(positions)):
+        c = step_caps[seg[i]]
+        if c is not None and c[0] == CRUISE_CAP:
+            cap[i] = float(c[1]) * full[i]
+    return cap
+
+
 def capped_steps(positions, seg, step_caps):
     """Per-sample path-speed cap from each leg's step cap (Leg.step_cap, one
     per leg, None: none): on an interval of a leg so capped, (step_rad, qd),
@@ -263,7 +284,7 @@ def capped_steps(positions, seg, step_caps):
     looser gate let it through (kinematics.EXIT_MAX_STEP_RAD). inf on every
     other interval; None where no leg has one. An interval belongs to the
     leg of the sample it ends at, as concat_paths gives a junction's."""
-    if step_caps is None or all(c is None for c in step_caps):
+    if step_caps is None or all(c is None or c[0] == CRUISE_CAP for c in step_caps):
         return None
     dq = np.diff(positions, axis=0)
     ds = np.linalg.norm(dq, axis=1)
@@ -271,7 +292,7 @@ def capped_steps(positions, seg, step_caps):
     cap_int = np.full(len(ds), np.inf)
     for i in range(len(ds)):
         c = step_caps[seg[i + 1]]
-        if c is not None and big[i] > float(c[0]):
+        if c is not None and c[0] != CRUISE_CAP and big[i] > float(c[0]):
             cap_int[i] = float(c[1]) * ds[i] / big[i]
     cap = np.empty(len(positions))
     cap[0], cap[-1] = cap_int[0], cap_int[-1]
@@ -516,7 +537,8 @@ def retime_group(trajs, speeds, vmax, params=RetimeParams(), folds=None, step_ca
     step_caps' are, never scaled by a cruise fraction. params.time_scale
     below 1.0 caps every speed and acceleration bound, step_caps' and
     speed_cap's too (RetimeParams.time_scale), or dilates the full-speed
-    profile where params.dilate.
+    profile where params.dilate. A leg's absolute cruise cap (step_caps'
+    (CRUISE_CAP, fraction): cruise_caps) is never scaled by time_scale.
     (trajectory, info) with info = {duration_s, junction_speeds (rad/s at
     each chained junction), stops (junctions taken at rest), n_points,
     capped_samples (how many samples speed_cap held below the arm's own
@@ -537,8 +559,15 @@ def retime_group(trajs, speeds, vmax, params=RetimeParams(), folds=None, step_ca
             near = np.asarray(near, dtype=float)
             capped = int((near < velocity_caps(positions, vmax, params.vmax_margin)[0]).sum())
             steps = near if steps is None else np.minimum(steps, near)
+    # an absolute cruise cap (CRUISE_CAP), of the full-speed bounds: never scaled by time_scale
+    absolute = cruise_caps(positions, seg, step_caps, vmax, params.vmax_margin)
     # slowed, every bound scaled first (a top-speed cap); dilated, as profiled and stretched below
     prof, vmax, steps = _top_speed_cap(params, vmax, steps)
+    if absolute is not None:
+        if params.dilate:
+            # a dilated profile is made at full speed and stretched by 1/time_scale: its cap is scaled up to match
+            absolute = absolute / _time_scale(params)
+        steps = absolute if steps is None else np.minimum(steps, absolute)
     v, ds = speed_profile(positions, cruise, vmax, prof, fold=fold, steps=steps)
     cap, _ = joint_caps(positions, vmax, prof, steps)
     t = times_from_profile(v, ds, prof, cap)

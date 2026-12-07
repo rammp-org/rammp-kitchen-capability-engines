@@ -234,6 +234,20 @@ PRESS_OVER_SAID_N = 3.0
 # 2026-10-28: "make the arm press down half as slow as it is now", half the
 # speed)
 COMPLIANT_STROKE_SLOWDOWN = 0.5
+# The stroke at its PROVEN speed: depth:approach and depth:press cruise no faster than they flew at the run's
+# speed_scale STROKE_PROVEN_SCALE, whatever speed_scale says (an absolute cap in the re-timer: Leg.step_cap
+# (retime.CRUISE_CAP, STROKE_PROVEN_SCALE x the leg's speed), never scaled by the run's scale; at a scale at or under
+# it nothing changes). Owner 2026-12-07: reliability; unit touch's measurement: at full scale with the stop's time
+# doubled the stroke projects 16.2 N (12-05 23:42's pose, 2201-2339 N/m at the pads, its force rising 15.8 N/s at
+# 0.5; the stop's time measured 24-66 ms from the ceiling crossed to the reference standing, 8 presses since
+# 2026-12-03). 0.5 is the only scale the stroke flew at on gen_1_5 with the driver at 1.0 (12-03, 12-05; 12-04's run
+# 4 flew at 0.25 in all). Flown there, the reference's pads went 12.8-15.4 mm/s on depth:press's straight part (the
+# bend past the button's bottom up to 35.8), and 23-31 mm/s on depth:approach (the flight files, gen_1_5's URDF).
+# The approach is capped too: on 12-03 21:39 the pads met the button 6.7 mm under where the slow part began, inside
+# the band's own 15 mm margin, so a button standing a little higher is met there. Raise it only once the record's
+# stop times (press_contact's 'stop', item 21's faster stop) prove the doubled time keeps the peak under 15 N
+STROKE_PROVEN_SCALE = 0.5
+STROKE_CAPPED_LEGS = ("depth:approach", "depth:press")
 # the compliant run's gains (constants.GAINS_RIGID): ~1130 N/m straight down at
 # the pads on 15:19's button's bottom (STIFF's was ~450)
 COMPLIANT_GAINS = COMPLIANT_RUN_GAINS
@@ -1467,9 +1481,15 @@ def compliant_line(ctx, name, pts, quat, speed, world):
     """A compliant press's plan-free line (rp.line_leg), unguarded, under
     COMPLIANT_GAINS named on the leg: the spring the press is modelled on
     (COMPLIANT_KQ), and the one gains spec legs.can_merge asks of legs that
-    fly as one execution."""
+    fly as one execution. The stroke's legs (STROKE_CAPPED_LEGS) cruise no
+    faster than at the run's scale STROKE_PROVEN_SCALE (Leg.step_cap)."""
     leg = rp.line_leg(ctx, name, pts, quat, speed, None, world)
     leg.gains = COMPLIANT_GAINS
+    if name in STROKE_CAPPED_LEGS:
+        from box_opening.runtime.retime import CRUISE_CAP
+
+        # the stroke at its proven speed, whatever the run's scale (STROKE_PROVEN_SCALE)
+        leg.step_cap = (CRUISE_CAP, STROKE_PROVEN_SCALE * float(speed))
     return leg
 
 
