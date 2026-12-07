@@ -7,11 +7,22 @@
 ## What it does
 
 Grabs the food container (the tupperware) with a side pinch of its flat brim,
-lifts it a little and brings it back to the `home` preset, holding it. `grab`:
+lifts it a little and brings it back to the `home` preset, holding it.
 
-1. **Home:** moves to the driver's `home` preset (`go_to_preset`); a dry run plans from where the arm is.
+The container's coarse position comes from the orchestrator: its world state's
+record of the tapped container at the activate before the goal (perception's
+tracked 3D box, `last_pose` in `pose_frame_id`), the box's centre taken into
+`arm.frame` by tf. With it the run starts at the view, from wherever the arm
+is. It is used only when the container was last visible within 3 s
+(`last_seen`). Otherwise (a direct goal with no selection, the container
+hidden, an orchestrator that sends no pose) and on every retry from the UI,
+the run starts with the first two steps below and finds the container itself.
+`grab`:
+
+1. **Home** (only without the orchestrator's position): moves to the driver's `home` preset
+   (`go_to_preset`); a dry run plans from where the arm is.
    The gripper is empty here, so the move does not hold the tool level (`HOLD_NONE`).
-1. **Locate:** the scene segmenter's `food container` mask
+1. **Locate** (only without the orchestrator's position): the scene segmenter's `food container` mask
    (`/perception/object_detections_raw`) and the scene camera's depth give a coarse
    position in `arm.frame`.
 1. **Route check:** before an executing streamed grab leaves home, cuRobo checks
@@ -30,7 +41,7 @@ lifts it a little and brings it back to the `home` preset, holding it. `grab`:
    is `grasp_around_deg` round the brim from the point nearest the arm's base
    (off it, the elbow stays clear of joint 4's limit), 5 mm short of the edge;
    the gripper reaches radially, tilted 10 degrees down. The view and the grasp
-   use the same approach yaw, from the scene camera's container position. It opens
+   use the same approach yaw, from the container's coarse position. It opens
    the gripper part way (0.35: fully open, the lower finger would reach below the
    counter), goes into the grasp by the goal's `route`, closes, and raises 6 cm:
    - `streamed` (default): one move from the view into the grasp. With the route check
@@ -92,7 +103,9 @@ plans the view move; `park` reports the move) and nothing moves.
 
 ## Subscribes
 
-Only while `grab` runs (the scene topics for the locate step); `self.arm` also subscribes to the arm driver's state then.
+Only while `grab` runs (the scene topics for the locate step, read only when the run has no position from
+the orchestrator); `self.arm` also subscribes to the arm driver's state then.
+The orchestrator's position needs tf for `arm.frame` \<- its `pose_frame_id` (the scene camera's frame).
 Under `grab_by_brim` they are made by its first try and kept for its retries, until the action ends.
 
 | Topic                                | Type                                           | Required | Meaning                               |
@@ -157,14 +170,16 @@ In `execute()`:
 - `allow_execute` false (not mock): a "not started" notice with Done, then
   `execution_disabled` (recoverable). Nothing moves.
 - While it runs: a progress panel with **Stop** that names each step as `grab`
-  reports it (home, locate, view, detect, opening, approach, closing, raise, return).
+  reports it (home and locate when it finds the container itself, then view, detect, opening, approach,
+  closing, raise, return).
   Stop cancels the engine's own run, as the orchestrator's cancel does:
   `self.arm` stops the motion in flight and raises `Cancelled`. A "Stopped"
   notice then says what the hand was left holding (from the last step, e.g.
   "The gripper was closing on the brim: it may be holding the tupperware.").
 - A `refused` failure before the hand reaches for the brim (home, locate, view
   or detect): the reason in plain words, with the grab again (button `retry`,
-  labelled Grab) and Stop. A tap re-runs it from home. The question waits at
+  labelled Grab) and Stop. A tap re-runs it from home, finding the container
+  with the scene camera. The question waits at
   most 90 s (`UI_PROMPT_TIMEOUT_S`); no answer ends the action with the refusal.
 - A failure from the open gripper's approach on, any other error, or an
   exception (e-stop, control taken, the detector's weights): a "failed" notice

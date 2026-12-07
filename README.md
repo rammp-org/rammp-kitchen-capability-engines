@@ -230,6 +230,7 @@ What the engine gives you:
 | `self.base`                                                  | The drive base (see [below](#selfbase-baseinterface))                                                               |
 | `self.mock`                                                  | True when the `mock` parameter is set, meaning there is no hardware                                                 |
 | `self.instance_id`                                           | The object the engine was activated on                                                                              |
+| `self.world_state_snapshot`                                  | The orchestrator's world state at that activate: `["objects"][self.instance_id]` has perception's pose of it        |
 | `create_action_subscription(msg_type, topic, callback, qos)` | Like `Node.create_subscription`, but the subscription exists only until the action ends. Call it inside `execute()` |
 | `create_action_publisher(msg_type, topic, qos)`              | The same, for a publisher                                                                                           |
 | `create_action_tf_buffer()`                                  | A `tf2_ros.Buffer` that stays up to date until the action ends. Use it instead of a `TransformListener`             |
