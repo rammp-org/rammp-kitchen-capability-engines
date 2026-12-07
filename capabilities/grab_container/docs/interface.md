@@ -97,10 +97,17 @@ from the table's free space (`grab_container/free_space.py`):
    point is free when it is on clear table; or unseen within 16 cm of the container's centre
    (the scene camera's blind spot round the container, which the gripper reaches into anyway);
    or not clear within 14.4 cm of its centre (the container's own footprint, with odom3d's margin
-   and depth noise); or off the table on the arm's side, before the table's near edge (or within
-   2 cm past it, where the cells straddle the edge, except within 12 cm of the table's ends) and
-   within its breadth (where the arm comes from, over the edge nearest the chair). The arm parked
-   over the table is not counted: odom3d leaves the robot's links out of table_clear.
+   and depth noise); or off the table on the arm's side: outside the table's box (odom3d's turned
+   box, in `table_clear`), past its near edge (the side the arm's base is past; off a corner of
+   the table, the side it is farther past) and within that side's length (where the arm comes
+   from, over the edge nearest the chair). The table's other sides, its end beside a cabinet
+   say, never count. The edge is measured along the
+   box's own axis. Unseen table inside the box, behind something standing at the edge, is not over
+   it; only the 2 cm just inside a facing side is, where the cells straddle the edge, except
+   within 12 cm of that side's ends.
+   With rammp-org/rammp-perception#36 (not merged yet; the odom3d pin needs bumping after it),
+   odom3d also leaves the robot's own links out of `table_clear`, so the arm parked over the table
+   is not counted. Without it, the arm marks the table under it not clear.
 1. Anything else is blocked, never assumed free: what stands on the table, the table's far part
    the camera does not see, and past the table's breadth on either side (a wall, a fridge or a
    microwave beside the counter).
