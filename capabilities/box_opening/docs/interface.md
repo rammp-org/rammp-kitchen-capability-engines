@@ -716,6 +716,18 @@ screen; `progress.message` is left whole. Every button carries its `style` (the
 bridge's `USER_INPUT_JSON_SCHEMA.md`): Stop `warning`, as on the orchestrator's
 own progress panel, Open `normal`.
 
+Two things are said on the run's own panels before that end (2026-12-07):
+
+- **The arm's speed turned down.** The arm driver's `global_speed_scale` (the arm control panel's slider, 50 % by
+  default, which anyone can lower live) slows every motion on top of `speed_scale`. While the run hears it below 1,
+  the line-up's panel adds `The arm's speed is turned down to 50 %. It will move slowly.`, the console says so, and
+  for a goal the orchestrator does not bind whole the run's time is that much longer, down to a scale of 0.25
+  (`node.DRIVER_SPEED_FOLLOWED`). Box opening never sets the driver's scale.
+- **Open, as the lid is let go.** Once the run says the lid is let go on the table, the panel says
+  `The container is open. The arm is going back to rest.` at 95 %, **Stop** still on it: the arm is still moving
+  (`node.SAY_OPEN_AT_LID_DOWN`). The action ends as before, when the arm is home, and a home that fails after it is
+  the notice and the result of that failure.
+
 How the run ended is shown on a final notice before `execute()` returns
 (`capability_ui.RunUI`, the team's shared panels; words in
 `box_opening/ui_text.py`), with one button, **Done**:
@@ -1432,7 +1444,7 @@ passes them as a params file.
 | `ui_line_up_s`        | `0.0`                  | How long (s) a line-up of a goal from the UI waits for the person. Above `0` it is the deployment's word that its orchestrator restarts its 120 s at every progress item (rammp-orchestrator e17c625 and later); the package's fragment says `300.0`. `0.0`: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s of the goal). See "How long a line-up may take" for where it is `0.0` whatever is set                                                                                                                                                                                         |
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `air_control`         | `"position"`           | How the arm flies the free air: `position` (the default since 2026-12-04, owner: "implement all" the speed-ups), the looks, the way in's free-air lines and home in position control, fast and close to their path, a short stand while the springs come in before the press, then the press, the grip's contact and the set-down on them as ever; `impedance`, every leg in the driver's joint impedance (as flown 2026-11-12 to 12-04). `position` is not flown                                                                                                                                                                            |
-| `aim_moving`          | `"shadow"`             | The look's aim taken while the arm flies to the look pose (see "The aim in flight"): `"shadow"`, taken and recorded beside the aim from the look pose, which decides as before; `"on"`, the one taken in flight decides where it proves itself, else the aim from the look pose; `"off"`, none taken in flight. Anything else reads as `"shadow"`. Not flown |
+| `aim_moving`          | `"shadow"`             | The look's aim taken while the arm flies to the look pose (see "The aim in flight"): `"shadow"`, taken and recorded beside the aim from the look pose, which decides as before; `"on"`, the one taken in flight decides where it proves itself, else the aim from the look pose; `"off"`, none taken in flight. Anything else reads as `"shadow"`. Not flown                                                                                                                                                                                                                                                                                 |
 | `check_open`          | `false`                | After the press, whether the run looks at the knob: `false` (owner 2026-12-03: "after the press, assume the box opened"), one press, then the grip straight from its hold, with no look from over the lid or from the look pose and no press once more; where no hold felt the button, or that grip missed, the grip from the look pose with no look, its own regrip its only retry. `true`: the look after the press, and the press once more where the knob reads flush, as flown to 2026-12-03. `false` is not flown                                                                                                                      |
 | `allow_execute`       | `false`                | `true` only for attended runs; `false`: `open_box` unavailable, nothing runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `container`           | `"ankou_pink.yaml"`    | The container's config, in the image's `config/containers`, or a path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -1510,8 +1522,7 @@ Anything less, and the aim from the look pose as before.
   arm does not stand for the aim; else the aim from the look pose.
 - `off`: none taken in flight.
 
-The look's own frame (the lid under the look) and, with `air_control:
-impedance`, the sight's plan still stand the arm at the look pose. A knob read
+The look's own frame (the lid under the look) and, with `air_control: impedance`, the sight's plan still stand the arm at the look pose. A knob read
 neither flush nor up is still looked at once more from there. Not flown.
 
 ### The sight before the press
