@@ -406,8 +406,11 @@ BACKSTOP_MARGIN_N = 1.0
 # meet the button (driver.touch_thresholds at the stroke's joints nearest the top: touch_thresholds_of), and a
 # CONTACT_STOP there is the touch (client.execute, press_contact.PressContact.driver_stopped). Observing (gen_1_5
 # today, a team-wide setting box opening never changes), nothing is asked of the driver: the stroke as flown.
-# Never flown with the monitor enforcing. Off: nothing asked, enforcing or not
-DRIVER_TOUCH = True
+# Never flown with the monitor enforcing. Off: nothing asked, enforcing or not.
+# OFF since the safety review of 2026-12-07 (finding 5): its thresholds leave out joint 2's free-air offset, and a
+# driver stop is taken for a 12 N touch whether or not the button was pressed. gen_1_5 observes, so nothing flies
+# differently; on again once the thresholds carry the free air and a stop is judged by the springs' own reading.
+DRIVER_TOUCH = False
 # A compliant reach-out's way back up from the hold (rise_back_up): the
 # stroke's own samples reversed, joined at the first one whose pads stand
 # this far above where the spring held them, the held arm's step to it no

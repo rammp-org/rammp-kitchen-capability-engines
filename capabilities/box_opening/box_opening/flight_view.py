@@ -1023,7 +1023,7 @@ class FlightView:
         if self.cur is not None and self.cur[0] != name and name in ("LIFT", "CARRY", "SET DOWN", "HOME"):
             self._end("ok")
         self._fail(_plain(stop, self.out_m), name, final=True)
-        if "holds the lid" in stop or "the arm holds the lid" in stop:
+        if "holds the lid" in stop or "the arm holds the lid" in stop or "fingers did not open" in stop:
             self.lid = "in the hand"
         if "arm holds" in stop or "The arm holds" in stop or "the arm holds" in stop:
             self.arm = "holding where it stopped"

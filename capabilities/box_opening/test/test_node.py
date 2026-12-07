@@ -5094,10 +5094,13 @@ HOME_FAILED = "[press_demo] STOP: the way home stopped during home (aborted) —
 
 
 def _lid_down_then(monkeypatch, rows_after, say_after, code=0, wait_s="1.5"):
-    """A run that sets the lid down and lets it go (its rows to the set-down, its SET-DOWN and RELEASE lines), flies
-    home for `wait_s`, then writes `rows_after` and says `say_after` and exits `code`."""
-    given(monkeypatch, FULL_RUN[:12], SET_DOWN_SAID, code=code, wait=True)
+    """A run that sets the lid down and lets it go (its rows to the retreat and the fingers' open, written as the
+    real run writes them before home flies; its SET-DOWN and RELEASE lines), flies home for `wait_s`, then writes
+    the rest of `rows_after` and says `say_after` and exits `code`. The panel's early words go by those rows, not
+    the RELEASE line, which is printed before the open is sent (safety review 2026-12-07, finding 4)."""
+    given(monkeypatch, FULL_RUN[:14], SET_DOWN_SAID, code=code, wait=True)
     monkeypatch.setenv("WAIT_S", wait_s)
+    rows_after = [r for r in rows_after if r not in FULL_RUN[12:14]]
     monkeypatch.setenv("ROWS_AFTER", json.dumps(rows_after))
     monkeypatch.setenv("SAY_AFTER", json.dumps(say_after))
 

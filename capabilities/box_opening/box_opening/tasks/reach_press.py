@@ -2137,6 +2137,12 @@ def _fly_sight(ctx, cfg, runner, way, sight, top_z, eyes, plan_ms=None, ahead=Fa
 # pose for it (the look's stood_s), and what it judged is used only where the aim agrees with it (AHEAD_AGREE_M).
 # Replayed offline on gen_1_5's URDF at run 4's place: the sight's plan 0.76-1.25 s, the way in 0.36-0.93 s; under a
 # motion the Jetson shares its cores with the driver (reach_lid_off.CHOICE_S: as much as 2.5 times slower). Not flown
+# OFF since the safety review of 2026-12-07 (reviews/safety-1207-engine.md, finding 1): look_ahead's solves
+# (solve_way_in, plan_sight: 0.4-1.3 s offline, up to 2.5x that on the Jetson) never ask for a cancel, so a Stop
+# pressed while the look flies waited for them with the arm flying on. With air_control position (the default) no
+# sight is wanted and no recorded aim has fallen within AHEAD_AGREE_M of the scene camera's button, so the lookahead
+# saved nothing there. On again only once its solves ask abort.check between their candidates.
+LOOK_AHEAD = False
 AHEAD_SIGHT_S = 1.5
 AHEAD_WAY_S = 1.5
 # What the lookahead planned holds at the look pose for an aimed button this near the one it judged (in xy; the
@@ -2731,7 +2737,9 @@ AIM_MOVING_TAG = "reach-aim-moving"
 AIM_MOVING_TAIL_S = 0.1
 # With no progress heard from the driver the frames stop this many times the look's re-timed flight after it was sent
 # (a run at a quarter speed flies it four times as long), and a second more
-AIM_MOVING_BACKSTOP = 4.0
+AIM_MOVING_BACKSTOP = (
+    1.0  # (4.0 until the safety review of 2026-12-07, finding 2: a look the driver ended early held the run 7-9 s)
+)
 
 
 def aim_moving_mode(env=None):
@@ -4926,6 +4934,9 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
 
         def ahead_fn(end):
             return look_ahead(ctx, cfg, runner, proven_plan, end, grab, lens)
+
+        if not LOOK_AHEAD:
+            ahead_fn = None
 
     # THE AIM WITHOUT A STOP FOR IT: the look's aim taken in flight too, after the lookahead, in what flight it leaves
     # (aim_moving: shadow, on or off), the lens in the hand read here, the arm at rest

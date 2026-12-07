@@ -134,7 +134,10 @@ PARAMS = {
     # one taken in flight decides where it proves itself (3 hits from poses of their own agreeing within 3 mm, the
     # camera slow enough at each), else the aim from the look pose as before, the arm then not standing for it;
     # "off", none taken in flight. Anything else reads as "shadow". Not flown
-    "aim_moving": "shadow",
+    # "off" since the safety review of 2026-12-07 (finding 2: while the in-flight aim's hook runs, a look the driver
+    # ends early, an e-stop among them, is noticed only at the hook's backstop): shadow and on are the owner's to
+    # switch on for attended runs
+    "aim_moving": "off",
     # the scene camera checked against the wrist camera (constants.CAMERA_CHECK_ENV, perception/camera_check):
     # "run" (the default), wherever both cameras are known to have the same container the run measures how
     # far apart they have it and turns its own reading of the scene camera by that for the rest of the run;
@@ -2868,7 +2871,9 @@ class Capability(CapabilityEngine):
                 if not ask.timed:
                     # (RUN_BUDGET_S at full speed: slowed as the run's own budget is, where it follows the driver)
                     heard = budget_at is not None and DRIVER_SPEED_FOLLOWED and track.driver_scale is not None
-                    whole = budget_at(track.driver_scale) if heard else None
+                    # (the run's own budget is slowed by speed_scale whether or not the driver's is heard: the
+                    # same here, or a slowed run is cut at 90 s mid-carry; safety review 2026-12-07, finding 3)
+                    whole = budget_at(track.driver_scale if heard else None) if budget_at is not None else None
                     since, budget_s = time.monotonic(), whole or RUN_BUDGET_S
                     run_.budget_s = budget_s
                 continue
@@ -2931,7 +2936,10 @@ class Capability(CapabilityEngine):
         view, whose reading of the run's lines says it first (None: the rows alone). Said in this node's log."""
         if not SAY_OPEN_AT_LID_DOWN:
             return
-        let_go = view is not None and view.lid == "on the table"
+        # by the run's ROWS alone (Tracker.lid_down: the set-down and the fingers' open both done), a second or so
+        # after its RELEASE line: that line is printed before the open is sent, and said "open" of a lid still
+        # under fingers that then did not open (safety review 2026-12-07, finding 4)
+        let_go = False
         said = track.open_said(let_go, slipped=view is not None and bool(view.slipped))
         if said is None:
             return

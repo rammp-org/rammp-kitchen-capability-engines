@@ -5280,6 +5280,7 @@ def test_the_drivers_contact_stop_on_the_stroke_is_the_touch_where_it_enforces_a
     and the driver's estimate read 0.3 of what the button carries, so the watch's own ceiling never reads 12 N:
     enforcing, the driver stops it at 12 N; observing (gen_1_5 today) nothing is asked of the driver, and the
     stroke stops at the depth backstop, exactly as it does today (test_a_force_that_never_reads_its_ceiling...)."""
+    monkeypatch.setattr(dp, "DRIVER_TOUCH", True)  # (off by default since the safety review of 2026-12-07)
     real = dp.springs_pull
     monkeypatch.setattr(dp, "springs_pull", lambda *a, **k: 0.3 * real(*a, **k))
     asked = []

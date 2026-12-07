@@ -421,7 +421,11 @@ _MISSED = "the grip straight from the press missed"  # _grip_from_hold's: back a
 # chords), which a 2-6 mm stretch at the apex would not survive. None of them gives it, the spot not chosen before
 # the press (the lookahead under the execution then searches the map: longer), or GRIP_TOUCH off: as before.
 # GRIP_ONE_MOVE False: as before. Not flown.
-GRIP_ONE_MOVE = True
+# OFF since the safety review of 2026-12-07 (reviews/safety-1207-motion.md, finding 1): the one move hosts the
+# lookahead (grip_ahead_rise), and while that runs nothing asks its gate, its way down's watch or the fingers'
+# open: a lookahead longer than ~1.2 s would bring the closed fingers down on the popped knob unwatched. It gains
+# 0.05-0.15 s a run. On again only once the one move hosts nothing (the lookahead run before it is sent).
+GRIP_ONE_MOVE = False
 GRIP_GATE_ABOVE_HELD_M = GRIP_OPEN_ABOVE_HELD_M
 GRIP_GATE_MARGIN_M = 0.005
 GRIP_OPEN_S = 0.65
@@ -6641,7 +6645,10 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         if SLIP_CHECK:
             # the fingers read as the lift and the clear fly (LiftSlip), riding the execution's stop_when with the
             # set-down's watch; nothing stands at the lift's top for them (owner 2026-12-04)
-            slip = LiftSlip(ctx, cfg.grip_band, runner, len(lift.legs))
+            # read through the LIFT alone (its first leg): a slip seen there is over the box, as _slipped_on_the_way
+            # says; one in the clear would be said "on the box" with the lid off it (safety review 2026-12-07,
+            # finding 3), and is left to the set-down's own end, as before the lift was merged
+            slip = LiftSlip(ctx, cfg.grip_band, runner, 1)
             lead = lift.legs[0]
             lead.stop_when = slip.riding(lead.stop_when)
         shots = shoot()

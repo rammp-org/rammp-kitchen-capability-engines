@@ -861,7 +861,12 @@ panel whose container was seen within the last second; then the panel is the
 run's. `Ready` is kept through half a second of frames that cannot be judged or
 say no, so one bad frame does not take the button away. **Stop** is the
 orchestrator's cancel, as on the run's panel, and is read from the first panel
-to the run's last. With `wrist_first` off nothing moves while lining up; with
+to the run's last. Since 2026-12-04 the run's own process is the line-up's eyes in every
+line-up: an arm that is not at its rest pose is flown there first, and while the
+person holds still the run proves its reach and chooses the lid's spot, so the
+arm moves about a second after **Open** (a box that moved more than 15 mm since
+is found and planned again). Nothing else moves before **Open** with
+`wrist_first` off; with
 it on the fingers close and the wrist turns to look as soon as the line-up
 starts, and turns back if it ends without **Open** (see below). No world state
 is written while lining up, but for an arm left holding (`arm_holds`).
@@ -1444,7 +1449,7 @@ passes them as a params file.
 | `ui_line_up_s`        | `0.0`                  | How long (s) a line-up of a goal from the UI waits for the person. Above `0` it is the deployment's word that its orchestrator restarts its 120 s at every progress item (rammp-orchestrator e17c625 and later); the package's fragment says `300.0`. `0.0`: the orchestrator ends every action 120 s after its goal, and a line-up has what those leave (35 s of the goal). See "How long a line-up may take" for where it is `0.0` whatever is set                                                                                                                                                                                         |
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `air_control`         | `"position"`           | How the arm flies the free air: `position` (the default since 2026-12-04, owner: "implement all" the speed-ups), the looks, the way in's free-air lines and home in position control, fast and close to their path, a short stand while the springs come in before the press, then the press, the grip's contact and the set-down on them as ever; `impedance`, every leg in the driver's joint impedance (as flown 2026-11-12 to 12-04). `position` is not flown                                                                                                                                                                            |
-| `aim_moving`          | `"shadow"`             | The look's aim taken while the arm flies to the look pose (see "The aim in flight"): `"shadow"`, taken and recorded beside the aim from the look pose, which decides as before; `"on"`, the one taken in flight decides where it proves itself, else the aim from the look pose; `"off"`, none taken in flight. Anything else reads as `"shadow"`. Not flown                                                                                                                                                                                                                                                                                 |
+| `aim_moving`          | `"off"`                | The look's aim taken while the arm flies to the look pose (see "The aim in flight"): `"shadow"`, taken and recorded beside the aim from the look pose, which decides as before; `"on"`, the one taken in flight decides where it proves itself, else the aim from the look pose; `"off"`, none taken in flight. Anything else reads as `"shadow"`. Not flown Default `"off"` since the safety review of 2026-12-07: set `"shadow"` or `"on"` for attended runs only                                                                                                                                                                          |
 | `check_open`          | `false`                | After the press, whether the run looks at the knob: `false` (owner 2026-12-03: "after the press, assume the box opened"), one press, then the grip straight from its hold, with no look from over the lid or from the look pose and no press once more; where no hold felt the button, or that grip missed, the grip from the look pose with no look, its own regrip its only retry. `true`: the look after the press, and the press once more where the knob reads flush, as flown to 2026-12-03. `false` is not flown                                                                                                                      |
 | `allow_execute`       | `false`                | `true` only for attended runs; `false`: `open_box` unavailable, nothing runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `container`           | `"ankou_pink.yaml"`    | The container's config, in the image's `config/containers`, or a path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -1473,28 +1478,27 @@ reference (20-28 mm at most), hung 4-8 mm under their path and ended the look
 8-10 mm off it. With `air_control: position` the free air before the press
 flies in position control instead:
 
-- the look (`reach:look`) at half each joint's speed limit, and the way in's
-  free-air lines (`reach:re-aim`, `reach:slide-in`, `depth:turn`) at 0.3 of it,
-  both easing out of rest at 2 rad/s² and into it at 1.5;
+- the look (`reach:look`), the way in's free-air lines (`reach:re-aim`, `reach:slide-in`, `depth:turn`), the
+  lid's free-air lines and home at 0.8 of each joint's speed limit (home at the limit where the run has the chair
+  and user's body model), easing out of rest at 6 rad/s² and into it at 3 (2026-12-04);
 - the arm then stands at the stroke's start while the driver is put in its
-  joint impedance there and its spring fades in (0.8 s, run-log row
+  joint impedance there and its spring fades in (0.45 s, run-log row
   `air_switch`);
 - the stroke (`depth:approach`, `depth:press`), the hold, the grip and
   everything after fly as they did. The grip's own way down to the knob stays
   in the impedance: one motion to over the knob, then its watched last stretch
   (see "Grip" above).
 
-What it costs: the way in is two motions with a stop between, not one, and a
-run is about 2.5 s longer (re-timed on those two runs' paths: the look 1.4 to
-1.6-1.9 s, the free air 1.8-2.1 to 2.6-3.2 s, and the stand). And in position
+What it costs: the way in is two motions with a stop between, not one (the
+stand). And in position
 the arm does not give way to what it meets in the air as the spring does; these
 legs carry no contact guard (the guard a position run's lines carry needs an
 at-rest reading before each and 0.15 of the speed limit: not a reuse), and they
 end 35-60 mm over where the cameras put the lid. A driver that will not enter
 its impedance at the stroke's start (asked twice) gets no stroke: nothing is
 pressed, and the arm leaves up and back clear of the box before home, as it
-does where the stroke's own goal does not start. The default, `impedance`, is
-the run as flown; any other value is refused before anything runs
+does where the stroke's own goal does not start. The default is `position` since 2026-12-04 (`impedance` is the run as
+flown to then); any other value is refused before anything runs
 (`bad_config`). `position` has not been flown.
 
 ### The aim in flight

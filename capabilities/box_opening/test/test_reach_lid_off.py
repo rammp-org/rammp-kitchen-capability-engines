@@ -4945,7 +4945,8 @@ def test_the_client_starts_every_failure_before_the_driver_takes_a_goal_and_none
 
     from box_opening.runtime import client
 
-    src = inspect.getsource(client.PlannerClient.execute)
+    # (the goal is sent by _execute_one since 2026-12-07: execute wraps it for the driver's contact thresholds)
+    src = inspect.getsource(client.PlannerClient._execute_one)
     before, after = src.split("send.get_result_async()", 1)
     said = re.compile(r'info\["message"\] = \(?\s*"([^"]*)"')
     assert len(said.findall(before)) == 6 and all(m.startswith(client.NOT_TAKEN) for m in said.findall(before))
@@ -11999,6 +12000,22 @@ def _pads_along(info):
     pts = info["sent_traj"].points
     K = _ScaledPadsArm.K
     return np.array([secs(p.time_from_start) for p in pts]), np.array([float(p.positions[2]) / K for p in pts])
+
+
+ONE_MOVE_TESTS = (
+    "test_the_grip_from_the_press_rises_over_a_slow_apex_and_comes_down_in_one_execution_the_fingers_read_open",
+    "test_fingers_not_read_open_by_the_gate_stop_the_one_move_there_held_and_the_way_down_flies_from_rest",
+    "test_a_carry_still_to_plan_or_a_gate_first_asked_past_its_point_stop_the_one_move_and_go_on_as_before",
+    "test_the_watch_still_stops_the_one_moves_way_down_on_the_lid",
+    "test_with_the_one_move_off_the_grip_from_the_press_stands_at_the_rises_top_as_before",
+)
+
+
+@pytest.fixture(autouse=True)
+def _the_one_move_on_for_its_own_tests(request, monkeypatch):
+    """GRIP_ONE_MOVE is off by default since the safety review of 2026-12-07; its own tests fly it."""
+    if request.node.name.split("[")[0] in ONE_MOVE_TESTS:
+        monkeypatch.setattr(rlo, "GRIP_ONE_MOVE", True)
 
 
 def test_the_grip_from_the_press_rises_over_a_slow_apex_and_comes_down_in_one_execution_the_fingers_read_open(

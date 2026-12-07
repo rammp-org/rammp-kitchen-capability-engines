@@ -3630,6 +3630,7 @@ def test_a_way_in_solved_while_the_look_flies_is_flown_where_the_aim_agrees(
     arrival 3 mrad off the look's end: its first waypoint moved there, one execution) and nothing is solved at the
     look pose. An aim 9 mm off, as run 4's, solves it there, as before. (The fake look flies a fraction of a
     second: AHEAD_WAY_S is set under it.)"""
+    monkeypatch.setattr(reach_press, "LOOK_AHEAD", True)  # (off by default since the safety review of 2026-12-07)
     import json
 
     from box_opening.tasks import depth_press as dp
