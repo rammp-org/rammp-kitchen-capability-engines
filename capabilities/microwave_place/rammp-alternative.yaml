@@ -47,7 +47,7 @@ params:
   hold_press: 0.003
   # held in impedance at the start of the lowering this long (s); must end still
   settle_s: 0.2
-  # contact more than this (m) above where the box's bottom meets the glass = not the glass
+  # release_above_m < 0 only: contact more than this (m) above where the box's bottom meets the glass = not the glass
   early_stop: 0.03
   # joint impedance for the settle, lowering, hold, back-out and reset (one set: the stiffness never
   # changes mid-place). Default: the driver's documented starting point (rammp_arm.IMPEDANCE)

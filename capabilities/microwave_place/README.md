@@ -180,8 +180,12 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    hold there. Reaching the line's end without a contact is the normal case: in the twin (2026-12-07)
    a sagging container's far edge is on the glass about 2 cm before, it levels as the hand comes down,
    and nothing stalls the arm, so the contact stop never fired and the release was withheld. The
-   contact stop is kept as a guard: a contact ends the line early (hold `hold_press` below it), and a
-   hand that ends more than `early_stop` above where the base meets the glass lets nothing go. The
+   contact stop is kept as a guard: a contact ends the line early (hold `hold_press` below it) and the
+   container is let go there (the line is 2 cm long, inside the oven, over the glass: a stop on it is
+   the container on the glass; first executed twin place, 2026-12-07: stopped a third of the way down,
+   the container settled 8 mm and stayed upright). Only a hand that ends more than 1 cm above the
+   line's start lets nothing go (with `release_above_m` \< 0: more than `early_stop` above where the
+   box's bottom meets the glass). The
    descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is

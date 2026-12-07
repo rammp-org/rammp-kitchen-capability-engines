@@ -412,7 +412,14 @@ def test_lowering_without_a_release_height_still_needs_the_contact():
         lower()
 
 
-def test_lowering_held_up_well_above_the_glass_does_not_let_go():
-    scope, lower, _ = lowering(0.01, stops_at=0.31)
+def test_lowering_stopped_at_its_start_lets_go_there():
+    """A sagging container is on the glass where the line down starts: the stop there is the place."""
+    _, lower, log = lowering(0.01, stops_at=0.2995)
+    lower()
+    assert any("holding at tool z=0.299" in line or "holding at tool z=0.300" in line for line in log)
+
+
+def test_lowering_held_up_above_its_line_does_not_let_go():
+    scope, lower, _ = lowering(0.01, stops_at=0.32)
     with pytest.raises(scope["Refused"], match="NOT letting go"):
         lower()

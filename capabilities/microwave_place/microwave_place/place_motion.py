@@ -567,7 +567,12 @@ def lower(arm, model, descent, cfg, rec, log):
     wait_still(arm, STILL_AFTER_S, rec=rec)
     z_tool = float(model.fk(arm.raw_joints())[2, 3])
     rest = z_tool - cfg["table_z"] - cfg["bowl_depth"]
-    if rest > cfg["early_stop"]:
+    # with a release height the whole line is inside the oven, over the glass: a stop anywhere on it is the
+    # container on the glass (a sagging one meets it at the line's start), and only a hand above the line is not
+    limit = (
+        cfg["early_stop"] if cfg.get("release_above_m", -1.0) < 0 else zs[0] - cfg["table_z"] - cfg["bowl_depth"] + 0.01
+    )
+    if rest > limit:
         raise Refused(
             f"STOPPED: the hand stopped at tool z={z_tool:.3f}, {rest * 100:.0f} cm above where the bottom meets "
             "the table -- it hit something else; NOT letting go (holding in impedance)"
