@@ -89,6 +89,22 @@ params:
   # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
   # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
   insert_out_m: [0.03]
+  # the whole oven from the cavity fit (collision_world): the hollow cavity and the open door at true size on the
+  # arm model, every leg from the side shift to the back-out checked against them with the container in the hand;
+  # cuRobo gets the oven's body and the door. false: the scene's microwave box and door.json's door, first motion only
+  cavity_model: true
+  # ... the door's opening angle (deg): assumed, not observed
+  door_open_deg: 90.0
+  # ... cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps
+  # the forearm clear of the door on the line in; 0: the door only
+  door_sweep_m: 0.0
+  # where the chair must stand: the located mouth's centre x (depth) and y (lateral, + = left of the arm) and the
+  # oven's inward heading (yaw), in arm_mount. Outside it the place refuses before planning and says how to move the
+  # chair. PROVISIONAL (2026-12-07, offline). dock_check false: recorded, never refused
+  dock_check: true
+  dock_depth_m: [0.75, 1.0]
+  dock_lateral_m: [0.05, 0.35]
+  dock_yaw_deg: [-20.0, 0.0]
   # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
   clear_min: 0.01
   # the hand's tilt vs the start, anywhere on the transit and the lines (deg)

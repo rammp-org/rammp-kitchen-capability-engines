@@ -670,9 +670,10 @@ class Capability(CapabilityEngine):
             if not ok:
                 raise place_motion.Refused(f"cuRobo refused microwave obstacles: {message}")
             checker = place_motion.Checker(model, boxes)
-            held = place_motion.Held(model) if c["cavity_model"] else None
+            held = None
             try:
                 if c["cavity_model"]:
+                    held = place_motion.Held(model)
                     ctx.progress("plan", 0.0)
                     cand, plan, res, attempts = place_motion.search_place(
                         self.arm, model, checker, q0, oven, c, log, held

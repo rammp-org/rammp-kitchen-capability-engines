@@ -5,6 +5,7 @@ import itertools
 import re
 from math import cos, radians, sin
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -97,3 +98,46 @@ def test_instruction_aims_for_centre(pose, advice):
 def test_invalid_bounds(pair):
     with pytest.raises(ValueError, match="dock_depth_m"):
         dock_zone.assess((0.89, -0.25, 0), (pair, *PROVISIONAL[1:]))
+
+
+def node_method(name, scope):
+    """One method of the node's Capability class, without importing ROS."""
+    import ast
+
+    node = Path(__file__).parents[1] / "microwave_place/microwave_place_node.py"
+    capability = next(n for n in ast.parse(node.read_text()).body if getattr(n, "name", None) == "Capability")
+    method = next(n for n in capability.body if getattr(n, "name", None) == name)
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(node), "exec"), scope)
+    return scope[name]
+
+
+class EngineError(Exception):
+    def __init__(self, error_code, message="", recoverable=False, *, payload=None):
+        super().__init__(message)
+        self.error_code, self.recoverable, self.payload = error_code, recoverable, payload
+
+
+@pytest.mark.parametrize(
+    ("pose", "enabled", "advice"),
+    [
+        ((0.807, -0.234, -6.5), True, "Move the chair back, about 8 cm"),
+        ((0.807, -0.234, -6.5), False, None),
+        ((0.89, -0.25, 0.0), True, None),
+    ],
+)
+def test_place_refuses_outside_the_zone_with_the_chair_move(pose, enabled, advice):
+    import json
+
+    check = node_method("_check_dock", {"dock_zone": dock_zone, "json": json, "EngineError": EngineError})
+    saved = {}
+    cfg = dict(zip(("dock_depth_m", "dock_lateral_m", "dock_yaw_deg"), PROVISIONAL, strict=True), dock_check=enabled)
+    node = SimpleNamespace(cfg=cfg, _save=saved.__setitem__)
+    if advice:
+        with pytest.raises(EngineError, match=advice) as refused:
+            check(node, fit_at(*pose), lambda text: None)
+        assert refused.value.error_code == "refused" and refused.value.recoverable
+        assert refused.value.payload["suggestions"] == [advice]
+    else:
+        check(node, fit_at(*pose), lambda text: None)
+    assert saved["last_dock.json"]["check_enabled"] is enabled
+    assert saved["last_dock.json"]["pose"]["depth_m"] == pytest.approx(pose[0])

@@ -275,3 +275,52 @@ def test_swept_door_adds_copies_out_of_the_oven_for_the_planner_only(oven, door)
         np.testing.assert_allclose(np.subtract(copy["position"], box["position"]), [-0.07 * i, 0, 0], atol=1e-9)
         assert copy["dims"] == box["dims"] and copy["rpy_deg"] == box["rpy_deg"]
     assert box["name"] == "microwave_open_door"  # the door itself is untouched
+
+
+def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_planner(oven, door, tmp_path):
+    import json
+
+    node_file = PACKAGE / "microwave_place_node.py"
+    capability = next(n for n in ast.parse(node_file.read_text()).body if getattr(n, "name", None) == "Capability")
+    method = next(n for n in capability.body if getattr(n, "name", None) == "_cavity_obstacles")
+
+    class Refused(Exception):
+        pass
+
+    record = tmp_path / "door.json"
+    record.write_text(json.dumps(door))
+    scope = {
+        "collision_world": world,
+        "microwave_detection": SimpleNamespace(OPENING=OPENING, DEPTH=DEPTH, RECESS=RECESS, FLOOR=FLOOR),
+        "door_common": SimpleNamespace(DOOR_FILE=record),
+        "place_motion": SimpleNamespace(Refused=Refused, cm=lambda d: round(float(d) * 100, 1)),
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(node_file), "exec"), scope)
+    cfg = dict(
+        microwave_panel_width_m=0.127,
+        microwave_border_m=0.0254,
+        microwave_wall_m=WALL,
+        door_open_deg=90.0,
+        door_sweep_m=0.14,
+    )
+    node = SimpleNamespace(cfg=cfg)
+    checked, planner, info = scope["_cavity_obstacles"](node, oven)
+    assert [b["name"] for b in checked] == [
+        "microwave_control_panel",
+        "microwave_left_wall",
+        "microwave_top",
+        "microwave_bottom",
+        "microwave_glass",
+        "microwave_back",
+        "microwave_open_door",
+    ]
+    assert [b["name"] for b in planner] == [
+        "microwave",
+        "microwave_open_door",
+        "microwave_open_door_swept_1",
+        "microwave_open_door_swept_2",
+    ]
+    assert info["door_width_cm"] == pytest.approx(40.0) and info["door_open_deg"] == 90.0
+    record.write_text("{}")
+    with pytest.raises(Refused, match="can't build the microwave's collision model"):
+        scope["_cavity_obstacles"](node, oven)
