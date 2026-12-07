@@ -108,8 +108,16 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    the tool frame.
 1. **Dock check**: the located mouth's centre and the oven's inward heading, in `arm_mount`, against
    `dock_depth_m` / `dock_lateral_m` / `dock_yaw_deg` (`dock_zone.py`, the same as `microwave_grab`).
-   Outside the zone the place refuses here, before any planning, with how to move the chair ("Move the
-   chair to the right, about 12 cm"); `dock_check: false` only records it (`state_dir/last_dock.json`).
+   Outside the zone nothing is planned and the arm holds still while the chair is **lined up live**
+   (`dock_guide.py`, `_line_up_dock`: `microwave_grab`'s loop, copied): every new fit updates one
+   instruction on the panel ("Move the chair to the right, about 50 cm", rounded to 5 cm above 20 cm;
+   "Turn the chair to the left, about 10 deg"; "Hold still, checking"), and once the mouth has been
+   inside the zone and steady for a second, "Ready. Put the container in?" with a Put in button. The
+   place then continues on a fresh fit taken after the press (without a panel: as soon as it is ready),
+   and only if that fit is inside the zone and agrees with the one confirmed. A chair that starts
+   inside goes straight on. After `dock_line_up_s` (120 s) it refuses, recoverably, with the last
+   instruction; `dock_line_up_s: 0` refuses once with the instruction instead of lining up;
+   `dock_check: false` only records the dock (`state_dir/last_dock.json`).
 1. **Obstacles** (`cavity_model`, default): the whole oven from the cavity fit and its taped
    dimensions (`collision_world.py`, from `microwave_grab`): the control panel right of the cavity, the
    left wall, the ceiling, the back, the frame under the opening and the turntable glass, and the open
@@ -351,7 +359,8 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `door_sweep_m`                                                      | 0.0                                         | `cavity_model`: cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only                                          |
 | `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | 0.127, 0.0254, 0.02                         | `cavity_model`: the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls                                                                                                    |
 | `dock_check`                                                        | true                                        | refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                                                    |
-| `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | 0.75 to 1.0, 0.05 to 0.35, -20 to 0         | the dock zone: the located mouth's centre x and y (m, `arm_mount`; + lateral = left of the arm) and the oven's inward heading (deg)                                                                                               |
+| `dock_line_up_s`                                                    | 120.0                                       | s, the live line-up's time limit; 0: refuse once with how to move the chair                                                                                                                                                       |
+| `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | 0.80 to 0.90, 0.20 to 0.30, -5 to 5         | the dock zone: the located mouth's centre x and y (m, `arm_mount`; + lateral = left of the arm) and the oven's inward heading (deg); the same numbers as `microwave_grab`                                                         |
 | `state_dir`                                                         | /config/microwave_place                     | plans and the descent recordings                                                                                                                                                                                                  |
 | `take_approach_speed_scale`                                         | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                                                                |
 | `wrist_topics`                                                      | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                                                                                                                                          |

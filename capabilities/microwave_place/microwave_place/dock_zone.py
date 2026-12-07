@@ -18,7 +18,7 @@ def pose_from_fit(fit):
     return x, y, degrees(atan2(axis_y, axis_x))
 
 
-def assess(pose, bounds):
+def assess(pose, bounds, prefer_axis=None):
     """Signed distance to the nearest face per axis. A negative margin is a miss."""
     limits = []
     for axis, pair in zip(AXES, bounds, strict=True):
@@ -39,6 +39,8 @@ def assess(pose, bounds):
     widths = [hi - lo for lo, hi in limits]
     normalized = [margin / width for margin, width in zip(margins, widths, strict=True)]
     axis = min(range(3), key=normalized.__getitem__)
+    if prefer_axis is not None and normalized[prefer_axis] < 0 and normalized[prefer_axis] - normalized[axis] <= 0.15:
+        axis = prefer_axis
     if axis == 2:
         yaw_move = (pose[2] - sum(limits[2]) / 2 + 180) % 360 - 180
         angle = 5 * round(abs(yaw_move) / 5)
@@ -65,6 +67,7 @@ def assess(pose, bounds):
                 else f"Turn the chair to the {side} a little"
             )
             dx, dy = turn_shift(pose, direction * angle)
+            result.update(axis=axis, direction=direction)
             result["turn_shift_m"] = dict(depth=dx, lateral=dy)
             return result
         axis = translation
@@ -73,7 +76,9 @@ def assess(pose, bounds):
     move = pose[axis] - sum(limits[axis]) / 2
     negative, positive = (("back", "closer"), ("to the right", "to the left"))[axis]
     direction = positive if move > 0 else negative
-    cm = round(abs(move) * 100)
+    cm = abs(move) * 100
+    cm = 5 * round(cm / 5) if cm > 20 else round(cm)
+    result.update(axis=axis, direction=1 if move > 0 else -1)
     result["advice"] = f"Move the chair {direction}, about {cm} cm" if cm else f"Move the chair {direction} a little"
     return result
 

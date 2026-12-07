@@ -391,6 +391,7 @@ class SceneCamera:
         from sensor_msgs.msg import CameraInfo, Image
 
         self.frame, self._Detect = frame, Detect
+        self._checkpoint = lambda: None
         self._service, self._threshold, self._image_topic = sam3_service, sam3_threshold, sam3_image_topic
         self._depths, self._latest, self._lock = deque(maxlen=DEPTH_KEEP), {}, threading.Lock()
         self._bridge = CvBridge()
@@ -432,6 +433,7 @@ class SceneCamera:
         from rclpy.time import Time
 
         while not future.done() and time.monotonic() < deadline:
+            self._checkpoint()
             time.sleep(0.01)
         if not future.done():
             self.cancel(future)
@@ -483,6 +485,7 @@ def locate(
     sam3_image_topic=SAM3_IMAGE_TOPIC,
     camera=None,
     extra_prompt=None,
+    checkpoint=lambda: None,
 ):
     """The interior in `frame` (gravity-aligned, z up: arm_mount) from the scene camera, inside a
     running action of `engine`. topics: (depth, camera_info, object_detections_3d); the 3D detections
@@ -510,6 +513,7 @@ def locate(
 
     if camera is None:
         camera = SceneCamera(engine, frame, topics, sam3_service, sam3_threshold, sam3_image_topic)
+    camera._checkpoint = checkpoint
     prompts = [sam3_prompt]
     found, misses, asked = [], [], 0
     deadline = time.monotonic() + timeout_s
@@ -518,6 +522,7 @@ def locate(
         body_pending = camera.request([extra_prompt])
         pending = camera.request(prompts)
         while body_shot is None:
+            checkpoint()
             body_shot, why = camera.collect(body_pending, [extra_prompt], deadline)
             if body_shot is None:
                 if why is None:
@@ -529,6 +534,7 @@ def locate(
         pending = camera.request(prompts)
     window = None
     while time.monotonic() < deadline:
+        checkpoint()
         shot, why = camera.collect(pending, prompts, deadline)
         pending = None
         if shot is None and why is None:
