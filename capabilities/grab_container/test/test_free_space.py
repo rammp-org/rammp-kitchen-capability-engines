@@ -2,6 +2,9 @@
 the container are free -- clear table, the container's blind spot and own ring, and over the table box's near edge
 from the arm's side; anything else (past the table's sides, unseen table, what stands on it) is blocked."""
 
+import ast
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -186,7 +189,7 @@ class FakeTableClear:
     def __init__(self, msg):
         self.msg = msg
 
-    def wait(self, timeout):
+    def wait(self, timeout, after=None):
         return self.msg
 
 
@@ -346,14 +349,17 @@ def test_the_near_edge_band_is_free_away_from_the_tables_ends_only():
 
 def test_unseen_table_behind_a_box_flush_with_the_near_edge_is_not_over_it():
     """A wide box stands on the table flush with its near edge, beside the container: odom3d leaves its pixels out,
-    so its footprint is unseen table. It is inside the table's box: not over the edge (the nearest seen cell, the
-    old near edge, lay behind it and called it near), and the headings through it are blocked."""
+    so its footprint is unseen table. Past the edge band (EDGE_BAND_M from the side) it is inside the table's box:
+    not over the edge (the nearest seen cell, the old near edge, lay behind it and called it near), and the headings
+    through it are blocked. (A real box's own depth points mark its footprint not clear, at any band; only something
+    flat and unseen within the band, at the edge, would read as over it.)"""
     fm0 = free_map(table=near_edge_table())
     ctr, U, _ = fm0.boxes[0]
-    box = _on_table_axes(fm0, 0, -0.07, ((C[:2] - ctr) @ U.T)[1] - 0.20)  # 7 cm in from the edge, 20 cm aside
+    along = ((C[:2] - ctr) @ U.T)[1] - 0.20  # 20 cm aside
+    box = _on_table_axes(fm0, 0, -0.07, along)  # 7 cm in from the edge, 7 cm round: from the edge to 14 cm in
     fm = free_map(table=near_edge_table(), objects=[(box, 0.07)])
-    inside = box + np.array([[0.0, 0.0], [0.02, 0.02], [-0.02, 0.01]])
-    assert set(fm.classify(inside, C)) == {"off"}
+    deep = [_on_table_axes(fm0, 0, -(free_space.EDGE_BAND_M + free_space.CELL_M + d), along) for d in (0.0, 0.02)]
+    assert set(fm.classify(np.array(deep), C)) == {"off"}
     near_box = lambda a: np.linalg.norm(free_space.corridor(C, a) - box, axis=1).min() < 0.03  # noqa: E731
     through = [a for a in free_space.sweep(-90, 90, 15) if near_box(a)]
     assert through
@@ -382,3 +388,63 @@ def test_with_the_arm_off_a_corner_only_the_side_it_faces_most_is_near():
     past_end = np.array([[0.70, 0.10], [0.90, 0.05]])  # past y = 0.15 (the end)
     assert set(fm.classify(past_front, c)) == {"near"}
     assert set(fm.classify(past_end, c)) == {"off"}
+
+
+# ----------------------------------------------------------------------------- gen_1_5's counter, 18 placements
+PLACEMENTS = Path(__file__).parent / "gen_1_5_counter_placements.json"
+
+
+def placement_maps():
+    """The recorded placements (gen_1_5_counter_placements.json, see its `source`): each one's FreeMap and container
+    point."""
+    doc = json.loads(PLACEMENTS.read_text())
+    for p in doc["placements"]:
+        boxes = [(np.array(b["centre"]), np.array(b["axes"]), np.array(b["half"])) for b in p["boxes"]]
+        cells = lambda key: {tuple(int(v) for v in k.split(",")) for k in p[key].split()}  # noqa: E731
+        fm = free_space.FreeMap(cells("clear"), cells("blocked"), p["tables"], boxes)
+        yield p["name"], fm, np.array(p["container"])
+
+
+def graspable(edge_band_m, lo=-45.0, hi=45.0):
+    """The placements with a free heading in the sweep [lo, hi], at this EDGE_BAND_M."""
+    old, free_space.EDGE_BAND_M = free_space.EDGE_BAND_M, edge_band_m
+    try:
+        return {
+            name
+            for name, fm, c in placement_maps()
+            if any(r["free"] for r in free_space.rank(fm, c, free_space.sweep(lo, hi, 15)))
+        }
+    finally:
+        free_space.EDGE_BAND_M = old
+
+
+def test_the_counters_front_strip_does_not_refuse_a_container_near_the_edge():
+    """gen_1_5, the microwave counter (2026-12-07): the container placed 18 ways a grab should reach, the arm at home.
+    odom3d leaves the counter's last few cm before its front edge out of the top, so with a 2 cm band the corridors
+    over that edge read as unseen table: 14 placements had a free heading over -45..+45. With the 6 cm default, 16:
+    the two left are a lid lying flat in the corridors (18) and the container pushed back to 0.98 m (11)."""
+    assert free_space.EDGE_BAND_M == 0.06
+    at_6, at_2 = graspable(0.06), graspable(0.02)
+    assert len(at_2) == 14 and len(at_6) == 16 and at_2 < at_6
+    assert {n for n, _, _ in placement_maps()} - at_6 == {"11_innn", "18_bygvyhbj"}
+
+
+def test_the_node_parameters_name_real_free_space_constants_within_their_ranges():
+    """node.FREE_SPACE_PARAMS: each free_space_* parameter sets an existing free_space constant, and the constant's
+    default is inside the range the node accepts."""
+    tree = ast.parse((Path(free_space.__file__).parent / "node.py").read_text())
+    node = next(
+        n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FREE_SPACE_PARAMS"
+    )
+    table = eval(compile(ast.Expression(node.value), "node.py", "eval"), {"grasp": grasp})
+    assert set(table) == {
+        "free_space_corridor_length_m",
+        "free_space_corridor_width_m",
+        "free_space_free_fraction",
+        "free_space_blind_spot_m",
+        "free_space_own_red_m",
+        "free_space_edge_band_m",
+        "free_space_edge_end_m",
+    }
+    for name, (const, lo, hi) in table.items():
+        assert lo <= getattr(free_space, const) <= hi, name

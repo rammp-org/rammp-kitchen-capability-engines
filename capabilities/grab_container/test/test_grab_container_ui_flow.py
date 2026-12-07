@@ -45,6 +45,7 @@ GLOBALS = {
     "MOCK_CONTAINER_POINT_M",
     "MOCK_CONTAINER_OBJ",
     "MOCK_TOOL_T_CAM",
+    "FREE_SPACE_SETTLE_S",
 }
 FUNCTIONS = {"_PhaseCtx", "MockOutcome"}
 METHODS = {"_ui_run", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
@@ -833,15 +834,55 @@ def test_grab_approaches_at_the_largest_free_angle_on_the_table(scope):
     ranked = [{"around": a, "free_fraction": f, "free": f >= 1.0} for a, f in ((90.0, 0.97), (75.0, 1.0), (60.0, 1.0))]
     asked = []
 
-    def free_angles(table_clear, camera, c, angles, log):
+    def free_angles(table_clear, camera, c, angles, log, after=None):
         asked.append(angles)
+        homes.append(len(node.arm.presets))
+        afters.append(after)
         return [r["around"] for r in ranked if r["free"]], ranked
 
+    homes, afters = [], []
     with_free_space(scope, node, free_angles)
     out = node.execute("grab", {"execute": True}, ctx)
     assert asked == [[90.0, 75.0, 60.0, 45.0, 30.0, 15.0, 0.0]]
     assert node.arounds[0] == 75.0  # the largest free one
     assert out["free_space"] == ranked and out.get("raised")
+    # the selection's path went home before reading it, and asked for a table_clear from after it got there
+    assert node.arm.presets[0] == (("home",), {}) and homes == [1]
+    assert afters[0] is not None and afters[0] > 0
+
+
+def test_free_space_from_home_false_reads_it_where_the_arm_is(scope):
+    """free_space_from_home: false keeps the selection's path straight to the view: no home before the free space."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    afters = []
+
+    def free_angles(table_clear, camera, c, angles, log, after=None):
+        afters.append(after)
+        return [0.0], [{"around": 0.0, "free_fraction": 1.0, "free": True}]
+
+    with_free_space(scope, node, free_angles)
+    node.cfg.update(free_space_from_home=False)
+    node.execute("grab", {"execute": True}, ctx)
+    assert afters == [None]
+    assert ctx.phases[0] == "view" and node.arm.presets == [(("home",), {"orientation_hold": scope["HOLD_LEVEL"]})]
+
+
+def test_a_dry_run_reads_the_free_space_without_moving_home(scope):
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    afters = []
+
+    def free_angles(table_clear, camera, c, angles, log, after=None):
+        afters.append(after)
+        return [0.0], [{"around": 0.0, "free_fraction": 1.0, "free": True}]
+
+    with_free_space(scope, node, free_angles)
+    # the dry run plans the view after the free space: refused there, which ends it
+    node.arm.plan_to_pose = Mock(return_value=SimpleNamespace(success=False, error="IK_FAIL", message="IK_FAIL"))
+    with pytest.raises(EngineError):
+        node.execute("grab", {"execute": False}, ctx)
+    assert afters == [None] and node.arm.presets == []
 
 
 def test_no_free_angle_on_the_table_refuses_before_the_view(scope):
@@ -850,13 +891,14 @@ def test_no_free_angle_on_the_table_refuses_before_the_view(scope):
     ctx = FakeCtx()
     node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
 
-    def blocked(*a):
+    def blocked(*a, **kw):
         raise scope["grasp"].Abort("no clear approach on the table between +0° and +90° round the container")
 
     with_free_space(scope, node, blocked)
     with pytest.raises(EngineError, match="no clear approach on the table"):
         node.execute("grab", {"execute": True}, ctx)
-    assert "view" not in ctx.phases and node.arm.presets == []
+    # home (to read the free space with the arm out of the scene camera's view), then refused: never the view
+    assert "view" not in ctx.phases and node.arm.presets == [(("home",), {})]
 
 
 def test_free_space_without_its_subscription_refuses(scope):

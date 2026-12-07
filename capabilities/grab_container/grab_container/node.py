@@ -53,6 +53,20 @@ from scipy.spatial.transform import Rotation
 from . import free_space, grasp, route_check, scene, ui_text
 
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
+# after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
+# (the segmenter and odom3d take ~0.2-0.3 s from frame to table_clear)
+FREE_SPACE_SETTLE_S = 0.6
+# free_space.py's constants the node's parameters set: parameter -> (constant, lowest, highest)
+FREE_SPACE_PARAMS = {
+    "free_space_corridor_length_m": ("CORRIDOR_LENGTH_M", 0.05, 0.6),
+    "free_space_corridor_width_m": ("CORRIDOR_WIDTH_M", 0.04, 0.3),
+    "free_space_free_fraction": ("FREE_FRACTION", 0.5, 1.0),
+    "free_space_blind_spot_m": ("BLIND_SPOT_M", grasp.RING_RADIUS_M, 0.4),
+    "free_space_own_red_m": ("OWN_RED_M", grasp.RING_RADIUS_M, 0.3),
+    "free_space_edge_band_m": ("EDGE_BAND_M", 0.0, 0.2),
+    "free_space_edge_end_m": ("EDGE_END_M", 0.0, 0.5),
+}
+
 PARAMS = {
     "allow_execute": False,
     "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
@@ -82,6 +96,11 @@ PARAMS = {
     #   (negative: clockwise, toward the arm's side of the chair)
     "approach_step_deg": 15.0,
     "table_clear_topic": free_space.TABLE_CLEAR_TOPIC,
+    # an executing grab goes home before it reads the free space, and uses a table_clear from after it got there:
+    # an arm parked low over the table is in the scene camera's view, hides the table and marks it not clear
+    "free_space_from_home": True,
+    # free_space.py's corridor and what counts as free in it (FREE_SPACE_PARAMS above; docs/interface.md)
+    **{name: getattr(free_space, const) for name, (const, _lo, _hi) in FREE_SPACE_PARAMS.items()},
     # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
@@ -210,6 +229,11 @@ class Capability(CapabilityEngine):
         grasp.GRASP_OFFSET_BASE = np.asarray(self.cfg["grasp_offset_m"], dtype=float)
         grasp.GRASP_AROUND_DEG = float(self.cfg["grasp_around_deg"])
         grasp.STREAM_SPEED_SCALE = float(self.cfg["stream_speed_scale"])
+        for name, (const, lo, hi) in FREE_SPACE_PARAMS.items():
+            value = float(self.cfg[name])
+            if not lo <= value <= hi:
+                raise ValueError(f"{name} {value}: must be in [{lo:.4g}, {hi:.4g}]")
+            setattr(free_space, const, value)
         if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
             raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
         if self.cfg["grasp_source"] not in grasp.GRASP_SOURCES:
@@ -486,6 +510,7 @@ class Capability(CapabilityEngine):
         why = self.arm.not_ready()
         if why is not None:
             raise grasp.Abort(why)
+        homed = False  # the arm went to the home preset in this try (out of the scene camera's view)
         c = None
         if use_selection and not self.mock:
             record = (self.world_state_snapshot.get("objects") or {}).get(self.instance_id) or {}
@@ -500,6 +525,7 @@ class Capability(CapabilityEngine):
                     raise grasp.Abort(mock_outcome.message)
                 if not self.arm.go_to_preset("home", **motion):
                     raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+                homed = True
                 pace()
             else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
                 log("home             the driver's `home` preset: not previewed; the view is planned from here")
@@ -522,7 +548,17 @@ class Capability(CapabilityEngine):
                 raise grasp.Abort("approach_free_space: no /perception/table_clear subscription")
             lo, hi = (float(v) for v in self.cfg.get("approach_sweep_deg", free_space.SWEEP_DEG))
             angles = free_space.sweep(lo, hi, float(self.cfg.get("approach_step_deg", free_space.STEP_DEG)))
-            free, ranked = free_space.free_angles(table_clear, scene_cam, c, angles, log)
+            after = None
+            if execute and self.cfg.get("free_space_from_home", True) and c is not None and not homed:
+                # the selection's path goes straight to the view: home first, so the arm is out of the scene
+                # camera's view when odom3d marks the table (a hand parked over it hides it and reads as an obstacle)
+                ctx.progress("home", 0.0)
+                if not self.arm.go_to_preset("home", **motion):
+                    raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+                homed = True
+            if homed:
+                after = time.monotonic() + FREE_SPACE_SETTLE_S
+            free, ranked = free_space.free_angles(table_clear, scene_cam, c, angles, log, after=after)
 
         def execute_checked(plan, pos):
             """The checked home -> view joint trajectory on the driver. Abort ("view: ...") when the driver refuses
