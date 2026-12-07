@@ -385,9 +385,9 @@ The overlay displays exactly the filtered samples used by the estimator.
 ## Take-out starting home
 
 `take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order.
-The deployment fragments use the viewing pose for the common positive-lateral
-dock. It shifts the tool 12 cm toward arm_mount +y and turns it 20° about +z from
-the earlier view.
+The deployment fragments use a fixed wrist view for the common positive-lateral
+dock. The near brim of a centred holder is about 0.74 m along the calibrated
+wrist camera's optical axis at the reference dock (0.85 m, +0.35 m, 0°).
 
 Executing take-out uses cuRobo to reach this configuration before wrist
 detection when the arm is more than 1° per joint from it. The move uses

@@ -40,7 +40,7 @@ params:
   take_exit_speed_scale: 0.3
   take_pullback_m: 0.05
   # Wrist detection view for the common positive-lateral microwave dock.
-  take_home_joints: [0.55145353, -1.00945444, -1.95349939, -2.04062570, -0.92051287, -1.77323541, 3.12339825]
+  take_home_joints: [1.1253113028859802, -1.336148308460018, -2.6438645518775488, -1.8371739368463607, -1.164421757319722, -1.836047931608617, 2.2685010097345355]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door
