@@ -216,16 +216,21 @@ PARAMS = {
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     "scene_info_topic": "/scene_camera/color/camera_info",
     "detections_topic": "/perception/object_detections_raw",
+    # the picture's table first from odom3d's table_clear (rammp-perception#35): the clear part of each table it
+    # tracks, also a counter the segmenter doesn't call a table, with what stands on it carved out (2 cm round
+    # a detection's mask, a tracked object's box, anything tall in the depth). The segmenter's table mask when
+    # nothing publishes it or it gives no spot; "" = the segmenter's first
+    "table_clear_topic": "/perception/table_clear",
     # place_here's picker as a picture (table_view.py): the table the scene camera sees as a coloured point cloud
     # from above at an angle, where the container fits shaded green, its outline at the spot with the most room;
     # Place here places there. false = the tappable spots on the camera image (spots.py)
     "picker_view": True,
     "scene_color_topic": "/scene_camera/color/image_raw",
-    # frames (each with the segmenter's table mask, ~5 a second) fused for the picture
+    # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
-    # when the segmenter's table gives no spot (no mask: the table seen edge-on, a counter it doesn't call a
-    # table; or a bad one), the picture again from SAM3's masks of this prompt (~0.65 s a frame, asked only
-    # then); "" = no fallback
+    # when neither odom3d's nor the segmenter's table gives a spot (no mask: the table seen edge-on, a counter
+    # it doesn't call a table; or a bad one), the picture again from SAM3's masks of this prompt (~0.65 s a
+    # frame, asked only then); "" = no fallback
     "table_sam3_prompt": "table top",
     "sam3_service": "/perception/sam3/detect",
     "sam3_score_min": 0.5,
@@ -385,6 +390,7 @@ class _PanelContext:
         self.ui_run = None  # place_here: its RunUI, which shows each phase with Stop
         self.phase = None  # the last phase reported
         self.camera = None  # place_here: the scene camera's subscriptions, made once per action
+        self.clear = False  # place_here: odom3d publishes table_clear, so the picture's table is from it first
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -674,7 +680,8 @@ class Capability(CapabilityEngine):
                     table_z = spot["z"] + float(self.cfg["table_z_bias"])
                     self.get_logger().info(
                         f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
-                        f"+{self.cfg['table_z_bias']:.3f} bias), from the segmenter's table over {view.frames} frames"
+                        f"+{self.cfg['table_z_bias']:.3f} bias), from the table ({view.source}) over {view.frames} "
+                        "frames"
                     )
                     return dict(x=spot["x"], y=spot["y"], table_z=table_z)
         finally:
@@ -682,12 +689,17 @@ class Capability(CapabilityEngine):
 
     def _look(self, pctx, marked, say=lambda text: None):
         """table_view.fuse of `view_frames` scene-camera frames (mock: the made-up table), `frames` set; `problem`
-        (and no `image`) when the camera can't give them. When the segmenter's table gives no spot, again with
-        SAM3's table masks (table_sam3_prompt), after `say`ing so to the user."""
+        (and no `image`) when the camera can't give them. The table's masks are odom3d's table_clear
+        (table_clear_topic, when something publishes it); when that gives no spot, whatever the reason (odom3d
+        may have stopped), the segmenter's; when that gives none either, SAM3's (table_sam3_prompt), after
+        `say`ing so to the user."""
         if self.mock:
             view = self._fuse([spots.synthetic_scene()])
         else:
             if pctx.camera is None:
+                clear_topic = self.cfg["table_clear_topic"]
+                # an odom3d from before table_clear: no wait for a topic nobody publishes
+                pctx.clear = bool(clear_topic) and self.count_publishers(clear_topic) > 0
                 pctx.camera = SceneCamera(
                     self,
                     rammp_arm.FRAME,
@@ -695,8 +707,13 @@ class Capability(CapabilityEngine):
                     self.cfg["scene_info_topic"],
                     self.cfg["detections_topic"],
                     self.cfg["scene_color_topic"],
+                    clear_topic if pctx.clear else "",
                 )
-            view = self._look_with(pctx, None)
+            view = self._look_with(pctx, None, clear=True) if pctx.clear else None
+            if view is None or view.spot is None:
+                if view is not None:
+                    self.get_logger().info(f"place_here: no spot from odom3d's table_clear ({view.problem})")
+                view = self._look_with(pctx, None)
             if view.spot is None and view.mask_problem and self.cfg["table_sam3_prompt"]:
                 self.get_logger().info(f"place_here: no spot from the segmenter's table ({view.problem}); asking SAM3")
                 say(ui.LOOKING_HARDER)
@@ -726,14 +743,17 @@ class Capability(CapabilityEngine):
         )
         return view
 
-    def _look_with(self, pctx, sam3):
-        """The view from `view_frames` new frames, the table's masks the segmenter's (sam3 None) or SAM3's.
-        `mask_problem`: no spot for a reason a better table mask could fix (not the camera being down)."""
-        source = "segmenter" if sam3 is None else f"SAM3 {sam3.prompt!r}"
+    def _look_with(self, pctx, sam3, clear=False):
+        """The view from `view_frames` new frames, the table's masks odom3d's table_clear (`clear`), the
+        segmenter's (sam3 None) or SAM3's. `mask_problem`: no spot for a reason a better table mask could fix
+        (not the camera being down)."""
+        source = "odom3d's table_clear" if clear else "segmenter" if sam3 is None else f"SAM3 {sam3.prompt!r}"
         scenes, last = [], None
         try:
             for _ in range(int(self.cfg["view_frames"])):
-                scene = pctx.camera.grab(float(self.cfg["scene_wait_s"]), pctx.checkpoint, newer_than=last, sam3=sam3)
+                scene = pctx.camera.grab(
+                    float(self.cfg["scene_wait_s"]), pctx.checkpoint, newer_than=last, sam3=sam3, clear=clear
+                )
                 scenes.append(scene)
                 last = scene.stamp
         except NoTableMask as e:

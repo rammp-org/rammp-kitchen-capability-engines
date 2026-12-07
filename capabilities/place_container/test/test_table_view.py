@@ -59,3 +59,24 @@ def test_colour_images_come_back_rgb():
     for enc, data in (("rgb8", rgb), ("bgr8", rgb[:, :, ::-1])):
         msg = NS(encoding=enc, height=2, width=3, step=9, data=np.ascontiguousarray(data).tobytes())
         np.testing.assert_array_equal(table_view.rgb_array(msg), rgb)
+
+
+def test_the_taken_part_of_the_top_is_table_where_the_container_cannot_go():
+    sc = spots.synthetic_scene(boxes=())
+    bare = view(sc)
+    x, y = bare.spot["x"], bare.spot["y"]
+    # odom3d's table_clear calls a patch of the bare top taken (a tracked object's box, something too flat for the
+    # depth): mask 2, the rest (mask 1) clear
+    pts, idx = spots.cloud(sc.depth_m, sc.K, sc.T)
+    patch = idx[(np.hypot(pts[:, 0] - x, pts[:, 1] - y) < 0.10) & (sc.labels.ravel()[idx] == 1)]
+    labels = sc.labels.copy()
+    labels.ravel()[patch] = 2
+    v = view(spots.Scene(sc.depth_m, sc.K, sc.T, labels, [(spots.TABLE_CLASS, 1), (spots.TAKEN_CLASS, 2)]))
+    assert v.table.sum() == bare.table.sum()  # still table: not an edge, and in the plane's fit
+
+    def from_patch(free):  # the free cells' distance from the patch's middle
+        a, b = np.nonzero(free)
+        return np.hypot(v.lo[0] + (a + 0.5) * v.cell - x, v.lo[1] + (b + 0.5) * v.cell - y)
+
+    assert from_patch(bare.free).min() < 0.01  # free there on the bare table
+    assert from_patch(v.free).min() >= 0.10 + R + 0.03 - 0.015  # now the footprint and the clearance from the patch
