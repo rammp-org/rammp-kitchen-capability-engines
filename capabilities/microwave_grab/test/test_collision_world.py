@@ -10,7 +10,6 @@ from unittest.mock import ANY, Mock, call
 
 import numpy as np
 import pytest
-
 from capability_engine.driver_state import Refused as ArmRefused
 
 PACKAGE = Path(__file__).parents[1] / "microwave_grab"
