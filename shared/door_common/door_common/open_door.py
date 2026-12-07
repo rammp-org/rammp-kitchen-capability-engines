@@ -978,12 +978,14 @@ def open_task(
     before_detect=None,
     on_grasp=None,
     mock=False,
+    before_grasp=None,
 ):
     """Detect, plan, grasp, swing. `before_detect` `(ai, scene, rb, execute)`: runs first; returning True ends the task
-    there. `after_swing`: what follows the swing (AfterSwing), planned with it before any motion. `on_grasp()`: called
-    once the gripper has closed on the handle -- from then on a stop leaves the hand holding it. `mock`: detect_handle's
-    MOCK_* geometry instead of the wrist camera; everything from there (ai.* motion, the sim gates) runs unchanged,
-    already mock-aware of its own.
+    there. `after_swing`: what follows the swing (AfterSwing), planned with it before any motion. `before_grasp()`:
+    called with the hand at the handle, before the gripper closes on it (the first contact with the door). `on_grasp()`:
+    called once the gripper has closed on the handle -- from then on a stop leaves the hand holding it. `mock`:
+    detect_handle's MOCK_* geometry instead of the wrist camera; everything from there (ai.* motion, the sim gates)
+    runs unchanged, already mock-aware of its own.
     Returns True when the swing finished (or the dry run passed); raises Refused on any refusal."""
     scene, rb = make_sim()
     after_swing = after_swing or AfterSwing()
@@ -1089,6 +1091,8 @@ def open_task(
         door_mid=door_mid,
         **door_model(n, g_p, h),
     )
+    if before_grasp is not None:
+        before_grasp()
     if hasattr(ai, "gripper"):
         ai.gripper(1.0, force=GRASP_FORCE)  # looser hold (sheppy)
     else:

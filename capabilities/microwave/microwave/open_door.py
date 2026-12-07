@@ -790,9 +790,11 @@ def open_task(
     push=False,
     on_grasp=None,
     mock=False,
+    before_grasp=None,
 ):
     """Go to the view pose, then detect, plan, grasp, swing. `view_only`: stop at the view pose.
-    `push`: the push-open follows, so each candidate's push-open is planned too before any motion. `on_grasp()`: called
+    `push`: the push-open follows, so each candidate's push-open is planned too before any motion. `before_grasp()`:
+    called before the gripper closes on the handle. `on_grasp()`: called
     once the gripper has closed on the handle. `mock`: MOCK_DOOR_FACE/MOCK_HANDLE in place of both cameras; the
     planning, motion and sim gates after them run unchanged (already mock-aware of their own, arm.py-side).
     Returns True when the swing finished (or the dry run passed); raises Refused on any refusal."""
@@ -805,6 +807,7 @@ def open_task(
         before_detect=partial(_view_step, view_only, mock),
         on_grasp=on_grasp,
         mock=mock,
+        before_grasp=before_grasp,
     )
 
 
@@ -999,11 +1002,23 @@ def push_open(ai, execute, on_release=None):
     return True
 
 
-def run(ai, execute, swing_deg=None, push=True, speed=1.0, log_args=None, view_only=False, on_hold=None, mock=False):
+def run(
+    ai,
+    execute,
+    swing_deg=None,
+    push=True,
+    speed=1.0,
+    log_args=None,
+    view_only=False,
+    on_hold=None,
+    mock=False,
+    before_grasp=None,
+):
     """The open task as the node runs it (was door_task.py `open`): to the view pose, grasp + swing, then
     (`push`) let go and push the door further open, all logged to RUNS_DIR/<time>_open (RunLog), with what the
     node logs in its console.log and (recording.BAG) a rosbag in its bag/. `speed` (0..1] scales every arm motion
-    for this run only. `view_only`: stop at the view pose. `on_hold(True)` once the gripper
+    for this run only. `view_only`: stop at the view pose. `before_grasp()` before the gripper closes on the
+    handle (the open's first contact with the door); `on_hold(True)` once the gripper
     closes on the handle, `on_hold(False)` once the push-open has let go of it. `mock`: the wrist/scene cameras'
     detections swapped for MOCK_* geometry -- the view pose, grasp, swing and push-open all still plan and run
     (ai.*, make_sim()) exactly as a real run would. Returns True when it finished
@@ -1026,7 +1041,14 @@ def run(ai, execute, swing_deg=None, push=True, speed=1.0, log_args=None, view_o
         on_grasp = partial(on_hold, True) if on_hold else None
         shared.LAST_PLAN = None  # open_task sets it once it has a plan
         ok = open_task(
-            ai, execute, swing, view_only=view_only, push=push and not view_only, on_grasp=on_grasp, mock=mock
+            ai,
+            execute,
+            swing,
+            view_only=view_only,
+            push=push and not view_only,
+            on_grasp=on_grasp,
+            mock=mock,
+            before_grasp=before_grasp,
         )
         if ok and VIEW_STOP:  # ended at the view pose: no grasp, swing or push-open was planned or checked
             log.event("open", ok=ok, stopped_at_view_pose=VIEW_STOP)

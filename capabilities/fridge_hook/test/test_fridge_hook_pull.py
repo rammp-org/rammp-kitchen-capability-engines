@@ -578,3 +578,12 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
     model.full.assert_not_called()
     planner.push_world.assert_called_once_with(model.no_handle.return_value, "the open door, no handle")
     arm.go_to_preset.assert_called_once_with("home")
+
+
+def test_the_contact_thresholds_are_raised_at_the_handle_before_the_jaws_close():
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.70, polls=(0.728, 0.71, 0.70))
+    events = []
+    arm.gripper.side_effect = lambda *a, **k: events.append("jaws")
+    ran = lambda: [move.args[1] for move in planner.run.call_args_list]  # noqa: E731
+    assert scope["execute_open"](arm, planner, plan, fast=True, on_contact=lambda on: events.append((on, ran())))
+    assert events == [((True, ["approach"])), "jaws"]  # the approach ran on the driver's default
