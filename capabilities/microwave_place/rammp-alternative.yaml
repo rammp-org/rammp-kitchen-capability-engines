@@ -83,6 +83,10 @@ params:
   # there; the contact stop only ends it early. A sagging container's far edge is on the glass 1.5 to 2 cm before;
   # the hand's underside stays 2 cm over the glass. < 0: lower until the contact stop instead (descent_m)
   release_above_m: 0.01
+  # before the transit the hand pitches this far (deg) nose-up about the tool frame, and stays so until the release:
+  # a container sagging in the fingers (11 deg in the twin) then has its far edge 1.8 cm over the glass on the line
+  # in (at 6) instead of 0.4 cm. The release tilt takes it back out. 0: the hand as the grasp left it
+  pitch_up_deg: 0.0
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
   closer: 0.02
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins

@@ -214,7 +214,16 @@ def test_held_container_level_and_sagging_over_the_glass():
     try:
         model = SimpleNamespace(rb=SimpleNamespace(physics_client_id=cid))
         scope = production(
-            ["Held", "CONTAINER_BELOW", "CONTAINER_PARTS", "SAG_DEG", "SAG_PIVOT", "CONTAINER_RADIUS", "UP"],
+            [
+                "Held",
+                "nose_down_deg",
+                "CONTAINER_BELOW",
+                "CONTAINER_PARTS",
+                "SAG_DEG",
+                "SAG_PIVOT",
+                "CONTAINER_RADIUS",
+                "UP",
+            ],
             {
                 "np": np,
                 "Rotation": Rotation,
@@ -241,6 +250,19 @@ def test_held_container_level_and_sagging_over_the_glass():
         assert level[1] == "the container vs microwave_glass"
         held.close()
         assert held.bodies == []
+
+        # grasped with the hand as at T, the container pitches with it: 6 deg nose-up lifts the sagging one's far
+        # edge 1.4 cm off the glass (pitch_up_deg)
+        def pose(nose_down):
+            P = T.copy()
+            P[:3, :3] = Rotation.from_euler("y", 90 + nose_down, degrees=True).as_matrix()
+            return P
+
+        model.fk = lambda q: pose(q)
+        held = scope["Held"](model, 10.0)
+        assert held.clearance(pose(10.0), [(glass, "microwave_glass")])[0] == pytest.approx(both[0], abs=1e-6)
+        assert held.clearance(pose(4.0), [(glass, "microwave_glass")])[0] == pytest.approx(0.018, abs=0.002)
+        held.close()
     finally:
         p.disconnect(cid)
 

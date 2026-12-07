@@ -176,6 +176,7 @@ PARAMS = {
     # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to line_floor, ~5 cm)
     "descent_m": 0.20,
     "release_above_m": 0.01,
+    "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
     "closer": 0.02,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
@@ -698,7 +699,7 @@ class Capability(CapabilityEngine):
             held = None
             try:
                 if c["cavity_model"]:
-                    held = place_motion.Held(model)
+                    held = place_motion.Held(model, q0)
                     ctx.progress("plan", 0.0)
                     cand, plan, res, attempts = place_motion.search_place(
                         self.arm, model, checker, q0, oven, c, log, held

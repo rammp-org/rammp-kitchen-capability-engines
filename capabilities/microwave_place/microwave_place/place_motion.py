@@ -743,14 +743,21 @@ SAG_DEG = 11.3
 SAG_PIVOT = 0.02
 
 
+def nose_down_deg(T):
+    """How far (deg) the hand at tool pose T points below level."""
+    return float(np.degrees(np.arcsin(np.clip(-T[2, 2], -1.0, 1.0))))
+
+
 class Held:
     """The held container as bodies in the shared sim, level and sagging (CONTAINER_PARTS, SAG_DEG), for clearance
-    checks. close() removes them; use it in a finally."""
+    checks. It is level (or sagging) with the hand as it is at `q_grasp`, and pitches with the hand from there (None:
+    level whatever the hand's pitch). close() removes them; use it in a finally."""
 
-    def __init__(self, model):
+    def __init__(self, model, q_grasp=None):
         import pybullet as p
 
         self.model, self.bodies = model, []
+        self.grasp_pitch = None if q_grasp is None else nose_down_deg(model.fk(q_grasp))
         cid = model.rb.physics_client_id
         for sag in (0.0, SAG_DEG):
             for radius, low, high in CONTAINER_PARTS:
@@ -766,9 +773,11 @@ class Held:
         z = T[:3, 2]
         level = np.array([z[0], z[1], 0.0]) / np.linalg.norm(z[:2])
         pivot = T[:3, 3] + SAG_PIVOT * level
+        pitched = 0.0 if self.grasp_pitch is None else nose_down_deg(T) - self.grasp_pitch
         best = (9.0, "")
         for body, mid, sag in self.bodies:
-            R = Rotation.from_rotvec(np.radians(sag) * np.cross(UP, level))  # about the hand's level left: nose-down
+            # about the hand's level left: nose-down
+            R = Rotation.from_rotvec(np.radians(sag + pitched) * np.cross(UP, level))
             centre = pivot + R.apply((CONTAINER_REACH - SAG_PIVOT) * level + mid * UP)
             pos, orn = _world_pose(self.model, centre, R.as_quat())
             p.resetBasePositionAndOrientation(body, pos, orn, physicsClientId=cid)
@@ -1080,7 +1089,7 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
     the legs' clearances, the tilt, the line in's end error and the release's numbers."""
     pre, target, h, L = cand["pre"], cand["target"], cand["heading"], cand["insert_m"]
     clear_min, tilt_max = cfg["clear_min"], cfg["tilt_max_deg"]
-    R0 = model.fk(q0)[:3, :3]
+    R0 = model.fk(Qs[0])[:3, :3]  # the hand as the transit starts: after the side shift and the pitch-up
     _stage("pre-insert", check_line, model, [Qs[-1]], pre, pre, h, "cuRobo's end")
     line = _stage("line in", plan_line, model, Qs[-1], L * h, "line in", step=LINE_STEP)
     _stage("line in", check_line, model, line, pre, target, h, "line in")
@@ -1096,7 +1105,7 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
     # the release and back-out, from where the model has the lowering stop
     i_hold = contact_index(descent, floor_z, BOX_BELOW if held is None else CONTAINER_BELOW)
     q_hold = descent[1][i_hold]
-    tilt_line = plan_tilt(model, q_hold)
+    tilt_line = plan_tilt(model, q_hold, RELEASE_TILT_DEG + cfg.get("pitch_up_deg", 0.0))
     back = plan_level_back_out(model, tilt_line[-1], pre)
     if held is not None:
         released = RELEASE_OPEN * GRIPPER_FULL_RAD
@@ -1127,18 +1136,18 @@ def contact_index(descent, floor_z, below=BOX_BELOW):
 
 
 def plan_tilt(model, q, deg=RELEASE_TILT_DEG):
-    """The hand pitched `deg` nose-down about the tool frame (the tool point stays) from q, about the hand's level
-    left axis, in TILT_STEP_DEG steps: its joint waypoints, the first q."""
+    """The hand pitched `deg` nose-down (- = nose-up) about the tool frame (the tool point stays) from q, about the
+    hand's level left axis, in TILT_STEP_DEG steps: its joint waypoints, the first q."""
     T = model.fk(q)
     z = T[:3, 2]
     left = np.cross(UP, np.array([z[0], z[1], 0.0]) / np.linalg.norm(z[:2]))
-    n = max(1, int(np.ceil(deg / TILT_STEP_DEG)))
+    n = max(1, int(np.ceil(abs(deg) / TILT_STEP_DEG)))
     qs, seed = [np.asarray(q, dtype=float)], np.asarray(q, dtype=float)
     for k in range(1, n + 1):
         R = Rotation.from_rotvec(np.radians(deg * k / n) * left).as_matrix() @ T[:3, :3]
         qk = model.ik(T[:3, 3], Rotation.from_matrix(R).as_quat(), seed, restarts=0, stay=0.01)
         if qk is None or np.max(np.abs(wrap_deg(qk - seed))) > TILT_JUMP_DEG:
-            raise StageFailed("release", f"the hand can't pitch {deg * k / n:.0f} of {deg:g} deg nose-down here")
+            raise StageFailed("tilt", f"the hand can't pitch {deg * k / n:.0f} of {deg:g} deg nose-down here")
         qs.append(qk)
         seed = qk
     return qs
@@ -1224,6 +1233,8 @@ def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
                 tag = f"stand-off {cm(out):+.0f} cm, shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
                 try:
                     shift = plan_side_shift(model, checker, q0, float(s_cm) / 100.0, c)
+                    if c.get("pitch_up_deg", 0.0) > 0:
+                        shift = [*shift, *plan_tilt(model, shift[-1], -c["pitch_up_deg"])[1:]]
                     q_s = shift[-1]
                     cand = heading_pose(model, q_s, oven, float(off), c["above"], c["closer"], float(out))
                     probe_heading(model, q_s, cand)
@@ -1360,8 +1371,8 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     to descents_dir."""
     c = cfg
     h, floor_z = cand["heading"], oven.floor_z
-    R0 = model.fk(q0)[:3, :3]
     Qs = np.asarray(plan.q, dtype=float)
+    R0 = model.fk(Qs[0])[:3, :3]
     ready(arm)
     q_now = np.asarray(arm.raw_joints(), dtype=float)
     off = float(np.max(np.abs(wrap_deg(q_now - q0))))
@@ -1447,8 +1458,11 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
         # 2. the tilt, in impedance
         ctx.progress("tilt", 0.0)
         q = np.asarray(arm.raw_joints(), dtype=float)
-        tilt = plan_tilt(model, q)
-        log(f"-> release tilt: the hand {RELEASE_TILT_DEG:g} deg nose-down about the tool frame (impedance)")
+        tilt = plan_tilt(model, q, RELEASE_TILT_DEG + c.get("pitch_up_deg", 0.0))
+        log(
+            f"-> release tilt: the hand {RELEASE_TILT_DEG + c.get('pitch_up_deg', 0.0):g} deg nose-down about the "
+            "tool frame (impedance)"
+        )
         ok = arm.move_joints(tilt[1:], speed_scale=TILT_SPEED_SCALE, impedance=compliant(c["gains"]))
         wait_still(arm, STILL_AFTER_S)
     finally:

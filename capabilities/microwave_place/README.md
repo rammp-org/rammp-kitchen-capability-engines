@@ -134,7 +134,10 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    in on.
 1. **Search**: each stand-off of `insert_out_m` in turn, each of `side_shifts_cm` (3, -3, 6, -6, 9, -9
    cm), each with every offset of `heading_offsets_deg` (default only 0). The side shift moves the hand straight and level to its
-   left (- = right), orientation kept. The hand's heading is the oven's axis turned by the offset (+ to
+   left (- = right), orientation kept; with `pitch_up_deg` the hand then pitches that far nose-up about the
+   tool frame and keeps that pitch through the transit, the line in and the lowering (the held container is
+   checked pitched with it: at 6 deg a container sagging 11 deg has its far edge 1.8 cm over the glass on
+   the line in instead of 0.4 cm; the release tilt is that much longer). The hand's heading is the oven's axis turned by the offset (+ to
    the left). The target puts the box's centre over the spot, the tool `above` over the glass; the
    pre-insert pose is back along the heading until the whole box is the stand-off outside the outer
    front (negative: the box already that far in the mouth; a shorter stand-off keeps the arm less
@@ -341,6 +344,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `above`                                                             | 0.09                                        | m, the tool over the glass at the end of the line in                                                                                                                                                                              |
 | `descent_m`                                                         | 0.20                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                                                                    |
 | `release_above_m`                                                   | 0.01                                        | m, the lowering ends with the container's base (5.9 cm under the tool) this far over the glass and lets go there; the contact stop only ends it early. \< 0: lower until the contact stop (`descent_m`)                           |
+| `pitch_up_deg`                                                      | 0.0                                         | deg, the hand pitched this far nose-up before the transit and until the release, so a sagging container clears the glass on the line in; 0: the hand as the grasp left it                                                         |
 | `closer`                                                            | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                                                      |
 | `side_shifts_cm`                                                    | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                                                                                                                                      |
 | `heading_offsets_deg`                                               | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                                                                    |
