@@ -159,7 +159,6 @@ class RunBag:
         self.bytes, self.capped, self.sam3_frames, self.sam3_missed = 0, False, 0, 0
         self._recent, self._written = deque(maxlen=SAM3_KEEP), deque(maxlen=4 * SAM3_KEEP)
         self._file_lock, self._seq, self._syncs = threading.Lock(), 0, []
-        self._wall_start_ns = time.time_ns()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = Path(state_dir) / "runs" / f"{action}_{stamp}_{uuid.uuid4().hex[:8]}"
         self.path = self.run_dir / "bag"

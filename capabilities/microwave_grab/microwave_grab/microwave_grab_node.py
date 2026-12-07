@@ -89,6 +89,7 @@ FRIDGE_DOOR_GAP = (
 )
 
 GRIPPER_FULL_RAD = 0.8  # the 2F-85 knuckle's travel (the URDF's limit) = gripper position 1.0 (closed)
+CAVITY_OBSTACLES_FILE = "last_cavity_obstacles.json"  # in state_dir: the boxes _cavity_world sends the planner
 
 # ROS parameter -> default.
 PARAMS = {
@@ -1279,13 +1280,13 @@ class Capability(CapabilityEngine):
         pushed = collision_world.pre_shrink(
             collision_world.planner_boxes(boxes), padding, cav["no_pad"]
         ) + collision_world.planner_boxes([cav["door_box"]])
+        self._save(  # before it is sent: a refusal keeps what was asked
+            CAVITY_OBSTACLES_FILE,
+            dict(obstacles=pushed, sphere_compensation_m=[comp_down, comp_up], planner_padding_m=padding),
+        )
         ok, message = self.arm.set_obstacles(pushed)
         if not ok:
             raise collision_world.InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
-        self._save(
-            "last_cavity_obstacles.json",
-            dict(obstacles=pushed, sphere_compensation_m=[comp_down, comp_up], planner_padding_m=padding),
-        )
         log(
             f"cavity for cuRobo: floor -{comp_down * 100:.1f} cm, ceiling +{comp_up * 100:.1f} cm, unpadded via "
             f"-{padding * 100:.0f} cm per side ({message})"
@@ -1362,6 +1363,8 @@ class Capability(CapabilityEngine):
         comp = collision_world.sphere_compensation(extent)
         info["sphere_compensation_m"] = [round(comp[0], 4), round(comp[1], 4)]
         scene["message"] = self._cavity_world(scene, comp[0], comp[1], log)
+        # in state_dir: the plan's microwave_collision_model is the true-size one
+        info["planner_obstacles"] = CAVITY_OBSTACLES_FILE
         scene["fingers"] = (knuckle, True)
 
         def grip_measured(position):

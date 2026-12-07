@@ -376,6 +376,7 @@ def _cavity_world_method():
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_cavity_world")
     opening, depth, recess, floor = CAVITY[:4]
     names = dict(
+        CAVITY_OBSTACLES_FILE="last_cavity_obstacles.json",
         collision_world=world,
         microwave_detection=SimpleNamespace(OPENING=opening, DEPTH=depth, RECESS=recess, FLOOR=floor),
     )
@@ -422,8 +423,10 @@ def test_cavity_world_pre_shrinks_by_the_names_the_planner_holds(oven):
         np.testing.assert_allclose(np.asarray(sent["microwave_grab_" + b["name"]]["dims"]) + grown, b["dims"])
 
 
-def test_cavity_world_refusal_is_reported_and_nothing_saved(oven):
+def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven):
     node, scene, _ = _cavity_node(oven, (False, "box too thin"))
+    node._save.side_effect = lambda *_: node.arm.set_obstacles.assert_not_called()  # saved before it is sent
     with pytest.raises(world.InvalidGeometry, match="cuRobo refused microwave obstacles: box too thin"):
         _cavity_world_method()(node, scene, 0.0, 0.0, Mock())
-    node._save.assert_not_called()
+    (sent,) = node.arm.set_obstacles.call_args.args
+    assert node._save.call_args.args[1]["obstacles"] == sent
