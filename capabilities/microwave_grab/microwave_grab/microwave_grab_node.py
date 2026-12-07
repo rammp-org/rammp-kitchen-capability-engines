@@ -72,6 +72,7 @@ import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.base import ODOM_TOPIC
+from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from nav_msgs.msg import Odometry
@@ -102,6 +103,10 @@ FRIDGE_DOOR_GAP = (
 )
 
 GRIPPER_FULL_RAD = 0.8  # the 2F-85 knuckle's travel (the URDF's limit) = gripper position 1.0 (closed)
+BRIM_RELEASE_GAP_M = 0.003
+BRIM_RELEASE_STEP = 0.005
+BRIM_RELEASE_TRACKING_TOL = 0.04
+BRIM_RELEASE_SPEED = 0.15
 CAVITY_OBSTACLES_FILE = "last_cavity_obstacles.json"  # in state_dir: the boxes _cavity_world sends the planner
 
 # ROS parameter -> default.
@@ -1273,9 +1278,9 @@ class Capability(CapabilityEngine):
         def held_grasp():
             ctx.checkpoint()
             try:
-                q = np.asarray(self.arm.raw_joints(), dtype=float)
+                q = np.asarray(self.arm.joint_states().position, dtype=float)
                 jaw = float(self.arm.gripper_state().position)
-            except ArmRefused as error:
+            except ArmError as error:
                 raise place_motion.Refused(f"cannot read the stopped grasp: {error}. {advice}") from error
             if (
                 q.shape != (7,)
@@ -1310,6 +1315,11 @@ class Capability(CapabilityEngine):
                 fingers=tuple(float(value) * GRIPPER_FULL_RAD for value in openings),
             )
 
+        def sweep(phase, qs, more_open, more_closed):
+            step = np.radians(place_motion.LINE_STEP_DEG) / GRIPPER_FULL_RAD
+            count = 1 + int(np.ceil((more_closed - more_open) / step))
+            check(phase, qs, np.linspace(more_open, more_closed, count))
+
         def reverse(q, openings):
             start = model.fk(q)[:3, 3]
             if (start - entrance) @ inward <= 0 or (target - entrance) @ inward >= 0:
@@ -1321,33 +1331,84 @@ class Capability(CapabilityEngine):
 
         try:
             lower = max(0.0, record["aperture"] - take_out.OPEN_EXTRA)
-            step = np.radians(place_motion.LINE_STEP_DEG) / GRIPPER_FULL_RAD
-            openings = np.linspace(lower, aperture, 1 + int(np.ceil((aperture - lower) / step)))
-            # Unloading can return the tool toward the pose before close.
-            check("gripper release", [current, record["before_close"]], openings)
-            band = (lower, record["aperture"] + take_out.SET_TOL)
-            planned = reverse(current, band)
-            reverse(record["before_close"], band)
-            result = dict(
-                executed=False, target=target.tolist(), joints=np.asarray(planned).tolist(), clearances=clearances
+            initial_gap = collision_world.finger_gap(model, current, aperture * GRIPPER_FULL_RAD)
+            for release in np.arange(aperture - BRIM_RELEASE_STEP, record["aperture"], -BRIM_RELEASE_STEP):
+                gap = collision_world.finger_gap(model, current, release * GRIPPER_FULL_RAD)
+                if gap - initial_gap >= BRIM_RELEASE_GAP_M:
+                    break
+            else:
+                raise place_motion.Refused("cannot increase the finger gap enough to release the brim")
+            # Work down from a smaller command: the observed opening can travel past its setpoint.
+            first_command = min(aperture - BRIM_RELEASE_STEP, release + BRIM_RELEASE_TRACKING_TOL)
+            commands = np.linspace(
+                first_command, release, 1 + int(np.ceil((first_command - release) / BRIM_RELEASE_STEP))
             )
-            self._run_save("back_out_plan", result)
+            first_floor = max(0.0, first_command - BRIM_RELEASE_TRACKING_TOL)
+            if first_floor < record["aperture"]:
+                raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+            sweep("initial brim release", [current, record["before_close"]], first_floor, aperture)
+            band = (lower, record["aperture"] + take_out.SET_TOL)
             if not execute:
+                planned = reverse(record["before_close"], band)
+                sweep("predicted insertion aperture", [record["before_close"]], lower, aperture)
+                result = dict(
+                    executed=False,
+                    target=target.tolist(),
+                    joints=np.asarray(planned).tolist(),
+                    clearances=clearances,
+                    brim_release=float(release),
+                    back_out_from_predicted_joints=True,
+                )
+                self._run_save("back_out_plan", result)
                 return result
             place_motion.ready(self.arm)
             ctx.checkpoint()
             with collision_world.loaded_obstacles(self.arm, boxes, log):
                 rechecked, aperture_now = held_grasp()
                 if np.max(np.abs(place_motion.wrap_deg(rechecked - current))) > place_motion.LINE_STEP_DEG or (
-                    aperture_now > aperture + take_out.STILL_TOL
+                    abs(aperture_now - aperture) > take_out.STILL_TOL
                 ):
                     raise place_motion.Refused("the stopped grasp changed during back-out planning")
+                current, released = rechecked, aperture_now
+                for command in commands:
+                    if released <= release:
+                        break
+                    if command >= released:
+                        continue
+                    checked_opening = max(0.0, command - BRIM_RELEASE_TRACKING_TOL)
+                    if checked_opening < record["aperture"]:
+                        raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+                    # Check the jaw range while loaded and as the tool rebounds toward its pre-close pose.
+                    sweep("brim release", [current, record["before_close"]], checked_opening, released)
+                    ctx.checkpoint()
+                    self._stopped_grasp = None
+                    ctx.progress("release-brim", 0.0)
+                    if not self.arm.gripper(float(command), speed=BRIM_RELEASE_SPEED):
+                        raise place_motion.Refused("the small opening to release the brim did not complete")
+                    ctx.checkpoint()
+                    if not place_motion.wait_still(self.arm, place_motion.SETTLE_WAIT_S, hold_s=take_out.STILL_CHECK_S):
+                        raise place_motion.Refused("the arm did not settle after the small opening")
+                    ctx.checkpoint()
+                    released = float(self.arm.gripper_state().position)
+                    if not checked_opening <= released <= aperture + take_out.STILL_TOL:
+                        raise place_motion.Refused(
+                            f"the small opening reached {released:.3f} outside its checked "
+                            f"range {checked_opening:.3f}..{aperture + take_out.STILL_TOL:.3f}"
+                        )
+                    current = np.asarray(self.arm.joint_states().position, dtype=float)
+                    log(f"initial brim release reached {released:.3f} (asked {command:.3f})")
+                if released > release:
+                    raise place_motion.Refused(
+                        f"the small opening did not free the brim: measured {released:.3f}, needs {release:.3f}"
+                    )
+                log("initial brim release settled; checking the insertion aperture from measured joints")
+                sweep("insertion aperture", [current], lower, released)
+                reverse(current, band)
                 ctx.checkpoint()
-                self._stopped_grasp = None
                 ctx.progress("open", 0.0)
                 opened = take_out.set_gripper(self.arm, record["aperture"], log, "opened for back-out")
                 ctx.checkpoint()
-                current = np.asarray(self.arm.raw_joints(), dtype=float)
+                current = np.asarray(self.arm.joint_states().position, dtype=float)
                 path = reverse(current, (opened,))
                 ctx.checkpoint()
                 ctx.progress("back-out", 0.0)
@@ -1362,12 +1423,21 @@ class Capability(CapabilityEngine):
                     max_scale=record["speed_scale"],
                 )
                 ctx.checkpoint()
-                end = model.fk(np.asarray(self.arm.raw_joints(), dtype=float))[:3, 3]
+                end = model.fk(np.asarray(self.arm.joint_states().position, dtype=float))[:3, 3]
                 if (end - entrance) @ inward >= 0 or np.linalg.norm(end - target) > place_motion.END_TOL:
                     raise place_motion.Refused("the open hand did not reach the saved pre-grasp")
             log(f"Done: open hand at the saved pre-grasp {np.round(end, 3).tolist()}")
-            return {**result, "executed": True, "joints": np.asarray(path).tolist(), "gripper": opened}
-        except (place_motion.Refused, collision_world.InvalidGeometry, ArmRefused) as error:
+            result = dict(
+                executed=True,
+                target=target.tolist(),
+                joints=np.asarray(path).tolist(),
+                clearances=clearances,
+                brim_release=released,
+                gripper=opened,
+            )
+            self._run_save("back_out_plan", result)
+            return result
+        except (place_motion.Refused, collision_world.InvalidGeometry, ArmError) as error:
             raise place_motion.Refused(f"back-out stopped: {error}. {advice}") from error
         finally:
             checker.close()

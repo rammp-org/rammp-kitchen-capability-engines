@@ -425,9 +425,13 @@ door and oven have stayed in place since the take-out. The check uses that
 run's recorded obstacle geometry and insertion path. Run the action with
 `execute: false` to inspect the reverse route and modeled clearances. With
 `execute: true` and `allow_execute` enabled, it checks the opening sweep,
-opens to the recorded insertion aperture, then remeasures and re-plans the
-reverse line before moving to the saved pre-grasp. The stopped state is held
-for the lifetime of the node and is consumed when the action starts opening.
+makes a checked small opening to free the brim, waits for the arm to settle,
+and measures the joints again. From there it checks opening to the recorded
+insertion aperture and the reverse route. It re-plans from the measured
+open-hand pose before driving to the saved pre-grasp. The stopped state is
+held for the lifetime of the node and is consumed when opening starts.
+The dry route uses the recorded pre-close joints to predict the unloaded
+pose.
 
 ## Per-run recording
 

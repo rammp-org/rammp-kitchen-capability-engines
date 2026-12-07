@@ -225,10 +225,13 @@ Direct `ExecuteAction` goal with `{"execute": false}` for a dry run or
 `{"execute": true}` for an attended recovery. The action requires a recorded
 stop after close and before lift in this node process, with the measured arm
 and gripper still at that grasp. Verify container support and keep the chair
-and door fixed. A dry run returns the planned joints, target and clearance
-checks. Execution opens to the recorded insertion aperture, rechecks a line
-from the measured unloaded joints against the recorded cavity and door, and
-returns to the saved pre-grasp in position control. A refusal before opening
+and door fixed. A dry run returns the initial opening sweep, the target and a
+predicted reverse line from the recorded pre-close joints. Execution first
+opens enough to increase the fingertip gap by roughly 3 mm. It waits for the
+arm to settle and only opens to the recorded insertion aperture if the
+measured pose and predicted reverse line clear the recorded cavity and door.
+It then checks the reverse line from the measured open-hand pose and returns
+to the saved pre-grasp in position control. A refusal before opening
 preserves the held state. After opening starts, a refusal or cancel leaves the
 arm where it stopped and consumes the action's recovery state.
 
