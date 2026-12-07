@@ -25,7 +25,7 @@ def production(names, scope):
 
     def defined(node):
         if isinstance(node, ast.Assign):
-            return {t.id for t in node.targets if isinstance(t, ast.Name)}
+            return {n.id for t in node.targets for n in ast.walk(t) if isinstance(n, ast.Name)}
         return {getattr(node, "name", None)}
 
     body = [node for node in tree.body if defined(node) & set(names)]
@@ -243,3 +243,35 @@ def test_held_container_level_and_sagging_over_the_glass():
         assert held.bodies == []
     finally:
         p.disconnect(cid)
+
+
+def test_shorter_stand_off_moves_only_the_pre_insert_pose(oven):
+    scope = production(
+        ["heading_pose", "INSERT_OUT", "BOX_SIDE"],
+        {
+            "np": np,
+            "Rotation": Rotation,
+            "container_reach": lambda R: 0.102,
+            "microwave_detection": SimpleNamespace(RECESS=RECESS),
+        },
+    )
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_euler("y", 100, degrees=True).as_matrix()
+    model = SimpleNamespace(fk=lambda q: T)
+    usual = scope["heading_pose"](model, None, oven, 0.0, 0.09, 0.02)
+    short = scope["heading_pose"](model, None, oven, 0.0, 0.09, 0.02, -0.06)
+    np.testing.assert_allclose(short["target"], usual["target"])
+    np.testing.assert_allclose(short["quat"], usual["quat"])
+    np.testing.assert_allclose(short["pre"] - usual["pre"], [0.09, 0, 0], atol=1e-9)
+    assert usual["insert_m"] - short["insert_m"] == pytest.approx(0.09)
+
+
+def test_swept_door_adds_copies_out_of_the_oven_for_the_planner_only(oven, door):
+    box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    assert world.swept_door(oven, box, 0.0) == []
+    copies = world.swept_door(oven, box, 0.28)
+    assert [c["name"] for c in copies] == [f"microwave_open_door_swept_{i}" for i in (1, 2, 3, 4)]
+    for i, copy in enumerate(copies, start=1):
+        np.testing.assert_allclose(np.subtract(copy["position"], box["position"]), [-0.07 * i, 0, 0], atol=1e-9)
+        assert copy["dims"] == box["dims"] and copy["rpy_deg"] == box["rpy_deg"]
+    assert box["name"] == "microwave_open_door"  # the door itself is untouched

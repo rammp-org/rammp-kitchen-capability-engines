@@ -86,6 +86,9 @@ params:
   # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
   # (each with every heading); the first that passes wins
   side_shifts_cm: [3.0, -3.0, 6.0, -6.0, 9.0, -9.0]
+  # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
+  # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
+  insert_out_m: [0.03]
   # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
   clear_min: 0.01
   # the hand's tilt vs the start, anywhere on the transit and the lines (deg)

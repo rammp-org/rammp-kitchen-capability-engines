@@ -872,11 +872,11 @@ def microwave_obstacles(oven, depth_m, K, world_T_cam, mw_mask):
     return [box], [box], info
 
 
-def heading_pose(model, q0, oven, offset_deg, above, closer=0.0):
+def heading_pose(model, q0, oven, offset_deg, above, closer=0.0, insert_out=INSERT_OUT):
     """The place for a heading `offset_deg` off the oven's axis (+ = to the left, about up): heading,
     quat (the hand's orientation at q0 turned about up to face along the heading, so its tilt is kept),
     target (the tool with the box's centre over the placement point, `above` over the glass), pre (the
-    pre-insert pose, insert_m back along the heading)."""
+    pre-insert pose, insert_m back along the heading: the whole box `insert_out` outside the outer front)."""
     T0 = model.fk(q0)
     h0 = np.array([T0[0, 2], T0[1, 2], 0.0])
     h0 /= np.linalg.norm(h0)
@@ -886,8 +886,8 @@ def heading_pose(model, q0, oven, offset_deg, above, closer=0.0):
     quat = Rotation.from_matrix(Rotation.from_rotvec([0.0, 0.0, turn]).as_matrix() @ T0[:3, :3]).as_quat()
     point = oven.point - closer * oven.n  # the spot, `closer` (m) back toward the opening
     target = np.r_[point[:2] - container_reach(Rotation.from_quat(quat).as_matrix()) * h[:2], oven.floor_z + above]
-    # from the box's far side INSERT_OUT outside the outer front to the target, along the heading
-    insert_m = ((point - oven.b0) @ oven.n + BOX_SIDE / 2 + microwave_detection.RECESS + INSERT_OUT) / max(
+    # from the box's far side insert_out outside the outer front to the target, along the heading
+    insert_m = ((point - oven.b0) @ oven.n + BOX_SIDE / 2 + microwave_detection.RECESS + insert_out) / max(
         np.cos(off), 0.3
     )
     return dict(
@@ -1194,41 +1194,47 @@ def plan_side_shift(model, checker, q0, shift_m, cfg):
 
 
 def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
-    """For each of side_shifts_cm in turn (the hand moved that far level to its left, - = right, before the
-    transit) and each of heading_offsets_deg: the side shift, the quick probe, cuRobo's transit from the
-    shifted pose and plan_place_in. The first that passes every stage wins: (cand, with cand["shift"] the side
-    shift's joints; cuRobo's plan; plan_place_in's result; attempts). Refused listing every attempt."""
+    """For each stand-off of insert_out_m in turn (the pre-insert pose: the box that far outside the outer front, - =
+    already in the mouth; a shorter one keeps the arm less folded when the chair is close), each of side_shifts_cm
+    (the hand moved that far level to its left, - = right, before the transit) and each of heading_offsets_deg: the
+    side shift, the quick probe, cuRobo's transit from the shifted pose and plan_place_in. The first that passes
+    every stage wins: (cand, with cand["shift"] the side shift's joints; cuRobo's plan; plan_place_in's result;
+    attempts). Refused listing every attempt."""
     c, attempts = cfg, []
-    for s_cm in c["side_shifts_cm"]:
-        for off in c["heading_offsets_deg"]:
-            tag = f"shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
-            try:
-                shift = plan_side_shift(model, checker, q0, float(s_cm) / 100.0, c)
-                q_s = shift[-1]
-                cand = heading_pose(model, q_s, oven, float(off), c["above"], c["closer"])
-                probe_heading(model, q_s, cand)
-                plan = arm.plan_to_pose(cand["pre"], cand["quat"], q_s, hold=HOLD_LEVEL)
-                if not plan.success:
-                    raise StageFailed("cuRobo", " ".join(plan.message.split())[:200] or "no plan")
-                if len(plan.q) < 2:
-                    raise StageFailed("cuRobo", f"a plan of {len(plan.q)} samples")
-                travel = check_transit_travel(np.asarray(plan.q, dtype=float))
-                log(f"{tag}: cuRobo's transit, joint travel {np.round(travel, 0).tolist()} deg")
-                res = plan_place_in(
-                    model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log, held, shift
-                )
-            except StageFailed as e:
-                attempts.append(dict(shift_cm=float(s_cm), offset_deg=float(off), stage=e.stage, reason=e.reason))
-                log(f"{tag}: FAILED at {e.stage}: {e.reason}")
-                continue
-            attempts.append(dict(shift_cm=float(s_cm), offset_deg=float(off), stage="passed", reason=""))
-            log(f"{tag}: passed every stage")
-            cand = {**cand, "shift_cm": float(s_cm), "shift": shift}
-            return cand, plan, res, attempts
+    for out in c.get("insert_out_m", [INSERT_OUT]):
+        for s_cm in c["side_shifts_cm"]:
+            for off in c["heading_offsets_deg"]:
+                tried = dict(shift_cm=float(s_cm), offset_deg=float(off), insert_out_cm=cm(out))
+                tag = f"stand-off {cm(out):+.0f} cm, shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
+                try:
+                    shift = plan_side_shift(model, checker, q0, float(s_cm) / 100.0, c)
+                    q_s = shift[-1]
+                    cand = heading_pose(model, q_s, oven, float(off), c["above"], c["closer"], float(out))
+                    probe_heading(model, q_s, cand)
+                    plan = arm.plan_to_pose(cand["pre"], cand["quat"], q_s, hold=HOLD_LEVEL)
+                    if not plan.success:
+                        raise StageFailed("cuRobo", " ".join(plan.message.split())[:200] or "no plan")
+                    if len(plan.q) < 2:
+                        raise StageFailed("cuRobo", f"a plan of {len(plan.q)} samples")
+                    travel = check_transit_travel(np.asarray(plan.q, dtype=float))
+                    log(f"{tag}: cuRobo's transit, joint travel {np.round(travel, 0).tolist()} deg")
+                    res = plan_place_in(
+                        model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log, held, shift
+                    )
+                except StageFailed as e:
+                    attempts.append(dict(**tried, stage=e.stage, reason=e.reason))
+                    log(f"{tag}: FAILED at {e.stage}: {e.reason}")
+                    continue
+                attempts.append(dict(**tried, stage="passed", reason=""))
+                log(f"{tag}: passed every stage")
+                cand = {**cand, "shift_cm": float(s_cm), "shift": shift, "insert_out_cm": cm(out)}
+                return cand, plan, res, attempts
     raise Refused(
         "nothing passed: "
         + "; ".join(
-            f"shift {a['shift_cm']:+.0f} heading {a['offset_deg']:+.0f} {a['stage']}: {a['reason']}" for a in attempts
+            f"shift {a['shift_cm']:+.0f} heading {a['offset_deg']:+.0f} stand-off {a['insert_out_cm']:+.0f} "
+            f"{a['stage']}: {a['reason']}"
+            for a in attempts
         )
     )
 
@@ -1256,6 +1262,7 @@ def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts
         world=dict(boxes=len(boxes), **world_info),
         heading=dict(offset_deg=cand["offset_deg"], vector=np.round(cand["heading"], 3).tolist()),
         side_shift_cm=cand["shift_cm"],
+        insert_out_cm=cand["insert_out_cm"],
         target=np.round(cand["target"], 3).tolist(),
         pre_insert=np.round(cand["pre"], 3).tolist(),
         insert_cm=cm(cand["insert_m"]),

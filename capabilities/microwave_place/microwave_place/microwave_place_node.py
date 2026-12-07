@@ -136,6 +136,9 @@ PARAMS = {
     "microwave_panel_width_m": 0.127,
     "microwave_border_m": 0.0254,
     "microwave_wall_m": 0.02,
+    # ... cuRobo also gets the door swept this far (m) out of the oven (collision_world.swept_door), so its transit
+    # ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only
+    "door_sweep_m": 0.0,
     # place: where the chair must stand, as the located mouth in arm_mount: its centre's x (depth) and y (lateral, +
     # = left of the arm) and the heading of the oven's inward axis (yaw). Outside it the place refuses before planning
     # and says how to move the chair (dock_zone, microwave_grab's). dock_check false: recorded, never refused
@@ -169,6 +172,9 @@ PARAMS = {
     # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
     # (each with every heading); the first that passes wins
     "side_shifts_cm": [3.0, -3.0, 6.0, -6.0, 9.0, -9.0],
+    # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already in
+    # the mouth), tried in this order, each with every side shift and heading; the first that passes wins
+    "insert_out_m": [0.03],
     # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
     "clear_min": 0.01,
     # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
@@ -893,7 +899,7 @@ class Capability(CapabilityEngine):
             door_width_cm=place_motion.cm(door["dims"][1]),
             boxes_true_size=[box["name"] for box in [*cavity, door]],
         )
-        return [*cavity, door], [body, door], info
+        return [*cavity, door], [body, door, *collision_world.swept_door(oven, door, c["door_sweep_m"])], info
 
     # -- state files -----------------------------------------------------------------------------
 
