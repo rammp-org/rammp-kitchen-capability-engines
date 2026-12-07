@@ -96,7 +96,7 @@ def corridor(c, around_deg):
 def sweep(lo=SWEEP_DEG[0], hi=SWEEP_DEG[1], step=STEP_DEG):
     """The angles from lo to hi by step, the farthest from 0 first (the largest turn of the approach): [0, 90] runs
     90 down to 0, [-90, 0] runs -90 up to 0."""
-    n = int(round((hi - lo) / step))
+    n = int(np.floor((hi - lo) / step + 1e-9))  # never past hi (round could add a step beyond it)
     return sorted((float(lo + k * step) for k in range(n + 1)), key=lambda a: (-abs(a), -a))
 
 

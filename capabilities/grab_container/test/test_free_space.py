@@ -78,6 +78,7 @@ def test_the_corridor_runs_back_from_the_brim_along_the_approach():
 def test_sweep_is_the_largest_turn_first_on_either_side():
     assert free_space.sweep(0, 90, 15) == [90.0, 75.0, 60.0, 45.0, 30.0, 15.0, 0.0]
     assert free_space.sweep(-90, 0, 30) == [-90.0, -60.0, -30.0, 0.0]
+    assert free_space.sweep(-40, 0, 15) == [-40.0, -25.0, -10.0]  # never past the range (round gave +5)
 
 
 def test_a_clear_table_frees_every_angle():
@@ -164,3 +165,24 @@ def test_no_free_angle_refuses_and_says_the_best():
         grasp.Abort, match=r"no clear approach on the table between \+0° and \+90° round the container \(best"
     ):
         free_space.free_angles(FakeTableClear(walled), FakeCamera(R, t), C, free_space.sweep(), lambda m: None)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "no /perception/table_clear -- is odom3d up? (the table's free space picks the approach)",
+        "approach_free_space: no /perception/table_clear subscription",
+        "/perception/table_clear shows no clear table round the container",
+        "no clear approach on the table between +0° and +90° round the container (best +60°: 94% of its corridor)",
+        "route check: driver tool pose disagrees with the robot description",
+        "detected brim route refused at the view: local IK lost the view branch at 40%",
+        "No clear grab route at 0.69 m from the arm mount. Details: -45° home to view: IK_FAIL",
+    ],
+)
+def test_the_panel_words_these_refusals_without_topics_or_parameters(raw):
+    from grab_container import ui_text
+
+    what, todo = ui_text.reason(raw)
+    for word in ("/perception", "table_clear", "approach_free_space", "odom3d", "IK_FAIL", "Details"):
+        assert word not in what + (todo or ""), (raw, what, todo)
+    assert todo

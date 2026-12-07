@@ -31,8 +31,9 @@ the run starts with the first two steps below and finds the container itself.
    configured heading is tried first, then angles on the arm's side of the chair and
    farther around the rim. After wrist detection, the approach IK favors the Gen3 elbow-up rest
    posture to keep the forearm above the work surface. A route with at least 20° from joint 6 to zero through the
-   streamed moves is preferred. If no route passes, the arm holds at home.
-   With `approach_free_space` (the default) the candidates are the angles the table's free space
+   streamed moves is preferred. If no route passes, the arm holds at home. The search reports a
+   `route` step per heading and shares one 90 s deadline across its planner calls.
+   With `approach_free_space` (off by default) the candidates are the angles the table's free space
    leaves (see [Approach angle](#approach-angle)), not the fixed order above.
 1. **View:** the wrist camera moves 15 cm back along the approach and 25 cm above
    the container, looking at it. The image is turned upright for the detector,
@@ -82,7 +83,8 @@ two points' jitter over 157 still frames](ring_detection.jpg)
 
 ## Approach angle
 
-With `approach_free_space` (the default), the route check's candidate angles round the brim come
+With `approach_free_space` (off by default: it needs odom3d, which the daily profile does not
+run), the route check's candidate angles round the brim come
 from the table's free space (`grab_container/free_space.py`):
 
 1. odom3d's `/perception/table_clear` (each table's top as a "table clear" and a "table" mask,
@@ -291,7 +293,7 @@ passes them as a params file.
 | `grasp_offset_m`          | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                       |
 | `grasp_around_deg`        | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially              |
 | `check_streamed_route`    | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                            |
-| `approach_free_space`     | `true`                                 | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
+| `approach_free_space`     | `false`                                | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
 | `approach_sweep_deg`      | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                               |
 | `approach_step_deg`       | `15.0`                                 | Their step                                                                                                                                            |
 | `table_clear_topic`       | `"/perception/table_clear"`            | odom3d's table free space                                                                                                                             |

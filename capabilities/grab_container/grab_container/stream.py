@@ -140,6 +140,12 @@ class JointReference:
         )
 
 
+def move_duration(length, angle, speed, rot_speed=ROT_SPEED_RADPS):
+    """A streamed move's duration (s): `length` (m) at `speed` m/s on average, the turn `angle` (rad) at `rot_speed`,
+    at least MIN_MOVE_S. stream_move times its min-jerk profile by it; route_check validates its joint paths at it."""
+    return max(length / speed, angle / rot_speed, MIN_MOVE_S)
+
+
 def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RADPS, *, checked=None):
     """Move the tool along `path` (FilletPath) at `speed` m/s on average (turning at `rot_speed` rad/s
     at most, on average), turning to `quat_goal`
@@ -159,7 +165,7 @@ def stream_move(arm, path, quat_goal, speed, label, log, rot_speed=ROT_SPEED_RAD
     turn_v = turn.as_rotvec()
     angle = float(np.linalg.norm(turn_v))
     s_turn = path.turn_end if path.turn_end > 0 else path.length
-    T = max(path.length / speed, angle / rot_speed, MIN_MOVE_S)
+    T = move_duration(path.length, angle, speed, rot_speed)
     tool_r = np.array([0.0, 0.0, rammp_arm.TOOL_Z])
     worst_m = worst_deg = peak_f = 0.0
     err_end = np.linalg.norm(path.p1 - p)

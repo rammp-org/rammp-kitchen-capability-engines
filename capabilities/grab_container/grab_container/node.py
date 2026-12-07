@@ -45,7 +45,7 @@ from types import SimpleNamespace
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.arm import HOLD_LEVEL, IMPEDANCE
+from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, Refused
 from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from scipy.spatial.transform import Rotation
@@ -76,7 +76,8 @@ PARAMS = {
     # the approach's angle round the brim from the table's free space (free_space.py, odom3d's table_clear): the
     # angles in approach_sweep_deg whose corridor is on clear table, the farthest from 0 first, are the route
     # check's candidates. false: the route check's own order from grasp_around_deg (and, unchecked, that angle)
-    "approach_free_space": True,
+    # off by default: it needs odom3d's table_clear, which the daily profile does not run
+    "approach_free_space": False,
     "approach_sweep_deg": [0.0, 90.0],  # counter-clockwise from the point nearest the arm's base, seen from above
     #   (negative: clockwise, toward the arm's side of the chair)
     "approach_step_deg": 15.0,
@@ -361,7 +362,7 @@ class Capability(CapabilityEngine):
             tfbuf, cfg["scene_color_topic"], cfg["scene_camera_info_topic"], cfg["scene_depth_topic"]
         )
         table_clear = (
-            scene.SceneDetections(self, cfg["table_clear_topic"]) if cfg.get("approach_free_space", True) else None
+            scene.SceneDetections(self, cfg["table_clear_topic"]) if cfg.get("approach_free_space", False) else None
         )
         return wrist, scene_cam, scene.SceneDetections(self, cfg["detections_topic"]), table_clear
 
@@ -516,7 +517,7 @@ class Capability(CapabilityEngine):
         # the approach's angle round the brim: the free ones on the table (largest first), when there is a scene
         # camera to read them from; the fixed grasp_around_deg otherwise (mock, or approach_free_space false)
         free, ranked = None, None
-        if not self.mock and self.cfg.get("approach_free_space", True):
+        if not self.mock and self.cfg.get("approach_free_space", False):
             if table_clear is None:
                 raise grasp.Abort("approach_free_space: no /perception/table_clear subscription")
             lo, hi = (float(v) for v in self.cfg.get("approach_sweep_deg", free_space.SWEEP_DEG))
@@ -524,13 +525,24 @@ class Capability(CapabilityEngine):
             free, ranked = free_space.free_angles(table_clear, scene_cam, c, angles, log)
 
         def execute_checked(plan, pos):
-            result = self.arm.execute_joint_trajectory(
-                rammp_arm.JOINTS,
-                zip(plan.t, plan.q, plan.qd, strict=True),
-                speed_scale=float(self.get_parameter("arm.go_to_speed_scale").value),
-                **motion,
-            )
-            return bool(result.error_code == 0 and np.linalg.norm(self.arm.get_state()["ee_pos"][:3] - pos) <= 0.01)
+            """The checked home -> view joint trajectory on the driver. Abort ("view: ...") when the driver refuses
+            it (Refused, which sets no last_error), ends it with an error, or the tool ends off the checked pose."""
+            try:
+                result = self.arm.execute_joint_trajectory(
+                    rammp_arm.JOINTS,
+                    zip(plan.t, plan.q, plan.qd, strict=True),
+                    speed_scale=float(self.get_parameter("arm.go_to_speed_scale").value),
+                    **motion,
+                )
+            except Refused as e:
+                raise grasp.Abort(f"view: {e} -- HOLDING HERE") from e
+            if result.error_code != 0:
+                why = result.error_string or f"driver error {result.error_code}"
+                raise grasp.Abort(f"view: {why} -- HOLDING HERE")
+            off = float(np.linalg.norm(self.arm.get_state()["ee_pos"][:3] - pos))
+            if off > 0.01:
+                raise grasp.Abort(f"view: the tool stopped {off * 1000:.0f} mm from the checked view -- HOLDING HERE")
+            return True
 
         if execute and not self.mock and route == "streamed" and self.cfg["check_streamed_route"]:
             home = self.arm.raw_joints()
@@ -549,6 +561,7 @@ class Capability(CapabilityEngine):
                 ctx.checkpoint,
                 log,
                 candidates=free,
+                progress=lambda message: ctx.progress("route", 3.0, message),
             )
             yaw, pos = selected.yaw, selected.position
 
