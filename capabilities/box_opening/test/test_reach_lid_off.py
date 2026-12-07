@@ -805,7 +805,10 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
     With the free air in position the stroke is an execution of its own, and the planning hosted there
     left the press's contact watch unpolled for as long as the planner took, the pads on their way down to
     the lid (review 2026-11-16). There the stroke hosts nothing: the way home is planned after the hold —
-    up off the button, then home from over the box."""
+    up off the button, then home from over the box. (2026-12-07: the look itself hosts the look's lookahead
+    since 5b8536a (owner 2026-12-04, all speed-ups: the sight and the way in judged plan-free while the arm flies
+    to the look pose, reach_press.look_ahead); no contact is watched there, and after it the hosting is as
+    before.)"""
     monkeypatch.setenv("BOX_OPENING_AIR_CONTROL", air)
     monkeypatch.setattr(rp.time, "sleep", lambda s: None)
     hosted = _hosting(ctx, monkeypatch)
@@ -814,6 +817,8 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
     # each execution with the legs of the runner.run that sent it
     flown = [names for names, gains in _executions(rec) for _goal in gains]
     assert len(flown) == len(hosted)
+    assert flown[0] == ["reach:look"] and hosted[0] is True  # the look's lookahead, plan-free
+    flown, hosted = flown[1:], hosted[1:]
     held = rec.events.index("hold")
     (home_planned,) = (at for name, at in rec.plans if name == "home")
     (way_out,) = (r for r in rows if r["leg"] == "reach_way_out")
@@ -822,7 +827,7 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
         assert [names for names, h in zip(flown, hosted, strict=True) if h] == [WAY_IN]
         assert home_planned <= held and way_out["planned"] is True
         return
-    assert flown[:3] == [["reach:look"], WAY_IN[:-1], WAY_IN[-1:]]
+    assert flown[:2] == [WAY_IN[:-1], WAY_IN[-1:]]
     assert not any(hosted)  # the stroke's execution least of all: its watch is polled from its first sample
     assert home_planned > held and way_out["planned"] is False
     assert rec.events[held:] == ["hold", "depth:rise", "depth:clear", "home"]
@@ -4460,6 +4465,9 @@ def test_a_press_only_run_chooses_no_lid_spot(ctx, monkeypatch, tmp_path, capsys
 
 
 def test_a_clear_spot_the_scene_camera_sees_is_where_the_lid_goes_after_the_lift(ctx, monkeypatch, tmp_path, capsys):
+    """(2026-12-07: the lid lands outside the box's no-land ring, the liberal spots' nearest since the owner's
+    2026-12-04 (5200dcd: from no_land_radius out, 0.125 m for the pink canister); it was lid_place_min_clear,
+    0.198.)"""
     code, rec, _chain, rows = _full_flow(
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), one_motion=False
     )
@@ -4468,7 +4476,7 @@ def test_a_clear_spot_the_scene_camera_sees_is_where_the_lid_goes_after_the_lift
     assert spot["tier"] == "clear" and spot["mapped"] is True and "wrist_points" not in spot  # no wrist look
     assert "where the cameras see room for it and the hand" in capsys.readouterr().out
     d = math.hypot(ctx.lid_drop.xyz[0] - BOX_XY[0], ctx.lid_drop.xyz[1] - BOX_XY[1])
-    assert d >= 0.19  # lid_place_min_clear from the box
+    assert d >= rlo.no_land_radius(ctx.model) - 1e-9  # outside the box's no-land ring
     assert not [r for r in rows if r["leg"] == "seen_obstacles"]  # the map is the mission's: no planner world gets it
 
 
@@ -5058,8 +5066,12 @@ def test_the_hands_turn_to_each_spot_is_counted_from_where_the_arm_holds_the_lid
     hand turning ~1 deg. Joint_7 turned on 1.4 rad, the hand faces 80 deg
     otherwise: the spot still comes down with the wrist camera toward the
     box (owner 2026-12-03; it was the quarter turn nearest where the hand
-    faced), the turn to it said from where the hand faces."""
-    from box_opening.geometry import ang_diff
+    faced), the turn to it said from where the hand faces. (2026-12-07: under
+    the strict spot rules it was written for. The owner's liberal spots of
+    2026-12-04 (5200dcd) offer first a spot beside the box, nearer, where the
+    hand turns its wrist camera toward the box: there the turn said is that
+    spot's own, from where the hand faces.)"""
+    from box_opening.geometry import ang_diff, yaw_about_world_z
     from box_opening.perception import clear_table
     from box_opening.runtime.kinematics import mat_to_quat_xyzw
     from box_opening.tasks import press_demo
@@ -5075,6 +5087,16 @@ def test_the_hands_turn_to_each_spot_is_counted_from_where_the_arm_holds_the_lid
 
     grip = clear_table.hand_yaw(rp.reach_quat(ctx.model, BUTTON_1202[:2], 0.0))
     assert abs(math.degrees(ang_diff(facing(AT_1202_SPOT_LOOK), grip))) < 1.0
+    liberal, said = next(rlo.spot_candidates(ctx, tmap, TABLE_1202, AT_1202_SPOT_LOOK, seeds=(home,)))[::2]
+    own = ang_diff(
+        clear_table.hand_yaw(yaw_about_world_z(ctx.model.press_quat(liberal.xyz), liberal.yaw)),
+        facing(AT_1202_SPOT_LOOK),
+    )
+    assert liberal.yaw == pytest.approx(rlo.toward_bowl(ctx, liberal).yaw)
+    assert "the hand turns %+.0f deg)" % math.degrees(own) in said
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
+    monkeypatch.setattr(rlo, "NO_LAND_CLEAR_M", rlo.NEAREST_CLEAR_M)
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
     drop, tier, says = next(rlo.spot_candidates(ctx, tmap, TABLE_1202, AT_1202_SPOT_LOOK, seeds=(home,)))
     turn = math.degrees(ang_diff(pressing, facing(AT_1202_SPOT_LOOK)))
     assert tier == "clear" and drop.yaw == pytest.approx(rlo.toward_bowl(ctx, drop).yaw) and abs(turn) < 2.0
@@ -5373,7 +5395,9 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     reaches straight down. All of it as well from the posture the look
     takes for the quickest walks where one is quicker (rp.quickest_look,
     run_reach_press's proof; at one of the five): every leg after the look
-    starts from it."""
+    starts from it. (2026-12-07: that posture timed with the eases of
+    2026-12-03, test_reach_press._eases_of_1203: under the owner's faster ones
+    of 2026-12-04 none saves LOOK_POSTURE_GAIN_S at that box.)"""
     from box_opening.runtime.runner import Runner
     from box_opening.tasks import press_demo
 
@@ -5383,6 +5407,7 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     ctx.worlds.table_top_z = LID - 0.10  # the scene camera's table (press_demo.adopt_scene_table)
     if shortest_walk:
         monkeypatch.setattr(rp, "LOOK_POSTURE_BUDGET_S", math.inf)  # every proof, however loaded the machine
+        trp._eases_of_1203(monkeypatch)  # (2026-12-07: the walks timed as they were, for (0.668, -0.33)'s elbow)
     plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True, shortest_walk=shortest_walk)
     assert why is None and plan.tilt_deg == 30
     assert plan.look_leg.goal_joints == pytest.approx(plan.look_joints, abs=1e-9)
@@ -6259,7 +6284,9 @@ def _meets(ctx, monkeypatch, above):
     """Each grip's watched way down (grip_down) meeting something `above` in turn — how far over its planned
     end (m), None: nothing — and cut there: the watch says so at its first poll and the fake client ends that
     goal "stopped", as the real one does once the reference reaches the cut. The set-down's watches as they
-    are. Returns the watches made, in order."""
+    are. Returns the watches made, in order. (2026-12-07: _full_flow polls a stop_when at the motion's first
+    sample too since 0ff866c, as the real client does; a real grip watch is armed GRIP_TOUCH_ARM_M below where
+    the descent starts and meets nothing there, so neither does this one: it meets at its first poll after.)"""
     from box_opening.tasks import press_contact
 
     made, left = [], list(above)
@@ -6274,6 +6301,8 @@ def _meets(ctx, monkeypatch, above):
         def __call__(self, progress):
             if self.final or self.meet is None:
                 return super().__call__(progress)
+            if progress <= 0.0:
+                return False  # (not yet armed: the descent's first sample)
             if self.contact is None:
                 self.contact, self.how, self.detected_t = (0.4, self.end_z + self.meet, 0.004), "fast", 0.45
                 self.stop_z, self.f_stop, self.stopped_frac = self.contact[1], progress, progress

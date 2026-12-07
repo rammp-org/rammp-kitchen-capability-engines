@@ -9,6 +9,7 @@ import pytest
 from conftest import fixture_path
 
 from box_opening.models.container import ContainerModel
+from box_opening.perception import clear_table as ct
 from box_opening.tasks import lid_room_view as lrv
 
 PINK = "capabilities/box_opening/config/containers/ankou_pink.yaml"
@@ -76,10 +77,13 @@ def test_on_an_open_table_it_draws_the_lid_where_press_demo_puts_it_and_the_hand
     assert max(m.scale.z for m in standing) == pytest.approx(0.121, abs=0.02)
 
 
-def test_the_1757_table_from_the_scene_camera_alone_has_no_room_and_it_says_why(pink):
+def test_the_1757_table_from_the_scene_camera_alone_has_no_room_and_it_says_why(pink, monkeypatch):
     """press_demo with the wrist's view found room at 17:57; the scene camera
     alone, which is all this view has, does not, and the status says what
-    was short."""
+    was short. (2026-12-07: under the strict rule it was written for, unseen
+    cells refusing a spot; the owner's liberal spots of 2026-12-04, 5200dcd,
+    no longer refuse the edge-on band this camera cannot vouch for.)"""
+    monkeypatch.setattr(ct, "UNSEEN_REFUSES", True)
     from builtin_interfaces.msg import Time
 
     f = np.load(fixture_path("table_room_flatbot_20261023_1757.npz"))

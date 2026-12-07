@@ -136,14 +136,17 @@ def test_the_tables_edge_and_a_sink_stay_below_the_table():
     assert tmap.off[(X > 0.58) & (X < 0.68) & (Y > -0.02) & (Y < 0.08)].all()
 
 
-def test_the_1757_spot_had_no_room_and_the_spot_it_finds_does(pink):
+def test_the_1757_spot_had_no_room_and_the_spot_it_finds_does(pink, monkeypatch):
     """Flatbot 2026-10-23 17:57, the scene camera's and the wrist's points
     (test/data/table_room_flatbot_20261023_1757.npz): the box at [0.394,
     -0.206] with a microwave standing 14 cm in front of it and a bin beside
     it. The lid went to [0.56, -0.37], on the microwave's front edge, and
     the wrist camera came down on the microwave. The map says that spot has
     no room, and finds one on the open table beyond the box, the hand turned
-    so the wrist camera faces the open table."""
+    so the wrist camera faces the open table. (2026-12-07: the scene camera alone is judged under the strict
+    rule it was written for, unseen cells refusing a spot: since the owner's liberal spots of 2026-12-04
+    (UNSEEN_REFUSES off, 5200dcd) the edge-on band it cannot vouch for is no longer a refusal, and every spot
+    the room search finds is still asked off_table, by the map's own bounds.)"""
     f = np.load(fixture_path("table_room_flatbot_20261023_1757.npz"))
     shift = np.r_[f["wrist_box"] - f["scene_box"], 0.0]
     scene = f["scene_mm"] / 1000.0 + shift
@@ -162,17 +165,28 @@ def test_the_1757_spot_had_no_room_and_the_spot_it_finds_does(pink):
     # the scene camera alone cannot see that side (the box is at its frame's
     # edge), and edge-on it cannot vouch for the narrow band before the
     # microwave: no spot, and it says why
+    monkeypatch.setattr(ct, "UNSEEN_REFUSES", True)
     alone = ct.table_map([(scene, float(f["table_z"]))], box)
     spots, why = _spots(pink, alone, box)
     assert not spots and "short of the room it needs" in why
 
 
-def test_the_hand_turns_so_the_wrist_camera_faces_the_room(pink):
+def test_the_hand_turns_so_the_wrist_camera_faces_the_room(pink, monkeypatch):
     """A band of table between the near edge of what the camera saw and a
     20 cm wall standing across it: at the press attitude the wrist camera
     (65 mm out along the hand's y, world +x there) reaches over toward the
     wall, and turned half round it reaches past the near edge; turned a
-    quarter it lies along the band, and the lid fits."""
+    quarter it lies along the band, and the lid fits. (2026-12-07: the room
+    under the strict rule it was written for, unseen cells refusing: since the
+    owner's liberal spots of 2026-12-04 (UNSEEN_REFUSES off, 5200dcd) the room
+    does not count the unseen cells past the near edge here; a floor the cameras
+    saw there is `off` and still refuses.)"""
+    with monkeypatch.context() as strict:
+        strict.setattr(ct, "UNSEEN_REFUSES", True)
+        _the_hand_turns_so_the_wrist_camera_faces_the_room(pink)
+
+
+def _the_hand_turns_so_the_wrist_camera_faces_the_room(pink):
     wall = (0.53, 0.60, -0.70, 0.20)
     t = _table(x0=0.30, holes=[BOX_AT, wall])
     pts = np.concatenate([t, _block(*BOX_AT, TABLE_Z + 0.121), _block(*wall, TABLE_Z + 0.20)])
@@ -617,9 +631,27 @@ def test_a_spot_in_front_of_the_tables_edge_is_not_on_the_table_whatever_room_it
     )
 
 
-def test_a_spot_that_reads_clear_is_on_the_table(pink):
+def test_a_spot_that_reads_clear_is_on_the_table(pink, monkeypatch):
     """Every spot clear_spots finds with room is one off_table passes: its room is counted from what was
-    not seen and what lies past the edge too."""
+    not seen and what lies past the edge too. (2026-12-07: under the strict rule, unseen cells refusing. Under
+    the owner's liberal spots of 2026-12-04 (UNSEEN_REFUSES off, 5200dcd) the room does not count what was not
+    seen, and a spot near where the cameras saw the table end can read clear: off_table, asked of every spot
+    (reach_lid_off.spot_candidates), refuses it by the map's own bounds, and for nothing else.)"""
+    with monkeypatch.context() as strict:
+        strict.setattr(ct, "UNSEEN_REFUSES", True)
+        _every_clear_spot_is_on_the_table(pink)
+    tmap, box = _edge_map()
+    lid_r, lid_h = 0.5 * pink.lid_dims[0], pink.lid_dims[2]
+    spots, why = _spots(pink, tmap, box, zone=(0.60, 0.80, -0.55, 0.30))
+    assert spots and why is None
+    for s in spots:
+        quat = yaw_about_world_z(pink.press_quat((s.xy[0], s.xy[1], TABLE_Z)), s.turn)
+        off = ct.off_table(tmap, s.xy, quat, lid_r, lid_h)
+        assert off is None or "past where it may on the table the cameras measured" in off, (s, off)
+        assert s.xy[0] - lid_r >= 0.64  # the whole lid behind the table's near edge
+
+
+def _every_clear_spot_is_on_the_table(pink):
     tmap, box = _edge_map()
     lid_r, lid_h = 0.5 * pink.lid_dims[0], pink.lid_dims[2]
     spots, why = _spots(pink, tmap, box, zone=(0.60, 0.80, -0.55, 0.30))

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from conftest import flatbot_urdf
+from test_reach_press import _eases_of_1203
 
 from box_opening.constants import HOME
 from box_opening.models.container import ContainerModel, ContainerPose, load_press_demo
@@ -180,7 +181,9 @@ def test_a_look_no_posture_of_which_is_clear_is_refused_before_the_planner_is_as
 def test_with_the_body_model_off_the_look_and_its_posture_search_are_as_before(ctx, monkeypatch, tmp_path):
     """No body model (the bench): no posture is judged clear or not, nothing is ranked by clearance, and the look,
     its posture search and their notes are what they were — no `clear` in the note, no `clear_look`. A body model
-    whose one box is far from the arm, ties left unbroken (LOOK_POSTURE_TIE_S 0), chooses the same posture."""
+    whose one box is far from the arm, ties left unbroken (LOOK_POSTURE_TIE_S 0), chooses the same posture.
+    (2026-12-07: timed with the eases of 2026-12-03, test_reach_press._eases_of_1203, for 16:23's quicker elbow.)"""
+    _eases_of_1203(monkeypatch)
     cfg = _scene(ctx)
     monkeypatch.setattr(rp, "LOOK_POSTURE_BUDGET_S", float("inf"))
     approach.set_body(False)
@@ -201,7 +204,9 @@ def test_with_the_body_model_off_the_look_and_its_posture_search_are_as_before(c
 
 def test_quickest_look_weighs_only_clear_postures(ctx, monkeypatch, tmp_path):
     """16:23's quickest other elbow (the posture search's choice with no body model) with a box round its elbow:
-    the search never weighs it, and whatever it chooses stands clear of the box."""
+    the search never weighs it, and whatever it chooses stands clear of the box. (2026-12-07: timed with the
+    eases of 2026-12-03, test_reach_press._eases_of_1203: under today's no posture there saves LOOK_POSTURE_GAIN_S.)"""
+    _eases_of_1203(monkeypatch)
     cfg = _scene(ctx)
     monkeypatch.setattr(rp, "LOOK_POSTURE_BUDGET_S", float("inf"))
     chain = _body(tmp_path, [("far", (2.0, 2.0, 2.0), (0.1, 0.1, 0.1))])

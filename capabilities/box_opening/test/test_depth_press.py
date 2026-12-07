@@ -2754,11 +2754,12 @@ def test_with_the_touch_off_the_press_pushes_what_bc3c880_did_past_10_n_and_side
     toward that reference. The button 20 mm over the cameras' top holds the pads 32 mm above the stroke's
     modelled bottom, 18 mm above the reference the cut left on its straight part, unbent: on this arm's
     springs, held where they met it, the pads push ~52 N down there and ~25 N sideways (~59 N and ~29 N since the
-    stroke's planned end was capped at 15 N, not 10: owner 2026-12-04)."""
+    stroke's planned end was capped at 15 N, not 10: owner 2026-12-04; ~60 N since the faster compliant eases of
+    that day (be46069: the stroke re-timed on them))."""
     result, pressed, note, flown, _seen = _gen3_press(ctx, monkeypatch, tmp_path, gen3, 0.02, by_force=False)
     assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and "push" not in note
     f = _the_force(gen3[0], pressed)
-    assert f[2] == pytest.approx(59.4, abs=0.5) and f[2] > dp.COMPLIANT_PRESS_MAX_N
+    assert f[2] == pytest.approx(60.0, abs=0.5) and f[2] > dp.COMPLIANT_PRESS_MAX_N
     assert np.hypot(f[0], f[1]) == pytest.approx(28.7, abs=0.5)
     assert result.press_n == pytest.approx(f[2], abs=0.05)
     assert note["contact"]["past_mm"] > 0.0 and note["contact"]["cut"]

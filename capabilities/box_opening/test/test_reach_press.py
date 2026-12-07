@@ -2569,6 +2569,17 @@ def _guarded(plan):
     return reach_press.walk_legs(plan) + [pts for _name, pts, _speed in plan.stroke.legs]
 
 
+def _eases_of_1203(monkeypatch):
+    """The compliant cruise and eases the posture search timed its walks by until 2026-12-04 (COMPLIANT_FREE_LINE_SPEED
+    0.55, COMPLIANT_ACCEL 3.0, COMPLIANT_DECEL 1.5), where a test needs 10-28 16:23's quicker elbow to be chosen. The
+    owner's speed-ups of 2026-12-04 (be46069: 0.8, 3.5, 1.75) take ~0.5 s off today's walk there, and no other
+    posture saves LOOK_POSTURE_GAIN_S over it any more (offline 2026-12-07: chosen 0 at 16:23; 15:45 and 12:04 still
+    take another elbow, 0.86 and 0.74 s quicker): the search's rules are unchanged, its numbers are the walks'."""
+    monkeypatch.setattr(reach_press, "COMPLIANT_FREE_LINE_SPEED", 0.55)
+    monkeypatch.setattr(reach_press, "COMPLIANT_ACCEL", 3.0)
+    monkeypatch.setattr(reach_press, "COMPLIANT_DECEL", 1.5)
+
+
 def _every_proof(monkeypatch):
     """quickest_look's choice whatever the machine's load: every one of its
     LOOK_POSTURE_PROOFS proven (the budget itself:
@@ -2604,11 +2615,14 @@ def test_on_flatbot_the_look_goes_to_the_elbow_whose_walks_are_quickest(ctx, mon
     off, its joint arc down by over 0.5 rad.
     The look is planned once, a joint goal to that posture; the way down
     is proven from it as it was from today's, it passed the guard, and the
-    way in from where the look ends is one the runner flies."""
-    from box_opening.constants import COMPLIANT_FREE_LINE_SPEED
+    way in from where the look ends is one the runner flies. (2026-12-07: 16:23 timed with the eases of
+    2026-12-03, _eases_of_1203; the other two as the run flies today.)"""
     from box_opening.runtime.runner import Runner
     from box_opening.tasks import depth_press as dp
 
+    if scene is SCENE_162353:
+        _eases_of_1203(monkeypatch)
+    COMPLIANT_FREE_LINE_SPEED = reach_press.COMPLIANT_FREE_LINE_SPEED
     chain, cfg, home = _on_flatbot(ctx, monkeypatch)
     _every_proof(monkeypatch)
     button = _seen(ctx, scene)
@@ -2686,9 +2700,11 @@ def test_on_flatbot_an_elbow_whose_centre_line_comes_near_the_table_or_the_box_i
     it, as it never was). 16:23's quickest elbow with the table measured 5
     mm too high for it, or a box standing 10 mm too tall under its elbow
     where that stands lowest: refused, and the look goes to a posture that
-    passes, or to today's."""
+    passes, or to today's. (2026-12-07: timed with the eases of 2026-12-03, _eases_of_1203, for 16:23's
+    quicker elbow to be chosen.)"""
     from box_opening.models.container import ContainerPose
 
+    _eases_of_1203(monkeypatch)
     chain, cfg, home = _on_flatbot(ctx, monkeypatch)
     _every_proof(monkeypatch)
     button = _seen(ctx, SCENE_162353)
@@ -2781,7 +2797,9 @@ def test_the_posture_search_never_starts_a_proof_the_ik_time_left_would_not_hold
     HOME: no proof of another posture starts that the time left would not
     hold at the slowest so far. Each proof taking 0.25 s by the clock, the
     first two of LOOK_POSTURE_PROOFS fit in 0.6 s, the third is not
-    proven, and the search ends at 0.5 s with the quicker of the two."""
+    proven, and the search ends at 0.5 s with the quicker of the two. (2026-12-07: timed with the eases of
+    2026-12-03, _eases_of_1203, for 16:23's quicker elbow to be chosen.)"""
+    _eases_of_1203(monkeypatch)
     chain, cfg, home = _on_flatbot(ctx, monkeypatch)
     button = _seen(ctx, SCENE_162353)
     clock = [100.0]

@@ -915,7 +915,10 @@ def test_after_a_yes_a_fresh_find_that_sees_no_container_is_guided_again_not_end
     """Every find of a guided run is the same find: the one after a line-up's yes (--line-up), and the one
     after a guidance's yes, where the box the watch held is not found by the run's own look. Each ended NO
     BOX. Each is guided again, and nothing moves toward a box but on another yes; a stop then ends the run
-    as a line-up's stop does."""
+    as a line-up's stop does. (2026-12-07: a line-up the scene camera watches now plans while its person holds
+    still (PlannedLineUp, 6a7daf6, owner 2026-12-04: Ready = ready to fly). Its find before the go that sees no
+    container ends nothing either: the engine is told there is no plan and its own watch guides; a go that comes
+    with no plan in hand is the old line-up's yes, and the find after it is guided again as before.)"""
     from box_opening.runtime.abort import EXIT_NOT_LINED_UP
     from box_opening.tasks import press_demo
     from box_opening.tasks.reach_press import NO_WAY_IN
@@ -933,14 +936,58 @@ def test_after_a_yes_a_fresh_find_that_sees_no_container_is_guided_again_not_end
     assert [(c["n"], c["what"], c["place"] is None) for c in calls] == [(1, None, False), (2, "unseen", True)]
     assert [r.get("what") for r in rows if r["leg"] == "reach_refused"] == ["unseen"]  # (NO_WAY_IN's is its own)
     assert "NO BOX" not in capsys.readouterr().out
-    # after a line-up before the run: the same
+    # after a line-up before the run whose go came with no plan in hand: the same
     calls.clear(), REACH_OUTS.clear()
-    _lining_up(monkeypatch, (True, True, True))
     calls = _guided_by(monkeypatch, EXIT_NOT_LINED_UP)
+    printed = _printed(monkeypatch)
+    monkeypatch.setattr(press_demo, "LineUpEar", lambda *a, **k: _Ear(printed, go=True))
+    monkeypatch.setattr(press_demo, "LINE_UP_LOOK_S", 0.01)
     argv = ["--execute", "--line-up", "--guide"]
-    code, _c, _rows = run_main(monkeypatch, tmp_path / "lined up", argv, _refused, found=False)
+    code, _c, rows = run_main(monkeypatch, tmp_path / "lined up", argv, _refused, found=False)
     assert code == EXIT_NOT_LINED_UP and not REACH_OUTS and homes == []
     assert [(c["n"], c["what"]) for c in calls] == [(1, "unseen")]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert go["planned"] is False
+    # ... and before the go, asked for a plan where the find has no box: no plan said, nothing ended, guided by the
+    # engine's own watch; its stop then ends the line-up, nothing pressed
+    calls.clear(), printed.clear()
+    monkeypatch.setattr(press_demo, "LineUpEar", lambda *a, **k: _Ear(printed, go=False))
+    code, _c, _rows = run_main(monkeypatch, tmp_path / "planning", argv, _refused, found=False)
+    assert code == EXIT_NOT_LINED_UP and not REACH_OUTS and homes == [] and calls == []
+    said = [json.loads(t[3:]) for t in printed if t.startswith("@@ ")]
+    assert [m["planned"]["ok"] for m in said if "planned" in m] == [None]
+    assert "NO BOX" not in capsys.readouterr().out
+
+
+def _printed(monkeypatch):
+    """Every write to the run's stdout, kept (what it says to the engine among them)."""
+    printed, real_write = [], sys.stdout.write
+    monkeypatch.setattr(sys.stdout, "write", lambda text: (printed.append(text), real_write(text))[1])
+    return printed
+
+
+class _Ear:
+    """The engine's side of a line-up whose run plans while its person holds still: `go` at once, with no plan
+    asked for; else a plan asked for once, and a stop once the run has answered it."""
+
+    def __init__(self, printed, go):
+        self.printed, self.go, self._asked = printed, go, False
+
+    @property
+    def stop(self):
+        return not self.go and any(t.startswith("@@ ") and '"planned"' in t for t in self.printed)
+
+    def heard(self):
+        return self.go or self.stop
+
+    def again(self):
+        pass
+
+    def take_plan(self):
+        if self.go or self._asked:
+            return None
+        self._asked = True
+        return {"box": [BOX_XY[0], BOX_XY[1], 0.0], "table_z": 0.0}
 
 
 def test_a_run_by_hand_whose_cameras_see_no_container_ends_no_box_as_it_always_has(monkeypatch, tmp_path, capsys):
