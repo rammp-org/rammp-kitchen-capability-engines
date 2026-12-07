@@ -64,7 +64,7 @@ hand was left holding.
 
 import json
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -385,6 +385,17 @@ def _shared_curobo_boxes(scene_boxes, door_boxes):
     ] + list(door_boxes)
 
 
+@contextmanager
+def _place_obstacles(obstacles):
+    """Report a planner transport refusal at setup as a refusal before motion."""
+    with ExitStack() as stack:
+        try:
+            loaded = stack.enter_context(obstacles)
+        except ArmRefused as error:
+            raise place_motion.Refused(f"could not set microwave planner obstacles: {error}") from error
+        yield loaded
+
+
 def _site_words(text, site):
     """take_out's messages name the oven; on the fridge they name the fridge; for the UI's one grab (site "any",
     wherever the tupperware is) they name no place."""
@@ -655,7 +666,7 @@ class Capability(CapabilityEngine):
         q0 = np.asarray(self.arm.raw_joints(), dtype=float)
         oven, loc, boxes, curobo_boxes, world_info, stamp = self._oven_obstacles(ctx, log)
         outgoing = [{**box, "name": f"microwave_place_{box['name']}"} for box in curobo_boxes]
-        with door_common.planner_obstacles(self.arm, outgoing, "microwave place") as (ok, message):
+        with _place_obstacles(door_common.planner_obstacles(self.arm, outgoing, "microwave place")) as (ok, message):
             if not ok:
                 raise place_motion.Refused(f"cuRobo refused microwave obstacles: {message}")
             checker = place_motion.Checker(model, boxes)
@@ -674,8 +685,10 @@ class Capability(CapabilityEngine):
                     checker.bodies.extend(bodies)
                     # 4-5. the first heading that passes every stage
                     ctx.progress("plan", 0.0)
-                    with door_common.door_in_curobo(
-                        self.arm, _shared_curobo_boxes(boxes, door_boxes), "microwave place transit"
+                    with _place_obstacles(
+                        door_common.door_in_curobo(
+                            self.arm, _shared_curobo_boxes(boxes, door_boxes), "microwave place transit"
+                        )
                     ) as door_loaded:
                         if not door_loaded:
                             raise place_motion.Refused("cuRobo refused microwave door obstacles")
