@@ -10355,8 +10355,15 @@ def test_on_run_1s_map_the_carry_to_every_further_spot_is_the_walk_where_the_joi
     the cameras' top, 23 mm under the lid's top as the fingers took it: since 2026-11-30 they go by that
     (box_top_z), and the canister alone no longer refuses it. And the
     further spots are fewer than they were: three of the six the first version offered had the leaning
-    hand come down within a finger of what stands 55-65 mm tall beside them."""
+    hand come down within a finger of what stands 55-65 mm tall beside them. Replayed under the strict spot
+    rules it was written for (the liberal ones of 2026-12-04 offer this map 19 more, nearer, spots: another test's)."""
     from conftest import leg as make_leg
+
+    from box_opening.perception import clear_table
+
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
+    monkeypatch.setattr(rlo, "NO_LAND_CLEAR_M", rlo.NEAREST_CLEAR_M)
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
 
     from box_opening.runtime import approach
     from box_opening.runtime.kinematics import ArmChain
