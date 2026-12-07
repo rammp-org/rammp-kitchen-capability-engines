@@ -38,12 +38,14 @@ from capability_engine import (
     run,
 )
 from capability_engine.driver_state import Refused
+from capability_ui import RunUI, cancel_own_run, sentence
 
 from . import geometry as geo
 from .streaming import PeerSession, facing, follow_params
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .take_out import TakeOutSession
+from .ui_panels import DONE, START, Narrated
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
@@ -457,6 +459,22 @@ class Capability(CapabilityEngine):
         if action_id == "take_out" and not label:
             raise EngineError("bad_params", "take_out needs a 'label'", recoverable=True)
 
+        # The touchscreen: one panel with Stop from the first moment, following ctx.progress()
+        # (ui_panels.py), then how it ended. Stop is the engine's own cancel.
+        title = next(a.label for a in self.actions if a.action_id == action_id)
+        ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        ctx = Narrated(ctx, ui, dry_run=not execute)
+        args = (action_id, params, ctx, execute, speed, label, max_teleop_s, note)
+        try:
+            out = ui.motion(START, lambda: self._fpm_action(*args))
+        except EngineError as error:
+            if not ui.user_stopped:
+                ui.error(sentence(str(error)))
+            raise
+        ui.done(DONE)
+        return out
+
+    def _fpm_action(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
         ctx.checkpoint()
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         teleop = bool(params.get("teleop", True)) and action_id == "peer"

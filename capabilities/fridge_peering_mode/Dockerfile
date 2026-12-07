@@ -34,6 +34,7 @@ ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /t
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 COPY capability_engine/ src/capability_engine/
+COPY shared/capability_ui/ src/capability_ui/
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
