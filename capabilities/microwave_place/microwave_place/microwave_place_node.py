@@ -154,7 +154,7 @@ PARAMS = {
     "dock_check": True,
     "dock_line_up_s": 120.0,
     "dock_depth_m": [0.80, 0.90],
-    "dock_lateral_m": [0.20, 0.30],
+    "dock_lateral_m": [0.30, 0.40],
     "dock_yaw_deg": [-5.0, 5.0],
     # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
     "depth_topic": "/scene_camera/depth/image_rect_raw",
