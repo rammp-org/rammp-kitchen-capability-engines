@@ -139,12 +139,12 @@ def test_hybrid_dry_run_plans_the_pre_grasp_only():
     assert np.allclose(arm.planned, gp - grasp.HYBRID_STANDOFF_M * a)
 
 
-@pytest.mark.parametrize("scale", [0.5, 1.0, 1.6, 5 / 3])
+@pytest.mark.parametrize("scale", [0.5, 1.0, 1.6, 1.66])
 def test_a_stream_speed_scale_that_keeps_every_streamed_move_within_5_cm_s_is_taken(scale):
     grasp.check_stream_speed_scale(scale)
 
 
-@pytest.mark.parametrize("scale, why", [(0.0, r"\(0, 2.5\]"), (3.0, r"\(0, 2.5\]"), (1.7, "hybrid raise .* 5.1 cm/s")])
-def test_a_stream_speed_scale_that_overspeeds_a_streamed_move_is_refused(scale, why):
-    with pytest.raises(ValueError, match=why):
+@pytest.mark.parametrize("scale", [0.0, -1.0, 1.67, 1.7, 2.5, 3.0])
+def test_a_stream_speed_scale_that_overspeeds_a_streamed_move_is_refused(scale):
+    with pytest.raises(ValueError, match=r"must be in \(0, 1\.66\]: at 1\.66 the hybrid raise streams at 4\.98 cm/s"):
         grasp.check_stream_speed_scale(scale)

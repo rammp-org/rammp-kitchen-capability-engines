@@ -24,6 +24,7 @@ outline on the brim's plane instead: the outer edge facing the approach holds to
 radius must be the brim's (RING_RADIUS_M), which rejects partial and wrong masks.
 """
 
+import math
 import time
 from collections import Counter
 
@@ -131,10 +132,8 @@ STREAM_MAX_MPS = 0.05
 
 
 def check_stream_speed_scale(scale):
-    """ValueError unless stream_speed_scale `scale` is in (0, 2.5] and keeps every streamed move's average speed at
-    most STREAM_MAX_MPS (the hybrid raise, the fastest, at most 1.67x)."""
-    if not 0 < scale <= 2.5:  # 3x tripped the tracking stop on gen_1_5
-        raise ValueError(f"stream_speed_scale {scale}: must be in (0, 2.5]")
+    """ValueError unless stream_speed_scale `scale` is in (0, the largest scale, to 0.01 rounded down, that keeps every
+    streamed move's average speed at most STREAM_MAX_MPS]: 1.66, with the hybrid raise the fastest."""
     name, fastest = max(
         [
             ("the streamed approach", STREAM_APPROACH_SPEED_MPS),
@@ -143,11 +142,12 @@ def check_stream_speed_scale(scale):
         ],
         key=lambda item: item[1],
     )
-    if scale * fastest > STREAM_MAX_MPS + 1e-12:
+    top = math.floor(STREAM_MAX_MPS / fastest * 100 + 1e-9) / 100
+    if not 0 < scale <= top:
         raise ValueError(
-            f"stream_speed_scale {scale}: {name} would stream at {scale * fastest * 100:.1f} cm/s on average, over "
-            f"{STREAM_MAX_MPS * 100:.0f} cm/s (the approach at 3x, 6 cm/s, tripped the tracking stop on gen_1_5): at "
-            f"most {STREAM_MAX_MPS / fastest:.2f}"
+            f"stream_speed_scale {scale}: must be in (0, {top:.2f}]: at {top:.2f} {name} streams at "
+            f"{top * fastest * 100:.2f} cm/s on average, and over {STREAM_MAX_MPS * 100:.0f} cm/s (the approach at 3x, "
+            "6 cm/s, tripped the tracking stop on gen_1_5) is refused"
         )
 
 
