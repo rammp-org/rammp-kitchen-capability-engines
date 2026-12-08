@@ -102,19 +102,21 @@ class PlanLibrary:
         self._key = np.array([[*e["h"], YAW_M_PER_DEG * float(e["yaw"])] for e in self.entries], float).reshape(-1, 4)
 
     @classmethod
-    def load(cls, path, expected=None, log=print):
-        """The library at `path`, or None (missing, unreadable, or built with other `expected` settings)."""
+    def load(cls, path, expected=None, log=print, warn=None):
+        """The library at `path`, or None (missing, unreadable, or built with other `expected` settings: said with
+        `warn`, default `log`)."""
+        warn = warn or log
         try:
             data = read(path)
         except (OSError, ValueError) as error:
-            log(f"hook plan library {path}: not used ({error})")
+            warn(f"hook plan library {path}: not used ({error})")
             return None
         meta = data.get("meta") or {}
         if expected is not None:
             built = meta.get("settings") or {}
             diff = sorted(k for k in expected if built.get(k) != expected[k])
             if diff:
-                log(f"hook plan library {path}: not used, built with other {', '.join(diff)}")
+                warn(f"hook plan library {path}: not used, built with other {', '.join(diff)}")
                 return None
         lib = cls(data.get("entries") or [], meta)
         log(f"hook plan library {path}: {len(lib.entries)} planned handles, {lib.ok_count()} hooked")

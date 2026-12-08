@@ -541,3 +541,93 @@ def test_the_overlay_projects_the_ghost_handle_into_the_image():
     out = guidance_overlay.draw(image, K, base_T_cam, [1.0, 0.0, 0.0], [1.0, 0.05, 0.0])
     assert out[240, 320].tolist() == list(guidance_overlay.TARGET_BGR)
     assert not image.any()  # the camera's own frame is left alone
+
+
+def test_a_ready_with_no_verdict_falls_back_to_the_target_tolerance():
+    """ready None (the library planned too few handles near this one): parked by
+    POSITION_TOLERANCE and YAW_TOLERANCE, as without a ready region."""
+    ctx = Ctx()
+    base = VirtualBase((0.0, 0.0, 0.0), ctx)
+    normal = np.r_[-docking.rotation(docking.TARGET_YAW)[:, 0], 0.0]
+    asked = []
+
+    def look():
+        return dict(h_raw=np.r_[docking.TARGET_HANDLE - base.pose[:2], 0.393], n=normal.copy()), []
+
+    def ready(handle, n):
+        asked.append(handle)
+        return None
+
+    (_, _), steps = docking.guide(
+        base,
+        base,
+        ctx,
+        look,
+        lambda *_: None,
+        axle_to_mount=np.asarray(docking.AXLE_TO_MOUNT[:2]),
+        odom_to_axle=np.asarray(docking.ODOM_TO_AXLE),
+        show=lambda *_: pytest.fail("no step: the handle is on the target"),
+        ready=ready,
+        clock=base.monotonic,
+        sleep=base.sleep,
+    )
+    assert steps == 0 and asked
+
+
+def test_the_overlay_lets_a_cancel_through():
+    """camera.grab's checkpoint raises Cancelled: the step ends now, not logged as an overlay
+    failure."""
+    from fridge_hook import guidance_overlay
+
+    warned = []
+
+    def cancelled(*_):
+        raise Cancelled()
+
+    throttle = guidance_overlay.Throttle(cancelled, 0.25, lambda: 0.0, warned.append)
+    with pytest.raises(Cancelled):
+        throttle(None, None)
+    assert not warned
+    failing = guidance_overlay.Throttle(lambda *_: 1 / 0, 0.25, lambda: 0.0, warned.append)
+    failing(None, None)  # any other failure: logged once, the guidance goes on
+    assert len(warned) == 1
+
+
+def test_guided_wrist_looks_are_marked_on_the_detection(monkeypatch):
+    """The wrist's looks carry a mark on the detection (not an id(), which a freed dict can
+    hand to a later scene look), and the library's parked test gives no verdict where it
+    planned too few handles near."""
+    from fridge_hook import node, open_door
+
+    def wrist_detect(arm, for_docking=False):
+        return dict(h_raw=np.zeros(3), n=np.r_[-1.0, 0.0, 0.0]), None
+
+    monkeypatch.setattr(open_door, "detect", wrist_detect)
+    counts = {}
+    library = Obj(feasible=lambda handle, yaw, radius: counts["now"])
+    monkeypatch.setattr(open_door, "PLAN_LIBRARY", library)
+    cfg = dict(
+        guided_wrist_looks=True,
+        guided_carry_estimates=False,
+        guided_overlay=False,
+        guided_ready_radius_m=0.04,
+        guided_ready_min_planned=4,
+    )
+    engine = Obj(cfg=cfg, arm=None, get_logger=lambda: MagicMock())
+    camera = Obj(require_frames_after_now=lambda: None)
+
+    def scene_look():
+        return dict(h_raw=np.zeros(3), n=np.r_[-1.0, 0.0, 0.0]), None
+
+    options = node.Capability._guidance_options(
+        engine, camera, object(), scene_look, np.zeros(2), None
+    )
+    assert options["wrist"](options["look"]())
+    assert not options["wrist"](scene_look())
+    handle, normal = np.zeros(3), np.r_[-1.0, 0.0, 0.0]
+    counts["now"] = (0, 0)  # e.g. a handle at another height than the sweep's
+    assert options["ready"](handle, normal) is None
+    counts["now"] = (4, 4)
+    assert options["ready"](handle, normal) is True
+    counts["now"] = (3, 4)
+    assert options["ready"](handle, normal) is False

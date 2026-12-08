@@ -8,6 +8,7 @@ the two converge even where the real handle is hard to see.
 """
 
 import numpy as np
+from capability_engine import Cancelled
 
 TARGET_BGR = (80, 220, 80)  # the ghost: where the handle should be
 ESTIMATE_BGR = (0, 200, 255)  # where the guidance thinks it is now
@@ -73,6 +74,8 @@ class Throttle:
         self.last = now
         try:
             self.fn(*args)
+        except Cancelled:  # camera.grab's checkpoint: the cancel goes through now, not a step later
+            raise
         except Exception as error:  # noqa: BLE001 -- a lost frame or a UI hiccup: the guidance goes on
             if not self.warned:
                 self.warned = True

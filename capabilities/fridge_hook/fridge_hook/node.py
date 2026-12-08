@@ -51,6 +51,9 @@ from .planning import Planner
 from .tee_logger import TeeLogger
 from .world import PlannerWorld, chair_stand_in
 
+# Guided docking marks the wrist camera's looks with this key on the detection (the open plans from such a look as is).
+WRIST_LOOK = "guided_wrist_look"
+
 # The arm driver's contact stop (door_common.contact): while an executed action is in contact with the door it raises
 # the driver's default thresholds, [16, 16, 12, 12, 4, 4, 4] N.m, to PARAMS' <action>_contact_thresholds, and puts the
 # default back when the contact ends, whatever happens. The open: from the hand at the handle, before the gripper
@@ -1165,7 +1168,6 @@ class Capability(CapabilityEngine):
         """guide()'s look, geometry, parked test and overlay for guided docking (the guided_* parameters), and
         `wrist(detected)`: whether a detection guide() returned is the wrist camera's."""
         wrist_looks = bool(self.cfg["guided_wrist_looks"]) and camera is not scene
-        wrist_ids = set()
 
         def look():
             if not wrist_looks:
@@ -1176,7 +1178,7 @@ class Capability(CapabilityEngine):
             except dc.Refused as error:
                 self.get_logger().info(f"Guided docking: the wrist sees no handle ({error}). Trying the scene view.")
                 return scene_look_fn()
-            wrist_ids.add(id(detected[0]))
+            detected[0][WRIST_LOOK] = True  # a mark on the detection itself: id() of a freed dict can come back
             return detected
 
         geometry = None
@@ -1191,8 +1193,12 @@ class Capability(CapabilityEngine):
             radius, least = float(self.cfg["guided_ready_radius_m"]), int(self.cfg["guided_ready_min_planned"])
 
             def ready(handle, normal):
+                """Parked where every planned handle near hooked; None (the docking tolerance decides) where the
+                library planned too few near this handle, e.g. a handle at another height than the sweep's."""
                 hooked, planned = lib.feasible(handle, plan_library.door_yaw_deg(normal), radius=radius)
-                return planned >= least and hooked == planned
+                if planned < least:
+                    return None
+                return hooked == planned
 
         on_wait = None
         if self.cfg["guided_overlay"]:
@@ -1212,7 +1218,7 @@ class Capability(CapabilityEngine):
             geometry=geometry,
             ready=ready,
             on_wait=on_wait,
-            wrist=lambda detected: id(detected[0]) in wrist_ids,
+            wrist=lambda detected: bool(detected[0].get(WRIST_LOOK)),
         )
 
     def _close_base(self, params, ctx):
@@ -1684,7 +1690,8 @@ class Capability(CapabilityEngine):
         except OSError as e:
             self.get_logger().warning(f"hook plan library: not used, the planner config is unreadable ({e})")
             return None
-        return plan_library.PlanLibrary.load(path, expected, log=self.get_logger().info)
+        logger = self.get_logger()
+        return plan_library.PlanLibrary.load(path, expected, log=logger.info, warn=logger.warning)
 
     def _close_library(self):
         """close_library, if it was built with this configuration; None otherwise (the close plans unordered)."""

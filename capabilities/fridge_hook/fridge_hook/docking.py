@@ -539,9 +539,9 @@ def guide(
     normal -> detect()'s geometry dict), from the last look carried along by the chair's odometry, a look only when
     that says the chair is parked: the look that ends the guidance is then the only one where it is parked, and the
     open plans from it. `estimate`: () -> (geom, q) or None, the handle before any look (the orchestrator's detection
-    of the fridge). `ready`: (handle, normal) -> bool, the parked test (default: within POSITION_TOLERANCE and
-    YAW_TOLERANCE of the target). `on_wait`: (handle, normal) -> None, called while the driver drives (the camera
-    overlay). Returns ((geom, q) of the last look, number of steps)."""
+    of the fridge). `ready`: (handle, normal) -> bool, the parked test, or None for no verdict (then, as without
+    `ready`: within POSITION_TOLERANCE and YAW_TOLERANCE of the target). `on_wait`: (handle, normal) -> None, called
+    while the driver drives (the camera overlay). Returns ((geom, q) of the last look, number of steps)."""
     deadline = clock() + GUIDED_MAX_TIME
     current = estimate() if estimate is not None and geometry is not None else None  # (geom, q), from no look
     for count in range(GUIDED_MAX_STEPS + 1):
@@ -552,10 +552,11 @@ def guide(
         if not np.isfinite([*handle, *normal]).all() or np.linalg.norm(normal[:2]) < 0.9:
             raise Refused("Guidance requires a measured fixture heading and finite handle position")
         delta, yaw = correction(handle, normal, axle_to_mount, target_handle, target_yaw)
+        verdict = None if coarse or ready is None else ready(handle, normal)
         if coarse:
             parked = np.linalg.norm(delta) <= 0.08 and abs(yaw) <= math.radians(6)
-        elif ready is not None:
-            parked = bool(ready(handle, normal))
+        elif verdict is not None:
+            parked = bool(verdict)
         else:
             parked = np.linalg.norm(handle[:2] - target_handle) <= POSITION_TOLERANCE and abs(yaw) <= YAW_TOLERANCE
         if clock() >= deadline or (count == GUIDED_MAX_STEPS and not parked):
