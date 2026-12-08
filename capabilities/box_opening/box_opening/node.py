@@ -127,7 +127,10 @@ PARAMS = {
     # "a little floppy" on its way to the button); "impedance", every leg in the driver's joint impedance,
     # one motion to under the button, as flown on 2026-11-12. In position it follows its path closely and
     # does not give way to what it meets in the air. Not flown
-    "air_control": "position",
+    # "impedance" again as the engine's own default (review of #139, 2026-12-08: position has not flown; a
+    # deployment sets it for attended runs, rammp-deployments #283's gen_1_5_full, and it becomes the default
+    # once it has flown)
+    "air_control": "impedance",
     # the look's aim taken while the arm flies to the look pose (constants.AIM_MOVING_ENV, tasks/reach_press: THE AIM
     # WITHOUT A STOP FOR IT; owner 2026-12-07): "shadow" (the default), taken and recorded beside the aim from the
     # look pose, which decides as before (the run record's aim_moving rows say how far apart the two are); "on", the
@@ -1463,6 +1466,11 @@ class Tracker:
         None before that, after it was said, of an action that is not open_box, and where the run's lines say the lid
         slipped out of the fingers on the way (`slipped`): what was let go then was no lid on the table."""
         if self.said_open or self.action_id != "open_box" or slipped or not (let_go or self.lid_down()):
+            return None
+        if self.pct >= 1.0:
+            # the home's own row is in already (rows read together, a short way home): "going home" has been said,
+            # and the early words would come after it
+            self.said_open = True
             return None
         self.said_open = True
         self.pct = max(self.pct, OPEN_SAID_PCT)

@@ -817,7 +817,9 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
     # each execution with the legs of the runner.run that sent it
     flown = [names for names, gains in _executions(rec) for _goal in gains]
     assert len(flown) == len(hosted)
-    assert flown[0] == ["reach:look"] and hosted[0] is True  # the look's lookahead, plan-free
+    # the look hosts its lookahead only where LOOK_AHEAD is on (off since the safety review of 2026-12-07: its
+    # solves never asked for a cancel)
+    assert flown[0] == ["reach:look"] and hosted[0] is rp.LOOK_AHEAD
     flown, hosted = flown[1:], hosted[1:]
     held = rec.events.index("hold")
     (home_planned,) = (at for name, at in rec.plans if name == "home")

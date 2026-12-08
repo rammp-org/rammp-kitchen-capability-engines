@@ -2743,10 +2743,11 @@ AIM_MOVING_BACKSTOP = (
 
 
 def aim_moving_mode(env=None):
-    """The node's `aim_moving` for this run (constants.AIM_MOVING_ENV): "on" or "off" where it says so; anything else,
-    unset too, "shadow". Read at each call: a run's environment is its own."""
+    """The node's `aim_moving` for this run (constants.AIM_MOVING_ENV): "on" or "shadow" where it says so; anything
+    else, unset too, "off", as the node's own default (review of #139, 2026-12-08: a mistyped value ran as shadow).
+    Read at each call: a run's environment is its own."""
     value = str((os.environ if env is None else env).get(AIM_MOVING_ENV, "")).strip().lower()
-    return value if value in ("on", "off") else "shadow"
+    return value if value in ("on", "shadow") else "off"
 
 
 @dataclass
@@ -4796,7 +4797,12 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
         )
     if args.execute and soft and not air_position():  # (a look in position: the springs come in at the stroke)
         prime = getattr(ctx.client, "prime_compliant", None)
-        if prime is not None and prime(q0):
+        if prime is not None and getattr(runner, "before_motion", None) is not None:
+            # a go is awaited (press_demo.PlannedLineUp: this plan is made before the person's Open): the driver
+            # changes its mode only once they have said it, not while the chair is still driven and the arm at
+            # rest beside them (review of #139, 2026-12-08). The go primes it (PlannedLineUp.go)
+            runner.prime_at_go = lambda: prime(q0)
+        elif prime is not None and prime(q0):
             log.info("[press_demo] the driver enters its joint impedance now, while the reach is planned")
     # the cabinet below the counter's edges the scene camera saw (the wrist survey's frames, where the survey
     # found the box: its fix's table_points), held out of the proof, the look's goal and every line from here on

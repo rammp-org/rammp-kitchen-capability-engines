@@ -1,7 +1,7 @@
 """The look's aim taken while the arm flies (owner 2026-12-07: "create ... 24"; perception/button_aim THE AIM WHILE
 THE ARM FLIES, tasks/reach_press THE AIM WITHOUT A STOP FOR IT): synthetic frames along a moving look, each placed by
 the arm's joints at its own stamp; the aim taken only where it proves itself, else the standing aim as before; the
-node's aim_moving "shadow" (the default), "on" and "off"."""
+node's aim_moving "off" (the default), "shadow" and "on"."""
 
 import math
 from collections import Counter
@@ -300,13 +300,14 @@ def test_the_frames_stop_at_the_looks_end_and_its_tail_and_on_an_abort(pink, mon
 # --- the switch: shadow (the default), on, off ----------------------------------------------------------------------
 
 
-def test_aim_moving_is_shadow_unless_it_says_on_or_off():
+def test_aim_moving_is_off_unless_it_says_on_or_shadow():
+    """(review of #139, 2026-12-08: unset or mistyped is the node's own default, "off", not shadow)"""
     from box_opening.constants import AIM_MOVING_ENV
 
-    assert reach_press.aim_moving_mode({}) == "shadow"
+    assert reach_press.aim_moving_mode({}) == "off"
     assert reach_press.aim_moving_mode({AIM_MOVING_ENV: " ON "}) == "on"
-    assert reach_press.aim_moving_mode({AIM_MOVING_ENV: "off"}) == "off"
-    assert reach_press.aim_moving_mode({AIM_MOVING_ENV: "yes"}) == "shadow"
+    assert reach_press.aim_moving_mode({AIM_MOVING_ENV: "shadow"}) == "shadow"
+    assert reach_press.aim_moving_mode({AIM_MOVING_ENV: "yes"}) == "off"
 
 
 class Notes:

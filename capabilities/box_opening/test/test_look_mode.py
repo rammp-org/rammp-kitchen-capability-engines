@@ -40,6 +40,28 @@ def _flown(traj, speed, params):
     return info["duration_s"], float(v.max())
 
 
+@pytest.fixture(autouse=True)
+def _air_in_position(request, monkeypatch):
+    """These are the looks of air_control "position" (constants.AIR_CONTROL_ENV); the test of "impedance" sets it."""
+    from box_opening.constants import AIR_CONTROL_ENV
+
+    monkeypatch.setenv(AIR_CONTROL_ENV, "position")
+
+
+def test_with_air_control_impedance_a_look_flies_as_it_flew_slow_in_the_runs_own_mode(monkeypatch):
+    """Review of #139 (2026-12-08): the faster look in position is air_control "position"'s. With "impedance"
+    (the default, a deployment that keeps every leg as flown) a look is as it flew to 2026-12-04: a quarter of
+    the joint limits, eased 0.8 / 0.6, in the run's own mode under its own gains."""
+    from box_opening.constants import AIR_CONTROL_ENV, LOOK_FLOWN_ACCEL, LOOK_FLOWN_DECEL, LOOK_FLOWN_SPEED
+
+    monkeypatch.setenv(AIR_CONTROL_ENV, "impedance")
+    leg = make_leg("survey:angle-1", start=Q0, end=Q0, speed=TRANSIT_SPEED)
+    was = (leg.compliant, leg.gains)
+    look = as_look(leg)
+    assert (look.speed, look.ease) == (LOOK_FLOWN_SPEED, (LOOK_FLOWN_ACCEL, LOOK_FLOWN_DECEL)) == (0.25, (0.8, 0.6))
+    assert (look.compliant, look.gains) == was
+
+
 def test_a_look_flies_in_position_at_the_free_air_lines_cruise_on_the_position_profile():
     look = as_look(make_leg("survey:angle-1", start=Q0, end=Q0, speed=TRANSIT_SPEED))
     assert (look.speed, look.compliant, look.gains, look.ease) == (LOOK_SPEED, False, None, None)

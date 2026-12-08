@@ -23,6 +23,9 @@ from box_opening.constants import (
     HOME_NO_BODY_SPEED,
     HOME_SPEED,
     IMPEDANCE_NAMES,
+    LOOK_FLOWN_ACCEL,
+    LOOK_FLOWN_DECEL,
+    LOOK_FLOWN_SPEED,
     LOOK_SPEED,
     PLANNER_LIMIT_MARGIN_RAD,
     SANITY_MARGIN_RAD,
@@ -318,6 +321,11 @@ def as_look(leg):
     rest and into it on the position profile (no Leg.ease of its own): the hand where its reference is, never
     catching it up at the end (the snap of 2026-11-12). It turns the hand where the user sits, to see and not to
     arrive. Returns it."""
+    if str(os.environ.get(AIR_CONTROL_ENV, "")).strip().lower() != "position":
+        # air_control "impedance": as every look flew to 2026-12-04 (constants.LOOK_FLOWN_*), in the run's own
+        # mode under its own gains (review of #139, 2026-12-08)
+        leg.speed, leg.ease = LOOK_FLOWN_SPEED, (LOOK_FLOWN_ACCEL, LOOK_FLOWN_DECEL)
+        return leg
     leg.speed, leg.compliant, leg.gains, leg.ease = LOOK_SPEED, False, None, None
     return leg
 

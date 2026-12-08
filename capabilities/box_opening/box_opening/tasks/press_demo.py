@@ -1963,6 +1963,11 @@ class LineUpWatch:
 PLANNED_NEAR_M = guide.STEADY_M
 # how often a planning run's own thread reads the engine's word (its go, a stop, another request) while it waits
 PLAN_POLL_S = 0.05
+# a plan in hand flies at the go only this fresh (s): a line-up may wait minutes for its Open (ui_line_up_s 300),
+# and what the scene camera's map showed standing on the table when the lid's spot was chosen may have changed
+# though the box did not move. Older: the go is given, and the run finds and plans again (review of #139,
+# 2026-12-08: "Open flies a plan of any age")
+PLAN_MAX_AGE_S = 30.0
 # the scene camera's looks of a planning run's watch, on their thread, are told to end and waited for this long:
 # one look (LINE_UP_LOOK_S) and what its last frames take to judge, several times over
 EYES_STOP_S = 2.0
@@ -1990,6 +1995,9 @@ class GoRunner(Runner):
     it returns to let them fly, or raises). None: the Runner it always was."""
 
     before_motion = None
+    # the driver's switch to its joint impedance, held back to the go where a plan is made before it
+    # (reach_press.run_reach_press; PlannedLineUp.go calls it once the plan in hand flies). None: nothing held back
+    prime_at_go = None
     # the arm driver's speed scale, read again before each motion it flies (the client's newest word, no wait) and
     # said where it changed since it was last said (driver_speed, the brief of 2026-12-07, item 19: the engine's
     # budget and the run's own follow the smallest): `speed_client` the run's client (None: not read), `speed_said`
@@ -2066,6 +2074,7 @@ class PlannedLineUp:
         self._eyes_stop = threading.Event()
         self._budget = None  # the run's budget as the engine handed it, while another stands in (budget_from_now)
         self._t_plan = None  # when the plan in hand began
+        self._t_ready = time.monotonic()  # when the plan in hand was made (gate; PLAN_MAX_AGE_S)
         self._said_scale = said_scale  # the driver's speed scale as said at the run's start (driver_speed)
 
     # -- the scene camera's eyes, on their own thread --------------------------------------------------------
@@ -2165,6 +2174,7 @@ class PlannedLineUp:
         request for a plan at another place (the box moved and holds still again) is a Replan too, before any go;
         one for the same place is answered as before. A stop ends the run (ended)."""
         self.budget_back()
+        self._t_ready = time.monotonic()  # the plan in hand is this old at the go (PLAN_MAX_AGE_S)
         log.info(
             "[press_demo] LINE-UP: planned in %.1f s for the box at [%.3f, %.3f, %.3f] — ready: the arm flies at the "
             "person's go" % ((time.monotonic() - (self._t_plan or time.monotonic())), *self.place)
@@ -2178,8 +2188,9 @@ class PlannedLineUp:
             if self.ear.go:
                 self.eyes_off()  # (their last sightings are what the box's place is read off)
                 off = self.off_planned()
-                self.go(off)
-                if off is not None and off <= PLANNED_NEAR_M:
+                age = time.monotonic() - self._t_ready
+                self.go(off, age_s=age)
+                if off is not None and off <= PLANNED_NEAR_M and age <= PLAN_MAX_AGE_S:
                     return
                 raise Replan(None)
             asked = self.ear.take_plan()
@@ -2213,7 +2224,7 @@ class PlannedLineUp:
         px, py, pz = self.place
         return max(math.hypot(mid[0] - px, mid[1] - py), abs(mid[2] - pz))
 
-    def go(self, off):
+    def go(self, off, age_s=0.0):
         """The engine's go: the line-up over (its watch closed; its row says whether the plan in hand flies, and how
         far the box stood from where it was planned), the driver's speed said again where it changed since the
         start (driver_speed), and the fingers closed as at every run's start."""
@@ -2221,8 +2232,14 @@ class PlannedLineUp:
         self.watch.close()
         self.budget_back()
         self.went = True
-        flies = self.place is not None and off is not None and off <= PLANNED_NEAR_M
-        if flies:
+        fresh = float(age_s) <= PLAN_MAX_AGE_S
+        flies = self.place is not None and off is not None and off <= PLANNED_NEAR_M and fresh
+        if self.place is not None and not fresh:
+            said = (
+                "LINE-UP: go — the plan in hand is %.0f s old (more than %.0f): the run finds the box and plans again"
+                % (age_s, PLAN_MAX_AGE_S)
+            )
+        elif flies:
             said = "%s (the box %.0f mm from where it was planned)" % (LINE_UP_FLIES, 1000 * off)
         elif self.place is None:
             said = "LINE-UP: go — no plan in hand: the run finds the box and plans now"
@@ -2247,8 +2264,12 @@ class PlannedLineUp:
             heard = driver_speed(self._client, self.runner, said=said or self._said_scale, when="at the go")
             if heard is not None and hasattr(self.runner, "speed_said"):
                 self.runner.speed_said = heard
+        prime, self.runner.prime_at_go = getattr(self.runner, "prime_at_go", None), None
         if not flies:
             self.place = None
+        elif prime is not None and prime():
+            # (held back while the person lined up: reach_press.run_reach_press)
+            log.info("[press_demo] the driver enters its joint impedance now, at the go")
         shut_fingers(self.watch.ctx, self.runner, self.watch.args.execute)
 
     def ended(self):

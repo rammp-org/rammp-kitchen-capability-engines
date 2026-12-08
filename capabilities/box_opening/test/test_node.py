@@ -2690,26 +2690,27 @@ def test_a_run_that_ends_of_itself_while_lining_up_fails_with_what_it_said(engin
     assert time.monotonic() - t0 < 5.0  # seen at once, not after the line-up's 40 s
 
 
-def test_how_the_free_air_flies_is_the_deployments_and_in_position_by_default(engine):
-    """Owner 2026-12-04 (all speed-ups): the free air before the press in position control unless the deployment
-    says impedance, as flown to 2026-12-04: in the node and in the package's deployment fragment."""
+def test_how_the_free_air_flies_is_the_deployments_and_as_flown_by_default(engine):
+    """The free air flies as the deployment says: in the driver's impedance, as flown, unless it says position
+    (owner 2026-12-04, all speed-ups; the default again "impedance" since the review of #139, 2026-12-08, until
+    position has flown): in the node and in the package's deployment fragment."""
     import yaml
 
     from box_opening.constants import AIR_CONTROL_ENV, AIR_SWITCH_S
     from box_opening.runtime.client import PlannerClient
 
     fragment = yaml.safe_load(open(FRAGMENT_MOCK.with_name("rammp-alternative.yaml")))["params"]
-    assert node.PARAMS["air_control"] == fragment["air_control"] == "position"
-    assert engine._env()[AIR_CONTROL_ENV] == "position"
+    assert node.PARAMS["air_control"] == fragment["air_control"] == "impedance"
+    assert engine._env()[AIR_CONTROL_ENV] == "impedance"
     # the stand at the stroke's start: the v2.0.0 driver's switch (mode_settle_s 0.25 s) and its spring's fade-in
     # (gain_ramp_s 0.1 s) with 0.1 s to spare, prime_compliant's hold over (it runs after the switch) with as much;
     # 0.8 was written for a 0.5 s fade-in
     assert 0.25 + 0.1 + 0.1 <= AIR_SWITCH_S + 1e-9 and AIR_SWITCH_S < 0.5
     assert 0.25 + PlannerClient.PRIME_TIMES_S[-1] + 0.1 <= AIR_SWITCH_S
-    engine.set_parameters([Parameter("air_control", value="impedance")])
-    assert engine._env()[AIR_CONTROL_ENV] == "impedance"
+    engine.set_parameters([Parameter("air_control", value="position")])
+    assert engine._env()[AIR_CONTROL_ENV] == "position"
     engine.set_parameters([Parameter("air_control", value="")])
-    assert engine._env()[AIR_CONTROL_ENV] == "position"  # unset: the default
+    assert engine._env()[AIR_CONTROL_ENV] == "impedance"  # unset: the default
 
 
 class Lines:
@@ -2733,7 +2734,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     monkeypatch.setattr(engine, "get_logger", lambda: log)
     engine.execute("open_box", {}, FakeCtx())
     (line,) = (ln for ln in log.said if ln.startswith("open_box goal:"))
-    for setting in ("line_up=false", "ui=none", "line_up_far_m=0.0", "air_control=position"):
+    for setting in ("line_up=false", "ui=none", "line_up_far_m=0.0", "air_control=impedance"):
         assert setting in line
     assert "wrist_first=false" in line and "wrist_alone=false" in line and "check_open=false" in line
     log.said.clear()

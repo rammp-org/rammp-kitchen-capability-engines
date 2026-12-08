@@ -575,3 +575,9 @@ AIR_SWITCH_S = 0.45
 # rad in 1.08 s (2.90 s at 0.25 and 0.8 / 0.6; the snapping reference of 11-12 was over in 0.75 s), the hand's own
 # turn of 1.0 rad in 1.38 s (4.06). Every sphere near the user is still slowed to the body's near_user speed.
 LOOK_SPEED = COMPLIANT_FREE_LINE_SPEED
+# ... with air_control "position" alone (review of #139, 2026-12-08). With "impedance" a look flies as it flew to
+# 2026-12-04, in the run's own mode under its own gains: a quarter of each joint's limit, easing out of rest at
+# 0.8 rad/s^2 and into it at 0.6 (owner 2026-11-16: the look at full pace was "snappy and scary")
+LOOK_FLOWN_SPEED = 0.25
+LOOK_FLOWN_ACCEL = 0.8
+LOOK_FLOWN_DECEL = 0.6
