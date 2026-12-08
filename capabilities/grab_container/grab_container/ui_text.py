@@ -16,20 +16,29 @@ LABEL = "Grab Tupperware by Brim"
 RETRY_LABEL = "Grab"
 MOVING = "Grabbing the tupperware by its brim: the arm is moving."
 # grab doesn't check the grip after closing (grasp.grab: "confirm by eye"), so Done doesn't claim one
-DONE = "The gripper closed on the tupperware's brim and lifted it a little. Check by eye that it is holding it."
+DONE = (
+    "The gripper closed on the tupperware's brim, lifted it and brought it back to the start position. Check by eye "
+    "that it is holding it."
+)
 DONE_NOT_RAISED = "The gripper closed on the tupperware's brim, but the lift didn't run. Check the grip by eye."
+DONE_NOT_RETURNED = (
+    "The gripper closed on the tupperware's brim and lifted it, but the arm couldn't bring it back to the start "
+    "position: it is holding it where it lifted it. Check the grip by eye."
+)
 
 # (phase as execute() reports it, gripper closing?) -> the progress panel's words and bar (%). `grasp` is reported
 # twice: opening (10 %) and closing (70 %).
 PHASES = {
     "home": ("Moving to the start position. The arm is moving.", 0.0),
     "locate": ("Finding the tupperware with the scene camera.", 2.0),
+    "route": ("Checking a safe way for the arm to reach the tupperware.", 3.0),
     "view": ("Moving the wrist camera above the tupperware. The arm is moving.", 5.0),
     "detect": ("Finding the tupperware's brim with the wrist camera.", 8.0),
     "open": ("Opening the gripper.", 10.0),
     "approach": ("Reaching in to the brim. The arm is moving.", 30.0),
     "close": ("Closing the gripper on the brim.", 70.0),
     "raise": ("Lifting the tupperware a little. The arm is moving.", 85.0),
+    "return": ("Bringing the tupperware back to the start position. The arm is moving.", 95.0),
 }
 
 
@@ -52,6 +61,7 @@ def hand(step_):
         "approach": "The open hand is at or near the tupperware's brim; nothing is held.",
         "close": "The gripper was closing on the brim: it may be holding the tupperware.",
         "raise": "The gripper is closed on the brim: check by eye that it is holding the tupperware.",
+        "return": "The gripper is closed on the brim, on the way back: check by eye that it is holding the tupperware.",
     }
     return notes.get(step_, "Nothing has been grasped.")
 
@@ -103,6 +113,48 @@ def reason(raw):
             lambda m: (
                 "The scene camera can't measure how far away the tupperware is.",
                 "Make sure the tupperware is in the scene camera's view, nothing in front of it.",
+            ),
+        ),
+        (
+            r"^No clear grab route at ([\d.]+) m from the arm mount",
+            lambda m: (
+                f"The arm stayed at home because it found no safe way to reach the tupperware {m[1]} m away.",
+                "Move the wheelchair or the tupperware so it sits comfortably in front of the arm, then try again.",
+            ),
+        ),
+        (
+            r"no /perception/table_clear",
+            lambda m: (
+                "The map of what's free on the table isn't coming, so the arm can't choose a way in.",
+                "Check that the object tracker is running, or ask for help.",
+            ),
+        ),
+        (
+            r"shows no clear table round the container",
+            lambda m: (
+                "The camera can't see clear table around the tupperware.",
+                "Make sure the tupperware stands on the table, in the scene camera's view.",
+            ),
+        ),
+        (
+            r"no clear approach on the table",
+            lambda m: (
+                "Things on the table, or its edge, block every way for the hand to reach the tupperware's brim.",
+                "Move what is next to the tupperware, or move it toward the middle of the table.",
+            ),
+        ),
+        (
+            r"route check: driver tool pose disagrees",
+            lambda m: (
+                "The arm's position doesn't match its model, so the way in can't be checked.",
+                "Ask for help: the arm driver may need a restart.",
+            ),
+        ),
+        (
+            r"detected brim route refused at the view",
+            lambda m: (
+                "From above the tupperware, the arm found no safe way in to the brim it saw.",
+                "Move the tupperware a little toward the middle of the table, then try again.",
             ),
         ),
         (

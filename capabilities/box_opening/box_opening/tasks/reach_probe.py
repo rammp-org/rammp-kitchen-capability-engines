@@ -90,7 +90,7 @@ class DryClient:
     def joints(self):
         return list(self.live)
 
-    def set_world(self, _path_or_name):
+    def set_world(self, _world):
         return True, ""
 
     def _refusal(self, start, goal):

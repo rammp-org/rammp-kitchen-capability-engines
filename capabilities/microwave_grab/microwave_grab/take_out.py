@@ -17,7 +17,6 @@ local insertion, lift and withdrawal retain IK and are gated against the microwa
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
 """
 
-import re
 import time
 
 import numpy as np
@@ -66,12 +65,28 @@ def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
     return q
 
 
-def grasp_pose(model, q0, point, reach_in, grasp_depth, grasp_up):
-    """The grasp from the start q0 and the rim point: dict(heading (level, the hand's at q0: the line in runs along
-    it), quat (q0's hand turned 90 deg about its own axis, the way that points the fingers' line, tool x, up, and
-    levelled), target (`grasp_depth` along the heading and `grasp_up` above the rim point), pre (reach_in back along
-    it))."""
+def grasp_pose(model, q0, point, reach_in, grasp_depth, grasp_up, pitch_deg=0.0, heading=None):
+    """The grasp from the start q0 and the rim point: dict(heading (level, the hand's at q0 unless given: the line in
+    runs along it), quat (q0's hand turned 90 deg about its own axis, the way that points the fingers' line, tool x,
+    up, levelled, then pitched `pitch_deg` nose-down), target (`grasp_depth` along the heading and `grasp_up` above the
+    rim point), pre (reach_in back along it: the line in stays level whatever the pitch))."""
     T = model.fk(np.asarray(q0, dtype=float))
+    if heading is not None:
+        # q0's hand turned about the vertical so that its level heading is `heading` (the oven's axis)
+        h = np.asarray(heading, dtype=float).copy()
+        z = T[:3, 2]
+        yaw = np.arctan2(h[1], h[0]) - np.arctan2(z[1], z[0])
+        T = T.copy()
+        T[:3, :3] = Rotation.from_rotvec([0.0, 0.0, yaw]).as_matrix() @ T[:3, :3]
+    cand = _grasp_from(T, point, reach_in, grasp_depth, grasp_up)
+    if pitch_deg:
+        h = cand["heading"]
+        R = Rotation.from_rotvec(np.radians(pitch_deg) * np.cross([0.0, 0.0, 1.0], h)).as_matrix()
+        cand["quat"] = (Rotation.from_matrix(R) * Rotation.from_quat(cand["quat"])).as_quat()
+    return cand
+
+
+def _grasp_from(T, point, reach_in, grasp_depth, grasp_up):
     h = np.array([T[0, 2], T[1, 2], 0.0])
     h /= np.linalg.norm(h)
     turns = [T[:3, :3] @ Rotation.from_euler("z", s * 90, degrees=True).as_matrix() for s in (1, -1)]
@@ -83,35 +98,6 @@ def grasp_pose(model, q0, point, reach_in, grasp_depth, grasp_up):
     R = Rotation.from_rotvec(-pitch * np.cross([0.0, 0.0, 1.0], h)).as_matrix() @ R
     target = np.asarray(point, dtype=float) + grasp_depth * h + np.array([0.0, 0.0, grasp_up])
     return dict(heading=h, quat=Rotation.from_matrix(R).as_quat(), target=target, pre=target - reach_in * h)
-
-
-def set_approach_world(arm, world, log, expected_layers=None):
-    """Load the floor scene and require the selected robot's persistent layers.
-
-    The path is resolved by the planner, not by this capability's container.
-    Older planners without layer acknowledgements fail closed.
-    """
-    ok, message = arm.set_world(world)
-    if not ok:
-        raise pm.Refused(f"take-out: set_world({world}) failed: {message}")
-    config_layers = re.search(r"config layers: ([^|)]*)", message)
-    scene_layers = re.search(r"scene layers: ([^|)]*)", message)
-    if expected_layers is None:  # Legacy direct callers retain the Flatbot contract.
-        expected_layers = {name: None for name in ("platform", "seat", "person")}
-    actual = (
-        dict((name, int(count)) for name, count in re.findall(r"([A-Za-z0-9_]+) (\d+)", config_layers[1]))
-        if config_layers
-        else {}
-    )
-    if set(actual) != set(expected_layers):
-        raise pm.Refused(f"take-out: planner config layers {actual} do not match selected robot {expected_layers}")
-    for name, count in expected_layers.items():
-        if actual.get(name, 0) <= 0 or (count is not None and actual[name] != count):
-            raise pm.Refused(f"take-out: planner did not confirm config layer {name}: {message}")
-    if scene_layers is None or re.search(r"\bfloor [1-9]\d*\b", scene_layers[1]) is None:
-        raise pm.Refused(f"take-out: planner did not confirm the floor scene layer: {message}")
-    log(f"take-out approach world: {message}")
-    return message
 
 
 INSERT_ORIENTATION_TOL_DEG = 2.0  # microwave_grab insertion transit only
@@ -337,7 +323,8 @@ def plan_take_out(arm, model, q0, cand, cfg):
 
 def set_gripper(arm, position, log, what):
     """Open the gripper to `position` (0 open .. 1 closed) and wait for it: Refused unless it ends at least as open
-    as asked and at most OPEN_EXTRA more open (this 2F-85 reports ~0.21 for a 0.30 command), fingers still."""
+    as asked and at most OPEN_EXTRA more open (this 2F-85 reports ~0.21 for a 0.30 command), fingers still. Returns
+    the position it reports."""
     arm.gripper(position)  # streams until the fingers stop
     t0, pos = time.monotonic(), float(arm.gripper_state().position)
     while time.monotonic() - t0 < pm.OPEN_WAIT_S:
@@ -352,6 +339,7 @@ def set_gripper(arm, position, log, what):
             f"STOPPED before moving: the gripper is at {pos:.2f} for {position:.2f} asked "
             f"(allowed {position - OPEN_EXTRA:.2f}..{position + SET_TOL:.2f})"
         )
+    return pos
 
 
 def run_insertion_plan(arm, model, plan, speed, max_scale, label, gains=None):
@@ -422,7 +410,21 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         raise pm.Refused(f"the arm is {off:.1f} deg from where the plan starts (max {pm.START_TOL_DEG:g}): re-plan")
 
     ctx.progress("gripper", 0.0)
-    set_gripper(arm, c["grip_open"], log, "opened for the brim")
+    pos = set_gripper(arm, c["grip_open"], log, "opened for the brim")
+    if "grip_measured" in c:
+        # the paths were checked at the asked opening; the gripper may have stopped more open (set_gripper's
+        # OPEN_EXTRA): the planned ones checked again at the opening it reports, and every later check uses it
+        c["grip_measured"](pos)
+        try:
+            for key in ("approach", "line", "lift", "out"):
+                if key in legs:
+                    check_local(c, f"{key}, gripper at {pos:.2f}", legs[key])
+        except pm.Refused as error:
+            raise pm.Refused(
+                f"STOPPED before the approach: the gripper stopped at {pos:.2f} for {c['grip_open']:.2f} asked, and "
+                f"the planned reach in fails its clearance check there ({error}); if it stops more open than asked, "
+                "raise cavity_grip_open"
+            ) from error
 
     # Execute the exact collision-checked samples, preserving cuRobo's timing and velocities.
     ctx.checkpoint()

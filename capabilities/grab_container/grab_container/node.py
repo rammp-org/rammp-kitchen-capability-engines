@@ -1,18 +1,28 @@
 """The grab_container capability: grab the food container (tupperware) by its brim.
 
 Action `grab`:
-  0. home: the driver's `home` preset (self.arm.go_to_preset, the robot's arm_presets.yaml), where
-     every run starts.
+  The container's coarse position is the orchestrator's own detection of the tapped container, in the
+  world state it activates the engine with (scene.selected_container), and the run starts at the view.
+  With none fresh (a direct goal with no selection, the container hidden), and on a UI retry, it
+  starts as it used to:
+  0. home: the driver's `home` preset (self.arm.go_to_preset, the robot's arm_presets.yaml).
   1. locate (scene.locate_container): the scene segmenter's food-container mask and the scene
      camera's depth give a coarse position.
   2. view (scene.view_pose): the wrist camera moves above the container, on the approach side.
-  3. grasp (grasp.grab): the students' YOLO brim detector and a circle fit find the grasp point,
+  3. grasp (grasp.grab): the students' YOLO brim detector and a circle fit find the brim's edge (with
+     grasp_source "gpd": GPD on the wrist camera's depth, in the gripper's plane, first; gpd.py),
      then open part way, go into the grasp by the goal's `route`, close and raise a little, holding it:
      planned: cuRobo, view -> pre-grasp -> grasp in one motion (self.arm.go_to_ee_poses), the last leg
               HOLD_FIXED, and a planned raise with the gripper turned level. Needs a world without the
               counter.
      streamed (default): one streamed move (grasp.stream) from the view into the grasp, through the
               pre-grasp corner rounded to `approach_radius_m`, and a streamed raise straight up.
+     hybrid: cuRobo to the pre-grasp as a joint goal (the IK solution nearest the view's), a streamed
+              straight push into the grasp and a streamed raise straight up (docs/interface.md).
+     The route is the goal's `route`, or the node's `default_route` (the UI's tap sends none).
+  4. return: once raised, back to the driver's `home` preset holding the container's tilt
+     (self.arm.go_to_preset, orientation_hold=HOLD_LEVEL). Refused by the planner: a streamed back-off
+     and cuRobo to a carry pose (_carry). Not raised, or failed while moving: it holds where it is.
 The detector loads in the background from the node's start. Every other move is a cuRobo move
 (self.arm.go_to_*); the goal's `impedance` runs those on the driver's joint impedance controller
 (`impedance_gains`) instead of stiff position control. Action `park`: the scan
@@ -31,6 +41,7 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
     make action CAP=grab_container ACTION=grab PARAMS='{"execute": false}'
 """
 
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -38,21 +49,43 @@ from types import SimpleNamespace
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.arm import IMPEDANCE
+from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, Refused
 from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
+from scipy.spatial.transform import Rotation
 
-from . import grasp, scene, ui_text
+from . import free_space, grasp, route_check, scene, ui_text
 
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
+# after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
+# (the segmenter and odom3d take ~0.2-0.3 s from frame to table_clear)
+FREE_SPACE_SETTLE_S = 0.6
+# the return's fallback when cuRobo refuses home: a streamed back-off along the push line, then a carry pose
+BACK_OFF_M = 0.08  # back the way the push came in (the 8 cm push), at the raised height
+BACK_OFF_SPEED_MPS = 0.02
+# Tool positions (arm_mount, m) the held container is carried to, first planned wins: off the counter's edge beside the
+# user's knee, ~13 cm above the lap: level at the container's heading, joints in limits, > 40 mm from the seat and
+# person boxes (searched in demo-twin, 2026-12-07; the first reached on gen_1_5 the same day).
+CARRY_POSES = ((0.45, 0.05, 0.45), (0.40, 0.0, 0.45), (0.45, 0.0, 0.45), (0.40, 0.05, 0.50), (0.45, 0.05, 0.50))
+# free_space.py's constants the node's parameters set: parameter -> (constant, lowest, highest)
+FREE_SPACE_PARAMS = {
+    "free_space_corridor_length_m": ("CORRIDOR_LENGTH_M", 0.05, 0.6),
+    "free_space_corridor_width_m": ("CORRIDOR_WIDTH_M", 0.04, 0.3),
+    "free_space_free_fraction": ("FREE_FRACTION", 0.5, 1.0),
+    "free_space_blind_spot_m": ("BLIND_SPOT_M", grasp.RING_RADIUS_M, 0.4),
+    "free_space_own_red_m": ("OWN_RED_M", grasp.RING_RADIUS_M, 0.3),
+    "free_space_edge_band_m": ("EDGE_BAND_M", 0.0, 0.2),
+    "free_space_edge_end_m": ("EDGE_END_M", 0.0, 0.5),
+}
+
 PARAMS = {
     "allow_execute": False,
-    "model_path": "/models/best.pt",
+    "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",
     "camera_frame": "",
-    "detections_topic": "/perception/object_detections",
+    "detections_topic": "/perception/object_detections_raw",
     "scene_color_topic": "/scene_camera/color/image_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
@@ -60,14 +93,37 @@ PARAMS = {
     "grasp_depth_m": grasp.GRASP_DEPTH_M,
     # the grasp target's nudge off the detected brim edge (m, arm frame x, y, z): the wrist camera's
     # calibration error at the view (gen_1_5 2026-12-02: the edge read ~2 cm high, ~1 cm far)
-    "grasp_offset_m": [0.0, 0.0, 0.0],
+    "grasp_offset_m": [-0.008, 0.0, -0.021],
     # where round the brim to grasp (deg from the point nearest the arm's base, counter-clockwise from
     # above): off the nearest point the elbow keeps clear of joint 4's limit (grasp.GRASP_AROUND_DEG)
-    "grasp_around_deg": 30.0,
+    "grasp_around_deg": grasp.GRASP_AROUND_DEG,
+    "check_streamed_route": True,  # false opts out of preflight for executing streamed grabs
+    # the approach's angle round the brim from the table's free space (free_space.py, odom3d's table_clear): the
+    # angles in approach_sweep_deg whose corridor is on clear table, the farthest from 0 first, are the route
+    # check's candidates. false: the route check's own order from grasp_around_deg (and, unchecked, that angle)
+    # off by default: it needs odom3d's table_clear, which the daily profile does not run
+    "approach_free_space": False,
+    "approach_sweep_deg": [0.0, 90.0],  # counter-clockwise from the point nearest the arm's base, seen from above
+    #   (negative: clockwise, toward the arm's side of the chair)
+    "approach_step_deg": 15.0,
+    # the route of a goal without a "route" param (grasp.ROUTES; the UI's tap sends none): streamed, planned or hybrid
+    "default_route": grasp.ROUTES[0],
+    "table_clear_topic": free_space.TABLE_CLEAR_TOPIC,
+    # an executing grab goes home before it reads the free space, and uses a table_clear from after it got there:
+    # an arm parked low over the table is in the scene camera's view, hides the table and marks it not clear
+    "free_space_from_home": True,
+    # free_space.py's corridor and what counts as free in it (FREE_SPACE_PARAMS above; docs/interface.md)
+    **{name: getattr(free_space, const) for name, (const, _lo, _hi) in FREE_SPACE_PARAMS.items()},
     # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
     "detect_frames": grasp.N_FRAMES,
+    # where the brim's edge comes from (grasp.GRASP_SOURCES): "ring" (the YOLO ring detector, the default) or "gpd"
+    # (GPD in the gripper's plane, the ring detector when it finds no grasp; opt-in until attended runs confirm it
+    # on the black-brim tupperware); a goal's grasp_source overrides it
+    "grasp_source": grasp.GRASP_SOURCES[0],
+    # GPD's CPU threads, for the few seconds it runs at the view (gpd.THREADS)
+    "gpd_threads": 4,
     # the driver's impedance profile for `impedance` goals: default, soft, medium or stiff
     "impedance_gains": "default",
     # the mock only (mock: true): every failure grab can really report, cycled through once each (in the
@@ -88,6 +144,7 @@ GRAB = {
         "impedance": {"type": "boolean", "default": False},
         "route": {"type": "string", "enum": list(grasp.ROUTES), "default": grasp.ROUTES[0]},
         "approach_radius_m": {"type": "number", "minimum": 0.0, "default": grasp.APPROACH_RADIUS_M},
+        "grasp_source": {"type": "string", "enum": list(grasp.GRASP_SOURCES)},
     },
 }
 
@@ -185,8 +242,25 @@ class Capability(CapabilityEngine):
         grasp.GRASP_OFFSET_BASE = np.asarray(self.cfg["grasp_offset_m"], dtype=float)
         grasp.GRASP_AROUND_DEG = float(self.cfg["grasp_around_deg"])
         grasp.STREAM_SPEED_SCALE = float(self.cfg["stream_speed_scale"])
+        for name, (const, lo, hi) in FREE_SPACE_PARAMS.items():
+            value = float(self.cfg[name])
+            if not lo <= value <= hi:
+                raise ValueError(f"{name} {value}: must be in [{lo:.4g}, {hi:.4g}]")
+            setattr(free_space, const, value)
         if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
             raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
+        if self.cfg["grasp_source"] not in grasp.GRASP_SOURCES:
+            raise ValueError(f"grasp_source {self.cfg['grasp_source']!r}: one of {grasp.GRASP_SOURCES}")
+        sweep = list(self.cfg["approach_sweep_deg"])
+        if len(sweep) != 2 or not -180.0 <= sweep[0] < sweep[1] <= 180.0 or not self.cfg["approach_step_deg"] > 0:
+            raise ValueError(
+                f"approach_sweep_deg {sweep} / approach_step_deg {self.cfg['approach_step_deg']}: "
+                "[lo, hi] with -180 <= lo < hi <= 180, and a step > 0"
+            )
+        if self.cfg["default_route"] not in grasp.ROUTES:
+            raise ValueError(f"default_route {self.cfg['default_route']!r}: one of {grasp.ROUTES}")
+        if not 1 <= int(self.cfg["gpd_threads"]) <= (os.cpu_count() or 1):
+            raise ValueError(f"gpd_threads {self.cfg['gpd_threads']}: must be in [1, {os.cpu_count()}]")
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -210,9 +284,9 @@ class Capability(CapabilityEngine):
             return self._ui_run(ctx)
         return self._direct(action_id, params, ctx)
 
-    def _direct(self, action_id, params, ctx, sensors=None):
+    def _direct(self, action_id, params, ctx, sensors=None, use_selection=True):
         """`grab` or `park`. `sensors()`: the (wrist, scene camera, detections) to use; None makes them for this run
-        (_sensors).
+        (_sensors). `use_selection` false: the grab finds the container itself, from home (_grab).
 
         mock (self.mock: true): `park`/`_grab`/`grasp.grab` run exactly as a real call would -- the same checks,
         in the same order, reporting the same ctx.progress steps -- there is no separate mock copy of this logic
@@ -246,17 +320,36 @@ class Capability(CapabilityEngine):
                 self.model = ThreadPoolExecutor(1).submit(self._load_model)
             gains = self.cfg["impedance_gains"]
             motion = {"control_mode": IMPEDANCE, "gains": gains} if params.get("impedance") else {}
-            route = params.get("route", grasp.ROUTES[0])
+            route = params.get("route", self.cfg.get("default_route", grasp.ROUTES[0]))
             radius = params.get("approach_radius_m", grasp.APPROACH_RADIUS_M)
             if route not in grasp.ROUTES or not isinstance(radius, int | float) or radius < 0:  # dry runs too
                 raise EngineError(
                     "bad_params", f"route {route!r} / approach_radius_m {radius!r}: route is one of {grasp.ROUTES}"
                 )
+            source = params.get("grasp_source", self.cfg.get("grasp_source", grasp.GRASP_SOURCES[0]))
+            if source not in grasp.GRASP_SOURCES:
+                raise EngineError("bad_params", f"grasp_source {source!r}: one of {grasp.GRASP_SOURCES}")
             if self.mock:  # no real camera/tf/detections subscriptions to make
-                wrist, scene_cam, detections = None, None, None
+                made = (None, None, None)
             else:
-                wrist, scene_cam, detections = sensors() if sensors is not None else self._sensors()
-            result = self._grab(wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome)
+                made = sensors() if sensors is not None else self._sensors()
+            wrist, scene_cam, detections = made[:3]
+            table_clear = made[3] if len(made) > 3 else None
+            result = self._grab(
+                wrist,
+                scene_cam,
+                detections,
+                execute,
+                log,
+                ctx,
+                motion,
+                route,
+                radius,
+                mock_outcome,
+                use_selection,
+                grasp_source=source,
+                table_clear=table_clear,
+            )
             extra = {"mock": True} if self.mock else {}
             return {**result, **extra, "note": note}
         except grasp.Abort as e:
@@ -295,8 +388,10 @@ class Capability(CapabilityEngine):
             time.sleep(min(0.05, remaining))
 
     def _sensors(self):
-        """(wrist camera, scene camera, scene detections) on one tf buffer. Their subscriptions are per action
-        (create_action_subscription, create_action_tf_buffer): the engine drops them when the action ends."""
+        """(wrist camera, scene camera, scene detections, table_clear) on one tf buffer. Their subscriptions are per
+        action (create_action_subscription, create_action_tf_buffer): the engine drops them when the action ends.
+        table_clear (odom3d's /perception/table_clear, the same message type as the detections) only with
+        approach_free_space."""
         cfg = self.cfg
         tfbuf = self.create_action_tf_buffer()
         wrist = self._camera(
@@ -305,7 +400,10 @@ class Capability(CapabilityEngine):
         scene_cam = self._camera(
             tfbuf, cfg["scene_color_topic"], cfg["scene_camera_info_topic"], cfg["scene_depth_topic"]
         )
-        return wrist, scene_cam, scene.SceneDetections(self, cfg["detections_topic"])
+        table_clear = (
+            scene.SceneDetections(self, cfg["table_clear_topic"]) if cfg.get("approach_free_space", False) else None
+        )
+        return wrist, scene_cam, scene.SceneDetections(self, cfg["detections_topic"]), table_clear
 
     def _ui_run(self, ctx):
         """The UI's one press: `grab` executing, under capability_ui.RunUI. A progress panel with Stop names each
@@ -343,13 +441,17 @@ class Capability(CapabilityEngine):
             waiting("Done")  # called just before the Stopped notice
             return ui_text.hand(run_ctx.step)
 
+        tries = 0
         while True:
             ctx.checkpoint()
             run_ctx = _PhaseCtx(ctx, ui)
+            tries += 1  # a retry finds the container again, from home: the selection's point is the failed try's
             try:
                 result = ui.motion(
                     ui_text.MOVING,
-                    lambda run_ctx=run_ctx: self._direct("grab", dict(UI_GRAB_PARAMS), run_ctx, sensors),
+                    lambda run_ctx=run_ctx, first=tries == 1: self._direct(
+                        "grab", dict(UI_GRAB_PARAMS), run_ctx, sensors, first
+                    ),
                     stopped_note=lambda run_ctx=run_ctx: stopped_note(run_ctx),
                 )
             except EngineError as error:
@@ -377,12 +479,33 @@ class Capability(CapabilityEngine):
             waiting("Done")
             if result.get("mock"):
                 ui.done(ui_text.DONE, mock=True)
+            elif not result.get("raised", True):
+                ui.done(ui_text.DONE_NOT_RAISED)
             else:
-                ui.done(ui_text.DONE if result.get("raised", True) else ui_text.DONE_NOT_RAISED)
+                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
             return result
 
-    def _grab(self, wrist, scene_cam, detections, execute, log, ctx, motion, route, radius, mock_outcome=None):
-        """mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
+    def _grab(
+        self,
+        wrist,
+        scene_cam,
+        detections,
+        execute,
+        log,
+        ctx,
+        motion,
+        route,
+        radius,
+        mock_outcome=None,
+        use_selection=True,
+        grasp_source=grasp.GRASP_SOURCES[0],
+        table_clear=None,
+    ):
+        """The container's coarse position: the orchestrator's detection of the selected container
+        (scene.selected_container, the activate's world state) when `use_selection` and it has one fresh, and
+        the run goes straight to the view; otherwise home first, and the scene camera finds it.
+
+        mock (self.mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry or None): each step below checks
         mock_outcome immediately beside its real check, raising grasp.Abort just as the real one would -- a
         change to this order, or to what a step checks, is automatically the mock's too. self.arm's calls are
         unconditional either way (ArmInterface is itself mock-aware). pace(): mock_phase_s's wait, a no-op
@@ -402,27 +525,127 @@ class Capability(CapabilityEngine):
         why = self.arm.not_ready()
         if why is not None:
             raise grasp.Abort(why)
-        if execute:
-            ctx.progress("home", 0.0)
-            if mock_outcome is not None and mock_outcome.step == "home":
-                raise grasp.Abort(mock_outcome.message)
-            if not self.arm.go_to_preset("home", **motion):
-                raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
-            pace()
-        else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
-            log("home             the driver's `home` preset: not previewed; the view is planned from here")
-        ctx.progress("locate", 2.0)
-        if mock_outcome is not None and mock_outcome.step == "locate":
-            raise grasp.Abort(mock_outcome.message)
-        if self.mock:  # no real scene camera/perception: a canned stand-in (see MOCK_CONTAINER_POINT_M's comment)
-            c, obj, t_T_c = MOCK_CONTAINER_POINT_M, MOCK_CONTAINER_OBJ, MOCK_TOOL_T_CAM
-        else:
-            c, obj = scene.locate_container(detections, scene_cam)
+        homed = False  # the arm went to the home preset in this try (out of the scene camera's view)
+        c = None
+        if use_selection and not self.mock:
+            record = (self.world_state_snapshot.get("objects") or {}).get(self.instance_id) or {}
+            c = scene.selected_container(record, scene_cam)
+        if c is not None:
+            name, by = self.instance_id, "the orchestrator's detection"
             t_T_c = scene.tool_T_cam(self.arm, wrist)
-        yaw = grasp.approach_yaw(c)
-        pos, quat = scene.view_pose(c, grasp.grasp_orientation(yaw), t_T_c)
-        log(f"{obj.instance_id} ({obj.score:.2f}) at {np.round(c, 3)}; yaw {yaw:.0f} deg; view {np.round(pos, 3)}")
-        located = {"container": obj.instance_id, "container_point": c.tolist(), "view_pose": pos.tolist()}
+        else:
+            if execute:
+                ctx.progress("home", 0.0)
+                if mock_outcome is not None and mock_outcome.step == "home":
+                    raise grasp.Abort(mock_outcome.message)
+                if not self.arm.go_to_preset("home", **motion):
+                    raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+                homed = True
+                pace()
+            else:  # the preset's joints are the driver's, unknown here: the dry run plans from where the arm is
+                log("home             the driver's `home` preset: not previewed; the view is planned from here")
+            ctx.progress("locate", 2.0)
+            if mock_outcome is not None and mock_outcome.step == "locate":
+                raise grasp.Abort(mock_outcome.message)
+            if self.mock:  # no real scene camera/perception: a canned stand-in (see MOCK_CONTAINER_POINT_M's comment)
+                c, obj, t_T_c = MOCK_CONTAINER_POINT_M, MOCK_CONTAINER_OBJ, MOCK_TOOL_T_CAM
+            else:
+                c, obj = scene.locate_container(detections, scene_cam)
+                t_T_c = scene.tool_T_cam(self.arm, wrist)
+            name, by = obj.instance_id, f"the scene camera, {obj.score:.2f}"
+        selected = None
+        check_route = None
+        # the approach's angle round the brim: the free ones on the table (largest first), when there is a scene
+        # camera to read them from; the fixed grasp_around_deg otherwise (mock, or approach_free_space false)
+        free, ranked = None, None
+        if not self.mock and self.cfg.get("approach_free_space", False):
+            if table_clear is None:
+                raise grasp.Abort("approach_free_space: no /perception/table_clear subscription")
+            lo, hi = (float(v) for v in self.cfg.get("approach_sweep_deg", free_space.SWEEP_DEG))
+            angles = free_space.sweep(lo, hi, float(self.cfg.get("approach_step_deg", free_space.STEP_DEG)))
+            after = None
+            if execute and self.cfg.get("free_space_from_home", True) and c is not None and not homed:
+                # the selection's path goes straight to the view: home first, so the arm is out of the scene
+                # camera's view when odom3d marks the table (a hand parked over it hides it and reads as an obstacle)
+                ctx.progress("home", 0.0)
+                if not self.arm.go_to_preset("home", **motion):
+                    raise grasp.Abort(f"home: {self.arm.last_error} -- HOLDING HERE")
+                homed = True
+            if homed:
+                after = time.monotonic() + FREE_SPACE_SETTLE_S
+            free, ranked = free_space.free_angles(table_clear, scene_cam, c, angles, log, after=after)
+
+        def execute_checked(plan, pos):
+            """The checked home -> view joint trajectory on the driver. Abort ("view: ...") when the driver refuses
+            it (Refused, which sets no last_error), ends it with an error, or the tool ends off the checked pose."""
+            try:
+                result = self.arm.execute_joint_trajectory(
+                    rammp_arm.JOINTS,
+                    zip(plan.t, plan.q, plan.qd, strict=True),
+                    speed_scale=float(self.get_parameter("arm.go_to_speed_scale").value),
+                    **motion,
+                )
+            except Refused as e:
+                raise grasp.Abort(f"view: {e} -- HOLDING HERE") from e
+            if result.error_code != 0:
+                why = result.error_string or f"driver error {result.error_code}"
+                raise grasp.Abort(f"view: {why} -- HOLDING HERE")
+            off = float(np.linalg.norm(self.arm.get_state()["ee_pos"][:3] - pos))
+            if off > 0.01:
+                raise grasp.Abort(f"view: the tool stopped {off * 1000:.0f} mm from the checked view -- HOLDING HERE")
+            return True
+
+        if execute and not self.mock and route == "streamed" and self.cfg["check_streamed_route"]:
+            home = self.arm.raw_joints()
+            route_model = route_check.ToolModel(self.arm.robot_description())
+            home_position = route_model.fk(home)[0]
+            if np.linalg.norm(home_position - self.arm.get_state()["ee_pos"][:3]) > 0.005:
+                raise grasp.Abort("route check: driver tool pose disagrees with the robot description")
+            selected, planning_s = route_check.select(
+                self.arm,
+                route_model,
+                c,
+                t_T_c,
+                home,
+                self.cfg["grasp_around_deg"],
+                radius,
+                ctx.checkpoint,
+                log,
+                candidates=free,
+                progress=lambda message: ctx.progress("route", 3.0, message),
+            )
+            yaw, pos = selected.yaw, selected.position
+
+            def check_route(pre, target, lifted, rotation):
+                started = time.monotonic()
+                try:
+                    checked = route_check.check_stream(
+                        self.arm,
+                        route_model,
+                        self.arm.raw_joints(),
+                        home_position,
+                        pos,
+                        pre,
+                        target,
+                        lifted,
+                        Rotation.from_matrix(rotation),
+                        radius,
+                        ctx.checkpoint,
+                    )
+                except route_check.Rejected as rejection:
+                    raise grasp.Abort(f"detected brim route refused at the view: {rejection}") from rejection
+                log(
+                    f"detected brim recheck passed in {time.monotonic() - started:.3f} s; "
+                    f"min abs J6 {checked.wrist_deg:.2f}°"
+                )
+                return checked
+        else:
+            yaw = grasp.approach_yaw(c, free[0] if free else None)  # the largest free angle
+            pos, quat = scene.view_pose(c, grasp.grasp_orientation(yaw), t_T_c)
+        log(f"{name} ({by}) at {np.round(c, 3)}; yaw {yaw:.0f} deg; view {np.round(pos, 3)}")
+        located = {"container": name, "container_point": c.tolist(), "view_pose": pos.tolist()}
+        if ranked is not None:
+            located["free_space"] = ranked
         pace()
         if not execute:
             start = self.arm.raw_joints()
@@ -437,11 +660,44 @@ class Capability(CapabilityEngine):
         ctx.progress("view", 5.0)
         if mock_outcome is not None and mock_outcome.step == "view":
             raise grasp.Abort(mock_outcome.message)
-        q_view = grasp.view_joints(self.arm, pos, quat, c, yaw, self.arm.raw_joints(), log)
-        if q_view is not None:
-            ok = self.arm.go_to_joint_config(q_view, "view", **motion)
+        if selected is not None:
+            log("view: executing the checked joint trajectory")
+            ok = execute_checked(selected.view, pos)
+            if ok:
+                log("view: tool reached the checked pose")
+            located.update(
+                grasp_around_deg=selected.around,
+                route_planning_s=planning_s,
+                preview_stream_min_abs_j6_deg=selected.wrist_deg,
+            )
         else:
-            ok = self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+            q_view = grasp.view_joints(self.arm, pos, quat, c, yaw, self.arm.raw_joints(), log)
+            if (
+                route == "hybrid"
+                and not self.mock
+                and (q_view is None or np.degrees(q_view[1]) > grasp.VIEW_J2_MAX_DEG)
+            ):
+                # the view in the grabbing shape (shoulder back), nearest where the arm is: from a view with the
+                # shoulder forward the pre-grasp is far away or dives (gen_1_5 2026-12-07: view J2 -6, into the table)
+                found = grasp.ik_near(
+                    route_check.ToolModel(self.arm.robot_description()),
+                    pos,
+                    quat,
+                    self.arm.raw_joints(),
+                    seeds=40,
+                    j2_max_deg=grasp.VIEW_J2_MAX_DEG,
+                    spread=1.0,
+                )
+                was = "none" if q_view is None else f"J2 {np.degrees(q_view[1]):.0f}"
+                if found is None:
+                    raise grasp.Abort(f"view: no view in the grabbing shape (cuRobo's: {was}) -- move the container")
+                q_view = found[0]
+                joints = np.round(np.degrees(q_view)).astype(int).tolist()
+                log(f"view re-solved in the grabbing shape (cuRobo's: {was}): {joints}")
+            if q_view is not None:
+                ok = self.arm.go_to_joint_config(q_view, "view", **motion)
+            else:
+                ok = self.arm.go_to_ee_pose(pos, quat, "view", **motion)
         if not ok:
             raise grasp.Abort(f"view: {self.arm.last_error} -- HOLDING HERE")
         if self.mock:
@@ -449,11 +705,10 @@ class Capability(CapabilityEngine):
         else:
             log(f"wrist image turned {90 * wrist.set_upright()} deg for the detector (world up = image up)")
         pace()
-        model = None if self.mock else self._model()
         grabbed = grasp.grab(
             self.arm,
             wrist,
-            model,
+            None,
             True,
             log,
             ctx.progress,
@@ -465,9 +720,64 @@ class Capability(CapabilityEngine):
             mock_outcome=mock_outcome,
             pace=pace,
             held=held,
+            container=c,
+            grasp_source=grasp_source,
+            # the YOLO detector, loading in the background since startup (kept loaded: it is GPD's fallback); waited
+            # on only when the ring detector runs
+            get_model=None if self.mock else self._model,
+            gpd_threads=int(self.cfg.get("gpd_threads", 4)),
+            checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
+            check_route=check_route,
             **motion,
         )
+        if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
+            pace()
+            ctx.progress("return", 95.0)
+            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+            if grabbed["returned"]:
+                log("home, holding")
+            elif not self.mock and "PLANNING_FAILED" in (self.arm.last_error or ""):
+                # home refused at planning (PRESET_SHAPE: carried level, the arm cannot take home's shape):
+                # a streamed back-off along the push line, then cuRobo to the first carry pose it plans, held level
+                grabbed.update(self._carry(grabbed, log, motion))
+            else:
+                log(f"return skipped ({self.arm.last_error}) -- holding in place")
         return {**located, **grabbed}
+
+    def _carry(self, grabbed, log, motion):
+        """After a refused return home: BACK_OFF_M straight back along the approach on the ee_twist stream (the
+        line the push came in on, lifted; the force stop on), then go_to_ee_pose to the first of CARRY_POSES that
+        cuRobo plans, the tool's orientation as held (level) and held level on the way. A stop, or a move that fails
+        once it has started, holds where the arm is."""
+        why = self.arm.last_error
+        ee = np.asarray(self.arm.get_state()["ee_pos"], dtype=float)
+        p, quat = ee[:3], ee[3:7]
+        h = np.array([*np.asarray(grabbed.get("approach", [0, 0, 1]), dtype=float)[:2], 0.0])
+        out = {"backed_off": False, "carried_to": None}
+        if np.linalg.norm(h) < 1e-6:
+            log(f"return skipped ({why}) -- holding in place (no horizontal approach to back off along)")
+            return out
+        p_back = p - BACK_OFF_M * h / np.linalg.norm(h)
+        log(f"return home refused ({why}) -- streaming {BACK_OFF_M * 100:.0f} cm back to {np.round(p_back, 3)}")
+        try:
+            out["back_off_stream"] = grasp.stream.stream_move(
+                self.arm, grasp.stream.FilletPath(p, None, p_back), quat, BACK_OFF_SPEED_MPS, "back off", log
+            )
+            out["backed_off"] = True
+        except grasp.stream.Abort as e:
+            log(f"back off stopped ({e}) -- holding in place")
+            return out
+        for target in CARRY_POSES:
+            if self.arm.go_to_ee_pose(np.asarray(target), quat, "carry", orientation_hold=HOLD_LEVEL, **motion):
+                out["carried_to"] = list(target)
+                log(f"carried to {list(target)}, holding level")
+                return out
+            if "PLANNING_FAILED" not in (self.arm.last_error or ""):  # it moved and then failed: stay put
+                log(f"carry to {list(target)} failed ({self.arm.last_error}) -- holding in place")
+                return out
+            log(f"carry to {list(target)} refused at planning -- the next")
+        log("no carry pose planned -- holding where the back-off ended")
+        return out
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):
         from .camera import Camera

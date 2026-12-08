@@ -156,6 +156,7 @@ CFG = {
     "picker_view": False,  # the tappable spots; the picture picker's own tests turn it on
     "scene_color_topic": "/scene_camera/color/image_raw",
     "view_frames": 5,
+    "table_clear_topic": "",  # the segmenter's table first; odom3d's table_clear has its own tests
     "table_sam3_prompt": "",  # no SAM3 fallback; its own tests turn it on
     "sam3_service": "/perception/sam3/detect",
     "sam3_score_min": 0.5,
@@ -501,6 +502,68 @@ def test_the_picture_picker_falls_back_to_sam3_without_the_segmenters_table(make
     assert node._act.call_count == 1 and ctx.overlays  # placed from SAM3's picture
     said = [x["panel"]["message"] for x in ctx.sent if x["panel"]]
     assert said.index(ui.LOOKING) < said.index(ui.LOOKING_HARDER)  # told it's taking longer before SAM3's look
+
+
+def test_the_picture_picker_takes_the_table_from_odom3ds_table_clear(make):
+    grabbed = Mock()
+    grabbed.grab.side_effect = lambda *a, **k: spots.synthetic_scene()
+    camera = Mock(return_value=grabbed)
+    node, ctx = make([[press("place")]], mock=False, camera=camera)
+    node.cfg.update(picker_view=True, table_clear_topic="/perception/table_clear")
+    node.count_publishers = Mock(return_value=1)
+    node._place_here({}, ctx)
+    assert camera.call_args.args[-1] == "/perception/table_clear"  # subscribed: odom3d works it out only then
+    assert grabbed.grab.call_count == CFG["view_frames"] and all(c.kwargs["clear"] for c in grabbed.grab.call_args_list)
+    assert node._act.call_count == 1 and ctx.overlays
+
+
+def all_taken():
+    """odom3d's table_clear with no clear part: the whole top is taken."""
+    sc = spots.synthetic_scene()
+    return spots.Scene(sc.depth_m, sc.K, sc.T, sc.labels, [(spots.TAKEN_CLASS, 1)] + sc.objects[1:])
+
+
+@pytest.mark.parametrize(
+    "from_clear, clear_grabs",
+    [
+        (NoTableMask("odom3d didn't see the table"), 1),  # it tracks no table there
+        (RuntimeError("no new frame from the scene camera since the last one"), 1),  # it stopped publishing
+        (all_taken, CFG["view_frames"]),  # its table has no room
+    ],
+    ids=["no table", "stalled", "no room"],
+)
+def test_the_picture_picker_falls_back_to_the_segmenter_without_a_spot_from_table_clear(make, from_clear, clear_grabs):
+    """No spot from odom3d's table_clear, whatever the reason: the same look with the segmenter's table."""
+
+    def grab(*args, clear=False, **kwargs):
+        if not clear:
+            return spots.synthetic_scene()
+        if isinstance(from_clear, Exception):
+            raise from_clear
+        return from_clear()
+
+    grabbed = Mock()
+    grabbed.grab.side_effect = grab
+    node, ctx = make([[press("place")]], mock=False, camera=Mock(return_value=grabbed))
+    node.cfg.update(picker_view=True, table_clear_topic="/perception/table_clear")
+    node.count_publishers = Mock(return_value=1)
+    node._place_here({}, ctx)
+    sources = [c.kwargs["clear"] for c in grabbed.grab.call_args_list]
+    assert sources == [True] * clear_grabs + [False] * CFG["view_frames"]
+    assert node._act.call_count == 1 and ctx.overlays  # placed from the segmenter's picture
+
+
+def test_the_picture_picker_skips_a_table_clear_nobody_publishes(make):
+    """A deployment whose odom3d is from before table_clear: no wait for it, the segmenter's table as before."""
+    grabbed = Mock()
+    grabbed.grab.side_effect = lambda *a, **k: spots.synthetic_scene()
+    camera = Mock(return_value=grabbed)
+    node, ctx = make([[press("place")]], mock=False, camera=camera)
+    node.cfg.update(picker_view=True, table_clear_topic="/perception/table_clear")
+    node.count_publishers = Mock(return_value=0)
+    node._place_here({}, ctx)
+    assert camera.call_args.args[-1] == ""
+    assert not any(c.kwargs["clear"] for c in grabbed.grab.call_args_list) and node._act.call_count == 1
 
 
 def test_the_picture_picker_doesnt_ask_sam3_when_the_camera_is_down(make):

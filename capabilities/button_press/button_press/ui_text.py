@@ -131,9 +131,9 @@ RULES = (
         "Check that the arm driver is running normally.",
     ),
     (
-        r"can't write cuRobo's world|planner_world_dir .* not absolute|planner refused the microwave's collision world",
+        r"planner refused the microwave's collision boxes",
         "The planner couldn't load the microwave's model.",
-        "Check that the planner is running and shares its world folder with the button press, then try again.",
+        "Check that the planner is running, then try again.",
     ),
     (
         r"no collision model yet|world has no microwave in it yet",

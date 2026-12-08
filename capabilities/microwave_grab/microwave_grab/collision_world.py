@@ -5,7 +5,7 @@ finite door width and height; live cavity/body detection checks its registration
 """
 
 import json
-import uuid
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -117,27 +117,36 @@ def read_door(path):
     return data
 
 
+CLEAR_S = 3.0
+
+
 @contextmanager
-def loaded_world(arm, path, restore, load, log):
-    """Restore even if loading/acknowledgement fails or the action is cancelled."""
+def loaded_obstacles(arm, boxes, log):
+    """Install microwave boxes for a block and attempt cleanup even if the update is unanswered."""
+    outgoing = [{**box, "name": f"microwave_grab_{box['name']}"} for box in boxes]
     try:
-        message = load(arm, str(path), log)
+        ok, message = arm.set_obstacles(outgoing)
+        if not ok:
+            raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
         yield message
     finally:
-        ok, message = arm.set_world(restore, even_if_cancelled=True)
+        try:
+            ok, message = arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
+        except Exception as error:
+            ok, message = False, str(error)
         if not ok:
-            raise InvalidGeometry(f"STOPPED: could not restore cuRobo world {restore}: {message}")
+            log(f"WARNING: could not clear cuRobo microwave obstacles: {message}")
 
 
-def write_scene(directory, frame, layers, boxes, metadata):
-    directory = Path(directory)
-    if not directory.is_absolute() or not layers or not all(Path(p).is_absolute() for p in layers):
-        raise InvalidGeometry("planner world directory and floor layers must be absolute paths")
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"microwave_grab_{uuid.uuid4().hex}.yaml"
-    path.write_text(yaml.safe_dump(dict(base_frame=frame, layers=list(layers), obstacles=boxes), sort_keys=False))
-    path.with_suffix(".json").write_text(json.dumps(metadata, indent=2))
-    return path
+def read_saved_scene(path):
+    """Read the scene saved at grasp time; a record without obstacles predates them: re-run detection."""
+    try:
+        metadata = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise InvalidGeometry(f"saved microwave collision model unavailable: {error}") from error
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("obstacles"), list) or not metadata["obstacles"]:
+        raise InvalidGeometry("saved microwave scene has no obstacles; re-run detection")
+    return metadata
 
 
 def fixed_outer_bounds(opening, panel_width, border, left_wall):
@@ -149,17 +158,20 @@ def fixed_outer_bounds(opening, panel_width, border, left_wall):
     return [-width / 2 - panel_width, width / 2 + left_wall, -border, height + border]
 
 
-def check_local_path(checker, samples, dense, step_deg, clearance_m, checkpoint, phase, report=None):
+def check_local_path(
+    checker, samples, dense, step_deg, clearance_m, checkpoint, phase, report=None, fingers=(False, True)
+):
     """Reject local IK routes that touch the same shell/door boxes used by cuRobo.
 
-    Check both finger extremes; the held container itself is not represented.
+    Check the finger states in `fingers` (False fully open, True closed, a number: the knuckle angle in rad; default
+    both extremes); the held container itself is not represented.
     """
     if not np.isfinite(clearance_m) or clearance_m < 0:
         raise InvalidGeometry("clear_min must be finite and nonnegative")
     worst = None
     for index, q in enumerate(dense(samples, step_deg)):
         checkpoint()
-        for closed in (False, True):
+        for closed in fingers:
             distance, pair = checker.clearance(q, closed=closed)
             record = dict(
                 phase=phase,
@@ -182,31 +194,179 @@ def check_local_path(checker, samples, dense, step_deg, clearance_m, checkpoint,
         report(worst)
 
 
-def planner_layers(config_path):
-    """Expected persistent layers/counts from the same active config cuRobo loads."""
+# --- the whole cavity (cavity_model) ---------------------------------------------------------------------------
+# The take-out reaches in with the fingers stacked over and under the brim. Turned like that, cuRobo's gripper spheres
+# (robot.yaml, + collision_sphere_buffer) reach ~2 cm further up and down than the 2F-85's hull, and the planner pads
+# every pushed box by world_padding on top: with the cavity's real floor and ceiling in its world no grasp height is
+# feasible. So cuRobo gets the cavity with its floor lowered and ceiling raised by exactly the sphere excess at the
+# planned hand pose (measured each time, sphere_excess), and pre-shrunk by its padding (the same as no_pad_names,
+# without changing the planner's config); the true-size cavity goes to the PyBullet check of every in-cavity path.
+
+# The container holder's flat brim (BasicRAMMPContainerHolder.STL: a 3.8 mm flange 57.2-61.0 mm over its base, out to
+# r 83.8 mm, the wall under it at r <= 60.3 mm): its mid-plane over the glass the holder stands on, and its thickness.
+BRIM_ABOVE_GLASS = 0.059
+BRIM_THICKNESS = 0.0038
+THICK = (
+    0.06  # every cavity box grown outward (into the shell, the counter) to at least this, so pre-shrinking leaves a box
+)
+GRIPPER_PREFIX = "arm_robotiq_85_"
+
+
+def cavity_boxes(oven, opening, depth, recess, floor, outer, wall, comp_down=0.0, comp_up=0.0, thick=THICK):
+    """The open microwave around the cavity, in arm_mount: the control panel / right wall, the left wall, the ceiling,
+    the back, the bottom frame under the opening and the turntable glass `floor` over it. comp_down lowers the glass
+    and the bottom frame, comp_up raises the ceiling (sphere compensation; 0, 0 = true size)."""
+    width, height = opening
+    a0, a1, z0, z1 = np.asarray(outer, dtype=float)
+    values = [width, height, depth, recess, floor, wall, comp_down, comp_up, thick]
+    if not np.isfinite(values).all() or min(width, height, depth, recess, wall, thick) <= 0:
+        raise InvalidGeometry("invalid cavity dimensions")
+    if not (0 <= comp_down < floor + 0.05 and 0 <= comp_up < 0.05):
+        raise InvalidGeometry(f"implausible sphere compensation {comp_down:.3f} / {comp_up:.3f} m")
+    w2, back = width / 2, depth + wall
+    return [
+        oven.box("microwave_control_panel", (a0 - thick, -w2), (-recess, back + thick), (z0 - thick, z1 + thick)),
+        oven.box("microwave_left_wall", (w2, a1 + thick), (-recess, back + thick), (z0 - thick, z1 + thick)),
+        oven.box("microwave_top", (-w2, w2), (-recess, back + thick), (height + comp_up, z1 + thick)),
+        oven.box("microwave_bottom", (-w2, w2), (-recess, back + thick), (z0 - thick, -comp_down)),
+        oven.box("microwave_glass", (-w2, w2), (0.0, depth), (-thick, floor - comp_down)),
+        oven.box("microwave_back", (-w2, w2), (depth, back + thick), (0.0, height)),
+    ]
+
+
+def pre_shrink(boxes, padding, no_pad_names=()):
+    """Boxes the planner, padding each by `padding` per side, grows back to exactly these (the names it does not pad,
+    `no_pad_names`, unchanged)."""
+    out = []
+    for b in boxes:
+        if b["name"] in no_pad_names:
+            out.append(dict(b))
+            continue
+        dims = np.asarray(b["dims"], dtype=float) - 2 * float(padding)
+        if (dims <= 0.002).any():
+            raise InvalidGeometry(f"{b['name']} is too thin to pre-shrink by the planner's {padding:.3f} m padding")
+        out.append({**b, "dims": dims.tolist()})
+    return out
+
+
+def planner_boxes(boxes):
+    """`boxes` under the names cuRobo holds them by (loaded_obstacles')."""
+    return [{**box, "name": f"microwave_grab_{box['name']}"} for box in boxes]
+
+
+def planner_settings(config_path):
+    """(world_padding, robot.yaml path, no_pad_names) of the active planner config (RAMMP-CuRobo's defaults: padding
+    0.02, only "pedestal" unpadded)."""
     path = Path(config_path)
     config = yaml.safe_load(path.read_text())
-    layers = config.get("layers") if isinstance(config, dict) else None
-    if not isinstance(layers, list) or not layers:
-        raise InvalidGeometry("active planner config has no persistent collision layers")
-    expected = {}
-    for ref in layers:
-        if not isinstance(ref, str) or not ref:
-            raise InvalidGeometry("invalid planner collision layer path")
-        layer_path = Path(ref)
-        if not layer_path.is_absolute():
-            layer_path = path.parent / layer_path
-        layer = yaml.safe_load(layer_path.read_text())
-        name, obstacles = layer.get("layer"), layer.get("obstacles")
-        if (
-            not isinstance(name, str)
-            or not name
-            or name in expected
-            or not isinstance(obstacles, list)
-            or not obstacles
-        ):
-            raise InvalidGeometry("invalid or empty persistent collision layer")
-        if layer.get("meta", {}).get("frame") != "arm_mount":
-            raise InvalidGeometry("persistent collision layers must use arm_mount")
-        expected[name] = len(obstacles)
-    return expected
+    planner = config.get("planner") or {}
+    padding = float(planner.get("world_padding", 0.02))
+    no_pad = frozenset(planner.get("no_pad_names", ["pedestal"]) or [])
+    robot = Path(config.get("robot", "robot.yaml"))
+    return padding, robot if robot.is_absolute() else path.parent / robot, no_pad
+
+
+def robot_spheres(robot_yaml):
+    """{link: [(centre, radius + collision_sphere_buffer)]} of cuRobo's robot file."""
+    kin = yaml.safe_load(Path(robot_yaml).read_text())["robot_cfg"]["kinematics"]
+    buffer = float(kin.get("collision_sphere_buffer", 0.0))
+    return {
+        link: [(np.asarray(s["center"], dtype=float), float(s["radius"]) + buffer) for s in spheres]
+        for link, spheres in kin["collision_spheres"].items()
+    }
+
+
+def hand_extent(model, q, finger_angle, spheres):
+    """How far the gripper reaches below and above its tool frame at joints q, in arm_mount: (hull_down, hull_up,
+    sphere_down, sphere_up), m. The hull is the driver's URDF in the PyBullet sim with the fingers at `finger_angle`
+    (rad), measured by closest points to two horizontal slabs; the spheres are cuRobo's on the same links, with the
+    fingers open (cuRobo locks the gripper open)."""
+    import pybullet as p
+    from scipy.spatial.transform import Rotation
+
+    from . import place_motion
+
+    rb, cid = model.rb, model.rb.physics_client_id
+    base = model.scene.robot_base_pose
+    to_mount = Rotation.from_quat(base.orientation).inv()
+    links = {}
+    for j in range(p.getNumJoints(rb.robot_id, physicsClientId=cid)):
+        name = p.getJointInfo(rb.robot_id, j, physicsClientId=cid)[12].decode()
+        if name.startswith(GRIPPER_PREFIX):
+            links[name] = j
+    if not links:
+        raise InvalidGeometry("the arm model has no arm_robotiq_85_* links")
+    tool_z = float(model.fk(q)[2, 3])
+
+    def sphere_extremes():
+        place_motion.finger_clearance(rb, q, [], 0.0)  # sets the joints, gripper open
+        lo, hi = np.inf, -np.inf
+        for name, j in links.items():
+            if name not in spheres:
+                continue
+            state = p.getLinkState(rb.robot_id, j, computeForwardKinematics=True, physicsClientId=cid)
+            R = Rotation.from_quat(state[5]).as_matrix()
+            for centre, radius in spheres[name]:
+                c = to_mount.apply(np.asarray(state[4]) + R @ centre - np.asarray(base.position))
+                lo, hi = min(lo, c[2] - radius), max(hi, c[2] + radius)
+        return lo, hi
+
+    s_lo, s_hi = sphere_extremes()
+    slabs = []
+    try:
+        for side, z in (("below", tool_z - 0.40), ("above", tool_z + 0.40)):
+            box = dict(name=side, position=[0.0, 0.0, z], rpy_deg=[0.0, 0.0, 0.0], dims=[4.0, 4.0, 0.02])
+            slabs.append((side, z, place_motion._box_body(model, box)))
+        place_motion.finger_clearance(rb, q, [], float(finger_angle))
+        h_lo, h_hi = np.inf, -np.inf
+        for side, z, body in slabs:
+            for j in links.values():
+                pts = p.getClosestPoints(rb.robot_id, body, 0.6, linkIndexA=j, physicsClientId=cid)
+                if not pts:
+                    continue
+                d = min(pt[8] for pt in pts)
+                if side == "below":
+                    h_lo = min(h_lo, z + 0.01 + d)
+                else:
+                    h_hi = max(h_hi, z - 0.01 - d)
+    finally:
+        for _, _, body in slabs:
+            p.removeBody(body, physicsClientId=cid)
+    if not np.isfinite([s_lo, s_hi, h_lo, h_hi]).all():
+        raise InvalidGeometry("could not measure the gripper's extent")
+    return tool_z - h_lo, h_hi - tool_z, tool_z - s_lo, s_hi - tool_z
+
+
+def finger_gap(model, q, finger_angle):
+    """The fingertip links' clear distance (m) with the knuckle at `finger_angle` rad (PyBullet hull)."""
+    import pybullet as p
+
+    from . import place_motion
+
+    rb, cid = model.rb, model.rb.physics_client_id
+    place_motion.finger_clearance(rb, q, [], float(finger_angle))
+    tips = {}
+    for j in range(p.getNumJoints(rb.robot_id, physicsClientId=cid)):
+        name = p.getJointInfo(rb.robot_id, j, physicsClientId=cid)[12].decode()
+        if name in (GRIPPER_PREFIX + "left_finger_tip_link", GRIPPER_PREFIX + "right_finger_tip_link"):
+            tips[name] = j
+    if len(tips) != 2:
+        raise InvalidGeometry("the arm model has no 2F-85 fingertip links")
+    a, b = tips.values()
+    pts = p.getClosestPoints(rb.robot_id, rb.robot_id, 0.2, linkIndexA=a, linkIndexB=b, physicsClientId=cid)
+    if not pts:
+        raise InvalidGeometry("could not measure the fingertip gap")
+    return float(min(pt[8] for pt in pts))
+
+
+def sphere_compensation(extent, residual=0.002):
+    """(comp_down, comp_up): how far cuRobo's spheres overreach the hull, less `residual` (cuRobo stays this much more
+    cautious than the hull); never negative."""
+    hull_down, hull_up, sphere_down, sphere_up = extent
+    return max(0.0, sphere_down - hull_down - residual), max(0.0, sphere_up - hull_up - residual)
+
+
+def tool_band(glass_z, ceiling_z, extent, margin):
+    """(lowest, highest) tool height that keeps the hull `margin` off the glass and the ceiling."""
+    hull_down, hull_up = extent[0], extent[1]
+    return glass_z + hull_down + margin, ceiling_z - hull_up - margin

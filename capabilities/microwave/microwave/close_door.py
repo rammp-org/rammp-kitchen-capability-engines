@@ -26,6 +26,7 @@ has it during the sweep and the seat. The hand's tilt, the way it leans, the dis
 height are searched in that order of preference; the first that passes is run.
 """
 
+import contextlib
 import itertools
 import json
 import math
@@ -43,7 +44,7 @@ from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 
 # The goal's settings (the `close` action's schema) and their defaults.
 CLOSE_DEFAULTS = {
-    "push_force_n": 10.0,  # the push is done once the hand's force rises past this (the door against its frame)
+    "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "force_stop_n": 25.0,  # ... and stops at once past this, whatever it is pushing
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door file's door_open_deg
@@ -442,9 +443,10 @@ def stream_lines(arm, lines, clock=time):
 
 
 # -- the action -------------------------------------------------------------------------------------------------------
-def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, **settings):
+def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, **settings):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
-    scales the free moves (cuRobo's). Returns True when the door was pushed shut (or the dry run planned), False when
+    scales the free moves (cuRobo's). `pushing()`: a context entered for the streamed lines, the close's contact with
+    the door. Returns True when the door was pushed shut (or the dry run planned), False when
     a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
@@ -497,7 +499,8 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, **settings):
                 fk, None, q, s["force_stop_n"], s["force_stop_n"], offset=p["back_dir"] * BACK_OFF_M, carry_f0=True
             ),
         }
-        ran = stream_lines(ai, list(legs.values()))
+        with pushing():
+            ran = stream_lines(ai, list(legs.values()))
         for name, line in zip(legs, ran, strict=False):
             say(f"close: {name} ended: {line.why} (peak force {line.peak:.1f} N)")
             log.event(name, why=line.why, peak_n=line.peak, trace=[[float(v) for v in t] for t in line.trace[::10]])

@@ -45,6 +45,7 @@ GLOBALS = {
     "MOCK_CONTAINER_POINT_M",
     "MOCK_CONTAINER_OBJ",
     "MOCK_TOOL_T_CAM",
+    "FREE_SPACE_SETTLE_S",
 }
 FUNCTIONS = {"_PhaseCtx", "MockOutcome"}
 METHODS = {"_ui_run", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
@@ -162,8 +163,9 @@ def load():
         "grasp": SimpleNamespace(
             Abort=Abort,
             ROUTES=("streamed", "planned"),
+            GRASP_SOURCES=("ring", "gpd"),
             APPROACH_RADIUS_M=0.1,
-            approach_yaw=lambda c: 30.0,
+            approach_yaw=lambda c, around_deg=None: 30.0 if around_deg is None else around_deg,
             grasp_orientation=lambda yaw_deg=0.0: np.eye(3),
             view_joints=lambda *a: None,  # no seed: the view by pose, on the mock arm
             grab=_fake_grasp_grab,
@@ -176,7 +178,7 @@ def load():
         "np": np,
         "SimpleNamespace": SimpleNamespace,
         "IMPEDANCE": "impedance",
-        "HOLD_LEVEL": 0,
+        "HOLD_LEVEL": 1,  # GoToPreset.Goal.HOLD_LEVEL
         "time": time,
     }
     exec(compile(module, str(NODE), "exec"), scope)
@@ -247,7 +249,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
     """The node with `_grab` and `_sensors` replaced (the real execute -> _direct around them): `_grab` reports
     `steps` ((phase, pct) as grab's ctx.progress), then raises `error` or returns `result`. `node.calls`: each
     _direct (action_id, params); `node.made`: each set of sensors subscribed; `node.grabs`: the sensors each grab
-    got."""
+    got; `node.selections`: each grab's use_selection."""
     node = scope["Capability"]()
     node.mock = False
     node.model = object()  # loaded
@@ -255,7 +257,7 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
     node.cfg = {"allow_execute": True, "impedance_gains": "default", **cfg}
     node.get_logger = Mock(return_value=Mock())
     node.fake_ctx = ctx
-    node.calls, node.made, node.grabs = [], [], []
+    node.calls, node.made, node.grabs, node.selections, node.sources = [], [], [], [], []
     outcomes = list(error) if isinstance(error, list) else [error]
 
     def sensors():
@@ -263,8 +265,12 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
         node.made.append(made)
         return made
 
-    def grab(wrist, scene_cam, detections, execute, log, run_ctx, motion, route, radius, mock_outcome=None):
+    def grab(
+        wrist, scene_cam, detections, execute, log, run_ctx, motion, route, radius, mock_outcome, use_selection, **kw
+    ):
         node.grabs.append((wrist, scene_cam, detections))
+        node.sources.append(kw.get("grasp_source"))
+        node.selections.append(use_selection)
         for phase, pct in steps:
             run_ctx.progress(phase, pct)
         outcome = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
@@ -276,9 +282,9 @@ def make(scope, ctx, steps=(), result=None, error=None, **cfg):
 
     real_direct = node._direct
 
-    def direct(action_id, params, run_ctx, sensors=None):
+    def direct(action_id, params, run_ctx, sensors=None, use_selection=True):
         node.calls.append((action_id, params))
-        return real_direct(action_id, params, run_ctx, sensors)
+        return real_direct(action_id, params, run_ctx, sensors, use_selection)
 
     node._direct, node._grab, node._sensors = direct, grab, sensors
     return node
@@ -291,6 +297,9 @@ class _MockArm:
 
     last_error = "mock: no driver"
 
+    def __init__(self):
+        self.presets = []  # each go_to_preset's (args, kwargs)
+
     def not_ready(self):
         return None
 
@@ -298,6 +307,7 @@ class _MockArm:
         return True
 
     def go_to_preset(self, *a, **kw):
+        self.presets.append((a, kw))
         return True
 
     def go_to_ee_pose(self, *a, **kw):
@@ -359,6 +369,13 @@ def test_a_skipped_lift_is_said_on_done(scope):
     assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RAISED
 
 
+def test_a_failed_return_home_is_said_on_done(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx, steps=GRAB_STEPS, result={"executed": True, "raised": True, "returned": False})
+    run(scope, node, ctx)
+    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED
+
+
 def stop_now(run_ctx):
     """The user presses Stop while the arm moves: the cancel stops the motion and the arm call raises Cancelled,
     as self.arm does."""
@@ -375,6 +392,7 @@ def stop_now(run_ctx):
         ([("approach", 30.0)], "at or near the tupperware's brim; nothing is held"),
         ([("approach", 30.0), ("grasp", 70.0)], "it may be holding the tupperware"),
         ([("raise", 85.0)], "closed on the brim: check by eye"),
+        ([("raise", 85.0), ("return", 95.0)], "on the way back: check by eye"),
     ],
 )
 def test_stop_cancels_and_says_what_the_hand_holds(scope, steps, holds):
@@ -658,8 +676,8 @@ def test_mock_phase_s_paces_each_step_that_does_not_fail(scope):
     t0 = time.monotonic()
     out = node.execute("grab", {"execute": True}, ctx)
     assert out["mock"] and out["executed"]
-    # 8 reported steps, 7 of mock_phase_s's waits between them (none after the last)
-    assert time.monotonic() - t0 >= 7 * 0.05
+    # 9 reported steps, 8 of mock_phase_s's waits between them (none after the last)
+    assert time.monotonic() - t0 >= 8 * 0.05
 
 
 def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
@@ -721,6 +739,25 @@ def test_grab_writes_gripper_holding_as_the_gripper_closes(scope):
     assert ctx.world_writes == [{"gripper": {"holding": "food_container_1"}}]
 
 
+def test_grab_returns_home_holding_level_after_the_lift(scope):
+    """The real _grab: the start's home is HOLD_NONE (nothing held), the return after the lift is HOLD_LEVEL."""
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert node.arm.presets == [(("home",), {}), (("home",), {"orientation_hold": scope["HOLD_LEVEL"]})]
+    assert ctx.phases[-2:] == ["raise", "return"]
+    assert out["returned"] is True
+
+
+def test_grab_does_not_return_home_without_the_lift(scope):
+    ctx = FakeCtx()
+    node = make_mock(scope, ctx, mock_fail_repeat=0)
+    scope["grasp"].grab = lambda *a, **kw: {"executed": True, "raised": False}
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert node.arm.presets == [(("home",), {})]  # the start's only
+    assert "returned" not in out
+
+
 def test_grab_does_not_write_world_state_without_a_selected_instance(scope):
     """A standalone/direct goal (never activated: instance_id stays "") leaves world state untouched, same as
     box_opening's own guard."""
@@ -729,6 +766,159 @@ def test_grab_does_not_write_world_state_without_a_selected_instance(scope):
     node.instance_id = ""
     node.execute("grab", {"execute": True}, ctx)
     assert ctx.world_writes == []
+
+
+def make_real(scope, ctx, selected):
+    """The node with the REAL _grab on a real (not mock) run: a mock arm, fake sensors and detector, and
+    scene.selected_container giving `selected` (the orchestrator's detection in the arm's frame, or None)."""
+    node = make_mock(scope, ctx)
+    node.mock, node.model = False, object()  # the detector: loaded
+    # neither the table's free space nor the route check: no camera, table_clear or robot description here (the
+    # free-space tests below turn it on with a stand-in free_space)
+    node.cfg.update(approach_free_space=False, check_streamed_route=False)
+    node.world_state_snapshot = {"objects": {"food_container_1": {"last_pose": {"x": 1.0}}}}
+    wrist = Mock(name="wrist", set_upright=lambda: 1)
+    node._sensors = lambda: (wrist, Mock(name="scene_cam"), Mock(name="detections"))
+    node._model = lambda: node.model
+    node.records = []
+    scope["scene"].selected_container = lambda record, camera: node.records.append(record) or selected
+    scope["scene"].tool_T_cam = lambda arm, camera: (np.eye(3), np.zeros(3))
+    scope["scene"].locate_container = lambda detections, camera: (
+        np.array([0.6, 0.1, 0.2]),
+        SimpleNamespace(instance_id="food_container_7", score=0.9),
+    )
+    return node
+
+
+def test_grab_goes_straight_to_the_view_on_the_orchestrators_detection(scope):
+    """The selected container's record (the activate's world state) gives the point: no home, no locate."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert node.records == [{"last_pose": {"x": 1.0}}]
+    assert ctx.phases[0] == "view" and "home" not in ctx.phases and "locate" not in ctx.phases
+    assert node.arm.presets == [(("home",), {"orientation_hold": scope["HOLD_LEVEL"]})]  # the return's only
+    assert out["container"] == "food_container_1" and out["container_point"] == [0.5, -0.1, 0.3]
+
+
+def test_grab_goes_home_and_finds_the_container_itself_without_a_fresh_detection(scope):
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=None)
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert ctx.phases[:3] == ["home", "locate", "view"]
+    assert node.arm.presets[0] == (("home",), {})
+    assert out["container"] == "food_container_7" and out["container_point"] == [0.6, 0.1, 0.2]
+
+
+def with_free_space(scope, node, free_angles):
+    """approach_free_space on: the sensors carry a table_clear subscription, free_space is a stand-in whose
+    free_angles is `free_angles`, and approach_yaw records the angle it is given."""
+    node.cfg.update(approach_free_space=True, approach_sweep_deg=[0.0, 90.0], approach_step_deg=15.0)
+    wrist, scene_cam, detections = node._sensors()
+    node._sensors = lambda: (wrist, scene_cam, detections, Mock(name="table_clear"))
+    scope["free_space"] = SimpleNamespace(
+        SWEEP_DEG=(0.0, 90.0),
+        STEP_DEG=15.0,
+        sweep=lambda lo, hi, step: [hi - k * step for k in range(int((hi - lo) / step) + 1)],
+        free_angles=free_angles,
+    )
+    node.arounds = []
+    scope["grasp"].approach_yaw = lambda c, around_deg=None: node.arounds.append(around_deg) or 30.0
+
+
+def test_grab_approaches_at_the_largest_free_angle_on_the_table(scope):
+    """With the table's free space, the approach takes the largest angle whose corridor is on clear table (the
+    sweep handed over largest first), and the result carries every angle's ranking."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    ranked = [{"around": a, "free_fraction": f, "free": f >= 1.0} for a, f in ((90.0, 0.97), (75.0, 1.0), (60.0, 1.0))]
+    asked = []
+
+    def free_angles(table_clear, camera, c, angles, log, after=None):
+        asked.append(angles)
+        homes.append(len(node.arm.presets))
+        afters.append(after)
+        return [r["around"] for r in ranked if r["free"]], ranked
+
+    homes, afters = [], []
+    with_free_space(scope, node, free_angles)
+    out = node.execute("grab", {"execute": True}, ctx)
+    assert asked == [[90.0, 75.0, 60.0, 45.0, 30.0, 15.0, 0.0]]
+    assert node.arounds[0] == 75.0  # the largest free one
+    assert out["free_space"] == ranked and out.get("raised")
+    # the selection's path went home before reading it, and asked for a table_clear from after it got there
+    assert node.arm.presets[0] == (("home",), {}) and homes == [1]
+    assert afters[0] is not None and afters[0] > 0
+
+
+def test_free_space_from_home_false_reads_it_where_the_arm_is(scope):
+    """free_space_from_home: false keeps the selection's path straight to the view: no home before the free space."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    afters = []
+
+    def free_angles(table_clear, camera, c, angles, log, after=None):
+        afters.append(after)
+        return [0.0], [{"around": 0.0, "free_fraction": 1.0, "free": True}]
+
+    with_free_space(scope, node, free_angles)
+    node.cfg.update(free_space_from_home=False)
+    node.execute("grab", {"execute": True}, ctx)
+    assert afters == [None]
+    assert ctx.phases[0] == "view" and node.arm.presets == [(("home",), {"orientation_hold": scope["HOLD_LEVEL"]})]
+
+
+def test_a_dry_run_reads_the_free_space_without_moving_home(scope):
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    afters = []
+
+    def free_angles(table_clear, camera, c, angles, log, after=None):
+        afters.append(after)
+        return [0.0], [{"around": 0.0, "free_fraction": 1.0, "free": True}]
+
+    with_free_space(scope, node, free_angles)
+    # the dry run plans the view after the free space: refused there, which ends it
+    node.arm.plan_to_pose = Mock(return_value=SimpleNamespace(success=False, error="IK_FAIL", message="IK_FAIL"))
+    with pytest.raises(EngineError):
+        node.execute("grab", {"execute": False}, ctx)
+    assert afters == [None] and node.arm.presets == []
+
+
+def test_no_free_angle_on_the_table_refuses_before_the_view(scope):
+    """No angle's corridor on clear table (an obstacle beside the container, the table's edge, a wall): refused at
+    locate, the arm never goes to the view."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+
+    def blocked(*a, **kw):
+        raise scope["grasp"].Abort("no clear approach on the table between +0° and +90° round the container")
+
+    with_free_space(scope, node, blocked)
+    with pytest.raises(EngineError, match="no clear approach on the table"):
+        node.execute("grab", {"execute": True}, ctx)
+    # home (to read the free space with the arm out of the scene camera's view), then refused: never the view
+    assert "view" not in ctx.phases and node.arm.presets == [(("home",), {})]
+
+
+def test_free_space_without_its_subscription_refuses(scope):
+    """approach_free_space on but no table_clear subscription (the sensors made without it): refused, never assumed
+    free."""
+    ctx = FakeCtx()
+    node = make_real(scope, ctx, selected=np.array([0.5, -0.1, 0.3]))
+    node.cfg.update(approach_free_space=True)
+    with pytest.raises(EngineError, match="no /perception/table_clear subscription"):
+        node.execute("grab", {"execute": True}, ctx)
+    assert "view" not in ctx.phases
+
+
+def test_a_ui_retry_finds_the_container_itself(scope):
+    """The first try may start from the orchestrator's detection; a retry (that point's try failed) never does."""
+    ctx = FakeCtx(answers=["retry", "retry"])
+    error = EngineError("refused", "ring not seen stably (2/5 good frames)", True)
+    node = make(scope, ctx, steps=[("view", 5.0), ("detect", 0.0)], error=[error, error, None])
+    run(scope, node, ctx)
+    assert node.selections == [True, False, False]
 
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
@@ -742,7 +932,7 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
 
 
 def test_every_reported_step_has_words():
-    for phase, pct in GRAB_STEPS:
+    for phase, pct in [*GRAB_STEPS, ("return", 95.0)]:
         text, bar = UI_TEXT.progress(phase, pct)
         assert text.endswith(".") and bar is not None
     assert UI_TEXT.progress("grab", 100.0, "mock: nothing detected or moved")[1] is None

@@ -21,9 +21,6 @@ container:
   # args replace the CMD and the node never starts. Run the node's executable
   # (`ros2 run`), never `ros2 launch`, which rejects them.
   command: ["ros2", "run", "grab_container", "grab_container_node"]
-  # The ring detector's weights (model_path) on the flatbot; they are not in the image.
-  volumes:
-    - /home/snorlax/oxo:/models:ro
   # The ring detector's YOLO runs on the GPU (the mock has none and needs none).
   gpus: all
 # Defaults for every value a deployment may change per robot or from the sheppy
@@ -35,8 +32,8 @@ params:
   # false: every goal is a dry run (grab: detect and plan; park: report), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # The YOLO segmentation weights with the ring's `grabber` class (the volume above).
-  model_path: /models/best.pt
+  # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
+  model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the
   # colour image's frame_id.
   color_topic: /wrist_camera/color/image_raw
@@ -45,20 +42,54 @@ params:
   camera_frame: ""
   # The scene segmenter (rammp-perception) and the scene camera it runs on: the container's
   # coarse position, before the wrist camera's view.
-  detections_topic: /perception/object_detections
+  detections_topic: /perception/object_detections_raw
   scene_color_topic: /scene_camera/color/image_raw
   scene_camera_info_topic: /scene_camera/color/camera_info
   scene_depth_topic: /scene_camera/depth/image_rect_raw
   # The grasp point along the approach from the brim's outer edge (m; negative: short of it).
   grasp_depth_m: -0.005
   # The grasp target's nudge off the detected brim edge (m, arm frame): the wrist camera's calibration error.
-  grasp_offset_m: [0.0, 0.0, 0.0]
+  grasp_offset_m: [-0.008, 0.0, -0.021]
   # Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above.
-  grasp_around_deg: 30.0
+  grasp_around_deg: -45.0
+  # Set false to opt out of whole-route preflight for executing streamed grabs.
+  check_streamed_route: true
+  # The route a goal without a "route" param takes (the UI's tap sends none): streamed, planned or hybrid
+  # (cuRobo to the pre-grasp, a streamed push, a streamed raise; docs/interface.md).
+  default_route: streamed
+  # The approach's angle round the brim from the table's free space (odom3d's /perception/table_clear): the
+  # angles in approach_sweep_deg (degrees round the brim from the point nearest the arm's base, counter-clockwise
+  # from above; the farthest from 0 first) whose corridor on the table is clear go into the preflight, in that
+  # order. Free: clear table, the blind spot and the container's own not-clear ring round it, and over the
+  # table box's near edge from the arm's side; past its other sides (a wall, a fridge, a microwave) is blocked. false (the default:
+  # the daily profile runs no odom3d): the preflight's own order from grasp_around_deg.
+  approach_free_space: false
+  approach_sweep_deg: [0.0, 90.0]
+  approach_step_deg: 15.0
+  table_clear_topic: /perception/table_clear
+  # An executing grab goes home before it reads the free space, and uses a table_clear from after it got there: an
+  # arm parked low over the table hides it from the scene camera and reads as an obstacle. false: read it where the
+  # arm is (the orchestrator's selection then goes straight to the view).
+  free_space_from_home: true
+  # The corridor each angle needs free, and what counts as free in it (m from the brim's edge or the container's
+  # centre; docs/interface.md, "Approach angle"). Floats: write 0.25, not a bare integer.
+  free_space_corridor_length_m: 0.25   # back from the brim's edge along the approach
+  free_space_corridor_width_m: 0.12    # across it
+  free_space_free_fraction: 1.0        # of its points free: all of them
+  free_space_blind_spot_m: 0.1643      # unseen table this close to the container's centre is free
+  free_space_own_red_m: 0.1443         # not-clear table this close to it is the container's own
+  free_space_edge_band_m: 0.06         # unseen table this far inside the table box's near side is over the edge
+  free_space_edge_end_m: 0.12          # ... except this close to that side's ends (a cabinet or a post beside it)
   # The streamed approach's and raise's speeds (and the approach's turning rate) x this.
   stream_speed_scale: 1.0
   # New frames whose brim edges must agree.
   detect_frames: 5
+  # Where the brim's edge comes from: ring (the YOLO ring detector) or gpd (GPD on the wrist depth, in the
+  # gripper's plane; the ring detector when it finds no grasp). gpd is opt-in until attended runs confirm it on
+  # the black-brim tupperware. A goal's grasp_source overrides it.
+  grasp_source: ring
+  # GPD's CPU threads, for the second or two it runs at the view.
+  gpd_threads: 4
   # The driver's impedance profile for `impedance` goals: default, soft, medium or stiff.
   impedance_gains: default
   # the mock only (mock: true): every failure grab can really report, cycled through once each (in the order
@@ -119,7 +150,8 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
-# self.arm opens /setpoint/twist and /setpoint/gripper only during an action, so they are not declared
+# self.arm opens /setpoint/twist, /setpoint/joint_velocity (the checked streams) and /setpoint/gripper only during
+# an action, so they are not declared
 publishes: [/grab_container/status]
 subscribes:
   - /joint_states
@@ -134,4 +166,5 @@ subscribes:
   - /scene_camera/color/image_raw
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
-  - /perception/object_detections
+  - /perception/object_detections_raw
+  - /perception/table_clear

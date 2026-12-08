@@ -23,16 +23,9 @@ container:
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/microwave_place/lib/microwave_place/microwave_place_node"]
   # state_dir: the plans, the start position and the descent recordings, kept across restarts.
-  # worlds_dir: cuRobo's world files, written here and loaded by the planner by their path, so it is
-  # mounted at the SAME path here and in the planner's container.
   volumes:
     - /config/microwave_place:/config/microwave_place
     - /tmp/microwave_data:/microwave_data
-    - /home/snorlax/.ros/rammp_box_opening/worlds:/home/snorlax/.ros/rammp_box_opening/worlds
-  # door_common writes the temporary door world here; the planner must see the same directory.
-  environment:
-    RAMMP_DOOR_WORLD_DIR: /home/snorlax/.ros/rammp_box_opening/worlds
-    RAMMP_DOOR_WORLD_PLANNER_DIR: /home/snorlax/.ros/rammp_box_opening/worlds
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
@@ -95,13 +88,10 @@ params:
   clear_min: 0.01
   # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
   tilt_max_deg: 2.0
-  # cuRobo's world files go here; the planner's container must see this directory at the SAME path
-  worlds_dir: /home/snorlax/.ros/rammp_box_opening/worlds
   # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
   # (side shift + transit + line in, one motion) and the back-out
   insert_speed: 0.16
-  # cuRobo approach: world path resolved by the planner, plus fraction of planned speed.
-  take_approach_world: /config/robot/curobo/world.yaml
+  # cuRobo approach and exit speeds as fractions of planned speed.
   take_approach_speed_scale: 0.3
   take_exit_speed_scale: 0.3
   take_pullback_m: 0.05
@@ -110,7 +100,6 @@ params:
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door
   fridge_take_home_joints: [1.7983872612549572, -0.5358160803622591, -2.9606020101579813, -2.1476276445790226, 1.7739526517270365, 1.9205603088945604, 0.04363323129985824]
-  fridge_take_approach_world: /config/robot/curobo/world.yaml
   fridge_grasp_up: 0.035
   fridge_reach_in: 0.30
   fridge_accept_unmodeled_door: false

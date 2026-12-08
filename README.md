@@ -230,6 +230,7 @@ What the engine gives you:
 | `self.base`                                                  | The drive base (see [below](#selfbase-baseinterface))                                                               |
 | `self.mock`                                                  | True when the `mock` parameter is set, meaning there is no hardware                                                 |
 | `self.instance_id`                                           | The object the engine was activated on                                                                              |
+| `self.world_state_snapshot`                                  | The orchestrator's world state at that activate: `["objects"][self.instance_id]` has perception's pose of it        |
 | `create_action_subscription(msg_type, topic, callback, qos)` | Like `Node.create_subscription`, but the subscription exists only until the action ends. Call it inside `execute()` |
 | `create_action_publisher(msg_type, topic, qos)`              | The same, for a publisher                                                                                           |
 | `create_action_tf_buffer()`                                  | A `tf2_ros.Buffer` that stays up to date until the action ends. Use it instead of a `TransformListener`             |
@@ -298,14 +299,17 @@ raw_joints()
 move_joints(knots, cart_lengths=None, speed_scale=1.0, impedance=None, monitor=None)
 move_cartesian(traj, impedance=None, speed_scale=1.0)
 go_to_ee_pose(pos, quat, label="go_to_ee_pose", speed_scale=None, *,
-              orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None)
+              orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None,
+              gripper=None)
 go_to_joint_config(q, label="go_to_joint_config", speed_scale=None, *,
-                   control_mode=POSITION, gains=None, feedback=None)
-go_to_preset(name, speed_scale=None, *, control_mode=POSITION, gains=None, feedback=None)
+                   control_mode=POSITION, gains=None, feedback=None, gripper=None)
+go_to_preset(name, speed_scale=None, *,
+             orientation_hold=HOLD_NONE, control_mode=POSITION, gains=None, feedback=None,
+             gripper=None)
 go_to_ee_poses(targets, label="go_to_ee_poses", *,
-               control_mode=POSITION, gains=None, feedback=None)
+               control_mode=POSITION, gains=None, feedback=None, gripper=None)
 go_to_joint_configs(targets, label="go_to_joint_configs", *,
-                    control_mode=POSITION, gains=None, feedback=None)
+                    control_mode=POSITION, gains=None, feedback=None, gripper=None)
 gripper(position, timeout_s=4.0, force=None, *, speed=None)
 execute_command(cmd)
 ```
@@ -325,6 +329,30 @@ execute_command(cmd)
 | `execute_command`                            | Runs a `cornell_commands` command: `JointCommand`, `CartesianTrajectoryCommand`, `OpenGripperCommand` or `CloseGripperCommand`            |
 | `last_error`, `last_path`, `monitor_stopped` | The last refusal or failure; the tool path the last move measured, as `[(t, x, y, z)]`; whether its monitor stopped it                    |
 
+**The gripper with a move.** Every `go_to_*` move, and
+`execute_joint_trajectory`, takes `gripper=`: a position from 0 (open) to 1
+(closed), or a `GripperTarget` to set the force or speed too. The fingers move
+while the arm does, and the call returns once the arm has arrived and the
+fingers have stopped:
+
+```python
+self.arm.go_to_ee_pose(pos, quat, "over the door", gripper=1.0)
+```
+
+- The fingers start when the arm starts to move, not while cuRobo plans. A
+  plan that fails does not move them.
+- In a move through several targets they start with the first leg.
+- If the move fails or is cancelled, the call does not wait for the fingers.
+  Fingers that have started finish their stroke, as after a cancelled
+  `gripper()`.
+- The fingers get 4 s to stop, as in `gripper()`. After that the call returns
+  without them.
+- As with `gripper()`, "stopped" does not mean "reached the position": fingers
+  that close on an object stop short of it. Read `gripper_state()` to judge a
+  grasp.
+
+Use it instead of running `gripper()` in a thread of your own.
+
 **The driver methods** expose the arm driver directly. Instead of returning
 `False`, they raise one of the `ArmError` exceptions.
 
@@ -335,7 +363,8 @@ not_ready() -> str | None
 robot_description() -> str
 execute_joint_trajectory(names, points, *, path_tolerance=None, goal_tolerance=None,
                          goal_time_tolerance=0.0, control_mode=POSITION, preemption=QUEUE,
-                         gains=None, speed_scale=1.0, feedback=None) -> TrajectoryResult
+                         gains=None, speed_scale=1.0, feedback=None,
+                         gripper=None) -> TrajectoryResult
 stream(controller, gains=None, timeout_s=None)  # use as: with self.arm.stream(...) as s:
 list_controllers() -> list[Controller]
 set_gains(gains) -> (accepted, message)
@@ -343,26 +372,31 @@ plan_to_pose(pos, quat, start_joints, hold=HOLD_NONE) -> Plan
 plan_to_joints(q_goal, start_joints) -> Plan
 blend(legs, blend_radius, speed_scale=None, hold=None, hold_orientation=None) -> Plan
 set_world(world, *, even_if_cancelled=False) -> (success, message)
+set_obstacles(boxes, *, even_if_cancelled=False) -> (success, message)
 ```
 
-| Name                                                   | What it does                                                                                                                                                                          |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `joint_states()`, `ee_state()`, `gripper_state()`      | The latest message from that topic, as a dataclass. `age_s` says how old it is. Raises `StateTimeout` if none arrives or it is too old                                                |
-| `control_status()`, `stream_status()`, `diagnostics()` | The same, for `/control_status`, `/stream_status` and `/diagnostics`                                                                                                                  |
-| `not_ready()`                                          | Why the arm must not be commanded right now (for example, it is e-stopped), or None if it can be                                                                                      |
-| `robot_description()`                                  | The driver's URDF                                                                                                                                                                     |
-| `execute_joint_trajectory`                             | The driver's trajectory action, with all its options. `points` is a list of `(t, positions, velocities)`, sent exactly as you give it                                                 |
-| `stream`                                               | Opens a streaming session. Call `s.send(setpoint)` at least every `timeout_s`. When the `with` block ends, the arm holds still and the session closes                                 |
-| `list_controllers()`                                   | The driver's streaming controllers, and whether each can be opened now                                                                                                                |
-| `set_gains`                                            | Sets the session's default impedance gains                                                                                                                                            |
-| `plan_to_pose`, `plan_to_joints`                       | Asks cuRobo for a plan without moving the arm                                                                                                                                         |
-| `blend`                                                | cuRobo's one trajectory through several planned legs, still moving through each junction whose `blend_radius` > 0. Plans only; the Plan's `corner_m` says how close each corner comes |
-| `set_world`                                            | Replaces cuRobo's collision world with a packaged world or a world YAML. `even_if_cancelled`: still waits for the answer once cancelled, to put a world back as the action ends       |
+| Name                                                   | What it does                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `joint_states()`, `ee_state()`, `gripper_state()`      | The latest message from that topic, as a dataclass. `age_s` says how old it is. Raises `StateTimeout` if none arrives or it is too old                                                                                                                                                                                                              |
+| `control_status()`, `stream_status()`, `diagnostics()` | The same, for `/control_status`, `/stream_status` and `/diagnostics`                                                                                                                                                                                                                                                                                |
+| `not_ready()`                                          | Why the arm must not be commanded right now (for example, it is e-stopped), or None if it can be                                                                                                                                                                                                                                                    |
+| `robot_description()`                                  | The driver's URDF                                                                                                                                                                                                                                                                                                                                   |
+| `execute_joint_trajectory`                             | The driver's trajectory action, with all its options. `points` is a list of `(t, positions, velocities)`, sent exactly as you give it                                                                                                                                                                                                               |
+| `stream`                                               | Opens a streaming session. Call `s.send(setpoint)` at least every `timeout_s`. When the `with` block ends, the arm holds still and the session closes                                                                                                                                                                                               |
+| `list_controllers()`                                   | The driver's streaming controllers, and whether each can be opened now                                                                                                                                                                                                                                                                              |
+| `set_gains`                                            | Sets the session's default impedance gains                                                                                                                                                                                                                                                                                                          |
+| `plan_to_pose`, `plan_to_joints`                       | Asks cuRobo for a plan without moving the arm                                                                                                                                                                                                                                                                                                       |
+| `blend`                                                | cuRobo's one trajectory through several planned legs, still moving through each junction whose `blend_radius` > 0. Plans only; the Plan's `corner_m` says how close each corner comes                                                                                                                                                               |
+| `set_world`                                            | Replaces cuRobo's collision world with a packaged world or a world YAML. `even_if_cancelled`: still waits for the answer once cancelled, to put a world back as the action ends                                                                                                                                                                     |
+| `set_obstacles`                                        | Makes `boxes` the boxes added to cuRobo's collision world (each `name`, `position`, `rpy_deg`, `dims` in `arm_mount`, as in a world YAML), replacing any added before. The robot's own world stays. This is how a capability puts what it sees into the planner's world; it clears them as it ends with `set_obstacles([], even_if_cancelled=True)` |
 
 The constants and dataclasses are in `capability_engine.arm`:
 
 - `HOLD_NONE`, `HOLD_LEVEL`, `HOLD_FIXED`: how much of the tool's orientation a
-  planned path keeps.
+  planned path keeps. `go_to_preset` takes `HOLD_NONE` (the preset's joints) or
+  `HOLD_LEVEL` for carrying a container: the tool keeps the tilt it had at the
+  start (level only if the container starts level), and the arm ends near the
+  preset's joints, not on them.
 - `POSITION`, `IMPEDANCE`: stiff or compliant control.
 - `QUEUE`, `LATEST_WINS`: whether a new trajectory waits for the running one or
   replaces it.
@@ -374,6 +408,8 @@ The constants and dataclasses are in `capability_engine.arm`:
   may fail to plan.
 - `JointTarget(joints, blend_radius=0.0, speed_scale=None)`: one target of
   `go_to_joint_configs`.
+- `GripperTarget(position, force=None, speed=None)`: a move's `gripper`, with
+  `gripper()`'s `force` and `speed`. `None` uses the default.
 
 Other modules:
 
@@ -469,9 +505,9 @@ capabilities/<name>/             one ament_python package per capability (`make 
   package.xml, setup.py, setup.cfg
   <name>/node.py                the capability: a CapabilityEngine subclass
   launch/<name>.launch.py       what both the native build and the image run
-  Dockerfile                    FROM a pinned rammp-base / rammp-cuda tag (2.2.0-jp6), built from the repo root
+  Dockerfile                    FROM a pinned rammp-base / rammp-cuda tag (2.4.0-jp6), built from the repo root
   rammp-alternative.yaml        the real alternative: sheppy's schema plus `tier`
-  rammp-alternative.mock.yaml   same topics, no hardware — CI smoke-tests this one
+  rammp-alternative.mock.yaml   same topics, no hardware — `make smoke` tests this one
   docs/interface.md             the page rammp-docs pulls; keep its headings
 ```
 
@@ -483,12 +519,13 @@ plus an owner line in `.github/CODEOWNERS`.
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pre-commit`               | Ruff (lint + format, no `print`), clang-format, hadolint, mdformat, actionlint, file hygiene, no large files or keys                          |
 | `checks`                   | the files above exist; fragments are schema-valid; mock topics equal real topics; pinned base; owner in CODEOWNERS; **sheppy loads the node** |
-| `smoke (<capability>)`     | on arm64, the mock stays up, every declared `publishes` topic appears, and it exits on SIGTERM within 5 s                                     |
 | `tier: demo-ready` (extra) | image pinned to a release tag or digest (never `:dev`/`:main`/`:latest`), and a `/…/status` health topic                                      |
 
 Not machine-checkable, so it is on the PR author and the owner: a
 hardware-in-the-loop pass (attended, human on the e-stop) before a capability
 is marked `demo-ready`, and an on-call owner for the demo.
 
-Merges to `dev` and `main` publish images tagged with the branch name and commit
-SHA. A `v*` tag publishes semver tags for demo profiles to pin.
+PRs run only `checks` and `pre-commit` (under a minute). Run the image build,
+`make smoke CAP=<name>` and, when you touch `capability_engine/`, `make test-arm`
+yourself before asking for review, and say so in the PR. Merges to `dev` and
+`main` build and publish images tagged with the branch name and commit SHA. A `v*` tag publishes semver tags for demo profiles to pin.

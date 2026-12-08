@@ -490,6 +490,37 @@ def test_services(arm_env):
     assert bytes(req.token) == TOKEN
     assert arm.set_world("kitchen") == (True, "")
     assert fake.requests["set_world"][-1].world == "kitchen"
+    box = {
+        "name": "door",
+        "position": [0.5, -0.1, 0.3],
+        "rpy_deg": [90.0, 0.0, 90.0],
+        "dims": [0.02, 0.4, 0.6],
+    }
+    shelf = {"name": "shelf", "position": [0.6, 0.0, 0.1], "dims": [0.3, 0.3, 0.01]}
+    assert arm.set_obstacles([box, shelf]) == (True, "")
+    req = fake.requests["update_scene"][-1]
+    assert req.frame_id == "arm_mount" and req.replace and list(req.remove) == []
+    door, shelf = req.boxes
+    assert door.name == "door" and shelf.name == "shelf"
+    p, o, d = door.pose.position, door.pose.orientation, door.dims
+    assert [p.x, p.y, p.z] == [0.5, -0.1, 0.3] and [d.x, d.y, d.z] == [0.02, 0.4, 0.6]
+    # cuRobo's euler_deg_to_quat_xyzw (fixed axes x, then y, then z): (90, 0, 90) -> all 0.5;
+    # rotating about the moving axes instead would give y = -0.5
+    assert [o.x, o.y, o.z, o.w] == pytest.approx([0.5, 0.5, 0.5, 0.5])
+    o = shelf.pose.orientation  # no rpy_deg: upright, as in a world YAML
+    assert [o.x, o.y, o.z, o.w] == [0.0, 0.0, 0.0, 1.0]
+    assert arm.set_obstacles([]) == (True, "")  # clears the boxes
+    assert (
+        fake.requests["update_scene"][-1].replace
+        and len(fake.requests["update_scene"][-1].boxes) == 0
+    )
+    ctx = FakeCtx()  # a capability clearing its boxes as a cancelled action ends
+    arm.end_action()
+    arm.begin_action(ctx, TOKEN)
+    ctx.cancel()
+    with pytest.raises(Cancelled):
+        arm.set_obstacles([])
+    assert arm.set_obstacles([], even_if_cancelled=True) == (True, "")
 
 
 @pytest.mark.parametrize("accept", [True, False], ids=["opened_late", "refused_late"])

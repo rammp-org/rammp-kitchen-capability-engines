@@ -11,7 +11,8 @@ container:
   # To give make_sim() a model, append "mock_urdf:=/path/to/robot.urdf" (arm.mock_urdf).
   command: ["ros2", "launch", "grab_container", "grab_container.launch.py", "mock:=true"]
 # No `params:` here: they would need `ros2 run`, and this fragment uses `ros2 launch` for mock:=true.
-# self.arm opens /setpoint/twist and /setpoint/gripper only during an action, so they are not declared
+# self.arm opens /setpoint/twist, /setpoint/joint_velocity (the checked streams) and /setpoint/gripper only during
+# an action, so they are not declared
 publishes: [/grab_container/status]
 subscribes:
   - /joint_states
@@ -26,4 +27,5 @@ subscribes:
   - /scene_camera/color/image_raw
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
-  - /perception/object_detections
+  - /perception/object_detections_raw
+  - /perception/table_clear

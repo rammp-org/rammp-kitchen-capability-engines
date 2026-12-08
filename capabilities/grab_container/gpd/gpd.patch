@@ -1,0 +1,57 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,7 +26,7 @@
+ # set(CMAKE_CXX_FLAGS "-frename-registers -Ofast -march=native -fopenmp -fPIC -Wno-deprecated -Wenum-compare") # no improvement
+ 
+ #set(CMAKE_CXX_FLAGS "-fopenmp -fPIC -Wno-deprecated -Wenum-compare -Wno-ignored-attributes -std=c++17")
+-set(CMAKE_CXX_FLAGS "-O3 -march=native -mtune=intel -msse4.2 -mavx2 -mfma -flto -fopenmp -fPIC -Wno-deprecated -Wenum-compare -Wno-ignored-attributes -std=c++17")
++set(CMAKE_CXX_FLAGS "-O3 -flto -fopenmp -fPIC -Wno-deprecated -Wenum-compare -Wno-ignored-attributes -std=c++17")
+ 
+ ## Specify additional locations of header files
+ include_directories(include ${PCL_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
+diff --git a/src/detect_grasps.cpp b/src/detect_grasps.cpp
+--- a/src/detect_grasps.cpp
++++ b/src/detect_grasps.cpp
+@@ -66,6 +66,24 @@
+               << "\n";
+   }
+ 
++  // samples_file (optional): points, one "x y z" per line, round which to look for grasps, in place of points
++  // sampled at random from the whole cloud
++  std::string samples_file = config_file.getValueOfKeyAsString("samples_file", "");
++  if (!samples_file.empty()) {
++    std::ifstream in(samples_file.c_str());
++    std::vector<Eigen::Vector3d> pts;
++    double x, y, z;
++    while (in >> x >> y >> z) {
++      pts.push_back(Eigen::Vector3d(x, y, z));
++    }
++    Eigen::Matrix3Xd samples(3, pts.size());
++    for (size_t i = 0; i < pts.size(); i++) {
++      samples.col(i) = pts[i];
++    }
++    cloud.setSamples(samples);
++    std::cout << "Loaded " << pts.size() << " samples from " << samples_file << "\n";
++  }
++
+   GraspDetector detector(config_filename);
+ 
+   // Preprocess the point cloud.
+@@ -80,7 +98,15 @@
+   }
+ 
+   // Detect grasp poses.
+-  detector.detectGrasps(cloud);
++  // one line per selected grasp (the hand's position, its approach, binormal (closing) and axis in the cloud's
++  // frame, the width between the fingers, the classifier's score), for a caller to parse
++  std::vector<std::unique_ptr<candidate::Hand>> grasps = detector.detectGrasps(cloud);
++  for (size_t i = 0; i < grasps.size(); i++) {
++    const candidate::Hand &h = *grasps[i];
++    const Eigen::Vector3d p = h.getPosition(), a = h.getApproach(), b = h.getBinormal(), x = h.getAxis();
++    printf("GRASP %zu score %.4f width %.4f pos %.5f %.5f %.5f approach %.5f %.5f %.5f binormal %.5f %.5f %.5f axis %.5f %.5f %.5f\n",
++           i, h.getScore(), h.getGraspWidth(), p(0), p(1), p(2), a(0), a(1), a(2), b(0), b(1), b(2), x(0), x(1), x(2));
++  }
+ 
+   return 0;
+ }

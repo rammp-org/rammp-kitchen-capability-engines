@@ -1344,29 +1344,35 @@ class Runner:
             # merged [retreat, home] group that meant re-planning `home` at
             # transit speed against an interaction world, whose obstacles
             # are deliberately capped (review 2026-08-28).
-            ok, msg = self.client.set_world(leg.world_path or leg.world)
-            if not ok:
-                log.info("REFUSED replan of %s — set_world failed: %s" % (leg.name, msg))
-                return None, next_chain
-            kind, *rest = leg.target
-            inside = goal_refusal(leg.target, live)
-            if inside is not None:
-                # never sent: the planner may plan in an empty world (approach.goal_refusal)
-                log.info("REFUSED replan of %s — its goal puts the arm inside %s" % (leg.name, inside))
-                return None, next_chain
-            n_refused = len(getattr(self.client, "refusals", ()))
-            n_busy = getattr(self.client, "busy_retries", 0)
-            t_plan = time.monotonic()
-            if kind == "pose":
-                off = float(rest[2]) if len(rest) > 2 else 0.0
-                plan = self.client.plan_to_pose(rest[0], rest[1], live, approach_offset_m=off)
-            else:
-                plan = self.client.plan_to_joints(rest[0], live)
-            plan_s = time.monotonic() - t_plan
-            # a way HOME is re-planned with the run's table in the planner's world (worlds.py): its own back
-            back = getattr(self.client, "planner_own_world", None)
-            if back is not None:
-                back()
+            try:
+                ok, msg = self.client.set_world(leg.world_path or leg.world)
+                if not ok:
+                    log.info("REFUSED replan of %s — set_world failed: %s" % (leg.name, msg))
+                    return None, next_chain
+                kind, *rest = leg.target
+                inside = goal_refusal(leg.target, live)
+                if inside is not None:
+                    # never sent: the planner may plan in an empty world (approach.goal_refusal)
+                    log.info("REFUSED replan of %s — its goal puts the arm inside %s" % (leg.name, inside))
+                    return None, next_chain
+                n_refused = len(getattr(self.client, "refusals", ()))
+                n_busy = getattr(self.client, "busy_retries", 0)
+                t_plan = time.monotonic()
+                if kind == "pose":
+                    off = float(rest[2]) if len(rest) > 2 else 0.0
+                    plan = self.client.plan_to_pose(rest[0], rest[1], live, approach_offset_m=off)
+                else:
+                    plan = self.client.plan_to_joints(rest[0], live)
+                plan_s = time.monotonic() - t_plan
+            finally:
+                # a way HOME is re-planned with the run's table box in the planner's world (worlds.py): cleared,
+                # the plan made, its goal refused or its planning ended by an exception
+                back = getattr(self.client, "planner_own_world", None)
+                if back is not None:
+                    try:
+                        back()
+                    except Exception as e:  # never in place of how the replan ended; the box stays held
+                        log.info("the table box was not cleared after the replan of %s (%s)" % (leg.name, e))
             # the run record keeps what was planned at flight: the plan this
             # leg now flies, or the one that failed, in a note of its own —
             # the failure's row shows the leg's old plan, or none (lazy)

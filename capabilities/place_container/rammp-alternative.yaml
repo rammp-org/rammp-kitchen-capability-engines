@@ -145,13 +145,17 @@ params:
   scene_depth_topic: /scene_camera/depth/image_rect_raw
   scene_info_topic: /scene_camera/color/camera_info
   detections_topic: /perception/object_detections_raw
+  # The picture's table first from odom3d's table_clear (rammp-perception#35): the clear part of each table it
+  # tracks, what stands on it carved out with 2 cm round it. The segmenter's table when nothing publishes it
+  # (an older odom3d), odom3d tracks no table there, or it gives no spot. "" = the segmenter's first.
+  table_clear_topic: /perception/table_clear
   # place_here's picker as a picture (place_container/table_view.py): the table as a coloured point cloud seen from
   # above at an angle, where the container fits shaded green, its outline at the spot with the most room; Place
   # here places there. false = the tappable spots on the camera image. view_frames: frames fused for it.
   picker_view: true
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
-  # No spot from the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from
+  # No spot from odom3d's or the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from
   # SAM3's masks of this prompt, asked only then (/perception/sam3/detect, ~0.65 s a frame). "" = no fallback.
   table_sam3_prompt: table top
   sam3_service: /perception/sam3/detect
@@ -226,11 +230,13 @@ params:
   "ui_bridge_node_name": "ui_bridge_node"
 publishes: [/place_container/status]
 subscribes:
-  # place_here's tap-to-place (during that action only): the scene camera's depth and camera_info, the scene
-  # segmenter's detections (the table's mask), tf (arm_mount <- the camera); and the run bag's camera topics
+  # place_here's tap-to-place (during that action only): the scene camera's depth and camera_info, odom3d's
+  # table_clear and the scene segmenter's detections (the table's masks), tf (arm_mount <- the camera); and the
+  # run bag's camera topics
   - /tf
   - /tf_static
   - /scene_camera/color/image_raw
   - /scene_camera/color/camera_info
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
+  - /perception/table_clear

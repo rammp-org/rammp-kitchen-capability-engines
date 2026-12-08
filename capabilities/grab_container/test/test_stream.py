@@ -119,7 +119,7 @@ Q_VIEW = Rotation.from_euler("xyz", [0, 40, 20], degrees=True).as_quat()
 Q_GRASP = Rotation.from_euler("xyz", [0, 80, 0], degrees=True).as_quat()
 
 
-def test_stream_move_follows_the_path_and_turns_before_the_straight(clock):
+def test_unchecked_move_uses_twist_and_turns_before_the_straight(clock):
     path = stream.FilletPath(VIEW, PRE, GRASP, 0.10, 0.04)
     arm = FakeArm(clock, VIEW, Q_VIEW)
     out = stream.stream_move(arm, path, Q_GRASP, 0.02, "approach", lambda s: None)
@@ -154,3 +154,54 @@ def test_stream_move_stops_on_force(clock):
     with pytest.raises(stream.Abort, match="force"):
         stream.stream_move(arm, stream.FilletPath(GRASP, None, GRASP + [0, 0, 0.06]), Q_GRASP, 0.015, "raise", print)
     assert arm.closed and arm.tool()[2] < GRASP[2] + 0.06 - 0.005
+
+
+def test_checked_deviation_matches_arc_fraction_and_wraps_joint_angles():
+    t = np.array([0.0, 1.0, 4.0])
+    q = np.zeros((3, 7))
+    q[:, 0] = np.deg2rad(179.0)
+    q[1, 1] = np.deg2rad(35.0)
+    reference = stream.JointReference(types.SimpleNamespace(t=t, q=q, qd=np.zeros_like(q)))
+    actual = q[1].copy()
+    actual[0] = np.deg2rad(-179.0)
+    actual[1] += np.deg2rad(4.0)
+    reference.velocity(1.0, 4.0, actual)
+    reference.velocity(4.0, 4.0, q[-1])
+    np.testing.assert_allclose(np.degrees(reference.maximum), [2, 4, 0, 0, 0, 0, 0], atol=1e-10)
+
+
+@pytest.mark.parametrize("fault", ["joint error", "force"])
+def test_checked_joint_stream_stops_and_holds(clock, fault):
+    class JointArm(FakeArm):
+        def raw_joints(self):
+            q = np.zeros(7)
+            if fault == "joint error" and self.sent:
+                q[3] = np.deg2rad(5.0)
+            return q
+
+        @contextmanager
+        def stream(self, controller):
+            assert controller == stream.JOINT_CONTROLLER
+
+            def send(q):
+                np.testing.assert_allclose(q, np.zeros(7))
+                self.sent += 1
+
+            try:
+                yield types.SimpleNamespace(send=send)
+            finally:
+                self.closed = True
+
+    arm = JointArm(
+        clock,
+        GRASP,
+        Q_GRASP,
+        force=lambda t: np.array([0, 0, 20 if fault == "force" and t > 0 else 0]),
+    )
+    path = stream.FilletPath(GRASP, None, GRASP + [0, 0, 0.06])
+    checked = types.SimpleNamespace(t=np.array([0.0, 1.0]), q=np.zeros((2, 7)), qd=np.zeros((2, 7)))
+    lines = []
+    with pytest.raises(stream.Abort, match=fault):
+        stream.stream_move(arm, path, Q_GRASP, 0.015, "raise", lines.append, checked=checked)
+    assert arm.sent == 1 and arm.closed
+    assert len(lines) == 1 and lines[0].startswith("raise joint deviation max")

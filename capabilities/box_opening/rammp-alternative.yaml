@@ -108,20 +108,17 @@ params:
   # runs/console-<stamp>.log of the state folder, and the console is the flight view)
   full_console: false
   # the run's measured table handed to the planner while a way HOME is planned, and at no other time
-  # (docs/interface.md, "The planner's world"). `planner_worlds_as` is the folder the PLANNER's container
-  # mounts read-only for it, as that container names it, e.g. /box_opening for a planner volume
-  #   - <state_dir on the host>/planner_worlds:/box_opening:ro
-  # "" (the default): box opening sends the planner no world. `planner_worlds_dir` is the same folder as
-  # this node writes it; "" = planner_worlds under state_dir
-  planner_worlds_as: ""
-  planner_worlds_dir: ""
-  # how the arm flies the free air before the press: "position" (the default since 2026-12-04, owner:
-  # "implement all changes and fixes": the look and the way in's free-air lines in position control, at the
-  # free-air lines' own speed, about half a second's stand while the springs come in, then the press on
-  # them as ever: the arm follows its path closely, and does not give way to what it meets in the air) or
-  # "impedance" (every leg in the driver's joint impedance, one motion to under the button, as flown
-  # 2026-11-12). "position" is not flown yet. Any other value is refused before anything runs
-  air_control: position
+  # (docs/interface.md, "The planner's world"): one box through /rammp_curobo/update_scene, cleared when
+  # the plans are made. false (the default): box opening sends the planner nothing
+  planner_table_box: false
+  # how the arm flies the free air: "impedance" (the default: every leg in the driver's joint impedance, the
+  # home and the wrist's looks at their flown pace, as flown 2026-11-12 to 12-04) or "position" (the looks, the
+  # free-air lines and the home in position control, at 0.8 of the joint limits and the home at the limit where
+  # body_layers is set, about half a second's stand while the springs come in before the press, then the
+  # press, the grip's contact and the set-down on them as ever: the arm follows its path closely, and does not
+  # give way to what it meets in the air). "position" is not flown yet: a deployment sets it for attended runs,
+  # and it becomes the default once it has flown. Any other value is refused before anything runs
+  air_control: impedance
   # the look's aim taken while the arm flies to the look pose (docs/interface.md, "The aim in flight"):
   # "off" (the default: none taken in flight), "shadow" (taken and recorded beside the aim from the look pose,
   # which decides as before; the run record's aim_moving rows say how far apart the two are) or "on" (the one

@@ -6,10 +6,10 @@
 #   make test-arm [ARGS=...]
 FROM ros:humble-ros-base
 
-# Pins. Interfaces is the release tag rammp-base 2.2.0-jp6 carries, so these tests and the
-# images compile the same contract; curobo is a full SHA; kinova_gen3_description is dev.
-ARG INTERFACES_REF=v2.1.0
-ARG CUROBO_REF=10ad896883158247039a8bd850bcabcab016a50d
+# Pins. Interfaces is the release tag rammp-base 2.4.0-jp6 carries, so these tests and the
+# images compile the same contract; curobo is its release tag; kinova_gen3_description is dev.
+ARG INTERFACES_REF=v2.3.0
+ARG CUROBO_REF=v2.1.0
 ARG KINOVA_REF=2546edbab9cda031cdfe82b33289f05e01341f88
 ARG DEPLOYMENTS_REF=9e0cd960fd7e1876a8a592b8fdb33a27da82a734
 # feeding-deployment microwave-wip: the students' Cornell arm model.
@@ -37,13 +37,13 @@ RUN printf '%s\n' '#!/bin/sh' 'set -e' \
 WORKDIR /ws
 RUN mkdir src \
     && fetch-commit rammp-org/rammp-interfaces-ros2 ${INTERFACES_REF} /tmp/interfaces \
-    && cp -r /tmp/interfaces/rammp_arm_interfaces /tmp/interfaces/rammp_base_interfaces \
+    && cp -R /tmp/interfaces/rammp_arm_interfaces /tmp/interfaces/rammp_base_interfaces \
         /tmp/interfaces/rammp_common_interfaces /tmp/interfaces/rammp_orchestrator_interfaces \
         /tmp/interfaces/rammp_ui_bridge_interfaces src/ \
     && fetch-commit rammp-org/RAMMP-CuRobo ${CUROBO_REF} /tmp/curobo \
-    && cp -r /tmp/curobo/rammp_curobo_interfaces src/ \
+    && cp -R /tmp/curobo/rammp_curobo_interfaces src/ \
     && fetch-commit rammp-org/kinova-gen3-ros2 ${KINOVA_REF} /tmp/kinova \
-    && cp -r /tmp/kinova/kinova_gen3_description src/ \
+    && cp -R /tmp/kinova/kinova_gen3_description src/ \
     && rm -rf /tmp/interfaces /tmp/curobo /tmp/kinova
 
 RUN . /opt/ros/humble/setup.sh && colcon build --event-handlers console_direct-
@@ -53,7 +53,7 @@ RUN git clone -q --filter=blob:none --no-checkout https://github.com/dhyi-svg/fe
     && git -C /tmp/fd sparse-checkout set src/feeding_deployment/assets/robot \
     && git -C /tmp/fd checkout -q ${CORNELL_REF} \
     && mkdir -p /fixtures \
-    && cp -r /tmp/fd/src/feeding_deployment/assets/robot /fixtures/cornell \
+    && cp -R /tmp/fd/src/feeding_deployment/assets/robot /fixtures/cornell \
     && rm -rf /tmp/fd
 
 # One URDF per robot, rendered from its mount.yaml exactly as description.launch.py does.

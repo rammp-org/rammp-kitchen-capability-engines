@@ -88,7 +88,7 @@ class Leg:
     # goes out: what wants the arm at rest at that instant (the grip's
     # close-up record, reach_lid_off._grip_shot). Its return is not kept.
     when_still: object = field(default=None, compare=False, repr=False)
-    world_path: str = None  # generated world YAML to push (SetWorld wants a path)
+    world_path: str = None  # the world the planner holds for this leg, by name (PlannerClient.set_world)
     # MOTION legs planned with a vertical approach: (index into traj.points,
     # joints) of the waypoint the final straight line starts from, at rest.
     waypoint: tuple = None

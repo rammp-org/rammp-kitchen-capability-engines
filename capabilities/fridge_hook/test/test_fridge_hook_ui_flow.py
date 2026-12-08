@@ -13,7 +13,7 @@ import threading
 import time
 import types
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import yaml
@@ -41,6 +41,8 @@ ui_text = _ui_text()
 
 UI_NAMES = {
     "UI_DRIVE",
+    "UI_START_SPEED",
+    "CLOSE_BASE_SEATED",
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
@@ -50,6 +52,7 @@ UI_NAMES = {
 }
 UI_METHODS = {
     "_ui_run",
+    "_ui_close_base",
     "_ui_close_move",
     "_ui_can_retry",
     "_ui_maybe_holding",
@@ -156,6 +159,9 @@ def wait_until(cond, timeout=2.0):
 
 
 OK = {"executed": True, "note": ""}
+START_CALL = ("go_to_start", {"execute": True, "speed": 0.5})
+OPEN_CALL = ("open", {"execute": True, "speed": 0.7})
+DRIVING_OPEN_CALL = ("open", {"execute": True, "speed": 0.7, "drive_base": True, "base_speed": 0.03})
 
 
 class Flow:
@@ -229,31 +235,41 @@ def until_stopped(flow, drove=False):
 # -- success -------------------------------------------------------------------------------------------------------
 
 
-def test_go_to_fridge_moving_panel_has_stop_then_done():
-    f = Flow(OK)
-    assert f.press("go_to_start_ui") == OK
-    assert f.calls == [("go_to_start", {"execute": True, "speed": 0.7})]
-    moving, done = f.ctx.sent
-    assert moving == {"title": "Go to fridge", "message": "Moving the arm to the fridge.", "buttons": [STOP]}
-    assert done["message"] == "The arm is in front of the fridge." and done["buttons"] == [DONE]
-    assert f.clock.t < 1.0  # ended at Done
+@pytest.mark.parametrize("button, open_call", [("open_door", OPEN_CALL), ("open_door_drive", DRIVING_OPEN_CALL)])
+def test_open_runs_both_legs_under_one_moving_panel(button, open_call):
+    f = Flow()
+
+    def moving(action_id, params):
+        assert f.ctx.sent == [
+            {"title": "Open fridge", "message": "Opening the fridge door. The arm is moving.", "buttons": [STOP]}
+        ]
+        return OK
+
+    _with_outcomes(f, moving, moving)
+    assert f.press(button) == OK
+    assert f.calls == [START_CALL, open_call]
+    moving_panel, done = f.ctx.sent
+    assert moving_panel["buttons"] == [STOP]
+    assert done["message"] == "Fridge door opened." and done["buttons"] == [DONE]
 
 
-def test_open_with_no_wheelchair_move():
-    f = Flow(OK)
-    f.press("open_door_ui")
-    assert f.ctx.messages() == ["Opening the fridge door. The arm is moving.", "Fridge door opened."]
+def test_open_goes_on_when_the_arm_is_already_at_the_start_pose():
+    f = Flow({"executed": False, "note": "already at the fridge start pose: nothing moved"}, OK)
+    assert f.press("open_door") == OK
+    assert f.calls == [START_CALL, ("open", {"execute": True, "speed": 0.7})]
+    assert f.ctx.messages()[-1] == "Fridge door opened."
+    assert f.clock.t < 1.0
 
 
 def test_a_done_notice_waits_at_most_its_timeout():
     f = Flow(OK, answers=[None])
-    assert f.press("close_door_ui") == OK
+    assert f.press("close_door") == OK
     assert NOTICE_S <= f.clock.t < NOTICE_S + 1.0
 
 
 def test_mock_says_no_arm_motion():
-    f = Flow({"executed": False, "mock": True}, mock=True)
-    f.press("open_door_ui")
+    f = Flow(OK, {"executed": False, "mock": True}, mock=True)
+    f.press("open_door")
     assert f.ctx.messages()[-1] == "Mock: fridge door opened. No arm motion."
 
 
@@ -262,33 +278,34 @@ def test_mock_says_no_arm_motion():
 
 def test_stop_during_the_open_requires_supported_recovery():
     f = Flow()
-    f = _with_outcomes(f, until_stopped(f))
+    f = _with_outcomes(f, OK, until_stopped(f))
     with pytest.raises(Cancelled):
-        f.press("open_door_ui")
+        f.press("open_door")
     assert f.ctx.cancelled()
     stopped = f.ctx.sent[-1]
     assert stopped["title"] == "Open fridge: stopped"
     assert stopped["message"].startswith(STOPPED_MESSAGE)
     assert "Have the site operator secure the door" in stopped["message"]
     assert stopped["buttons"] == [DONE]
-    assert len(f.calls) == 1
+    assert f.calls == [START_CALL, OPEN_CALL]
 
 
 def test_stop_during_go_to_start_has_no_handle_note():
     f = Flow()
     f = _with_outcomes(f, until_stopped(f))
     with pytest.raises(Cancelled):
-        f.press("go_to_start_ui")
+        f.press("open_door")
+    assert f.calls == [START_CALL]
     assert f.ctx.sent[-1]["message"] == STOPPED_MESSAGE
 
 
 def test_stop_after_the_wheelchair_drove_says_so():
     f = Flow()
-    f = _with_outcomes(f, until_stopped(f, drove=True))
+    f = _with_outcomes(f, OK, until_stopped(f, drove=True))
     with pytest.raises(Cancelled):
-        f.press("close_door_drive_ui")
+        f.press("open_door_drive")
     assert "The wheelchair has already moved" in f.ctx.sent[-1]["message"]
-    assert "handle" not in f.ctx.sent[-1]["message"]  # the close doesn't grasp
+    assert f.calls == [START_CALL, DRIVING_OPEN_CALL]
 
 
 def test_a_stop_that_ends_as_an_engine_error_is_not_retried_or_reported_twice():
@@ -297,12 +314,13 @@ def test_a_stop_that_ends_as_an_engine_error_is_not_retried_or_reported_twice():
     def out(action_id, params):  # a motion that returns False on a cancel: _execute raises "stopped"
         f.ctx.tap("stop")
         assert wait_until(f.ctx.cancelled)
-        return EngineError("stopped", "the open stopped short -- the arm holds where it is", True)
+        return EngineError("stopped", "the move to the fridge stopped short -- the arm holds where it is", True)
 
     f = _with_outcomes(f, out)
     with pytest.raises(EngineError, match="stopped short"):
-        f.press("open_door_ui")
-    assert len(f.calls) == 1
+        f.press("open_door")
+    assert f.calls == [START_CALL]
+    assert f.ctx.sent[-1]["message"] == STOPPED_MESSAGE
     assert [p["title"] for p in f.ctx.sent] == ["Open fridge", "Open fridge: stopped"]
 
 
@@ -315,7 +333,7 @@ def test_an_orchestrator_cancel_shows_no_panel_after_the_motion():
 
     f = _with_outcomes(f, out)
     with pytest.raises(Cancelled):
-        f.press("open_door_ui")
+        f.press("open_door")
     assert [p["buttons"] for p in f.ctx.sent] == [[STOP]]
 
 
@@ -336,15 +354,15 @@ def drives(flow, move, then=OK):
 
 def test_the_panel_says_the_wheelchair_is_driving_then_goes_back():
     f = Flow()
-    f = _with_outcomes(f, drives(f, 0.12))
-    assert f.press("close_door_drive_ui") == OK
+    f = _with_outcomes(f, OK, drives(f, 0.12))
+    assert f.press("open_door_drive") == OK
     moving, driving, again, done = f.ctx.sent
     assert (
         driving["message"] == "The wheelchair is driving itself straight back, away from the fridge, about 12 cm. "
         "Press Stop to stop it."
     )
     assert driving["buttons"] == [STOP] and again == moving
-    assert done["message"] == "Fridge door closed."
+    assert done["message"] == "Fridge door opened."
 
 
 def test_stop_while_the_wheelchair_drives_says_it_moved():
@@ -357,9 +375,9 @@ def test_stop_while_the_wheelchair_drives_says_it_moved():
             assert wait_until(f.ctx.cancelled)
             raise Cancelled()
 
-    f = _with_outcomes(f, out)
+    f = _with_outcomes(f, OK, out)
     with pytest.raises(Cancelled):
-        f.press("open_door_drive_ui")
+        f.press("open_door_drive")
     assert "forward, toward the fridge, about 5 cm" in f.ctx.sent[1]["message"]
     assert f.ctx.sent[-1]["title"] == "Open fridge: stopped"
     assert "The wheelchair has already moved" in f.ctx.sent[-1]["message"]
@@ -368,7 +386,7 @@ def test_stop_while_the_wheelchair_drives_says_it_moved():
 
 class DriveFlow(Flow):
     """Flow with the node's own execute() and _execute(), so its drive_chair (drive_base) is the one under test. The
-    close's planning and motion (close_door.run) are scripted to drive the wheelchair `move` m through drive_chair;
+    open and close are scripted to drive the wheelchair `move` m through drive_chair;
     base_drive.move_chair is a fake base that records the panel up while it drives, and runs `during(flow)` there."""
 
     def __init__(self, move, during=None, **kw):
@@ -388,7 +406,13 @@ class DriveFlow(Flow):
                 drive_chair(move)
             return True
 
+        def open_run(arm, planner, execute, *, drive_chair=None, **settings):
+            if drive_chair is not None:
+                drive_chair(move)
+            return True
+
         self.close_door.run, self.close_door.GOAL_SETTINGS = close_run, ()
+        self.push_open.NEXT_STEP, self.push_open.FINAL_ANGLE_DEG = "", None
         scope = load(
             NODE,
             UI_NAMES,
@@ -406,6 +430,7 @@ class DriveFlow(Flow):
             BaseError=type("BaseError", (Exception,), {}),
             SweepBlocked=type("SweepBlocked", (Exception,), {}),
             open_door=types.SimpleNamespace(
+                run=open_run,
                 Infeasible=type("Infeasible", (Exception,), {}),
                 StagingRequired=type("StagingRequired", (Exception,), {}),
             ),
@@ -418,7 +443,9 @@ class DriveFlow(Flow):
                 RUNS_DIR="runs",
             ),
             rammp_arm=types.SimpleNamespace(FRAME="base_link"),
+            relocalize=types.SimpleNamespace(capture_reference=lambda arm: None),
             shared_open=types.SimpleNamespace(configure=lambda **k: None),
+            np=types.SimpleNamespace(radians=lambda degrees: degrees),
             partial=__import__("functools").partial,
         )
         node = self.node = scope["Capability"]()
@@ -427,7 +454,6 @@ class DriveFlow(Flow):
             {
                 "allow_execute": True,
                 "base_max_speed": 0.15,
-                "base_max_distance": 0.35,
                 "chair_back_dir": (0, 0, 1),
             },
         )
@@ -436,9 +462,19 @@ class DriveFlow(Flow):
         node.ctx = self.ctx
         node.arm = node.base = node.sam3 = None
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
-        node.cfg.update(detect_camera="wrist", camera_frame="", sam3_prompts=(), sam3_threshold=0.5)
-        node._planner_world = lambda: types.SimpleNamespace(restore=lambda: None)
-        node._contact_expected = lambda execute: contextlib.nullcontext()
+        node.cfg.update(
+            start_joints_deg=[0.0] * 7,
+            door_normal="handle_model",
+            detect_camera="wrist",
+            camera_frame="",
+            sam3_prompts=(),
+            sam3_threshold=0.5,
+        )
+        node._go_to_start = lambda ctx, execute, speed, note, step: OK
+        node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
+        node._contact_expected = lambda execute, action_id: contextlib.nullcontext()
+        node._contact = Mock()  # the driver's contact thresholds: test_fridge_hook_contact_thresholds.py
+        node._open_contact = lambda on: None
         self.ctx.progress = lambda *a, **k: None
         self.ctx.update_object = lambda *a, **k: None
 
@@ -453,15 +489,15 @@ DRIVING_12CM = (
 
 def test_the_real_drive_runs_under_the_driving_panel_then_the_moving_panel_again():
     f = DriveFlow(0.12)
-    result = f.press("close_door_drive_ui")
+    result = f.press("open_door_drive")
     assert result["executed"] is True
     assert f.drives == [{"move": 0.12, "speed": 0.03, "execute": True}]
-    assert f.panels_while_driving == [{"title": "Close fridge", "message": DRIVING_12CM, "buttons": [STOP]}]
+    assert f.panels_while_driving == [{"title": "Open fridge", "message": DRIVING_12CM, "buttons": [STOP]}]
     assert f.ctx.messages() == [
-        "Closing the fridge door. The arm is moving.",
+        "Opening the fridge door. The arm is moving.",
         DRIVING_12CM,
-        "Closing the fridge door. The arm is moving.",
-        "Fridge door closed.",
+        "Opening the fridge door. The arm is moving.",
+        "Fridge door opened.",
     ]
 
 
@@ -473,18 +509,18 @@ def test_stop_during_the_real_drive_cancels_it_and_says_the_wheelchair_moved():
 
     f = DriveFlow(0.12, during=stop)
     with pytest.raises(Cancelled):
-        f.press("close_door_drive_ui")
+        f.press("open_door_drive")
     assert f.ctx.cancelled()  # through the engine's own cancel
     assert f.panels_while_driving[0]["message"] == DRIVING_12CM
     stopped = f.ctx.sent[-1]
-    assert stopped["title"] == "Close fridge: stopped" and stopped["buttons"] == [DONE]
+    assert stopped["title"] == "Open fridge: stopped" and stopped["buttons"] == [DONE]
     assert "The wheelchair has already moved" in stopped["message"]
     assert DRIVING_12CM not in f.ctx.messages()[2:]  # nothing re-shows the driving panel after the stop
 
 
 def test_a_direct_goal_after_a_press_drives_with_no_panel():
     f = DriveFlow(0.12)
-    f.press("close_door_drive_ui")
+    f.press("open_door_drive")
     sent = len(f.ctx.sent)
     f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     assert len(f.drives) == 2 and len(f.ctx.sent) == sent  # execute() let go of the press's panel
@@ -495,11 +531,12 @@ def test_a_direct_goal_after_a_press_drives_with_no_panel():
 
 def test_open_asks_for_the_wheelchair_move_then_pushes_on_continue():
     f = Flow()
-    f = _with_outcomes(f, pulled_asking(f, 0.05), OK)
+    f = _with_outcomes(f, OK, pulled_asking(f, 0.05), OK)
     f.ctx.answers = ["continue", "done"]
-    assert f.press("open_door_ui") == OK
+    assert f.press("open_door") == OK
     assert f.calls == [
-        ("open", {"execute": True, "speed": 0.7}),
+        START_CALL,
+        OPEN_CALL,
         ("open", {"execute": True, "speed": 0.7, "chair_moved": True}),
     ]
     ask = f.ctx.sent[1]
@@ -513,18 +550,18 @@ def test_close_asks_for_its_planned_move_then_closes():
     f = Flow()
     f = _with_outcomes(f, close_asking(f, -0.08), OK)
     f.ctx.answers = ["continue", "done"]
-    assert f.press("close_door_ui") == OK
+    assert f.press("close_door") == OK
     assert f.calls == [("close", {"execute": True}), ("close", {"execute": True, "chair_moved": True})]
     assert "straight forward, toward the fridge, about 8 cm" in f.ctx.sent[1]["message"]
 
 
 def test_stop_at_the_wheelchair_question_cancels_the_run():
     f = Flow()
-    f = _with_outcomes(f, pulled_asking(f, 0.05))
+    f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
     f.ctx.answers = ["stop"]
     with pytest.raises(Cancelled):
-        f.press("open_door_ui")
-    assert f.ctx.cancelled() and len(f.calls) == 1
+        f.press("open_door")
+    assert f.ctx.cancelled() and f.calls == [START_CALL, OPEN_CALL]
 
 
 def test_no_answer_to_the_wheelchair_question_fails_no_answer():
@@ -532,49 +569,122 @@ def test_no_answer_to_the_wheelchair_question_fails_no_answer():
     f = _with_outcomes(f, close_asking(f, 0.1))
     f.ctx.answers = [None]
     with pytest.raises(EngineError) as raised:
-        f.press("close_door_ui")
+        f.press("close_door")
     assert raised.value.error_code == "no_answer"
     assert PROMPT_S <= f.clock.t < PROMPT_S + 1.0
-
-
-def test_the_driving_buttons_never_ask_for_a_move():
-    f = Flow()
-    f = _with_outcomes(f, close_asking(f, 0.12), OK)
-    f.ctx.answers = ["retry", "done"]
-    f.press("close_door_drive_ui")
-    assert f.calls[0] == ("close", {"execute": True, "drive_base": True, "base_speed": 0.03})
-    assert "chair_moved" not in f.calls[1][1]
-    assert not any("Move your wheelchair" in m for m in f.ctx.messages())
 
 
 # -- refusals and failures ------------------------------------------------------------------------------------------
 
 
 def test_a_refusal_offers_the_same_button_again():
-    f = Flow(EngineError("refused", "NO DETECTION", True), OK, answers=["retry", "done"])
-    assert f.press("open_door_ui") == OK
+    f = Flow(OK, EngineError("refused", "NO DETECTION", True), OK, OK, answers=["retry", "done"])
+    assert f.press("open_door") == OK
     retry = f.ctx.sent[1]
     assert retry["title"] == "Couldn't open the fridge"
     assert retry["message"].startswith("The wrist camera couldn't find the fridge handle.")
     assert retry["message"].endswith("then press Open Fridge Door to try again.")
     assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge Door"}, STOP]
     assert "NO DETECTION" not in retry["message"]  # the log's words, said plainly
-    assert len(f.calls) == 2
+    assert f.calls == [START_CALL, OPEN_CALL, START_CALL, OPEN_CALL]
 
 
 def test_stop_instead_of_retry_cancels_the_run():
     f = Flow(EngineError("refused", "x", True), answers=["stop"])
     with pytest.raises(Cancelled):
-        f.press("go_to_start_ui")
-    assert len(f.calls) == 1
+        f.press("open_door")
+    assert f.calls == [START_CALL]
+
+
+def test_start_refusal_retries_the_open_from_the_start_pose():
+    error = EngineError("refused", "the start pose is blocked", recoverable=True)
+    f = Flow(error, OK, OK, answers=["retry", "done"])
+    assert f.press("open_door") == OK
+    assert f.calls == [START_CALL, START_CALL, OPEN_CALL]
+    retry = f.ctx.sent[1]
+    assert retry["title"] == "Couldn't move to the fridge"
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge Door"}, STOP]
+
+
+def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
+    error = EngineError("stopped", "the move to the fridge stopped short", recoverable=True)
+    f = Flow(error)
+    with pytest.raises(EngineError) as raised:
+        f.press("open_door")
+    assert raised.value is error and f.calls == [START_CALL]
+    moving, failed = f.ctx.sent
+    assert moving["buttons"] == [STOP]
+    assert failed["title"] == "Couldn't move to the fridge"
+    assert failed["buttons"] == [DONE]
+    assert "holding the handle" not in failed["message"]
+
+
+@pytest.mark.parametrize("why", ["contact at 14 N", "line end"])
+def test_close_with_driving_reports_done_when_the_door_seats(why):
+    f = Flow()
+    result = {"executed": True, "why": why}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door_with_driving") == result
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+    assert f.calls == []
+    moving, done = f.ctx.sent
+    assert moving["message"] == "Closing the fridge door. The arm and the wheelchair are moving."
+    assert moving["buttons"] == [STOP]
+    assert done["message"] == "Fridge door closed." and done["buttons"] == [DONE]
+
+
+def test_close_with_driving_fails_without_retry_if_the_door_does_not_seat():
+    f = Flow()
+    result = {"executed": True, "why": "tracking error 5.0 cm"}
+    f.node._close_base = Mock(return_value=result)
+    with pytest.raises(EngineError) as raised:
+        f.press("close_door_with_driving")
+    assert raised.value.error_code == "stopped" and raised.value.payload == result
+    assert "tracking error 5.0 cm" in str(raised.value)
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+    moving, failed = f.ctx.sent
+    assert moving["buttons"] == [STOP]
+    assert failed["title"] == "Couldn't close the fridge" and failed["buttons"] == [DONE]
+    assert failed["style"] == "error"
+
+
+@pytest.mark.parametrize("drove", [False, True])
+def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove):
+    f = Flow(answers=["done"] if drove else ["retry", "done"])
+    refusal = EngineError("refused", "could not find the fridge door and cabinet front", recoverable=True)
+    result = {"executed": True, "why": "line end"}
+
+    def refuse(params, ctx):
+        f.node._drove = drove
+        raise refusal
+
+    f.node._close_base = Mock(side_effect=[refusal, result])
+
+    if drove:
+        f.node._close_base.side_effect = refuse
+        with pytest.raises(EngineError) as raised:
+            f.press("close_door_with_driving")
+        assert raised.value is refusal
+        f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+        moving, failed = f.ctx.sent
+        assert moving["buttons"] == [STOP]
+        assert failed["buttons"] == [DONE]
+        assert "wheelchair has already moved" in failed["message"]
+    else:
+        assert f.press("close_door_with_driving") == result
+        assert f.node._close_base.call_args_list == [call({"execute": True}, f.ctx)] * 2
+        retry = f.ctx.sent[1]
+        assert retry["title"] == "Couldn't close the fridge"
+        assert retry["message"].startswith("The scene camera couldn't find the open fridge door.")
+        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door (with driving)"}, STOP]
 
 
 def test_a_failure_that_may_hold_the_handle_is_not_retried():
     error = EngineError("stopped", "the open stopped short", True)
-    f = Flow(error)
+    f = Flow(OK, error)
     with pytest.raises(EngineError) as raised:
-        f.press("open_door_ui")
-    assert raised.value is error and len(f.calls) == 1
+        f.press("open_door")
+    assert raised.value is error and f.calls == [START_CALL, OPEN_CALL]
     failed = f.ctx.sent[-1]
     assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
     assert failed["message"].startswith("The arm stopped.")
@@ -585,7 +695,7 @@ def test_a_bug_shows_the_generic_failure_and_is_reraised():
     bug = KeyError("door_deg")
     f = Flow(bug)
     with pytest.raises(KeyError) as raised:
-        f.press("close_door_ui")
+        f.press("close_door")
     assert raised.value is bug
     assert f.ctx.messages()[-1].startswith("Something unexpected went wrong in the fridge program")
 
@@ -594,7 +704,7 @@ def test_execution_off_says_so_and_runs_nothing():
     f = Flow()
     f.node.cfg["allow_execute"] = False
     with pytest.raises(EngineError) as raised:
-        f.press("open_door_ui")
+        f.press("open_door")
     assert raised.value.error_code == "execution_disabled" and raised.value.recoverable and f.calls == []
     assert len(f.ctx.sent) == 1
     assert "Arm motion is turned off" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
@@ -603,20 +713,18 @@ def test_execution_off_says_so_and_runs_nothing():
 
 def test_no_ui_session():
     """Standalone: nothing waited for; the flow ends as the direct action would."""
-    f = Flow(OK, session=False)
-    assert f.press("go_to_start_ui") == OK
     f = Flow(session=False)
-    f = _with_outcomes(f, pulled_asking(f, 0.05))
-    assert f.press("open_door_ui")["executed"] and len(f.calls) == 1  # its note says the move
+    f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
+    assert f.press("open_door")["executed"] and f.calls == [START_CALL, OPEN_CALL]  # its note says the move
     f = Flow(session=False)
     f = _with_outcomes(f, close_asking(f, 0.1))
     with pytest.raises(EngineError) as raised:
-        f.press("close_door_ui")
+        f.press("close_door")
     assert raised.value.error_code == "refused"
     f = Flow(EngineError("refused", "x", True), session=False)
     with pytest.raises(EngineError):
-        f.press("open_door_ui")
-    assert f.clock.t == 0.0 and len(f.calls) == 1
+        f.press("open_door")
+    assert f.clock.t == 0.0 and f.calls == [START_CALL]
 
 
 def _with_outcomes(flow, *outcomes):
@@ -660,9 +768,9 @@ def _world(opened=None):
 @pytest.mark.parametrize(
     "opened, offered",
     [
-        (False, {"go_to_start_ui", "open_door_ui", "open_door_drive_ui"}),  # closed: open, not close
-        (True, {"go_to_start_ui", "close_door_ui", "close_door_drive_ui"}),  # open: close, not open again
-        (None, set(DOOR["UI_ACTIONS"])),  # no record yet: everything
+        (False, {"open_door", "open_door_drive"}),  # closed: open, not close
+        (True, {"close_door", "close_door_with_driving"}),  # open: close, not open again
+        (None, {"open_door", "open_door_drive", "close_door", "close_door_with_driving"}),  # no record yet: everything
     ],
 )
 def test_each_button_needs_the_door_its_action_starts_from(opened, offered):
@@ -680,14 +788,14 @@ def test_no_object_record_or_a_non_bool_opened_is_no_objection():
         assert all(not node._ui_unavailable(a, "fridge_1", world) for a in DOOR["UI_ACTIONS"])
 
 
-@pytest.mark.parametrize("button", ["go_to_start_ui", "open_door_drive_ui"])
+@pytest.mark.parametrize("button", ["open_door", "open_door_drive"])
 def test_surveyed_mark_requires_confirmation_before_motion(button):
-    f = Flow(OK, answers=("continue", "done"))
+    f = Flow(OK, OK, answers=("continue", "done"))
     parking = "Drive to the E mark."
     f.node.cfg.update(guided_docking_enabled=True, guided_parking_instruction=parking)
     assert f.press(button) == OK
     assert f.ctx.messages()[0] == f"{parking} Stop the wheelchair, then press Continue."
-    assert len(f.calls) == 1
+    assert f.calls == [START_CALL, OPEN_CALL if button == "open_door" else DRIVING_OPEN_CALL]
 
     disconnected = Flow(OK, session=False)
     disconnected.node.cfg.update(guided_docking_enabled=True, guided_parking_instruction=parking)
@@ -700,8 +808,8 @@ def test_surveyed_mark_requires_confirmation_before_motion(button):
 # -- commissioning (open_step_through) and the door's recorded state ------------------------------------------------
 
 
-@pytest.mark.parametrize("button", ["close_door_ui", "close_door_drive_ui", "go_to_start_ui"])
-def test_commissioning_refuses_close_and_go_to_fridge_from_the_ui(button):
+@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
+def test_commissioning_refuses_both_close_buttons(button):
     f = Flow(OK)
     f.node.cfg["open_step_through"] = True
     with pytest.raises(EngineError) as raised:
@@ -714,7 +822,7 @@ def test_commissioning_refuses_close_and_go_to_fridge_from_the_ui(button):
 def test_commissioning_still_runs_the_stepped_open_button():
     f = Flow(OK)
     f.node.cfg["open_step_through"] = True
-    f.press("open_door_ui")
+    f.press("open_door")
     assert f.calls == [("open", {"execute": True, "profile": "standard", "speed": 0.2, "base_moves": False})]
 
 
@@ -758,7 +866,7 @@ def test_commissioning_still_refuses_a_direct_powered_open():
 def test_a_finished_close_never_records_the_door_closed():
     f = OpenFlow()
     assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
-    assert f.press("close_door_ui")["executed"] is True
+    assert f.press("close_door")["executed"] is True
     assert f.writes == []  # the trajectory ending is not a measured seal
 
 
@@ -786,17 +894,27 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
     scope["open_door"].run = open_run
     if ui and not allow_execute:
         with pytest.raises(EngineError) as failed:
-            flow.press("open_door_ui")
+            flow.press("open_door")
         assert failed.value.error_code == "execution_disabled"
         assert not args
         return
     if ui:
-        flow.press("open_door_ui")
+        flow.press("open_door")
     else:
         flow.node.execute("open", {}, flow.ctx)
     ((execute, settings),) = args
     assert execute is allow_execute
-    assert settings["hook"] and settings["speed"] == 0.6
+    assert settings["hook"] and settings["speed"] == 0.5
     assert not settings["hook_fallback"] and not settings["base_moves"]
-    assert settings["grasp_offset"] == 0.02
+    assert settings["grasp_offset"] == 0.10
     assert settings["drive_chair"] is None
+
+
+def test_the_close_button_runs_at_the_deployments_close_speed():
+    f = DriveFlow(0.0)
+    speeds, run = [], f.close_door.run
+    f.close_door.run = lambda *a, speed, **k: speeds.append(speed) or run(*a, speed=speed, **k)
+    f.press("close_door")
+    f.node.cfg["close_speed"] = 1.0
+    f.press("close_door")
+    assert speeds == [0.7, 1.0]

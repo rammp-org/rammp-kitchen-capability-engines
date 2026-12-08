@@ -21,6 +21,8 @@ from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, 
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
 from door_common import open_door as shared_open
+from door_common.contact import ContactThresholds
+from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
 from . import close_door, open_door, recording, ui_text
@@ -93,6 +95,10 @@ PARAMS = {
     # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
     # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
     # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
+    # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
+    # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
+    "plan_workers": 8,
     "record_bag": True,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -103,6 +109,15 @@ PARAMS = {
     "wrist_infra1_info_topic": "",
     "wrist_infra2_topic": "",
     "wrist_infra2_info_topic": "",
+    # the arm driver's contact thresholds (N.m, joints 1..7) while the door loads the arm (door_common.contact): the
+    # driver's default, [16, 16, 12, 12, 4, 4, 4], with the wrist's J5 and J6 at its ceiling of 7; the default comes
+    # back when the contact ends. The open, from the gripper closing on the handle until it lets go: 11-19, six
+    # opens, J6 5.8 at most as the gripper closed (3.4 from then until it let go) and J5 3.3; J1..J4 at most 3.6,
+    # 8.6, 6.7, 5.2
+    "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
+    # ... and the close's streamed push (never recorded). From the plan's joints, the seat's 20 N (push_force_n) on
+    # the tool along the door's normal is 5.0 N.m on J6 and 6.7 on J4; its 25 N stop (force_stop_n) 6.2 and 8.4
+    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
 }
 
 
@@ -115,6 +130,7 @@ UI_ACTIONS = {
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
+UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -242,6 +258,9 @@ class Capability(CapabilityEngine):
         self.cfg = {
             k: "" if isinstance(v, str) and v.strip().lower() in ("null", "none") else v for k, v in self.cfg.items()
         }
+        for name in ("open_contact_thresholds", "close_contact_thresholds"):
+            self.cfg[name] = contact_parameter(name, self.cfg[name])
+        self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
@@ -249,6 +268,7 @@ class Capability(CapabilityEngine):
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
+        shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
         mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
         if self.cfg["mock_plan"] and mock_plan is None:
             raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
@@ -340,7 +360,8 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(action_id, error, bool(getattr(self, "_holding_handle", False))))
                 raise
-            ui.done(UI_DONE[action_id], mock=bool(result.get("mock")))
+            not_home = UI_NOT_HOME if result.get("returned_home") is False else ""
+            ui.done(UI_DONE[action_id] + not_home, mock=bool(result.get("mock")))
             return result
 
     def _say(self, text):
@@ -402,6 +423,7 @@ class Capability(CapabilityEngine):
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
 
         ctx.checkpoint()
+        self._contact.restore()  # asks only if the default did not come back when the last action ended
         if self.mock:  # no real camera/tf subscriptions to make; open_door/close_door run exactly as a real call
             # would (ai.* is itself mock-aware) -- only the wrist/scene cameras' detections are swapped, at the
             # exact point the real ones would be read (open_door.MOCK_DOOR_FACE/door_common's MOCK_HANDLE etc.)
@@ -436,12 +458,15 @@ class Capability(CapabilityEngine):
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
         holding = self._holding_handle = False
+        returned_home = None  # the open's return home: None when the run didn't get as far as going there
 
         def on_hold(now):
             """From the grasp until the push-open lets go the hand is on the handle: a pause or cancel there would
             leave it holding the door, so the step is not pausable and the result says so (and a UI Stop's notice)."""
             nonlocal holding
             holding = self._holding_handle = now
+            if not now:
+                self._contact.restore()  # the hand is off the handle: the push-open runs on the driver's default
             ctx.progress(action_id, 50.0, "holding the handle" if now else "let go of the handle", pausable=not now)
 
         held = " -- still holding the handle" if action_id == "open" else ""
@@ -477,8 +502,14 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     view_only=bool(params.get("view_only", False)),
                     on_hold=on_hold,
+                    # the door is open before the arm goes home: a stop on the way there must not leave it "closed"
+                    on_opened=lambda: ctx.update_object(self.instance_id, opened=True),
                     mock=self.mock,
+                    before_grasp=None  # the mock has no driver to ask
+                    if self.mock
+                    else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
                 )
+                returned_home = open_door.RETURNED_HOME
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
                 # no camera dependency (just the view pose's joints + dc.DOOR_FILE, a prior open's geometry): runs
@@ -490,7 +521,14 @@ class Capability(CapabilityEngine):
                     if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
                         self._fk = Chain(self.arm.robot_description())
                     ok = close_door.run(
-                        self.arm, self._fk, execute, speed=speed, log_args=log_args, mock=self.mock, **settings
+                        self.arm,
+                        self._fk,
+                        execute,
+                        speed=speed,
+                        log_args=log_args,
+                        mock=self.mock,
+                        pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
+                        **settings,
                     )
         except dc.Refused as e:
             raise EngineError(
@@ -501,6 +539,7 @@ class Capability(CapabilityEngine):
                 self.get_logger().error(f"{action_id} cancelled{held}; release it with open_door --release")
             raise
         finally:
+            self._contact.restore()  # the driver's default thresholds back, also after a refusal, a failure or a cancel
             dc.set_output(None)
             dc.set_camera(None)
             open_door.set_scene_camera(None)
@@ -515,6 +554,8 @@ class Capability(CapabilityEngine):
         if execute:
             ctx.update_object(self.instance_id, opened=action_id == "open")
         extra = {"mock": True} if self.mock else {}
+        if returned_home is not None:
+            extra["returned_home"] = returned_home
         return {**extra, "executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR), "holding_handle": holding}
 
 

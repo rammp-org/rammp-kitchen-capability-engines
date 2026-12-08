@@ -12,19 +12,20 @@ The names and types below are written out independently of arm.py on purpose: a 
 action name in arm.py then fails the tests instead of being mirrored here. Test controls:
 
     state:        set_joints(q7), set_flange(pos, quat), set_gripper(pos), move_gripper_to(pos, s),
-                  pause_publishing(), resume_publishing(), set_publish_rate(hz)
+                  gripper_stroke(seconds), pause_publishing(), resume_publishing(),
+                  set_publish_rate(hz)
     arbitration:  enforce_arbitration(), seize(owner_id), engage_estop(status_delay_s=0.0)
     observing:    running() goals executing, session_open()
     goals:        accept(name, bool), delay_accept(seconds), set_result(name, code, final_error),
-                  set_result_after_cancel(name, code), hold_goals(seconds),
-                  finish_at(name, joints=None, flange=None), cancelled(name)
+                  set_result_after_cancel(name, code), hold_goals(seconds), plan_for(seconds),
+                  mute_feedback(), finish_at(name, joints=None, flange=None), cancelled(name)
     streams:      set_controllers([(name, channels, available)]), publish_stream_status(open),
                   late_close_on_next_open(), delay_open_stream(seconds, accept)
     planner:      plan_result(points, joint_names=JOINTS, velocities=True)
 
 Every accepted driver goal (not the planner's) publishes one feedback message as it starts:
 fraction_complete FEEDBACK_FRACTION, actual = the joints, and on go_to goals phase "executing" and
-planner_state "fake".
+planner_state "fake". After plan_for(), a go_to goal first reports phase "planning" for that long.
 
 Also here: FakeBase (the drive base), FakeCtx, which stands in for the engine's Context, and
 counts(node).
@@ -65,7 +66,7 @@ from rammp_base_interfaces.msg import TwistSetpoint as BaseTwistSetpoint
 from rammp_common_interfaces.msg import ControlStatus, EStop
 from rammp_common_interfaces.srv import AcquireControl, ReleaseControl, RevokeControl
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
@@ -94,7 +95,7 @@ MIB_STATUS_HZ = 20.0  # FakeBase's /rammp/mib/status (the MIB's is 2 Hz)
 PAUSE_POLL_S = 0.01  # how often a paused FakeCtx.checkpoint() looks for resume or cancel
 FLATBOT_URDF = Path("/fixtures/urdf/flatbot.urdf")
 FRAME = "arm_mount"
-SUCCESSFUL, PREEMPTED, HALTED, STREAM_REJECTED = 0, -6, -9, -10
+SUCCESSFUL, PREEMPTED, PLANNING_FAILED, HALTED, STREAM_REJECTED = 0, -6, -7, -9, -10
 
 LATCHED = QoSProfile(
     depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
@@ -124,6 +125,7 @@ SERVICES = {
     "release_control": (ReleaseControl, "/release_control"),
     "revoke_control": (RevokeControl, "/revoke_control"),
     "set_world": (SetWorld, "/rammp_curobo/set_world"),
+    "update_scene": (UpdateScene, "/rammp_curobo/update_scene"),
 }
 SUBSCRIBED = {
     "/setpoint/joint_position": JointSetpoint,
@@ -195,6 +197,7 @@ class FakeDriver(Node):
         self._joints = [0.0] * 7
         self._flange = ([0.5, 0.0, 0.4], [0.0, 0.0, 0.0, 1.0])
         self._gripper_ramp = (0.0, 0.0, 0.0, 0.0)  # (from, to, start time, seconds)
+        self._stroke_s = None  # gripper_stroke()
         self._publishing = True
         # /control_status
         self._arbitration = False
@@ -211,6 +214,8 @@ class FakeDriver(Node):
         self._finish = {}
         self._cancelled = set()
         self._hold_s = 0.0
+        self._plan_s = 0.0
+        self._feedback = True
         self._accept_delay_s = 0.0
         self._plan = None
         self._controllers = list(CONTROLLERS)
@@ -260,7 +265,7 @@ class FakeDriver(Node):
             self.create_subscription(
                 msg_type,
                 topic,
-                lambda m, t=topic: self.setpoints[t].append(m),
+                lambda m, t=topic: self._on_setpoint(t, m),
                 SETPOINT_QOS,
                 callback_group=self._group,
             )
@@ -351,6 +356,11 @@ class FakeDriver(Node):
         with self._lock:
             self._halts += 1
 
+    def gripper_stroke(self, seconds):
+        """The gripper moves to each new /setpoint/gripper position over `seconds` (default: a
+        setpoint does not move it)."""
+        self._stroke_s = float(seconds)
+
     # -- test controls: goals -------------------------------------------------------------------
 
     def accept(self, name, accepted):
@@ -373,6 +383,15 @@ class FakeDriver(Node):
     def hold_goals(self, seconds):
         """Goals run this long before finishing unless cancelled (default: they end at once)."""
         self._hold_s = float(seconds)
+
+    def plan_for(self, seconds):
+        """A go_to goal reports phase "planning" this long before "executing" (default: it
+        executes at once). One set to end PLANNING_FAILED ends then, and never executes."""
+        self._plan_s = float(seconds)
+
+    def mute_feedback(self):
+        """Goals publish no feedback."""
+        self._feedback = False
 
     def finish_at(self, name, joints=None, flange=None):
         """Where a goal of `name` leaves the arm when it ends: joints (q7), flange ((pos, quat))."""
@@ -454,18 +473,34 @@ class FakeDriver(Node):
 
     def _run_goal(self, name, handle):
         halts = self._halts
+
+        def hold(seconds):
+            deadline = time.monotonic() + seconds
+            while (
+                time.monotonic() < deadline
+                and not handle.is_cancel_requested
+                and self._halts == halts
+            ):
+                time.sleep(GOAL_POLL_S)
+
+        planned = True  # False: the plan failed, so nothing executes
         if name not in PLANNER_ACTIONS:
             fb = ACTIONS[name][0].Feedback(fraction_complete=FEEDBACK_FRACTION)
             with self._lock:
                 fb.actual.positions = list(self._joints)
             if hasattr(fb, "phase"):  # the go_to goals
+                if self._plan_s > 0.0:
+                    fb.phase, fb.planner_state, fb.fraction_complete = "planning", "fake", 0.0
+                    if self._feedback:
+                        handle.publish_feedback(fb)
+                    hold(self._plan_s)
+                    planned = self._results.get(name, SUCCESSFUL) != PLANNING_FAILED
+                    fb.fraction_complete = FEEDBACK_FRACTION
                 fb.phase, fb.planner_state = "executing", "fake"
-            handle.publish_feedback(fb)
-        deadline = time.monotonic() + self._hold_s
-        while (
-            time.monotonic() < deadline and not handle.is_cancel_requested and self._halts == halts
-        ):
-            time.sleep(GOAL_POLL_S)
+            if self._feedback and planned:
+                handle.publish_feedback(fb)
+        if planned:
+            hold(self._hold_s)
         joints, flange = self._finish.get(name, (None, None))
         if joints is not None:
             self.set_joints(joints)
@@ -557,6 +592,10 @@ class FakeDriver(Node):
         response.success = True
         return response
 
+    def _srv_update_scene(self, request, response):
+        response.success = True
+        return response
+
     def _release(self):
         with self._lock:
             self._owner_id = ""
@@ -585,6 +624,14 @@ class FakeDriver(Node):
             )
         msg.header.stamp = self.get_clock().now().to_msg()
         self._control_pub.publish(msg)
+
+    def _on_setpoint(self, topic, m):
+        self.setpoints[topic].append(m)
+        if topic == "/setpoint/gripper" and self._stroke_s is not None:
+            with self._lock:
+                moving_to = self._gripper_ramp[1]
+            if abs(m.position - moving_to) > 1e-6:
+                self.move_gripper_to(m.position, self._stroke_s)
 
     def _gripper_at(self, now):
         start, end, t0, seconds = self._gripper_ramp

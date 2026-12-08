@@ -278,8 +278,8 @@ class FakeClient:
         info.update(info_extra)
         return outcome, info
 
-    def set_world(self, path_or_name):
-        self.worlds_pushed.append(str(path_or_name))
+    def set_world(self, world):
+        self.worlds_pushed.append(str(world))
         return True, "ok"
 
     def motion_enabled(self):

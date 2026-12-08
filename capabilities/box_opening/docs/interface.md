@@ -1461,8 +1461,7 @@ passes them as a params file.
 | `speed_scale`         | `1.0`                  | Every motion's speeds and accelerations capped at this fraction of full (0 \< x \<= 1), re-timed as one profile (since 2026-12-04; until then the motion's time was stretched by 1/x, which cut its accelerations to x²). The arm driver's own `global_speed_scale` (the arm control panel's slider) slows it further: the run warns at its start where that is below 1                                                                                                                                                                                                                                                                      |
 | `body_layers`         | see below              | The planner config whose chair and user the arm is held out of; `""` turns the check off (a bench with no chair)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `rest_pose`           | see below              | A file in the arm driver's presets format whose `presets.home` is the robot's rest pose, where a run starts and ends; `""`: the built-in pose; `BOX_OPENING_REST_POSE` in the environment beats it                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `planner_worlds_as`   | `""`                   | The folder the planner's container mounts for box opening's worlds, as the planner names it; `""` = no world is sent (see "The planner's world")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `planner_worlds_dir`  | `""`                   | The same folder as this node writes it; `""` = `planner_worlds` under `state_dir`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `planner_table_box`   | `false`                | Hand the planner the run's measured table, one box through `/rammp_curobo/update_scene`, while a way HOME is planned; `false` = nothing is sent (see "The planner's world")                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `wrist_survey`        | `false`                | Where the scene camera finds no container, look for it with the wrist camera (see below); needs the body model on                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `wrist_first`         | `false`                | Facing a table: the wrist camera finds the container in front of the arm, the wrist turned where the arm rests (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `wrist_alone`         | `false`                | With `wrist_first`: a selection the scene camera's detections do not hold (a list typed by hand) is looked for by the wrist alone, taken only where it sees one container (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -1638,19 +1637,36 @@ own homes, `home_arm`'s), the planner is handed the table the run's cameras
 measured, and nothing else. A planner that knows no table plans HOME through one;
 judging its plans afterwards refuses what it could have planned around.
 
-It is off unless the deployment shares a folder with the planner, the way
-rammp-feeding's does: `planner_worlds_as` names that folder as the planner's
-container mounts it (read-only), and the node writes into `planner_worlds_dir`
-(by default `planner_worlds` under `state_dir`). The file is the planner's own
-start-up scene (read from `body_layers`' planner config) with one block more, the
-measured table: the extent the scene camera saw, its top 20 mm under the measured
+It is off unless the deployment sets `planner_table_box`. The table goes to the
+planner as every capability's obstacles do: one box, `box_opening_table`, in the
+planning frame through `/rammp_curobo/update_scene`, replacing the boxes added to
+the planner's world (its own world stays). No file is written and no path or
+world name is sent. The box is the measured table less the planner's
+`world_padding` (read from `body_layers`' planner config), so that padded by the
+planner it is the extent the scene camera saw, its top 20 mm under the measured
 top so that a hand resting near the table is still a start the planner accepts.
-It is sent by `set_world` before a home is planned and the planner's own world is
-put back by `set_world` as soon as the plans are made (and by the first plan of
-the next run, should a run die in between). Every planned home is still judged
-against the measured top afterwards. With no table measured, a planner whose own
-world is empty, a goal that would itself stand in the block, or a planner that
-does not take the file, the planner keeps its own world and nothing else changes.
+The box sent is 1 m deep; that is before the planner's padding (20 mm a side on
+the deployed robots, so 1.04 m as the planner holds it). It is sent before a home
+is planned or re-planned and cleared by an empty `update_scene` as soon as that
+planning ends: a plan made, a goal refused, or an exception. Once a Ctrl+C is
+asked for, a run's scene calls wait for neither the service nor its answer, so a
+planner that does not answer cannot hold up the cancel of a motion in flight; the
+request is still sent, and the box counts as held. A clear that fails is logged
+and never replaces how the planning ended. A box the run may
+still hold when its process exits (a cancel included) is cleared then too, by one
+service call that sends the arm nothing and gives up after about 2 s of its own
+(1 s for the service, 1 s for its answer, a 0.1 s spin step over at most). That
+last clear is best effort. It runs after the run's own stop and teardown, and the
+node kills a run 3 s after its Ctrl+C, a time the stop alone can use up
+(confirming a motion's cancel may take up to 15 s). So the clear is reached
+before the kill only where the stop was quick; a run killed first, or a
+planner slower to answer, leaves the box to the first plan of the next run, which
+clears it while `planner_table_box` is on (with it off nothing is sent, and a box
+left behind stays until the planner's world is reset). Every planned home is
+still judged against the measured top afterwards. With no table
+measured, `body_layers` off, a goal that would itself stand in the block, or a
+planner that refuses the box or does not answer, HOME is planned as without it
+and nothing else changes.
 
 `body_layers` defaults to `/config/robot/curobo/planner.yaml`, the planner's own
 config: the fragment mounts the robot's `config/robots/current` at `/config/robot`

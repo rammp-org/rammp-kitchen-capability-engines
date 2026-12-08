@@ -64,7 +64,7 @@ from .constants import AIM_MOVING_ENV, AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_
 from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
 from .runtime.abort import EXIT_HALTED, EXIT_LINE_UP_HOLDS, EXIT_NOT_LINED_UP
-from .worlds import PLANNER_WORLDS_AS_ENV, PLANNER_WORLDS_DIR_ENV
+from .worlds import PLANNER_TABLE_BOX_ENV
 
 # ROS parameter -> default. Container and world name files in the image's config/ (or are
 # absolute paths); the robot's per-run environment comes from its cameras, never from here.
@@ -152,12 +152,10 @@ PARAMS = {
     # at the look pose and the grip goes from there with no look, its own regrip its only retry. On: the look
     # after the press, and the press once more where the knob reads flush, as flown to 2026-12-03
     "check_open": False,
-    # the folder box opening hands the planner worlds from (worlds.PlannerTable): the run's measured table,
-    # while a way HOME is planned. `planner_worlds_as` is that folder as the PLANNER's container mounts it
-    # (read-only); "" (the default) and box opening sends the planner no world. `planner_worlds_dir` is the
-    # same folder as this node writes it; "" = planner_worlds under state_dir
-    "planner_worlds_as": "",
-    "planner_worlds_dir": "",
+    # the run's measured table handed to the planner, a box through its update_scene, while a way HOME is
+    # planned, and cleared when the plans are made (worlds.py). Off (the default): box opening sends the
+    # planner nothing
+    "planner_table_box": False,
     # how long (s) a line-up of a goal that came from the UI waits for the person, the arm at rest with its
     # wrist turned the while. 0 (the default): the orchestrator ends every action 120 s after its goal, and a
     # line-up has what those leave (LINE_UP_S). More than 0 is the DEPLOYMENT's word that its orchestrator
@@ -3027,9 +3025,7 @@ class Capability(CapabilityEngine):
         env[AIR_CONTROL_ENV] = self._air_control()
         env[AIM_MOVING_ENV] = str(self._param("aim_moving") or PARAMS["aim_moving"])
         env[CAMERA_CHECK_ENV] = self._camera_check()
-        for name, var in (("planner_worlds_as", PLANNER_WORLDS_AS_ENV), ("planner_worlds_dir", PLANNER_WORLDS_DIR_ENV)):
-            if self._param(name):  # unset: whatever the node's own environment says, as BOX_OPENING_BODY_LAYERS
-                env[var] = str(self._param(name))
+        env[PLANNER_TABLE_BOX_ENV] = "1" if self._param("planner_table_box") else "0"
         return env
 
     def _mock_outcome(self, action_id):

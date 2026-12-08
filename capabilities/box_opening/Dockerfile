@@ -4,7 +4,7 @@
 # the same packages you build natively in ~/ros2_ws, capability_engine and this
 # capability, and runs the same node.
 #
-# 2.2.0-jp6 carries rammp-interfaces-ros2 v2.1.0, all seven packages (arm, base,
+# 2.4.0-jp6 carries rammp-interfaces-ros2 v2.3.0, all seven packages (arm, base,
 # common, orchestrator, perception, peripheral, ui_bridge), with the ExecuteAction
 # token and SetEngineOverlayVisible capability_engine uses. Its arm messages are the
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
@@ -13,7 +13,7 @@
 # Nothing in it uses the GPU since the OWL detectors went (the box comes from the
 # scene segmenter); the base is still rammp-cuda's, as built and tested so far, and
 # may move to rammp-base. arm64 only.
-FROM ghcr.io/rammp-org/rammp-cuda:2.2.0-jp6
+FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
 
 WORKDIR /module_ws
 
@@ -23,9 +23,9 @@ WORKDIR /module_ws
 RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from a pinned RAMMP-CuRobo commit (v2.0.1: self.arm.blend needs its Blend
-# action) alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/10ad896883158247039a8bd850bcabcab016a50d.tar.gz /tmp/curobo.tar.gz
+# build it from the RAMMP-CuRobo v2.1.0 release (the table box and
+# self.arm.set_obstacles need its UpdateScene) alongside the packages below.
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 COPY capability_engine/ src/capability_engine/

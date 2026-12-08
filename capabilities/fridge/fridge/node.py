@@ -6,9 +6,8 @@ push it on to 90 (or, with `push_open` false, a 90-deg pull and go back round th
 `close` (close_door.run): push the door most of the way shut with the hand -- no grasp, the gripper untouched (it may
 hold a container) -- against the door the open saved; it swings shut by itself from there. cuRobo plans every motion
 (planning.py) against the fridge it is shown (world.py: the cabinet, the door at its angle, the handle, pushed into the
-planner with set_world) and the planner's own wheelchair layers, all of it before anything moves; any failed plan or
-check stops the run with the arm holding where it is (EngineError "refused"). The planner's world is put back when the
-action ends.
+planner with set_obstacles) and the planner's own wheelchair layers, all of it before anything moves; any failed plan or
+check stops the run with the arm holding where it is (EngineError "refused"). The action clears its boxes when it ends.
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`. Otherwise the goal
 is a dry run (detect, plan and gate every leg; nothing moves) and the result says so. Someone stands at the e-stop
@@ -108,15 +107,6 @@ PARAMS = {
     "sam3_prompts": ["handle"],
     "sam3_threshold": 0.3,
     **constants.MEASURED,
-    # the fridge's collision world for the cuRobo planner (world.py): this node writes it into planner_world_dir, a host
-    # directory the planner container mounts too, at planner_world_dir_in_planner ("": the same path), and pushes it
-    # with set_world. planner_base_layers: the robot world's layers every pushed scene lists again (as the planner sees
-    # them; the chair's own layers are the planner config's and stay in every world). planner_restore_world: the world
-    # put back when the action ends, resolved next to the planner's config
-    "planner_world_dir": "/rammp_planner_worlds",
-    "planner_world_dir_in_planner": "",
-    "planner_base_layers": ["/config/robot/curobo/layer_mebot_floor.yaml"],
-    "planner_restore_world": "world.yaml",
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
     "start_joints_deg": list(constants.START_JOINTS_DEG),
@@ -850,7 +840,7 @@ class Capability(CapabilityEngine):
             ) from e
         finally:
             contact.close()  # the default contact profile back, also after a refusal, a failure or a cancel
-            world.restore()  # the robot's own planner world back, also after a refusal or a cancel
+            world.clear()  # clear the action's boxes, also after a refusal or cancel
             dc.set_output(None)
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
@@ -865,15 +855,9 @@ class Capability(CapabilityEngine):
         return {"executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR)}
 
     def _planner_world(self):
-        """This action's PlannerWorld: the scenes it pushes list planner_base_layers, and on the level mount the chair
-        stand-in (it has no chair layers in its planner; flatbot's layers, its scene camera included, are the
-        planner's own)."""
+        """Include the chair stand-in on the level mount."""
         return PlannerWorld(
             self.arm,
-            self.cfg["planner_world_dir"],
-            self.cfg["planner_world_dir_in_planner"] or None,
-            [x for x in self.cfg["planner_base_layers"] if x],
-            self.cfg["planner_restore_world"],
             extra=[chair_stand_in(self.cfg["chair_keep_out_behind_m"])] if self.cfg["mount_tilt_deg"] == 0 else [],
         )
 
@@ -893,7 +877,7 @@ class Capability(CapabilityEngine):
             return {"executed": False, "note": f"{note}. {done}" if note else done}
         world = self._planner_world()
         try:
-            if not self.mock:  # the mock planner has no world, and the node may not write planner_world_dir
+            if not self.mock:
                 world.push([], "go_to_start: the robot's world, no fridge (not detected yet)")
             ctx.progress(action_id, 0.0, f"planning to the fridge start pose (furthest joint {gap:.0f} deg away)")
             plan = self.arm.plan_to_joints(list(map(float, target)), list(map(float, q_now)))
@@ -928,7 +912,7 @@ class Capability(CapabilityEngine):
         except dc.Refused as e:  # the planner refused the world
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         finally:
-            world.restore()  # the robot's own planner world back (only if this action pushed one)
+            world.clear()  # clear the action's added boxes
         ctx.progress(action_id, 100.0, "at the fridge start pose")
         return {"executed": True, "note": note}
 
