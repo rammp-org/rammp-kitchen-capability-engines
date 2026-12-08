@@ -158,6 +158,32 @@ def test_base_cruises_past_its_distance_until_the_hand_shuts_the_door():
     assert close.base_done
 
 
+def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    goal = start + [0.0, 0.30, 0.0]
+    close = bc.Close(fk, start, goal, quat, (0.0, 0.0, 0.0), 0.05, 0.06, 12.0, hold_force=8.0, contact_within=0.15)
+    x = vb = 0.0
+    spike, t_spike = [37.7, 18.9, 8.2], None  # the container's first touch in the twin (005, 12-08)
+    for tick in range(3000):
+        if t_spike is None and close.s_cmd > 0.05:
+            t_spike = tick
+        f = spike[tick - t_spike] if t_spike is not None and tick - t_spike < 3 else 0.0
+        if close.s_cmd > 0.22:  # the door seating
+            f = 9.0
+        qd, cmd = close.tick(tick * bc.DT, (x, 0.0, 0.0), 0.0, q, [f, 0.0, 0.0])
+        if t_spike is not None and tick - t_spike == 3:
+            assert close.hold is None and not close.why  # the touch rang 3 ticks over hold_force_n, far from the seat
+        vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
+        x += vb * bc.DT
+        q += qd * bc.DT
+        if close.why:
+            break
+    assert close.why == "contact 9.0 N"
+    assert close.s_cmd > 0.22
+
+
 class _Arm:
     """Records what the planner's world held around each planned move."""
 
@@ -177,14 +203,19 @@ class _Arm:
 
     def go_to_ee_pose(self, *args, **kwargs):
         self.events.append("back-off")
+        self.back_off_kwargs = kwargs
         return True
+
+    def execute_joint_trajectory(self, names, points, **kwargs):
+        self.events.append("reach (as planned)")
+        return types.SimpleNamespace(error_code=0 if self.reach_ok else -3, error_string="")
 
     def go_to_preset(self, *args, **kwargs):
         self.events.append("home")
         return True
 
 
-def _run(monkeypatch, tmp_path, door, arm):
+def _run(monkeypatch, tmp_path, door, arm, container=False):
     """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld."""
     from fridge_hook import base_drive, motion
     from fridge_hook._door import common as dc
@@ -210,6 +241,15 @@ def _run(monkeypatch, tmp_path, door, arm):
     monkeypatch.setattr(
         bc, "plan_prepush", lambda *args: {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat}
     )
+    held = {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat, "yaw": 15.0, "push_by": "container"}
+    route = types.SimpleNamespace(t=np.zeros(2), q=np.zeros((2, 7)), qd=np.zeros((2, 7)))
+    monkeypatch.setattr(bc, "holding_prepushes", lambda *args: iter([held]))
+
+    def holding_plan(*args):
+        args[-2].checkpoint()
+        return held, pre[:3, 3], pre[:3, 3] + [0.3, 0.0, 0.0], 0.3, 0.1, 1.0, route
+
+    monkeypatch.setattr(bc, "_holding_plan", holding_plan)
     monkeypatch.setattr(bc, "chair_clear", lambda *args: True)
     monkeypatch.setattr(bc, "base_distance", lambda *args: 0.1)
     monkeypatch.setattr(bc, "reach", lambda *args: 1.0)
@@ -224,7 +264,7 @@ def _run(monkeypatch, tmp_path, door, arm):
     )
     fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
     camera = types.SimpleNamespace(grab=lambda: {"base_T_cam": np.eye(4), "depth_mm": np.zeros((4, 4))})
-    return bc.run(node, Mock(), fk, camera, True, **bc.SETTINGS)
+    return bc.run(node, Mock(), fk, camera, True, container=container, **bc.SETTINGS)
 
 
 def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_path, door):
@@ -248,3 +288,74 @@ def test_close_base_refuses_with_the_nodes_refused():
     src = Path(bc.__file__).read_text()
     assert "from door_common import" not in src
     assert "from fridge_hook._door import common as dc" in src
+
+
+def test_holding_the_container_the_reach_round_runs_as_checked_and_the_arm_stays(monkeypatch, tmp_path, door):
+    from capability_engine.arm_messages import HOLD_FIXED
+
+    arm = _Arm()
+    report = _run(monkeypatch, tmp_path, door, arm, container=True)
+    door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
+    # the door in the planner for the level reach-round's plan, which runs as planned; no preset home after
+    assert arm.events == [door_in, "reach (as planned)", no_boxes, "push", "back-off", no_boxes]
+    assert arm.back_off_kwargs["orientation_hold"] == HOLD_FIXED  # the container stays upright
+    assert report["container"] is True and "container is in the hand" in report["home"]
+
+
+def test_the_holding_turns_are_about_vertical_smallest_first():
+    from scipy.spatial.transform import Rotation as R
+
+    quat0 = R.from_euler("y", 90 - 13.7, degrees=True).as_quat()  # tool z forward and 13.7 deg down, as at home
+    up0 = R.from_quat(quat0).inv().apply([0.0, 0.0, 1.0])
+    for yaw in bc.HOLD_YAWS_DEG:
+        quat = (R.from_euler("z", yaw, degrees=True) * R.from_quat(quat0)).as_quat()
+        assert R.from_quat(quat).inv().apply([0.0, 0.0, 1.0]) == pytest.approx(up0)  # the container's tilt kept
+    assert bc.HOLD_YAWS_DEG[:3] == (0, 15, -15) and len(set(bc.HOLD_YAWS_DEG)) == 24
+
+
+def test_the_container_check_leaves_the_cabinet_front_over_the_doors_span_to_the_door(door):
+    from fridge_hook import constants as F
+
+    r = F.CONTAINER_M / 2
+    # 1 cm into the cabinet front's plane (front_n faces out), mid-span: the door is what is there, not the cabinet
+    out = door["front_n"][:2] * (r - 0.01)
+    mid = np.r_[door["H"] + door["shut"] * bc.DOOR_WIDTH_M / 2 + out, 0.35]
+    assert bc.container_gap(door, 0.0, mid, with_door=False) == np.inf
+    # the same beside the door's span, over the cabinet front the look saw: checked against its plane
+    lo, hi = door["front_span"]
+    beside = np.r_[door["H"] + door["shut"] * (bc.DOOR_WIDTH_M + 0.05) + out, 0.35]
+    assert lo <= bc.DOOR_WIDTH_M + 0.05 <= hi
+    assert bc.container_gap(door, 0.0, beside, with_door=False) == pytest.approx(-0.01, abs=0.002)
+
+
+def test_the_door_meets_the_first_point_it_reaches(door):
+    # a point on the hand's side, 30 cm out from the hinge, at 40 deg round from shut: the door stops there
+    th = np.radians(40.0) * np.sign(door["open_deg"])
+    c, s_ = np.cos(-th), np.sin(-th)
+    d = np.array([[c, -s_], [s_, c]]) @ door["shut"]
+    p40 = np.r_[door["hinge"] + 0.3 * d, 0.3]
+    far = np.r_[door["hinge"] + 0.9 * d, 0.3]  # beyond the door's width: it never reaches it
+    assert bc.body_angle_deg(door, np.array([p40, far])) == pytest.approx(40.0, abs=0.1)
+    assert bc.body_angle_deg(door, far[None]) == pytest.approx(abs(door["open_deg"]))
+
+
+def test_ik_many_solves_each_pose_as_ik_does():
+    from scipy.spatial.transform import Rotation as R
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.array([0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785])  # gen_1_5's home preset
+    poses = []
+    for k in range(4):
+        pos, quat = fk.pose(q0 + np.random.default_rng(k).normal(0.0, 0.3, 7))
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R.from_quat(quat).as_matrix(), pos
+        poses.append(T)
+    far = np.eye(4)
+    far[:3, 3] = [3.0, 0.0, 0.0]  # out of reach
+    poses.append(far)
+    for T, q in zip(poses, bc.ik_many(fk, poses, q0), strict=True):
+        alone = bc.ik(fk, T, q0)
+        assert (q is None) == (alone is None)
+        if q is not None:
+            np.testing.assert_allclose(q, alone, atol=1e-9)
+    assert bc.ik_many(fk, poses, q0)[-1] is None

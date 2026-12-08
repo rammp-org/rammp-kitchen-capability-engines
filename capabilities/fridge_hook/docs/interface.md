@@ -5,11 +5,11 @@ The ROS node and engine ID are both `fridge`. Send
 `/fridge/execute_action` in standalone mode, or dispatch the same actions
 through the orchestrator.
 
-| Action        | Goal options                                                                                                                   |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `go_to_start` | `execute` and `speed`. The joint target is `start_joints_deg`, or a scene-camera look pose with `look_from_scene`.             |
-| `open`        | Omit goal options to use the profile's hook defaults. Set `execute: false` for a dry run or `release_only: true` for recovery. |
-| `close`       | `execute` and `speed`. Uses the door geometry saved by the open.                                                               |
+| Action        | Goal options                                                                                                                    |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `go_to_start` | `execute` and `speed`. The joint target is `start_joints_deg`, or a scene-camera look pose with `look_from_scene`.              |
+| `open`        | Omit goal options to use the profile's hook defaults. Set `execute: false` for a dry run or `release_only: true` for recovery.  |
+| `close`       | `execute` and `speed`. Uses the door geometry saved by the open. Holding the container (gripper closed), the push is the flick. |
 
 The engine registers the existing fridge UI entries. With base motion off,
 use **Go to Fridge** and **Open Fridge Door**. The wheelchair-drive entries

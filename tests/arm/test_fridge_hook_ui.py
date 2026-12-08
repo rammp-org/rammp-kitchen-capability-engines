@@ -142,6 +142,10 @@ def engine(*outcomes, mock=False, allow_execute=True):
     log = Log()
     cap.get_logger = lambda: log
     cap.log, cap.mock, cap.cfg, cap.calls = log, mock, {"allow_execute": allow_execute}, []
+    cap.gripper = 0.004  # what the gripper reads at a close's press: an open, empty hand (11-11)
+    cap.arm = types.SimpleNamespace(
+        gripper_state=lambda: types.SimpleNamespace(position=cap.gripper)
+    )
     queue = list(outcomes)
 
     def _execute(action_id, params, ctx):
@@ -338,6 +342,23 @@ def test_close_asks_for_its_planned_move_then_closes(clock):
     ]
     assert "straight back, away from the fridge, about 12 cm" in ctx.panels[1]["message"]
     assert messages(ctx)[-1] == "Fridge door closed."
+
+
+def test_holding_the_container_both_close_buttons_flick(clock):
+    cap, ctx = engine(OK, OK), Ctx(clock, ["done", "done"])
+    cap.gripper = 0.965  # holding the container (11-11)
+    based = []
+    cap._close_base = lambda params, ctx_: based.append(params)
+    press(cap, "close_door", ctx)  # the flick: close_door.run reads the same gripper
+    press(
+        cap, "close_door_with_driving", ctx
+    )  # the flick too, the base driving any wheelchair move
+    assert cap.calls == [
+        ("close", {"execute": True}),
+        ("close", {"execute": True, **fridge_node.UI_DRIVE}),
+    ]
+    assert based == []
+    assert messages(ctx)[0] == fridge_node.UI_MOVING_HOLDING["close"]
 
 
 def test_close_forward_move(clock):

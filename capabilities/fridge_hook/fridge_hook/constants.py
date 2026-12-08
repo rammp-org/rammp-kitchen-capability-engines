@@ -324,6 +324,13 @@ RELOC_MIN_POINTS = 1500  # ... and at least this many points on the fridge in ea
 CLOSE_PLAN_ATTEMPTS = 3  # the after-move close is planned afresh up to this many times before it refuses: cuRobo's
 # routes are random and it doesn't see the held container (11-12: identical dry runs, one refused, one planned)
 CLOSE_SPEED = 0.7  # the close goal's default speed: slower, the swing doesn't carry the door shut from CLOSE_TO_DEG
+# The flick: holding the container, the push leg runs at this fraction of its full speed (Planner.join's legs solved
+# here: LOCAL_JOINT_SPEED) at the goal's default speed, CLOSE_SPEED, and in proportion below it; the door, let go at
+# CLOSE_TO_DEG, coasts shut. The empty-hand push stays at the contact cap (JOINT_SPEED x contact_speed_scale: 0.48 at
+# any goal speed >= 0.56). The Nov 5 holding closes (2064876, legacy move_joints at JOINT_SPEED x speed) swung the door
+# shut from CLOSE_TO_DEG: 0.29 m/s peak hand at speed 0.7 on the arm (20261106_021030_close's arm.npz). 1.0 gave
+# 0.28 m/s in the twin (12-03), the contact cap 0.13
+CLOSE_FLICK_SCALE = 1.0
 CLOSE_Z_MARGIN_M = 0.08  # without a push_z the close searches push heights over the whole door, this far in from its
 CLOSE_Z_STEP_M = 0.05  # top and bottom, every this far (nearest the hand first)
 CLOSE_YAWS_DEG = (0, 45, -45, 90, -90, 135, -135, 180)  # the close may turn the hand about vertical by these (tried
@@ -368,7 +375,8 @@ CONTAINER_CENTRE_TOOL_M = 0.043 + CONTAINER_M / 2  # ... held sticking out ~6.5 
 # shifted to stand in for it (until 11-12 the whole fridge was planned 17.8 cm nearer the arm instead, which put the
 # push-open's end pose inside the door, 11-11)
 CLOSE_HOLDING_GRIPPER = 0.2  # the close carries the container exactly when the gripper reads more closed than this at
-# its start (0 open, 1 closed: 11-11, 0.004 with an empty open hand, 0.965 holding the container); the open never does
+# its start (0 open, 1 closed: 11-11, 0.004 with an empty open hand, 0.965 holding the container); the open never does.
+# It also picks the close's strategy: holding, the flick (CLOSE_FLICK_SCALE); empty, the push at the contact cap
 CLOSE_SETTINGS = dict(  # the close's fixed settings; a goal may set the GOAL_SETTINGS among them
     push_radius=None,  # the tool's distance from the hinge in the push (m); None: CLOSE_RADII_FROM_EDGE_M,
     # furthest first

@@ -16,7 +16,14 @@ sim):
    the container. Checked against the cabinet only: it pushes the door. Only this is scripted: it is contact, which
    cuRobo can't plan.
 3. Back straight out up to `retreat_dist` (the door, now further shut, in the world).
-One trajectory, stopping at the end of the push. The door is planned where the open saved it, shifted by the
+One trajectory, stopping at the end of the push.
+
+Two strategies, picked by the gripper at the close's start (gripper_holds: closed past CLOSE_HOLDING_GRIPPER) and by
+nothing else. Holding the container: the flick -- the Nov 5 holding close (2064876) on this planner: the push leg runs
+at CLOSE_FLICK_SCALE of its full speed (x speed / CLOSE_SPEED), not the contact cap, so the door let go at
+`close_to_deg` coasts shut, as it did on the arm. With an empty hand: the push, at the contact cap, as it was. The
+route, the push's path, the back-out, the wheelchair move and the checks are the same for both; only the push leg's
+timing differs. The door is planned where the open saved it, shifted by the
 wheelchair's move. The push starts are tried furthest from the hinge first, then by height (nearest the hand), then by
 hand turn; at most CLOSE_TRIES of those whose geometry works are planned by cuRobo per wheelchair move.
 
@@ -30,6 +37,7 @@ the close is planned again against the door shifted by the move the base really 
 import collections
 import contextlib
 import itertools
+import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -69,12 +77,12 @@ def holding(settings):
     return bool(settings.get("container"))
 
 
-def _plan_after_move(planner, door, st, settings, shift, close_to_deg, chair_dir, quiet):
+def _plan_after_move(planner, door, st, settings, shift, close_to_deg, chair_dir, quiet, prefer=None):
     """The close once the chair has moved (`shift`; what an executed close plans), planned afresh up to
     CLOSE_PLAN_ATTEMPTS times. cuRobo's routes are random and it doesn't see the held container, so the same push start
     can carry the container through the door on one route and round it on the next (11-12: two identical dry runs, one
     refused at -9 cm, one planned). Each attempt forgets the legs the last one cached, or it would get the same
-    answer."""
+    answer. `prefer`: plan_close's."""
     why = ""
     for k in range(F.CLOSE_PLAN_ATTEMPTS):
         if k:
@@ -86,12 +94,21 @@ def _plan_after_move(planner, door, st, settings, shift, close_to_deg, chair_dir
             planner._unreachable.clear()
             planner.search()
         motion, info = plan_close(
-            planner, door, st, settings, shift, close_to_deg, move=0.0, chair_dir=chair_dir, quiet=quiet
+            planner, door, st, settings, shift, close_to_deg, move=0.0, chair_dir=chair_dir, quiet=quiet, prefer=prefer
         )
         if motion is not None:
             return motion, info
         why = info
     return None, why
+
+
+PICK_KEYS = ("radius", "z", "yaw", "pitch", "via", "retreat")  # a close plan's push start, as plan_close's info has it
+
+
+def _pick(info, move):
+    """The push start a close plan took (`info`, plan_close's) with the wheelchair move it was for: what a later plan
+    of the same close tries first (plan_close's `prefer`)."""
+    return {**{k: info.get(k) for k in PICK_KEYS}, "move": float(move), "strategy": LAST_STRATEGY}
 
 
 def _say_tried():
@@ -132,6 +149,47 @@ def _box_gaps(points, box):
     q = np.abs(local) - np.asarray(box["dims"], float) / 2
     gap = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
     return gap.min(axis=-1)
+
+
+def _pack(boxes):
+    """Obstacle dicts `boxes` (yaw only) as arrays for _packed_gaps: centres (B, 3), half dims (B, 3), cos and sin of
+    their yaws (B,)."""
+    a = np.radians(np.array([b["rpy_deg"][2] for b in boxes], float))
+    centres = np.array([b["position"] for b in boxes], float).reshape(-1, 3)
+    half = (np.array([b["dims"] for b in boxes], float) / 2).reshape(-1, 3)
+    return centres, half, np.cos(a), np.sin(a)
+
+
+def _packed_gaps(points, packed):
+    """min over the boxes of _box_gaps(points, box), every box (_pack's) in one numpy pass: `points` (N, M, 3) ->
+    (N,). The same arithmetic, element by element, as _box_gaps, so the same values."""
+    centres, half, c, s = packed
+    d = np.asarray(points, float)[None] - centres[:, None, None, :]
+    c, s = c[:, None, None], s[:, None, None]
+    local = np.stack([c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1], d[..., 2]], axis=-1)
+    q = np.abs(local) - half[:, None, None, :]
+    gap = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
+    return gap.min(axis=-1).min(axis=0)
+
+
+def _bisect_grid(f, lo, hi, steps, per_call=6):
+    """The bisection `steps` halvings of [lo, hi] toward where f (positions (K,) -> (K,) values) drops to <= 0 would
+    end on (lo, hi), from f evaluated per_call halvings at a time: the 2**per_call - 1 points those halvings could
+    visit, in one call, then the halvings replayed on them. With lo and the width binary fractions, the same points
+    and so the same answer as halving one f at a time."""
+    done = 0
+    while done < steps:
+        k = min(per_call, steps - done)
+        n = 2**k
+        grid = lo + (hi - lo) * np.arange(1, n) / n
+        clear = f(grid) > 0.0
+        i, j = 0, n  # the interval [lo + i/n, lo + j/n] of the grid, halved k times
+        for _ in range(k):
+            m = (i + j) // 2
+            i, j = (m, j) if clear[m - 1] else (i, m)
+        lo, hi = grid[i - 1] if i else lo, grid[j - 1] if j < n else hi
+        done += k
+    return lo, hi
 
 
 def _box_corners_at(box, z):
@@ -239,7 +297,9 @@ class CloseGeometry:
     def clear_of_door_many(self, positions):
         """clear_of_door for tool positions (N, 3) at once -> (N,)."""
         pts = np.asarray(positions, float)[:, None, :] + self._body_offsets()[None, :, :]
-        return np.min([_box_gaps(pts, b) for b in self.door_box + self.model.body()], axis=0)
+        if getattr(self, "_door_packed", None) is None:
+            self._door_packed = _pack(self.door_box + self.model.body())
+        return _packed_gaps(pts, self._door_packed)
 
     def at_many(self, radius, degs):
         """at() for many door angles (deg) -> (N, 3): the tool point `radius` from the hinge on the door's mid-plane."""
@@ -272,6 +332,7 @@ class CloseGeometry:
         r1 = min(r0, F.CLOSE_PUSH_END_RADIUS_M)
         span = max(deg0 - self.stop_deg, 1.0)
         off = self._body_offsets()
+        end_door = _pack(self.end_door)
 
         def at_many(ds):  # the start turned d deg round the hinge toward shut, drawn in (the hand's orientation kept)
             ds = np.asarray(ds, float)
@@ -282,7 +343,7 @@ class CloseGeometry:
 
         def gaps(ds):  # the hand (and container) to the door at stop_deg, for each d
             pts = at_many(ds)[:, None, :] + off[None, :, :]
-            return np.min([_box_gaps(pts, b) for b in self.end_door], axis=0)
+            return _packed_gaps(pts, end_door)
 
         step, limit = SWEEP_STEP_DEG, deg0 - self.stop_deg + 30.0
         if gaps([0.0])[0] <= 0.0:
@@ -293,11 +354,7 @@ class CloseGeometry:
         if not len(hit):
             return None
         d = step * float(hit[0])  # the last step still clear of the door
-        lo, hi = d, d + step  # land on the touch
-        for _ in range(12):
-            mid = (lo + hi) / 2
-            lo, hi = (mid, hi) if gaps([mid])[0] > 0.0 else (lo, mid)
-        d_end = hi
+        _, d_end = _bisect_grid(gaps, d, d + step, 12)  # land on the touch: 12 halvings of the step
         n = max(1, int(np.ceil(d_end / F.CLOSE_POINT_DEG)))
         if not self.meets_door_everywhere(p0):
             return None
@@ -405,21 +462,30 @@ class CloseGeometry:
         )
         return goals, dict(radius=radius, start_deg=deg0, d_end=sweep[-1][0], end=end, start=start)
 
-    def retreat_goals(self, end):
-        """Back straight out from the push's end, the first of CLOSE_RETREAT_M (up to retreat_dist) that plans."""
+    def retreat_goals(self, end, first=None):
+        """[(goal, length)]: back straight out from the push's end, the first of CLOSE_RETREAT_M (up to retreat_dist)
+        that plans; `first` (a length the library says planned nearby) tried first."""
         world = self.model.full(max(self.stop_deg - RETREAT_DOOR_DEG, 0.0))
         out = []
-        for dist in F.CLOSE_RETREAT_M:
+        dists = list(F.CLOSE_RETREAT_M)
+        if first is not None and any(abs(d - float(first)) < 1e-9 for d in dists):
+            dists = [d for d in dists if abs(d - float(first)) < 1e-9] + [
+                d for d in dists if abs(d - float(first)) >= 1e-9
+            ]
+        for dist in dists:
             if dist <= self.s["retreat_dist"] + 1e-9:
                 out.append(
-                    pl.line(
-                        end - self.fwd * dist,
-                        self.quat,
-                        f"back out {dist * 100:.0f} cm",
-                        world,
-                        contact=False,
-                        hold=pl.HOLD_LEVEL if self.container else pl.HOLD_NONE,
-                        world_label="the door, further shut",
+                    (
+                        pl.line(
+                            end - self.fwd * dist,
+                            self.quat,
+                            f"back out {dist * 100:.0f} cm",
+                            world,
+                            contact=False,
+                            hold=pl.HOLD_LEVEL if self.container else pl.HOLD_NONE,
+                            world_label="the door, further shut",
+                        ),
+                        dist,
                     )
                 )
         return out
@@ -581,11 +647,19 @@ def max_tilt_deg(fk, qs, quat):
     return float(np.degrees(np.arccos(np.clip(ups @ up0, -1.0, 1.0))).max())
 
 
-def plan_close(planner, door, st, settings, shift, close_to_deg, move=0.0, chair_dir=F.CHAIR_BACK_DIR, quiet=False):
+def plan_close(
+    planner, door, st, settings, shift, close_to_deg, move=0.0, chair_dir=F.CHAIR_BACK_DIR, quiet=False, prefer=None
+):
     """The close from the arm state `st` against `door` shifted by `shift` (the wheelchair's move: `move` m along
     `chair_dir`, as planned): the push starts whose geometry works (distance from the hinge furthest first, then height,
     then hand turn), at most CLOSE_TRIES of them planned by cuRobo; the first whose whole motion plans. Returns (Motion,
-    info) or (None, why)."""
+    info) or (None, why).
+
+    A preferred push start is checked (as the search checks each) and planned first, its route and back-out first: if
+    it plans, the search is skipped. `prefer` (a _pick: the push start an earlier plan of this close took, for the same
+    chair position) -- the plan after the move, the re-plan after drive_base's drive and a chair_moved goal after its
+    dry run mostly take it again at once; else the close plan library's (CLOSE_LIBRARY: what planned for the nearest
+    doors offline). If it doesn't plan, the search runs as without it."""
     deg0 = float(settings["door_deg"] if settings.get("door_deg") is not None else door["door_open_deg"])
     planned = shifted_by(opened(door, deg0), shift)
     model = FridgeModel(planned)
@@ -595,6 +669,9 @@ def plan_close(planner, door, st, settings, shift, close_to_deg, move=0.0, chair
 
         # the door where it stands now is left out: the hand is already there (the move-0 plan judged that)
         route_world = swept_world(opened(door, deg0), move, chair_dir, skip_start=True)
+        blocked = _start_blocked(planner, st, route_world)
+        if blocked:  # every push start plans from the arm's start in this world: this move is out
+            return None, f"with this move, the arm's start pose is blocked: {blocked}"
     else:
         route_world = model.full(deg0)
     fridge_boxes = model.full(deg0)
@@ -616,58 +693,244 @@ def plan_close(planner, door, st, settings, shift, close_to_deg, move=0.0, chair
                 planned, deg0, hand_turned(quat, yaw, pitch), z, settings, close_to_deg, container
             )
             geos[(z, yaw, pitch)].pitch = pitch
-    cands, why = search_starts(planner, geos, heights, turns, st, fridge_boxes, p_now, route_world)
+    if prefer is not None and any(prefer.get(k) is None for k in ("radius", "z", "yaw")):
+        prefer = None  # a pick from an older door file: plan as before
+    source = "this close's earlier plan"
+    if prefer is None and CLOSE_LIBRARY is not None:
+        from .close_library import door_key
+
+        lib = CLOSE_LIBRARY.prefer(door_key(planned, deg0), strategy(container))
+        if lib is not None:
+            length = next(iter(geos.values())).df.length
+            z0 = float(planned["door_z"][0])
+            prefer = dict(lib, radius=length - lib["edge"], z=z0 + lib["z_rel"])
+            source = "the close plan library"
+    why = ""
+    first = _preferred(planner, geos, heights, prefer, st, fridge_boxes, p_now, route_world)
+    if prefer is not None and not quiet:
+        say(f"  {source}'s push start: " + ("planned first" if first else "not a push start here; searching"))
+    if first is not None:
+        out, why = _plan_start(
+            planner,
+            first,
+            prefer,
+            st,
+            settings,
+            planned,
+            model,
+            fridge_boxes,
+            p_now,
+            quat,
+            route_world,
+            move,
+            container,
+            deg0,
+            close_to_deg,
+            quiet,
+        )
+        if out is not None:
+            return out
+        if why.startswith("with this move, the arm's start pose is blocked"):
+            return None, why
+    cands, search_why = search_starts(planner, geos, heights, turns, st, fridge_boxes, p_now, route_world)
     if not cands:
-        return None, why
-    for radius, z, yaw, geo, q_reach in cands[: F.CLOSE_TRIES]:
-        for via in (False, True):
-            goals, info = geo.goals(p_now, route_world, radius, via, q_reach=None if container else q_reach)
-            # from where the arm is: a start inside an obstacle raises StartNotClear (run then tries the other moves if
-            # only the fridge's boxes block it) -- but not with the door swept along a wheelchair move in the world,
-            # where it rules out that move only
-            motion, why = planner.motion(goals, st["position"], start_pose=(p_now, quat), from_arm=not move)
-            TRIED.append((move, radius, z, yaw, via, "route + push planned" if motion is not None else str(why)[:200]))
-            if motion is None:
-                if "START_STATE" in str(why) and str(why).startswith(f"{goals[0].label}:"):
-                    # the arm's own start is blocked in this move's world (the door swept along it): every start, hand
-                    # turn and route starts from there and plans in that same world -- this move is out
-                    return None, f"with this move, the arm's start pose is blocked: {why}"
-                why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: {why}"
-                if pl.goal_unreachable(why):  # a pose of it can't be reached at all: the route round won't help
-                    break
-                continue
-            if container:  # cuRobo doesn't see the container: its route there, checked here
-                gap = container_route_gap(planner.fk, motion, fridge_boxes, len(goals) - 1)
-                if gap < F.CONTAINER_CLEARANCE_M:
-                    why = (
-                        f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: the container "
-                        f"would pass {gap * 100:.1f} cm from the door or cabinet on the way to the push"
-                    )
-                    TRIED.append((move, radius, z, yaw, via, why))
-                    continue
-            back = None
-            for g in geo.retreat_goals(info["end"]):
-                back, _ = planner.motion([g], motion.q_end, start_pose=(info["end"], geo.quat))
-                if back is not None:
-                    break
-            if back is None:
-                why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: no back-out plans"
-                TRIED.append((move, radius, z, yaw, via, why))
-                break
-            motion = pl.Motion(motion.goals + back.goals, motion.legs + back.legs, motion.q0)
-            info.update(z=z, via=via, deg0=deg0, model=model, yaw=yaw, pitch=getattr(geo, "pitch", 0))
-            if not quiet:
-                say(
-                    f"  push {radius * 100:.0f} cm from the hinge at z {z:.3f}, "
-                    f"starting at {info['start_deg']:.0f} deg "
-                    f"round it (the door open {deg0:.0f}), the hand turned {yaw:+.0f} deg, tipped "
-                    f"{getattr(geo, 'pitch', 0):.0f} deg down; {info['d_end']:.0f} deg round to the door at "
-                    f"{close_to_deg:.0f} deg"
-                    + (" (via in front of the free edge)" if via else "")
-                    + (", holding the container" if container else "")
-                )
-            return motion, info
+        return None, why or search_why
+    for cand in cands[: F.CLOSE_TRIES]:
+        if first is not None and _same_start(cand, first):
+            continue  # planned above
+        out, why = _plan_start(
+            planner,
+            cand,
+            None,
+            st,
+            settings,
+            planned,
+            model,
+            fridge_boxes,
+            p_now,
+            quat,
+            route_world,
+            move,
+            container,
+            deg0,
+            close_to_deg,
+            quiet,
+        )
+        if out is not None:
+            return out
+        if why.startswith("with this move, the arm's start pose is blocked"):
+            return None, why
     return None, why
+
+
+def _same_start(a, b):
+    return abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6 and a[2] == b[2] and a[3].pitch == b[3].pitch
+
+
+def _start_blocked(planner, st, world):
+    """Why cuRobo rejects the arm held still at its start in `world` (Planner._stationary: ~10 ms), or "": a start
+    every plan from there would be refused at."""
+    if getattr(planner, "_stationary", None) is None or not pl.STATIONARY_START_CHECK:
+        return ""
+    planner.push_world(world, "the open door, swept along the move")
+    res = planner._stationary(list(map(float, st["position"])), "check the close's start (stationary)")
+    if res.success:
+        return ""
+    msg = " ".join(str(res.message).split())
+    return msg if ("START_STATE" in msg or "collision" in msg.lower()) else ""
+
+
+def _preferred(planner, geos, heights, prefer, st, fridge_boxes, p_now, route_world):
+    """`prefer`'s push start as search_starts would hand it on -- (radius, z, yaw, geo, joints) -- if it passes every
+    check search_starts makes (its start clears the open door, within reach and stretch, an arm configuration clear of
+    the door and the cabinet), else None."""
+    if prefer is None:
+        return None
+    z = next((h for h in heights if abs(h - float(prefer["z"])) < 1e-6), None)
+    key = next(
+        (
+            k
+            for k in geos
+            if k[0] == z and float(k[1]) == float(prefer["yaw"]) and float(k[2]) == float(prefer.get("pitch") or 0)
+        ),
+        None,
+    )
+    if key is None:
+        return None
+    geo = geos[key]
+    radius = next((r for r in geo.radii() if abs(r - float(prefer["radius"])) < 1e-6), None)
+    if radius is None:
+        return None
+    goals, info = geo.goals(p_now, route_world, radius, via=False)
+    if goals is None:
+        return None
+    start, fk = info["start"], planner.fk
+    if shared.MAX_REACH is not None and float(np.linalg.norm(start)) > shared.MAX_REACH:
+        return None
+    if not _within_stretch(fk, start, geo.quat):
+        return None
+    seeds = np.array([np.asarray(st["position"], float)] + _ik_seeds(fk))
+    q, ok = fk.ik_batch(
+        np.repeat(start[None], len(seeds), axis=0), np.repeat(geo.quat[None], len(seeds), axis=0), seeds
+    )
+    clear = next(
+        (s_ for s_, o in zip(q, ok, strict=True) if o and arm_clearance(fk, s_, fridge_boxes) >= F.CLOSE_ARM_CLEAR_M),
+        None,
+    )
+    if clear is None:
+        return None
+    return radius, z, key[1], geo, clear
+
+
+def _plan_start(
+    planner,
+    cand,
+    prefer,
+    st,
+    settings,
+    planned,
+    model,
+    fridge_boxes,
+    p_now,
+    quat,
+    route_world,
+    move,
+    container,
+    deg0,
+    close_to_deg,
+    quiet,
+):
+    """cuRobo's close from push start `cand` (search_starts'): its route, straight then in front of the free edge
+    (`prefer`'s first, if it says), the push and the back-out. Returns ((Motion, info), "") or (None, why)."""
+    radius, z, yaw, geo, q_reach = cand
+    why = ""
+    vias = (True, False) if prefer is not None and prefer.get("via") else (False, True)
+    for via in vias:
+        goals, info = geo.goals(p_now, route_world, radius, via, q_reach=None if container else q_reach)
+        # from where the arm is: a start inside an obstacle raises StartNotClear (run then tries the other moves if
+        # only the fridge's boxes block it) -- but not with the door swept along a wheelchair move in the world,
+        # where it rules out that move only
+        motion, why = planner.motion(goals, st["position"], start_pose=(p_now, quat), from_arm=not move)
+        TRIED.append((move, radius, z, yaw, via, "route + push planned" if motion is not None else str(why)[:200]))
+        if motion is None:
+            if "START_STATE" in str(why) and str(why).startswith(f"{goals[0].label}:"):
+                # the arm's own start is blocked in this move's world (the door swept along it): every start, hand
+                # turn and route starts from there and plans in that same world -- this move is out
+                return None, f"with this move, the arm's start pose is blocked: {why}"
+            why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: {why}"
+            if pl.goal_unreachable(why):  # a pose of it can't be reached at all: the route round won't help
+                break
+            continue
+        if container:  # cuRobo doesn't see the container: its route there, checked here
+            gap = container_route_gap(planner.fk, motion, fridge_boxes, len(goals) - 1)
+            if gap < F.CONTAINER_CLEARANCE_M:
+                why = (
+                    f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: the container "
+                    f"would pass {gap * 100:.1f} cm from the door or cabinet on the way to the push"
+                )
+                TRIED.append((move, radius, z, yaw, via, why))
+                continue
+        back, retreat = None, None
+        for g, dist in geo.retreat_goals(info["end"], first=prefer.get("retreat") if prefer else None):
+            back, _ = planner.motion([g], motion.q_end, start_pose=(info["end"], geo.quat))
+            if back is not None:
+                retreat = dist
+                break
+        if back is None:
+            why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: no back-out plans"
+            TRIED.append((move, radius, z, yaw, via, why))
+            break
+        motion = pl.Motion(motion.goals + back.goals, motion.legs + back.legs, motion.q0)
+        info.update(
+            z=z,
+            via=via,
+            deg0=deg0,
+            model=model,
+            yaw=yaw,
+            pitch=getattr(geo, "pitch", 0),
+            edge=float(geo.df.length - radius),
+            z_rel=float(z - float(planned["door_z"][0])),
+            retreat=retreat,
+        )
+        if not quiet:
+            say(
+                f"  push {radius * 100:.0f} cm from the hinge at z {z:.3f}, "
+                f"starting at {info['start_deg']:.0f} deg "
+                f"round it (the door open {deg0:.0f}), the hand turned {yaw:+.0f} deg, tipped "
+                f"{getattr(geo, 'pitch', 0):.0f} deg down; {info['d_end']:.0f} deg round to the door at "
+                f"{close_to_deg:.0f} deg"
+                + (" (via in front of the free edge)" if via else "")
+                + (", holding the container" if container else "")
+            )
+        return (motion, info), ""
+    return None, why
+
+
+CLOSE_LIBRARY = None  # close_library.CloseLibrary the node loads (close_library param); None: none
+
+FLICK, PUSH = "flick", "push"  # the close's strategies (strategy())
+LAST_STRATEGY = None  # the last close's strategy (FLICK, PUSH): the node reports it
+
+
+def strategy(container):
+    """The close's strategy: the flick holding the container (the gripper closed at its start), else the push."""
+    return FLICK if container else PUSH
+
+
+def flick_scale(speed):
+    """The flick's push leg speed (a fraction of its full speed, Planner.join's Goal.speed) at the goal's `speed`."""
+    return float(min(1.0, max(0.01, F.CLOSE_FLICK_SCALE * float(speed) / F.CLOSE_SPEED)))
+
+
+def set_flick(motion, scale):
+    """The flick: `motion`'s push leg (the scripted leg through the door's arc) at `scale` instead of the contact cap.
+    Its path and every other leg unchanged. Returns how many legs it set (1 for a planned close)."""
+    n = 0
+    for goal in motion.goals:
+        if goal.path == "through":
+            goal.speed = scale
+            n += 1
+    return n
 
 
 LAST_MOVE_WHY = []  # the last close: [(wheelchair move, why it didn't plan)] for each move tried that didn't
@@ -701,16 +964,18 @@ def run(
     log_args=None,
     drive_chair=None,
     pushing=contextlib.nullcontext,
+    world_holding=None,
     **settings,
 ):
     """The close as the node runs it, logged to RUNS_DIR/<time>_close. `planner`: this action's planning.Planner.
     `pushing()`: a context entered for the close's arm motion (its contact with the door).
     `settings`: GOAL_SETTINGS' (door_deg, push_z, ...). `chair_back` None: the smallest move that plans, saved in the
     door file; an execute goal with chair_moved uses the saved one. `drive_chair` (the goal's drive_base): an execute
-    goal drives the chair itself instead of needing `chair_moved`. Returns True when it finished (or the dry run
-    passed); raises Refused."""
-    global LAST_CHAIR_BACK, LAST_INFO
-    LAST_CHAIR_BACK, LAST_INFO = None, None
+    goal drives the chair itself instead of needing `chair_moved`. `world_holding`: what the orchestrator's world state
+    says the gripper holds (logged against the gripper, which picks the strategy). Returns True when it finished (or
+    the dry run passed); raises Refused."""
+    global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY
+    LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY = None, None, None
     LAST_MOVE_WHY.clear()
     TRIED.clear()
     GEOMETRY_CACHE.clear()
@@ -720,7 +985,7 @@ def run(
     }
 
     def task():
-        global LAST_CHAIR_BACK, LAST_INFO
+        global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY
         nonlocal chair_back
         door = load_door()
         if "open_sign" not in door or door.get("door_open_deg") is None:
@@ -730,12 +995,24 @@ def run(
         door, measured = relocalize.relocalize(ai, door) if settings.get("relocalize", True) else (door, None)
         st = ai.get_state()
         settings["container"] = gripper_holds(st)  # the gripper closed: it holds the container, carried with the hand
+        LAST_STRATEGY = strategy(holding(settings))
         say(
             f"fridge close: door from {dc.DOOR_FILE}, open ~{door['door_open_deg']:.0f} deg; pushed to "
             f"~{close_to_deg:.0f} deg; "
             + (f"holding a {F.CONTAINER_M * 100:.1f} cm container" if holding(settings) else "no container")
-            + f"; gripper {float(st['gripper_pos']):.3f} (left as is)"
+            + f"; gripper {float(st['gripper_pos']):.3f} (left as is); strategy: "
+            + (
+                f"the flick (push at {flick_scale(speed):.2f} of full speed, the door coasts shut)"
+                if LAST_STRATEGY == FLICK
+                else "the push (at the contact cap)"
+            )
         )
+        if world_holding is not None and bool(world_holding) != holding(settings):
+            say(
+                "  the world state "
+                + (f"says the gripper holds {world_holding}" if world_holding else "records nothing in the gripper")
+                + f", but it reads {'closed' if holding(settings) else 'open'}: the gripper decides"
+            )
         found = None
         # the move the plan asked for was made (a dry run with chair_moved plans exactly what that execute will)
         if chair_back is None and chair_moved:
@@ -749,15 +1026,24 @@ def run(
         moves = F.CLOSE_CHAIR_MOVES_M if chair_back is None else (float(chair_back),)
         # with the chair already moved (chair_moved), the door is where the move put it: no move left to make
         moved_already = bool(chair_moved)
+        # the push start the plan that asked for this move took (its dry run): planned first (plan_close's prefer)
+        pick = door.get("close_pick") or None
+        prefer = (
+            pick
+            if moved_already and pick and pick.get("strategy") == LAST_STRATEGY and pick.get("move") == chair_back
+            else None
+        )
         why = ""
         planner.search()
+        t_search, timed = time.monotonic(), []
         for move in moves:
+            t_move = time.monotonic()
             # re-detected after the move: the measured move is in the door already, the planned one isn't added
             shift = np.zeros(2) if moved_already and measured is not None else np.asarray(chair_back_dir, float) * move
             try:
                 if moved_already:
                     motion, info = _plan_after_move(
-                        planner, door, st, settings, shift, close_to_deg, chair_back_dir, chair_back is None
+                        planner, door, st, settings, shift, close_to_deg, chair_back_dir, chair_back is None, prefer
                     )
                 else:
                     motion, info = plan_close(
@@ -784,14 +1070,23 @@ def run(
                 # then the execute (chair_moved: move 0, the door where the move put it, from the arm) refused twice
                 # from the identical pose -- two different searches. The executed close (chair_moved, or drive_base's
                 # re-plan after driving) makes the after-move plan, so a move is only offered if that plans too.
-                try:
+                try:  # the push start this move's plan took, first
                     after, after_info = _plan_after_move(
-                        planner, door, st, settings, shift, close_to_deg, chair_back_dir, chair_back is None
+                        planner,
+                        door,
+                        st,
+                        settings,
+                        shift,
+                        close_to_deg,
+                        chair_back_dir,
+                        chair_back is None,
+                        _pick(info, move),
                     )
                 except pl.StartNotClear as e:
                     after, after_info = None, str(e)
                 if after is None:
                     motion, info = None, f"plans during the move, but not once the chair has moved: {after_info}"
+            timed.append((move, time.monotonic() - t_move, motion is not None))
             if motion is not None:
                 found = (motion, info)
                 chair_back = move
@@ -800,6 +1095,11 @@ def run(
             LAST_MOVE_WHY.append((move, str(why)))
             if move == 0:
                 say(f"  without a wheelchair move: {why}")
+        if len(moves) > 1:  # where the search's time went, for the logs
+            say(
+                f"  wheelchair moves tried ({time.monotonic() - t_search:.1f} s): "
+                + ", ".join(f"{m * 100:+.0f} cm {t:.1f} s{' (plans)' if ok else ''}" for m, t, ok in timed)
+            )
         if found is None:
             _say_tried()
             if len(moves) > 1:
@@ -809,12 +1109,20 @@ def run(
                     f"close plan (last: {why}) -- refusing."
                 )
             raise Refused(f"the close doesn't plan with the wheelchair moved {how_moved(chair_back)}: {why}")
+        motion, info = found
         if len(moves) > 1:
             say(f"wheelchair move for the close: {how_moved(chair_back)} (the smallest that plans)")
             dc.save_door_geometry(close_chair_back=chair_back)
+        dc.save_door_geometry(close_pick=_pick(info, chair_back))  # the execute after this dry run tries it first
         LAST_CHAIR_BACK = chair_back
-        motion, info = found
-        LAST_INFO = {k: info.get(k) for k in ("radius", "z", "yaw", "pitch", "start_deg", "d_end")}
+        LAST_INFO = {
+            k: info.get(k)
+            for k in ("radius", "z", "yaw", "pitch", "start_deg", "d_end", "via", "edge", "z_rel", "retreat", "deg0")
+        }
+        if info.get("model") is not None:  # the door as the plan saw it (moved): the close plan library's key
+            from .close_library import door_key
+
+            LAST_INFO["door_key"] = list(door_key(info["model"].door, info["deg0"]))
         say(f"  planning: {planner.summary()}")
         if not execute:
             say(
@@ -839,11 +1147,14 @@ def run(
             shift = np.asarray(chair_back_dir, float) * moved
             say(f"the close planned again against the door shifted by the {moved * 100:.1f} cm the base moved")
             planner.search()  # a new search: the drive doesn't count against it
-            motion, info = _plan_after_move(
-                planner, door, ai.get_state(), settings, shift, close_to_deg, chair_back_dir, False
+            motion, info = _plan_after_move(  # the push start the plan before the drive took, first
+                planner, door, ai.get_state(), settings, shift, close_to_deg, chair_back_dir, False, _pick(info, 0.0)
             )
             if motion is None:
                 raise Refused(f"after the wheelchair move the close no longer plans ({info}) -- the arm holds.")
+            say(f"  re-planning: {planner.summary()}")
+        if LAST_STRATEGY == FLICK:  # the push leg only: the same path, at the flick's speed
+            set_flick(motion, flick_scale(speed))
         planner.join(motion, info["model"].cabinet())
         if holding(settings):  # the container stays upright: never tilted
             tilt = max_tilt_deg(planner.fk, motion.joined.q, st["ee_pos"][3:7])

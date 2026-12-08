@@ -46,6 +46,7 @@ UI_NAMES = {
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
+    "UI_MOVING_HOLDING",
     "UI_DONE",
     "UI_NOT_MOVED",
     "UI_WHAT",
@@ -62,7 +63,9 @@ UI_METHODS = {
     "_ui_ask_move",
     "_ui_ask_retry",
     "_ui_driving",
+    "_ui_holding",
 }
+EMPTY, HOLDING = 0.004, 0.965  # the gripper's reading with an open empty hand and holding the container (11-11)
 
 
 def load(path, names, methods=None, **scope):
@@ -171,7 +174,10 @@ class Flow:
     def __init__(self, *outcomes, answers=("done",), mock=False, allow_execute=True, session=True):
         self.clock = Clock()
         self.push_open = types.SimpleNamespace(NEXT_MOVE=0.0)
-        self.close_door = types.SimpleNamespace(LAST_CHAIR_BACK=None)
+        self.gripper = EMPTY  # what the gripper reads at a close's press (None: it can't be read)
+        self.close_door = types.SimpleNamespace(
+            LAST_CHAIR_BACK=None, gripper_holds=lambda st: float(st["gripper_pos"]) > 0.2
+        )
         scope = load(
             NODE,
             UI_NAMES,
@@ -192,9 +198,18 @@ class Flow:
         node.mock, node.cfg = mock, {"allow_execute": allow_execute}
         node.log = Mock()
         node.get_logger = lambda: node.log
+        node.arm, node.world_state_snapshot = self.fake_arm(), {}
         self.ctx = node.ctx = FakeCtx(answers, session)
         self.calls = []
         _with_outcomes(self, *outcomes)
+
+    def fake_arm(self):
+        def gripper_state():
+            if self.gripper is None:
+                raise TimeoutError("/gripper_state is stale")
+            return types.SimpleNamespace(position=self.gripper)
+
+        return types.SimpleNamespace(gripper_state=gripper_state)
 
     def press(self, ui_id):
         return self.node._ui_run(ui_id, self.ctx)
@@ -460,7 +475,8 @@ class DriveFlow(Flow):
         node.log = Mock()
         node.get_logger = lambda: node.log
         node.ctx = self.ctx
-        node.arm = node.base = node.sam3 = None
+        node.base = node.sam3 = None
+        node.arm, node.world_state_snapshot = self.fake_arm(), {}
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
         node.cfg.update(
             start_joints_deg=[0.0] * 7,
@@ -726,6 +742,101 @@ def test_no_ui_session():
     with pytest.raises(EngineError):
         f.press("open_door")
     assert f.clock.t == 0.0 and f.calls == [START_CALL]
+
+
+# -- the closes and the container in the hand (UI_ACTIONS' note) ---------------------------------------------------
+HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm is moving."
+
+
+def test_an_empty_hand_closes_as_before_on_both_buttons():
+    f = Flow(OK)
+    assert f.press("close_door") == OK
+    assert f.calls == [("close", {"execute": True})]
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm is moving."
+    f = Flow()
+    result = {"executed": True, "why": "contact"}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door_with_driving") == result
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
+
+
+def test_holding_the_container_close_door_flicks_and_asks_for_its_move_as_before():
+    f = Flow()
+    f.gripper = HOLDING
+    f = _with_outcomes(f, close_asking(f, 0.15), OK)
+    f.ctx.answers = ["continue", "done"]
+    assert f.press("close_door") == OK
+    # the same goals as with an empty hand: close_door.run picks the flick from the same gripper reading
+    assert f.calls == [("close", {"execute": True}), ("close", {"execute": True, "chair_moved": True})]
+    assert f.ctx.messages()[0] == HOLDING_MOVING
+    assert "straight back, away from the fridge, about 15 cm" in f.ctx.sent[1]["message"]
+    assert f.ctx.messages()[-1] == "Fridge door closed."
+
+
+def test_holding_the_container_close_with_driving_flicks_and_the_base_drives_its_move():
+    f = Flow(OK)
+    f.gripper = HOLDING
+    f.node._close_base = Mock()
+    assert f.press("close_door_with_driving") == OK
+    assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
+    assert not f.node._close_base.called  # close_base only with an empty hand (or sent directly)
+    assert f.ctx.messages() == [HOLDING_MOVING, "Fridge door closed."]
+
+
+def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
+    f = DriveFlow(0.0)
+    runs, run = [], f.close_door.run
+    f.close_door.run = lambda *a, **k: runs.append(k) or run(*a, **k)
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
+    f.gripper = HOLDING
+    f.press("close_door")
+    f.node.world_state_snapshot = {}
+    f.press("close_door")
+    assert [r["world_holding"] for r in runs] == ["tupperware_1", None]
+
+
+def test_the_gripper_decides_when_the_world_state_disagrees():
+    f = Flow(OK, OK)
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # stale: it was put down
+    assert f.press("close_door") == OK
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm is moving."
+    assert "the gripper decides" in f.node.log.warning.call_args.args[0]
+    f = Flow()
+    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
+    f.press("close_door_with_driving")
+    assert f.node._close_base.called  # the gripper is open: close_base, as with an empty hand
+
+
+def test_mock_takes_the_container_from_the_world_state():
+    f = Flow(mock=True)
+    f.gripper = None  # the mock never reads the gripper
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
+    f.node._close_base = Mock()
+    f = _with_outcomes(f, {"executed": False, "mock": True})
+    f.press("close_door_with_driving")
+    assert not f.node._close_base.called
+    assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
+    assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm motion."]
+
+
+@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
+def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves(button):
+    f = Flow()
+    f.gripper = None
+    f.node._close_base = Mock()
+    with pytest.raises(EngineError) as raised:
+        f.press(button)
+    assert raised.value.error_code == "gripper_state_unavailable" and raised.value.recoverable
+    assert f.calls == [] and not f.node._close_base.called
+    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
+
+
+def test_an_open_never_reads_the_gripper():
+    f = Flow(OK, OK)
+    f.gripper = None
+    assert f.press("open_door") == OK
 
 
 def _with_outcomes(flow, *outcomes):

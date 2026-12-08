@@ -12,7 +12,7 @@ The touchscreen has four buttons, one press each:
 | `open_door`               | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press        |
 | `open_door_drive`         | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs |
 | `close_door`              | Close Fridge Door                    | `close`, at `close_speed`                                        |
-| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`, at its default settings                            |
+| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`                                                     |
 
 The open looks for the handle from the start pose, so the button goes there
 first; there is no separate button for it. `go_to_start` stays a direct goal,
@@ -26,6 +26,84 @@ goal settings are `base_close.SETTINGS`). cuRobo plans the reach with the
 door, as that look saw it, in its world; the back-off and the move home are
 planned without it. On its button, a close that ends anywhere other than on
 the seated door is shown as a failure.
+
+What the hand holds picks how the door is closed. The gripper's reading at the
+start of the close decides: closed past `CLOSE_HOLDING_GRIPPER` (0.2) means the
+hand holds the container. With the container, `close` flicks the door. It plans
+and checks exactly what the holding close always did: the container is level
+and carried clear, the route goes to a push start behind the door, the push
+runs round the hinge until the door is at 45°, and the hand backs out. Only the
+push leg changes: it runs at `CLOSE_FLICK_SCALE` of its full speed instead of
+the contact cap, so the door coasts shut after the hand stops. That is the
+Nov 5 holding close, which peaked at 0.29 m/s hand speed at speed 0.7. The
+flick speed scales with the goal's `speed` below `CLOSE_SPEED`. With an empty
+hand, `close` pushes at the contact cap, as before.
+
+`close` plans the same closes and checks the same things, in less time:
+
+- A preferred push start is checked as the search checks each one, then planned
+  first, with its route and back-out first. If it plans, the search over every
+  other push start is skipped; if not, the search runs as before. The
+  preference is the push start an earlier plan of this close took (`close_pick`
+  in the door file: the plan once the wheelchair has moved, the re-plan after
+  `drive_base` drives, and the `chair_moved` goal after the dry run that asked
+  for the move). Otherwise it comes from the close plan library
+  (`close_library`).
+- The close plan library (`close_library.jsonl`) holds offline dry-run closes
+  of the twin's door at each place a parked chair puts it relative to the arm,
+  for the flick and the empty push. It records the push start and the back-out
+  that planned there. The close looks up the door as it will plan it (after any
+  wheelchair move) and takes the push start the nearest doors used. The library
+  is used only when built with the deployed planner config, mount, chair
+  direction and close search constants; otherwise the close plans as before.
+  The packaged one holds 695 dry runs on the gen 1.5 planner config: the hinge
+  over x 0.90–1.10 m and y 0.10–0.40 m in 5 cm steps (some runs beyond), door
+  yaw −10° to 8° in 3° steps, holding and empty. 631 of them planned. A change
+  to a search constant needs a new sweep (a test checks it).
+- Each wheelchair move's start is checked as the arm held still (`_stationary`,
+  about 10 ms) in that move's world. A start cuRobo rejects rules the move out
+  before its push-start search.
+- The door-clearance geometry the search computes for every push start is
+  batched over the door's boxes and the contact bisection's points. Its values
+  are the same as computing them one at a time. IK is the faster one in
+  `kinematics.py`.
+
+The log lists each wheelchair move tried and its time.
+
+`close_base` reads the same gripper. Holding the container, it keeps the
+hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
+hand is only turned about vertical, smallest turn first. Turns where the hand
+meets the door before the container are tried first; otherwise the container
+pushes, as the flick lets it. With the container pushing, the line ends earlier
+by the container's lead, so the door still seats at the slow seat speed. The
+push height is raised so the container passes over the handle bar. A turn is
+used only if, over the whole push, the arm's links stay clear of the door and
+the container stays clear of the cabinet front beside the door, and of the
+door too when the hand pushes. cuRobo doesn't see the container, so
+`base_close.py` checks it itself. The reach-round is two level legs
+(`plan_to_pose`, blended), checked for the container and the tilt, then run
+as planned. After the push, the hand backs off with its orientation held and
+the arm stays there: no preset home, whose joint move would tip the
+container. Force through the container is bounded by the push's stops (it
+holds at `hold_force_n`, 8 N, and stops at `force_stop_n`, 12 N), but the grip
+on the container has not been tested under that load. Holding, the 8 N hold
+counts only in the last `HOLD_CONTACT_WITHIN_M` (15 cm) before the seat: in
+the twin the container's first touch on the open door read over 8 N for 2-3
+ticks and ended two pushes there.
+
+With an empty hand, **Close Fridge Door** runs `close` and asks for any
+wheelchair move on the screen, and **Close Fridge Door (with driving)** runs
+`close_base`. With the container, both run the flick: **Close Fridge Door**
+asks for any wheelchair move on the screen, and **Close Fridge Door (with
+driving)** has the base drive it (`drive_base`). `close_base` sent directly
+while holding runs its level close. In mock,
+the world state's `gripper.holding` stands in for the gripper. The world
+state's
+`gripper.holding` is logged against the gripper reading, but the gripper
+decides. Nothing clears `gripper.holding` after a put-down, and the microwave
+and fridge grabs don't write it. A close's result has `close_strategy`
+(`flick` or `push`). As before, a close writes nothing to the world state: the
+door's seal isn't measured, and the close never touches the gripper.
 
 Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
 includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.
@@ -71,6 +149,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
 | `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.   |
 | `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
+| `close_library`                                  | `packaged`. The close's plan library, which orders its push starts and back-outs. `""`: none.           |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |

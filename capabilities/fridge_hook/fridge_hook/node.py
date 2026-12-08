@@ -30,6 +30,7 @@ from . import (
     base_close,
     base_drive,
     close_door,
+    close_library,
     constants,
     docking,
     guidance_overlay,
@@ -210,6 +211,10 @@ PARAMS = {
     # and seeds the approach. "packaged": the one shipped with this package (hook_library.jsonl); a path; "" for none.
     # Used only when it was built with this configuration (plan_library.settings), else ignored with a warning
     "open_hook_library": "packaged",
+    # the close's plan library (close_library): what the planner found offline for doors near this one, as the close
+    # plans them, orders the close's push starts and back-outs. "packaged": the one shipped with this package
+    # (close_library.jsonl); a path; "" for none. Used only when built with this configuration (close_library.settings)
+    "close_library": "packaged",
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -284,6 +289,14 @@ PARAMS = {
 # own settings (base_close.SETTINGS). A wheelchair move the open's push or the close needs is asked for on the UI
 # (Continue, then the rest with chair_moved), or, on the open's "wheelchair drives" button, driven by the base
 # (drive_base) within the goal.
+# The closes and the container: each close reads the gripper at its start (closed past CLOSE_HOLDING_GRIPPER: the
+# hand holds the container) and closes accordingly. "Close Fridge Door" runs `close`: holding, the flick (close_door:
+# the push fast enough that the door coasts shut, the container level and carried clear); empty, the push at the
+# contact cap. "with driving": empty, close_base (the 12-02 close); holding, the flick too, the base driving any
+# wheelchair move it needs (UI_DRIVE). close_base sent directly while holding runs its level close
+# (base_close.holding_prepushes: the hand turned only about vertical, the container upright and checked clear, no
+# preset home after).
+# _ui_holding reads the same gripper for the moving notice.
 UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
 UI_START_SPEED = 0.5
 UI_ACTIONS = {
@@ -303,6 +316,9 @@ UI_MOVING = {
     "open": "Opening the fridge door. The arm is moving.",
     "close": "Closing the fridge door. The arm is moving.",
     "close_base": "Closing the fridge door. The arm and the wheelchair are moving.",
+}
+UI_MOVING_HOLDING = {
+    "close": "Closing the fridge door with the container in the hand. The arm is moving.",
 }
 UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
 UI_NOT_MOVED = {
@@ -494,6 +510,7 @@ class Capability(CapabilityEngine):
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
         open_door.PLAN_LIBRARY = self._plan_library()
+        close_door.CLOSE_LIBRARY = self._close_library()
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":
@@ -596,7 +613,7 @@ class Capability(CapabilityEngine):
             try:
                 return self._ui_run(action_id, ctx)
             finally:
-                self._ui = None  # a direct goal after it shows nothing
+                self._ui = self._ui_moving = None  # a direct goal after it shows nothing
         if action_id == "close_base":
             return self._close_base(params, ctx)
         return self._execute(action_id, params, ctx)
@@ -644,6 +661,17 @@ class Capability(CapabilityEngine):
             )
             self._ui_failed(ui, action_id, error)
             raise error
+        try:  # a close: the container in the hand picks how (UI_ACTIONS' note)
+            holding = self._ui_holding(action_id)
+        except EngineError as error:
+            self._ui_failed(ui, action_id, error)
+            raise
+        if holding and action_id == "close_base":  # holding, either button flicks; this one drives the wheelchair
+            action_id, params = "close", {"execute": True, **UI_DRIVE}
+        if holding:
+            how = "the flick, the base driving any wheelchair move" if params.get("drive_base") else "the flick"
+            log.info(f"{ui_id}: the hand holds the container: {how}")
+        self._ui_moving = UI_MOVING_HOLDING[action_id] if holding else UI_MOVING[action_id]
         parking = self.cfg.get("guided_parking_instruction", "").strip()
         if (
             parking
@@ -675,7 +703,7 @@ class Capability(CapabilityEngine):
             self._guided = False
             leg[0] = action_id
             try:
-                result = ui.motion(UI_MOVING[action_id], run, stopped_note=lambda: self._ui_stopped_note(leg[0]))
+                result = ui.motion(self._ui_moving, run, stopped_note=lambda: self._ui_stopped_note(leg[0]))
             except Cancelled:
                 raise
             except EngineError as error:
@@ -711,6 +739,35 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
+
+    def _ui_holding(self, action_id):
+        """For a close: whether the hand holds the container at the press -- the gripper closed past
+        CLOSE_HOLDING_GRIPPER (close_door.gripper_holds, the reading close_door.run then picks its strategy by), with
+        the world state's gripper.holding logged against it (grab_container writes it; nothing clears it, and the grabs
+        from the microwave and the fridge don't write it: the gripper decides). Mock: the world state's. An open: False.
+        Raises EngineError if the gripper can't be read."""
+        if action_id not in ("close", "close_base"):
+            return False
+        said = ((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get("holding")
+        if self.mock:
+            return bool(said)
+        try:
+            position = float(self.arm.gripper_state().position)
+        except Exception as e:
+            raise EngineError(
+                "gripper_state_unavailable",
+                f"the gripper's state can't be read ({e}), so the close can't tell whether it holds the container -- "
+                "nothing moved",
+                recoverable=True,
+            ) from e
+        holds = bool(close_door.gripper_holds({"gripper_pos": position}))
+        if bool(said) != holds:
+            self.get_logger().warning(
+                f"the gripper reads {position:.3f} ({'closed' if holds else 'open'}) but the world state "
+                + (f"says it holds {said}" if said else "records nothing held")
+                + f": closing as {'holding' if holds else 'empty'} (the gripper decides)"
+            )
+        return holds
 
     def _ui_close_base(self, params, ctx):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
@@ -788,7 +845,7 @@ class Capability(CapabilityEngine):
             show("Docking the wheelchair. Keep the route clear." if move is None else ui_text.driving(move))
         yield
         if ui is not None:  # not after a drive that raised: the Stopped or failure notice follows
-            show(UI_MOVING[action_id])
+            show(getattr(self, "_ui_moving", None) or UI_MOVING[action_id])
 
     def _ui_failed(self, ui, action_id, error):
         """The failure on the UI (Done): its reason in plain words, the state it leaves things in, what to do
@@ -1182,6 +1239,7 @@ class Capability(CapabilityEngine):
         if self.mock:
             ctx.progress("close_base", 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
+        container = self._ui_holding("close_base")  # the gripper decides, as for the close
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         ctx.progress("close_base", 0.0, note or ("executing" if execute else "dry run"))
@@ -1199,7 +1257,7 @@ class Capability(CapabilityEngine):
         )
         dc.set_output(self.get_logger().info)
         try:
-            report = base_close.run(self, ctx, self._fk, camera, execute, **settings)
+            report = base_close.run(self, ctx, self._fk, camera, execute, container=container, **settings)
         except dc.Refused as e:
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         except BaseError as e:
@@ -1521,6 +1579,9 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     drive_chair=drive_chair,
                     pushing=partial(self._contact_expected, execute, "close"),
+                    world_holding=((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get(
+                        "holding"
+                    ),
                     **settings,
                 )
                 chair_back = close_door.LAST_CHAIR_BACK or 0.0  # the move the plan used
@@ -1596,6 +1657,8 @@ class Capability(CapabilityEngine):
         result = {"executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR)}
         if action_id == "open" and push_open.FINAL_ANGLE_DEG is not None:
             result["push_final_angle_deg"] = push_open.FINAL_ANGLE_DEG
+        if action_id == "close":  # flick (holding the container) or push (an empty hand)
+            result["close_strategy"] = getattr(close_door, "LAST_STRATEGY", None)
         if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
             result["checks"] = dict(open_door.LAST_CHECKS)
         return result
@@ -1622,6 +1685,20 @@ class Capability(CapabilityEngine):
             self.get_logger().warning(f"hook plan library: not used, the planner config is unreadable ({e})")
             return None
         return plan_library.PlanLibrary.load(path, expected, log=self.get_logger().info)
+
+    def _close_library(self):
+        """close_library, if it was built with this configuration; None otherwise (the close plans unordered)."""
+        path = self.cfg["close_library"]
+        if not path:
+            return None
+        if path == "packaged":
+            path = str(Path(__file__).with_name("close_library.jsonl"))
+        try:
+            expected = close_library.settings(self.cfg, self.cfg["planner_sweep_config"])
+        except OSError as e:
+            self.get_logger().warning(f"close plan library: not used, the planner config is unreadable ({e})")
+            return None
+        return close_library.CloseLibrary.load(path, expected, log=self.get_logger().info)
 
     def _door_checks(self):
         """open_swing_checks local: the swing's door checks on the CPU with the planner's collision model (door_checks),
