@@ -98,3 +98,79 @@ def test_overview_standoffs_fit_the_face():
     assert got == [0.45, 0.5, 0.6]
     tall = dict(FRONT, height=1.6)
     assert pan.overview_standoffs(tall, hfov, vfov, 0.05, [0.3, 0.4, 0.45, 0.5, 0.6]) == []
+
+
+# ------------------------------------------------------------------ pan_live: the live frame
+
+
+def turned(still, deg, p=None):
+    """`still`'s camera turned `deg` about the up axis through its centre (+: toward +a, the left
+    as seen from the robot), optionally moved to `p`: T_cam_S."""
+    T_S_cam = np.linalg.inv(still.T_cam_S)
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    T_S_cam[:3, :3] = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ T_S_cam[:3, :3]
+    if p is not None:
+        T_S_cam[:3, 3] = p
+    return np.linalg.inv(T_S_cam)
+
+
+def live(T, sel="can_1", still=OVERVIEW, items=TOP):
+    return pan.live_view(still, items, sel, FRONT, T, K, W, H, 2.0, 0.05)
+
+
+def test_live_at_the_scan_pose_matches_the_scan_boxes_and_crop():
+    on_still = pan.boxes_on(OVERVIEW, TOP, FRONT)
+    want_crop = pan.crop(list(on_still.values()), on_still["can_1"], W, H, 2.0, 0.05)
+    # TF's pose for the frame 1 mm and 0.1 deg off the scan's (joint noise): within 2 px
+    T = turned(OVERVIEW, 0.1, np.linalg.inv(OVERVIEW.T_cam_S)[:3, 3] + [0.0, 0.001, 0.0])
+    view = live(T)
+    assert not view.why
+    for iid, b in on_still.items():
+        assert np.max(np.abs(np.subtract(view.boxes[iid], b))) < 2.0
+    assert np.max(np.abs(np.subtract(view.crop, want_crop))) <= 2.0
+    exact = live(OVERVIEW.T_cam_S)
+    assert exact.boxes == on_still and exact.crop == want_crop
+
+
+def test_a_4_deg_twitch_toward_an_item_moves_its_box_toward_the_centre():
+    before = live(OVERVIEW.T_cam_S, "food_1")
+    after = live(turned(OVERVIEW, 4.0), "food_1")  # food_1 is on the left: the camera turns left
+    assert not after.why
+    shift = (after.boxes["food_1"][0] + after.boxes["food_1"][2]) / 2 - (
+        before.boxes["food_1"][0] + before.boxes["food_1"][2]
+    ) / 2
+    # the image moves right by about fx tan(4 deg) (the item at the left, a little more)
+    assert 0.9 * FX * math.tan(math.radians(4.0)) < shift < 1.3 * FX * math.tan(math.radians(4.0))
+    for iid in ("can_1", "food_2"):  # every box shifts the same way
+        assert after.boxes[iid][0] > before.boxes[iid][0]
+    # the crop is made on the live boxes: it moves with them, still on food_1
+    assert after.crop[0] > before.crop[0]
+    sb = after.boxes["food_1"]
+    assert after.crop[0] <= sb[0] and sb[2] <= after.crop[2]
+    # turned the other way the boxes go left
+    assert live(turned(OVERVIEW, -4.0), "food_1").boxes["food_1"][0] < before.boxes["food_1"][0]
+
+
+def test_a_box_leaving_the_live_frame_is_refused():
+    view = live(turned(OVERVIEW, -30.0), "food_1")  # turned right: food_1 leaves on the left
+    assert view.crop is None and "food_1" in view.why
+    # an item the scan image did not show whole either is not a reason
+    close = still_at(np.array([0.6, 0.0, 0.35]))  # the cup is out of it already
+    assert not pan.live_view(close, BOTTOM, "cup_1", FRONT, close.T_cam_S, K, W, H, 2.0, 0.05).why
+
+
+def test_the_live_crop_follows_smoothly_without_jitter():
+    f, full = pan.CropFollow(tau=0.08, deadband=2.0), (0, 0, W, H)
+    a = (100.0, 50.0, 420.0, 250.0)
+    assert f.at(a, full, "k", 0.0) == (100, 50, 420, 250)
+    for k in range(1, 20):  # 1 px of projection noise: the crop stays put
+        n = 1.0 if k % 2 else -1.0
+        assert f.at(tuple(v + n for v in a), full, "k", k / 15) == (100, 50, 420, 250)
+    b = (300.0, 50.0, 620.0, 250.0)  # a flick: moves from its first frame, there in ~3 tau
+    t0 = 20 / 15
+    first = f.at(b, full, "k", t0 + 1 / 15)
+    assert 100 < first[0] < 300 and abs((first[3] - first[1]) / (first[2] - first[0]) - 0.625) < 0.01
+    xs = [f.at(b, full, "k", t0 + k / 15)[0] for k in range(2, 6)]
+    assert all(x1 >= x0 for x0, x1 in zip([first[0], *xs], xs, strict=False)) and xs[-1] >= 295
+    assert f.at(a, full, "other", 3.0) == (100, 50, 420, 250)  # a new frame size: a jump
+    assert f.at(None, full, "other", 3.0 + 10.0) is None  # the whole frame: none

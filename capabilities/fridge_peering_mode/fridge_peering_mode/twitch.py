@@ -14,9 +14,9 @@ one (Alex, 12-08: "perceived like we are quickly planning around between them al
            selection cancels the move in flight (its monitor) and the worker starts the next
            from where the arm stopped.
   hold     the camera stays turned toward the selection (no return to centre): its pointing
-           then matches what the feed shows. The feed shows the scan photo (the live image is
-           used only where the camera is where the photo was taken, shelf_io.same_pose), so the
-           boxes and the pan crop need no reprojection.
+           then matches what the feed shows. With pan_live the feed is the live frame, the boxes
+           and the crop reprojected on it every frame (shelf_io.ShelfFeed.live), so the twitch
+           shows; without it (or a stale frame) the scan photo.
   centre   home() and grab() first stop the worker and return the arm to the look-at's end
            joints (the same short move), so the exit's reverse starts where the look-at ended.
 

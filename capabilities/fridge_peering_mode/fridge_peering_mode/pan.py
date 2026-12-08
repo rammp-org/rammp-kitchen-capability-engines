@@ -12,6 +12,11 @@ and a flick changes the part of a stored wrist image that is shown.
               image
     overview  the standoffs from the front plane at which one level camera sees the whole front
               face (the scan's overview: both shelves in one image)
+    live      pan_live: the row's boxes projected into the live wrist frame (its camera pose at
+              its stamp) and the crop made on them by the same rule, so the arm's twitches show;
+              refused (the still shown instead) when a box the still showed whole leaves the frame
+    follow    the live crop smoothed: a deadband against projection noise, then an exponential
+              approach (a flick moves from its first frame)
 
 Pure (numpy). No ROS.
 """
@@ -100,6 +105,30 @@ def crop(row_boxes, selected_box, width: int, height: int, max_zoom: float, marg
     return (int(round(left)), int(round(top)), int(round(left + cw)), int(round(top + ch)))
 
 
+@dataclass(frozen=True)
+class LiveView:
+    boxes: dict  # {item_id: (x0, y0, x1, y1) on the live frame, or None behind the camera}
+    crop: tuple | None  # the crop on the live frame (crop()), None for the whole frame
+    why: str = ""  # not shown live (a box left the frame): the still is shown instead
+
+
+def live_view(still, items, selected_id, front, T_cam_S, K, width, height, max_zoom, margin):
+    """The row `items` on a live frame (width x height, camera T_cam_S at its stamp, intrinsics K):
+    their boxes and the crop on them, centred on `selected_id`, as crop() makes it on the still.
+    `why` is set when an item the still shows whole is not whole on the live frame."""
+    boxes, out = {}, []
+    for i in items:
+        b = boxes[i.item_id] = project_box(i, front, T_cam_S, K)
+        if not _inside(b, width, height):
+            on_still = project_box(i, front, still.T_cam_S, still.K)
+            if _inside(on_still, still.width, still.height):
+                out.append(i.item_id)
+    if out:
+        return LiveView(boxes, None, f"{', '.join(out)} out of the live frame")
+    sel = boxes.get(selected_id) if selected_id is not None else None
+    return LiveView(boxes, crop(list(boxes.values()), sel, width, height, max_zoom, margin))
+
+
 def overview_standoffs(front, hfov: float, vfov: float, inset: float, standoffs) -> list:
     """The standoffs (m in front of the front plane) of `standoffs` from which a level camera sees
     the whole front face, `inset` m behind the plane (where the items start), in order."""
@@ -149,3 +178,36 @@ class CropTween:
 
     def moving(self, now: float) -> bool:
         return self._from != self._to and now - self._t0 < self.duration
+
+
+class CropFollow:
+    """The live crop shown, following a target that moves every frame: the target is taken only
+    when it has moved more than `deadband` px from the last one taken (projection noise does not
+    jitter the view), and the shown crop approaches it exponentially with time constant `tau` s (a
+    flick's new target moves from its first frame; ~95% there in 3 tau). Both crops have the
+    frame's aspect, so every step does. A new `key` (the frame's size) or reset() jumps. Pure."""
+
+    def __init__(self, tau: float = 0.08, deadband: float = 2.0):
+        self.tau, self.deadband = float(tau), float(deadband)
+        self.reset()
+
+    def reset(self) -> None:
+        self._key = self._goal = self._shown = None
+        self._t = 0.0
+
+    def at(self, target, full, key, now: float):
+        """The crop (x0, y0, x1, y1) to draw now, or None for the whole frame. `full`: the whole
+        frame as a crop, (0, 0, width, height)."""
+        goal = tuple(float(v) for v in (full if target is None else target))
+        if key != self._key or self._shown is None:
+            self._key, self._goal, self._shown = key, goal, goal
+        else:
+            if max(abs(a - b) for a, b in zip(goal, self._goal, strict=True)) > self.deadband:
+                self._goal = goal
+            dt = max(0.0, float(now) - self._t)
+            a = 1.0 - math.exp(-dt / self.tau) if self.tau > 0 else 1.0
+            self._shown = tuple(s + (g - s) * a for s, g in zip(self._shown, self._goal, strict=True))
+        self._t = float(now)
+        if all(abs(a - b) < 0.5 for a, b in zip(self._shown, full, strict=True)):
+            return None
+        return tuple(int(round(v)) for v in self._shown)

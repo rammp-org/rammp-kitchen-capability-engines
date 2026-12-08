@@ -10,11 +10,13 @@
              to the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
              for a run without the UI (standalone, the twin).
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
-             still (the digital pan: a scan image, cropped) -- the live frame, cropped the same
-             way, while the camera is where the still was taken (pan_live) -- on the UI's camera
-             feed at ui_overlay_hz from its own thread. Items are boxed by projecting their 3D
-             boxes with the camera's pose at the frame's stamp (TF; a still's own), so the boxes
-             stay on them while the arm moves, with no detection per frame.
+             still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
+             instead, the row's boxes and the crop made on it every frame (pan.live_view), so the
+             pan's twitches show; the still when the live frame or its TF is over LIVE_MAX_AGE_S
+             old or a box the still shows whole leaves it -- on the UI's camera feed at
+             ui_overlay_hz from its own thread. Items are boxed by projecting their 3D boxes with
+             the camera's pose at the frame's stamp (TF; a still's own), so the boxes stay on
+             them while the arm moves, with no detection per frame.
 
 Nothing here commands the arm.
 """
@@ -41,7 +43,9 @@ BUTTONS = {
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
-LIVE_TOL_M, LIVE_TOL_DEG = 0.005, 1.0  # the camera this close to a still's pose: show it live
+LIVE_MAX_AGE_S = 0.3  # pan_live: a live frame (and so its TF) older than this: the still instead
+LIVE_FRAMES = 4  # pan_live: the newest frames kept; the newest TF has reached is shown
+LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (projection noise)
 STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
 STAGES_LOG_S = 10.0  # the per-stage times logged this often while the feed runs
 
@@ -238,6 +242,9 @@ class ShelfFeed:
         self._log = engine.get_logger()
         self._hz = float(cfg["ui_overlay_hz"])
         self._live = bool(cfg["pan_live"])
+        self._max_zoom, self._margin = float(cfg["pan_max_zoom"]), float(cfg["pan_margin"])
+        self._frames = deque(maxlen=LIVE_FRAMES)  # the newest colour frames (pan_live)
+        self._live_on = None  # whether the last still screen was drawn on the live frame
         # the frame's shape and size (RammpUI shows the feed in a square panel, cropping the rest)
         self._aspect = float(cfg.get("ui_overlay_aspect", 1.0)) or None
         self._height = int(cfg.get("ui_overlay_height_px", 720)) or None
@@ -248,6 +255,8 @@ class ShelfFeed:
         self._thread = None
         # the digital pan eased between items and rows; its first frame already moves
         self._tween = pan.CropTween(PAN_EASE_S, lead=1.0 / self._hz if self._hz > 0 else 0.0)
+        self._follow = pan.CropFollow(PAN_EASE_S / 3.0, LIVE_DEADBAND_PX)  # the live crop
+        self._was_live = False
         self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
         self.stage_s = {k: deque(maxlen=240) for k in STAGES}  # the same, stage by stage
         self._logged = time.monotonic()
@@ -303,6 +312,7 @@ class ShelfFeed:
     def _on_image(self, msg) -> None:  # on the executor: must never block
         with self._lock:
             self._image = msg
+            self._frames.append(msg)
 
     def _on_info(self, msg) -> None:
         with self._lock:
@@ -351,30 +361,88 @@ class ShelfFeed:
                 continue
         return None
 
-    def source(self, image, screen):
-        """(the image to draw on, its T_cam_S, its K) for the Screen: the live `image` (T and K
-        None: from TF and camera_info), or the Screen's still, or the live image with the still's
-        K while the camera is where the still was taken."""
+    def _T_at(self, image):
+        """T_cam_S at the frame's own stamp, or None when TF has no pose for it (not yet, or no
+        longer): never the latest, which would put the boxes where the camera is now."""
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+
+        from .arm_views import tf_matrix
+
+        try:
+            got = self._tf.lookup_transform(
+                image.header.frame_id, rammp_arm.FRAME, Time.from_msg(image.header.stamp)
+            )
+        except TransformException:
+            return None
+        return tf_matrix(got)
+
+    def _now_ns(self) -> int:
+        return int(self._engine.get_clock().now().nanoseconds)
+
+    def source(self, image, info, screen):
+        """(the image to draw on, its T_cam_S, its K, its pan.LiveView or None) for the Screen:
+        the live `image` (T and K None: from TF and camera_info) without a still; with one, the
+        still, or with pan_live the newest live frame TF has reached, its row boxes and crop made
+        on it (live())."""
         still = getattr(screen, "still", None)
         if still is None:
-            return image, None, None
-        if (
-            self._live
-            and image is not None
-            and (int(image.width), int(image.height)) == (still.width, still.height)
-        ):
-            T = self._T_cam_S(image)
-            if T is not None and same_pose(T, still.T_cam_S):
-                return image, T, still.K
-        return still.image, still.T_cam_S, still.K
+            return image, None, None, None
+        if self._live:
+            got, why = self.live(info, screen)
+            if (got is not None) != self._live_on:  # logged on a change only (it may flap)
+                if got is None:
+                    self._log.warning(f"shelf view's feed: the scan photo, not live: {why}")
+                elif self._live_on is not None:
+                    self._log.info("shelf view's feed: live again")
+                self._live_on = got is not None
+            if got is not None:
+                return got
+        return still.image, still.T_cam_S, still.K, None
 
-    def overlay(self, image, info, screen, T=None, K=None) -> annotate.Overlay:
+    def live(self, info, screen):
+        """((frame, T_cam_S, K, pan.LiveView), '') on the newest frame whose stamp TF has a pose
+        for, at most LIVE_MAX_AGE_S old, or (None, why)."""
+        still = screen.still
+        with self._lock:
+            frames = list(self._frames)
+        if not frames or info is None:
+            return None, "no live frame or camera_info"
+        now = self._now_ns()
+        for image in reversed(frames):
+            age = (now - stamp_ns(image)) * 1e-9
+            if age > LIVE_MAX_AGE_S:
+                return None, f"the newest live frame TF has reached is {age:.2f} s old"
+            T = self._T_at(image)
+            if T is None:
+                continue
+            w, h = int(image.width), int(image.height)
+            K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
+            K[0, :] *= w / float(info.width or w)
+            K[1, :] *= h / float(info.height or h)
+            view = pan.live_view(
+                still, screen.items, screen.selected, self._front, T, K, w, h,
+                self._max_zoom, self._margin,
+            )  # fmt: skip
+            if view.why:
+                return None, view.why
+            return (image, T, K, view), ""
+        return None, f"no TF for any of the last {len(frames)} live frames' stamps"
+
+    def overlay(self, image, info, screen, T=None, K=None, on=None) -> annotate.Overlay:
         """The Screen as annotate's Overlay on this image: the items' boxes projected (with T_cam_S
-        T and intrinsics K when given, else TF at its stamp and camera_info)."""
+        T and intrinsics K when given, else TF at its stamp and camera_info), or `on`'s
+        ({item_id: box}, already projected)."""
         if screen is None:
             return annotate.Overlay()
         boxes = []
-        if T is None and screen.items and info is not None:
+        if on is not None:
+            for item in screen.items:
+                box = on.get(item.item_id)
+                if box is not None:
+                    boxes.append(annotate.Box(box, item.cls, item.item_id == screen.selected))
+            T = K = None
+        elif T is None and screen.items and info is not None:
             T = self._T_cam_S(image)
             K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
             K[0, :] *= image.width / float(info.width or image.width)
@@ -402,16 +470,25 @@ class ShelfFeed:
         seconds in (STAGES but publish and total)."""
         times = {} if times is None else times
         t = time.monotonic()
-        image, T, K = self.source(image, screen)
+        image, T, K, view = self.source(image, info, screen)
         arr, bgr = image_array(image)
         if arr is None:
             return image
         times["source"], t = _lap(t)
-        ov = self.overlay(image, info, screen, T, K)
-        if screen is not None:  # the pan eased (same image: the still, or live where it was taken)
-            key = (id(getattr(screen, "still", None)), arr.shape[:2])
+        ov = self.overlay(image, info, screen, T, K, None if view is None else view.boxes)
+        if screen is not None:
             full = (0, 0, arr.shape[1], arr.shape[0])
-            ov = replace(ov, crop=self._tween.at(screen.crop, full, key, time.monotonic()))
+            if view is not None:  # live: the crop made on this frame, followed smoothly
+                if not self._was_live:
+                    self._follow.reset()
+                crop = self._follow.at(view.crop, full, arr.shape[:2], time.monotonic())
+            else:  # the pan eased on the still (or the live frame without a still)
+                if self._was_live:  # back from live: the still's crop shown at once
+                    self._tween = pan.CropTween(PAN_EASE_S, lead=self._tween.lead)
+                key = (id(getattr(screen, "still", None)), arr.shape[:2])
+                crop = self._tween.at(screen.crop, full, key, time.monotonic())
+            ov = replace(ov, crop=crop)
+        self._was_live = view is not None
         times["boxes"], t = _lap(t)
         out = annotate.render(arr, ov, bgr=bgr, aspect=self._aspect, height=self._height)
         times["draw"], t = _lap(t)
@@ -450,11 +527,6 @@ def animated(screen) -> bool:
     )
 
 
-def same_pose(T_a, T_b) -> bool:
-    """Whether two camera poses (4x4) are within LIVE_TOL_M and LIVE_TOL_DEG of each other."""
-    A, B = np.asarray(T_a, dtype=float), np.asarray(T_b, dtype=float)
-    # the camera's position in S from T_cam_S: -R^T t
-    pa, pb = -A[:3, :3].T @ A[:3, 3], -B[:3, :3].T @ B[:3, 3]
-    c = (np.trace(A[:3, :3] @ B[:3, :3].T) - 1.0) / 2.0
-    angle = np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
-    return bool(np.linalg.norm(pa - pb) <= LIVE_TOL_M and angle <= LIVE_TOL_DEG)
+def stamp_ns(image) -> int:
+    st = image.header.stamp
+    return int(st.sec) * 10**9 + int(st.nanosec)

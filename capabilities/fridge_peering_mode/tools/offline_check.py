@@ -573,7 +573,7 @@ sys.path.insert(0, str(CAP))
 sys.path.insert(0, str(CAP.parents[1] / "shared" / "capability_ui"))
 from capability_ui import STOPPED_MESSAGE
 from fridge_peering_mode import geometry as geo
-from fridge_peering_mode import node, shelf_io
+from fridge_peering_mode import node, pan, shelf_io
 from fridge_peering_mode import body_layers
 from fridge_peering_mode.shelf_view import LET_GO_TEXT, NOTHING
 
@@ -1256,6 +1256,7 @@ class World:
         self.subs, self.pubs, self.threads = {}, {}, []
         self.stop_ev = threading.Event()
         self.log, self.ctx, self.screens, self.drawn, self.front_tf_sent = Log(), Ctx(), [], [], 0
+        self.lives = []  # pan_live: (the still's boxes, the live view) per frame drawn live
         self.arm = FakeArm(self, [scan_near_rule, *unreachable])
         self.tf, self.pilot, self.mib = FakeTF(self), Pilot(self), FakeMib(self)
         self.chair, self.streams = FakeChair(self), []
@@ -1388,6 +1389,23 @@ def _recording_frame(self, image, info, screen, times=None):
 
 
 shelf_io.ShelfFeed.frame = _recording_frame
+_orig_live = shelf_io.ShelfFeed.live
+
+
+def _recording_live(self, info, screen):
+    got, why = _orig_live(self, info, screen)
+    if got is not None:
+        W.lives.append(
+            (
+                pan.boxes_on(screen.still, screen.items, self._front),
+                got[3],
+                {i.item_id: i.box for i in screen.items},
+            )
+        )
+    return got, why
+
+
+shelf_io.ShelfFeed.live = _recording_live
 
 
 def iou(a, b):
@@ -1602,6 +1620,32 @@ def c2(mode, live=True):
             len({c for c, _ in crops}) >= 4 and all(any(b.selected for b in bx) for _, bx in crops),
             f"{len({c for c, _ in crops})} different crops",
         )
+        lives = list(w.lives)
+        off = [
+            float(np.max(np.abs(np.subtract(v.boxes[i], b))))
+            for still_boxes, v, _ in lives
+            for i, b in still_boxes.items()
+            if b is not None and v.boxes.get(i) is not None
+        ]
+        # the detections' own 2D boxes on the scan image (SAM 3's masks): the 3D box's
+        # projection also spans the item's depth, so it is a little larger
+        det = [
+            float(np.max(np.abs(np.subtract(v.boxes[i], b))))
+            for _, v, dets in lives
+            for i, b in dets.items()
+            if v.boxes.get(i) is not None
+        ]
+        if live:  # the arm still while choosing: the live boxes are the scan image's
+            check(
+                f"{L}: pan_live: the live frame drawn, its boxes reprojected within 2 px of the "
+                f"scan image's (the camera where it was taken)",
+                len(lives) > 10 and off and max(off) < 2.0,
+                f"{len(lives)} live frames, boxes off by {max(off or [0]):.2f} px at most; "
+                f"from the detections' 2D boxes {np.median(det or [0]):.1f} px median, "
+                f"{max(det or [0]):.1f} max (of {CW}x{CH})",
+            )
+        else:
+            check(f"{L}: pan_live off: no live frame drawn", not lives, f"{len(lives)} live")
         ot = trail["overlay_times"]
         rate = (len(ot) - 1) / (ot[-1] - ot[0]) if len(ot) > 2 else 0.0
         check(
@@ -1909,15 +1953,22 @@ def c8():  # (a) only: a pan plans no row views
 
 
 def c9():
-    w = World({"allow_execute": False})
-    out, exc, sx = session(w, lambda w: None)
-    L = "9 allow_execute false"
-    check(
-        f"{L}: refused with execution_disabled",
-        isinstance(exc, EngineError) and exc.error_code == "execution_disabled",
-        repr(exc),
-    )
-    check(f"{L}: nothing moved, the base untouched", not w.arm.events and not w.mib.log)
+    # also with the demo's defaults: the look-at scan and pan_twitch (on by default): no twitch
+    for extra in ({}, {"scan_mode": "lookat", "grab_execute": False}):
+        w = World({"allow_execute": False, **extra})
+        out, exc, sx = session(w, lambda w: None)
+        L = "9 allow_execute false" + (
+            f", scan_mode lookat, pan_twitch {w.engine.fpm_cfg['pan_twitch']}" if extra else ""
+        )
+        check(
+            f"{L}: refused with execution_disabled",
+            isinstance(exc, EngineError) and exc.error_code == "execution_disabled",
+            repr(exc),
+        )
+        check(
+            f"{L}: nothing moved (no scan, no twitch), the base untouched",
+            not w.arm.events and not w.mib.log and (not extra or w.engine.fpm_cfg["pan_twitch"]),
+        )
     av = w.engine.availability(
         "fridge_1", {"objects": {"fridge_1": {"perception_class": "fridge"}}}
     )
