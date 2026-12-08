@@ -377,7 +377,7 @@ class ApproachViews:
         )
         if not c.ok:
             raise stopped(f"no checked way back out with the {item.cls}: {c.why}")
-        odom = self._odom_now() if self.p.base_enabled and b_now > 0.0 else ((0.0, 0.0, 0.0), 0.0)
+        odom = self._odom_now() if self.p.base_enabled else ((0.0, 0.0, 0.0), 0.0)
         # the line where the arm sees it now (the chair b_now forward), the follower's b from 0
         line_now = replace(line0, p0=line0.p0 - b_now * line.u)
         f = ap.Follower(
