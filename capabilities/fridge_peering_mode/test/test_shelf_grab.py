@@ -32,6 +32,7 @@ FRONT = dict(
     height=0.84,
 )
 CFG = {
+    "grab_can_height_frac": 0.7,
     **sg.PARAMS,
     "obstacle_wall_m": 0.04,
     "obstacle_body_depth_m": 0.3683,
@@ -92,11 +93,15 @@ def test_routes_by_class():
     assert sg.can_reach(item("mug"), FRONT, CFG) == (False, "no grab for a mug")
 
 
-def test_can_grasp_point_is_our_centre_plus_the_chosen_depth_along_80_deg():
+def test_can_grasp_point_is_70pc_up_the_can_plus_the_chosen_depth_along_80_deg():
     p = sg.can_point(CAN, FRONT, CFG)
     q = to_front(FRONT, p) - to_front(FRONT, CAN.center)
     tilt = math.radians(sg.CAN_TILT_DEG)
-    assert q == pytest.approx([0.04 * math.sin(tilt), 0.0, -0.04 * math.cos(tilt)])
+    up = (0.7 - 0.5) * CAN.size[2]  # the centre is half way up; Alex: 70 % up
+    assert q == pytest.approx([0.04 * math.sin(tilt), 0.0, -0.04 * math.cos(tilt) + up])
+    # the twin's cp4 can: 12.2 cm tall on the shelf at 0.388: grasped at 0.388 + 0.0854
+    c = sg.can_centre(CAN, FRONT, CFG)
+    assert c[2] - (CAN.center[2] - CAN.size[2] / 2) == pytest.approx(0.7 * CAN.size[2])
 
 
 def test_container_point_is_its_face_at_brim_height_over_its_shelf():
@@ -318,7 +323,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     (_, execute, kw, consts) = arm.events[0]
     assert out["route"] == sg.CAN and execute is True and out["raised"]
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
-    assert np.allclose(kw["container"], item(cls).center)
+    assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
     assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
@@ -488,7 +493,7 @@ def test_the_cans_pre_grasp_is_presolved_with_our_j2_cap_and_answered_from_it():
         presolve=presolve,
     )
     ((urdf, targets, q_now, consts, timeout_s),) = asked
-    p_grasp = np.asarray(CAN.center) + [0.04, 0, 0]
+    p_grasp = sg.can_centre(CAN, near(0.1), CFG) + [0.04, 0, 0]
     for (p, _), s_ in zip(targets, (0.08, 0.06, 0.04), strict=True):  # back along R's z
         assert p == pytest.approx(p_grasp - [0, 0, s_])
     assert consts["PRE_J2_MAX_DEG"] == 20.0 and consts["PRE_MAX_CHANGE_DEG"] == 100.0
@@ -628,3 +633,78 @@ def test_node_params_repeat_shelf_grabs():
 
     node = params()
     assert {k: node[k] for k in sg.PARAMS} == sg.PARAMS
+
+
+# ------------------------------------------------------------------ the pre-grasp cuRobo takes
+
+
+def test_a_can_too_near_a_side_wall_for_the_open_fingers_is_refused_at_grab_ready():
+    inside = FRONT["width"] / 2 - CFG["obstacle_wall_m"]  # 0.185
+    need = sg.CAN_OPEN_REACH_M + sg.PRE_CLEAR_M  # 0.117
+    ok, why = sg.can_reach(item("can", lateral=-(inside - need) - 0.01), near(0.1), CFG, 0.2)
+    assert not ok and why == (
+        "the can is 10.7 cm from the fridge's right wall; the open fingers need 11.7 cm"
+    )
+    ok, why = sg.can_reach(item("can", lateral=inside - need + 0.02), near(0.1), CFG, 0.2)
+    assert not ok and why.startswith("the can is 9.7 cm from the fridge's left wall")
+    assert sg.can_reach(item("can", lateral=inside - need - 0.001), near(0.1), CFG, 0.2)[0]
+    assert sg.wall_room(CAN, FRONT, CFG) == ""
+
+
+def test_pre_scene_gives_curobo_its_lowered_shelf_and_the_push_the_true_one():
+    scene = sg.pre_scene(CAN, FRONT, CFG, 0.2)
+    goal = {b["name"]: b for b in scene["goal_boxes"]}
+    path = {b["name"]: b for b in scene["path_boxes"]}
+    lowered = goal["fridge_peering_shelf_under"]["position"][2]
+    assert path["fridge_peering_shelf_under"]["position"][2] - lowered == pytest.approx(0.02)
+    assert "fridge_peering_door" in goal and "fridge_peering_shelf_over" in path
+    assert scene["clear_m"] == sg.PRE_CLEAR_M and scene["keep"] == sg.PRE_KEEP
+
+
+class PlanArm:
+    def __init__(self, ok):
+        self.ok, self.goals = list(ok), []
+
+    def plan_to_joints(self, q, start):
+        self.goals.append(q)
+        return types.SimpleNamespace(success=self.ok.pop(0), message="GRAPH_FAIL")
+
+
+def _cand(v, change=0.5):
+    return ([v] * 7, change, {"j6": [20, 30]}, (0.04, "x vs y"))
+
+
+def test_pick_pre_takes_the_first_candidate_curobo_plans_to():
+    targets = [(np.zeros(3), None)] * 3
+    arm, lines = PlanArm([False, True]), []
+    found = ["no pre-grasp of 4 clear", [_cand(0.1), _cand(0.2)], [_cand(0.3)]]
+    got = sg.pick_pre(arm, found, targets, np.zeros(7), lines.append)
+    assert got[0] == "no pre-grasp of 4 clear" and got[1][0] == [0.2] * 7 and got[2] == "not needed"
+    assert arm.goals == [[0.1] * 7, [0.2] * 7] and "cuRobo plans to it" in lines[0]
+
+
+def test_pick_pre_refuses_when_curobo_takes_none_within_its_plans():
+    targets = [(np.zeros(3), None)] * 2
+    arm = PlanArm([False] * 5)
+    found = [[_cand(0.1), _cand(0.2)], [_cand(0.3), _cand(0.4)]]
+    with pytest.raises(sg.GrabRefused, match="no usable pre-grasp: cuRobo: GRAPH_FAIL"):
+        sg.pick_pre(arm, found, targets, np.zeros(7), print)
+    assert len(arm.goals) == sg.PRE_PLANS
+
+
+def test_spheres_and_box_distance_on_a_two_link_arm():
+    from fridge_peering_mode import pre_grasp as pg
+
+    urdf = """<robot name="t">
+      <link name="arm_mount"/><link name="a"/><link name="arm_tool_frame"/>
+      <joint name="arm_joint_1" type="continuous"><parent link="arm_mount"/><child link="a"/>
+        <origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
+      <joint name="tool" type="fixed"><parent link="a"/><child link="arm_tool_frame"/>
+        <origin xyz="0.5 0 0"/></joint></robot>"""
+    sp = pg.Spheres(urdf, {"arm_tool_frame": ((0.0, 0.0, 0.0, 0.05),)}, buffer=0.0)
+    q = np.zeros(7)
+    q[0] = np.pi / 2
+    assert sp.centres(q)[0] == pytest.approx([0.0, 0.5, 0.1])
+    box = {"name": "wall", "position": [0.0, 0.7, 0.1], "rpy_deg": [0, 0, 0], "dims": [1, 0.2, 1]}
+    assert pg.clearance(sp, q, [box]) == (pytest.approx(0.05), "arm_tool_frame vs wall")
+    assert pg.box_distance(box, [[0.0, 0.7, 0.1]])[0] == pytest.approx(-0.1)  # inside: negative

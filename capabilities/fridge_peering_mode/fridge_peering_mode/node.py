@@ -364,6 +364,8 @@ PARAMS = {
     # grab_wrist_swing_max_deg (deg); else refused, nothing moved. The raise is cut to the
     # highest that keeps J4 grab_min_elbow_deg (deg) from straight (the arm stretched)
     "grab_min_elbow_deg": 20.0,
+    # a can grasped this fraction of its height above its bottom (the shelf)
+    "grab_can_height_frac": 0.7,
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,

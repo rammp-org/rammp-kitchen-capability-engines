@@ -1,0 +1,360 @@
+"""The can's pre-grasp search, run in a child Python by shelf_grab.presolve_pres (a GIL of its
+own: in the node #142's least_squares IK took 44-47 s, docs/shelf_view.md "Grab").
+
+For each of #142's pre-grasp stand-offs: every IK solution its nearest_pre would consider (the same
+seeds round the arm's joints, J2 at most PRE_J2_MAX_DEG, within PRE_MAX_CHANGE_DEG), nearest first,
+kept only when cuRobo would take it as a goal: the arm's and the open gripper's collision spheres
+(cuRobo's own, SPHERES) at least `clear_m` (cuRobo's collision_activation_distance) off cuRobo's
+boxes (the fridge, the cabinet, the door and the shelves as pushed, shelf_grab.shelf_boxes moved
+grab_curobo_shelf_clear_m). Then #142's push and raise as joint paths (route_check's local IK, as
+streamed), their spheres clear of the true-size boxes, and the wrist and elbow along them. The
+twin's GRAPH_FAILs on goals #142's IK chose blind (cp2 right_wall 65 mm, cp3 41 mm, cp4
+shelf_under 10 mm) are these spheres' distance less 0.03.
+
+Pure but for its imports of grab_container (PR #142): main() is the child's entry.
+"""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+# cuRobo's collision spheres (link frame x, y, z, radius; m) for gen3 + Robotiq 2F-85, the gripper
+# locked open: RAMMP-CuRobo core/rammp_curobo/configs/robot_gen3_2f85.yaml at 516e814, with its
+# collision_sphere_buffer. A copy: regenerate when that file changes
+SPHERE_BUFFER_M = 0.005
+SPHERES = {
+    "arm_base_link": (
+        (0, 0, 0.065, 0.075),
+        (0, 0, 0.125, 0.065),
+    ),
+    "arm_shoulder_link": (
+        (0, 0, -0.04, 0.07),
+        (0, 0, -0.1, 0.072),
+        (0, 0, -0.16, 0.062),
+    ),
+    "arm_half_arm_1_link": (
+        (0, 0, 0, 0.062),
+        (0, -0.06, 0, 0.062),
+        (0, -0.12, 0, 0.062),
+        (0, -0.17, 0, 0.06),
+    ),
+    "arm_half_arm_2_link": (
+        (0, 0, 0, 0.058),
+        (0, 0, -0.07, 0.056),
+        (0, 0, -0.15, 0.056),
+        (0, 0, -0.21, 0.056),
+    ),
+    "arm_forearm_link": (
+        (0, 0, 0, 0.06),
+        (0, -0.06, 0, 0.058),
+        (0, -0.12, 0, 0.058),
+        (0, -0.17, 0, 0.055),
+    ),
+    "arm_spherical_wrist_1_link": (
+        (0, 0, 0, 0.06),
+        (0, 0, -0.085, 0.06),
+    ),
+    "arm_spherical_wrist_2_link": (
+        (0, 0, 0, 0.055),
+        (0, -0.085, 0, 0.055),
+    ),
+    "arm_bracelet_link": (
+        (0, 0, -0.045, 0.045),
+        (0, -0.05, -0.045, 0.045),
+        (0.045, 0, -0.05, 0.036),
+    ),
+    "arm_robotiq_85_base_link": (
+        (0, 0, 0.04, 0.04),
+        (0, 0, 0.055, 0.042),
+        (3.2e-05, 0.04, 0.06, 0.032),
+        (-3.2e-05, -0.04, 0.06, 0.032),
+        (-0.04, 3.2e-05, 0.06, 0.032),
+        (0.04, -3.2e-05, 0.06, 0.032),
+        (0, 0, 0.078, 0.035),
+        (3.6e-05, 0.045, 0.1, 0.026),
+        (-3.6e-05, -0.045, 0.1, 0.026),
+        (-0.045, 3.6e-05, 0.1, 0.026),
+        (0.045, -3.6e-05, 0.1, 0.026),
+        (3.6e-05, 0.045, 0.13, 0.022),
+        (-3.6e-05, -0.045, 0.13, 0.022),
+        (-0.045, 3.6e-05, 0.13, 0.022),
+        (0.045, -3.6e-05, 0.13, 0.022),
+        (3.6e-05, 0.045, 0.145, 0.018),
+        (-3.6e-05, -0.045, 0.145, 0.018),
+        (-0.045, 3.6e-05, 0.145, 0.018),
+        (0.045, -3.6e-05, 0.145, 0.018),
+    ),
+    "arm_robotiq_85_left_finger_link": ((-0.010026, -4.3e-05, 0.019663, 0.03),),
+    "arm_robotiq_85_left_finger_tip_link": ((-0.021578, -3.8e-05, 0.031998, 0.02),),
+    "arm_robotiq_85_right_finger_link": ((0.010026, 4.1e-05, 0.019663, 0.03),),
+    "arm_robotiq_85_right_finger_tip_link": ((0.021578, 3.7e-05, 0.031998, 0.02),),
+}
+DEDUP_RAD = np.radians(3.0)  # two IK solutions closer than this on every joint are one
+
+
+class LinkFK:
+    """Every link's pose in arm_mount from the URDF, the arm's joints from q (arm_joint_1..7), all
+    others (the gripper's) at 0: open."""
+
+    def __init__(self, urdf: str):
+        root = ET.fromstring(urdf)
+        self.joints = []  # in tree order from arm_mount: (parent, child, xyz, R, axis, index)
+        by_parent = {}
+        for j in root.findall("joint"):
+            by_parent.setdefault(j.find("parent").get("link"), []).append(j)
+        todo = ["arm_mount"]
+        while todo:
+            parent = todo.pop()
+            for j in by_parent.get(parent, []):
+                child = j.find("child").get("link")
+                o = j.find("origin")
+                xyz = (
+                    np.fromstring(o.get("xyz", "0 0 0"), sep=" ") if o is not None else np.zeros(3)
+                )
+                rpy = (
+                    np.fromstring(o.get("rpy", "0 0 0"), sep=" ") if o is not None else np.zeros(3)
+                )
+                ax = j.find("axis")
+                axis = np.fromstring(ax.get("xyz"), sep=" ") if ax is not None else np.zeros(3)
+                name = j.get("name")
+                index = None
+                if j.get("type") != "fixed" and name.startswith("arm_joint_"):
+                    index = int(name.removeprefix("arm_joint_")) - 1
+                R = Rotation.from_euler("xyz", rpy).as_matrix()
+                self.joints.append((parent, child, xyz, R, axis, index))
+                todo.append(child)
+
+    def __call__(self, q) -> dict:
+        poses = {"arm_mount": (np.zeros(3), np.eye(3))}
+        for parent, child, xyz, R, axis, index in self.joints:
+            p, Rp = poses[parent]
+            Rc = Rp @ R
+            if index is not None:
+                Rc = Rc @ Rotation.from_rotvec(axis * float(q[index])).as_matrix()
+            poses[child] = (p + Rp @ xyz, Rc)
+        return poses
+
+
+class Spheres:
+    """cuRobo's spheres in arm_mount at joints q."""
+
+    def __init__(self, urdf: str, spheres=None, buffer=SPHERE_BUFFER_M):
+        self.fk = LinkFK(urdf)
+        spheres = SPHERES if spheres is None else spheres
+        self.links, local, radii = [], [], []
+        for link, ss in spheres.items():
+            for x, y, z, r in ss:
+                self.links.append(link)
+                local.append((x, y, z))
+                radii.append(r + buffer)
+        self.local, self.radii = np.asarray(local, float), np.asarray(radii, float)
+
+    def centres(self, q) -> np.ndarray:
+        poses = self.fk(q)
+        out = np.empty_like(self.local)
+        for i, link in enumerate(self.links):
+            p, R = poses[link]
+            out[i] = p + R @ self.local[i]
+        return out
+
+
+def box_distance(box, pts) -> np.ndarray:
+    """Signed distance of each point to a set_obstacles box (dict: position, rpy_deg, dims)."""
+    R = Rotation.from_euler("xyz", box["rpy_deg"], degrees=True).as_matrix()
+    d = np.abs((np.asarray(pts, float) - np.asarray(box["position"], float)) @ R) - (
+        np.asarray(box["dims"], float) / 2.0
+    )
+    outside = np.linalg.norm(np.maximum(d, 0.0), axis=1)
+    return outside + np.minimum(d.max(axis=1), 0.0)
+
+
+def clearance(spheres: Spheres, q, boxes) -> tuple:
+    """(the smallest sphere-surface distance to any box, 'link vs box') at joints q."""
+    c = spheres.centres(q)
+    best = (np.inf, "")
+    for b in boxes:
+        d = box_distance(b, c) - spheres.radii
+        i = int(np.argmin(d))
+        if d[i] < best[0]:
+            best = (float(d[i]), f"{spheres.links[i]} vs {b['name']}")
+    return best
+
+
+def candidates(grasp, model, pre, quat, q_ref, free_j7=True, rng=None) -> list:
+    """Every IK solution (joints, largest change rad) for the tool at (pre, quat) that #142's
+    ik_near would consider from `q_ref` (its seeds, PRE_LIMIT_DEG, J2 at most PRE_J2_MAX_DEG),
+    nearest first, one per DEDUP_RAD; the short way round on the free joints."""
+    rng = np.random.default_rng(0) if rng is None else rng
+    hi = np.radians(np.asarray(grasp.PRE_LIMIT_DEG, float))
+    lo = -hi
+    hi = hi.copy()
+    hi[1] = min(hi[1], np.radians(float(grasp.PRE_J2_MAX_DEG)))
+    q_ref = np.asarray(q_ref, dtype=float)
+    R = Rotation.from_quat(quat)
+    seeds, found = int(grasp.PRE_SEEDS), []
+    for k in range(seeds):
+        if k == 0:
+            seed = q_ref
+        elif k < seeds * 2 // 3:
+            seed = q_ref + rng.normal(0.0, 0.6, 7)
+        else:
+            seed = rng.uniform(
+                np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
+            )
+        q = grasp._ik(model, np.asarray(pre, float), R, seed, lo, hi)
+        if q is None:
+            continue
+        q = q_ref + grasp._wrap(q - q_ref)
+        dq = np.abs(q - q_ref)
+        change = float(np.max(dq[:6] if free_j7 else dq))
+        if all(np.max(np.abs(grasp._wrap(q - f[0]))) > DEDUP_RAD for f in found):
+            found.append((q, change))
+    return sorted(found, key=lambda f: f[1])
+
+
+def _plan(p):
+    return [p.t.tolist(), p.q.tolist(), p.qd.tolist()]
+
+
+def wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min_elbow, path_ok):
+    """#142's push and raise from the pre-grasp q as joint paths (route_check's local IK, timed as
+    streamed): J6 along them (0: the wrist singularity), J5 / J7's swing, the manipulability, the
+    highest raise (1 cm steps) that keeps |J4| >= min_elbow (J4 = 0: the arm stretched straight).
+    `path_ok(qs)`: '' or why the path's joints are refused. {'error': why} when either fails."""
+    R = Rotation.from_quat(quat)
+    try:
+        push = model.follow(
+            np.asarray(q), stream.FilletPath(np.asarray(pre), None, p_grasp), R, lambda: None
+        )
+    except route_check.Rejected as e:
+        return {"error": f"the push: {e}"}
+    why = path_ok(push.q)
+    if why:
+        return {"error": f"the push: {why}"}
+    h, lift = float(raise_m), None
+    while h > 0.005:
+        try:
+            got = model.follow(
+                push.q[-1],
+                stream.FilletPath(p_grasp, None, p_grasp + np.array([0.0, 0.0, h])),
+                R,
+                lambda: None,
+                speed=grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS,
+                rot_speed=stream.ROT_SPEED_RADPS,
+            )
+            if np.degrees(np.abs(got.q[:, 3]).min()) >= min_elbow:
+                lift = got
+                break
+        except route_check.Rejected:
+            pass
+        h = round(h - 0.01, 3)
+    if lift is None:
+        return {"error": "no raise follows from the grasp with the elbow bent"}
+    qs = np.vstack([push.q, lift.q])
+    j6 = np.degrees(qs[:, 5])
+    swing = np.degrees(np.abs(np.diff(qs, axis=0))).sum(axis=0)
+
+    def manip(x):
+        _, _, lin, ang = model.fk(x)
+        J = np.vstack((lin, ang))
+        return float(np.sqrt(max(np.linalg.det(J @ J.T), 0.0)))
+
+    return {
+        "j6": [float(j6.min()), float(j6.max())],
+        "min_abs_j6": float(np.abs(j6).min()),
+        "swing_j5_j7": [float(swing[4]), float(swing[6])],
+        "manip_min": float(min(manip(x) for x in qs)),
+        "min_abs_j4": float(np.degrees(np.abs(qs[:, 3]).min())),
+        "raise_m": h,
+        "push": _plan(push),
+        "raise": _plan(lift),
+    }
+
+
+def _none_message(grasp, nearest):
+    got = "none solved" if nearest is None else f"the nearest {np.degrees(nearest):.0f} deg away"
+    return (
+        f"approach: no pre-grasp within {grasp.PRE_MAX_CHANGE_DEG:.0f} deg of the view's joints "
+        f"({got}) -- HOLDING HERE"
+    )
+
+
+def solve(urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None):
+    """Per target (pre, quat): without `scene`, #142's nearest_pre as it is: (joints, change,
+    wrist) or its Abort's text. With `scene` {"goal_boxes", "path_boxes", "clear_m", "keep"}: up to
+    `keep` candidates in all [(joints, change, wrist, (clearance, where))] nearest first, every one
+    clear of cuRobo's boxes by clear_m with a push and raise that follow clear of the true ones; or
+    why none is (a str; "not needed" once `keep` are found)."""
+    from grab_container import grasp, route_check, stream
+
+    for k, v in consts.items():
+        setattr(grasp, k, np.asarray(v, dtype=float) if isinstance(v, list) else v)
+    model = route_check.ToolModel(urdf)
+    p_grasp = np.asarray(p_grasp, dtype=float)
+    q_now = np.asarray(q_now, dtype=float)
+    out = []
+    if scene is None:
+        for pre, quat in targets:
+            try:
+                q, change = grasp.nearest_pre(
+                    model, np.asarray(pre), np.asarray(quat), q_now, free_j7=True
+                )
+            except grasp.Abort as e:
+                out.append(str(e))
+                continue
+            w = wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min_elbow,
+                      lambda qs: "")  # fmt: skip
+            out.append(([float(v) for v in q], float(change), w))
+        return out
+    spheres = Spheres(urdf)
+    clear, keep = float(scene["clear_m"]), int(scene["keep"])
+
+    def path_ok(qs):
+        d = min((clearance(spheres, x, scene["path_boxes"]) for x in qs), key=lambda c: c[0])
+        return "" if d[0] >= 0.0 else f"{d[1]} {-d[0] * 1000:.0f} mm in"
+
+    limit = np.radians(float(grasp.PRE_MAX_CHANGE_DEG))
+    total = 0
+    for pre, quat in targets:
+        if total >= keep:  # enough to try already: #142 takes the first stand-off that has one
+            out.append("not needed")
+            continue
+        cands = candidates(grasp, model, pre, quat, q_now)
+        near = [c for c in cands if c[1] <= limit]
+        if not near:
+            out.append(_none_message(grasp, cands[0][1] if cands else None))
+            continue
+        kept, worst = [], None
+        for q, change in near:
+            c = clearance(spheres, q, scene["goal_boxes"])
+            if c[0] < clear:
+                worst = worst or f"{c[1]} {c[0] * 1000:.0f} mm (cuRobo needs {clear * 1000:.0f})"
+                continue
+            w = wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min_elbow,
+                      path_ok)  # fmt: skip
+            if "error" in w:
+                worst = worst or w["error"]
+                continue
+            kept.append(([float(v) for v in q], float(change), w, c))
+            total += 1
+            if total >= keep:
+                break
+        out.append(kept or f"no pre-grasp of {len(near)} clear: the nearest's {worst}")
+    return out
+
+
+def main():
+    """The child: the pickled solve() arguments on stdin, its answer pickled on the stdout it was
+    given. Imports may print (PyBullet does, on fd 1): fd 1 goes to stderr meanwhile."""
+    import os
+    import pickle
+    import sys
+
+    answer = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    args = pickle.load(sys.stdin.buffer)
+    pickle.dump(solve(*args), answer)
+    answer.close()

@@ -66,6 +66,17 @@ MOVED_RAD = 0.01  # a joint further than this from where the grab started: the a
 CAN_TILT_DEG = 80.0  # grab_container grasp.APPROACH_TILT_DEG (the can's approach, 10 deg nose-down)
 CAN_RAISE_MAX_M = 0.15  # grab_container grasp.HYBRID_RAISE_M
 CAN_STANDOFF_M = 0.08  # grab_container grasp.HYBRID_STANDOFF_M: the streamed push
+# The can's pre-grasp as cuRobo takes a goal (pre_grasp.py): its spheres at least PRE_CLEAR_M off
+# its boxes (RAMMP-CuRobo gen3.yaml collision_activation_distance: the twin's "goal collides"
+# depths are the spheres' distance less this), up to PRE_KEEP candidates per stand-off, at most
+# PRE_PLANS cuRobo plans tried before the grab gives up
+PRE_CLEAR_M = 0.03
+PRE_KEEP = 3
+PRE_PLANS = 3
+# the open gripper's cuRobo spheres reach this far along the jaw axis from the tool axis
+# (pre_grasp.SPHERES on gen_1_5: the finger links, 0.052 + 0.035); the fingers open across the
+# fridge (#142's can roll), so a can's grasp axis must be this plus PRE_CLEAR_M from a side wall
+CAN_OPEN_REACH_M = 0.087
 TAKE_OUT_MIN_STANDOFF_M = (
     0.15  # microwave_grab take_out.CAVITY_STAND_OFFS' shortest pre-grasp stand-off
 )
@@ -96,6 +107,7 @@ PARAMS = {
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_min_elbow_deg": 20.0,
+    "grab_can_height_frac": 0.7,
 }
 GRAB_MODES = ("grasp", "view")
 
@@ -127,6 +139,8 @@ def problems(cfg) -> list:
         out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
     if not 0.0 <= cfg["grab_min_wrist_deg"] < 90.0 or not cfg["grab_wrist_swing_max_deg"] > 0.0:
         out.append("grab_min_wrist_deg must be in [0, 90) and grab_wrist_swing_max_deg > 0")
+    if not 0.3 <= cfg["grab_can_height_frac"] <= 0.9:
+        out.append("grab_can_height_frac must be in [0.3, 0.9]")
     if not 0.0 <= cfg["grab_min_elbow_deg"] < 90.0:
         out.append("grab_min_elbow_deg must be in [0, 90)")
     if not cfg["grab_ik_timeout_s"] > 0.0 or not cfg["grab_refine_tol_m"] > 0.0:
@@ -171,15 +185,25 @@ def headroom(item, front, cfg, above=None) -> float:
     return float(front["height"]) / 2.0 - float(cfg["obstacle_wall_m"]) - top
 
 
+def can_centre(item, front, cfg) -> np.ndarray:
+    """The centre #142's grab is given for a can: the item's centre moved up to
+    grab_can_height_frac of its height above its bottom (the shelf; Alex, 12-08: cans flex there
+    but aren't too bendy). Grasping at mid-height put the open, nose-down gripper's lower edge
+    into the shelf box (twin cp4: 1 cm, the grasp point 6 cm over the shelf)."""
+    _, _, up = front_axes(front)
+    rise = float(item.bottom) + float(cfg["grab_can_height_frac"]) * float(item.size[2])
+    return np.asarray(item.center, dtype=float) + (rise - float(item.height)) * up
+
+
 def can_point(item, front, cfg) -> np.ndarray:
-    """Where #142's grab puts the tool for a can: our centre plus grab_can_depth_m along its
+    """Where #142's grab puts the tool for a can: can_centre plus grab_can_depth_m along its
     approach (CAN_TILT_DEG from vertical along the fridge's normal) and grab_can_lateral_m to its
     left."""
     n, a, up = front_axes(front)
     tilt = math.radians(CAN_TILT_DEG)
     approach = math.sin(tilt) * n - math.cos(tilt) * up
     return (
-        np.asarray(item.center, dtype=float)
+        can_centre(item, front, cfg)
         + float(cfg["grab_can_depth_m"]) * approach
         + float(cfg["grab_can_lateral_m"]) * a
     )
@@ -245,6 +269,9 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
         )
     room = headroom(item, front, cfg, above)
     if r == CAN:
+        why = wall_room(item, front, cfg)
+        if why:
+            return False, why
         lift = can_raise(item, front, cfg, above)
         if lift < float(cfg["grab_min_raise_m"]):
             return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
@@ -259,6 +286,23 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
         if room < float(cfg["grab_container_lift_m"]) + float(cfg["grab_headroom_margin_m"]):
             return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
     return True, ""
+
+
+def wall_room(item, front, cfg) -> str:
+    """'' or why the open fingers don't fit between a can and the fridge's side wall: its grasp
+    axis (can_point) must be CAN_OPEN_REACH_M + PRE_CLEAR_M from the wall's inside face, or
+    cuRobo refuses every pre-grasp (twin cp2: 4.2 cm, right_wall 65 mm in)."""
+    _, a, _ = front_axes(front)
+    lateral = float((can_point(item, front, cfg) - np.asarray(front["origin"], dtype=float)) @ a)
+    inside = float(front["width"]) / 2.0 - float(cfg["obstacle_wall_m"])
+    need = CAN_OPEN_REACH_M + PRE_CLEAR_M
+    for side, room in (("left", inside - lateral), ("right", inside + lateral)):
+        if room < need:
+            return (
+                f"the {item.cls} is {room * 100:.1f} cm from the fridge's {side} wall; the open "
+                f"fingers need {need * 100:.1f} cm"
+            )
+    return ""
 
 
 def match_refined(item, found, tol_m: float):
@@ -423,7 +467,12 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         f"{np.round(item.center, 3).tolist()}, "
         f"yaw {yaw:.0f} deg, raise {lift * 100:.0f} cm" + ("" if execute else " -- planned only")
     )
-    centre = np.asarray(item.center, dtype=float)
+    centre = can_centre(item, front, cfg)
+    log(
+        f"grab: the can grasped {cfg['grab_can_height_frac']:.0%} up its "
+        f"{item.size[2] * 100:.1f} cm (centre z {centre[2]:.3f}, its bottom "
+        f"{item.center[2] - (item.height - item.bottom):.3f})"
+    )
     with constants(
         grasp,
         CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),
@@ -437,7 +486,7 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
             targets = pre_targets(grasp, p_grasp, R)
             q_now = np.asarray(arm.raw_joints(), dtype=float)
             consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS}
-            solved, dt = presolve(
+            found, dt = presolve(
                 arm.robot_description(),
                 targets,
                 q_now,
@@ -447,8 +496,10 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                 p_grasp,
                 float(lift),
                 float(cfg["grab_min_elbow_deg"]),
+                pre_scene(item, front, cfg, above),
             )
             log(f"grab: pre-grasp IK from the arm's joints in {dt:.1f} s (its own process)")
+            solved = pick_pre(arm, found, targets, q_now, log)
             swap["nearest_pre"] = solved_pre(grasp, targets, q_now, solved)
             checked, raise_ok = wrist_policy(solved, cfg, log)
             if checked is not None:
@@ -485,92 +536,8 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
 
 # grasp.py's settings nearest_pre reads, sent to the child as they are set for the call
 PRE_CONSTANTS = ("PRE_SEEDS", "PRE_MAX_CHANGE_DEG", "PRE_LIMIT_DEG", "PRE_J2_MAX_DEG")
-# the child: #142's nearest_pre for each (pre-grasp, quat), from the joints sent. Its imports may
-# print (PyBullet does, on fd 1): fd 1 goes to stderr, the answer to the saved stdout
-_CHILD = """
-import os, pickle, sys
-answer = os.fdopen(os.dup(1), "wb")
-os.dup2(2, 1)
-import numpy as np
-from grab_container import grasp, route_check
-from scipy.spatial.transform import Rotation
-from grab_container import stream
-urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow = pickle.load(sys.stdin.buffer)
-for k, v in consts.items():
-    setattr(grasp, k, np.asarray(v, dtype=float) if isinstance(v, list) else v)
-model = route_check.ToolModel(urdf)
-p_grasp = np.asarray(p_grasp, dtype=float)
-
-
-def manip(q):
-    _, _, lin, ang = model.fk(q)
-    J = np.vstack((lin, ang))
-    return float(np.sqrt(max(np.linalg.det(J @ J.T), 0.0)))
-
-
-def plan(p):
-    return [p.t.tolist(), p.q.tolist(), p.qd.tolist()]
-
-
-def wrist(q, pre, quat):
-    # the push and the raise as joint paths from the pre-grasp (#142's route_check: local IK,
-    # timed as streamed): J6 along them (0: the wrist singularity), J5 / J7's swing, the
-    # manipulability
-    R = Rotation.from_quat(quat)
-    try:
-        push = model.follow(
-            np.asarray(q), stream.FilletPath(np.asarray(pre), None, p_grasp), R, lambda: None
-        )
-    except route_check.Rejected as e:
-        return {"error": f"the push: {e}"}
-    # the raise: the highest (1 cm steps) that follows with |J4| >= min_elbow all along (J4 = 0:
-    # the arm stretched straight, the elbow singularity)
-    h, lift = float(raise_m), None
-    while h > 0.005:
-        try:
-            got = model.follow(
-                push.q[-1],
-                stream.FilletPath(p_grasp, None, p_grasp + np.array([0.0, 0.0, h])),
-                R,
-                lambda: None,
-                speed=grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS,
-                rot_speed=stream.ROT_SPEED_RADPS,
-            )
-            if np.degrees(np.abs(got.q[:, 3]).min()) >= min_elbow:
-                lift = got
-                break
-        except route_check.Rejected:
-            pass
-        h = round(h - 0.01, 3)
-    if lift is None:
-        return {"error": "no raise follows from the grasp with the elbow bent"}
-    qs = np.vstack([push.q, lift.q])
-    j6 = np.degrees(qs[:, 5])
-    swing = np.degrees(np.abs(np.diff(qs, axis=0))).sum(axis=0)
-    return {
-        "j6": [float(j6.min()), float(j6.max())],
-        "min_abs_j6": float(np.abs(j6).min()),
-        "swing_j5_j7": [float(swing[4]), float(swing[6])],
-        "manip_min": float(min(manip(x) for x in qs)),
-        "min_abs_j4": float(np.degrees(np.abs(qs[:, 3]).min())),
-        "raise_m": h,
-        "push": plan(push),
-        "raise": plan(lift),
-    }
-
-
-out = []
-for pre, quat in targets:
-    try:
-        q, change = grasp.nearest_pre(
-            model, np.asarray(pre), np.asarray(quat), np.asarray(q_now), free_j7=True
-        )
-        out.append(([float(v) for v in q], float(change), wrist(q, pre, quat)))
-    except grasp.Abort as e:
-        out.append(str(e))
-pickle.dump(out, answer)
-answer.close()
-"""
+# the child: pre_grasp.solve on the pickled arguments (pre_grasp.main)
+_CHILD = "from fridge_peering_mode.pre_grasp import main; main()"
 
 
 def pre_targets(grasp, p_grasp, R) -> list:
@@ -583,14 +550,24 @@ def pre_targets(grasp, p_grasp, R) -> list:
 
 
 def presolve_pres(
-    urdf, targets, q_now, consts, checkpoint, timeout_s, p_grasp=None, raise_m=0.0, min_elbow=0.0
+    urdf,
+    targets,
+    q_now,
+    consts,
+    checkpoint,
+    timeout_s,
+    p_grasp=None,
+    raise_m=0.0,
+    min_elbow=0.0,
+    scene=None,
 ):
     """(#142's nearest_pre for each target: (joints, change) or the Abort's text; seconds), solved
     in a child Python. In the node, #142's least_squares IK shares the GIL with the executor's
     threads and gives it up at every LAPACK call: the 3 x 24 seeds took 44-47 s on the chair
     (0.6 s alone; 46 s offline beside one busy Python thread, docs/shelf_view.md "Grab"). The
     child has a GIL of its own. `checkpoint` is polled while it runs (a cancel kills it); over
-    `timeout_s`: GrabRefused."""
+    `timeout_s`: GrabRefused. `scene` (pre_scene): the search keeps only pre-grasps cuRobo would
+    take (pre_grasp.solve), up to PRE_KEEP per target, nearest first, or says why none."""
     import os
     import pickle
     import subprocess
@@ -607,6 +584,7 @@ def presolve_pres(
             [float(v) for v in (p_grasp if p_grasp is not None else (0.0, 0.0, 0.0))],
             float(raise_m),
             float(min_elbow),
+            scene,
         )
     )
     t0 = time.monotonic()
@@ -638,6 +616,67 @@ def presolve_pres(
         tail = err.decode(errors="replace").strip().splitlines()[-1:] or ["no output"]
         raise GrabRefused(f"the pre-grasp IK failed: {tail[0]}")
     return pickle.loads(out), time.monotonic() - t0
+
+
+def pre_scene(item, front, cfg, above) -> dict:
+    """pre_grasp.solve's scene: cuRobo's boxes for the goal (as pushed for the grab: the shelves
+    moved grab_curobo_shelf_clear_m), the true-size ones for the streamed push and raise."""
+    from .obstacles import fridge_boxes
+
+    body = fridge_boxes(front, cfg)
+    clear = float(cfg["grab_curobo_shelf_clear_m"])
+    return {
+        "goal_boxes": body + shelf_boxes(item, front, cfg, above, clear),
+        "path_boxes": body + shelf_boxes(item, front, cfg, above, 0.0),
+        "clear_m": PRE_CLEAR_M,
+        "keep": PRE_KEEP,
+    }
+
+
+def pick_pre(arm, found, targets, q_now, log) -> list:
+    """`found` (presolve_pres') as solved_pre and wrist_policy read it: per target (joints, change,
+    wrist) or why not. The first candidate, in stand-off order, that cuRobo plans to from q_now
+    (arm.plan_to_joints, at most PRE_PLANS tried) is the one #142 gets; the stand-offs before it
+    answer why they were passed over. GrabRefused, nothing moved, when none is."""
+    out, why, tried, chosen = [], [], 0, False
+    plan_to = getattr(arm, "plan_to_joints", None)
+    for _target, got in zip(targets, found, strict=True):
+        if chosen:
+            out.append("not needed")
+            continue
+        if isinstance(got, str):
+            out.append(got)
+            why.append(got)
+            continue
+        if isinstance(got, tuple):  # one answer, no scene: as #142 would take it
+            out.append(got)
+            chosen = True
+            continue
+        passed = []
+        for q, change, w, (c, where) in got:
+            if plan_to is not None:
+                if tried >= PRE_PLANS:
+                    passed.append(f"no more cuRobo plans tried ({PRE_PLANS})")
+                    break
+                tried += 1
+                plan = plan_to(q, q_now)
+                if not plan.success:
+                    passed.append(f"cuRobo: {plan.message}")
+                    continue
+            log(
+                f"grab: pre-grasp {np.degrees(change):.0f} deg from the arm's joints, "
+                f"{c * 100:.1f} cm clear ({where})" + (", cuRobo plans to it" if plan_to else "")
+            )
+            out.append((q, change, w))
+            chosen = True
+            break
+        if not chosen:
+            text = "; ".join(passed) or "no candidate"
+            out.append(f"approach: no planned pre-grasp ({text}) -- HOLDING HERE")
+            why.append(text)
+    if not chosen:
+        raise GrabRefused("no usable pre-grasp: " + " | ".join(why))
+    return out
 
 
 def solved_pre(grasp, targets, q_now, solved):

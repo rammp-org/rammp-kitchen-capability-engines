@@ -350,7 +350,8 @@ same process follows #142's push and raise from it as joint paths (its `route_ch
 those joints on `joint_velocity` (#142's checked mode) instead, if J5 and J7 swing at most `grab_wrist_swing_max_deg`
 (deg) along them; otherwise the grab is refused before anything moves. The raise is cut to the highest (1 cm steps)
 that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the arm stretched: the elbow singularity),
-and refused under `grab_min_raise_m`.
+and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.7) of its height above its bottom (the
+shelf); the shelf boxes are built from the lower of the scan's and the last look's bottom.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
 nearest of its class within `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved.
 
@@ -379,6 +380,7 @@ nearest of its class within `grab_refine_tol_m` (m) of where it was expected, el
 | `grab_min_wrist_deg`         | `10.0`   |
 | `grab_wrist_swing_max_deg`   | `30.0`   |
 | `grab_min_elbow_deg`         | `20.0`   |
+| `grab_can_height_frac`       | `0.7`    |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.
