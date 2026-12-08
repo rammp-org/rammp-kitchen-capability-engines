@@ -341,12 +341,21 @@ class _ArmMoves:
 
     moves_arm = True
 
-    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
+    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok, lookat_target=None):
         self._arm, self._ctx, self._log = engine.arm, ctx, engine.get_logger()
         self._front, self._scanner, self._world, self._tf = front, scanner, world, tf
         self._base_ok = base_ok  # raises when the base is no longer ours
         c = cfg
         self._cfg = c
+        # scan_mode "lookat": (target in S, where it came from) the wrist camera turns to first
+        self.scan_mode = c.get("scan_mode", "views")
+        self.lookat_target = lookat_target
+        self.lookat_max_shift = float(c.get("lookat_max_shift_m", 0.10))
+        self.lookat_speed = float(c.get("lookat_speed", 0.5))
+        self.lookat_max_joint = math.radians(float(c.get("lookat_max_joint_deg", 90.0)))
+        self.grab_execute = bool(c.get("grab_execute", True))
+        self._lookat_start = None  # the joints before the look-at
+        self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
         self.static_tf_timeout_s = float(c["static_tf_timeout_s"])
         self.overview_standoffs = [float(v) for v in c["scan_overview_standoffs_m"]]
@@ -433,9 +442,10 @@ class _ArmMoves:
         pos, quat = self.tool_goal(q_front)
         return self._arm.plan_to_pose(pos, quat, start)
 
-    def _execute(self, plan, label: str):
-        """Run a cuRobo plan on the driver. Seconds from the call to the first feedback of the
-        moving arm (None if none came). Raises EngineError on a failure."""
+    def _execute(self, plan, label: str, speed_scale=None):
+        """Run a cuRobo plan on the driver (at speed_scale, default arm.go_to_speed_scale). Seconds
+        from the call to the first feedback of the moving arm (None if none came). Raises
+        EngineError on a failure."""
         self._base_ok()
         self._ctx.checkpoint()
         first = []
@@ -448,7 +458,9 @@ class _ArmMoves:
         res = self._arm.execute_joint_trajectory(
             list(rammp_arm.JOINTS),
             [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
-            speed_scale=max(0.01, rammp_arm.GO_TO_SPEED_SCALE),
+            speed_scale=max(
+                0.01, rammp_arm.GO_TO_SPEED_SCALE if speed_scale is None else speed_scale
+            ),
             feedback=feedback,
         )
         if res.error_code != 0:
@@ -474,6 +486,8 @@ class _ArmMoves:
     # ------------------------------------------------------------------ the scan
 
     def scan(self) -> list:
+        if self.scan_mode == "lookat":
+            return self._scan_lookat()
         self.setup()
         self._push_world("scan")
         hfov, vfov = self._fov()
@@ -505,6 +519,10 @@ class _ArmMoves:
         if not self._looked:  # not an empty fridge: the scan saw nothing at all
             raise refused(f"the scan failed: {why_not[0] if why_not else 'no view'}")
         # an item cut by the image's edge in one view and seen whole in another is that one
+        return self._merge_cut(found, cut)
+
+    def _merge_cut(self, found, cut) -> list:
+        """found + the cut items not part of one seen whole, merged, with ids."""
         kept = []
         for part in cut:
             whole = next((i for i in found if itm.part_of(part, i)), None)
@@ -515,6 +533,96 @@ class _ArmMoves:
                     f"scan: {_place(part)}, cut by the image's edge, is the {_place(whole)}"
                 )
         return itm.assign_ids(itm.merge(found + kept, self._scanner.merge_m))
+
+    # ------------------------------------------------------------------ scan_mode "lookat"
+
+    def _lookat_plan_to(self, cands, target, start):
+        """(plan, camera position, '') to the first candidate camera position that cuRobo plans to
+        with no joint turning more than lookat_max_joint_deg, or (None, None, why the first
+        failed)."""
+        up = itm.front_basis(self._front)[1][:, 2]
+        first_why = ""
+        q0 = np.asarray(start, dtype=float)
+        for k, p in enumerate(cands):
+            self._ctx.checkpoint()
+            try:
+                R = poses.look_at(p, target, up)
+            except ValueError as exc:
+                first_why = first_why or str(exc)
+                continue
+            T = geo.make_transform(R, p) @ self._T_cam_G
+            t0 = time.monotonic()
+            plan = self._arm.plan_to_pose(T[:3, 3], geo.matrix_to_quat(T[:3, :3]), start)
+            dt = time.monotonic() - t0
+            shift = float(np.linalg.norm(np.asarray(p) - np.asarray(cands[0])))
+            if not plan.success:
+                why = str(plan.message).strip() or "no plan"
+                self._log.info(f"look-at candidate {k} (shift {shift:.2f} m): no plan: {why}")
+                first_why = first_why or why
+                continue
+            q = np.asarray(plan.q, dtype=float)
+            turn = float(np.max(np.abs(q - q0))) if q.size else 0.0
+            if turn > self.lookat_max_joint:
+                why = (
+                    f"a joint turns {math.degrees(turn):.0f} deg, more than lookat_max_joint_deg "
+                    f"{math.degrees(self.lookat_max_joint):.0f}"
+                )
+                self._log.info(f"look-at candidate {k} (shift {shift:.2f} m): rejected: {why}")
+                first_why = first_why or why
+                continue
+            self._log.info(
+                f"look-at: candidate {k} (camera shift {shift:.2f} m) planned in {dt:.2f} s, "
+                f"largest joint turn {math.degrees(turn):.0f} deg"
+            )
+            return plan, p, ""
+        return None, None, first_why or "no candidate"
+
+    def _scan_lookat(self) -> list:
+        """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from
+        it) to look at the fridge, then ONE SAM 3 detect. No other scan move."""
+        self.setup()
+        self._push_world("look at the fridge")
+        if self.lookat_target is None:
+            raise refused("look at the fridge: no target")
+        target, source = self.lookat_target
+        target = np.asarray(target, dtype=float)
+        p0 = self._lookup(rammp_arm.FRAME, self.camera_frame)[:3, 3]
+        self._log.info(
+            f"look-at: target ({target[0]:.3f}, {target[1]:.3f}, {target[2]:.3f}) from {source}; "
+            f"camera at ({p0[0]:.3f}, {p0[1]:.3f}, {p0[2]:.3f}), "
+            f"{np.linalg.norm(target - p0):.2f} m from it"
+        )
+        self._ctx.progress("scanning", 10.0, "planning the look at the fridge")
+        cands = poses.lookat_candidates(
+            p0, target, up=itm.front_basis(self._front)[1][:, 2], max_shift=self.lookat_max_shift
+        )
+        start = self._arm.raw_joints()
+        plan, _, why = self._lookat_plan_to(cands, target, start)
+        if plan is None and self._unwind_if(why):
+            start = self._arm.raw_joints()
+            plan, _, why = self._lookat_plan_to(cands, target, start)
+        if plan is None:
+            raise refused(f"no plan to look at the fridge ({len(cands)} candidates): {why}")
+        self._lookat_start = np.asarray(start, dtype=float).copy()
+        self._execute(plan, "look at the fridge", self._lookat_speed_scale())
+        self._lookat_plan = plan
+        time.sleep(self.settle_s)
+        self._ctx.progress("scanning", 30.0, "detecting in the look at the fridge")
+        got, parts, why, still = self._scanner.detect_parts()
+        if got is None:
+            raise refused(f"the scan failed: {why}")
+        self._looked += 1
+        if still is not None:
+            self.stills.append(still)
+        self._log.info(
+            f"look-at view: {len(got)} item(s): "
+            + ", ".join(_place(i) for i in got)
+            + (f"; cut by the image's edge: {', '.join(_place(i) for i in parts)}" if parts else "")
+        )
+        return self._merge_cut(itm.merge(got, self._scanner.merge_m), parts)
+
+    def _lookat_speed_scale(self) -> float:
+        return max(0.01, rammp_arm.GO_TO_SPEED_SCALE * self.lookat_speed)
 
     def _scan_view(self, label, cands, pct, found, cut, why_not) -> bool:
         """One scan view: plan, move, settle, detect; its items into found / cut (in place), its
@@ -576,14 +684,29 @@ class _ArmMoves:
     def grab(self, item) -> dict:
         q = poses.grab_view(item, self.grab_standoff)
         self._push_world("grab")
+        t0 = time.monotonic()
         plan = self._plan_pose(q, self._arm.raw_joints())
+        dt = time.monotonic() - t0
         if not plan.success:  # nothing moved: the user may choose another item
-            self._log.warning(f"no plan to the {item.cls} ({item.item_id}): {plan.message}")
+            self._log.warning(
+                f"no plan to the {item.cls} ({item.item_id}) in {dt:.2f} s: {plan.message}"
+            )
             return None
-        self._execute(plan, f"to the {item.cls}")
+        n = len(plan.t)
+        dur = float(plan.t[-1]) if n else 0.0
+        self._log.info(
+            f"grab: planned to the {item.cls} ({item.item_id}) in {dt:.2f} s: {n} points, "
+            f"{dur:.2f} s at speed 1"
+            + ("" if self.grab_execute else " -- NOT executed (grab_execute false)")
+        )
+        if self.grab_execute:
+            self._execute(plan, f"to the {item.cls}")
         p, R = poses.camera_pose(self._front, q)
         pos, quat = self.tool_goal(q)
         out = {
+            "executed": self.grab_execute,
+            "planning_s": round(dt, 3),
+            "trajectory_s": round(dur, 3),
             "camera_frame": self.camera_frame,
             "camera_position": [round(float(v), 4) for v in p],
             "camera_quat": [round(float(v), 5) for v in geo.matrix_to_quat(R)],
@@ -601,6 +724,9 @@ class _ArmMoves:
 
     def home(self) -> None:
         self._push_world("home")
+        if self._lookat_start is not None:
+            self._home_lookat()
+            return
         for attempt in (1, 2):
             self._base_ok()
             if self._arm.go_to_preset(self.home_preset):
@@ -610,6 +736,37 @@ class _ArmMoves:
             if attempt == 2 or not self._unwind_if(why):
                 raise refused(f"going home ({self.home_preset}): {why}")
 
+    def _home_lookat(self) -> None:
+        """scan_mode "lookat": back to the joints before the look-at, by the look-at trajectory
+        in reverse when the arm is still where it ended, else by a cuRobo plan to those joints."""
+        self._base_ok()
+        q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+        plan, speed = reverse_plan(self._lookat_plan), self._lookat_speed_scale()
+        if plan is None or float(np.max(np.abs(np.asarray(plan.q[0]) - q_now))) > START_TOL_RAD:
+            self._log.info("home: the arm is not where the look-at ended: planning to its start")
+            plan = self._arm.plan_to_joints(self._lookat_start, q_now)
+            if not plan.success:
+                raise refused(f"going home (the joints before the look-at): {plan.message}")
+        else:
+            self._log.info("home: the look-at trajectory in reverse")
+        self._execute(plan, "home (back from the look-at)", speed)
+        self._at = None
+
+
+def reverse_plan(plan):
+    """The same joint path run backwards (times from 0, velocities negated), or None for none or
+    an empty one."""
+    if plan is None or not getattr(plan, "success", False) or len(plan.t) == 0:
+        return None
+    t = np.asarray(plan.t, dtype=float)
+    return type(plan)(
+        success=True,
+        message="reversed",
+        t=t[-1] - t[::-1],
+        q=np.asarray(plan.q, dtype=float)[::-1].copy(),
+        qd=-np.asarray(plan.qd, dtype=float)[::-1],
+    )
+
 
 class PanViews(_ArmMoves):
     """Option (b), digital pan: after the scan the arm stays still; each row is shown in the scan
@@ -617,8 +774,8 @@ class PanViews(_ArmMoves):
 
     moves_arm = False
 
-    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
-        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok)
+    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok, **kw):
+        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok, **kw)
         self.max_zoom = float(cfg["pan_max_zoom"])
         self.margin = float(cfg["pan_margin"])
         self._still_of = {}  # row_id -> index into self.stills
@@ -662,8 +819,8 @@ class PanViews(_ArmMoves):
 class ArmViews(_ArmMoves):
     """Option (a): the arm moves the camera level in front of each row; the feed is live."""
 
-    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
-        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok)
+    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok, **kw):
+        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok, **kw)
         self.view_standoffs = [float(v) for v in cfg["view_standoffs_m"]]
         self.view_margin = float(cfg["view_margin_m"])
         self._targets = {}  # row_id -> front coordinates of its view

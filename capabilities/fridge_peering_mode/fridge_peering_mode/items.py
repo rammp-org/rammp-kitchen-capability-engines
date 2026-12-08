@@ -211,7 +211,11 @@ def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z
         if not mask_id:
             notes.append(f"{cls}: no mask")
             continue
-        mask = erode(labels == mask_id, erode_px)
+        raw = labels == mask_id
+        if not raw.any():  # SAM 3 keeps one id per pixel: another prompt's detection took them
+            notes.append(f"{cls} (mask {mask_id}): covered by a higher-scored detection")
+            continue
+        mask = erode(raw, erode_px)
         pts = mask_points(depth_m, mask, K, z_range)
         item, why = item_from_points(
             pts @ R.T + t, front, cls=cls, score=score, box=box, stamp_ns=stamp_ns

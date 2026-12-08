@@ -114,6 +114,11 @@ params:
   item_outside_margin_m: 0.05
   item_merge_m: 0.05
   row_gap_m: 0.08
+  scan_mode: "lookat"
+  lookat_max_shift_m: 0.1
+  lookat_speed: 0.5
+  lookat_max_joint_deg: 90.0
+  grab_execute: false
   scan_overview_standoffs_m: [0.45, 0.5, 0.55, 0.6]
   scan_overview_span_m: 0.5
   scan_overview_inset_m: 0.05

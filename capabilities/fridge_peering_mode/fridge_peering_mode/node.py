@@ -23,6 +23,10 @@ e-stop whenever allow_execute is on.
     ros2 topic pub --once /fridge_peering_mode/ui_button std_msgs/String '{data: grab}'
 """
 
+import time
+
+import numpy as np
+from capability_engine.driver_state import Refused
 from capability_ui import STOPPED_MESSAGE, RunUI, cancel_own_run, sentence
 
 from capability_engine import (
@@ -36,7 +40,6 @@ from capability_engine import (
     StreamClosed,
     run,
 )
-from capability_engine.driver_state import Refused
 
 from . import geometry as geo
 from . import items as itm
@@ -51,6 +54,7 @@ from .shelf_view import SessionError, Settings, ShelfView
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 LOOK = "look_inside_fridge"
 TITLE = "Look Inside Fridge"
+SCAN_MODES = ("lookat", "views")
 DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow_execute false"
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
@@ -141,6 +145,18 @@ PARAMS = {
     # (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every
     # scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still
     # before each SAM 3 detect (and each re-detect)
+    # scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is
+    # (or moves at most lookat_max_shift_m, m, when cuRobo can't plan the pure rotation) and turns
+    # to look at the selected fridge (the orchestrator's last_pose of the goal's instance; odom3d's
+    # held front centre without one), upright; one SAM 3 detect there. A plan turning any joint
+    # more than lookat_max_joint_deg (deg) is rejected. Speed: lookat_speed x arm.go_to_speed_scale.
+    # Exit runs the look-at trajectory in reverse. scan_mode "views": the overview / per-height
+    # views below. grab_execute false: Grab plans the grab view and logs it, the arm does not move
+    "scan_mode": "lookat",
+    "lookat_max_shift_m": 0.10,
+    "lookat_speed": 0.5,
+    "lookat_max_joint_deg": 90.0,
+    "grab_execute": False,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
     "scan_overview_inset_m": 0.05,
@@ -213,6 +229,19 @@ PARAMS = {
     "door_slab_m": 0.0445,
     "door_pin_behind_face_m": 0.019,
 }
+
+
+def lookat_point(pose):
+    """[x, y, z] of a world-state last_pose ({x, y, z}, {position: {x, y, z}}, a list) or None."""
+    if not pose:
+        return None
+    try:
+        if isinstance(pose, dict):
+            pose = pose.get("position", pose)
+            return np.array([float(pose["x"]), float(pose["y"]), float(pose["z"])])
+        return np.array([float(v) for v in list(pose)[:3]]) if len(pose) >= 3 else None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _pair(cfg, name, lo_min=0.0):
@@ -295,6 +324,16 @@ def _problems(cfg) -> list[str]:
         out.append("scan_depth_frames must be >= 1")
     if cfg["row_views"] not in VIEWS:
         out.append(f"row_views must be one of {sorted(VIEWS)}, got {cfg['row_views']!r}")
+    if cfg["scan_mode"] not in SCAN_MODES:
+        out.append(f"scan_mode must be one of {SCAN_MODES}, got {cfg['scan_mode']!r}")
+    if cfg["scan_mode"] == "lookat" and cfg["row_views"] != "pan":
+        out.append('scan_mode "lookat" pans within its one image: row_views must be "pan"')
+    if not 0.0 <= cfg["lookat_max_shift_m"] <= 0.3:
+        out.append(f"lookat_max_shift_m must be in [0, 0.3], got {cfg['lookat_max_shift_m']}")
+    if not 0.0 < cfg["lookat_speed"] <= 1.0:
+        out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
+    if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:
+        out.append(f"lookat_max_joint_deg must be in (0, 180], got {cfg['lookat_max_joint_deg']}")
     if not cfg["pan_max_zoom"] >= 1.0:
         out.append(f"pan_max_zoom must be >= 1, got {cfg['pan_max_zoom']}")
     if not all(float(v) > 0 for v in cfg["scan_overview_standoffs_m"]):
@@ -502,8 +541,9 @@ class Capability(CapabilityEngine):
             feed.start()
             io = RosIo(self, ctx, ui, cfg, self.fpm_base, feed, lambda: cancel_own_run(self))
             scanner = Scanner(self, cfg, self.fpm_sam3, tf, front, log, ctx.cancelled)
+            target = self._fpm_lookat_target(front) if cfg["scan_mode"] == "lookat" else None
             views = VIEWS[cfg["row_views"]](
-                self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok
+                self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok, lookat_target=target
             )
             out = ShelfView(views, io, settings(cfg)).run()
         except SessionError as e:
@@ -529,6 +569,40 @@ class Capability(CapabilityEngine):
         if out["ended"] == "grab":
             self._fpm_publish_selected(out, front)
         return out
+
+    def _fpm_lookat_target(self, front):
+        """(the point the look-at aims at in arm_mount, where it came from): the orchestrator's
+        last_pose of the goal's instance (its world state at activate), put in arm_mount by TF;
+        without one, odom3d's held front centre. Logged."""
+        import rammp_arm
+
+        log, iid = self.get_logger(), getattr(self, "instance_id", "") or ""
+        world = getattr(self, "world_state_snapshot", None) or {}
+        rec = (world.get("objects") or {}).get(iid) or {}
+        p, frame = lookat_point(rec.get("last_pose")), rec.get("pose_frame_id") or ""
+        why = ""
+        if p is None or not frame:
+            why = f"no last_pose / pose_frame_id for {iid or 'the goal (no instance_id)'}"
+        else:
+            try:
+                T = self.fpm_front._lookup(rammp_arm.FRAME, frame)
+                c = (T @ np.r_[p, 1.0])[:3]
+                age = time.time() - float(rec.get("last_seen") or 0.0)
+                log.info(
+                    f"look-at target: the orchestrator's {iid} last_pose in {frame} "
+                    f"(last seen {age:.1f} s ago) -> arm_mount ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f})"
+                )
+                return c, f"the orchestrator's {iid} last_pose"
+            except Exception as exc:  # TransformException, or anything odd in the record
+                why = f"no TF {frame} -> arm_mount for {iid}'s last_pose ({exc})"
+        c = np.asarray(front["origin"], dtype=float)  # front_fixed: the fixed front's centre
+        src = (
+            "the fixed front's centre (front_fixed_origin_m)"
+            if self.fpm_cfg["front_fixed"]
+            else "odom3d's held front centre"
+        )
+        log.warning(f"look-at target: {why}: using {src} ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f})")
+        return c, src
 
     def _fpm_publish_selected(self, out, front) -> None:
         """The grabbed item on ~/selected_item (latched): one DetectedObject, its pose and 3D box

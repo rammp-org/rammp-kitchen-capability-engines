@@ -87,3 +87,44 @@ def row_view(items, hfov: float, vfov: float, margin: float, standoffs):
 def grab_view(item, standoff: float):
     """Front coordinates of the camera centred on `item`, `standoff` m in front of its face."""
     return (item.depth - float(standoff), item.lateral, item.height)
+
+
+# ------------------------------------------------------------------ look at the fridge
+
+
+def look_at(cam_pos, target, up) -> np.ndarray:
+    """R_S_cam of an optical frame at cam_pos whose z (the optical axis) points at `target`,
+    upright: x (image right) level, y (image down) as close to world down as the axis allows.
+    ValueError when the target is at the camera or straight above or below it."""
+    z = np.asarray(target, dtype=float) - np.asarray(cam_pos, dtype=float)
+    if float(np.linalg.norm(z)) < 1e-6:
+        raise ValueError("the target is at the camera")
+    z = z / np.linalg.norm(z)
+    down = -np.asarray(up, dtype=float)
+    down = down / np.linalg.norm(down)
+    y = down - float(down @ z) * z
+    if float(np.linalg.norm(y)) < 1e-3:
+        raise ValueError("the target is straight above or below the camera")
+    y = y / np.linalg.norm(y)
+    return np.column_stack([np.cross(y, z), y, z])
+
+
+def lookat_candidates(p0, target, up, max_shift: float) -> list:
+    """Camera positions to try for the look-at, in order: p0 itself (a pure rotation), then p0
+    moved max_shift / 2, then max_shift: back from the target (level), up, down, left, right,
+    toward it."""
+    p0 = np.asarray(p0, dtype=float)
+    out = [p0.copy()]
+    if max_shift <= 0.0:
+        return out
+    up = np.asarray(up, dtype=float) / np.linalg.norm(up)
+    d = np.asarray(target, dtype=float) - p0
+    d = d - float(d @ up) * up
+    dirs = [up, -up]
+    if float(np.linalg.norm(d)) > 1e-6:
+        d = d / np.linalg.norm(d)
+        left = np.cross(up, d)
+        dirs = [-d, up, -up, left, -left, d]
+    for s in (max_shift / 2.0, max_shift):
+        out += [p0 + s * v for v in dirs]
+    return out

@@ -54,6 +54,7 @@ SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
 GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
 
 NOTHING = "Nothing to grab in the fridge"
+GRAB_PLANNED = "Grab planned (arm not moved in this test build)"
 LET_GO_TEXT = "Let go of the joystick to drive"
 CHOOSE_TEXT = (
     "Choose an item with the joystick, then press Grab. Hold the joystick at an end to exit."
@@ -219,7 +220,11 @@ class ShelfView:
     def _grab(self) -> dict:
         item = self.shelf.selected
         self.io.info(f"shelf view: grab {item.item_id}")
-        text = f"Moving in front of the {item.cls}."
+        text = (
+            f"Moving in front of the {item.cls}."
+            if getattr(self.views, "grab_execute", True)
+            else f"Planning the grab of the {item.cls}."
+        )
         self._show(GRABBING, message=text, panel=text)
         self._progress(GRABBING, 0.0, f"to {item.item_id}", force=True)
         pose = self.views.grab(item)
@@ -229,7 +234,13 @@ class ShelfView:
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
-        self._progress(GRABBING, 100.0, f"in front of {item.item_id}", force=True)
+        if pose.get("executed") is False:  # grab_execute false: planned only, the arm stays
+            self._show(GRABBING, message=GRAB_PLANNED, panel=GRAB_PLANNED)
+            self._progress(
+                GRABBING, 100.0, f"grab of {item.item_id} planned, not moved", force=True
+            )
+        else:
+            self._progress(GRABBING, 100.0, f"in front of {item.item_id}", force=True)
         return self._result("grab", "grab", selected_item=item.to_dict(), grab=pose)
 
     def _exit(self, why: str, message: str = "") -> dict:

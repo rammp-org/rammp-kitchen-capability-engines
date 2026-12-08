@@ -1,0 +1,359 @@
+"""scan_mode "lookat": the look-at orientation (poses.look_at), and the run with fake arm, TF and
+scanner: one arm move before navigation, none while navigating, none for Grab with grab_execute
+false, and exit by the look-at trajectory in reverse."""
+
+import sys
+import types
+from dataclasses import dataclass, field
+
+import numpy as np
+import pytest
+from fridge_peering_mode import items as itm
+from fridge_peering_mode import pan, poses
+from fridge_peering_mode import shelf_view as sv
+
+# arm_views imports the arm's module and the engine's error: stubbed when not installed
+for _name, _attrs in (
+    (
+        "rammp_arm",
+        dict(
+            FRAME="arm_mount",
+            TOOL_Z=0.0,
+            GO_TO_SPEED_SCALE=0.3,
+            JOINTS=[f"arm_joint_{i}" for i in range(1, 8)],
+        ),
+    ),
+    (
+        "capability_engine",
+        dict(
+            EngineError=type(
+                "EngineError",
+                (Exception,),
+                {
+                    "__init__": lambda self, code, msg, recoverable=True: Exception.__init__(
+                        self, msg
+                    )
+                },
+            )
+        ),
+    ),
+    ("rclpy", {}),
+    ("rclpy.time", dict(Time=lambda *a, **k: None)),
+    ("tf2_ros", dict(TransformException=type("TransformException", (Exception,), {}))),
+):
+    if _name not in sys.modules:
+        _m = types.ModuleType(_name)
+        _m.__dict__.update(_attrs)
+        sys.modules[_name] = _m
+
+from fridge_peering_mode import arm_views as av  # noqa: E402
+from test_shelf_view import CAN, CUP, FOOD1, FOOD2, FRONT, FakeIo  # noqa: E402
+
+UP = np.array([0.0, 0.0, 1.0])
+
+
+# ------------------------------------------------------------------ the orientation
+
+
+@pytest.mark.parametrize(
+    "p, target",
+    [
+        ((0.3, 0.0, 0.5), (0.8, 0.0, 0.3)),
+        ((0.2, 0.3, 0.9), (0.9, -0.2, 0.1)),
+        ((0.5, -0.4, 0.2), (0.6, 0.5, 0.6)),
+    ],
+)
+def test_look_at_points_the_optical_axis_at_the_target_upright(p, target):
+    p, target = np.array(p), np.array(target)
+    R = poses.look_at(p, target, UP)
+    assert np.allclose(R.T @ R, np.eye(3), atol=1e-9) and np.linalg.det(R) == pytest.approx(1.0)
+    d = (target - p) / np.linalg.norm(target - p)
+    assert np.allclose(R[:, 2], d)  # the optical axis hits the target
+    assert abs(R[:, 0] @ UP) < 1e-9  # image right is level
+    assert R[:, 1] @ UP < 0  # image down is down: upright
+    # the target projects to the image's centre
+    t_cam = R.T @ (target - p)
+    assert t_cam[2] > 0 and np.allclose(t_cam[:2], 0.0, atol=1e-9)
+
+
+def test_look_at_refuses_straight_down():
+    with pytest.raises(ValueError):
+        poses.look_at((0, 0, 1), (0, 0, 0), UP)
+
+
+def test_candidates_start_with_no_shift_and_stay_within_the_max():
+    p0, target = np.array([0.3, 0.0, 0.5]), np.array([0.8, 0.0, 0.3])
+    c = poses.lookat_candidates(p0, target, UP, 0.10)
+    assert np.allclose(c[0], p0)
+    assert all(np.linalg.norm(q - p0) <= 0.10 + 1e-9 for q in c)
+    assert np.allclose(c[1], p0 + [-0.05, 0, 0])  # first shift: back from the target, level
+    assert poses.lookat_candidates(p0, target, UP, 0.0) == [pytest.approx(p0)]
+
+
+# ------------------------------------------------------------------ the run, with fakes
+
+
+@dataclass
+class Plan:
+    success: bool
+    message: str
+    t: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    q: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
+    qd: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
+    planning_time: float = 0.0
+
+
+Q0 = np.array([0.0, 0.3, 0.0, 1.6, 0.0, 0.8, 0.0])
+P0 = np.array([0.3, 0.0, 0.5])  # the camera at the start, level, looking along +x
+LEVEL = np.column_stack([[0, -1.0, 0], [0, 0, -1.0], [1.0, 0, 0]])
+
+
+class FakeArm:
+    """No kinematics: a planned goal's joints map to its tool (= camera) pose. `turns`: the joint
+    turn (rad) of each plan_to_pose in turn (then 0.2)."""
+
+    def __init__(self, turns=()):
+        self.q, self.T = Q0.copy(), _T(LEVEL, P0)
+        self.turns, self.poses, self.events, self.last_error = list(turns), {}, [], ""
+
+    def raw_joints(self):
+        return self.q.copy()
+
+    def get_state(self):
+        return {}
+
+    def _plan(self, start, q_goal):
+        start = np.asarray(start, float)
+        return Plan(
+            True,
+            "",
+            np.array([0.0, 0.5, 1.0]),
+            np.array([start, (start + q_goal) / 2, q_goal]),
+            np.ones((3, 7)) * 0.1,
+        )
+
+    def plan_to_pose(self, pos, quat, start):
+        turn = self.turns.pop(0) if self.turns else 0.2
+        q = np.asarray(start, float) + np.r_[0, 0, 0, 0, 0, turn, 0]
+        self.poses[tuple(np.round(q, 6))] = av.geo.transform_from_pq(pos, quat)
+        self.events.append(("plan_pose", turn))
+        return self._plan(start, q)
+
+    def plan_to_joints(self, q_goal, start):
+        self.events.append(("plan_joints",))
+        return self._plan(start, np.asarray(q_goal, float))
+
+    def execute_joint_trajectory(self, names, points, speed_scale=1.0, feedback=None, **kw):
+        points = list(points)
+        assert np.allclose(points[0][1], self.q, atol=0.03), "not from the arm's joints"
+        ts = [p[0] for p in points]
+        assert ts[0] == 0.0 and all(b > a for a, b in zip(ts, ts[1:], strict=False))
+        self.events.append(
+            ("execute", speed_scale, np.array(points[0][1]), np.array(points[-1][1]))
+        )
+        self.q = np.asarray(points[-1][1], float).copy()
+        self.T = self.poses.get(tuple(np.round(self.q, 6)), _T(LEVEL, P0))
+        return types.SimpleNamespace(error_code=0, error_string="")
+
+    def go_to_preset(self, name):
+        self.events.append(("preset", name))
+        return True
+
+    def executes(self):
+        return [e for e in self.events if e[0] == "execute"]
+
+
+def _T(R, p):
+    return av.geo.make_transform(R, p)
+
+
+class FakeTF:
+    def __init__(self, arm):
+        self.arm = arm
+
+    def lookup_transform(self, target, source, _t):
+        T = np.eye(4) if source != "cam" or target != "arm_mount" else self.arm.T
+        q, p = av.geo.matrix_to_quat(T[:3, :3]), T[:3, 3]
+        return types.SimpleNamespace(
+            transform=types.SimpleNamespace(
+                translation=types.SimpleNamespace(x=p[0], y=p[1], z=p[2]),
+                rotation=types.SimpleNamespace(x=q[0], y=q[1], z=q[2], w=q[3]),
+            )
+        )
+
+
+K = np.array([[400.0, 0, 320], [0, 400.0, 240], [0, 0, 1]])
+
+
+class FakeScanner:
+    merge_m, topics = 0.05, ("depth", "info")
+
+    def __init__(self, arm):
+        self.arm, self.calls = arm, 0
+
+    def camera(self):
+        return K, 640, 480
+
+    def detect_parts(self):
+        self.calls += 1
+        still = pan.Still(None, av.geo.invert_transform(self.arm.T), K, 640, 480, 0)
+        return [FOOD1, CAN, FOOD2, CUP], [], "", still
+
+
+class Log:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, m):
+        self.lines.append(m)
+
+    warning = info
+
+
+class Ctx:
+    def checkpoint(self):
+        pass
+
+    def progress(self, *a):
+        pass
+
+
+CFG = dict(
+    driver_ee_frame="ee",
+    camera_frame="cam",
+    static_tf_timeout_s=1.0,
+    scan_overview_standoffs_m=[0.5],
+    scan_overview_span_m=0.5,
+    scan_overview_inset_m=0.05,
+    scan_overview_down=0.5,
+    scan_heights=[0.3],
+    scan_across=0.5,
+    scan_standoffs_m=[0.2],
+    scan_height_offsets_m=[0.0],
+    scan_settle_s=0.0,
+    grab_standoff_m=0.3,
+    home_preset="home",
+    unwind_limits=False,
+    unwind_extra_rad=0.05,
+    unwind_max_rad=0.25,
+    pan_max_zoom=3.0,
+    pan_margin=0.05,
+    scan_mode="lookat",
+    lookat_max_shift_m=0.10,
+    lookat_speed=0.5,
+    lookat_max_joint_deg=90.0,
+    grab_execute=False,
+)
+TARGET = np.array([0.8, 0.0, 0.3])
+
+
+def views(arm, **cfg):
+    log = Log()
+    engine = types.SimpleNamespace(arm=arm, get_logger=lambda: log)
+    v = av.PanViews(
+        engine,
+        Ctx(),
+        {**CFG, **cfg},
+        FRONT,
+        FakeScanner(arm),
+        None,
+        FakeTF(arm),
+        lambda: None,
+        lookat_target=(TARGET, "test"),
+    )
+    return v
+
+
+def run(arm, buttons, **cfg):
+    v = views(arm, **cfg)
+    io = FakeIo(buttons=buttons)
+    calls = {}
+    scan = v.scan
+
+    def counted_scan():
+        out = scan()
+        calls["after_scan"] = len(arm.executes())
+        return out
+
+    v.scan = counted_scan
+    out = sv.ShelfView(v, io, sv.Settings(redetect=False)).run()
+    return v, io, out, calls
+
+
+def test_lookat_grab_planned_moves_the_arm_once():
+    arm = FakeArm()
+    v, io, out, calls = run(arm, [(1.0, sv.GRAB)])
+    assert calls["after_scan"] == 1  # the look-at, and nothing else before navigation
+    assert len(arm.executes()) == 1  # none while navigating, none for the grab
+    assert v._scanner.calls == 1  # one SAM 3 detect
+    assert out["ended"] == "grab" and out["grab"]["executed"] is False
+    assert [e[0] for e in arm.events].count("plan_pose") == 2  # the look-at, the grab (planned)
+    assert io.screens[-1][1].panel == sv.GRAB_PLANNED
+    assert not [e for e in arm.events if e[0] == "preset"]
+    # the look-at turned the camera to the target, from where it was, at half the go_to speed
+    ex = arm.executes()[0]
+    assert ex[1] == pytest.approx(0.5 * 0.3)
+    R, p = arm.T[:3, :3], arm.T[:3, 3]
+    assert np.allclose(p, P0)
+    assert np.allclose(R[:, 2], (TARGET - P0) / np.linalg.norm(TARGET - P0))
+
+
+def test_lookat_exit_runs_the_look_at_in_reverse():
+    arm = FakeArm()
+    _, _, out, calls = run(arm, [(1.0, sv.EXIT)])
+    assert out["ended"] == "exit" and calls["after_scan"] == 1
+    there, back = arm.executes()
+    assert np.allclose(back[2], there[3]) and np.allclose(back[3], Q0)  # reversed, to the start
+    assert back[1] == pytest.approx(there[1])
+    assert "plan_joints" not in [e[0] for e in arm.events]
+    assert not [e for e in arm.events if e[0] == "preset"]
+
+
+def test_lookat_rejects_a_plan_turning_a_joint_too_far():
+    arm = FakeArm(turns=[2.0])  # the pure rotation flips a joint 115 deg: rejected
+    v, _, out, _ = run(arm, [(1.0, sv.EXIT)])
+    assert [e[1] for e in arm.events if e[0] == "plan_pose"][:2] == [2.0, 0.2]
+    assert any("rejected" in m for m in v._log.lines)
+    assert np.linalg.norm(arm.executes()[0][3] - Q0) == pytest.approx(0.2)
+
+
+def test_home_plans_back_to_the_start_when_the_arm_has_moved():
+    arm = FakeArm()
+    v = views(arm)
+    v.scan()
+    arm.q = arm.q + 0.1  # moved since (a grab executed, say)
+    v.home()
+    assert arm.events[-2][0] == "plan_joints"
+    assert np.allclose(arm.executes()[-1][3], Q0)
+
+
+def test_reverse_plan():
+    p = Plan(
+        True,
+        "",
+        np.array([0.0, 0.4, 1.0]),
+        np.array([[0.0] * 7, [0.5] * 7, [1.0] * 7]),
+        np.array([[0.0] * 7, [1.0] * 7, [0.0] * 7]),
+    )
+    r = av.reverse_plan(p)
+    assert np.allclose(r.t, [0.0, 0.6, 1.0])
+    assert np.allclose(r.q[:, 0], [1.0, 0.5, 0.0]) and np.allclose(r.qd[1], -1.0)
+    assert av.reverse_plan(None) is None and av.reverse_plan(Plan(False, "x")) is None
+
+
+def test_a_mask_id_with_no_pixels_is_covered_not_empty():
+    labels = np.zeros((480, 640), dtype=np.uint16)
+    labels[200:280, 300:340] = 1
+    depth = np.full((480, 640), 0.45)
+    _, notes = itm.items_from_masks(
+        labels,
+        [(2, "cup", 0.5, (300, 200, 340, 280))],
+        depth,
+        K,
+        np.eye(4),
+        FRONT,
+        erode_px=0,
+        z_range=(0.1, 1.2),
+        stamp_ns=0,
+    )
+    assert notes == ["cup (mask 2): covered by a higher-scored detection"]

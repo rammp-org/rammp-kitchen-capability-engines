@@ -484,7 +484,9 @@ FAST = {
     "progress_period_s": 1.0,
     "front_hold_wait_s": 2.0,
 }
-BASE = {"allow_execute": True, **FAST}
+# checks 1-10 are of the multi-view scan and an executed grab; check 11 is the look-at default
+VIEWS_SCAN = {"scan_mode": "views", "grab_execute": True}
+BASE = {"allow_execute": True, **FAST, **VIEWS_SCAN}
 MOVE_S = 0.12  # every arm move takes this long
 CAMERA_HZ, MIB_HZ = 30, 2  # the RealSense's rate; MibStatus every 500 ms
 LIMIT_Q4 = 2.57  # arm_joint_4's limit; cuRobo's margin 0.1 rad
@@ -1709,6 +1711,64 @@ def c10():  # (a) only: a pan re-detects nothing (the arm has not moved since th
     )
 
 
+# 11 --------------------------------------------------------------------------------------------
+
+
+LOOKAT = {"scan_mode": "lookat", "grab_execute": False}
+
+
+def c11(button):
+    """The default scan (scan_mode "lookat", grab_execute false): the camera turns where it is to
+    look at the fridge, one SAM 3 detect, no arm move while choosing; Grab plans only; Exit runs
+    the look-at back."""
+    w = World(LOOKAT)
+    speed = 0.3 * P["lookat_speed"]  # rammp_arm.GO_TO_SPEED_SCALE in the fakes x lookat_speed
+    seen = {}
+
+    def script(w):
+        w.choosing(what="the first row")
+        seen["executes"] = [e for e in w.arm.events if e[0] == "execute"]
+        seen["cam"] = w.arm.camera_at()
+        time.sleep(0.3)
+        w.ctx.button(button)
+
+    out, exc, sx = session(w, script)
+    L = f"11 look-at scan, {button}"
+    if not common(w, L, out, exc, sx, "grab" if button == "grab" else "exit"):
+        return
+    looks = [e for e in seen["executes"] if abs(e[2] - speed) < 1e-9]
+    check(
+        f"{L}: one look-at move before choosing (at lookat_speed), one SAM 3 detect",
+        len(looks) == 1 and w.sam.calls == 1,
+        f"{len(seen['executes'])} executes ({len(looks)} at {speed:g}), {w.sam.calls} SAM 3 calls",
+    )
+    target = np.asarray(out["front"]["origin"], float)
+    cam = seen["cam"]
+    d = (target - cam[:3, 3]) / np.linalg.norm(target - cam[:3, 3])
+    off = math.degrees(math.acos(min(1.0, float(cam[:3, 2] @ d))))
+    check(
+        f"{L}: the optical axis on the held front's centre, image upright",
+        off < 0.5 and abs(cam[:3, 0][2]) < 1e-6 and cam[:3, 1][2] < 0,
+        f"{off:.2f} deg off",
+    )
+    after = [e for e in w.arm.events if e[0] == "execute"][len(seen["executes"]) :]
+    if button == "grab":
+        check(
+            f"{L}: Grab planned, the arm not moved, the panel says so",
+            not after
+            and out["grab"]["executed"] is False
+            and not w.arm.presets()
+            and shown(w, re.escape("Grab planned")),
+            f"{len(after)} executes after choosing; executed={out['grab'].get('executed')}",
+        )
+    else:
+        check(
+            f"{L}: home is the look-at in reverse (no preset)",
+            len(after) == 1 and abs(after[0][2] - speed) < 1e-9 and not w.arm.presets(),
+            f"{len(after)} executes after choosing, presets {w.arm.presets()}",
+        )
+
+
 if __name__ == "__main__":
     print(f"offline_check: {CAP}; shrunk params: {FAST}; every arm move {MOVE_S} s")
     for R in (np.eye(3), LEVEL, rot_z(37) @ LEVEL):  # the fakes' own quaternions round-trip
@@ -1719,6 +1779,7 @@ if __name__ == "__main__":
         ("3", lambda e=e: c3(e)) for e in ("left", "right", "up", "down")
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
+    runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
     for n, fn in runs:
         if not only or n in only:
             fn()
