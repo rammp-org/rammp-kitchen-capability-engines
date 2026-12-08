@@ -1352,7 +1352,10 @@ class Runner:
                 # the plan made, its goal refused or its planning ended by an exception
                 back = getattr(self.client, "planner_own_world", None)
                 if back is not None:
-                    back()
+                    try:
+                        back()
+                    except Exception as e:  # never in place of how the replan ended; the box stays held
+                        log.info("the table box was not cleared after the replan of %s (%s)" % (leg.name, e))
             # the run record keeps what was planned at flight: the plan this
             # leg now flies, or the one that failed, in a note of its own —
             # the failure's row shows the leg's old plan, or none (lazy)

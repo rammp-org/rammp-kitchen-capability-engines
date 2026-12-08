@@ -385,6 +385,37 @@ def test_a_replan_clears_the_table_box_however_it_ends(tmp_path, monkeypatch):
     assert order == ["sent", "cleared"]
 
 
+def test_a_clear_that_fails_does_not_replace_how_the_replan_ended(tmp_path, monkeypatch):
+    """The clear in the replan's finally raising: said, and the replan ends as it would have, with its group,
+    its refusal's (None, next_chain) or the planning's own exception. A second Ctrl+C in it is not caught: it
+    must reach the cancel of the motion the replan is hosted in (PlannerClient.execute)."""
+    from box_opening.runtime import runner as runner_mod
+
+    def broken():
+        raise RuntimeError("the context is gone")
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    def failed(*a, **kw):
+        raise ValueError("the planner's own error")
+
+    c = FakeClient()
+    c.planner_own_world = broken
+    r = runner(c, tmp_path)
+    group, _chain = r._replan_group([leg("a")], next_chain=5)
+    assert group is not None
+    monkeypatch.setattr(runner_mod, "goal_refusal", lambda *a: "the chair and user's padding")
+    assert r._replan_group([leg("a")], next_chain=5) == (None, 5)
+    monkeypatch.setattr(runner_mod, "goal_refusal", lambda *a: None)
+    c.plan_to_joints = c.plan_to_pose = failed
+    with pytest.raises(ValueError, match="the planner's own error"):
+        r._replan_group([leg("a")], next_chain=5)
+    c.planner_own_world = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        r._replan_group([leg("a")], next_chain=5)
+
+
 def test_with_the_table_box_off_a_replan_sends_the_planner_nothing_on_any_way_out(tmp_path, monkeypatch):
     """The default (planner_table_box false): the client's own set_world and planner_own_world under a replan
     touch no service, whether it plans, is refused or raises (no _send_boxes here: a call would raise)."""
