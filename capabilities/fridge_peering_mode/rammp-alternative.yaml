@@ -169,12 +169,40 @@ params:
   door_depth_m: 0.10668
   door_slab_m: 0.0445
   door_pin_behind_face_m: 0.019
+  approach_enabled: false
+  approach_base_follow: true
+  approach_speed_mps: 0.1
+  approach_accel_mps2: 0.3
+  approach_deadzone: 0.15
+  approach_start_out_m: 0.15
+  approach_pregrasp_m: 0.1
+  approach_height_offset_m: 0.0
+  approach_grab_ready_m: 0.03
+  approach_clear_m: 0.08
+  approach_reach_handoff_m: 0.6
+  approach_reach_max_m: 0.68
+  approach_blend_m: 0.05
+  approach_base_speed_mps: 0.08
+  approach_base_accel_mps2: 0.08
+  approach_base_max_m: 0.4
+  approach_chair_margin_m: 0.08
+  approach_chair_boxes_m: [-0.97, 0.09, -0.64, 0.06, -0.51, 1.1, 0.09, 0.27, -0.64, -0.04, -0.51, -0.33, 0.09, 0.27, -0.64, -0.17, -0.52, 0.41]
+  approach_max_yaw_deg: 15.0
+  approach_track_stop_m: 0.03
+  approach_force_stop_n: 12.0
+  approach_max_joint_turn_deg: 120.0
+  approach_corridor_clear_m: 0.02
+  approach_exit_speed_mps: 0.05
+  approach_base_frame: "base_link"
+  approach_odom_topic: "/base/odom"
 publishes:
+  - /base/setpoint/twist
   - /fridge_peering_mode/status
   - /fridge_peering_mode/selected_item
   - /tf
   - /rammp/drive_command
 subscribes:
+  - /base/odom
   - /tf
   - /tf_static
   - /rammp/joystick/xy_twist

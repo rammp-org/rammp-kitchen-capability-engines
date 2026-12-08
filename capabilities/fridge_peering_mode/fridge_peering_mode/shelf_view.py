@@ -228,6 +228,12 @@ class ShelfView:
         self._show(GRABBING, message=text, panel=text)
         self._progress(GRABBING, 0.0, f"to {item.item_id}", force=True)
         pose = self.views.grab(item)
+        if pose is not None and pose.get("ended") == "exit":  # approach: exit after backing out
+            return self._exit(pose.get("why", "approach_exit"))
+        if pose is not None and pose.get("ended") == "back":  # approach: pulled back to the start
+            self._show(CHOOSING)
+            self._progress(CHOOSING, 100.0, self._where(), force=True)
+            return None
         if pose is None:  # no plan to it: nothing moved, choose again
             self.io.warn(f"shelf view: no plan to the grab view of {item.item_id}")
             self._set_note(f"Can't reach the {item.cls}")

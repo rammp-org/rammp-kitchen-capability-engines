@@ -246,6 +246,54 @@ PARAMS = {
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,
     "door_pin_behind_face_m": 0.019,
+    # approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and
+    # retreat"). approach_enabled: Grab starts an approach instead of the planned move in front of
+    # the item: a line along the chair's forward axis (TF approach_base_frame -> arm.frame) through
+    # the item, from the tool approach_start_out_m in front of the front to approach_pregrasp_m in
+    # front of the item's face, approach_height_offset_m above its centre; the stick's y moves the
+    # gripper on it at up to approach_speed_mps (approach_accel_mps2, dead zone approach_deadzone).
+    # With approach_base_follow the chair drives (approach_base_speed_mps, approach_base_accel_mps2,
+    # at most approach_base_max_m, its footprint approach_chair_boxes_m, 6 numbers per box in
+    # arm.frame, kept approach_chair_margin_m off the cabinet and the open door) once the tool is
+    # approach_blend_m short of approach_reach_handoff_m from the arm's base axis; the arm never
+    # past approach_reach_max_m. Before anything moves, every arm / chair split of the line is
+    # checked on the sim against the fridge's boxes: at least approach_corridor_clear_m. Grab is
+    # offered within approach_grab_ready_m of the pre-grasp; pulled back, the chair reverses once
+    # the tool is approach_clear_m out of the front. Stops: the tool approach_track_stop_m off the
+    # line, approach_force_stop_n, a joint turned approach_max_joint_turn_deg, the chair turned
+    # more than approach_max_yaw_deg from the front. Exit while approaching backs out at
+    # approach_exit_speed_mps first. Odometry: approach_odom_topic
+    "approach_enabled": False,
+    "approach_base_follow": True,
+    "approach_speed_mps": 0.10,
+    "approach_accel_mps2": 0.3,
+    "approach_deadzone": 0.15,
+    "approach_start_out_m": 0.15,
+    "approach_pregrasp_m": 0.10,
+    "approach_height_offset_m": 0.0,
+    "approach_grab_ready_m": 0.03,
+    "approach_clear_m": 0.08,
+    "approach_reach_handoff_m": 0.60,
+    "approach_reach_max_m": 0.68,
+    "approach_blend_m": 0.05,
+    "approach_base_speed_mps": 0.08,
+    "approach_base_accel_mps2": 0.08,
+    "approach_base_max_m": 0.40,
+    "approach_chair_margin_m": 0.08,
+    # gen_1_5's chair (approach.CHAIR_BOXES_GEN_1_5, from fridge's base_close.py)
+    "approach_chair_boxes_m": [
+        -0.97, 0.09, -0.64, 0.06, -0.51, 1.10,
+        0.09, 0.27, -0.64, -0.04, -0.51, -0.33,
+        0.09, 0.27, -0.64, -0.17, -0.52, 0.41,
+    ],
+    "approach_max_yaw_deg": 15.0,
+    "approach_track_stop_m": 0.03,
+    "approach_force_stop_n": 12.0,
+    "approach_max_joint_turn_deg": 120.0,
+    "approach_corridor_clear_m": 0.02,
+    "approach_exit_speed_mps": 0.05,
+    "approach_base_frame": "base_link",
+    "approach_odom_topic": "/base/odom",
 }
 
 
@@ -377,6 +425,18 @@ def _problems(cfg) -> list[str]:
     if not list(cfg["scan_standoffs_m"]) or not list(cfg["scan_height_offsets_m"]):
         out.append("scan_standoffs_m and scan_height_offsets_m need at least one value each")
     out += [f"gestures: {p}" for p in gesture_params(cfg).problems()]
+    if cfg["approach_enabled"]:
+        from .base_follow import params_from
+
+        out += params_from(cfg).problems()
+        if not cfg["grab_execute"]:
+            out.append("approach_enabled moves the arm on Grab: it needs grab_execute true")
+        if cfg["row_views"] != "pan" or cfg["scan_mode"] != "lookat":
+            out.append('approach_enabled wants scan_mode "lookat" and row_views "pan"')
+        if not 0.0 < cfg["approach_max_joint_turn_deg"] <= 180.0:
+            out.append("approach_max_joint_turn_deg must be in (0, 180]")
+        if not cfg["approach_corridor_clear_m"] >= 0.0:
+            out.append("approach_corridor_clear_m must be >= 0")
     out += obstacles.problems(cfg)
     try:
         geo.axis_vector(cfg["up_axis"])
@@ -575,6 +635,8 @@ class Capability(CapabilityEngine):
             views = VIEWS[cfg["row_views"]](
                 self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok, lookat_target=target
             )
+            if cfg["approach_enabled"]:  # Grab becomes an approach (base_follow.py)
+                views = self._fpm_approach_views(views, io)
             out = ShelfView(views, io, settings(cfg)).run()
         except SessionError as e:
             raise EngineError(e.code, str(e), recoverable=True) from e
@@ -599,6 +661,18 @@ class Capability(CapabilityEngine):
         if out["ended"] == "grab":
             self._fpm_publish_selected(out, front)
         return out
+
+    def _fpm_approach_views(self, views, io):
+        """The approach's views wrapper; the chair follows only with the base held in SHARED."""
+        from .base_follow import ApproachViews, BaseLink
+
+        cfg = self.fpm_cfg
+        base = None
+        if cfg["approach_base_follow"] and self._fpm_base_held:
+            base = BaseLink(self, self.fpm_base, cfg["approach_odom_topic"])
+        elif cfg["approach_base_follow"]:
+            self.get_logger().warning("approach: the base is not held in SHARED: the arm alone")
+        return ApproachViews(views, io, cfg, base, self.fpm_base_lost, self.get_logger())
 
     def _fpm_lookat_target(self, front):
         """(the point the look-at aims at in arm_mount, where it came from), by lookat_target

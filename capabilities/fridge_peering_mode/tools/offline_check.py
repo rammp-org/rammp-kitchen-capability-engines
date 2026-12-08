@@ -278,9 +278,41 @@ class MibStatus(Msg):
     }
 
 
+class Twist(Msg):
+    _fields = {"linear": V3, "angular": V3}
+
+
+class TwistSetpoint(Msg):
+    _fields = {"twist": Twist, "token": lambda: [0] * 16}
+
+
+class PoseWithCovariance(Msg):
+    _fields = {"pose": Pose, "covariance": lambda: [0.0] * 36}
+
+
+class TwistWithCovariance(Msg):
+    _fields = {"twist": Twist, "covariance": lambda: [0.0] * 36}
+
+
+class Odometry(Msg):
+    _fields = {
+        "header": Header,
+        "child_frame_id": "",
+        "pose": PoseWithCovariance,
+        "twist": TwistWithCovariance,
+    }
+
+
 REQUEST_NAMES = {0: "DISABLE", 1: "ENABLE", 2: "AUTONOMOUS", 3: "SHARED"}
 mod("rammp_base_interfaces")
-mod("rammp_base_interfaces.msg", DriveCommand=DriveCommand, MibStatus=MibStatus)
+mod(
+    "rammp_base_interfaces.msg",
+    DriveCommand=DriveCommand,
+    MibStatus=MibStatus,
+    TwistSetpoint=TwistSetpoint,
+)
+mod("nav_msgs")
+mod("nav_msgs.msg", Odometry=Odometry)
 
 
 class AcquireControl:
@@ -437,6 +469,9 @@ class CapabilityEngine:
     def create_action_tf_buffer(self):
         return self._w.tf
 
+    def create_action_publisher(self, msg_type, topic, qos):
+        return self._w.publisher(topic, qos)
+
     def availability(self, instance_id, world_state):
         return [Obj(action_id=a.action_id, available=True, reason="") for a in self.actions]
 
@@ -449,6 +484,7 @@ class CapabilityEngine:
 
 mod(
     "capability_engine",
+    __path__=[],
     ArmError=ArmError,
     EngineError=EngineError,
     Cancelled=Cancelled,
@@ -460,6 +496,51 @@ mod(
     run=None,
 )
 mod("capability_engine.driver_state", Refused=Refused)
+mod("capability_engine.arm", SETPOINT_QOS=None)
+
+
+class FakeSim:
+    """capability_engine.sim for the approach's corridor check: no kinematics; IK fails past
+    REACH_IK (level distance from the arm's base axis), the clearance is the tool point's
+    distance from the fridge's side walls and shelf top in the plane across the line, the
+    fridge's boxes moved b toward the arm by the check."""
+
+    MAX_STEP_JUMP_DEG = 20.0
+    REACH_IK = 0.75
+    calls = []
+
+    @staticmethod
+    def make_sim():
+        return Obj(robot_base_pose=Obj(position=(0, 0, 0), orientation=(0, 0, 0, 1))), Obj(
+            physics_client_id=0
+        )
+
+    @classmethod
+    def solve_ik(cls, scene, rb, pos, quat, seed):
+        q = np.asarray(seed, float) + 0.001  # near the seed: a continuous path
+        return q, (0.0 if math.hypot(pos[0], pos[1]) <= cls.REACH_IK else 1.0)
+
+    @staticmethod
+    def short_delta(a, b):
+        return np.asarray(b, float) - np.asarray(a, float)
+
+    @classmethod
+    def clearance(cls, rb, q, bodies):
+        cls.calls.append(1)
+        return 0.05, "the fake fridge"
+
+
+mod("capability_engine.sim", **{k: getattr(FakeSim, k) for k in (
+    "MAX_STEP_JUMP_DEG", "make_sim", "solve_ik", "short_delta", "clearance")})
+mod(
+    "pybullet",
+    GEOM_BOX=3,
+    createCollisionShape=lambda *a, **k: 1,
+    createMultiBody=lambda *a, **k: 1,
+    multiplyTransforms=lambda p0, o0, p1, o1, **k: (list(p1), list(o1)),
+    resetBasePositionAndOrientation=lambda *a, **k: None,
+    removeBody=lambda *a, **k: None,
+)
 JOINTS = [f"arm_joint_{i}" for i in range(1, 8)]
 mod(
     "rammp_arm",
@@ -734,6 +815,28 @@ class FakeArm:
         self._move(HOME_G, HOME_Q)
         return True
 
+    # the approach's stream (ee_twist): the flange moves by each twist for the time since the last
+    def ee_state(self):
+        F = self.tool_at() @ geo.invert_transform(T_W_G)
+        z = np.zeros(3)
+        return Obj(position=F[:3, 3].copy(), orientation=geo.matrix_to_quat(F[:3, :3]),
+                   linear=z, angular=z, force=z, torque=z, age_s=0.0)
+
+    def stream(self, controller, gains=None, timeout_s=None):
+        import contextlib
+
+        @contextlib.contextmanager
+        def session():
+            self.events.append(("stream", controller, timeout_s))
+            st = FakeStream(self)
+            try:
+                yield st
+            finally:
+                st.closed = True
+                self.events.append(("stream_closed", controller))
+
+        return session()
+
     # what happened
     def kinds(self):
         return [e[0] for e in self.events]
@@ -743,6 +846,75 @@ class FakeArm:
 
     def presets(self):
         return [e for e in self.events if e[0] == "preset"]
+
+
+class FakeStream:
+    def __init__(self, arm):
+        self.arm, self.closed, self.last = arm, False, time.monotonic()
+        self.sent = []  # (t, twist, tool in the room)
+
+    def send(self, tw):
+        from scipy.spatial.transform import Rotation
+
+        if self.closed:
+            raise RuntimeError("send() outside the stream's block")
+        if self.arm.w.ctx.cancel.is_set():
+            raise Cancelled()
+        now = time.monotonic()
+        dt, self.last = min(now - self.last, 0.05), now
+        tw = np.asarray(tw, float)
+        F = self.arm.tool_at() @ geo.invert_transform(T_W_G)
+        F[:3, 3] += tw[:3] * dt
+        F[:3, :3] = Rotation.from_rotvec(tw[3:] * dt).as_matrix() @ F[:3, :3]
+        G = F @ T_W_G
+        with self.arm.lock:
+            self.arm.hist.append((time.monotonic_ns(), G))
+        self.sent.append((now, tw, self.arm.w.chair.room(G[:3, 3])))
+        self.arm.w.streams.append(self) if self not in self.arm.w.streams else None
+
+
+T_BASE_S = geo.make_transform(np.eye(3), (0.6017, 0.2817, 0.502))  # gen_1_5 base_link -> arm_mount
+
+
+class FakeChair:
+    """The MIB driving on TwistSetpoint: its speed follows the command after a 0.3 s start-up lag
+    (time constant 0.25 s), zero 0.3 s after the last twist; /base/odom at 50 Hz."""
+
+    def __init__(self, world):
+        self.w, self.lock = world, threading.Lock()
+        self.x = self.y = self.h = self.v = 0.0
+        self.cmd, self.cmd_at, self.since = 0.0, -1e9, None
+        self.twists, self.last_t = [], time.monotonic()
+
+    def command(self, msg):
+        with self.lock:
+            self.cmd, self.cmd_at = float(msg.twist.linear.x), time.monotonic()
+            self.twists.append((self.cmd_at, self.cmd, list(msg.token)))
+
+    def tick(self):
+        now = time.monotonic()
+        with self.lock:
+            dt, self.last_t = now - self.last_t, now
+            cmd = self.cmd if now - self.cmd_at < 0.3 else 0.0
+            if cmd and self.since is None:
+                self.since = now
+            if not cmd:
+                self.since = None
+            want = cmd if self.since is not None and now - self.since > 0.3 else 0.0
+            self.v += (want - self.v) * min(1.0, dt / 0.25)
+            self.x += self.v * math.cos(self.h) * dt
+            self.y += self.v * math.sin(self.h) * dt
+            self.h += 0.01 * self.v * dt / 0.1  # a slow drift while it drives
+            x, y, h = self.x, self.y, self.h
+        m = Odometry(header=Header(stamp=Clock().now().to_msg(), frame_id="odom"))
+        m.pose.pose.position.x, m.pose.pose.position.y = x, y
+        m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(h / 2), math.cos(h / 2)
+        self.w.publish("/base/odom", m)
+
+    def room(self, p_S):
+        with self.lock:
+            T = geo.make_transform(rot_z(math.degrees(self.h)), (self.x, self.y, 0.0)) @ T_BASE_S
+        return (T[:3, :3] @ np.asarray(p_S) + T[:3, 3]).round(5)
 
 
 class FakeTF:
@@ -759,6 +931,8 @@ class FakeTF:
             return self.w.arm.tool_at(t_ns) @ geo.invert_transform(T_W_G)
         if f == SCENE_CAM:
             return T_S_SCENE
+        if f == "base_link":
+            return geo.invert_transform(T_BASE_S)
         raise TransformException(f"no frame {frame!r}")
 
     def lookup_transform(self, target, source, t=None):
@@ -1031,6 +1205,7 @@ class World:
         self.log, self.ctx, self.screens, self.drawn, self.front_tf_sent = Log(), Ctx(), [], [], 0
         self.arm = FakeArm(self, [scan_near_rule, *unreachable])
         self.tf, self.pilot, self.mib = FakeTF(self), Pilot(self), FakeMib(self)
+        self.chair, self.streams = FakeChair(self), []
         self.camera, self.sam = Camera(self), FakeSam(self, sam_empty)
         self.rng = np.random.default_rng(7)
         self.engine, self.hidden = None, set()  # hidden: labels taken out of the fridge
@@ -1044,7 +1219,9 @@ class World:
             cb(msg)
 
     def publisher(self, topic, qos):
-        sink = self.mib.drive if topic == "/rammp/drive_command" else None
+        sink = {"/rammp/drive_command": self.mib.drive, "/base/setpoint/twist": self.chair.command}.get(
+            topic
+        )
         self.pubs[topic] = Pub(topic, qos, sink)
         return self.pubs[topic]
 
@@ -1092,6 +1269,7 @@ class World:
             (MIB_HZ, self.mib.tick, "mib"),
             (10, self.odom3d, "odom3d"),
             (30, self.pilot.tick, "pilot"),
+            (50, self.chair.tick, "chair"),
         ):
             self.loop(hz, fn, n)
 
@@ -1796,6 +1974,83 @@ def c11(button):
         )
 
 
+APPROACH = {**LOOKAT, "grab_execute": True, "approach_enabled": True}
+
+
+def c12(how):
+    """Approach (approach_enabled): Grab lines the gripper up on the item's line; the stick drives
+    it in, the chair following past the hand-off reach; then Grab when ready ("grab"), held
+    sideways ("exit": it backs out by itself, the chair home, then shelf view's exit), or pulled
+    all the way back ("back": choosing again, then Exit)."""
+    w = World(APPROACH)
+    seen = {}
+
+    def phase():
+        s = w.screen()
+        return s.phase if s is not None else ""
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.ctx.button("grab")
+        w.wait(lambda: phase() == "approaching", "the approach", timeout=8.0)
+        time.sleep(0.3)
+        seen["push"] = time.monotonic()
+        w.pilot.set(0.0, 0.9)
+        if how == "grab":
+            w.wait(lambda: shown(w, "Grab ready"), "Grab ready", timeout=20.0)
+            w.pilot.set(0.0, 0.0)
+            time.sleep(0.3)
+            seen["chair_in"] = w.chair.x
+            w.ctx.button("grab")
+            return
+        w.wait(lambda: w.chair.x > 0.02, "the chair to follow", timeout=20.0)
+        seen["chair_in"] = w.chair.x
+        if how == "exit":
+            w.pilot.set(0.9, 0.0)  # held sideways
+            w.wait(lambda: phase() in ("retreating", "exiting", "let_go"), "the back-out", 6.0)
+            w.pilot.set(0.0, 0.0)
+        else:
+            w.pilot.set(0.0, -0.9)
+            w.wait(lambda: phase() == "choosing", "choosing again", timeout=30.0)
+            w.pilot.set(0.0, 0.0)
+            time.sleep(0.3)
+            w.ctx.button("exit")
+
+    out, exc, sx = session(w, script, timeout=60.0)
+    L = f"12 approach, {how}"
+    if not common(w, L, out, exc, sx, "grab" if how == "grab" else "exit"):
+        return
+    sent = [x for st in w.streams for x in st.sent]
+    first = next((t for t, tw, _ in sent if t > seen["push"] and np.linalg.norm(tw[:3]) > 1e-3), None)
+    lag = None if first is None else first - seen["push"]
+    check(f"{L}: the stick moves the gripper in under 0.5 s (R1)", lag is not None and lag < 0.5,
+          f"{lag if lag is None else round(lag * 1000)} ms")
+    # the gripper on its room-fixed line while it streamed (the line: the first sample, along the
+    # chair's forward axis when it started)
+    pts = np.array([r for st in w.streams[:1] for _, _, r in st.sent])
+    d = pts - pts[0]
+    across = np.linalg.norm(d - np.outer(d @ [1.0, 0, 0], [1.0, 0, 0]), axis=1)
+    check(f"{L}: the chair followed and the gripper stayed on its line in the room",
+          seen["chair_in"] > 0.01 and across.max() < 0.01,
+          f"chair {seen['chair_in'] * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off the line")
+    tw = w.chair.twists
+    check(f"{L}: every chair twist carries SharedBase's token; the chair ends commanded still",
+          tw and all(t[2][:4] == [1, 2, 3, 4] for t in tw) and tw[-1][1] == 0.0
+          and abs(w.chair.v) < 0.005, f"{len(tw)} twists, last {tw[-1][1] if tw else None}")
+    closed = [e for e in w.arm.events if e[0] == "stream_closed"]
+    check(f"{L}: every stream closed", len(closed) == len([e for e in w.arm.events if e[0] == "stream"]))
+    if how == "grab":
+        ap = out["grab"].get("approach", {})
+        check(f"{L}: ended at the pre-grasp holding, the chair's move in the result",
+              out["grab"]["executed"] and ap.get("ended") == "grab"
+              and out["grab"]["chair_moved_m"] > 0.01, f"{ap}")
+    else:
+        check(f"{L}: the chair back where it started, then home and driving handed back",
+              abs(w.chair.x) < 0.02 and bool(w.arm.presets()) and bool(w.mib.enables()),
+              f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
+              f"ENABLEs {len(w.mib.enables())}")
+
+
 if __name__ == "__main__":
     print(f"offline_check: {CAP}; shrunk params: {FAST}; every arm move {MOVE_S} s")
     for R in (np.eye(3), LEVEL, rot_z(37) @ LEVEL):  # the fakes' own quaternions round-trip
@@ -1807,6 +2062,7 @@ if __name__ == "__main__":
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
+    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "exit", "back")]
     for n, fn in runs:
         if not only or n in only:
             fn()

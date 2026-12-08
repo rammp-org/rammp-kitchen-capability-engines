@@ -12,11 +12,13 @@ container:
 # No `params:` here: they would need the node's executable as the command, and this fragment uses
 # `ros2 launch` for mock:=true.
 publishes:
+  - /base/setpoint/twist
   - /fridge_peering_mode/status
   - /fridge_peering_mode/selected_item
   - /tf
   - /rammp/drive_command
 subscribes:
+  - /base/odom
   - /tf
   - /tf_static
   - /rammp/joystick/xy_twist

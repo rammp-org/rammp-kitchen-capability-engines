@@ -286,5 +286,36 @@ CuRobo plans every move round the fridge (obstacles.py): boxes on the held front
 | `door_slab_m`              | `0.0445`  |
 | `door_pin_behind_face_m`   | `0.019`   |
 
+Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and retreat"). Off by default; the arm and the chair move only with allow_execute.
+
+| Name | Default | Meaning |
+| --- | --- | --- |
+| `approach_enabled` | `false` | Grab starts an approach (docs/shelf_view.md, "Approach and retreat") instead of the planned move in front of the item |
+| `approach_base_follow` | `true` | the chair follows when the arm runs out of reach (needs the base held in SHARED); false: the arm alone |
+| `approach_speed_mps` | `0.1` | the gripper's speed along the line at full stick (m/s, at most 0.15) |
+| `approach_accel_mps2` | `0.3` | its acceleration (m/s²) |
+| `approach_deadzone` | `0.15` | stick y under this: no motion |
+| `approach_start_out_m` | `0.15` | the line starts with the tool this far in front of the front (sooner if past the hand-off reach) |
+| `approach_pregrasp_m` | `0.1` | the line ends (the pre-grasp) this far in front of the item's face |
+| `approach_height_offset_m` | `0.0` | the line this far above the item's centre |
+| `approach_grab_ready_m` | `0.03` | Grab is offered within this of the pre-grasp, the chair still |
+| `approach_clear_m` | `0.08` | pulling back, the chair reverses once the tool is this far out of the front |
+| `approach_reach_handoff_m` | `0.6` | the tool's level distance from the arm's base axis at which the chair takes over |
+| `approach_reach_max_m` | `0.68` | the arm never reaches further |
+| `approach_blend_m` | `0.05` | the chair starts this far before the hand-off reach |
+| `approach_base_speed_mps` | `0.08` | the chair's speed at most (m/s) |
+| `approach_base_accel_mps2` | `0.08` | the chair's commanded ramp (m/s²) |
+| `approach_base_max_m` | `0.4` | the chair never drives further than this from where it started |
+| `approach_chair_margin_m` | `0.08` | the chair's footprint kept this far off the cabinet and the open door |
+| `approach_chair_boxes_m` | gen_1_5's | the chair's footprint: 6 numbers per box (x0, x1, y0, y1, z0, z1) in arm.frame |
+| `approach_max_yaw_deg` | `15.0` | refused when the chair is turned further than this from the fridge's front |
+| `approach_track_stop_m` | `0.03` | the tool this far off its reference stops the approach |
+| `approach_force_stop_n` | `12.0` | the tool's force this far off its start stops it |
+| `approach_max_joint_turn_deg` | `120.0` | any joint turned this far in one approach stops it |
+| `approach_corridor_clear_m` | `0.02` | the arm's least clearance to the fridge's boxes over the checked corridor |
+| `approach_exit_speed_mps` | `0.05` | the automatic back-out after an exit while approaching |
+| `approach_base_frame` | `"base_link"` | the chair's frame (its forward axis is the line's direction) |
+| `approach_odom_topic` | `"/base/odom"` | the chair's odometry |
+
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

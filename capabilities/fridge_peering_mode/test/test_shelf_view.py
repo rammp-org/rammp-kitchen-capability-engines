@@ -434,3 +434,31 @@ def test_a_grab_that_cannot_be_planned_lets_the_user_choose_again():
     out, _, _ = run(views, io)
     assert out["ended"] == "grab" and out["selected_item"]["item_id"] == "can_1"
     assert any(s.message == "Can't reach the cup" for _, s in io.screens)
+
+
+class ApproachingViews(FakeViews):
+    """grab() as base_follow.ApproachViews answers it: "back" (pulled back to the line's start)
+    the first time, then "exit" (held sideways: it backed out by itself)."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = list(answers)
+
+    def grab(self, it):
+        self.calls.append(("grab", it.item_id))
+        return self.answers.pop(0)
+
+
+def test_approach_back_returns_to_choosing_then_its_exit_goes_home_and_hands_back():
+    views = ApproachingViews([{"ended": "back"}, {"ended": "exit", "why": "approach_exit"}])
+    io = FakeIo(buttons=[(0.5, sv.GRAB), (1.0, sv.GRAB)])
+    out, views, io = run(views=views, io=io)
+    assert out["ended"] == "exit" and out["why"] == "approach_exit"
+    assert [c for c in views.calls if c[0] in ("grab", "home")] == [
+        ("grab", "cup_1"),
+        ("grab", "cup_1"),
+        ("home",),
+    ]
+    assert io.handed_back  # the stick was centred: driving handed back
+    # no "Can't reach" note for a pull-back: choosing again, as it was
+    assert not any("Can't reach" in (s.message or "") for _, s in io.screens)

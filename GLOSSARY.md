@@ -38,3 +38,16 @@ _Avoid_: take out, pick, pick up
 
 Leaving shelf view without grabbing: the arm goes straight back to its home pose and the joystick goes back to
 driving. The user exits by holding the joystick past the last item in any direction.
+
+## Approach
+
+Moving the gripper toward the selected item along one straight line, with the wheelchair joystick:
+forward goes closer, back goes away. When the arm runs out of reach the wheelchair drives forward
+and the gripper stays on the line. Grab becomes available once the gripper is close enough.
+_Avoid_: teleop, reach, drive in
+
+## Retreat
+
+The approach in reverse: the gripper backs out of the storage space along the same line, and the
+wheelchair backs up with it once the gripper is out, back to where it started.
+_Avoid_: back off, pull out

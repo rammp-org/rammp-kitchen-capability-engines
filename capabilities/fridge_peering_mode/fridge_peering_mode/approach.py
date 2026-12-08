@@ -1,0 +1,595 @@
+"""Approach and retreat (docs/shelf_view.md, "Approach and retreat"): the joystick moves the gripper
+along one straight line to the selected item and back, and the chair follows when the arm runs out
+of reach. Pure (numpy and scipy only): the loop that streams it is base_follow.py.
+
+The line. Fixed in the room (odom) once the arm is at its start and still. It runs along the
+CHAIR'S forward axis (level), through the item's grasp point, so the chair driving straight moves
+the arm along the line and never across it: every arm-frame tool position the approach can need is
+on the one line in arm_mount (S) where it started, and the corridor check (corridor()) needs one IK
+per point. It starts where the tool is approach_start_out_m in front of the held front (sooner when
+that is past approach_reach_handoff_m) and ends at the pre-grasp, approach_pregrasp_m in front of
+the item's face. The tool's orientation is held fixed in the room: the camera level, looking along
+the line.
+
+    s  the tool's progress along the line in the room (0 at the start, s_end at the pre-grasp)
+    b  the chair's progress along its forward axis since the line was fixed (odom)
+    a  = s - b: where the tool is along the line in arm_mount (what the arm has to reach)
+
+The allocation (Follower.tick), each 10 ms tick, from the stick's y (forward = toward the item):
+
+    forward  the arm alone while the tool is under the hand-off reach (its level distance from the
+             arm's base axis, approach_reach_handoff_m); in the last approach_blend_m before it the
+             chair starts, and from the hand-off on the tool goes only as fast as the chair carries
+             it (the arm holds in arm_mount). Once the chair has used its room (chair_room(): the
+             chair's footprint kept approach_chair_margin_m off the cabinet and the open door, at
+             most approach_base_max_m), the arm alone again, up to approach_reach_max_m.
+    back     the arm alone until the tool is approach_clear_m out of the front; then the chair
+             reverses (the arm holds) until it is back where it started; then the arm alone again,
+             to the line's start.
+    still    the stick under its dead zone, or pushed more sideways than forward: both stop
+             (accelerations limited); held sideways approach_exit_hold_s it is an exit (SideHold).
+
+The tool's reference is the line point at s in arm_mount NOW (the chair's pose from BaseEstimate,
+odometry smoothed as fridge's base_close does it). The twist sent is its feed-forward (the line's
+speed, minus the chair's speed seen from the arm) plus a P term on the measured error.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from . import items as itm
+from .obstacles import door_boxes, front_axes
+
+# phases (the Screen's and progress()'s)
+APPROACHING, RETREATING = "approaching", "retreating"
+
+# The chair's outline in arm_mount (x forward, y left, z up; boxes x0, x1, y0, y1, z0, z1), gen_1_5:
+# capabilities/fridge/fridge/base_close.py CHAIR_BOXES (the twin's casters, footrest, legs, lap and
+# armrest). A parameter: per robot.
+CHAIR_BOXES_GEN_1_5 = (
+    (-0.97, 0.09, -0.64, 0.06, -0.51, 1.10),
+    (0.09, 0.27, -0.64, -0.04, -0.51, -0.33),
+    (0.09, 0.27, -0.64, -0.17, -0.52, 0.41),
+)
+
+# the loop's fixed numbers (as fridge's base_close and grab_container's stream.py)
+KP, KR = 3.0, 2.0  # 1/s: P gains on the tool's position and orientation error
+V_CAP, W_CAP = 0.15, 0.3  # m/s, rad/s: the twist's caps
+LEAD_M = 0.02  # the reference never runs further than this ahead of the measured tool
+MOVED_M = 0.005  # the chair has started once odometry shows this since its command started
+# s: BaseEstimate's pull onto odometry and the chair's lag (base_close's, but its heading is pulled
+# 5x faster: a heading 1.5 s late puts the gripper ~3 cm off the line 1.2 m ahead of base_link)
+TAU_POS, TAU_YAW, TAU_PLANT = 0.25, 0.3, 0.25
+STILL_MPS = 0.005  # the chair counts as still under this (estimated)
+
+
+@dataclass(frozen=True)
+class ApproachParams:
+    speed: float = 0.10  # m/s along the line at full stick
+    accel: float = 0.3  # m/s^2
+    deadzone: float = 0.15  # |y| under this: no motion (after the HMI's own 0.10)
+    start_out: float = 0.15  # the line starts with the tool this far in front of the front
+    pregrasp: float = 0.10  # ... and ends this far in front of the item's face
+    height_offset: float = 0.0  # the line this far above the item's centre
+    grab_ready: float = 0.03  # Grab is offered within this of the line's end, the chair still
+    clear: float = 0.08  # the tool this far out of the front: the chair may reverse
+    reach_handoff: float = 0.60  # the tool's level distance from the arm's base axis: chair takes over
+    reach_max: float = 0.68  # the arm never reaches further than this
+    blend: float = 0.05  # the chair starts this far before the hand-off
+    base_enabled: bool = True
+    base_speed: float = 0.08  # m/s, the chair's at most
+    base_accel: float = 0.08  # m/s^2, its commanded ramp
+    base_max: float = 0.40  # m, the chair never drives further than this from where it started
+    base_home_tol: float = 0.01  # m: the chair is back where it started
+    chair_margin: float = 0.08
+    chair_boxes: tuple = CHAIR_BOXES_GEN_1_5
+    max_yaw_deg: float = 15.0  # the chair's forward axis at most this far off the front's normal
+    track_stop: float = 0.03  # m: the tool this far off its reference stops everything
+    force_stop: float = 12.0  # N: the tool's force this far off its value at the start
+    exit_fire: float = 0.5  # sideways past this ...
+    exit_hold_s: float = 1.5  # ... this long: exit
+    exit_speed: float = 0.05  # m/s: the automatic retreat after an exit
+
+    def problems(self) -> list[str]:
+        out = []
+        for name in ("speed", "accel", "deadzone", "pregrasp", "grab_ready", "clear", "base_speed",
+                     "base_accel", "track_stop", "force_stop", "exit_hold_s", "exit_speed"):
+            if not getattr(self, name) > 0.0:
+                out.append(f"approach {name} must be > 0, got {getattr(self, name)}")
+        if not 0.0 < self.speed <= 0.15:
+            out.append(f"approach_speed_mps must be in (0, 0.15], got {self.speed}")
+        if not 0.0 < self.base_speed <= 0.15:
+            out.append(f"approach_base_speed_mps must be in (0, 0.15], got {self.base_speed}")
+        if not 0.0 <= self.base_max <= 0.6:
+            out.append(f"approach_base_max_m must be in [0, 0.6], got {self.base_max}")
+        if not 0.3 <= self.reach_handoff < self.reach_max <= 0.85:
+            out.append("approach reach: 0.3 <= reach_handoff_m < reach_max_m <= 0.85")
+        if not 0.0 <= self.blend < self.reach_handoff:
+            out.append("approach_blend_m must be in [0, reach_handoff_m)")
+        if not 0.0 < self.deadzone < self.exit_fire <= 1.0:
+            out.append("approach: 0 < deadzone < exit_fire <= 1")
+        if not self.chair_boxes or any(len(b) != 6 for b in self.chair_boxes):
+            out.append("approach_chair_boxes_m: 6 numbers per box (x0, x1, y0, y1, z0, z1)")
+        return out
+
+
+def chair_boxes(flat) -> tuple:
+    """A flat list of 6 numbers per box (the parameter) -> boxes."""
+    v = [float(x) for x in flat]
+    return tuple(tuple(v[k : k + 6]) for k in range(0, len(v) - len(v) % 6, 6))
+
+
+# ------------------------------------------------------------------ the line
+
+
+@dataclass(frozen=True)
+class Line:
+    """The line in arm_mount where it was made: tool position p0 + s * u, s in [0, s_end]."""
+
+    p0: np.ndarray
+    u: np.ndarray  # unit, level: the chair's forward axis
+    quat: np.ndarray  # the tool's orientation (xyzw), held
+    s_end: float  # the pre-grasp
+    s_clear: float  # the tool approach_clear_m out of the front
+    depth0: float  # the tool's depth (along n, + = inside the front) at s = 0
+    dn: float  # depth per metre along the line (u . n)
+
+    def at(self, s) -> np.ndarray:
+        return self.p0 + float(s) * self.u
+
+
+def reach(p) -> float:
+    """The tool's level distance from the arm's base axis (arm_mount's z)."""
+    return float(math.hypot(float(p[0]), float(p[1])))
+
+
+def forward_in(R_S_base) -> np.ndarray:
+    """The chair's forward axis (base_link x), level, in arm_mount."""
+    f = np.asarray(R_S_base, dtype=float)[:, 0].copy()
+    f[2] = 0.0
+    n = np.linalg.norm(f)
+    if n < 1e-6:
+        raise ValueError("base_link's x is vertical in arm_mount")
+    return f / n
+
+
+def make_line(item, front, R_tool, forward, p: ApproachParams):
+    """(Line, '') through `item`'s grasp point along `forward` (the chair's), the tool held at
+    R_tool (3x3, arm_mount), or (None, why not)."""
+    n, _, _ = front_axes(front)
+    u = np.asarray(forward, dtype=float)
+    dn = float(u @ n)
+    yaw = math.degrees(math.acos(max(-1.0, min(1.0, dn))))
+    if yaw > p.max_yaw_deg:
+        return None, (
+            f"the chair is turned {yaw:.0f} deg from the fridge's front (at most "
+            f"{p.max_yaw_deg:g}): line it up square to the fridge"
+        )
+    # the grasp point: the item's centre (lateral, height), at its face's depth
+    grasp = itm.from_front(front, (float(item.depth), float(item.lateral), float(item.height)))
+    grasp = np.asarray(grasp, dtype=float) + np.array([0.0, 0.0, p.height_offset])
+    depth_at = lambda q: float(itm.to_front(front, q)[0])  # noqa: E731
+    d_grasp = depth_at(grasp)
+    # s measured from the grasp point backwards first: depth(t) = d_grasp + t * dn along u
+    t_end = (float(item.depth) - p.pregrasp - d_grasp) / dn
+    t_out = (-p.start_out - d_grasp) / dn
+    # no further out than the hand-off reach (the arm alone takes the tool to the start)
+    t_reach = _t_at_reach(grasp, u, p.reach_handoff - 0.02, t_out, t_end)
+    if t_reach is None:
+        return None, "the line's start is out of the arm's reach"
+    t0 = min(t_out, t_reach)
+    if t_end - t0 < 0.02:
+        return None, f"the item's pre-grasp is {(t_end - t0) * 100:.0f} cm from the line's start"
+    p0 = grasp + t0 * u
+    line = Line(
+        p0=p0,
+        u=u,
+        quat=Rotation.from_matrix(np.asarray(R_tool, dtype=float)).as_quat(),
+        s_end=float(t_end - t0),
+        s_clear=float(max(0.0, (-p.clear - depth_at(p0)) / dn)),
+        depth0=depth_at(p0),
+        dn=dn,
+    )
+    return line, ""
+
+
+def _t_at_reach(origin, u, r_max, t_lo, t_hi):
+    """The largest t in [t_lo - 1, t_hi] with reach(origin + t u) <= r_max (reach grows with t on
+    the way into the fridge), or None."""
+    lo, hi = t_lo - 1.0, t_hi
+    if reach(origin + lo * u) > r_max:
+        return None
+    if reach(origin + hi * u) <= r_max:
+        return hi
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if reach(origin + mid * u) <= r_max else (lo, mid)
+    return lo
+
+
+# ------------------------------------------------------------------ the chair's room
+
+
+def _rect(x0, x1, y0, y1):
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=float)
+
+
+def _overlap(P, Q) -> bool:
+    """Two convex polygons (k x 2) overlap (separating axis test)."""
+    for poly in (P, Q):
+        for i in range(len(poly)):
+            e = poly[(i + 1) % len(poly)] - poly[i]
+            axis = np.array([-e[1], e[0]])
+            a, b = P @ axis, Q @ axis
+            if a.max() <= b.min() or b.max() <= a.min():
+                return False
+    return True
+
+
+def fridge_footprints(front, cfg) -> list:
+    """[(polygon (k x 2) in arm_mount xy, (z0, z1))]: the cabinet round the fridge body (its face
+    frame forward to the body's back) and the open door, from the same parameters as obstacles.py."""
+    n, a, up = front_axes(front)
+    o = np.asarray(front["origin"], dtype=float)
+    hw, hh = float(front["width"]) / 2.0, float(front["height"]) / 2.0
+    out_a = hw + float(cfg["obstacle_cabinet_gap_m"]) + float(cfg["obstacle_cabinet_wall_m"])
+    proud, depth = float(cfg["obstacle_cabinet_front_m"]), float(cfg["obstacle_body_depth_m"])
+    corners = [o + n * dn_ + a * da for dn_, da in
+               ((-proud, -out_a), (depth, -out_a), (depth, out_a), (-proud, out_a))]
+    cw = float(cfg["obstacle_cabinet_wall_m"])
+    z = (o[2] - hh - cw, o[2] + hh + float(cfg["obstacle_cabinet_top_m"]) + cw)
+    out = [(np.array([c[:2] for c in corners]), z)]
+    for box in door_boxes(front, cfg):
+        R = Rotation.from_euler("xyz", box["rpy_deg"], degrees=True).as_matrix()
+        c, (dx, dy, dz) = np.asarray(box["position"]), box["dims"]
+        pts = [c + R @ np.array([sx * dx, sy * dy, 0.0]) / 2.0
+               for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        out.append((np.array([q[:2] for q in pts]), (c[2] - dz / 2.0, c[2] + dz / 2.0)))
+    return out
+
+
+def chair_clear(boxes, margin, forward, b, footprints) -> str:
+    """'' when the chair, driven b along `forward` (arm_mount), keeps `margin` off every footprint;
+    else what it would hit."""
+    shift = np.asarray(forward, dtype=float)[:2] * float(b)
+    names = ("the cabinet", "the open door")
+    for x0, x1, y0, y1, z0, z1 in boxes:
+        P = _rect(x0 - margin, x1 + margin, y0 - margin, y1 + margin) + shift
+        for k, (Q, (q0, q1)) in enumerate(footprints):
+            if z1 + margin > q0 and z0 - margin < q1 and _overlap(P, Q):
+                return names[min(k, 1)]
+    return ""
+
+
+def chair_room(front, cfg, forward, p: ApproachParams, step=0.01):
+    """(how far the chair may drive forward, what stops it): 0 when it already can't keep its
+    margin; at most p.base_max."""
+    fp = fridge_footprints(front, cfg)
+    why = chair_clear(p.chair_boxes, p.chair_margin, forward, 0.0, fp)
+    if why:
+        return 0.0, f"the chair is already within {p.chair_margin * 100:.0f} cm of {why}"
+    b = 0.0
+    while b < p.base_max - 1e-9:
+        nxt = min(b + step, p.base_max)
+        why = chair_clear(p.chair_boxes, p.chair_margin, forward, nxt, fp)
+        if why:
+            return b, f"{why} ({p.chair_margin * 100:.0f} cm margin)"
+        b = nxt
+    return b, "approach_base_max_m"
+
+
+# ------------------------------------------------------------------ the corridor
+
+
+@dataclass
+class Corridor:
+    ok: bool
+    why: str
+    a_max: float  # the arm reaches along the line (from p0) at most this far (IK and reach_max)
+    b_max: float  # the chair may drive this far: its room, at most what the line needs past the
+    #   hand-off reach
+    s_max: float  # so the tool can get this far along the line (<= s_end)
+    min_clear: float = math.inf  # the smallest clearance found (m)
+    where: str = ""  # where it was
+    checked: int = 0  # (a, b) pairs checked
+
+
+def corridor(line: Line, b_room: float, p: ApproachParams, ik, clearance, min_clear: float,
+             step: float = 0.02) -> Corridor:
+    """Check every arm configuration the approach and the retreat can use, once, before anything
+    streams. `ik(position, quat) -> joints or None` (seeded along the line, in order from p0);
+    `clearance(joints, b) -> (metres, what)` with the fridge's boxes moved b toward the arm (the
+    chair driven b). Every (a, b) with a the arm's part along the line, b the chair's, a + b within
+    [0, s_end], is checked; the chair's room is cut to what the arm's reach leaves needed."""
+    a_max, k = 0.0, 0
+    joints = []
+    a = 0.0
+    while True:
+        pt = line.at(a)
+        if reach(pt) > p.reach_max:
+            break
+        q = ik(pt, line.quat)
+        if q is None:
+            break
+        joints.append((a, q))
+        a_max = a
+        if a >= line.s_end - 1e-9:
+            break
+        a = min(a + step, line.s_end)
+    if not joints:
+        return Corridor(False, "the arm can't hold the tool at the line's start", 0.0, 0.0, 0.0)
+    # the chair takes over at the hand-off reach: it may be needed for all the line beyond it
+    a_hand = max((a for a, _ in joints if reach(line.at(a)) <= p.reach_handoff), default=0.0)
+    b_max = min(b_room, max(0.0, line.s_end - a_hand)) if p.base_enabled else 0.0
+    best, where = math.inf, ""
+    bs = list(np.arange(0.0, b_max + 1e-9, step))
+    if bs and bs[-1] < b_max - 1e-9:
+        bs.append(b_max)
+    for a, q in joints:
+        for b in bs:
+            if a + b > line.s_end + step:
+                continue
+            k += 1
+            c, what = clearance(q, b)
+            if c < best:
+                best, where = c, f"{what} at {a * 100:.0f} cm (arm) + {b * 100:.0f} cm (chair)"
+    s_max = min(line.s_end, a_max + b_max)
+    ok = best >= min_clear
+    why = "" if ok else f"{best * 100:.1f} cm from {where} (needs {min_clear * 100:.0f} cm)"
+    if ok and s_max < line.s_end - p.grab_ready:
+        why = f"the tool gets only to {(line.s_end - s_max) * 100:.0f} cm short of the pre-grasp"
+    return Corridor(ok, why, a_max, b_max, s_max, best, where, k)
+
+
+# ------------------------------------------------------------------ the stick
+
+
+def stick_speed(x, y, p: ApproachParams) -> float:
+    """The line speed (m/s, + toward the item) the stick asks for: y past the dead zone, rescaled
+    so full stick is p.speed; 0 when pushed more sideways than forward or back."""
+    if x is None or y is None or abs(y) < abs(x) or abs(y) <= p.deadzone:
+        return 0.0
+    m = (min(abs(y), 1.0) - p.deadzone) / (1.0 - p.deadzone)
+    return math.copysign(m * p.speed, y)
+
+
+class SideHold:
+    """The exit gesture while approaching: the stick held sideways (past exit_fire, more sideways
+    than forward) exit_hold_s. A dropped sample, letting go or forward / back cancels it."""
+
+    def __init__(self, p: ApproachParams):
+        self.p, self._since, self._dir = p, None, None
+
+    def update(self, sample, t) -> bool:
+        if sample is None:
+            self._since = None
+            return False
+        x, y = sample
+        d = ("right" if x > 0 else "left") if abs(x) >= self.p.exit_fire and abs(x) > abs(y) else None
+        if d is None or d != self._dir:
+            self._since, self._dir = (t if d else None), d
+            return False
+        return t - self._since >= self.p.exit_hold_s
+
+    def countdown(self, t):
+        """(direction, fraction) while held, else None (the feed's countdown)."""
+        if self._since is None:
+            return None
+        return self._dir, min(1.0, (t - self._since) / self.p.exit_hold_s)
+
+
+# ------------------------------------------------------------------ the chair's pose
+
+
+class BaseEstimate:
+    """The chair's 2D pose in odom, smooth: the commanded speed lagged TAU_PLANT and run forward,
+    pulled onto latency-corrected odometry with TAU_POS / TAU_YAW. capabilities/fridge/fridge/
+    base_close.py's, with dt passed in (it fixed DT = 0.01)."""
+
+    def __init__(self, x, y, h):
+        self.x, self.y, self.h, self.v = float(x), float(y), float(h), 0.0
+
+    def step(self, v_model, odom, odom_age, dt):
+        self.v += (v_model - self.v) * dt / (TAU_PLANT + dt)
+        ox = odom[0] + self.v * math.cos(self.h) * odom_age
+        oy = odom[1] + self.v * math.sin(self.h) * odom_age
+        dx = self.v * math.cos(self.h) * dt + (ox - self.x) * dt / TAU_POS
+        dy = self.v * math.sin(self.h) * dt + (oy - self.y) * dt / TAU_POS
+        self.x, self.y = self.x + dx, self.y + dy
+        self.h += math.remainder(odom[2] - self.h, 2 * math.pi) * dt / TAU_YAW
+        return (dx * math.cos(self.h) + dy * math.sin(self.h)) / dt
+
+
+def _rot_z(h):
+    c, s = math.cos(h), math.sin(h)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def odom_transform(x, y, h) -> np.ndarray:
+    """base_link in odom (4x4) from a 2D pose."""
+    T = np.eye(4)
+    T[:3, :3], T[:2, 3] = _rot_z(h), (x, y)
+    return T
+
+
+# ------------------------------------------------------------------ the follower
+
+
+@dataclass
+class Tick:
+    """One tick's commands and state."""
+
+    lin: np.ndarray  # the tool's linear velocity (m/s, arm_mount axes)
+    ang: np.ndarray  # its angular velocity (rad/s)
+    base: float  # the chair's forward speed to command (m/s)
+    s: float  # the tool's measured progress along the line in the room
+    s_cmd: float
+    b: float  # the chair's progress
+    a: float  # the tool's commanded reach (level distance from the arm's base axis)
+    chair: str  # "", "forward", "back"
+    ready: bool  # Grab may be offered
+    out: bool  # back at the line's start with the chair home (the retreat is done)
+    why: str = ""  # set: stop now
+
+
+@dataclass
+class Follower:
+    """The allocation and the tool's reference, one tick at a time (tick()); no I/O. `line` in
+    arm_mount at the odometry pose `odom0` (x, y, yaw); `T_base_S`: arm_mount in base_link
+    (static); `s_max` and `b_max` from corridor(). base_close.Close's shape, with the stick in place
+    of its schedule."""
+
+    line: Line
+    T_base_S: np.ndarray
+    odom0: tuple
+    p: ApproachParams
+    s_max: float
+    b_max: float
+    s_start: float = 0.0  # where the tool is along the line when following starts
+    v: float = 0.0
+    vb_cmd: float = 0.0
+    trace: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.est = BaseEstimate(*self.odom0)
+        T_o_S0 = odom_transform(*self.odom0) @ np.asarray(self.T_base_S, dtype=float)
+        R = T_o_S0[:3, :3]
+        self.P0_o = R @ self.line.p0 + T_o_S0[:3, 3]
+        self.u_o = R @ self.line.u
+        self.R_tool_o = R @ Rotation.from_quat(self.line.quat).as_matrix()
+        self.fwd0 = np.array([math.cos(self.odom0[2]), math.sin(self.odom0[2])])
+        self.along = float(self.u_o[:2] @ self.fwd0)  # tool progress per metre of chair (~1)
+        self.s_cmd = float(self.s_start)
+        self.f0 = None
+        self.wz = 0.0  # the chair's turn rate (rad/s), from the estimate
+        self._started = None  # (when, odom) the chair's command went non-zero, until it moves
+        self.moving = False
+
+    def mount(self):
+        """(R, p): arm_mount in odom now, from the estimate."""
+        T = odom_transform(self.est.x, self.est.y, self.est.h) @ np.asarray(self.T_base_S, float)
+        return T[:3, :3], T[:3, 3]
+
+    def chair_progress(self) -> float:
+        return float(np.array([self.est.x - self.odom0[0], self.est.y - self.odom0[1]]) @ self.fwd0)
+
+    def tick(self, dt, v_user, odom, odom_age, p_tool, R_tool, force) -> Tick:
+        """One tick of dt s: `v_user` the stick's line speed (stick_speed), odom (x, y, yaw) and its
+        age (s), the tool's measured position and rotation (3x3) in arm_mount, its force (3,)."""
+        p = self.p
+        # the chair: its command counts once odometry shows it moving (its start-up lag)
+        if self.vb_cmd != 0.0 and self._started is None:
+            self._started = odom
+        if self._started is not None and not self.moving:
+            moved = math.hypot(odom[0] - self._started[0], odom[1] - self._started[1])
+            self.moving = moved > MOVED_M
+        if self.vb_cmd == 0.0 and abs(self.est.v) < STILL_MPS:
+            self._started, self.moving = None, False
+        h_before = self.est.h
+        vb = self.est.step(self.vb_cmd if self.moving else 0.0, odom, odom_age, dt)
+        self.wz += (math.remainder(self.est.h - h_before, 2 * math.pi) / dt - self.wz) * 0.1
+        Rm, pm = self.mount()
+        b = self.chair_progress()
+        p_tool = np.asarray(p_tool, dtype=float)
+        s_meas = float((Rm @ p_tool + pm - self.P0_o) @ self.u_o)
+        line_S = lambda s: Rm.T @ (self.P0_o + self.u_o * s - pm)  # noqa: E731
+        a_cmd = reach(line_S(self.s_cmd))
+
+        # the allocation
+        v_t, vb_t, chair = 0.0, 0.0, ""
+        room_fwd = p.base_enabled and b < self.b_max - 1e-3
+        if v_user > 0.0:
+            v_t = v_user
+            if room_fwd and a_cmd >= p.reach_handoff - p.blend:
+                f = 1.0 if p.blend <= 0 else min(1.0, (a_cmd - (p.reach_handoff - p.blend)) / p.blend)
+                vb_t = min(f * v_user / max(self.along, 1e-3), p.base_speed)
+                chair = "forward"
+                if a_cmd >= p.reach_handoff:  # the arm holds: the tool goes as fast as the chair
+                    v_t = min(v_user, max(vb * self.along, 0.0))
+            elif a_cmd >= p.reach_max:
+                v_t = 0.0
+        elif v_user < 0.0:
+            v_t = v_user
+            if p.base_enabled and b > p.base_home_tol and self.s_cmd <= self.line.s_clear + 1e-3:
+                vb_t = max(v_user / max(self.along, 1e-3), -p.base_speed)
+                v_t = max(v_user, min(vb * self.along, 0.0))  # the arm holds
+                chair = "back"
+        # the chair brakes in time: never past its room, never back past where it started (its
+        # lag, TAU_PLANT, and its ramp down at base_accel)
+        ahead = (self.b_max - b) if vb_t > 0.0 else (b if vb_t < 0.0 else 0.0)
+        ahead -= abs(vb) * (TAU_PLANT + 0.05)
+        vb_t = math.copysign(min(abs(vb_t), math.sqrt(2.0 * p.base_accel * max(ahead, 0.0))), vb_t)
+        if abs(vb_t) < 0.01:  # too slow to start the chair: stop
+            vb_t = 0.0
+        self.v = _toward(self.v, v_t, p.accel * dt)
+        self.vb_cmd = _toward(self.vb_cmd, vb_t, p.base_accel * dt)
+        if (self.vb_cmd > 0.0 and b >= self.b_max) or (self.vb_cmd < 0.0 and b <= 0.0):
+            self.vb_cmd = 0.0
+        # the reference, within LEAD_M of the measured tool and within reach_max
+        s_new = min(max(self.s_cmd + self.v * dt, 0.0), self.s_max)
+        s_new = min(max(s_new, s_meas - LEAD_M), s_meas + LEAD_M)
+        if reach(line_S(s_new)) > p.reach_max and s_new > self.s_cmd:
+            s_new, self.v = self.s_cmd, 0.0
+        if s_new in (0.0, self.s_max):
+            self.v = 0.0
+        self.s_cmd = s_new
+
+        # stops
+        f = np.asarray(force, dtype=float)[:3]
+        self.f0 = f.copy() if self.f0 is None else self.f0
+        why = ""
+        target = line_S(self.s_cmd)
+        err = target - p_tool
+        if np.linalg.norm(err) > p.track_stop:
+            why = f"the gripper is {np.linalg.norm(err) * 100:.1f} cm off the line"
+        elif np.linalg.norm(f - self.f0) > p.force_stop:
+            why = f"a force of {np.linalg.norm(f - self.f0):.0f} N on the gripper"
+        if why:
+            self.v = self.vb_cmd = 0.0
+
+        # the tool's twist in arm_mount: the line's speed, minus the room's motion past the arm,
+        # plus the P term; the orientation held in the room
+        fwd_S = Rm.T @ np.array([math.cos(self.est.h), math.sin(self.est.h), 0.0])
+        u_S = Rm.T @ self.u_o
+        # the room's motion at the target, seen from the arm: the chair's speed and its turn about
+        # base_link's origin (r: from there to the target, arm_mount axes)
+        T_bS = np.asarray(self.T_base_S, dtype=float)
+        r = T_bS[:3, :3].T @ T_bS[:3, 3] + target
+        room = -(vb * fwd_S + np.cross(Rm.T @ np.array([0.0, 0.0, self.wz]), r))
+        lin = self.v * u_S + room + KP * err
+        nlin = np.linalg.norm(lin)
+        if nlin > V_CAP:
+            lin = lin * (V_CAP / nlin)
+        R_ref = Rm.T @ self.R_tool_o
+        ang = np.clip(KR * Rotation.from_matrix(R_ref @ np.asarray(R_tool).T).as_rotvec(),
+                      -W_CAP, W_CAP)
+        ready = (s_meas >= self.line.s_end - p.grab_ready and abs(vb) < STILL_MPS
+                 and not why)
+        out = s_meas <= 0.01 and abs(b) <= p.base_home_tol + 0.01 and abs(vb) < STILL_MPS
+        t = Tick(lin, ang, self.vb_cmd, s_meas, self.s_cmd, b, a_cmd, chair, ready, out, why)
+        self.trace.append((s_meas, self.s_cmd, b, vb, self.vb_cmd, v_user, float(np.linalg.norm(err))))
+        return t
+
+
+def _toward(x, target, step):
+    return min(x + step, target) if target > x else max(x - step, target)
+
+
+def flange_twist(lin_tool, ang, R_flange, tool_z) -> np.ndarray:
+    """The flange's twist (6: linear, angular, arm_mount axes) that gives the tool point (tool_z
+    along the flange's z) `lin_tool`: v_flange = v_tool - w x r (grab_container's stream.py)."""
+    r = np.asarray(R_flange, dtype=float) @ np.array([0.0, 0.0, float(tool_z)])
+    return np.concatenate([np.asarray(lin_tool) - np.cross(ang, r), ang])
+
+
+def shifted_front(front, delta_S) -> dict:
+    """The held front moved by delta_S (arm_mount): where the fridge is seen from the arm once the
+    chair has moved by -delta_S. The planned moves after a chair move push the boxes on it."""
+    out = dict(front)
+    out["origin"] = np.asarray(front["origin"], dtype=float) + np.asarray(delta_S, dtype=float)
+    return out
