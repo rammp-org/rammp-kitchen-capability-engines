@@ -58,6 +58,7 @@ LIMIT_MARGIN = re.compile(
 )
 UNWIND_SPEED = 0.1  # rad/s, average joint speed of an unwind (min-jerk: peak ~1.9x)
 UNWIND_POINTS = 25
+CAPTURE_FRAMES = 30  # depth frames kept from the start of a SAM 3 call (~1 s at 30 Hz)
 
 
 def refused(why: str) -> EngineError:
@@ -126,7 +127,7 @@ class Scanner:
     """SAM 3's items on the wrist camera. Make it inside execute(): its subscriptions are the
     action's."""
 
-    def __init__(self, engine, cfg, sam3_client, tf, front, log):
+    def __init__(self, engine, cfg, sam3_client, tf, front, log, cancelled=lambda: False):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
 
@@ -141,7 +142,11 @@ class Scanner:
         self.merge_m = float(cfg["item_merge_m"])
         self.topics = (cfg["wrist_depth_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
-        self._depths = deque(maxlen=45)  # ~1.5 s at 30 Hz: SAM 3 answers within that
+        self._depths = deque(maxlen=45)  # ~1.5 s at 30 Hz
+        # SAM 3 segments the NEXT colour frame after the call, but may answer seconds later
+        # (its first call after start-up): the depth frames that follow a call are kept here
+        self._capture = deque(maxlen=CAPTURE_FRAMES)
+        self._cancelled = cancelled
         self._info = None
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
         sub(Image, self.topics[0], self._on_depth, qos)
@@ -150,6 +155,7 @@ class Scanner:
     def _on_depth(self, msg) -> None:  # on the executor: must never block
         with self._lock:
             self._depths.append(msg)
+            self._capture.append(msg)
 
     def _on_info(self, msg) -> None:
         with self._lock:
@@ -172,10 +178,16 @@ class Scanner:
             image_topic=self.color_topic,
             score_threshold=self.threshold,
         )
+        with self._lock:
+            self._capture.clear()
         done, fut = threading.Event(), self._sam3.call_async(req)
         fut.add_done_callback(lambda _: done.set())
-        if not done.wait(SAM3_TIMEOUT_S):
-            return None, f"SAM 3 did not answer in {SAM3_TIMEOUT_S:g} s"
+        deadline = time.monotonic() + SAM3_TIMEOUT_S
+        while not done.wait(0.1):  # a Stop must not wait for SAM 3
+            if self._cancelled():
+                return None, "cancelled while SAM 3 detected"
+            if time.monotonic() > deadline:
+                return None, f"SAM 3 did not answer in {SAM3_TIMEOUT_S:g} s"
         resp = fut.result()
         if not resp.success:
             return None, f"SAM 3: {resp.message}"
@@ -218,7 +230,9 @@ class Scanner:
         with self._lock:
             info = self._info
             depth_msg = min(
-                self._depths, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t), default=None
+                [*self._depths, *self._capture],
+                key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t),
+                default=None,
             )
         if info is None or depth_msg is None:
             return None, None, f"no wrist depth / camera_info on {', '.join(self.topics)}"
@@ -407,7 +421,7 @@ class ArmViews:
     def scan(self) -> list:
         self.setup()
         self._push_world("scan")
-        found, cut, ctx = [], [], self._ctx
+        found, cut, ctx, looked, why_not = [], [], self._ctx, 0, ""
         for k, down in enumerate(self.scan_heights):
             ctx.checkpoint()
             cands = poses.scan_candidates(
@@ -420,6 +434,7 @@ class ArmViews:
             )
             plan, why = self._first_plan(cands)
             if plan is None:
+                why_not = why_not or f"no plan to scan view {k + 1}: {why}"
                 self._log.warning(
                     f"scan view {k + 1} skipped: no plan to any of {len(cands)} "
                     f"candidates; first: {why}"
@@ -434,8 +449,10 @@ class ArmViews:
             )
             got, parts, why = self._scanner.detect_parts()
             if got is None:
+                why_not = why_not or f"scan view {k + 1}: {why}"
                 self._log.warning(f"scan view {k + 1}: {why}")
                 continue
+            looked += 1
             self._log.info(
                 f"scan view {k + 1}: {len(got)} item(s): "
                 + ", ".join(_place(i) for i in got)
@@ -447,6 +464,8 @@ class ArmViews:
             )
             found = itm.merge(found + got, self._scanner.merge_m)
             cut += parts
+        if not looked:  # not an empty fridge: the scan saw nothing at all
+            raise refused(f"the scan failed: {why_not}")
         # an item cut by the image's edge in one view and seen whole in another is that one
         kept = []
         for part in cut:

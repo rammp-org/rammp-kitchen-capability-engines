@@ -455,7 +455,7 @@ class Capability(CapabilityEngine):
         try:
             feed.start()
             io = RosIo(self, ctx, ui, cfg, self.fpm_base, feed, lambda: cancel_own_run(self))
-            scanner = Scanner(self, cfg, self.fpm_sam3, tf, front, log)
+            scanner = Scanner(self, cfg, self.fpm_sam3, tf, front, log, ctx.cancelled)
             views = ArmViews(self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok)
             out = ShelfView(views, io, settings(cfg)).run()
         except SessionError as e:

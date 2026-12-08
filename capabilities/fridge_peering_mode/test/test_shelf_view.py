@@ -360,3 +360,22 @@ def test_no_row_in_progress_until_the_first_row_is_shown():
     first_grab = next(k for k, e in enumerate(log) if e[0] == "screen" and sv.GRAB in e[2])
     assert first_row > shown and first_grab > shown
     assert log[first_row][1] == sv.CHOOSING and "row 2 of 2" in log[first_row][2]
+
+
+def test_a_silent_joystick_does_not_trap_the_exit():
+    io = FakeIo(stick=lambda t: None, buttons=[(1.0, sv.EXIT)])
+    out, views, io = run(io=io)
+    assert out["ended"] == "exit" and io.handed_back == [] and "IDLE" in out["driving"]
+    assert ("home",) in views.calls
+
+
+def test_a_cancel_during_the_hand_back_is_a_stop():
+    io = FakeIo(buttons=[(1.0, sv.EXIT)])
+
+    def hand_back():
+        io.cancel_at = io.t
+        return "cancelled while waiting for IDLE"
+
+    io.hand_back = hand_back
+    with pytest.raises(Cancelled):
+        run(io=io)

@@ -90,6 +90,9 @@ class Settings:
     redetect: bool = True  # re-detect each row reached and drop the items gone
     match_m: float = 0.06  # a re-detected item within this of a known one is that one
     arm_point: tuple = (0.0, 0.0, 0.0)  # the arm's base in S: the first row is the closest to it
+    # exit: no joystick sample this long while waiting for it to be centred -> driving is not
+    # handed back (the base is left IDLE; the user re-enables it from the HMI)
+    no_stick_s: float = 5.0
 
 
 class ShelfView:
@@ -227,13 +230,27 @@ class ShelfView:
         # R5: the MIB drives at once on ENABLE, whatever the stick says
         centred = Centred(self.s.gestures)
         self._progress(LET_GO, 0.0, "waiting for the stick to be centred", force=True)
-        while not centred.update(io.stick(), io.now()):
+        last_sample = io.now()
+        while True:
+            sample, now = io.stick(), io.now()
+            if centred.update(sample, now):
+                break
+            if sample is not None:
+                last_sample = now
+            elif now - last_sample > self.s.no_stick_s:
+                io.warn(
+                    f"shelf view: no joystick for {self.s.no_stick_s:g} s: driving NOT "
+                    f"handed back (re-enable it from the HMI)"
+                )
+                return self._result("exit", why, driving="no joystick: left IDLE")
             io.checkpoint()
             self._check_base()
             self._progress(LET_GO, 0.0, "waiting for the stick to be centred")
             self._show(LET_GO, message=LET_GO_TEXT, panel=LET_GO_TEXT + ".")
             io.sleep(self.s.loop_s)
         driving = io.hand_back()
+        if driving:
+            io.checkpoint()  # a cancel during the hand-back is a Stop, not an exit
         io.info(
             "shelf view: driving handed back"
             if not driving
