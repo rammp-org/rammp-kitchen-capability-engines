@@ -1,0 +1,346 @@
+"""shelf_view.py's state machine, driven by fake views and a fake io on a virtual clock: scan ->
+navigate -> grab | exit | stop."""
+
+import numpy as np
+import pytest
+from fridge_peering_mode import shelf_view as sv
+from fridge_peering_mode.items import Item, from_front
+
+N, A, UP = np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])
+FRONT = dict(
+    origin=np.array([0.8, 0.0, 0.3]),
+    R=np.column_stack([-A, -UP, N]),
+    normal=N,
+    width=0.45,
+    height=0.83,
+    depth=0.37,
+)
+
+
+def item(iid, lateral, bottom, size=(0.06, 0.06, 0.1), depth=0.15):
+    h = bottom + size[2] / 2
+    c = from_front(FRONT, (depth + size[0] / 2, lateral, h))
+    return Item(
+        iid, iid.rsplit("_", 1)[0], 0.8, tuple(c), size, depth, lateral, h, bottom, (0, 0, 1, 1), 0
+    )
+
+
+# R3: 2 food containers and a can on the top shelf, a cup on the bottom one (closer to the arm)
+FOOD1, CAN, FOOD2 = (
+    item("food_1", 0.12, 0.10),
+    item("can_1", 0.0, 0.11),
+    item("food_2", -0.12, 0.09),
+)
+CUP = item("cup_1", 0.05, -0.25)
+ITEMS = [FOOD1, CAN, FOOD2, CUP]
+
+
+class Cancelled(Exception):
+    pass
+
+
+class FakeViews:
+    def __init__(self, items=ITEMS, unreachable=None, redetects=None):
+        self.items, self.unreachable = list(items), dict(unreachable or {})
+        self.redetects = list(redetects or [])  # [(seen items)] answered in turn, per row shown
+        self.calls, self.pending = [], None
+
+    def scan(self):
+        self.calls.append(("scan",))
+        return self.items
+
+    def prepare(self, rows, order):
+        self.calls.append(("prepare", tuple(order)))
+        return {r.row_id: self.unreachable.get(r.row_id, "") for r in rows}
+
+    def show_row(self, row_id):
+        self.calls.append(("show_row", row_id))
+        return 0.1
+
+    def crop(self):
+        return None
+
+    def start_redetect(self, row):
+        if self.redetects:
+            self.pending = (row.row_id, self.redetects.pop(0))
+
+    def take_redetect(self):
+        got, self.pending = self.pending, None
+        return got
+
+    def grab(self, it):
+        self.calls.append(("grab", it.item_id))
+        return {"camera": [0, 0, 0]}
+
+    def home(self):
+        self.calls.append(("home",))
+
+    def rows_shown(self):
+        return [c[1] for c in self.calls if c[0] == "show_row"]
+
+
+class FakeIo:
+    """A virtual clock (sleep advances it); the stick and buttons scripted on it."""
+
+    def __init__(self, stick=None, buttons=(), cancel_at=None, base_lost_at=None, limit=60.0):
+        self.t = 0.0
+        self.stick_fn = stick or (lambda t: (0.0, 0.0))
+        self.buttons = sorted(buttons)
+        self.cancel_at, self.base_lost_at, self.limit = cancel_at, base_lost_at, limit
+        self.screens, self.progresses, self.logs, self.handed_back = [], [], [], []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+        if self.t > self.limit:
+            raise AssertionError(f"the run did not end by t={self.limit}")
+
+    def checkpoint(self):
+        if self.cancel_at is not None and self.t >= self.cancel_at:
+            raise Cancelled()
+
+    def progress(self, phase, pct, message):
+        self.progresses.append((self.t, phase))
+
+    def stick(self):
+        return self.stick_fn(self.t)
+
+    def button(self):
+        if self.buttons and self.buttons[0][0] <= self.t:
+            return self.buttons.pop(0)[1]
+        return None
+
+    def base_lost(self):
+        return (
+            "the base left SHARED"
+            if (self.base_lost_at is not None and self.t >= self.base_lost_at)
+            else ""
+        )
+
+    def show(self, screen):
+        self.screens.append((self.t, screen))
+
+    def info(self, msg):
+        self.logs.append(msg)
+
+    warn = info
+
+    def hand_back(self):
+        self.handed_back.append(self.t)
+        return ""
+
+
+def script(*steps):
+    """A stick from [(until t, (x, y))], centred after the last."""
+
+    def fn(t):
+        for until, xy in steps:
+            if t < until:
+                return xy
+        return (0.0, 0.0)
+
+    return fn
+
+
+def flicks(*dirs, start=1.0, every=0.5):
+    """One short push per direction, every `every` s from `start`."""
+    xy = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "up": (0.0, 1.0), "down": (0.0, -1.0)}
+    steps, t = [], start
+    for d in dirs:
+        steps += [(t, (0.0, 0.0)), (t + 0.2, xy[d])]
+        t += every
+    return script(*steps)
+
+
+def run(views=None, io=None, **settings):
+    views, io = views or FakeViews(), io or FakeIo()
+    out = sv.ShelfView(views, io, sv.Settings(**settings)).run()
+    return out, views, io
+
+
+def selected_over_time(io):
+    return [s.selected for _, s in io.screens if s.phase == sv.CHOOSING]
+
+
+def test_full_session_scan_navigate_every_item_grab():
+    # starts on the bottom row (closest to the arm): the cup. Up -> top row (nearest across: the
+    # can), left -> food_1, right, right -> food_2, then Grab
+    io = FakeIo(stick=flicks("up", "left", "right", "right"), buttons=[(4.0, sv.GRAB)])
+    out, views, io = run(io=io)
+    assert out["ended"] == "grab" and out["selected_item"]["item_id"] == "food_2"
+    assert views.rows_shown() == [1, 0]
+    seen = []
+    for s in selected_over_time(io):
+        if not seen or seen[-1] != s:
+            seen.append(s)
+    assert seen == ["cup_1", "can_1", "food_1", "can_1", "food_2"]
+    assert ("grab", "food_2") in views.calls and ("home",) not in views.calls
+    assert io.handed_back == []  # grab ends with the joystick not driving
+    assert out["rows"] == 2 and out["items"] == 4 and len(out["row_moves"]) == 1
+    assert out["scan_s"] is not None and out["first_row_s"] is not None
+
+
+def test_the_choosing_screen():
+    io = FakeIo(buttons=[(0.5, sv.GRAB)])
+    run(io=io)
+    s = next(s for _, s in io.screens if s.phase == sv.CHOOSING)
+    assert s.title == "Row 2 of 2" and s.selected == "cup_1" and s.buttons == (sv.GRAB, sv.EXIT)
+    assert "^ v row" in s.hints and "< > item" not in s.hints  # one item in that row
+    assert [i.item_id for i in s.items] == ["cup_1"]
+    assert io.screens[0][1].phase == sv.SCANNING
+
+
+def test_left_right_does_not_move_the_arm_and_no_auto_repeat():
+    # up to the top row, then hold right for 3 s: one step only, no exit (can_1 -> food_2 is a
+    # step; the hold that follows is past the end... so hold only 1 s)
+    io = FakeIo(
+        stick=script((1.0, (0, 0)), (1.2, (0, 1.0)), (2.0, (0, 0)), (3.0, (1.0, 0))),
+        buttons=[(5.0, sv.GRAB)],
+    )
+    out, views, io = run(io=io)
+    assert views.rows_shown() == [1, 0]  # the right step moved no view
+    assert out["selected_item"]["item_id"] == "food_2"
+
+
+@pytest.mark.parametrize(
+    "push, before",
+    [
+        ((-1.0, 0.0), []),  # left of the only item in the bottom row
+        ((1.0, 0.0), []),
+        ((0.0, -1.0), []),  # down past the bottom row
+        ((0.0, 1.0), [(1.0, (0, 0)), (1.2, (0, 1.0)), (2.0, (0, 0))]),  # top row, then up again
+    ],
+)
+def test_exit_by_holding_past_each_edge(push, before):
+    t0 = before[-1][0] if before else 1.0
+    io = FakeIo(stick=script(*before, (t0, (0, 0)), (t0 + 3.0, push)))
+    out, views, io = run(io=io)
+    assert out["ended"] == "exit" and out["why"].startswith("edge_")
+    assert ("home",) in views.calls and len(io.handed_back) == 1
+    # the countdown was on screen, and the exit came 1.5 s after the push
+    counts = [s.countdown for _, s in io.screens if s.countdown]
+    assert counts and counts[-1][1] > 0.9
+    home_t = next(t for t, s in io.screens if s.phase == sv.EXITING)
+    assert home_t == pytest.approx(t0 + 1.5, abs=0.05)
+    # driving only once the stick has been centred 0.5 s after the hold ended
+    assert io.handed_back[0] >= t0 + 3.0 + 0.5 - 1e-6
+
+
+def test_letting_go_cancels_the_countdown():
+    io = FakeIo(stick=script((1.0, (0, 0)), (2.0, (-1.0, 0))), buttons=[(4.0, sv.GRAB)])
+    out, _, io = run(io=io)
+    assert out["ended"] == "grab"
+
+
+def test_exit_button():
+    out, views, io = run(io=FakeIo(buttons=[(1.0, sv.EXIT)]))
+    assert out["ended"] == "exit" and out["why"] == "exit_button" and io.handed_back
+    assert out["driving"] == "enabled"
+
+
+def test_let_go_message_until_centred():
+    # the stick held right through the exit: "Let go of the joystick to drive" until released
+    io = FakeIo(stick=script((5.0, (1.0, 0))), buttons=[(1.0, sv.EXIT)])
+    out, _, io = run(io=io)
+    let_go = [t for t, s in io.screens if s.phase == sv.LET_GO]
+    assert let_go and all(
+        s.message == sv.LET_GO_TEXT for _, s in io.screens if s.phase == sv.LET_GO
+    )
+    assert io.handed_back[0] == pytest.approx(5.5, abs=0.1)  # one 1/30 s tick
+
+
+def test_a_dropped_joystick_does_not_count_as_centred():
+    io = FakeIo(stick=lambda t: None if t < 4.0 else (0.0, 0.0), buttons=[(1.0, sv.EXIT)])
+    run(io=io)
+    assert io.handed_back[0] >= 4.5 - 1e-6
+
+
+def test_nothing_found_exits():
+    out, views, io = run(views=FakeViews(items=[]))
+    assert out["ended"] == "exit" and out["why"] == "nothing_found"
+    assert any(s.message == sv.NOTHING for _, s in io.screens if s.phase == sv.EXITING)
+    assert views.calls == [("scan",), ("home",)] and io.handed_back
+
+
+def test_an_unreachable_row_is_dropped_with_a_note():
+    views = FakeViews(unreachable={1: "IK_FAIL"})
+    io = FakeIo(stick=flicks("down"), buttons=[(3.0, sv.GRAB)])
+    out, views, io = run(views=views, io=io)
+    assert views.rows_shown() == [0] and out["dropped"] == ["bottom"]
+    assert out["selected_item"]["item_id"] == "can_1"
+    assert any(s.message == "Can't reach the bottom row" for _, s in io.screens)
+    # the prepare order put the closest row first
+    assert ("prepare", (1, 0)) in views.calls
+
+
+def test_no_row_reachable_exits():
+    out, views, _ = run(views=FakeViews(unreachable={0: "x", 1: "y"}))
+    assert out["why"] == "unreachable" and ("home",) in views.calls
+
+
+def test_stop_holds_the_arm_and_does_not_hand_back():
+    io = FakeIo(cancel_at=2.0)
+    with pytest.raises(Cancelled):
+        run(io=io)
+    assert io.handed_back == []
+
+
+def test_losing_the_base_stops():
+    io = FakeIo(base_lost_at=2.0)
+    views = FakeViews()
+    with pytest.raises(sv.SessionError) as e:
+        run(views=views, io=io)
+    assert e.value.code == "base_not_shared" and ("home",) not in views.calls
+    assert io.handed_back == []
+
+
+def test_losing_the_base_while_waiting_to_hand_back():
+    io = FakeIo(stick=script((10.0, (1.0, 0))), buttons=[(1.0, sv.EXIT)], base_lost_at=3.0)
+    with pytest.raises(sv.SessionError):
+        run(io=io)
+    assert io.handed_back == []
+
+
+def test_a_redetect_drops_a_missing_item_and_selects_its_neighbour():
+    # the top row re-detected without the can: the selection (the can) moves to food_2
+    views = FakeViews(redetects=[[CUP], [FOOD1, FOOD2]])
+    io = FakeIo(stick=flicks("up"), buttons=[(3.0, sv.GRAB)])
+    out, views, io = run(views=views, io=io)
+    assert out["selected_item"]["item_id"] == "food_2" and out["items"] == 3
+
+
+def test_a_row_that_empties_disappears():
+    # the bottom row re-detected empty: it goes, and the view moves to the top row
+    views = FakeViews(redetects=[[]])
+    io = FakeIo(buttons=[(3.0, sv.GRAB)])
+    out, views, io = run(views=views, io=io)
+    assert views.rows_shown() == [1, 0] and out["rows"] == 1
+    assert out["selected_item"]["item_id"] == "can_1"
+
+
+def test_everything_gone_exits():
+    views = FakeViews(items=[CUP], redetects=[[]])
+    out, views, io = run(views=views)
+    assert out["why"] == "nothing_left" and ("home",) in views.calls
+
+
+def test_progress_at_least_every_5_s():
+    io = FakeIo(stick=script((20.0, (0, 0)), (30.0, (1.0, 0))), buttons=[(20.0, sv.EXIT)])
+    run(io=io)
+    times = [t for t, _ in io.progresses]
+    assert max(np.diff(times)) <= 5.0 + 1.0 / 30 + 1e-6  # within a tick
+    assert times[-1] >= 30.0  # through the wait for the stick too
+
+
+def test_a_stick_held_at_the_start_does_not_fire():
+    io = FakeIo(stick=script((3.0, (0.0, 1.0))), buttons=[(4.0, sv.GRAB)])
+    out, views, _ = run(io=io)
+    assert views.rows_shown() == [1] and out["selected_item"]["item_id"] == "cup_1"
+
+
+def test_redetect_off():
+    views = FakeViews(redetects=[[]])
+    out, views, _ = run(views=views, io=FakeIo(buttons=[(1.0, sv.GRAB)]), redetect=False)
+    assert out["selected_item"]["item_id"] == "cup_1"
