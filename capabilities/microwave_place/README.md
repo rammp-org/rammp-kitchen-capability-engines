@@ -168,10 +168,7 @@ from the hand's own heading.
    tool frame's target is `grasp_depth` along the heading and `grasp_up` above the averaged container point; the
    pre-grasp pose is `reach_in` back from it along the heading (30 cm by default).
    The tool frame is about 6 cm behind the fingertips; offsets are tuned for this container.
-1. **Plan** (`plan_take_out`). Load `take_approach_world` (default
-   `/config/robot/curobo/world.yaml`, a path inside the planner container). Require `set_world` to
-   acknowledge the persistent platform, seat and person layers and the floor scene layer. cuRobo
-   plans from the measured start joints to the pre-grasp pose, including the hand's turn, with
+1. **Plan** (`plan_take_out`). cuRobo plans against the robot scene. It plans from the measured start joints to the pre-grasp pose, including the hand's turn, with
    orientation free in transit. The approach can curve; only its endpoint must match the pre-grasp.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
@@ -196,11 +193,7 @@ from the hand's own heading.
 Compliance is used only where the open fingers go over the brim; everything carrying the container is
 stiff (the place's soft gains let the arm sag ~5 cm under it). The library runs one trajectory goal at a
 time, so the switch into impedance is a short stop. The cuRobo approach and exit are
-collision-checked; local insertion and lift are not collision-checked. The approach
-world contains the chair, person and floor, not a microwave model or the container. Run the planner
-with the current flatbot `planner.yaml` from rammp-deployments, its layers mounted at
-`/config/robot/curobo`, and `world:=""`; an empty-world or older planner without the required layer
-acknowledgement is refused. The capability does not install or update that deployment configuration.
+collision-checked against the planner's robot scene. Local insertion and lift follow their IK paths.
 
 The wrist camera's stereo returns nothing nearer than about 0.22 m. Start with a clear
 view of the container and enough locally consistent depth samples inside its mask.
@@ -215,7 +208,7 @@ The UI is offered two one-press actions, each running a whole action with fixed 
 - `place_in_microwave`, **Place Tupperware in Microwave** (on a microwave tap): `place`, executing.
 
 A fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
-approach world, grasp height and line-in length) remains a direct goal, refused when executing unless
+grasp height and line-in length) remains a direct goal, refused when executing unless
 `fridge_accept_unmodeled_door:=true`: nothing it plans knows the fridge, its shelves or its open door.
 
 Each shows one progress panel with Stop (`capability_ui.RunUI`); Stop cancels the run and the motion in flight, and
@@ -249,10 +242,9 @@ shows completion without planning or moving the arm; it does not simulate HOME
 planning failure. Real retrieval requires the arm driver, cuRobo, wrist camera,
 TF and SAM3 stack in addition to these four demo terminals.
 
-The launch file and deployment fragments set `arm.service_call_s` to 30 seconds:
-Snorlax's cuRobo world reload completed after the previous 10-second timeout.
-Override this launch setting with `service_call_s:=30.0`. Cancellation remains
-available during the wait; the collision-world and HOME checks still apply.
+The launch file and deployment fragments set `arm.service_call_s` to 30 seconds.
+The launch argument `service_call_s` overrides this setting. Cancellation remains
+available during the wait.
 
 | Action     | Params            | What it does                                                                                                      |
 | ---------- | ----------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -265,8 +257,7 @@ A refusal fails the goal with error code `refused` (recoverable).
 
 The arm moves only if the node runs with `allow_execute:=true` **and** the goal sets `execute`.
 Otherwise every goal is a dry run: it detects, plans and checks, and returns the plan. It needs
-SAM3 (rammp-perception) and the cuRobo planner up; the planner must read `worlds_dir` at the same path
-(mounted in both containers).
+SAM3 (rammp-perception) and cuRobo with the robot collision scene loaded.
 
 ```bash
 # natively (colcon), or in the image with `make run CAP=microwave_place STANDALONE=1`
@@ -303,7 +294,6 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `heading_offsets_deg`                                      | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                              |
 | `clear_min`                                                | 0.01                                        | m, every arm and gripper link from the microwave box (side shift, transit)                                                                                                                  |
 | `tilt_max_deg`                                             | 2.0                                         | the hand's tilt vs the start (side shift, transit, line in, line down)                                                                                                                      |
-| `worlds_dir`                                               | /home/snorlax/.ros/rammp_box_opening/worlds | cuRobo's world files; same path in the planner's container                                                                                                                                  |
 | `insert_speed`                                             | 0.16                                        | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out                                                                                           |
 | `lower_speed`                                              | 0.12                                        | m/s, the lowering where the glass should be (contact tuned at it)                                                                                                                           |
 | `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                                                                                                        |
@@ -312,7 +302,6 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `door_data_dir`                                            | `/microwave_data`                           | Shared with the microwave capability; contains its `door.json` record                                                                                                                       |
 | `use_door_model`                                           | true                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                   |
 | `state_dir`                                                | /config/microwave_place                     | plans and the descent recordings                                                                                                                                                            |
-| `take_approach_world`                                      | `/config/robot/curobo/world.yaml`           | take_out: scene loaded by the planner; requires platform, seat, person and floor layers                                                                                                     |
 | `take_approach_speed_scale`                                | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                          |
 | `wrist_topics`                                             | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                                                                                                    |
 | `container_prompt`, `rim_prompt`                           | the container with its blue sleeve; its rim | take_out: SAM3's prompts                                                                                                                                                                    |

@@ -19,14 +19,12 @@ params:
   microwave_wall_m: 0.02
   microwave_panel_width_m: 0.127  # 5 inches, to the right of the cavity
   microwave_border_m: 0.0254  # 1 inch, above and below the cavity
-  microwave_base_layers: [/config/robot/curobo/layer_mebot_floor.yaml]
   ui_bridge_node_name: ui_bridge_node
   "arm.service_call_s": 30.0
   record_bag: true
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   mock: true
-  take_approach_world: /config/robot/curobo/world.yaml
   take_approach_speed_scale: 0.3
   take_exit_speed_scale: 0.3
   take_pullback_m: 0.05
@@ -36,7 +34,6 @@ params:
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door
   fridge_take_home_joints: [1.7983872612549572, -0.5358160803622591, -2.9606020101579813, -2.1476276445790226, 1.7739526517270365, 1.9205603088945604, 0.04363323129985824]
-  fridge_take_approach_world: /config/robot/curobo/world.yaml
   fridge_grasp_up: 0.035
   fridge_reach_in: 0.30
   fridge_accept_unmodeled_door: false

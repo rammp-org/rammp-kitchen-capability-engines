@@ -5,12 +5,11 @@ finite door width and height; live cavity/body detection checks its registration
 """
 
 import json
-import uuid
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 
 class InvalidGeometry(ValueError):
@@ -117,27 +116,36 @@ def read_door(path):
     return data
 
 
+CLEAR_S = 3.0
+
+
 @contextmanager
-def loaded_world(arm, path, restore, load, log):
-    """Restore even if loading/acknowledgement fails or the action is cancelled."""
+def loaded_obstacles(arm, boxes, log):
+    """Install microwave boxes for a block and attempt cleanup even if the update is unanswered."""
+    outgoing = [{**box, "name": f"microwave_grab_{box['name']}"} for box in boxes]
     try:
-        message = load(arm, str(path), log)
+        ok, message = arm.set_obstacles(outgoing)
+        if not ok:
+            raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
         yield message
     finally:
-        ok, message = arm.set_world(restore, even_if_cancelled=True)
+        try:
+            ok, message = arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
+        except Exception as error:
+            ok, message = False, str(error)
         if not ok:
-            raise InvalidGeometry(f"STOPPED: could not restore cuRobo world {restore}: {message}")
+            log(f"WARNING: could not clear cuRobo microwave obstacles: {message}")
 
 
-def write_scene(directory, frame, layers, boxes, metadata):
-    directory = Path(directory)
-    if not directory.is_absolute() or not layers or not all(Path(p).is_absolute() for p in layers):
-        raise InvalidGeometry("planner world directory and floor layers must be absolute paths")
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"microwave_grab_{uuid.uuid4().hex}.yaml"
-    path.write_text(yaml.safe_dump(dict(base_frame=frame, layers=list(layers), obstacles=boxes), sort_keys=False))
-    path.with_suffix(".json").write_text(json.dumps(metadata, indent=2))
-    return path
+def read_saved_scene(path):
+    """Read the scene saved at grasp time; a record without obstacles predates them: re-run detection."""
+    try:
+        metadata = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise InvalidGeometry(f"saved microwave collision model unavailable: {error}") from error
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("obstacles"), list) or not metadata["obstacles"]:
+        raise InvalidGeometry("saved microwave scene has no obstacles; re-run detection")
+    return metadata
 
 
 def fixed_outer_bounds(opening, panel_width, border, left_wall):
@@ -180,33 +188,3 @@ def check_local_path(checker, samples, dense, step_deg, clearance_m, checkpoint,
                 )
     if report is not None and worst is not None:
         report(worst)
-
-
-def planner_layers(config_path):
-    """Expected persistent layers/counts from the same active config cuRobo loads."""
-    path = Path(config_path)
-    config = yaml.safe_load(path.read_text())
-    layers = config.get("layers") if isinstance(config, dict) else None
-    if not isinstance(layers, list) or not layers:
-        raise InvalidGeometry("active planner config has no persistent collision layers")
-    expected = {}
-    for ref in layers:
-        if not isinstance(ref, str) or not ref:
-            raise InvalidGeometry("invalid planner collision layer path")
-        layer_path = Path(ref)
-        if not layer_path.is_absolute():
-            layer_path = path.parent / layer_path
-        layer = yaml.safe_load(layer_path.read_text())
-        name, obstacles = layer.get("layer"), layer.get("obstacles")
-        if (
-            not isinstance(name, str)
-            or not name
-            or name in expected
-            or not isinstance(obstacles, list)
-            or not obstacles
-        ):
-            raise InvalidGeometry("invalid or empty persistent collision layer")
-        if layer.get("meta", {}).get("frame") != "arm_mount":
-            raise InvalidGeometry("persistent collision layers must use arm_mount")
-        expected[name] = len(obstacles)
-    return expected

@@ -17,7 +17,6 @@ local insertion, lift and withdrawal retain IK and are gated against the microwa
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
 """
 
-import re
 import time
 
 import numpy as np
@@ -83,35 +82,6 @@ def grasp_pose(model, q0, point, reach_in, grasp_depth, grasp_up):
     R = Rotation.from_rotvec(-pitch * np.cross([0.0, 0.0, 1.0], h)).as_matrix() @ R
     target = np.asarray(point, dtype=float) + grasp_depth * h + np.array([0.0, 0.0, grasp_up])
     return dict(heading=h, quat=Rotation.from_matrix(R).as_quat(), target=target, pre=target - reach_in * h)
-
-
-def set_approach_world(arm, world, log, expected_layers=None):
-    """Load the floor scene and require the selected robot's persistent layers.
-
-    The path is resolved by the planner, not by this capability's container.
-    Older planners without layer acknowledgements fail closed.
-    """
-    ok, message = arm.set_world(world)
-    if not ok:
-        raise pm.Refused(f"take-out: set_world({world}) failed: {message}")
-    config_layers = re.search(r"config layers: ([^|)]*)", message)
-    scene_layers = re.search(r"scene layers: ([^|)]*)", message)
-    if expected_layers is None:  # Legacy direct callers retain the Flatbot contract.
-        expected_layers = {name: None for name in ("platform", "seat", "person")}
-    actual = (
-        dict((name, int(count)) for name, count in re.findall(r"([A-Za-z0-9_]+) (\d+)", config_layers[1]))
-        if config_layers
-        else {}
-    )
-    if set(actual) != set(expected_layers):
-        raise pm.Refused(f"take-out: planner config layers {actual} do not match selected robot {expected_layers}")
-    for name, count in expected_layers.items():
-        if actual.get(name, 0) <= 0 or (count is not None and actual[name] != count):
-            raise pm.Refused(f"take-out: planner did not confirm config layer {name}: {message}")
-    if scene_layers is None or re.search(r"\bfloor [1-9]\d*\b", scene_layers[1]) is None:
-        raise pm.Refused(f"take-out: planner did not confirm the floor scene layer: {message}")
-    log(f"take-out approach world: {message}")
-    return message
 
 
 INSERT_ORIENTATION_TOL_DEG = 2.0  # microwave_grab insertion transit only

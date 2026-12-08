@@ -119,18 +119,17 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"planner did not confirm (?:config layer (\S+)|the floor scene layer)",
+            r"cuRobo refused microwave(?: door)? obstacles|update_scene",
             lambda m: (
-                "The planner's model of the wheelchair, you and the floor isn't loaded, so the path couldn't be "
-                "checked.",
-                "Check that the planner is running with the robot's setup loaded.",
+                "The planner couldn't load the microwave's collision boxes.",
+                "An operator has to check the collision model and planner.",
             ),
         ),
         (
-            r"set_world\(.*?\) failed|worlds_dir|can't write cuRobo's world|can't save \S+ in",
+            r"can't save \S+ in",
             lambda m: (
-                "The planner couldn't be given the microwave's model (a file couldn't be written or read).",
-                "An operator has to check that the capability and the planner share the planner-world folder.",
+                "The microwave capability couldn't save its local state.",
+                "An operator has to check the capability's state directory.",
             ),
         ),
         (
