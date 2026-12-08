@@ -119,7 +119,8 @@ def refuse_unmeasured(model, execute, measuring=False):
 
 # The exit clear's wait for the planner's update_scene service, and again for its answer (s): both inside the
 # 3 s the node gives a run between its stop and its kill (node.SHUTDOWN_WAIT_S). A run's own clears, after its
-# plans, keep the client's 2 s and 10 s
+# plans, keep the client's 2 s and 10 s, and wait for neither once a Ctrl+C is asked for; the exit clear, which
+# runs after one, waits its own (PlannerClient._send_boxes)
 EXIT_CLEAR_S = 1.0
 
 

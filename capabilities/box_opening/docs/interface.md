@@ -1603,7 +1603,11 @@ top so that a hand resting near the table is still a start the planner accepts.
 The box sent is 1 m deep; that is before the planner's padding (20 mm a side on
 the deployed robots, so 1.04 m as the planner holds it). It is sent before a home
 is planned or re-planned and cleared by an empty `update_scene` as soon as that
-planning ends: a plan made, a goal refused, or an exception. A box the run may
+planning ends: a plan made, a goal refused, or an exception. Once a Ctrl+C is
+asked for, a run's scene calls wait for neither the service nor its answer, so a
+planner that does not answer cannot hold up the cancel of a motion in flight; the
+request is still sent, and the box counts as held. A clear that fails is logged
+and never replaces how the planning ended. A box the run may
 still hold when its process exits (a cancel included) is cleared then too, by one
 service call that sends the arm nothing and gives up after 2 s (1 s for the
 service, 1 s for its answer), inside the 3 s the node allows a run between its

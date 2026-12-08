@@ -24,7 +24,7 @@ class _Client:
     def __init__(self, node, abort=None, motion_enabled=False):
         self.armed = motion_enabled
 
-    def planner_own_world(self, timeout_s=10.0):
+    def planner_own_world(self, exit_s=None):
         pass
 
 
