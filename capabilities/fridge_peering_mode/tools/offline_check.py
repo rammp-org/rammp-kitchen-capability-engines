@@ -152,6 +152,9 @@ class Arm:
                     f"joint_limit_margin_rad 0.100 \u2014 jog it away from the limit first")
         return ""
     def raw_joints(self): return self.q.copy()
+    def set_obstacles(self, boxes, *, even_if_cancelled=False, deadline=None):
+        self.obstacles = getattr(self, "obstacles", []); self.obstacles.append(list(boxes))
+        return True, ""
     def tool(self):
         return self.T @ geo.make_transform(np.eye(3), [0, 0, 0.12])
     def get_state(self):
@@ -632,6 +635,9 @@ expect = np.array([1.5 - half - 0.05, -0.3 - 0.25 * w, 0.6])   # scene_front_sta
 print(f"24 scene homing on the front: goal {np.round(g, 4)} (expect {np.round(expect, 4)}); "
       f"{[m for l, m in eng._log.lines if 'fridge front' in m][0][:70]}...")
 assert np.allclose(g, expect, atol=1e-6) and box["out"]["scene_homed"]
+sent = eng.arm.obstacles
+print(f"   cuRobo's world: {[b['name'] for b in sent[0]]} before planning, {sent[-1]} at the end")
+assert len(sent[0]) == 6 and sent[-1] == [] and all(len(x) == 6 for x in sent[:-1])
 
 # 25. take_out's corridor from the front plane: the shelf case of 19 with the front at x 1.15
 class FixedFront:

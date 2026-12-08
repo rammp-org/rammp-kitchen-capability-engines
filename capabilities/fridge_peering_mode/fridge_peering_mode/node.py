@@ -41,6 +41,7 @@ from capability_engine.driver_state import Refused
 from capability_ui import RunUI, cancel_own_run, sentence
 
 from . import geometry as geo
+from . import obstacles
 from .streaming import PeerSession, facing, follow_params
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
@@ -274,6 +275,27 @@ PARAMS = {
     "joystick_timeout_s": 0.25,
     "fridge_tf_timeout_s": 1.0,
     "ee_state_timeout_s": 0.2,
+    # cuRobo plans peer's moves (scene homing, homing) round the fridge (obstacles.py): boxes on
+    # odom3d's front for the carcass, open at the front, and the open door with its bins. Sizes
+    # (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet):
+    # body depth without the door (taped), wall (estimated), the cabinet beside the body
+    # (taped: (cavity 0.5112 - door 0.4477) / 2 + wall 0.0476) and above it (estimated gap), its
+    # frame this far in front of the body (door slab + inset). The door: hinge on this side as
+    # seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the
+    # bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far
+    # behind the slab's face (taped).
+    "obstacles": True,
+    "obstacle_body_depth_m": 0.3683,
+    "obstacle_wall_m": 0.04,
+    "obstacle_cabinet_side_m": 0.0794,
+    "obstacle_cabinet_top_m": 0.06,
+    "obstacle_cabinet_front_m": 0.0545,
+    "door_hinge_side": "left",
+    "door_open_deg": 95.0,
+    "door_width_m": 0.4477,
+    "door_depth_m": 0.10668,
+    "door_slab_m": 0.0445,
+    "door_pin_behind_face_m": 0.019,
 }
 
 
@@ -350,6 +372,7 @@ def _problems(cfg) -> list[str]:
     if cfg["follow_mode"] not in FOLLOW_MODES:
         out.append(f"follow_mode must be one of {FOLLOW_MODES}, got {cfg['follow_mode']!r}")
     out += [f"follow_*: {p}" for p in follow_params(cfg).problems()]
+    out += obstacles.problems(cfg)
     try:
         facing(cfg)
         geo.axis_vector(cfg["up_axis"])

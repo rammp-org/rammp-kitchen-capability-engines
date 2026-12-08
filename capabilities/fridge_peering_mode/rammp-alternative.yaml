@@ -193,6 +193,20 @@ params:
   joystick_timeout_s: 0.25
   fridge_tf_timeout_s: 1.0
   ee_state_timeout_s: 0.2
+  # the fridge in cuRobo's world for peer's planned moves (obstacles.py; sizes: the ARCTIC CHEF
+  # in its cabinet, demo-twin fridge_cabinet.yaml)
+  obstacles: true
+  obstacle_body_depth_m: 0.3683
+  obstacle_wall_m: 0.04
+  obstacle_cabinet_side_m: 0.0794
+  obstacle_cabinet_top_m: 0.06
+  obstacle_cabinet_front_m: 0.0545
+  door_hinge_side: "left"
+  door_open_deg: 95.0
+  door_width_m: 0.4477
+  door_depth_m: 0.10668
+  door_slab_m: 0.0445
+  door_pin_behind_face_m: 0.019
 publishes:
   - /fridge_peering_mode/status
   - /tf

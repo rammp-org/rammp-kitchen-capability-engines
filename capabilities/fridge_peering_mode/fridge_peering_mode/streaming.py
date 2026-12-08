@@ -72,6 +72,7 @@ from rclpy.time import Time
 from tf2_ros import TransformException
 
 from . import geometry as geo
+from . import obstacles
 from . import plane_follow as pf
 from .scene_homing import SceneFridge
 
@@ -239,6 +240,10 @@ class PeerSession:
         self.scene_box_point = [float(v) for v in c["scene_box_point"]]
         self._scene_forward_B = geo.axis_vector(c["scene_forward_axis"])
         self.unwind_limits = bool(c["unwind_limits"])
+        # the fridge's boxes in cuRobo's world for every planned move (obstacles.py)
+        self._obstacle_cfg = c
+        self._world = obstacles.PlannerWorld(self._arm, self._log) if c["obstacles"] else None
+        self._no_front_logged = False
         self.unwind_extra_rad = float(c["unwind_extra_rad"])
         self.unwind_max_rad = float(c["unwind_max_rad"])
         self.joy_topic = c["joystick_topic"]
@@ -316,6 +321,13 @@ class PeerSession:
         """Scene-home, then home on the fridge TF and (with `teleop`) servo until a cancel or
         `max_teleop_s`. With no fridge TF to home on, search (with `teleop` and
         search_when_no_fridge) until one appears, then home on it by itself."""
+        try:
+            return self._run(teleop=teleop, max_teleop_s=max_teleop_s)
+        finally:
+            if self._world is not None:
+                self._world.clear()
+
+    def _run(self, *, teleop: bool, max_teleop_s) -> dict:
         self._wait_arm_tf()
         scene_homed = self.scene_homing and self._scene_home()
         if self._feed is not None:  # in the peer position (or as near as it got): the UI's feed
@@ -456,6 +468,7 @@ class PeerSession:
         only plans it. (True, '') or (False, why). A start inside cuRobo's joint-limit margin
         (START_IN_LIMIT_MARGIN) is unwound first (unwind_limits) and the move tried once more."""
         self._base_ok()
+        self._push_fridge(None, label)
         ok, why = self._try_move(phase, goal, label, None)
         if ok or not self.unwind_limits or "START_IN_LIMIT_MARGIN" not in why:
             return ok, why
@@ -463,6 +476,25 @@ class PeerSession:
         if not ok:
             return False, f"{why} (not unwound: {why_u})"
         return self._try_move(phase, goal, label, q_start)
+
+    def _push_fridge(self, front, label: str) -> None:
+        """Put the fridge's carcass and open door (obstacles.py) in cuRobo's world, on `front` or
+        else FrontTracker's latest front. With neither, the boxes already sent stay (or there are
+        none, said once)."""
+        if self._world is None:
+            return
+        if front is None:
+            tracker = getattr(self._node, "fpm_front", None)
+            got = tracker.latest() if tracker is not None else None
+            front = got[0] if got is not None else None
+        if front is None:
+            if self._world.loaded is None and not self._no_front_logged:
+                self._no_front_logged = True
+                self._log.warning(
+                    f"no fridge front from odom3d: cuRobo plans {label} without the fridge's boxes"
+                )
+            return
+        self._world.push(obstacles.fridge_boxes(front, self._obstacle_cfg), label)
 
     def _unwind(self, why: str):
         """Turn each joint the planner said is inside its limit margin back to unwind_extra_rad
@@ -632,6 +664,7 @@ class PeerSession:
             f"{n[2]:+.2f}); {self.ee_link} {self.scene_front_standoff:.2f} m in front of it"
         )
         self._ctx.progress("scene_homing", 5.0, f"planning up to {len(goals)} goals in front")
+        self._push_fridge(front, "scene homing")
         k, reasons = self._first_reachable(goals)
         if k is None:
             self._goal_pub.publish(self._pose_msg(*goals[0]))
