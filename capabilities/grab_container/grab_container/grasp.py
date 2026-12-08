@@ -62,14 +62,17 @@ PLANNED_STANDOFF_M = 0.06
 RAISE_M = 0.06
 
 N_FRAMES = 5
-AGREE_M = 0.005  # the frames' outer edges agree to this (a still arm: ~2 mm)
+# the frames' outer edges agree to this. A still arm: ~2 mm; the chair shakes with a person in it (gen_1_5 2026-12-07:
+# refused at 7 mm), so 12 mm
+AGREE_M = 0.012
 CONF = 0.5
 DEPTH_MIN = 0.2
 DEPTH_MAX = 2.0
 MIN_PTS = 30
 RING_RADIUS_M = 0.0843  # the brim's outer radius (measured: 8.40-8.46 cm)
-RADIUS_TOL_M = 0.003  # a fit off by more is a partial or wrong mask
-FIT_RMS_M = 0.004  # the outline's rms distance from its circle (good views: 1.5-2 mm)
+RADIUS_TOL_M = 0.005  # a fit off by more is a partial or wrong mask (5 mm: the chair's shake, motion blur)
+# the outline's rms distance from its circle (good views: 1.5-2 mm; 6 mm: the chair's shake, motion blur)
+FIT_RMS_M = 0.006
 FRAME_WAIT_S = 0.5  # a frame wait's slices: the action's checkpoint runs between them (Stop is not held up)
 DETECT_TIMEOUT_S = 3.0  # N_FRAMES good frames within this, or grab refuses
 
@@ -96,7 +99,20 @@ APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves 
 #            the pre-grasp corner rounded by a fillet of `approach_radius_m` (shrunk to fit), the last
 #            APPROACH_STRAIGHT_M at least straight in; then a streamed raise. Nothing near the counter
 #            is planned, so it works with the counter in the world too.
-ROUTES = ("streamed", "planned")
+#   hybrid: cuRobo plans view -> pre-grasp as a joint goal (HYBRID_STANDOFF_M back along the approach; the joints are
+#            the IK solution nearest the view's, nearest_pre, so the wrist does not swing round), then a streamed
+#            straight push pre-grasp -> grasp (no turn; the force stop watches the one leg that can touch what cuRobo's
+#            world lacks: the container, the counter, a fork holder), close, and a streamed raise straight up.
+ROUTES = ("streamed", "planned", "hybrid")
+HYBRID_STANDOFF_M = 0.08  # the hybrid route's streamed push (planned 0.06, streamed 0.10)
+# shorter pushes when the arm cannot fold to the 8 cm pre-grasp (a container near the arm: J4 past its limit)
+HYBRID_STANDOFFS_M = (HYBRID_STANDOFF_M, 0.06, 0.04)
+# the hybrid route's raise: straight up on the ee_twist stream, the tool's orientation as it gripped (the bowl stays
+# as it sat), clear of a fork holder (~13 cm) beside it. cuRobo's planned raise swung 4.7 cm sideways and turned 10 deg
+# to level the gripper (gen_1_5 2026-12-07 19:51 bag), into the fork holder. Its force stop: the held bowl's weight and
+# the chair's shake read 11-13 N on earlier streamed raises, so the raise alone stops at HYBRID_RAISE_STOP_FORCE_N.
+HYBRID_RAISE_M = 0.15
+HYBRID_RAISE_STOP_FORCE_N = 20.0
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
 GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
@@ -423,6 +439,8 @@ def grab(
             held,
             checked,
         )
+    if route == "hybrid":
+        return _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion)
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
     through = [
@@ -554,6 +572,170 @@ def _grab_streamed(
     except stream.Abort as e:
         result["raised"] = False
         log(f"raise stopped ({e}) -- holding in place")
+    return result
+
+
+PRE_SEEDS = 24  # IK seeds round the arm's joints for nearest_pre
+PRE_MAX_CHANGE_DEG = 100.0  # the most any joint may turn from the view to the pre-grasp (cuRobo's pose goal: 177)
+# cuRobo's limits: the URDF's (J2 128.3, J4 147.3, J6 119.7 deg) less its joint_limit_margin_rad 0.100 (5.7 deg),
+# less 0.1 deg. A goal inside that margin is refused (GOAL_IN_LIMIT_MARGIN, gen_1_5 2026-12-07 19:32: J4 at -145)
+PRE_LIMIT_DEG = np.array([np.inf, 122.4, np.inf, 141.4, np.inf, 113.8, np.inf])
+# the arm shape that grabs: the shoulder pitched back (J2 negative). Every pre-grasp that worked had J2 -93..-100;
+# the one 99 deg from the view with J2 +46 (shoulder forward and down) drove the arm into the table (2026-12-07 20:07)
+PRE_J2_MAX_DEG = -40.0
+VIEW_J2_MAX_DEG = -15.0  # a view with the shoulder further forward than this is re-solved in the grabbing shape
+
+
+def _wrap(dq):
+    return (np.asarray(dq) + np.pi) % (2 * np.pi) - np.pi
+
+
+def _ik(model, p, R, seed, lo, hi):
+    """One least-squares IK solve on route_check.ToolModel from `seed` within [lo, hi], or None when it misses."""
+    from scipy.optimize import least_squares
+
+    seed = np.clip(np.asarray(seed, dtype=float), lo + 1e-6, hi - 1e-6)
+    args = (np.asarray(p, dtype=float), R.inv(), seed)
+    fit = least_squares(model._residual, seed, jac=model._jacobian, bounds=(lo, hi), max_nfev=60, args=args)
+    err = model._residual(fit.x, *args)
+    if np.linalg.norm(err[:3]) > 0.001 or np.linalg.norm(err[3:6]) > 0.15 * np.radians(0.5):
+        return None
+    return fit.x
+
+
+def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6):
+    """(joints, largest change rad from `q_ref`) of the IK solution for (p, quat) nearest `q_ref`, inside
+    PRE_LIMIT_DEG and with J2 at most `j2_max_deg`; None when none is found. Seeds: `q_ref`, then normal round it
+    (`spread` rad), then uniform over the joints (a far start)."""
+    rng = np.random.default_rng(0) if rng is None else rng
+    hi = np.radians(PRE_LIMIT_DEG)
+    lo = -hi
+    if j2_max_deg is not None:
+        hi = hi.copy()
+        hi[1] = min(hi[1], np.radians(j2_max_deg))
+    q_ref = np.asarray(q_ref, dtype=float)
+    R = Rotation.from_quat(quat)
+    best = None
+    for k in range(seeds):
+        if k == 0:
+            seed = q_ref
+        elif k < seeds * 2 // 3:
+            seed = q_ref + rng.normal(0.0, spread, 7)
+        else:
+            seed = rng.uniform(np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi))
+        q = _ik(model, p, R, seed, lo, hi)
+        if q is None:
+            continue
+        change = float(np.max(np.abs(_wrap(q - q_ref))))
+        if best is None or change < best[1]:
+            best = (q, change)
+    if best is None:
+        return None
+    return [float(x) for x in q_ref + _wrap(best[0] - q_ref)], best[1]  # the short way round on the free joints
+
+
+def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
+    """(joints, largest change rad) of the pre-grasp IK solution nearest the arm's joints `q_now`, in the grabbing
+    shape (J2 <= PRE_J2_MAX_DEG). Abort when none is within PRE_MAX_CHANGE_DEG. cuRobo's own pose goal took a solution
+    177 deg away (J5; J7 146) at the view of gen_1_5 2026-12-07 plswork, and the wrist spun in place before the push."""
+    found = ik_near(model, pre, quat, q_now, seeds, rng, j2_max_deg=PRE_J2_MAX_DEG)
+    if found is None or found[1] > np.radians(PRE_MAX_CHANGE_DEG):
+        got = "none solved" if found is None else f"the nearest {np.degrees(found[1]):.0f} deg away"
+        raise Abort(
+            f"approach: no pre-grasp within {PRE_MAX_CHANGE_DEG:.0f} deg of the view's joints ({got}) -- HOLDING HERE"
+        )
+    return found
+
+
+def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion):
+    """grab's hybrid route: cuRobo to the pre-grasp (a joint goal, nearest_pre at the longest of HYBRID_STANDOFFS_M
+    that has one), a streamed straight push into the grasp, close, and a streamed raise HYBRID_RAISE_M straight up with
+    the tool as it gripped. A refused plan or a stop on the push holds where the arm is; a stop on the raise holds the
+    grip where it stopped."""
+    quat = Rotation.from_matrix(R).as_quat()
+    pre, q_pre, change = p_grasp - HYBRID_STANDOFF_M * R[:, 2], None, None
+    if execute and not mock:
+        # the pre-grasp's joints nearest the view's (a joint goal for cuRobo), at the longest push that has one
+        from . import route_check  # route_check imports this module
+
+        t0, model, why = time.monotonic(), route_check.ToolModel(arm.robot_description()), None
+        for standoff in HYBRID_STANDOFFS_M:
+            try:
+                pre = p_grasp - standoff * R[:, 2]
+                q_pre, change = nearest_pre(model, pre, quat, arm.raw_joints())
+                break
+            except Abort as e:
+                why = e
+        if q_pre is None:
+            if "none solved" in str(why):  # no IK at all at any push: the elbow cannot fold that far
+                raise Abort(
+                    f"approach: the container is too close to reach with the gripper this level (grab point "
+                    f"{np.linalg.norm(np.asarray(p_grasp)[:2]):.2f} m from the arm; about 0.70 m is needed) -- move it "
+                    "further out -- HOLDING HERE"
+                )
+            raise why
+        log(
+            f"pre-grasp {standoff * 100:.0f} cm back, joints (deg) {np.round(np.degrees(q_pre)).astype(int).tolist()}, "
+            f"at most {np.degrees(change):.0f} deg from the view ({time.monotonic() - t0:.1f} s)"
+        )
+    push = stream.FilletPath(pre, None, p_grasp)
+    result["approach_path"] = {"planned_to_pre_grasp": True, "push_m": push.length}
+    if not execute:
+        progress("approach", 30.0, "dry run: planning")
+        plan = arm.plan_to_pose(pre, quat, arm.raw_joints())
+        if not plan.success:
+            raise Abort(f"approach: cuRobo found no path to the pre-grasp ({plan.message}) -- arm not commanded")
+        log(
+            f"DRY: view -> pre-grasp cuRobo {len(plan.t)} pts {plan.t[-1]:.1f} s; streamed push "
+            f"{push.length * 100:.1f} cm, streamed raise {HYBRID_RAISE_M * 100:.0f} cm"
+        )
+        return result
+    progress("grasp", 10.0, "opening")
+    arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    pace()
+    progress("approach", 25.0, "view -> pre-grasp, planned")
+    if mock_outcome is not None and mock_outcome.step == "approach":
+        raise Abort(mock_outcome.message)
+    if q_pre is None:  # mock
+        ok = arm.go_to_ee_pose(pre, quat, "approach: view -> pre-grasp", **motion)
+    else:
+        # a joint goal: a pose goal let cuRobo take another IK solution, and the wrist spun ~180 deg (J5, J7) right
+        # before the push (gen_1_5 2026-12-07 plswork)
+        ok = arm.go_to_joint_config(q_pre, "approach: view -> pre-grasp", **motion)
+    if not ok:
+        raise Abort(f"approach: {arm.last_error} -- HOLDING HERE")
+    pace()
+    progress("approach", 45.0, f"pre-grasp -> grasp, a {push.length * 100:.0f} cm streamed push", pausable=False)
+    try:
+        result["approach_stream"] = (
+            {"mock": True}
+            if mock
+            else stream.stream_move(arm, push, quat, STREAM_SPEED_SCALE * STREAM_APPROACH_SPEED_MPS, "push", log)
+        )
+    except stream.Abort as e:
+        raise Abort(str(e)) from e
+    pace()
+    progress("grasp", 70.0, "closing")
+    arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    held()
+    pace()
+    progress("raise", 85.0, f"{HYBRID_RAISE_M * 100:.0f} cm straight up, streamed", pausable=False)
+    lift = stream.FilletPath(p_grasp, None, p_grasp + np.array([0.0, 0.0, HYBRID_RAISE_M]))
+    stop_force = stream.STOP_FORCE_N
+    try:
+        stream.STOP_FORCE_N = HYBRID_RAISE_STOP_FORCE_N  # the raise only (stream_move reads it per move)
+        result["raise_stream"] = (
+            {"mock": True}
+            if mock
+            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+        )
+        result["raised"] = True
+        log("raised + holding")
+    except stream.Abort as e:
+        result["raised"] = False
+        log(f"raise stopped ({e}) -- holding in place")
+    finally:
+        stream.STOP_FORCE_N = stop_force
     return result
 
 
