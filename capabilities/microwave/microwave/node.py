@@ -80,6 +80,12 @@ PARAMS = {
     # box wasn't accurate enough on snorlax) = the scene camera places the view pose.
     "box_topic": "",
     "box_class": "microwave",
+    # where the handle comes from. "sam3": SAM 3's mask of it on the wrist image (sam3_service) -- of its handle
+    # instances the one on its mask of the microwave -- with the door fitted to the points on the microwave's mask;
+    # a look SAM 3 gives no mask for takes the handle from depth. "depth": the vertical bar standing out of the door
+    # plane, alone (12-08 on gen_1_5: it took the cabinet's side panel beside the microwave for the handle)
+    "handle_source": "sam3",
+    "sam3_service": "/perception/sam3/detect",
     # the view pose in front of the box (open_door.VIEW_*): camera distances out from its front face, offsets along it
     # away from the user (+y) and heights above its middle (m), every combination tried, sides first. Per setup.
     "view_dists": list(open_door.VIEW_DISTS),
@@ -269,6 +275,16 @@ class Capability(CapabilityEngine):
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
         shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
+        if self.cfg["handle_source"] not in ("depth", "sam3"):
+            raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
+        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], SAM3_ELSE_DEPTH=True)
+        # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
+        self.sam3 = None
+        if self.cfg["handle_source"] == "sam3" and not self.mock:
+            from rammp_perception_interfaces.srv import Detect
+            from rclpy.callback_groups import ReentrantCallbackGroup
+
+            self.sam3 = self.create_client(Detect, self.cfg["sam3_service"], callback_group=ReentrantCallbackGroup())
         mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
         if self.cfg["mock_plan"] and mock_plan is None:
             raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
@@ -440,6 +456,7 @@ class Capability(CapabilityEngine):
                 self.cfg["camera_frame"],
                 self.cfg["box_topic"],
                 self.cfg["box_class"],
+                sam3=self.sam3,
             )
             dc.set_camera(camera)
             if action_id == "open" and not self.cfg["box_topic"]:

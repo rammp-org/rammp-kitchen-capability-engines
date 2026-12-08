@@ -143,6 +143,7 @@ BACK_OFF_M = 0.20
 MAKE_DETECTOR = None  # () -> the detector (perception.HandleDetector's detect()); one per detect_handle
 FIND_HINGE = None  # hinge_detected(...) or hinge_measured(...)
 HANDLE_SOURCE = "depth"  # the node's handle_source: "depth" (what sticks out of the door) or "sam3" (SAM 3's mask)
+SAM3_ELSE_DEPTH = False  # handle_source "sam3": a look SAM 3 gives no mask for takes the handle from depth instead
 PLACEMENT_NOTE = None  # (handle, door normal, start joints) -> how to place the appliance, printed after detection and
 #   added to the refusals. None: nothing
 DOOR_MODEL = {}  # door-model geometry written into the door file (common.door_dims). Empty: common's defaults
@@ -398,11 +399,14 @@ def detect_handle(mock=False):
 
     def look(tag):
         for attempt in range(1, MAX_EMPTY_RETRIES + 1):
-            instances = None
-            if HANDLE_SOURCE == "sam3" and hasattr(cam, "sam3_detect"):
+            instances, source = None, HANDLE_SOURCE
+            if source == "sam3" and hasattr(cam, "sam3_detect"):
                 # SAM 3 segments the newest image when asked: detect on that very frame (its depth, its camera pose)
                 instances, f = cam.sam3_detect()
-                if f is None:
+                if f is None and SAM3_ELSE_DEPTH:
+                    say(f"  no SAM 3 mask with its RGB-D frame on look {tag}: the handle from depth")
+                    instances, source, f = None, "depth", cam.grab()
+                elif f is None:
                     say(f"  no SAM 3 mask with its RGB-D frame on look {tag} (retry {attempt}/{MAX_EMPTY_RETRIES})")
                     time.sleep(0.5)
                     continue
@@ -421,7 +425,7 @@ def detect_handle(mock=False):
                     elif instances:  # the best-scoring, as sam3_handle_mask
                         score, mask, label = instances[0]
                         say(f"  SAM 3: '{label}' {score:.2f} (best of {len(instances)})")
-                elif HANDLE_SOURCE == "sam3":
+                elif source == "sam3":
                     if hasattr(detector, "pick_handle_mask") and hasattr(cam, "sam3_handle_instances"):
                         mask = detector.pick_handle_mask(cam.sam3_handle_instances(), f)
                     else:
@@ -429,7 +433,7 @@ def detect_handle(mock=False):
                 f["handle_mask"] = mask  # kept with the saved frame
                 det = (
                     None
-                    if HANDLE_SOURCE == "sam3" and mask is None
+                    if source == "sam3" and mask is None
                     else detector.detect(
                         f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=f.get("box"), handle_mask=mask
                     )

@@ -21,9 +21,11 @@ On the bench (rammp_arm.RammpArm, no node):
    it can't plan them or would end elsewhere. The move there may start under the floor (FREE_MOVE_MIN_Z) and leave
    it: home with a container held level is 1 mm under it on the chair. The door it saw is kept (SCENE_DOOR) only
    from a look the arm didn't block, and reused while the arm is at the view pose. `view_only` stops there.
-1. Detect (`perception.HandleDetector`, depth only -- no YOLO, no SAM 3): the door from the scene camera, depth ->
-   door plane, the vertical cluster sticking out of it = handle, the door edge farthest from it = hinge. Looks
-   until two agree within 3 cm (handle and hinge).
+1. Detect (`perception.HandleDetector`): the door from the scene camera, depth -> door plane, the door edge
+   farthest from the handle = hinge. The handle is SAM 3's mask of it, on SAM 3's mask of the microwave, which
+   the door's points are cropped to (handle_source "sam3"); or, from depth alone ("depth", and any look SAM 3
+   gives no mask for), the vertical cluster sticking out of the door plane. Looks until two agree within 3 cm
+   (handle and hinge).
 2. Plan everything before any motion (door_common.open_door.plan_open): over tilts and arm configurations, a
    line-up point 25 cm out (or less), straight in along the door normal, and the largest swing (75 down to 45 deg)
    whose whole arc passes the sim gates (IK, reach, joint jump, J4/J6 guards, the chair and user boxes with
