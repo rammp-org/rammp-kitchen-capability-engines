@@ -18,6 +18,12 @@ pad measured on 12-01, so padded it is the true pad, [[-0.512, -0.060, 0.313], [
     clear_of_body(joint_path, sim, margin_m)
                                    every waypoint's least distance from any arm link (the gripper
                                    open, its widest) to any box: (ok, min_dist, link, box)
+    check_path(joint_path, sim)    the approach's and the grab's rule for every move (move_guard):
+                                   the whole path, densified to DENSE_STEP_RAD, at least
+                                   SEAT_CLEAR_M from the padded seat and PERSON_CLEAR_M from the
+                                   person's boxes as the layer writes them (unpadded), and
+                                   forearm_need from the user's forearm on the armrest
+                                   (forearm_boxes: approach_forearm_box_m)
 
 The arm's base and shoulder links are not checked (door_common's rule): they can't leave where
 they are, and the seat was carved around cuRobo's spheres of them, not these meshes, so they could
@@ -36,6 +42,18 @@ import numpy as np
 LAYER_DIR = Path(__file__).parent / "chair"  # copied by `make sync-chair` (chair/SOURCE)
 LAYERS = ("seat", "person")  # gen_1_5 planner.yaml `layers:` (platform: under_seat covers it)
 QUERY_SLACK_M = 0.10  # distances are looked for this far past the margin (for the reported min)
+# every approach and grab move (chair 12-08, a move "really close to Chris's space"): the arm at
+# least this far from the person's boxes as written (unpadded: home is 10.6 cm from the lap, 8.6
+# from it padded) and from the padded seat as cuRobo keeps it
+PERSON_CLEAR_M = 0.10
+SEAT_CLEAR_M = 0.01
+# the user's near forearm and hand on the armrest pad (cuRobo's person layer has no arms; twin
+# 12-08 chair repro: the elbow passed 2.5 cm over it on the line out and its reverse): at least
+# this far, or, for a move that starts or ends nearer (the look-at is 5.2 cm from it, home 7.1),
+# no nearer than its nearer end less FOREARM_SLACK_M
+FOREARM_CLEAR_M = 0.10
+FOREARM_SLACK_M = 0.005
+DENSE_STEP_RAD = math.radians(2.0)  # a path checked at least this finely (the largest joint step)
 
 
 class Box(NamedTuple):
@@ -44,10 +62,10 @@ class Box(NamedTuple):
     half: tuple  # half extents, padded, m
 
 
-def load_boxes(layer_dir=None, layers=LAYERS) -> tuple:
+def load_boxes(layer_dir=None, layers=LAYERS, padded=True) -> tuple:
     """The layers' boxes in arm_mount, each grown by its layer's padding_assumed_m (as cuRobo pads
-    it). Raises (OSError, KeyError, ValueError) on a missing, unreadable or empty layer: no boxes
-    must never mean no check."""
+    it; `padded` False: as written). Raises (OSError, KeyError, ValueError) on a missing,
+    unreadable or empty layer: no boxes must never mean no check."""
     import yaml
 
     d = LAYER_DIR if layer_dir is None else Path(layer_dir)
@@ -56,7 +74,7 @@ def load_boxes(layer_dir=None, layers=LAYERS) -> tuple:
         data = yaml.safe_load((d / f"layer_mebot_{layer}.yaml").read_text())
         if data.get("meta", {}).get("frame", "arm_mount") != "arm_mount":
             raise ValueError(f"layer {layer}: frame {data['meta']['frame']!r}, not arm_mount")
-        pad = float(data["meta"]["padding_assumed_m"])
+        pad = float(data["meta"]["padding_assumed_m"]) if padded else 0.0
         obstacles = data.get("obstacles") or []
         if not obstacles:
             raise ValueError(f"layer {layer} in {d} has no boxes")
@@ -153,3 +171,111 @@ def clear_of_body(joint_path, sim, margin_m: float, boxes=None):
                     best, link_i, where = float(pt[8]), pt[3], name
     link = "" if link_i is None else pb.getJointInfo(robot, link_i, physicsClientId=c)[12].decode()
     return best >= margin_m, best, link, where
+
+
+class PathCheck(NamedTuple):
+    ok: bool
+    why: str  # '' when ok
+    person_m: float  # the least distance to the person's boxes (unpadded) along the path
+    person_at: str  # "<link> vs <box>"
+    seat_m: float  # ... to the padded seat
+    seat_at: str
+    points: int  # waypoints checked (densified)
+    forearm_m: float = math.inf  # ... to the user's forearm and hand (forearm_boxes)
+    forearm_at: str = ""
+    forearm_need: float = 0.0  # what this path needed from it (forearm_need)
+
+
+def forearm_boxes(flat) -> tuple:
+    """approach_forearm_box_m (centre x, y, z and size x, y, z per box, m, arm_mount) as Boxes,
+    as written (no padding: the clearance is the margin). Raises ValueError when empty or not a
+    multiple of 6 numbers: no box must never mean no check."""
+    v = [float(x) for x in flat]
+    if not v or len(v) % 6:
+        raise ValueError(f"approach_forearm_box_m needs 6 numbers per box, got {len(v)}")
+    out = []
+    for k in range(0, len(v), 6):
+        c, size = v[k : k + 3], v[k + 3 : k + 6]
+        if min(size) <= 0.0:
+            raise ValueError(f"approach_forearm_box_m: box {k // 6} has a size <= 0")
+        out.append(Box(f"forearm/{k // 6}", tuple(c), tuple(x / 2 for x in size)))
+    return tuple(out)
+
+
+def forearm_need(d_start: float, d_end: float, clear_m: float = FOREARM_CLEAR_M) -> float:
+    """The least distance a move may come to the forearm: clear_m, or for a move starting or ending
+    nearer than that, its nearer end's distance less FOREARM_SLACK_M (it may not close in)."""
+    near = min(d_start, d_end)
+    return clear_m if near >= clear_m else max(0.0, near - FOREARM_SLACK_M)
+
+
+def densify(joint_path, max_step_rad: float = DENSE_STEP_RAD) -> np.ndarray:
+    """The path with waypoints added so no joint moves more than max_step_rad between two."""
+    q = np.atleast_2d(np.asarray(joint_path, dtype=float))
+    out = [q[0]]
+    for a, b in zip(q[:-1], q[1:], strict=True):
+        n = max(1, int(math.ceil(float(np.max(np.abs(b - a))) / max_step_rad)))
+        out += [a + (b - a) * (k / n) for k in range(1, n + 1)]
+    return np.asarray(out)
+
+
+_SPLIT: dict = {}
+
+
+def seat_and_person(layer_dir=None):
+    """(seat boxes padded, person boxes as written), read once."""
+    key = layer_dir
+    if key not in _SPLIT:
+        _SPLIT[key] = (
+            load_boxes(layer_dir, ("seat",)),
+            load_boxes(layer_dir, ("person",), padded=False),
+        )
+    return _SPLIT[key]
+
+
+def check_path(
+    joint_path,
+    sim,
+    person_m: float = PERSON_CLEAR_M,
+    seat_m: float = SEAT_CLEAR_M,
+    boxes=None,
+    forearm=(),
+    forearm_m: float = FOREARM_CLEAR_M,
+) -> PathCheck:
+    """The whole `joint_path` (densified) against the padded seat (at least seat_m), the person's
+    unpadded boxes (at least person_m) and the user's forearm (`forearm`, forearm_boxes: at least
+    forearm_need). `boxes`: (seat, person) to use instead of the package's layers. Raises when the
+    layers can't be read (no boxes is never no check)."""
+    seat, person = seat_and_person() if boxes is None else boxes
+    q = densify(joint_path)
+    _, d_p, l_p, b_p = clear_of_body(q, sim, person_m, person)
+    _, d_s, l_s, b_s = clear_of_body(q, sim, seat_m, seat)
+    d_f, at_f, need_f = math.inf, "", 0.0
+    if forearm:
+        _, d_f, l_f, b_f = clear_of_body(q, sim, forearm_m, forearm)
+        at_f = f"{l_f} vs {b_f}"
+        d0 = clear_of_body(q[:1], sim, forearm_m, forearm)[1]
+        d1 = clear_of_body(q[-1:], sim, forearm_m, forearm)[1]
+        need_f = forearm_need(d0, d1, forearm_m)
+    why = []
+    if d_f < need_f:
+        why.append(
+            f"{at_f.split(' vs ')[0]} {d_f * 100:.1f} cm from the user's forearm (needs "
+            f"{need_f * 100:.1f} cm)"
+        )
+    if d_p < person_m:
+        why.append(f"{l_p} {d_p * 100:.1f} cm from {b_p} (needs {person_m * 100:.0f} cm)")
+    if d_s < seat_m:
+        why.append(f"{l_s} {d_s * 100:.1f} cm from {b_s} (padded, needs {seat_m * 100:.0f} cm)")
+    return PathCheck(
+        not why,
+        "; ".join(why),
+        d_p,
+        f"{l_p} vs {b_p}",
+        d_s,
+        f"{l_s} vs {b_s}",
+        len(q),
+        d_f,
+        at_f,
+        need_f,
+    )

@@ -1,0 +1,236 @@
+"""Every arm move of the approach and the grab: checked against the chair and its user before it
+runs, and logged so a run can be replayed (chair 12-08, run a5edf33: an aim move planned by cuRobo's
+own IK from a folded arm came "really close to Chris's space").
+
+    MoveGuard   check(q_path, label, kind): body_layers.check_path on the whole joint path, at
+                least PERSON_CLEAR_M from the person's boxes, SEAT_CLEAR_M from the padded seat and
+                body_layers.forearm_need from the user's forearm (approach_forearm_box_m);
+                refused (MoveRefused, nothing sent) otherwise. Every move is logged once: its kind
+                (line, aim, plan, back-out, stream, ...), label, start and end joints (rad), its
+                points and its least distances to the person and the user's forearm. A stream's
+                joints are not known before it runs: it opens only on a permit, given by a check of
+                its predicted joints (kind "stream"); its start and end joints are logged when it
+                closes.
+    GuardedArm  the RammpArm as the approach and the grab use it (base_follow swaps it in for the
+                session): execute_joint_trajectory checked first; go_to_joint_config runs the plan
+                cuRobo made for that goal (shelf_grab.pick_pre's, else a new plan_to_joints),
+                checked, by execute_joint_trajectory; go_to_ee_pose(s), go_to_joint_configs,
+                go_to_preset and move_joints refused (the driver plans those unseen, and a pose
+                goal is cuRobo's free IK); a plan_to_pose plan (cuRobo's free IK) may be made (a
+                dry run's) but never sent; stream() only with a permit. Everything else is the
+                arm's.
+
+`measure(q_path) -> body_layers.PathCheck` is the check (body_layers.check_path on the process's
+sim by default; a stand-in in tests).
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import numpy as np
+
+from . import body_layers
+
+REFUSED_CODE = -100  # execute_joint_trajectory's error_code for a move the guard refused
+START_TOL_RAD = 0.03  # a cached plan is used only from within this of its start
+
+
+class MoveRefused(Exception):
+    """A move the guard did not send: why in the message."""
+
+
+def joints_text(q) -> str:
+    return "[" + ", ".join(f"{float(v):.4f}" for v in np.asarray(q, dtype=float)) + "]"
+
+
+class MoveGuard:
+    def __init__(self, log, measure=None, person_m=None, seat_m=None, forearm=()):
+        self._log = log
+        self.forearm = tuple(forearm)  # body_layers.forearm_boxes
+        self.person_m = body_layers.PERSON_CLEAR_M if person_m is None else float(person_m)
+        self.seat_m = body_layers.SEAT_CLEAR_M if seat_m is None else float(seat_m)
+        self._measure = measure
+        self._sim = None
+        self._lock = threading.Lock()
+        self.permits = 0  # streams allowed to open (one per checked prediction)
+        self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
+
+    def _check(self, q):
+        if self._measure is not None:
+            return self._measure(q)
+        if self._sim is None:
+            from capability_engine import sim
+
+            self._sim = sim.make_sim()
+        return body_layers.check_path(
+            q, self._sim, self.person_m, self.seat_m, forearm=self.forearm
+        )
+
+    def check(self, q_path, label: str, kind: str, seconds: float | None = None):
+        """Check the whole path; MoveRefused when it comes too close. Logged either way. A "stream"
+        check that passes gives one stream permit."""
+        q = np.atleast_2d(np.asarray(q_path, dtype=float))
+        with self._lock:
+            got = self._check(q)
+        dur = "" if seconds is None else f" over {seconds:.1f} s"
+        person = "none near" if not math.isfinite(got.person_m) else f"{got.person_m * 100:.1f} cm"
+        fa = getattr(got, "forearm_m", math.inf)
+        forearm = (
+            ""
+            if not math.isfinite(fa)
+            else f"; forearm {fa * 100:.1f} cm ({got.forearm_at}, needs "
+            f"{got.forearm_need * 100:.1f})"
+        )
+        line = (
+            f"move [{kind}] {label}: {len(q)} points{dur}, start {joints_text(q[0])}, end "
+            f"{joints_text(q[-1])} rad; person {person} ({got.person_at}){forearm}, checked at "
+            f"{got.points} points"
+        )
+        self.moves.append((kind, label, q[0].copy(), q[-1].copy(), len(q), got.person_m, fa))
+        if not got.ok:
+            self._log.warning(f"{line} -- REFUSED, nothing sent: {got.why}")
+            raise MoveRefused(f"{label}: {got.why}")
+        self._log.info(line)
+        if kind == "stream":
+            self.permits += 1
+        return got
+
+    def take_permit(self, label: str) -> None:
+        if self.permits <= 0:
+            self._log.warning(f"move [stream] {label}: no checked prediction -- REFUSED")
+            raise MoveRefused(f"{label}: a stream with no checked prediction of its joints")
+        self.permits -= 1
+
+
+class GuardedArm:
+    """See the module's docstring. `arm` the RammpArm; `guard` a MoveGuard."""
+
+    _REFUSED = ("go_to_ee_pose", "go_to_ee_poses", "go_to_joint_configs", "go_to_preset",
+                "move_joints", "move_cartesian")  # fmt: skip
+
+    def __init__(self, arm, guard: MoveGuard, joints=None, speed_scale=None):
+        self._arm, self.guard = arm, guard
+        self._joints = joints
+        self._speed = speed_scale
+        self._plans = {}  # goal key -> (start, plan): plan_to_joints' plans, for go_to_joint_config
+        self._label = ("trajectory", "")
+        self._error = ""
+        self._free_ik = []  # plan_to_pose's plans' end joints: never sent
+
+    def __getattr__(self, name):
+        if name in GuardedArm._REFUSED:
+            return self._refuse(name)
+        return getattr(self._arm, name)
+
+    @property
+    def last_error(self):
+        return self._error or getattr(self._arm, "last_error", "")
+
+    def _refuse(self, name):
+        def refused(*_a, **_k):
+            self._error = (
+                f"{name}: refused in the approach and the grab (the driver would plan it unseen: "
+                f"no body check{', and a pose goal is cuRobo free IK' if 'ee' in name else ''})"
+            )
+            self.guard._log.warning(f"move [{name}] -- REFUSED: {self._error}")
+            return False
+
+        return refused
+
+    @contextmanager
+    def labelled(self, kind: str, label: str):
+        """The next trajectories sent are logged as `kind` / `label`."""
+        old, self._label = self._label, (kind, label)
+        try:
+            yield
+        finally:
+            self._label = old
+
+    def check_path(self, q_path, label: str, kind: str = "stream"):
+        return self.guard.check(q_path, label, kind)
+
+    @staticmethod
+    def _key(q):
+        return tuple(round(float(v), 4) for v in q)
+
+    def plan_to_joints(self, q_goal, start_joints, *a, **kw):
+        plan = self._arm.plan_to_joints(q_goal, start_joints, *a, **kw)
+        if getattr(plan, "success", False):
+            self._plans[self._key(q_goal)] = (np.asarray(start_joints, dtype=float), plan)
+        return plan
+
+    def plan_to_pose(self, *a, **kw):
+        plan = self._arm.plan_to_pose(*a, **kw)
+        if getattr(plan, "success", False) and len(getattr(plan, "q", ())):
+            self._free_ik.append(np.asarray(plan.q[-1], dtype=float))
+        return plan
+
+    def execute_joint_trajectory(self, names, points, **kw):
+        kind, label = self._label
+        q = [p[1] for p in points]
+        scale = float(kw.get("speed_scale", 1.0) or 1.0)
+        end = np.asarray(q[-1], dtype=float)
+        if any(np.allclose(end, f, atol=1e-6) for f in self._free_ik):
+            self._error = f"{label or 'a joint trajectory'}: a cuRobo free-IK plan (plan_to_pose)"
+            self.guard._log.warning(f"move [{kind}] {self._error} -- REFUSED, nothing sent")
+            return SimpleNamespace(error_code=REFUSED_CODE, error_string=f"refused: {self._error}")
+        try:
+            self.guard.check(
+                q, label or "a joint trajectory", kind, float(points[-1][0]) / max(scale, 1e-3)
+            )
+        except MoveRefused as e:
+            self._error = str(e)
+            return SimpleNamespace(error_code=REFUSED_CODE, error_string=f"refused: {e}")
+        return self._arm.execute_joint_trajectory(names, points, **kw)
+
+    def go_to_joint_config(self, q, label="go_to_joint_config", speed_scale=None, **kw):
+        """cuRobo's plan to `q`, checked, run as a joint trajectory (never re-planned unseen)."""
+        q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+        start, plan = self._plans.pop(self._key(q), (None, None))
+        if plan is None or float(np.max(np.abs(start - q_now))) > START_TOL_RAD:
+            plan = self._arm.plan_to_joints(q, q_now)
+        if not getattr(plan, "success", False):
+            self._error = f"{label}: no cuRobo plan ({getattr(plan, 'message', '')})"
+            return False
+        names = self._joints
+        if names is None:
+            import rammp_arm
+
+            names = list(rammp_arm.JOINTS)
+        if speed_scale is None:
+            import rammp_arm
+
+            speed_scale = self._speed or rammp_arm.GO_TO_SPEED_SCALE
+        extra = {k: kw[k] for k in ("gains", "control_mode", "feedback", "gripper") if k in kw}
+        with self.labelled("plan", label):
+            res = self.execute_joint_trajectory(
+                names,
+                [(float(t), qq, qd) for t, qq, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
+                speed_scale=float(speed_scale),
+                **extra,
+            )
+        if res.error_code != 0:
+            self._error = self._error or f"{label}: {res.error_string}"
+            return False
+        return True
+
+    @contextmanager
+    def stream(self, controller, *a, **kw):
+        label = self._label[1] or controller
+        self.guard.take_permit(label)
+        q0 = np.asarray(self._arm.raw_joints(), dtype=float)
+        log = self.guard._log
+        log.info(f"move [stream] {label}: opens on {controller} at {joints_text(q0)} rad")
+        try:
+            with self._arm.stream(controller, *a, **kw) as s:
+                yield s
+        finally:
+            try:
+                q1 = np.asarray(self._arm.raw_joints(), dtype=float)
+                log.info(f"move [stream] {label}: closed at {joints_text(q1)} rad")
+            except Exception:  # noqa: BLE001, S110 -- the log must not hide the stream's error
+                pass

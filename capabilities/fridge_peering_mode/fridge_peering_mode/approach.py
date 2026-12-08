@@ -88,7 +88,7 @@ class ApproachParams:
     base_enabled: bool = True
     base_speed: float = 0.15  # m/s, the chair's at most (chair_fence caps it near a fence)
     base_accel: float = 0.08  # m/s^2, its commanded ramp
-    base_max: float = 0.15  # m, the chair never drives further than this from where it started
+    base_max: float = 0.40  # m, the chair never drives further than this from where it started
     trim_margin: float = 0.03  # m, the chair this far past where the grab first reaches the item
     base_home_tol: float = 0.01  # m: the chair is back where it started
     chair_margin: float = 0.08
@@ -389,7 +389,7 @@ def corridor(
     s_max = min(line.s_end, a_max + b_max)
     ok = best >= min_clear
     why = "" if ok else f"{best * 100:.1f} cm from {where} (needs {min_clear * 100:.0f} cm)"
-    return Corridor(ok, why, a_max, b_max, s_max, best, where, k)
+    return Corridor(ok, why, a_max, b_max, s_max, best, where, k, joints)
 
 
 def _pairs(line, joints, b_max, clearance, step):
@@ -497,6 +497,150 @@ def fold_check(
     ok = best >= min_clear
     why = "" if ok else f"{best * 100:.1f} cm from {where} (needs {min_clear * 100:.0f} cm)"
     return Corridor(ok, why, 0.0, b_max, 0.0, best, where, k)
+
+
+def ride_check(q, b_cap: float, clearance, min_clear: float, step: float = 0.01) -> Corridor:
+    """The drive-in's check (the arm rides with the chair, chair 12-08 decision B): the arm held at
+    joints `q` while the chair drives up to b_cap, the fridge's boxes moved b toward the arm every
+    `step`. b_max: the last b with `min_clear` (0 when even b = 0 has not); min_clear / where: the
+    least clearance over [0, b_max] and where it was."""
+    best, where, k, b, b_ok = math.inf, "", 0, 0.0, None
+    stop = ""
+    while True:
+        c, what = clearance(q, b)
+        k += 1
+        if c < min_clear:
+            stop = f"{what} {c * 100:.1f} cm with the chair {b * 100:.0f} cm in"
+            break
+        b_ok = b
+        if c < best:
+            best, where = c, f"{what} with the chair {b * 100:.0f} cm in"
+        if b >= b_cap - 1e-9:
+            break
+        b = min(b + step, b_cap)
+    if b_ok is None:
+        return Corridor(False, f"already {stop}", 0.0, 0.0, 0.0, best, where, k)
+    return Corridor(True, stop, 0.0, b_ok, 0.0, best, where, k)
+
+
+def pregrasp_b(front, p_tool, target, forward, pregrasp: float) -> float:
+    """How far the chair has to drive (along `forward`) to bring the tool point, held in the chair
+    at p_tool (arm_mount), to the pre-grasp's depth: `pregrasp` in front of the target's (along the
+    front's normal)."""
+    n, _, _ = front_axes(front)
+    dn = float(np.asarray(forward, dtype=float) @ n)
+    if dn <= 0.05:
+        return math.inf
+    d_tool = float(itm.to_front(front, np.asarray(p_tool, dtype=float))[0])
+    d_pre = float(itm.to_front(front, np.asarray(target, dtype=float))[0]) - float(pregrasp)
+    return (d_pre - d_tool) / dn
+
+
+# ------------------------------------------------------------------ the drive-in
+
+DRIVE_CAP_MPS = 0.15  # the drive-in's speed cap near the fridge (chair_fence's clamp under it)
+DRIVE_MIN_MPS = 0.01  # a command under this is none (too slow to start the chair)
+READY_MARGIN_M = 0.005  # the drive-in's stop this far short of the pre-grasp distance (hall steps)
+
+
+@dataclass
+class DriveTick:
+    v: float  # the chair's forward speed to command (m/s)
+    b: float  # the chair's progress (odometry)
+    to_go: float  # how far the gripper still is from the pre-grasp distance (b_ready - b)
+    ready: bool  # Grab may be offered
+    at_fence: bool  # stopped by a fence short of the pre-grasp distance ("Can't get closer")
+    chair: str  # "", "forward", "back"
+
+
+@dataclass
+class ChairDrive:
+    """The drive-in (chair 12-08 decisions A and B): the arm holds its joints (it rides with the
+    chair: no stream, nothing compensated), so the gripper goes toward the item as the chair
+    drives. The stick drives the chair as in ENABLED (stick_twist on the MIB's active profile,
+    forward / back; its turn is not used: the corridor is checked straight ahead), capped at
+    DRIVE_CAP_MPS and clamped by chair_fence.allowed_speed ahead of b_stop (contact: it stops
+    MARGIN_COLLISION_M short of it) and of b_ready (the gripper at the pre-grasp distance, or as
+    near as the grab's window allows: READY_MARGIN_M short of it), each a hard stop the chair
+    can't pass even if this twist is its last (chair_fence.stopping_distance: odometry's age, the
+    MIB's pipeline, the wheels' lag, its timeout and braking). It closes in on b_ready; within
+    ready_tol and stopped, it stays stopped while the stick is held. Behind, braking to where it
+    started. Grab ready once b is within ready_tol of b_ready (and at least b_need), the chair
+    still. b_stop inf: no contact ahead short of b_ready. `odom0` the odometry pose b counts from;
+    `b0` b there. Pure."""
+
+    odom0: tuple
+    b_stop: float
+    b_ready: float
+    ready_tol: float
+    b0: float = 0.0
+    trace: list = field(default_factory=list)  # (t, b, v_cmd, to_go)
+    b_need: float = 0.0  # the grab reaches from here on: never ready before
+
+    def __post_init__(self):
+        self.fwd0 = np.array([math.cos(self.odom0[2]), math.sin(self.odom0[2])])
+        self.b = float(self.b0)
+        self.v_cmd = 0.0
+        self.v_meas = 0.0
+        self.t = 0.0
+        self.sent = []  # (t, |v_cmd|) over the last chair_fence.IN_FLIGHT_S
+        self.fenced = False  # pushed forward and stopped by a fence: held until the stick lets go
+
+    def chair_progress(self) -> float:
+        return self.b
+
+    def tick(self, dt, stick, profile, odom, odom_age) -> DriveTick:
+        """One tick: `stick` (x, y) or None, `profile` the MIB's active one, odometry (x, y, yaw)
+        and its age (s)."""
+        self.t += dt
+        b = self.b0 + float(
+            np.array([odom[0] - self.odom0[0], odom[1] - self.odom0[1]]) @ self.fwd0
+        )
+        self.v_meas += ((b - self.b) / max(dt, 1e-3) - self.v_meas) * 0.3
+        self.b = b
+        x, y = (0.0, 0.0) if stick is None else (float(stick[0]), float(stick[1]))
+        want, _ = stick_twist(x, y, profile)  # ENABLED's linear speed for this stick
+        self.sent = [(t, v) for t, v in self.sent if t >= self.t - cf.IN_FLIGHT_S]
+        in_flight = max([v for _, v in self.sent] + [abs(self.v_meas)])
+        contact = math.inf
+        if want > 0.0 and self.fenced:
+            v = 0.0  # stopped at a fence: no creeping on (the stick let go and pushed again may)
+        elif want > 0.0:
+            contact = DRIVE_CAP_MPS
+            if math.isfinite(self.b_stop):
+                contact = cf.allowed_speed(
+                    self.b_stop - b, odom_age, in_flight, cf.MARGIN_COLLISION_M, DRIVE_CAP_MPS
+                )
+            # the pre-grasp distance: a hard stop too (chair 12-08: the chair drove 21 cm against
+            # a 15 cm limit), at or short of it even if this twist is the last
+            ready = cf.allowed_speed(
+                self.b_ready - b, odom_age, in_flight, READY_MARGIN_M, DRIVE_CAP_MPS
+            )
+            v = min(want, contact, ready)
+        elif want < 0.0:  # back toward where it started (nothing to hit there): braking to it
+            ahead = b - abs(self.v_meas) * (TAU_PLANT + 0.05)
+            v = -min(-want, DRIVE_CAP_MPS, math.sqrt(2.0 * cf.DECEL_MPS2 * max(ahead, 0.0)))
+        else:
+            v = 0.0
+        if abs(v) < DRIVE_MIN_MPS:
+            v = 0.0
+        # held at a fence: the contact one, or arrived at the pre-grasp distance
+        self.fenced = want > 0.0 and (
+            self.fenced
+            or (v == 0.0 and (contact < DRIVE_MIN_MPS or b >= self.b_ready - self.ready_tol))
+        )
+        self.v_cmd = v
+        self.sent.append((self.t, abs(v)))
+        to_go = self.b_ready - b
+        fence = self.fenced and b < self.b_ready - self.ready_tol
+        ready = (
+            b >= max(self.b_ready - self.ready_tol, self.b_need)
+            and v == 0.0
+            and abs(self.v_meas) < STILL_MPS * 2
+        )
+        chair = "forward" if v > 0 else ("back" if v < 0 else "")
+        self.trace.append((self.t, b, v, to_go))
+        return DriveTick(v, b, to_go, ready, fence, chair)
 
 
 # ------------------------------------------------------------------ the stick

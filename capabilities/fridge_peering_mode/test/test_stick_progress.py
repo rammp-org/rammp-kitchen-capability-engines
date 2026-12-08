@@ -1,9 +1,9 @@
-"""R6 in every loop that waits on the stick: a user may hold it for minutes (driving the chair to the
-table with the can), and the orchestrator cancels a run silent for 120 s. Each loop is run on a
-virtual clock with the stick held for HELD_S, and must send progress at least every MAX_GAP_S
+"""R6 in every loop that waits on the stick: a user may hold it for minutes (driving the chair to
+the table with the can), and the orchestrator cancels a run silent for 120 s. Each loop is run on
+a virtual clock with the stick held for HELD_S, and must send progress at least every MAX_GAP_S
 (PROGRESS_S 5 s, throttled per tick, so 10 s is a fail with margin): the approach's drive-in and
-its exit countdown (base_follow.follow), the retreat's wheels-back and carry, and shelf view's
-choosing loop with its exit countdown and the let-go wait."""
+its exit countdown (base_follow.drive_in, and follow's), the retreat's wheels-back and carry, and
+shelf view's choosing loop with its exit countdown and the let-go wait."""
 
 import math
 import threading
@@ -55,17 +55,17 @@ class FakeBase:
 
 
 class FakeArm:
-    """go_to_preset takes home_at s of the virtual clock (the clock waits for it to return)."""
+    """The carry's move home takes home_at s of the virtual clock (the clock waits for it)."""
 
     def __init__(self, io, home_at=20.0):
         self.io, self.home_at = io, home_at
         self.called, self.go, self.done = threading.Event(), threading.Event(), threading.Event()
 
-    def go_to_preset(self, name, orientation_hold=0):
+    def move_home(self, item):
         self.called.set()
         self.go.wait(5.0)
         self.done.set()
-        return True
+        return True, ""
 
     def tick(self):
         if self.io.t >= self.home_at and self.called.is_set() and not self.done.is_set():
@@ -129,6 +129,7 @@ def session(monkeypatch, io):
     a._lost, a._log = lambda: "", types.SimpleNamespace(info=print, warning=print)
     a.p = replace(ap.ApproachParams(), base_enabled=True)
     a.max_turn = math.pi
+    a._carry_move = arm.move_home
     return a
 
 
@@ -151,7 +152,17 @@ def test_carry_with_the_stick_held_after_the_arm_is_home(monkeypatch):
     assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
 
 
-def test_approach_drive_in_with_the_stick_held(monkeypatch):
+@pytest.mark.parametrize("b_stop", [0.12, 50.0])  # at its stop all along; never there
+def test_approach_drive_in_with_the_stick_held(monkeypatch, b_stop):
+    io = FakeIo(stick=held(HELD_S, (0.0, 1.0)), buttons=[(HELD_S, bf.EXIT)], limit=HELD_S + 10.0)
+    a = session(monkeypatch, io)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), b_stop, b_stop, 0.05)
+    assert a.drive_in(d, CAN) == bf.EXIT
+    assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
+    assert all(p == ap.APPROACHING for _, p in io.progresses)
+
+
+def test_approach_follow_with_the_stick_held(monkeypatch):
     io = FakeIo(stick=held(HELD_S, (0.0, 1.0)), buttons=[(HELD_S, bf.EXIT)], limit=HELD_S + 10.0)
     a = session(monkeypatch, io)
     assert a.follow(FakeFollower(), CAN) == bf.EXIT

@@ -41,9 +41,9 @@ from capability_engine import (
 )
 from capability_engine.driver_state import Refused
 
+from . import body_layers, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
-from . import obstacles, poses, shelf_grab
 from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
@@ -267,21 +267,23 @@ PARAMS = {
     # approach_accel_mps2) straight from the look pose toward shelf_grab's grasp point, its
     # orientation held, to approach_start_out_m in front of the front (or approach_reach_handoff_m
     # from the arm's base axis). approach_chair off (the default): no chair motion at all, the grab
-    # straight from there, then back by the joints it went by. 2 with approach_chair, the stick's
-    # y (dead zone approach_deadzone) drives the chair forward / back (approach_base_speed_mps,
-    # approach_base_accel_mps2) while the gripper holds still in the room (odometry:
-    # approach_odom_topic, approach_base_frame), within the window where shelf_grab.can_reach holds,
-    # at most approach_base_max_m, its footprint approach_chair_boxes_m (6 numbers per box in
-    # arm.frame) kept approach_chair_margin_m off the cabinet and the open door, and only with the
-    # chair within approach_max_yaw_deg of square. Before anything moves, the line and the arm's
-    # fold as the chair closes in are checked on the sim: at least approach_corridor_clear_m from
-    # the fridge's boxes. Grab is offered with the chair in the window and still; the views'
-    # refine_item, then its grab. 5 the retreat with the item: the stick backs it out (the chair
-    # reverses once the tool is approach_clear_m out). Stops: the tool approach_track_stop_m off
-    # its reference, approach_force_stop_n, a joint turned approach_max_joint_turn_deg. Exits back
-    # out by themselves at approach_exit_speed_mps. approach_pregrasp_m, approach_grab_ready_m,
-    # approach_reach_max_m, approach_blend_m, approach_trim_margin_m and approach_height_offset_m
-    # shape the stick-driven allocation the retreat uses
+    # straight from there, then back by the joints it went by. 2 with approach_chair, the drive-in:
+    # the arm holds its joints and rides with the chair; the stick drives the chair as in ENABLED
+    # (the MIB's active profile; its turn ignored), capped at 0.15 m/s and stopping by itself short
+    # of contact (chair_fence; odometry: approach_odom_topic, approach_base_frame), until the
+    # gripper is approach_pregrasp_m from the grasp point ("Grab ready"), within the window where
+    # shelf_grab.can_reach holds, at most approach_base_max_m, its footprint approach_chair_boxes_m
+    # (6 numbers per box in arm.frame) kept approach_chair_margin_m off the cabinet and the open
+    # door, and only with the chair within approach_max_yaw_deg of square. Before anything moves,
+    # the line and the arm riding in are checked on the sim: at least approach_corridor_clear_m
+    # from the fridge's boxes, 10 cm from the user (move_guard). Grab is offered at the pre-grasp
+    # distance with the chair still; the views' refine_item, then its grab. 5 the retreat with the
+    # item: the stick backs it out (the chair reverses once the tool is approach_clear_m out).
+    # Stops: the tool approach_track_stop_m off its reference, approach_force_stop_n, a joint
+    # turned approach_max_joint_turn_deg. Exits back out by themselves at approach_exit_speed_mps.
+    # approach_pregrasp_m, approach_grab_ready_m, approach_reach_max_m, approach_blend_m,
+    # approach_trim_margin_m and approach_height_offset_m shape the stick-driven allocation the
+    # retreat uses
     "approach_enabled": False,
     "approach_chair": False,
     "approach_speed_mps": 0.10,
@@ -297,7 +299,7 @@ PARAMS = {
     "approach_blend_m": 0.05,
     "approach_base_speed_mps": 0.15,
     "approach_base_accel_mps2": 0.08,
-    "approach_base_max_m": 0.15,
+    "approach_base_max_m": 0.40,
     "approach_trim_margin_m": 0.03,
     "approach_chair_margin_m": 0.08,
     # gen_1_5's chair (approach.CHAIR_BOXES_GEN_1_5, from fridge's base_close.py)
@@ -321,6 +323,11 @@ PARAMS = {
         -0.52,
         0.41,
     ],
+    # the user's near forearm and hand on the armrest (cuRobo's person layer has no arms): centre
+    # x, y, z then size x, y, z (m, arm_mount) per box; every approach and grab move keeps 10 cm
+    # off it (no nearer than its start or end, when that is nearer). gen_1_5: 37 x 9 x 8 cm on
+    # the near armrest pad, as the twin measures it (12-08 chair repro)
+    "approach_forearm_box_m": [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08],
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,
     "approach_force_stop_n": 12.0,
@@ -538,6 +545,10 @@ def _problems(cfg) -> list[str]:
             out.append("approach_corridor_clear_m must be >= 0")
         if not 0.03 <= cfg["approach_retreat_clear_m"] <= 0.5:
             out.append("approach_retreat_clear_m must be in [0.03, 0.5]")
+        try:
+            body_layers.forearm_boxes(cfg["approach_forearm_box_m"])
+        except (TypeError, ValueError) as exc:
+            out.append(str(exc))
     out += obstacles.problems(cfg)
     out += shelf_grab.problems(cfg)
     try:

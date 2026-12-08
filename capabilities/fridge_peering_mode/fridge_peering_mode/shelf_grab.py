@@ -53,8 +53,8 @@ is and the gripper as it was (their code's own contract); a cancel stops the mot
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from contextlib import contextmanager
+from functools import lru_cache
 
 import numpy as np
 
@@ -702,6 +702,7 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                 )
             swap["nearest_pre"] = solved_pre(grasp, targets, q_now, solved)
             checked, raise_ok = wrist_policy(solved, cfg, log)
+            body_check_streams(arm, solved)
             if raise_ok is not None and raise_ok < lift - 1e-6:
                 if raise_ok < float(cfg["grab_min_raise_m"]):
                     raise GrabRefused(
@@ -848,9 +849,14 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
     """`found` (presolve_pres') as solved_pre and wrist_policy read it: per target (joints, change,
     wrist) or why not. The first candidate, in stand-off order, that cuRobo plans to from q_now
     (arm.plan_to_joints, at most PRE_PLANS tried) is the one #142 gets; the stand-offs before it
-    answer why they were passed over. GrabRefused, nothing moved, when none is."""
+    answer why they were passed over. With a body check on the arm (move_guard.GuardedArm: the
+    approach), a plan that comes too near the user or the seat is passed over too. GrabRefused,
+    nothing moved, when none is."""
     out, why, tried, chosen = [], [], 0, False
+    from .move_guard import MoveRefused
+
     plan_to = getattr(arm, "plan_to_joints", None)
+    body = getattr(arm, "check_path", None)  # move_guard.GuardedArm's (the approach)
     for _target, got in zip(targets, found, strict=True):
         if chosen:
             out.append("not needed")
@@ -874,6 +880,14 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
                 if not plan.success:
                     passed.append(f"cuRobo: {plan.message}")
                     continue
+                if body is not None:
+                    try:
+                        body(
+                            plan.q, "grab: view -> pre-grasp (cuRobo's plan, previewed)", "preview"
+                        )
+                    except MoveRefused as e:
+                        passed.append(f"the body check: {e}")
+                        continue
             log(
                 f"grab: pre-grasp {np.degrees(change):.0f} deg from the arm's joints, "
                 f"{c * 100:.1f} cm clear ({where})" + (", cuRobo plans to it" if plan_to else "")
@@ -888,6 +902,28 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
     if not chosen:
         raise GrabRefused("no usable pre-grasp: " + " | ".join(why))
     return out
+
+
+def body_check_streams(arm, solved) -> None:
+    """With a body check on the arm (move_guard.GuardedArm: the approach), #142's push and raise
+    (streams: their joints known only as predicted, pre_grasp's joint paths from the chosen
+    pre-grasp) checked against the user and the seat before anything moves; each passing check
+    lets one stream open. GrabRefused, nothing moved, when a prediction is missing or too near."""
+    from .move_guard import MoveRefused
+
+    body = getattr(arm, "check_path", None)
+    if body is None:
+        return
+    got = next((g for g in solved if not isinstance(g, str)), None)
+    w = got[2] if got is not None and len(got) >= 3 else {}
+    for k in ("push", "raise"):
+        path = w.get(k)
+        if not path or len(path) < 2 or len(path[1]) == 0:
+            raise GrabRefused(f"the {k}: no predicted joints to check against the user")
+        try:
+            body(np.asarray(path[1], dtype=float), f"grab: the {k} (predicted joints)", "stream")
+        except MoveRefused as e:
+            raise GrabRefused(str(e)) from e
 
 
 def solved_pre(grasp, targets, q_now, solved):

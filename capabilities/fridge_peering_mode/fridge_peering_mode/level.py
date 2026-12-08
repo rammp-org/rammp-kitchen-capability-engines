@@ -170,25 +170,32 @@ def make(arm, T_cam_G, tool_z: float, log):
         return None
 
 
-def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log):
+def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik=True):
     """The look-at's plan to the camera at T_S_cam (the tool at T_S_G), from `start`. With a Level
     `lv`: to the joints of a local IK from start (plan_to_joints), else plan_to_pose; then
-    levelled (logged). Without one: plan_to_pose, as it was."""
+    levelled (logged). Without one: plan_to_pose, as it was. `free_ik` False (the approach): never
+    plan_to_pose (cuRobo's own IK, which can pick another branch: chair 12-08, from J4 at -142 deg
+    "close to Chris's space"): no local goal or no joint plan is a failed plan."""
+    from types import SimpleNamespace
+
     from . import geometry as geo
 
     def by_pose():
         return arm.plan_to_pose(T_S_G[:3, 3], geo.matrix_to_quat(T_S_G[:3, :3]), start)
 
+    def failed(why):
+        log.info(f"look-at: {why}: refused (no cuRobo free IK here)")
+        return SimpleNamespace(success=False, message=f"{why} (no cuRobo free IK here)")
+
     if lv is None:
-        return by_pose()
+        return by_pose() if free_ik else failed("no local IK (no arm chain)")
     q_goal, why = lv.goal(T_S_cam, start)
     plan = arm.plan_to_joints(q_goal, start) if q_goal is not None else None
     if plan is None or not plan.success:
-        log.info(
-            "look-at: "
-            + (f"no local IK goal ({why})" if q_goal is None else f"no joint plan ({plan.message})")
-            + ": cuRobo's own IK"
-        )
+        text = f"no local IK goal ({why})" if q_goal is None else f"no joint plan ({plan.message})"
+        if not free_ik:
+            return failed(text)
+        log.info(f"look-at: {text}: cuRobo's own IK")
         plan = by_pose()
     if not plan.success:
         return plan

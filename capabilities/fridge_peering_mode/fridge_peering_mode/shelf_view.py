@@ -237,7 +237,7 @@ class ShelfView:
         if pose is None:  # no plan to it: nothing moved, choose again
             why = getattr(self.views, "grab_why", "") or "no plan to it"
             self.io.warn(f"shelf view: {item.item_id} not grabbed, nothing moved: {why}")
-            self._set_note(f"Can't reach the {item.cls}")
+            self._set_note(getattr(self.views, "grab_note", "") or f"Can't reach the {item.cls}")
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
@@ -257,7 +257,9 @@ class ShelfView:
 
     def _exit(self, why: str, message: str = "", home: bool = True) -> dict:
         io = self.io
-        io.info(f"shelf view: exit ({why}): " + ("the arm goes home" if home else "the arm is home"))
+        io.info(
+            f"shelf view: exit ({why}): " + ("the arm goes home" if home else "the arm is home")
+        )
         if home:
             panel = (f"{message}. " if message else "") + "Going home: the arm is moving."
             self._show(EXITING, message=message or "Going home", panel=panel)

@@ -10,6 +10,7 @@ import math
 import numpy as np
 import pytest
 from fridge_peering_mode import approach as ap
+from fridge_peering_mode import chair_fence as cf
 from fridge_peering_mode.items import Item
 from scipy.spatial.transform import Rotation
 
@@ -386,7 +387,7 @@ def test_chair_window_from_the_grabs_reach():
     # never past the chair's room
     assert ap.chair_window(lambda b: (True, ""), 0.03, P)[1] == pytest.approx(0.03)
     # out of reach within the chair's room (or approach_base_max_m): refused, with the reason
-    need, most, why = ap.chair_window(lambda b: (b >= 0.3, "1.30 m from the arm"), 0.4, P)
+    need, most, why = ap.chair_window(lambda b: (b >= 0.45, "1.30 m from the arm"), 0.5, P)
     assert need is None and "1.30 m" in why
     need, _, why = ap.chair_window(window, 0.4, ap.ApproachParams(base_enabled=False))
     assert need is None and "may not follow" in why
@@ -541,3 +542,149 @@ def test_the_held_item_or_the_gripper_whichever_reaches_further():
     p = np.array([0.85, 0.0, 0.3])  # the tool point 5 cm in
     assert ap.held_depth(front, p, can) == pytest.approx(0.05 + ap.FINGER_M)
     assert ap.held_depth(front, p, tub) == pytest.approx(0.05 + 0.08)
+
+
+# ------------------------------------------------------------------ the drive-in (chair 12-08)
+
+
+def drive(d, stick, seconds, profile=0, dt=0.05, delay_s=0.05, tau=0.25, x0=0.0):
+    """ChairDrive on a lagging chair (its twist delay_s late, its speed lagged tau): rows of (t, b,
+    v_cmd, v_chair, tick)."""
+    x, v, queue, rows = x0, 0.0, [], []
+    for k in range(int(round(seconds / dt))):
+        t = k * dt
+        tk = d.tick(dt, stick(t), profile, (x, 0.0, 0.0), 0.05)
+        queue.append((t + delay_s, tk.v))
+        want = next((c for ts, c in reversed(queue) if ts <= t), 0.0)
+        v += (want - v) * dt / (tau + dt)
+        x += v * dt
+        rows.append((t, x, tk.v, v, tk))
+    return rows
+
+
+def test_drive_in_the_arm_rides_with_the_chair_to_the_pre_grasp_distance():
+    # the chair run 12-08: front 0.97 m, the can's grasp point 1.048 m along x; the arm's joints
+    # held at the line's end (the tool 0.15 m out), so the gripper moves with the chair
+    fr = front(origin=(0.97, 0.0, 0.27))
+    target = np.array([1.048, -0.065, 0.415])
+    p_tool = np.array([0.82, -0.065, 0.415])  # in the chair's frame: fixed
+    fwd = np.array([1.0, 0.0, 0.0])
+    b_ready = ap.pregrasp_b(fr, p_tool, target, fwd, P.pregrasp)
+    assert b_ready == pytest.approx(0.128, abs=1e-6)
+    tol = P.grab_ready
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, b_ready, tol)  # the ride clear to 40 cm
+    rows = drive(d, lambda t: (0.0, 1.0), 8.0)  # full stick forward all along
+    # the gripper's distance to the pre-grasp point over time: down, never past it
+    gap = [float(target[0] - P.pregrasp - (p_tool[0] + b)) for _, b, *_ in rows]
+    assert gap[0] == pytest.approx(b_ready, abs=1e-6)
+    assert all(g2 <= g1 + 1e-9 for g1, g2 in zip(gap, gap[1:], strict=False))
+    assert min(gap) >= 0.0  # never past the pre-grasp distance
+    assert min(gap) <= tol  # ... and within the ready tolerance of it
+    assert max(abs(r[2]) for r in rows) <= ap.DRIVE_CAP_MPS + 1e-9
+    ready = [r[0] for r in rows if r[4].ready]
+    assert ready and all(r[4].ready for r in rows if r[0] >= ready[0])  # stays ready, stopped
+    assert rows[-1][3] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_drive_in_stops_short_of_contact_even_at_full_stick():
+    # the ride check stops it short (b_stop 6 cm) of the pre-grasp distance (10 cm): never past it,
+    # the fence's margin kept, never ready
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, 0.03)
+    rows = drive(d, lambda t: (0.0, 1.0), 6.0, profile=2)
+    assert max(b for _, b, *_ in rows) <= 0.06 - ap.cf.MARGIN_COLLISION_M + 0.005
+    assert rows[-1][4].at_fence and not any(r[4].ready for r in rows)
+
+
+@pytest.mark.parametrize(
+    "profile, y, want",
+    [
+        (0, 0.3, 0.105),  # LOW: 0.35 m/s full stick, as ENABLED
+        (1, 0.1, 0.075),  # MEDIUM
+        (0, 1.0, 0.15),  # capped near the fridge
+        (2, 0.5, 0.15),
+        (0, -0.3, -0.105),  # back (the chair 1 m in: nothing to brake for yet)
+    ],
+)
+def test_drive_in_maps_the_stick_as_enabled(profile, y, want):
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 5.0, 5.0, 0.03)
+    d.tick(0.05, (0.0, 0.0), profile, (1.0, 0.0, 0.0), 0.0)  # settled 1 m in
+    d.v_meas = 0.0
+    tk = d.tick(0.05, (0.0, y), profile, (1.0, 0.0, 0.0), 0.0)
+    assert tk.v == pytest.approx(want, abs=1e-9)
+    assert tk.v == pytest.approx(
+        math.copysign(min(abs(ap.stick_twist(0.0, y, profile)[0]), ap.DRIVE_CAP_MPS), y)
+    )
+
+
+def test_drive_in_back_brakes_to_where_it_started():
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.2, 0.2, 0.03)
+    rows = drive(d, lambda t: (0.0, -1.0), 6.0, x0=0.12)
+    assert min(b for _, b, *_ in rows) >= -0.01
+    assert rows[-1][1] == pytest.approx(0.0, abs=0.01)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.2, 0.2, 0.03)
+    assert d.tick(0.05, (0.0, -1.0), 0, (0.0, 0.0, 0.0), 0.0).v == 0.0  # home: nothing
+
+
+def test_ride_check_finds_where_the_held_arm_meets_the_fridge():
+    def clearance(q, b):
+        return 0.10 - b, "the gripper vs the shelf"
+
+    c = ap.ride_check(np.zeros(7), 0.4, clearance, 0.02)
+    assert c.ok and c.b_max == pytest.approx(0.08) and "the shelf" in c.why
+    assert c.min_clear == pytest.approx(0.02)
+    c = ap.ride_check(np.zeros(7), 0.05, clearance, 0.02)  # clear all the way to the cap
+    assert c.ok and c.b_max == pytest.approx(0.05) and c.why == ""
+    c = ap.ride_check(np.zeros(7), 0.4, lambda q, b: (0.01, "the door"), 0.02)
+    assert not c.ok and c.b_max == 0.0 and "already" in c.why
+
+
+def drive_mib(d, stick, seconds, mib, profile=0, last_tick=None):
+    """ChairDrive on test_chair_fence's MIB model (LOW: 0.5 m/s^2 up and down, 0.3 s wheel lag,
+    the 300 ms twist timeout, 4.6 mm hall-step odometry arriving late): a twist every 50 ms, none
+    after `last_tick` (the node died). Rows of (t, x, v_cmd, tick)."""
+    from test_chair_fence import DT
+
+    rows, tick = [], 0
+    while mib.t < seconds:
+        if round(mib.t / DT) % round(cf.TWIST_PERIOD_S / DT) == 0 and (
+            last_tick is None or tick <= last_tick
+        ):
+            x, at = mib.odom
+            tk = d.tick(cf.TWIST_PERIOD_S, stick(mib.t), profile, (x, 0.0, 0.0), mib.t - at)
+            mib.twist(tk.v)
+            rows.append((mib.t, mib.x, tk.v, tk))
+            tick += 1
+        mib.step()
+    return rows
+
+
+@pytest.mark.parametrize("b_ready", [0.05, 0.128, 0.30])
+@pytest.mark.parametrize("profile", [0, 2])
+def test_drive_in_never_overshoots_the_pre_grasp_distance_on_the_mib(b_ready, profile):
+    # chair 12-08: the chair drove 21 cm against a 15 cm limit. On the MIB's LOW response (0.5
+    # m/s^2, 0.3 s wheel lag, twist timeout) at full stick: never more than 2 cm past the
+    # pre-grasp distance (in the model: not past it at all), whenever the node's twists stop, and
+    # with it alive it closes in to "Grab ready" and stays there
+    from test_chair_fence import Mib
+
+    worst = -math.inf
+    for last in [*range(0, 80, 3), None]:
+        d = ap.ChairDrive((0.0, 0.0, 0.0), math.inf, b_ready, P.grab_ready)
+        rows = drive_mib(d, lambda t: (0.0, 1.0), 8.0, Mib(), profile, last)
+        worst = max(worst, max(r[1] for r in rows) - b_ready)
+    assert worst <= 0.0, f"{worst * 1000:.1f} mm past"
+    assert worst > -P.grab_ready  # alive: within Grab ready's tolerance
+    ready = [r[0] for r in rows if r[3].ready]
+    assert ready and all(r[3].ready for r in rows if r[0] >= ready[0])
+    assert max(abs(r[2]) for r in rows) <= ap.DRIVE_CAP_MPS + 1e-9
+
+
+def test_drive_in_contact_fence_on_the_mib():
+    # contact 6 cm ahead, the pre-grasp distance past it: stops MARGIN_COLLISION_M short of contact
+    from test_chair_fence import Mib
+
+    for last in [*range(0, 60, 3), None]:
+        d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, P.grab_ready)
+        rows = drive_mib(d, lambda t: (0.0, 1.0), 6.0, Mib(), 2, last)
+        assert max(r[1] for r in rows) <= 0.06 - cf.MARGIN_COLLISION_M + 1e-9
+    assert rows[-1][3].at_fence and not any(r[3].ready for r in rows)

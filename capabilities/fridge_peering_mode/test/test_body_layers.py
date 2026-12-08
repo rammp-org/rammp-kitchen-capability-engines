@@ -118,3 +118,48 @@ def test_bodies_made_once(arm):
     n = pb.getNumBodies(physicsClientId=c)
     bl.clear_of_body([HOME, HOME], arm, MARGIN)
     assert pb.getNumBodies(physicsClientId=c) == n
+
+
+def test_home_against_the_person_and_the_seat(arm):
+    # the approach's rule (move_guard, chair 12-08): 10 cm from the person's boxes as written, 1 cm
+    # from the padded seat. Home passes: the upper arm 10.6 cm from the lap (8.6 padded)
+    got = bl.check_path([HOME], arm)
+    assert got.ok and got.person_at == "arm_half_arm_1_link vs person/lap"
+    assert got.person_m == pytest.approx(0.106, abs=0.003)
+    assert got.seat_m == pytest.approx(0.030, abs=0.003)
+    padded = bl.load_boxes(layers=("person",))
+    assert bl.clear_of_body([HOME], arm, 0.0, padded)[1] == pytest.approx(0.086, abs=0.003)
+
+
+def test_a_path_within_10_cm_of_the_person_is_refused(arm):
+    # from home, the elbow (J4) bent 20 deg: the fingertips come down to 6.8 cm over the lap. Its
+    # ends alone pass the seat; the path is refused on the person
+    path = [HOME, HOME + np.radians([0, 0, 0, -20, 0, 0, 0])]
+    got = bl.check_path(path, arm)
+    assert not got.ok and got.person_m < bl.PERSON_CLEAR_M
+    assert got.person_at == "arm_robotiq_85_right_finger_tip_link vs person/lap"
+    assert "needs 10 cm" in got.why and got.points >= 11
+    assert bl.check_path(path[:1] + [HOME + np.radians([0, 0, 0, -5, 0, 0, 0])], arm).ok
+
+
+# the twin's chair repro (12-08): its look-at and the line's end (rammp-demo-evidence
+# 2026-12-08-shelf-view-twin/18-chair-repro/personclear.json), and the forearm it measured against
+TWIN_LOOKAT = np.radians([29.9, -112.1, 202.4, -125.0, -20.0, -75.5, 110.7])
+TWIN_LINE_END = np.radians([8.5, -45.0, 172.8, -128.1, -26.1, 3.8, 108.2])
+FOREARM = [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08]
+
+
+def test_out_of_the_look_at_without_passing_over_the_forearm(arm):
+    from fridge_peering_mode import base_follow as bf
+
+    fa = bl.forearm_boxes(FOREARM)
+    # the look-at is 5.2 cm from the forearm, home 7.1: the rule is "no nearer than that"
+    assert bl.clear_of_body([TWIN_LOOKAT], arm, 0.0, fa)[1] == pytest.approx(0.052, abs=0.002)
+    assert bl.clear_of_body([HOME], arm, 0.0, fa)[1] == pytest.approx(0.071, abs=0.002)
+    paths = dict(bf.joint_paths(TWIN_LOOKAT, TWIN_LINE_END))
+    line = bl.check_path(paths["a joint line"].q, arm, forearm=fa)
+    assert not line.ok and "forearm" in line.why and line.forearm_m < 0.04
+    up = bl.check_path(paths["J2, J6 first, then the rest"].q, arm, forearm=fa)
+    assert up.ok and up.forearm_m >= 0.05 and up.person_m >= bl.PERSON_CLEAR_M
+    # and its reverse, the way back
+    assert bl.check_path(paths["J2, J6 first, then the rest"].q[::-1], arm, forearm=fa).ok
