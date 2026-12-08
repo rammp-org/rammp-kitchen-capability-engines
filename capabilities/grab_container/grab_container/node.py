@@ -247,8 +247,7 @@ class Capability(CapabilityEngine):
             if not lo <= value <= hi:
                 raise ValueError(f"{name} {value}: must be in [{lo:.4g}, {hi:.4g}]")
             setattr(free_space, const, value)
-        if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
-            raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
+        grasp.check_stream_speed_scale(grasp.STREAM_SPEED_SCALE)
         if self.cfg["grasp_source"] not in grasp.GRASP_SOURCES:
             raise ValueError(f"grasp_source {self.cfg['grasp_source']!r}: one of {grasp.GRASP_SOURCES}")
         sweep = list(self.cfg["approach_sweep_deg"])

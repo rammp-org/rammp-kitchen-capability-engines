@@ -125,6 +125,31 @@ APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to th
 STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
 STREAM_RAISE_SPEED_MPS = 0.015
 STREAM_SPEED_SCALE = 1.0  # scales both streamed speeds above and stream.ROT_SPEED_RADPS
+# the fastest any streamed move may go on average, scaled: the approach at stream_speed_scale's limit 2.5 (3x, 6 cm/s,
+# tripped the tracking stop on gen_1_5)
+STREAM_MAX_MPS = 0.05
+
+
+def check_stream_speed_scale(scale):
+    """ValueError unless stream_speed_scale `scale` is in (0, 2.5] and keeps every streamed move's average speed at
+    most STREAM_MAX_MPS (the hybrid raise, the fastest, at most 1.67x)."""
+    if not 0 < scale <= 2.5:  # 3x tripped the tracking stop on gen_1_5
+        raise ValueError(f"stream_speed_scale {scale}: must be in (0, 2.5]")
+    name, fastest = max(
+        [
+            ("the streamed approach", STREAM_APPROACH_SPEED_MPS),
+            ("the streamed raise", STREAM_RAISE_SPEED_MPS),
+            ("the hybrid raise", HYBRID_RAISE_SPEED_MPS),
+        ],
+        key=lambda item: item[1],
+    )
+    if scale * fastest > STREAM_MAX_MPS + 1e-12:
+        raise ValueError(
+            f"stream_speed_scale {scale}: {name} would stream at {scale * fastest * 100:.1f} cm/s on average, over "
+            f"{STREAM_MAX_MPS * 100:.0f} cm/s (the approach at 3x, 6 cm/s, tripped the tracking stop on gen_1_5): at "
+            f"most {STREAM_MAX_MPS / fastest:.2f}"
+        )
+
 
 # Custom scan pose, captured from /joint_states (already in RADIANS — no np.radians()).
 # Camera looks at the box; joints are mid-range (joint 4 off its limit). To change it:

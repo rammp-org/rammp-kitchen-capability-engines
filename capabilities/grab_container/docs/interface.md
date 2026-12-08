@@ -85,7 +85,9 @@ the run starts with the first two steps below and finds the container itself.
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
        planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), at 3 cm/s on average (5 s,
        twice the streamed route's raise), its force stop at 20 N (the held container's weight and the chair's shake
-       read 11-13 N). A stop holds the grip where it stopped.
+       read 11-13 N). A stop holds the grip where it stopped. `stream_speed_scale` scales it too: the node refuses
+       to start with a scale that takes any streamed move over 5 cm/s (`STREAM_MAX_MPS`; the approach at 3x, 6 cm/s,
+       tripped the tracking stop), so at most 1.67.
 1. **Return:** once the container is raised, back to the driver's `home` preset
    (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
    lifted the container at, so the container stays as level as it was on the
