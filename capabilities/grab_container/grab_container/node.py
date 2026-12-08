@@ -17,8 +17,12 @@ Action `grab`:
               counter.
      streamed (default): one streamed move (grasp.stream) from the view into the grasp, through the
               pre-grasp corner rounded to `approach_radius_m`, and a streamed raise straight up.
+     hybrid: cuRobo to the pre-grasp as a joint goal (the IK solution nearest the view's), a streamed
+              straight push into the grasp and a streamed raise straight up (docs/interface.md).
+     The route is the goal's `route`, or the node's `default_route` (the UI's tap sends none).
   4. return: once raised, back to the driver's `home` preset holding the container's tilt
-     (self.arm.go_to_preset, orientation_hold=HOLD_LEVEL). Not raised, or refused: it holds where it is.
+     (self.arm.go_to_preset, orientation_hold=HOLD_LEVEL). Refused by the planner: a streamed back-off
+     and cuRobo to a carry pose (_carry). Not raised, or failed while moving: it holds where it is.
 The detector loads in the background from the node's start. Every other move is a cuRobo move
 (self.arm.go_to_*); the goal's `impedance` runs those on the driver's joint impedance controller
 (`impedance_gains`) instead of stiff position control. Action `park`: the scan
@@ -56,6 +60,13 @@ from . import free_space, grasp, route_check, scene, ui_text
 # after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
 # (the segmenter and odom3d take ~0.2-0.3 s from frame to table_clear)
 FREE_SPACE_SETTLE_S = 0.6
+# the return's fallback when cuRobo refuses home: a streamed back-off along the push line, then a carry pose
+BACK_OFF_M = 0.08  # back the way the push came in (the 8 cm push), at the raised height
+BACK_OFF_SPEED_MPS = 0.02
+# Tool positions (arm_mount, m) the held container is carried to, first planned wins: off the counter's edge beside the
+# user's knee, ~13 cm above the lap: level at the container's heading, joints in limits, > 40 mm from the seat and
+# person boxes (searched in demo-twin, 2026-12-07; the first reached on gen_1_5 the same day).
+CARRY_POSES = ((0.45, 0.05, 0.45), (0.40, 0.0, 0.45), (0.45, 0.0, 0.45), (0.40, 0.05, 0.50), (0.45, 0.05, 0.50))
 # free_space.py's constants the node's parameters set: parameter -> (constant, lowest, highest)
 FREE_SPACE_PARAMS = {
     "free_space_corridor_length_m": ("CORRIDOR_LENGTH_M", 0.05, 0.6),
@@ -95,6 +106,8 @@ PARAMS = {
     "approach_sweep_deg": [0.0, 90.0],  # counter-clockwise from the point nearest the arm's base, seen from above
     #   (negative: clockwise, toward the arm's side of the chair)
     "approach_step_deg": 15.0,
+    # the route of a goal without a "route" param (grasp.ROUTES; the UI's tap sends none): streamed, planned or hybrid
+    "default_route": grasp.ROUTES[0],
     "table_clear_topic": free_space.TABLE_CLEAR_TOPIC,
     # an executing grab goes home before it reads the free space, and uses a table_clear from after it got there:
     # an arm parked low over the table is in the scene camera's view, hides the table and marks it not clear
@@ -244,6 +257,8 @@ class Capability(CapabilityEngine):
                 f"approach_sweep_deg {sweep} / approach_step_deg {self.cfg['approach_step_deg']}: "
                 "[lo, hi] with -180 <= lo < hi <= 180, and a step > 0"
             )
+        if self.cfg["default_route"] not in grasp.ROUTES:
+            raise ValueError(f"default_route {self.cfg['default_route']!r}: one of {grasp.ROUTES}")
         if not 1 <= int(self.cfg["gpd_threads"]) <= (os.cpu_count() or 1):
             raise ValueError(f"gpd_threads {self.cfg['gpd_threads']}: must be in [1, {os.cpu_count()}]")
         self.get_logger().info(
@@ -305,7 +320,7 @@ class Capability(CapabilityEngine):
                 self.model = ThreadPoolExecutor(1).submit(self._load_model)
             gains = self.cfg["impedance_gains"]
             motion = {"control_mode": IMPEDANCE, "gains": gains} if params.get("impedance") else {}
-            route = params.get("route", grasp.ROUTES[0])
+            route = params.get("route", self.cfg.get("default_route", grasp.ROUTES[0]))
             radius = params.get("approach_radius_m", grasp.APPROACH_RADIUS_M)
             if route not in grasp.ROUTES or not isinstance(radius, int | float) or radius < 0:  # dry runs too
                 raise EngineError(
@@ -657,6 +672,28 @@ class Capability(CapabilityEngine):
             )
         else:
             q_view = grasp.view_joints(self.arm, pos, quat, c, yaw, self.arm.raw_joints(), log)
+            if (
+                route == "hybrid"
+                and not self.mock
+                and (q_view is None or np.degrees(q_view[1]) > grasp.VIEW_J2_MAX_DEG)
+            ):
+                # the view in the grabbing shape (shoulder back), nearest where the arm is: from a view with the
+                # shoulder forward the pre-grasp is far away or dives (gen_1_5 2026-12-07: view J2 -6, into the table)
+                found = grasp.ik_near(
+                    route_check.ToolModel(self.arm.robot_description()),
+                    pos,
+                    quat,
+                    self.arm.raw_joints(),
+                    seeds=40,
+                    j2_max_deg=grasp.VIEW_J2_MAX_DEG,
+                    spread=1.0,
+                )
+                was = "none" if q_view is None else f"J2 {np.degrees(q_view[1]):.0f}"
+                if found is None:
+                    raise grasp.Abort(f"view: no view in the grabbing shape (cuRobo's: {was}) -- move the container")
+                q_view = found[0]
+                joints = np.round(np.degrees(q_view)).astype(int).tolist()
+                log(f"view re-solved in the grabbing shape (cuRobo's: {was}): {joints}")
             if q_view is not None:
                 ok = self.arm.go_to_joint_config(q_view, "view", **motion)
             else:
@@ -697,12 +734,50 @@ class Capability(CapabilityEngine):
             pace()
             ctx.progress("return", 95.0)
             grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
-            log(
-                "home, holding"
-                if grabbed["returned"]
-                else f"return skipped ({self.arm.last_error}) -- holding in place"
-            )
+            if grabbed["returned"]:
+                log("home, holding")
+            elif not self.mock and "PLANNING_FAILED" in (self.arm.last_error or ""):
+                # home refused at planning (PRESET_SHAPE: carried level, the arm cannot take home's shape):
+                # a streamed back-off along the push line, then cuRobo to the first carry pose it plans, held level
+                grabbed.update(self._carry(grabbed, log, motion))
+            else:
+                log(f"return skipped ({self.arm.last_error}) -- holding in place")
         return {**located, **grabbed}
+
+    def _carry(self, grabbed, log, motion):
+        """After a refused return home: BACK_OFF_M straight back along the approach on the ee_twist stream (the
+        line the push came in on, lifted; the force stop on), then go_to_ee_pose to the first of CARRY_POSES that
+        cuRobo plans, the tool's orientation as held (level) and held level on the way. A stop, or a move that fails
+        once it has started, holds where the arm is."""
+        why = self.arm.last_error
+        ee = np.asarray(self.arm.get_state()["ee_pos"], dtype=float)
+        p, quat = ee[:3], ee[3:7]
+        h = np.array([*np.asarray(grabbed.get("approach", [0, 0, 1]), dtype=float)[:2], 0.0])
+        out = {"backed_off": False, "carried_to": None}
+        if np.linalg.norm(h) < 1e-6:
+            log(f"return skipped ({why}) -- holding in place (no horizontal approach to back off along)")
+            return out
+        p_back = p - BACK_OFF_M * h / np.linalg.norm(h)
+        log(f"return home refused ({why}) -- streaming {BACK_OFF_M * 100:.0f} cm back to {np.round(p_back, 3)}")
+        try:
+            out["back_off_stream"] = grasp.stream.stream_move(
+                self.arm, grasp.stream.FilletPath(p, None, p_back), quat, BACK_OFF_SPEED_MPS, "back off", log
+            )
+            out["backed_off"] = True
+        except grasp.stream.Abort as e:
+            log(f"back off stopped ({e}) -- holding in place")
+            return out
+        for target in CARRY_POSES:
+            if self.arm.go_to_ee_pose(np.asarray(target), quat, "carry", orientation_hold=HOLD_LEVEL, **motion):
+                out["carried_to"] = list(target)
+                log(f"carried to {list(target)}, holding level")
+                return out
+            if "PLANNING_FAILED" not in (self.arm.last_error or ""):  # it moved and then failed: stay put
+                log(f"carry to {list(target)} failed ({self.arm.last_error}) -- holding in place")
+                return out
+            log(f"carry to {list(target)} refused at planning -- the next")
+        log("no carry pose planned -- holding where the back-off ended")
+        return out
 
     def _camera(self, tfbuf, color_topic, info_topic, depth_topic, frame=""):
         from .camera import Camera
