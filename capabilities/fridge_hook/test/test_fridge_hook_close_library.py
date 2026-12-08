@@ -67,11 +67,15 @@ def test_used_only_when_built_with_these_settings(tmp_path):
     path = tmp_path / "close_library.jsonl"
     lib = build([], expected)
     path.write_text(close_library.dumps(lib))
-    logs = []
-    assert CloseLibrary.load(path, expected, log=logs.append) is not None
-    assert CloseLibrary.load(path, dict(expected, close_search_sha256="other"), log=logs.append) is None
-    assert "built with other close_search_sha256" in logs[-1]
-    assert CloseLibrary.load(tmp_path / "missing.jsonl", expected, log=logs.append) is None
+    info, warn = [], []
+    assert CloseLibrary.load(path, expected, log=info.append, warn=warn.append) is not None
+    assert "planned doors" in info[-1] and not warn
+    # not used (built with other settings, or missing): a warning, so a run without it is visible
+    other = dict(expected, close_search_sha256="other")
+    assert CloseLibrary.load(path, other, log=info.append, warn=warn.append) is None
+    assert "built with other close_search_sha256" in warn[-1]
+    assert CloseLibrary.load(tmp_path / "missing.jsonl", expected, log=info.append, warn=warn.append) is None
+    assert len(warn) == 2 and len(info) == 1
 
 
 def test_the_search_digest_follows_the_constants_that_shape_the_search(monkeypatch):

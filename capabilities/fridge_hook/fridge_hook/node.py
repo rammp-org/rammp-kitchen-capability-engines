@@ -1705,7 +1705,8 @@ class Capability(CapabilityEngine):
         except OSError as e:
             self.get_logger().warning(f"close plan library: not used, the planner config is unreadable ({e})")
             return None
-        return close_library.CloseLibrary.load(path, expected, log=self.get_logger().info)
+        logger = self.get_logger()
+        return close_library.CloseLibrary.load(path, expected, log=logger.info, warn=logger.warning)
 
     def _door_checks(self):
         """open_swing_checks local: the swing's door checks on the CPU with the planner's collision model (door_checks),
