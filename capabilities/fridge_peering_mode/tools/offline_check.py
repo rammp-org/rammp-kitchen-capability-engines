@@ -1505,6 +1505,19 @@ def c3(edge):
         f"countdown to {max(c[1] for c in cd):.2f}" if cd else "no countdown",
     )
     check(f"{L}: 'Let go of the joystick to drive' while held", shown(w, re.escape(LET_GO_TEXT)))
+    # the published frames (what the UI shows): the countdown's red fill grows in the info band
+    reds = []
+    for m in w.ctx.overlays:
+        a = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, 3).astype(int)
+        band = a[m.height - max(2, int(m.height * 0.06)) :]  # inside the info band only
+        fill = 0.85 * np.array((224, 58, 47)) + 0.15 * np.array((20, 21, 22))  # red on the band
+        reds.append(int(np.sum(np.all(np.abs(band - fill) < 3, axis=-1))))
+    lit = [r for r in reds if r > 0]
+    check(
+        f"{L}: the exit countdown is seen growing in the published frames' info band",
+        len(lit) >= 3 and lit[-1] > lit[0],
+        f"{len(lit)} of {len(reds)} frames lit, red px {lit[:1]} -> {lit[-1:]}",
+    )
     enable_ok(w, L)
 
 

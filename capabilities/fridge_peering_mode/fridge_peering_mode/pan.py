@@ -25,6 +25,8 @@ import numpy as np
 
 from .items import project_box
 
+LABEL_FRAC = 0.07  # a label tag's height, as a fraction of the image's height (unzoomed)
+
 
 @dataclass(frozen=True)
 class Still:
@@ -75,12 +77,15 @@ def crop(row_boxes, selected_box, width: int, height: int, max_zoom: float, marg
         return None
     pad = margin * width
     aspect = height / float(width)
-    x0, y0 = min(b[0] for b in boxes) - pad, min(b[1] for b in boxes) - pad
+    # room above the top box for its label tag (annotate: ~6% of the shown height at 480p)
+    x0, y0 = min(b[0] for b in boxes) - pad, min(b[1] for b in boxes) - pad - LABEL_FRAC * height
     x1, y1 = max(b[2] for b in boxes) + pad, max(b[3] for b in boxes) + pad
     cw = max(x1 - x0, (y1 - y0) / aspect, width / max(1.0, float(max_zoom)))
     if selected_box is not None:  # the selected item is never cut
         sb = selected_box
-        cw = max(cw, sb[2] - sb[0] + 2 * pad, (sb[3] - sb[1] + 2 * pad) / aspect)
+        cw = max(
+            cw, sb[2] - sb[0] + 2 * pad, (sb[3] - sb[1] + 2 * pad + LABEL_FRAC * height) / aspect
+        )
     cw = min(cw, float(width), height / aspect)
     ch = cw * aspect
     if cw >= width - 0.5:

@@ -196,7 +196,7 @@ Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's 
 | `item_merge_m`          | `0.05`                                    |
 | `row_gap_m`             | `0.08`                                    |
 
-The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the selected fridge (the orchestrator's last_pose of the goal's instance, put in arm_mount by TF; odom3d's held front centre without one), upright; one SAM 3 detect there. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit runs the look-at trajectory in reverse (or plans back to the joints it started from). Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move.
+The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move.
 
 | Name                   | Default    |
 | ---------------------- | ---------- |
@@ -204,6 +204,9 @@ The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wr
 | `lookat_max_shift_m`   | `0.1`      |
 | `lookat_speed`         | `0.5`      |
 | `lookat_max_joint_deg` | `90.0`     |
+| `lookat_target`        | `"auto"`   |
+| `lookat_home_tol_deg`  | `3.0`      |
+| `lookat_backoff_m`     | `0.1`      |
 | `grab_execute`         | `false`    |
 
 The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera at scan_across (a fraction across from the left as seen from the robot) and scan_overview_down (a fraction down from the top), at the first of scan_overview_standoffs_m (m in front of the held front) from which it sees the front's width and scan_overview_span_m (m) of its height (the shelves) at scan_overview_inset_m (m) behind it. No overview that plans: one view per scan_heights (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still before each SAM 3 detect (and each re-detect).
@@ -225,7 +228,7 @@ A row's view, row_views "pan" (the arm stays still, a flick only changes the par
 | Name               | Default       |
 | ------------------ | ------------- |
 | `row_views`        | `"pan"`       |
-| `pan_max_zoom`     | `3.0`         |
+| `pan_max_zoom`     | `2.0`         |
 | `pan_margin`       | `0.05`        |
 | `pan_live`         | `true`        |
 | `view_standoffs_m` | `[0.2, 0.45]` |

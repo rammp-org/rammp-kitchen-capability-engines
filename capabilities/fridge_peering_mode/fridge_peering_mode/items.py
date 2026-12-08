@@ -199,6 +199,31 @@ def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
     ), ""
 
 
+COVER_IOU = 0.7  # a detection's box this much on a higher-scored one's is that object again
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def drop_covered(objects, labels, iou: float = COVER_IOU):
+    """(kept, covered) of SAM 3's [(mask_id, cls, score, box)]: one object under two prompts is
+    two detections, and the label image keeps one id per pixel. Covered: no pixel of its mask
+    left in `labels`, or its box at least `iou` on a higher-scored kept one's."""
+    present = set(np.unique(np.asarray(labels)).tolist())
+    kept, covered = [], []
+    for o in sorted(objects, key=lambda o: -o[2]):
+        if (o[0] and o[0] not in present) or any(_iou(o[3], k[3]) >= iou for k in kept):
+            covered.append(o)
+        else:
+            kept.append(o)
+    return kept, covered
+
+
 def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z_range, stamp_ns):
     """(items, notes) from one detection: `labels` the mask image (mask ids, any size: resampled
     onto the depth's), `objects` [(mask_id, cls, score, box)], `depth_m` aligned to colour (m),
@@ -212,8 +237,7 @@ def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z
             notes.append(f"{cls}: no mask")
             continue
         raw = labels == mask_id
-        if not raw.any():  # SAM 3 keeps one id per pixel: another prompt's detection took them
-            notes.append(f"{cls} (mask {mask_id}): covered by a higher-scored detection")
+        if not raw.any():  # covered (drop_covered): logged there, at debug
             continue
         mask = erode(raw, erode_px)
         pts = mask_points(depth_m, mask, K, z_range)

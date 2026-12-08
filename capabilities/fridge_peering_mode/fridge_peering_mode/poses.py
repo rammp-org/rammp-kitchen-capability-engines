@@ -109,6 +109,15 @@ def look_at(cam_pos, target, up) -> np.ndarray:
     return np.column_stack([np.cross(y, z), y, z])
 
 
+def lookat_from(mode: str, front_fixed: bool) -> str:
+    """Where the look-at aims, "front" or "orchestrator" (the front without a pose): "auto" is the
+    front when it is measured (front_fixed: odom3d's box, and so the orchestrator's pose, is
+    biased toward the open door), else the orchestrator."""
+    if mode == "auto":
+        return "front" if front_fixed else "orchestrator"
+    return mode
+
+
 def lookat_candidates(p0, target, up, max_shift: float) -> list:
     """Camera positions to try for the look-at, in order: p0 itself (a pure rotation), then p0
     moved max_shift / 2, then max_shift: back from the target (level), up, down, left, right,

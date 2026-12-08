@@ -43,7 +43,7 @@ from capability_engine import (
 
 from . import geometry as geo
 from . import items as itm
-from . import obstacles
+from . import obstacles, poses
 from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
@@ -55,6 +55,7 @@ ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (mak
 LOOK = "look_inside_fridge"
 TITLE = "Look Inside Fridge"
 SCAN_MODES = ("lookat", "views")
+LOOKAT_TARGETS = ("auto", "front", "orchestrator")
 DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow_execute false"
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
@@ -147,15 +148,22 @@ PARAMS = {
     # before each SAM 3 detect (and each re-detect)
     # scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is
     # (or moves at most lookat_max_shift_m, m, when cuRobo can't plan the pure rotation) and turns
-    # to look at the selected fridge (the orchestrator's last_pose of the goal's instance; odom3d's
-    # held front centre without one), upright; one SAM 3 detect there. A plan turning any joint
-    # more than lookat_max_joint_deg (deg) is rejected. Speed: lookat_speed x arm.go_to_speed_scale.
-    # Exit runs the look-at trajectory in reverse. scan_mode "views": the overview / per-height
+    # to look at the fridge, upright; one SAM 3 detect there. lookat_target "auto": the held
+    # front's centre (the opening's) with front_fixed, else the orchestrator's last_pose of the
+    # goal's instance (odom3d's box: biased toward the open door), else the held front's centre;
+    # "front" / "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg
+    # (deg) is rejected. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within
+    # lookat_home_tol_deg (deg, every joint) of the look-at's end, a tiny move onto it and the
+    # look-at in reverse; else (or failing) the home preset, then the camera lookat_backoff_m (m)
+    # back out of the fridge and the preset again. scan_mode "views": the overview / per-height
     # views below. grab_execute false: Grab plans the grab view and logs it, the arm does not move
     "scan_mode": "lookat",
+    "lookat_target": "auto",
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.5,
     "lookat_max_joint_deg": 90.0,
+    "lookat_home_tol_deg": 3.0,
+    "lookat_backoff_m": 0.10,
     "grab_execute": False,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
@@ -177,7 +185,7 @@ PARAMS = {
     # driver's preset home_preset. redetect ("move" only): each row reached is detected again; a
     # known item with no detection within redetect_match_m (m) is dropped
     "row_views": "pan",
-    "pan_max_zoom": 3.0,
+    "pan_max_zoom": 2.0,
     "pan_margin": 0.05,
     "pan_live": True,
     "view_standoffs_m": [0.2, 0.45],
@@ -334,6 +342,12 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
     if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:
         out.append(f"lookat_max_joint_deg must be in (0, 180], got {cfg['lookat_max_joint_deg']}")
+    if cfg["lookat_target"] not in LOOKAT_TARGETS:
+        out.append(f"lookat_target must be one of {LOOKAT_TARGETS}, got {cfg['lookat_target']!r}")
+    if not 0.0 < cfg["lookat_home_tol_deg"] <= 10.0:
+        out.append(f"lookat_home_tol_deg must be in (0, 10], got {cfg['lookat_home_tol_deg']}")
+    if not 0.0 <= cfg["lookat_backoff_m"] <= 0.3:
+        out.append(f"lookat_backoff_m must be in [0, 0.3], got {cfg['lookat_backoff_m']}")
     if not cfg["pan_max_zoom"] >= 1.0:
         out.append(f"pan_max_zoom must be >= 1, got {cfg['pan_max_zoom']}")
     if not all(float(v) > 0 for v in cfg["scan_overview_standoffs_m"]):
@@ -571,17 +585,23 @@ class Capability(CapabilityEngine):
         return out
 
     def _fpm_lookat_target(self, front):
-        """(the point the look-at aims at in arm_mount, where it came from): the orchestrator's
-        last_pose of the goal's instance (its world state at activate), put in arm_mount by TF;
-        without one, odom3d's held front centre. Logged."""
+        """(the point the look-at aims at in arm_mount, where it came from), by lookat_target
+        (lookat_from): the held front's centre (the opening's; the fixed front's with
+        front_fixed), or the orchestrator's last_pose of the goal's instance (its world state at
+        activate) put in arm_mount by TF, the front's centre without one. Logged with its
+        source."""
         import rammp_arm
 
-        log, iid = self.get_logger(), getattr(self, "instance_id", "") or ""
+        cfg, log = self.fpm_cfg, self.get_logger()
+        iid = getattr(self, "instance_id", "") or ""
         world = getattr(self, "world_state_snapshot", None) or {}
         rec = (world.get("objects") or {}).get(iid) or {}
         p, frame = lookat_point(rec.get("last_pose")), rec.get("pose_frame_id") or ""
-        why = ""
-        if p is None or not frame:
+        use = poses.lookat_from(cfg["lookat_target"], bool(cfg["front_fixed"]))
+        why = f"lookat_target {cfg['lookat_target']!r}, front_fixed {bool(cfg['front_fixed'])}"
+        if use != "orchestrator":
+            pass
+        elif p is None or not frame:
             why = f"no last_pose / pose_frame_id for {iid or 'the goal (no instance_id)'}"
         else:
             try:
@@ -598,10 +618,10 @@ class Capability(CapabilityEngine):
         c = np.asarray(front["origin"], dtype=float)  # front_fixed: the fixed front's centre
         src = (
             "the fixed front's centre (front_fixed_origin_m)"
-            if self.fpm_cfg["front_fixed"]
+            if cfg["front_fixed"]
             else "odom3d's held front centre"
         )
-        log.warning(f"look-at target: {why}: using {src} ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f})")
+        log.info(f"look-at target: {src} ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f}) ({why})")
         return c, src
 
     def _fpm_publish_selected(self, out, front) -> None:

@@ -207,3 +207,71 @@ def test_render_720p_is_fast():
     for _ in range(n):
         render(img, ov, bgr=True)
     assert (time.perf_counter() - t0) / n < 0.020
+
+
+# ------------------------------------------------------------------ the info frame (hints shown)
+
+HINTS = ("< > item", "^ v row", "hold at an end to exit")
+WHITE = (255, 255, 255)
+
+
+def _band_rows(out):
+    """The rows of the bottom info band: from the bottom up while no white source pixel."""
+    rows = 0
+    for y in range(out.shape[0] - 1, -1, -1):
+        if count(out[y : y + 1], WHITE):
+            break
+        rows += 1
+    return rows
+
+
+@pytest.mark.parametrize("h, w", [(480, 640), (180, 320), (720, 1280)])
+def test_the_info_band_is_never_over_the_image(h, w):
+    img = np.full((h, w, 3), 255, np.uint8)
+    ov = Overlay(title=row_title(0, 3), hints=HINTS, crop=(0, 0, w // 2, h // 2))
+    out = render(img, ov, bgr=False)
+    assert out.shape == img.shape
+    assert _band_rows(out) >= int(0.05 * h)  # the band: no source pixel in it
+    assert count(out[0:2], WHITE) == 0  # nor in the title band
+
+
+def test_every_hint_is_drawn_whole(monkeypatch):
+    from fridge_peering_mode import annotate as an
+
+    spans = []
+    real = an._Draw.put
+
+    def put(self, text, x, y_base, scale, rgb):
+        spans.append((x, x + self.text_size(text, scale)[0], self.w))
+        return real(self, text, x, y_base, scale, rgb)
+
+    monkeypatch.setattr(an._Draw, "put", put)
+    for h, w in ((180, 320), (720, 1280), (480, 640)):
+        spans.clear()
+        render(black(h, w), Overlay(hints=HINTS), bgr=False)
+        assert spans and all(0 <= a and b <= wd for a, b, wd in spans)
+
+
+def test_a_box_label_at_the_crop_edge_stays_in_the_image_area():
+    img = np.full((H, W, 3), 255, np.uint8)
+    ov = Overlay(
+        boxes=(Box((0, 0, 100, 120), "cup", selected=True),), hints=HINTS, title=row_title(0, 2)
+    )
+    out = render(img, ov, bgr=False)
+    band = _band_rows(out)
+    assert count(out[: H - band], ACCENT) > 0  # the box and its tag drawn
+    assert count(out[H - band :], ACCENT) == 0  # nothing of it in the band
+
+
+def _reddish(img):
+    return int(np.sum(np.all(np.abs(img.astype(int) - np.array(EXIT_FILL)) < 40, axis=-1)))
+
+
+@pytest.mark.parametrize("side", ["left", "right", "up", "down"])
+def test_the_exit_countdown_fills_the_info_band_in_every_direction(side):
+    def red_in_band(f):
+        out = render(black(180, 320), Overlay(hints=HINTS, countdown=(side, f)), bgr=False)
+        return _reddish(out[150:])
+
+    a, b, c = red_in_band(0.0), red_in_band(0.4), red_in_band(0.9)
+    assert a == 0 < b < c

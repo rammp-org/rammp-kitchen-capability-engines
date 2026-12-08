@@ -75,6 +75,9 @@ UNWIND_POINTS = 25
 CAPTURE_FRAMES = 30  # depth frames kept from the start of a SAM 3 call (~1 s at 30 Hz)
 COLOR_FRAMES = 15  # colour frames kept, the same way (~1.5 s at 10 Hz)
 CAMERA_INFO_WAIT_S = 2.0
+# the look-at scan's phases, logged in one line: its own laps, then detect's parts
+LAPS = ("setup", "world", "plan", "move", "settle", "detect")
+DETECT_TIMES = ("sam3_wait", "capture", "depth", "items")
 
 
 def refused(why: str) -> EngineError:
@@ -169,6 +172,7 @@ class Scanner:
         self._capture, self._capture_colors = [], []
         self._cancelled = cancelled
         self._info = None
+        self.times = {}  # the last detect's phases (s): sam3_wait, capture, depth, items
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
         sub(Image, self.topics[0], self._on_depth, qos)
         sub(CameraInfo, self.topics[1], self._on_info, qos)
@@ -251,9 +255,13 @@ class Scanner:
         image's edge, '', pan.Still or None) or (None, None, why, None)."""
         from tf2_ros import TransformException
 
+        self.times = {}
+        t0 = time.monotonic()
         dets, why = self._call()
+        self.times["sam3_wait"] = time.monotonic() - t0
         if dets is None:
             return None, None, why, None
+        t0 = time.monotonic()
         t = itm_stamp_ns(dets.header.stamp)
         with self._lock:
             info = self._info
@@ -284,22 +292,37 @@ class Scanner:
         if not depths:
             why = f"no wrist depth frame within {SYNC_S}s of SAM 3's image on {self.topics[0]}"
             return None, None, why, None
+        self.times["capture"] = time.monotonic() - t0
+        t0 = time.monotonic()
         depth = itm.median_depth([itm.depth_metres(m) for m in depths])
+        self.times["depth"] = time.monotonic() - t0
+        t0 = time.monotonic()
         K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
         K[0, :] *= depth.shape[1] / float(info.width)
         K[1, :] *= depth.shape[0] / float(info.height)
         labels = itm.image_array(li)
+        dets_all = [
+            (
+                o.mask_id,
+                self.classes.get(o.perception_class, o.perception_class),
+                float(o.score),
+                tuple(float(v) for v in o.box),
+            )
+            for o in objs
+        ]
+        # one object seen under two prompts (a cup and a mug): the higher score's only
+        dets_all, covered = itm.drop_covered(dets_all, labels)
+        if covered:
+            self._log.debug(
+                "scan: covered by a higher-scored detection: "
+                + ", ".join(f"{c[1]} {c[2]:.2f} (mask {c[0]})" for c in covered)
+            )
         out = []
         for cut in (False, True):  # boxes are on the source (colour) image
             group = [
-                (
-                    o.mask_id,
-                    self.classes.get(o.perception_class, o.perception_class),
-                    float(o.score),
-                    tuple(float(v) for v in o.box),
-                )
-                for o in objs
-                if itm.cut_by_edge(o.box, int(info.width), int(info.height)) == cut
+                d
+                for d in dets_all
+                if itm.cut_by_edge(d[3], int(info.width), int(info.height)) == cut
             ]
             found, notes = itm.items_from_masks(
                 labels,
@@ -322,6 +345,7 @@ class Scanner:
                 else:
                     kept.append(item)
             out.append(itm.merge(kept, self.merge_m))
+        self.times["items"] = time.monotonic() - t0
         return out[0], out[1], "", still
 
 
@@ -354,6 +378,8 @@ class _ArmMoves:
         self.lookat_speed = float(c.get("lookat_speed", 0.5))
         self.lookat_max_joint = math.radians(float(c.get("lookat_max_joint_deg", 90.0)))
         self.grab_execute = bool(c.get("grab_execute", True))
+        self.lookat_home_tol = math.radians(float(c.get("lookat_home_tol_deg", 3.0)))
+        self.lookat_backoff = float(c.get("lookat_backoff_m", 0.10))
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
@@ -579,9 +605,20 @@ class _ArmMoves:
 
     def _scan_lookat(self) -> list:
         """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from
-        it) to look at the fridge, then ONE SAM 3 detect. No other scan move."""
+        it) to look at the fridge, then ONE SAM 3 detect. No other scan move. Logs the time of
+        each phase in one line."""
+        times, t = {}, time.monotonic()
+
+        def lap(name):
+            nonlocal t
+            now = time.monotonic()
+            times[name] = now - t
+            t = now
+
         self.setup()
+        lap("setup")
         self._push_world("look at the fridge")
+        lap("world")
         if self.lookat_target is None:
             raise refused("look at the fridge: no target")
         target, source = self.lookat_target
@@ -603,12 +640,22 @@ class _ArmMoves:
             plan, _, why = self._lookat_plan_to(cands, target, start)
         if plan is None:
             raise refused(f"no plan to look at the fridge ({len(cands)} candidates): {why}")
+        lap("plan")
         self._lookat_start = np.asarray(start, dtype=float).copy()
         self._execute(plan, "look at the fridge", self._lookat_speed_scale())
         self._lookat_plan = plan
+        lap("move")
         time.sleep(self.settle_s)
+        lap("settle")
         self._ctx.progress("scanning", 30.0, "detecting in the look at the fridge")
         got, parts, why, still = self._scanner.detect_parts()
+        lap("detect")
+        times.update(getattr(self._scanner, "times", {}) or {})
+        total = sum(v for k, v in times.items() if k in LAPS)
+        self._log.info(
+            f"scan times (s): total {total:.2f}: "
+            + ", ".join(f"{k} {times[k]:.2f}" for k in (*LAPS, *DETECT_TIMES) if k in times)
+        )
         if got is None:
             raise refused(f"the scan failed: {why}")
         self._looked += 1
@@ -737,20 +784,88 @@ class _ArmMoves:
                 raise refused(f"going home ({self.home_preset}): {why}")
 
     def _home_lookat(self) -> None:
-        """scan_mode "lookat": back to the joints before the look-at, by the look-at trajectory
-        in reverse when the arm is still where it ended, else by a cuRobo plan to those joints."""
+        """scan_mode "lookat": home_route() decides. "reverse": a tiny move to the look-at's exact
+        end joints (planned; a slow direct joint move if that fails, it is within
+        lookat_home_tol_deg), then the look-at trajectory in reverse. Otherwise, or when that
+        fails: the home preset; then a planned back-off (the camera lookat_backoff_m back out of
+        the fridge) and the preset again. Each attempt logged; refused when all fail."""
         self._base_ok()
+        speed = self._lookat_speed_scale()
+        rev = reverse_plan(self._lookat_plan)
         q_now = np.asarray(self._arm.raw_joints(), dtype=float)
-        plan, speed = reverse_plan(self._lookat_plan), self._lookat_speed_scale()
-        if plan is None or float(np.max(np.abs(np.asarray(plan.q[0]) - q_now))) > START_TOL_RAD:
-            self._log.info("home: the arm is not where the look-at ended: planning to its start")
-            plan = self._arm.plan_to_joints(self._lookat_start, q_now)
-            if not plan.success:
-                raise refused(f"going home (the joints before the look-at): {plan.message}")
-        else:
-            self._log.info("home: the look-at trajectory in reverse")
-        self._execute(plan, "home (back from the look-at)", speed)
-        self._at = None
+        route, off = home_route(q_now, rev, self.lookat_home_tol)
+        self._log.info(
+            f"home: {route} (largest joint {math.degrees(off):.2f} deg from the look-at's end, "
+            f"tolerance {math.degrees(self.lookat_home_tol):.1f} deg)"
+        )
+        if route == "reverse":
+            try:
+                if off > 1e-3:
+                    self._to_joints(rev.q[0], q_now, speed)
+                self._execute(rev, "home (the look-at in reverse)", speed)
+                self._at = None
+                self._log.info("home: done by the look-at in reverse")
+                return
+            except EngineError as exc:
+                self._log.warning(f"home: the look-at in reverse failed: {exc}")
+        if self._try_preset("home: attempt 1, the home preset"):
+            return
+        try:
+            self._backoff(speed)
+        except EngineError as exc:
+            self._log.warning(f"home: the back-off failed: {exc}")
+        if self._try_preset("home: attempt 2, the home preset after the back-off"):
+            return
+        raise refused(f"going home: every attempt failed ({self._arm.last_error})")
+
+    def _to_joints(self, q_goal, q_now, speed) -> None:
+        """The tiny correction onto q_goal: planned, else a slow direct joint move."""
+        plan = self._arm.plan_to_joints(q_goal, q_now)
+        if plan.success:
+            self._log.info("home: a planned move onto the look-at's end joints")
+            self._execute(plan, "home (onto the look-at's end)", speed)
+            return
+        self._log.warning(
+            f"home: no plan onto the look-at's end ({plan.message}): a slow direct joint move"
+        )
+        self._base_ok()
+        ok, why = smooth_joint_move(self._arm, q_now, q_goal)
+        if not ok:
+            raise refused(f"home: onto the look-at's end: {why}")
+
+    def _try_preset(self, label) -> bool:
+        self._base_ok()
+        self._log.info(f"{label} ({self.home_preset})")
+        if self._arm.go_to_preset(self.home_preset):
+            self._at = None
+            self._log.info(f"{label}: done")
+            return True
+        self._log.warning(f"{label}: failed: {self._arm.last_error}")
+        return False
+
+    def _backoff(self, speed) -> None:
+        """The camera lookat_backoff_m straight back out of the fridge (along -normal), its
+        orientation kept: planned and executed."""
+        T = self._lookup(rammp_arm.FRAME, self.camera_frame)
+        n = np.asarray(self._front["normal"], dtype=float)
+        T[:3, 3] = T[:3, 3] - self.lookat_backoff * n
+        G = T @ self._T_cam_G
+        self._log.info(f"home: backing the camera off {self.lookat_backoff:.2f} m")
+        plan = self._arm.plan_to_pose(
+            G[:3, 3], geo.matrix_to_quat(G[:3, :3]), self._arm.raw_joints()
+        )
+        if not plan.success:
+            raise refused(f"no plan for the back-off: {plan.message}")
+        self._execute(plan, "home (the back-off)", speed)
+
+
+def home_route(q_now, rev, tol_rad: float):
+    """("reverse", largest joint offset) when the arm is within tol_rad on every joint of where
+    the reversed look-at `rev` starts, else ("preset", offset); ("preset", inf) without one."""
+    if rev is None or len(rev.q) == 0:
+        return "preset", math.inf
+    off = float(np.max(np.abs(np.asarray(rev.q[0], dtype=float) - np.asarray(q_now, float))))
+    return ("reverse" if off <= tol_rad else "preset"), off
 
 
 def reverse_plan(plan):

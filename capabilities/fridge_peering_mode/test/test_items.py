@@ -84,7 +84,7 @@ def test_mask_ids_and_too_few_points():
         z_range=(0.1, 1.2),
         stamp_ns=0,
     )
-    assert items == [] and len(notes) == 2
+    assert items == [] and len(notes) == 1  # mask 2 has no pixels: covered (drop_covered)
 
 
 def test_mask_at_another_resolution_is_resampled():

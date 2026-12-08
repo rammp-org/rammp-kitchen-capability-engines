@@ -317,14 +317,58 @@ def test_lookat_rejects_a_plan_turning_a_joint_too_far():
     assert np.linalg.norm(arm.executes()[0][3] - Q0) == pytest.approx(0.2)
 
 
-def test_home_plans_back_to_the_start_when_the_arm_has_moved():
+def _rev(q_end):
+    return Plan(True, "", np.array([0.0, 1.0]), np.array([q_end, Q0]), np.zeros((2, 7)))
+
+
+@pytest.mark.parametrize(
+    "deg, route", [(0.0, "reverse"), (2.9, "reverse"), (3.1, "preset"), (20.0, "preset")]
+)
+def test_home_route_reverses_within_the_tolerance(deg, route):
+    q_end = Q0 + 0.2
+    q_now = q_end.copy()
+    q_now[2] += np.radians(deg)
+    got, off = av.home_route(q_now, _rev(q_end), np.radians(3.0))
+    assert got == route and off == pytest.approx(np.radians(deg))
+    assert av.home_route(q_now, None, np.radians(3.0))[0] == "preset"
+
+
+def test_home_settled_off_the_end_moves_onto_it_then_reverses():
     arm = FakeArm()
     v = views(arm)
     v.scan()
-    arm.q = arm.q + 0.1  # moved since (a grab executed, say)
+    end = arm.q.copy()
+    arm.q = arm.q + np.radians(1.0)  # settled a little after the move
     v.home()
-    assert arm.events[-2][0] == "plan_joints"
-    assert np.allclose(arm.executes()[-1][3], Q0)
+    kinds = [e[0] for e in arm.events]
+    assert kinds[-3:] == ["plan_joints", "execute", "execute"]  # onto the end, then reversed
+    assert np.allclose(arm.executes()[-2][3], end) and np.allclose(arm.executes()[-1][3], Q0)
+    assert "preset" not in kinds
+
+
+def test_home_far_off_the_end_goes_to_the_preset():
+    arm = FakeArm()
+    v = views(arm)
+    v.scan()
+    arm.q = arm.q + 0.1  # 5.7 deg: moved since
+    n = len(arm.executes())
+    v.home()
+    assert arm.events[-1] == ("preset", "home") and len(arm.executes()) == n
+
+
+def test_home_preset_failing_backs_off_and_retries():
+    arm = FakeArm()
+    v = views(arm)
+    v.scan()
+    arm.q = arm.q + 0.1
+    answers = [False, True]
+    arm.go_to_preset = lambda name: arm.events.append(("preset", name)) or answers.pop(0)
+    v.home()
+    kinds = [e[0] for e in arm.events]
+    assert kinds[-4:] == ["preset", "plan_pose", "execute", "preset"]
+    lines = " | ".join(v._log.lines)
+    assert "attempt 1" in lines and "backing the camera off 0.10 m" in lines
+    assert "attempt 2" in lines
 
 
 def test_reverse_plan():
@@ -341,19 +385,28 @@ def test_reverse_plan():
     assert av.reverse_plan(None) is None and av.reverse_plan(Plan(False, "x")) is None
 
 
-def test_a_mask_id_with_no_pixels_is_covered_not_empty():
+def test_duplicate_sam3_detections_are_covered_not_items():
     labels = np.zeros((480, 640), dtype=np.uint16)
     labels[200:280, 300:340] = 1
+    labels[100:150, 500:560] = 3
+    dets = [
+        (1, "cup", 0.9, (300, 200, 340, 280)),
+        (2, "cup", 0.6, (302, 201, 340, 280)),  # "mug" on the same cup: no pixels left
+        (3, "can", 0.5, (500, 100, 560, 150)),
+        (4, "can", 0.4, (501, 100, 560, 151)),  # pixels left but the same box
+    ]
+    kept, covered = itm.drop_covered(dets, labels)
+    assert [d[0] for d in kept] == [1, 3] and sorted(d[0] for d in covered) == [2, 4]
     depth = np.full((480, 640), 0.45)
     _, notes = itm.items_from_masks(
-        labels,
-        [(2, "cup", 0.5, (300, 200, 340, 280))],
-        depth,
-        K,
-        np.eye(4),
-        FRONT,
-        erode_px=0,
-        z_range=(0.1, 1.2),
-        stamp_ns=0,
+        labels, [dets[1]], depth, K, np.eye(4), FRONT, erode_px=0, z_range=(0.1, 1.2), stamp_ns=0
     )
-    assert notes == ["cup (mask 2): covered by a higher-scored detection"]
+    assert notes == []  # no "0 depth points" for it
+
+
+def test_lookat_target_source():
+    lookat_from = poses.lookat_from
+    assert lookat_from("auto", True) == "front"
+    assert lookat_from("auto", False) == "orchestrator"
+    assert lookat_from("front", False) == "front"
+    assert lookat_from("orchestrator", True) == "orchestrator"

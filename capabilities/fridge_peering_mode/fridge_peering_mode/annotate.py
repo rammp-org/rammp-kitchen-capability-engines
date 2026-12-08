@@ -66,27 +66,59 @@ def render(image: np.ndarray, overlay: Overlay, *, bgr: bool) -> np.ndarray:
     to_full = _identity
     if overlay.crop is not None:
         img, to_full = _crop(img, overlay.crop)
-    d = _Draw(img, bgr)
+    area = (0, 0, w, h)
+    if overlay.hints:  # the info frame: fixed bands, the (cropped) image between them
+        img, to_full, area = _framed(img, to_full, overlay, bgr)
+    d = _Draw(img, bgr, area)
     if overlay.scanning is not None:
         y = int(round((overlay.scanning % 1.0) * (h - 1)))
         cv2.line(img, (0, y), (w - 1, y), d.c(_SCAN), d.px(3))
     title = d.title_size(overlay.title) if overlay.title else (0, 0)
+    if overlay.hints:
+        title = (0, 0)  # the title has its own band
     for box in sorted(overlay.boxes, key=lambda b: b.selected):  # the selected one on top
         d.box(to_full(box.xyxy), box.label, box.selected, keep_out=title)
     top = d.title(overlay.title) if overlay.title else 0
-    bottom = d.hints(overlay.hints) if overlay.hints else 0
+    in_band = bool(overlay.hints) and overlay.countdown is not None
+    if in_band:  # the exit countdown fills the info band: never cropped, any direction
+        bottom = d.exit_band(*overlay.countdown)
+    else:
+        bottom = d.hints(overlay.hints) if overlay.hints else 0
     lines = [_SCANNING_TEXT] if overlay.scanning is not None else []
     if overlay.message:
         lines += d.wrap(overlay.message)
     if lines:
         d.banner(lines)
-    if overlay.countdown is not None:
+    if overlay.countdown is not None and not in_band:
         d.countdown(*overlay.countdown, top=top, bottom=bottom)
     return img
 
 
 def _identity(xyxy):
     return xyxy
+
+
+def _framed(img, to_full, overlay, bgr):
+    """The info frame: a title band on top (when there is a title) and the hints band at the
+    bottom, never over the image; the image scaled (aspect kept) into the area between them,
+    centred, the sides dark. (the new image, the box map into it, that area x0, y0, x1, y1)."""
+    h, w = img.shape[:2]
+    d = _Draw(img, bgr)
+    top = d.title_size(overlay.title)[1] if overlay.title else 0
+    bottom = d.hints_height()
+    ah = max(1, h - top - bottom)
+    s = ah / float(h)
+    aw = max(1, int(round(w * s)))
+    x0 = (w - aw) // 2
+    out = np.empty_like(img)
+    out[:] = d.c(_PANEL)
+    out[top : top + ah, x0 : x0 + aw] = cv2.resize(img, (aw, ah), interpolation=cv2.INTER_AREA)
+
+    def mapped(xyxy):
+        a, b, c, e = to_full(xyxy)
+        return (x0 + a * s, top + b * s, x0 + c * s, top + e * s)
+
+    return out, mapped, (x0, top, x0 + aw, top + ah)
 
 
 def _three_channel(image: np.ndarray) -> np.ndarray:
@@ -118,11 +150,12 @@ def _crop(img, crop):
 class _Draw:
     """Drawing on one image, sizes scaled from 480p."""
 
-    def __init__(self, img, bgr):
+    def __init__(self, img, bgr, area=None):
         self.img = img
         self.h, self.w = img.shape[:2]
         self.s = self.h / 480.0
         self.bgr = bgr
+        self.area = area or (0, 0, self.w, self.h)  # where the image is: boxes stay inside it
 
     def c(self, rgb):
         return rgb[::-1] if self.bgr else rgb
@@ -156,12 +189,13 @@ class _Draw:
     def box(self, xyxy, label, selected, keep_out=(0, 0)):
         """One item's box and its label tag; the tag goes inside the box's top rather than off
         the image or under the title bar (`keep_out`: its width and height at the top left)."""
+        ax0, ay0, ax1, ay1 = self.area
         x0, x1 = sorted((xyxy[0], xyxy[2]))
         y0, y1 = sorted((xyxy[1], xyxy[3]))
-        if x1 < 0 or y1 < 0 or x0 > self.w - 1 or y0 > self.h - 1:
+        if x1 < ax0 or y1 < ay0 or x0 > ax1 - 1 or y0 > ay1 - 1:
             return
-        x0, x1 = (int(round(min(max(v, 0), self.w - 1))) for v in (x0, x1))
-        y0, y1 = (int(round(min(max(v, 0), self.h - 1))) for v in (y0, y1))
+        x0, x1 = (int(round(min(max(v, ax0), ax1 - 1))) for v in (x0, x1))
+        y0, y1 = (int(round(min(max(v, ay0), ay1 - 1))) for v in (y0, y1))
         colour, ink, line, scale = (
             (_ACCENT, _ON_ACCENT, self.px(5), 1.0) if selected else (_ITEM, _INK, self.px(2), 0.75)
         )
@@ -171,10 +205,11 @@ class _Draw:
         tw, th, base = self.text_size(label, scale)
         pad = self.px(6)
         tag_w, tag_h = tw + 2 * pad, th + base + 2 * pad
-        tx = min(max(x0 - line // 2, 0), max(self.w - tag_w, 0))
+        tx = min(max(x0 - line // 2, ax0), max(ax1 - tag_w, ax0))
         ty = y0 - line // 2 - tag_h  # above the box ...
-        if ty < 0 or (tx < keep_out[0] and ty < keep_out[1]):
+        if ty < ay0 or (tx < keep_out[0] and ty < keep_out[1]):
             ty = y0 + line // 2 + 1  # ... or just inside its top
+        ty = min(ty, max(ay1 - tag_h, ay0))  # never below the image
         self.bar(tx, ty, tx + tag_w, ty + tag_h, colour, 1.0)
         self.put(label, tx + pad, ty + pad + th, scale, ink)
 
@@ -191,27 +226,75 @@ class _Draw:
         self.put(text, self.px(14), self.px(10) + th, 1.1, _INK)
         return bh
 
-    def hints(self, hints, scale=0.8) -> int:
-        """Draws the hints strip along the bottom; its height. A lone <, >, ^ or v in a hint is
-        drawn as a solid arrow (Hershey's ^ is a small caret)."""
+    def hints_height(self, scale=0.8) -> int:
         _, th, base = self.text_size("Xg", scale)
+        return th + base + 2 * self.px(10)
+
+    def _hint_width(self, text, scale) -> float:
+        tokens = text.split()
+        gap = self.text_size(" ", scale)[0]
+        return sum(self._token_width(t, scale) for t in tokens) + gap * (len(tokens) - 1)
+
+    def hints(self, hints, scale=0.8) -> int:
+        """Draws the hints strip along the bottom; its height. Every hint whole: the text is made
+        smaller until they all fit the width, the space between them shared out evenly. A lone
+        <, >, ^ or v in a hint is drawn as a solid arrow (Hershey's ^ is a small caret)."""
+        _, th0, base0 = self.text_size("Xg", scale)
         py = self.px(10)
-        bh = th + base + 2 * py
+        bh = th0 + base0 + 2 * py
         self.bar(0, self.h - bh, self.w, self.h)
-        cell = self.w / len(hints)
-        y_base = self.h - bh + py + th
-        for i, text in enumerate(hints):
-            tokens = [(t, self._token_width(t, scale)) for t in text.split()]
-            gap = self.text_size(" ", scale)[0]
-            width = sum(tw for _, tw in tokens) + gap * (len(tokens) - 1)
-            x = cell * i + (cell - width) / 2
-            for t, tw in tokens:
-                if t in _ARROWS:
-                    self._arrow(t, int(x), y_base, tw)
-                else:
-                    self.put(t, x, y_base, scale, _INK)
-                x += tw + gap
+        margin = self.px(8)
+        fit = scale
+        for _ in range(12):
+            widths = [self._hint_width(t, fit) for t in hints]
+            if sum(widths) + margin * (len(hints) + 1) <= self.w or fit <= 0.3:
+                break
+            fit *= 0.9
+        _, th, _ = self.text_size("Xg", fit)
+        space = max(self.w - sum(widths), 0) / (len(hints) + 1)
+        y_base = self.h - bh + py + th0 - (th0 - th) // 2
+        x = space
+        for text, width in zip(hints, widths, strict=True):
+            self._hint(text, x, y_base, fit)
+            x += width + space
         return bh
+
+    def exit_band(self, side, fraction, scale=0.8) -> int:
+        """The exit countdown in the info band (instead of the hints): the band fills red from
+        the left by `fraction`, a ring at its left fills clockwise, and "Hold <arrow> to exit"
+        in the middle. The same for every side. Its height."""
+        if side not in _SIDES:
+            raise ValueError(f"countdown side {side!r}: not one of {_SIDES}")
+        f = min(max(float(fraction), 0.0), 1.0)
+        bh = self.hints_height(scale)
+        y0 = self.h - bh
+        self.bar(0, y0, self.w, self.h)
+        if f > 0:
+            self.bar(0, y0, int(round(self.w * f)), self.h, _EXIT, 0.85)
+        r = max(3, int(bh * 0.32))
+        t = max(2, r // 3)
+        cx, cy = self.px(14) + r + t, y0 + bh // 2
+        cv2.circle(self.img, (cx, cy), r + t, self.c(_PANEL), -1, cv2.LINE_AA)
+        cv2.circle(self.img, (cx, cy), r, self.c(_TRACK), t, cv2.LINE_AA)
+        if f > 0:
+            cv2.ellipse(
+                self.img, (cx, cy), (r, r), 0, -90, -90 + 360.0 * f, self.c(_INK), t, cv2.LINE_AA
+            )
+        text = f"Hold {_ARROWS[_SIDES.index(side)]} to exit"
+        _, th, _ = self.text_size("Xg", scale)
+        width = self._hint_width(text, scale)
+        self._hint(text, (self.w - width) / 2, y0 + self.px(10) + th, scale)
+        return bh
+
+    def _hint(self, text, x, y_base, scale) -> None:
+        tokens = [(t, self._token_width(t, scale)) for t in text.split()]
+        gap = self.text_size(" ", scale)[0]
+        for t, tw in tokens:
+            if t in _ARROWS:
+                self._arrow(t, int(x), y_base, tw)
+            else:
+                self.put(t, x, y_base, scale, _INK)
+            x += tw + gap
 
     def _token_width(self, token, scale) -> int:
         if token in _ARROWS:
