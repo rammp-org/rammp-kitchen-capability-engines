@@ -684,7 +684,7 @@ class Capability(CapabilityEngine):
                     pos,
                     quat,
                     self.arm.raw_joints(),
-                    seeds=40,
+                    seeds=grasp.PRE_SEEDS,
                     j2_max_deg=grasp.VIEW_J2_MAX_DEG,
                     spread=1.0,
                 )
