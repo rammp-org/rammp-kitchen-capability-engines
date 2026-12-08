@@ -3,7 +3,8 @@
 One action, `look_inside_fridge` ("Look Inside Fridge" on the UI, offered on a selected fridge,
 fixed params): the joystick stops driving the chair (the base in SHARED), the arm takes the wrist
 camera in front of the fridge and scans it (SAM 3), the items are sorted into rows, and the user
-steps between them with the joystick, then Grab (the arm stops level and centred in front of the
+steps between them with the joystick (by default a digital pan within the scan's image: the arm
+stays still), then Grab (the arm stops level and centred in front of the
 selected item, which goes out in the result and on ~/selected_item) or exit (the arm goes home and
 the joystick drives again once it is let go). shelf_view.py has the run's logic; arm_views.py the
 arm moves and the scanner; shelf_io.py the joystick, the panel, the base and the wrist feed.
@@ -40,7 +41,7 @@ from capability_engine.driver_state import Refused
 from . import geometry as geo
 from . import items as itm
 from . import obstacles
-from .arm_views import ArmViews, Scanner
+from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .gestures import GestureParams
@@ -105,12 +106,16 @@ PARAMS = {
     "wrist_depth_topic": "/wrist_camera/aligned_depth_to_color/image_raw",
     "wrist_camera_info_topic": "/wrist_camera/color/camera_info",
     "ui_overlay_hz": 10.0,
-    # items (items.py): SAM 3's item_prompts above item_sam3_threshold; each mask eroded
-    # item_mask_erode_px, its depth within item_depth_range_m (m). An item's face must be
-    # item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre
-    # within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than
+    # items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections
+    # of the item class at the same place in item_prompt_classes (shown on the feed and in the
+    # result); each mask eroded item_mask_erode_px, its depth (the median of the
+    # scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face
+    # must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its
+    # centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than
     # item_merge_m (m) are one. Rows: bottoms within row_gap_m (m) of each other
-    "item_prompts": ["food container", "cup", "can"],
+    "item_prompts": ["food container", "cup", "mug", "can"],
+    "item_prompt_classes": ["food container", "cup", "cup", "can"],
+    "scan_depth_frames": 3,
     "item_sam3_threshold": 0.4,
     "item_mask_erode_px": 2,
     "item_depth_range_m": [0.1, 1.2],
@@ -118,21 +123,37 @@ PARAMS = {
     "item_outside_margin_m": 0.05,
     "item_merge_m": 0.05,
     "row_gap_m": 0.08,
-    # the scan (poses.py): the camera scan_standoffs_m (m) in front of the held front, at
-    # scan_across (a fraction across from the left as seen from the robot) and each of
-    # scan_heights (fractions down from the top); where cuRobo can't plan that, every
+    # the scan (poses.py, pan.py): first one overview, the camera at scan_across (a fraction
+    # across from the left as seen from the robot) and scan_overview_down (a fraction down from the
+    # top), at the first of scan_overview_standoffs_m (m in front of the held front) from which it
+    # sees the front's width and scan_overview_span_m (m) of its height (the shelves) at
+    # scan_overview_inset_m (m) behind it. No overview that plans: one view per scan_heights
+    # (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every
     # scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still
     # before each SAM 3 detect (and each re-detect)
+    "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
+    "scan_overview_span_m": 0.5,
+    "scan_overview_inset_m": 0.05,
+    "scan_overview_down": 0.5,
     "scan_heights": [0.3, 0.7],
     "scan_across": 0.6,
     "scan_standoffs_m": [0.1, 0.2],
     "scan_height_offsets_m": [0.0, 0.1, -0.1],
     "scan_settle_s": 0.3,
-    # a row's view: level, centred on its items, between view_standoffs_m (m) from the nearest
-    # item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera
-    # level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the
-    # driver's preset home_preset. redetect: each row reached is detected again; a known item
-    # with no detection within redetect_match_m (m) is dropped
+    # a row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan
+    # image shown): the scan image that shows the row best, cropped to the image's aspect round the
+    # row's items with pan_margin (a fraction of the image's width) round them, at most
+    # pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image,
+    # cropped the same way, while the camera is where that image was taken. row_views "move" (the
+    # arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the
+    # nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the
+    # camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the
+    # driver's preset home_preset. redetect ("move" only): each row reached is detected again; a
+    # known item with no detection within redetect_match_m (m) is dropped
+    "row_views": "pan",
+    "pan_max_zoom": 3.0,
+    "pan_margin": 0.05,
+    "pan_live": True,
     "view_standoffs_m": [0.2, 0.45],
     "view_margin_m": 0.03,
     "grab_standoff_m": 0.30,
@@ -204,7 +225,7 @@ def settings(cfg) -> Settings:
         row_gap_m=float(cfg["row_gap_m"]),
         gestures=gesture_params(cfg),
         progress_s=float(cfg["progress_period_s"]),
-        redetect=bool(cfg["redetect"]),
+        redetect=bool(cfg["redetect"]) and cfg["row_views"] == "move",
         match_m=float(cfg["redetect_match_m"]),
     )
 
@@ -224,6 +245,7 @@ def _problems(cfg) -> list[str]:
         "row_gap_m",
         "view_margin_m",
         "grab_standoff_m",
+        "scan_overview_span_m",
         "redetect_match_m",
         "joystick_timeout_s",
         "progress_period_s",
@@ -237,6 +259,8 @@ def _problems(cfg) -> list[str]:
         "item_outside_margin_m",
         "scan_settle_s",
         "unwind_extra_rad",
+        "scan_overview_inset_m",
+        "pan_margin",
     ):
         if cfg[name] < 0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
@@ -248,11 +272,21 @@ def _problems(cfg) -> list[str]:
         out.append("base_profile must be 0 (LOW), 1 (NORMAL) or 2 (HIGH)")
     if cfg["front_normal"] not in FRONT_NORMALS:
         out.append(f"front_normal must be one of {FRONT_NORMALS}, got {cfg['front_normal']!r}")
-    for name in ("front_min_score", "item_sam3_threshold", "scan_across"):
+    for name in ("front_min_score", "item_sam3_threshold", "scan_across", "scan_overview_down"):
         if not 0.0 <= cfg[name] <= 1.0:
             out.append(f"{name} must be in [0, 1], got {cfg[name]}")
     if not [p for p in cfg["item_prompts"] if str(p).strip()]:
         out.append("item_prompts must name at least one item")
+    if len(list(cfg["item_prompt_classes"])) != len(list(cfg["item_prompts"])):
+        out.append("item_prompt_classes needs one class per item_prompts entry")
+    if cfg["scan_depth_frames"] < 1:
+        out.append("scan_depth_frames must be >= 1")
+    if cfg["row_views"] not in VIEWS:
+        out.append(f"row_views must be one of {sorted(VIEWS)}, got {cfg['row_views']!r}")
+    if not cfg["pan_max_zoom"] >= 1.0:
+        out.append(f"pan_max_zoom must be >= 1, got {cfg['pan_max_zoom']}")
+    if not all(float(v) > 0 for v in cfg["scan_overview_standoffs_m"]):
+        out.append("scan_overview_standoffs_m must be > 0")
     if not _pair(cfg, "item_depth_range_m", 1e-9):
         out.append("item_depth_range_m must be [min, max], 0 < min < max")
     if not _pair(cfg, "view_standoffs_m"):
@@ -456,7 +490,9 @@ class Capability(CapabilityEngine):
             feed.start()
             io = RosIo(self, ctx, ui, cfg, self.fpm_base, feed, lambda: cancel_own_run(self))
             scanner = Scanner(self, cfg, self.fpm_sam3, tf, front, log, ctx.cancelled)
-            views = ArmViews(self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok)
+            views = VIEWS[cfg["row_views"]](
+                self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok
+            )
             out = ShelfView(views, io, settings(cfg)).run()
         except SessionError as e:
             raise EngineError(e.code, str(e), recoverable=True) from e

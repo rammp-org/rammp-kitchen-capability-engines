@@ -40,6 +40,8 @@ class Cancelled(Exception):
 
 
 class FakeViews:
+    moves_arm = True
+
     def __init__(self, items=ITEMS, unreachable=None, redetects=None):
         self.items, self.unreachable = list(items), dict(unreachable or {})
         self.redetects = list(redetects or [])  # [(seen items)] answered in turn, per row shown
@@ -57,8 +59,8 @@ class FakeViews:
         self.calls.append(("show_row", row_id))
         return 0.1
 
-    def crop(self):
-        return None
+    def view(self, row, selected):
+        return None, None
 
     def start_redetect(self, row):
         if self.redetects:
@@ -379,3 +381,39 @@ def test_a_cancel_during_the_hand_back_is_a_stop():
     io.hand_back = hand_back
     with pytest.raises(Cancelled):
         run(io=io)
+
+
+class PanViews(FakeViews):
+    """(b): the arm stays still; the view is a crop of a stored image, on the selected item."""
+
+    moves_arm = False
+
+    def show_row(self, row_id):
+        self.calls.append(("show_row", row_id))
+        return 0.0
+
+    def view(self, row, selected):
+        return f"still of {row.row_id}", (row.row_id, selected.item_id)
+
+
+def test_digital_pan_follows_the_selection_without_moving():
+    views = PanViews()
+    io = FakeIo(stick=flicks("up", "left", "right", "right", start=1.0), buttons=[(4.0, sv.GRAB)])
+    out, _, _ = run(views, io)
+    assert out["ended"] == "grab"
+    choosing = [s for _, s in io.screens if s.phase == sv.CHOOSING]
+    assert all(s.crop == (s.crop[0], s.selected) and s.still for s in choosing)
+    assert len({s.crop for s in choosing}) >= 4  # the crop changed with every flick
+    assert not [s for _, s in io.screens if s.phase == sv.MOVING]
+    assert all(s.still is None for _, s in io.screens if s.phase == sv.GRABBING)
+    assert not [p for p in io.progresses if p[1] == sv.MOVING]
+
+
+def test_a_grab_that_cannot_be_planned_lets_the_user_choose_again():
+    views = FakeViews()
+    grab = views.grab
+    views.grab = lambda it: None if it.item_id == "cup_1" else grab(it)
+    io = FakeIo(stick=flicks("up", start=2.0), buttons=[(1.0, sv.GRAB), (3.0, sv.GRAB)])
+    out, _, _ = run(views, io)
+    assert out["ended"] == "grab" and out["selected_item"]["item_id"] == "can_1"
+    assert any(s.message == "Can't reach the cup" for _, s in io.screens)

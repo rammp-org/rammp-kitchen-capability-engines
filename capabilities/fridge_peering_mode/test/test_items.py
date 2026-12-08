@@ -205,3 +205,12 @@ def test_to_dict_is_plain():
     d = make(item_id="cup_1").to_dict()
     assert d["item_id"] == "cup_1" and isinstance(d["center"], list)
     assert all(isinstance(v, float) for v in d["size"])
+
+
+def test_median_depth_over_valid_pixels():
+    a = np.array([[1.0, 0.0, 2.0], [0.0, 0.0, np.nan]])
+    b = np.array([[3.0, 0.0, 2.2], [5.0, 0.0, 1.0]])
+    c = np.array([[2.0, 4.0, 2.1], [0.0, 0.0, 1.0]])
+    got = it.median_depth([a, b, c])
+    assert np.allclose(got, [[2.0, 4.0, 2.1], [5.0, 0.0, 1.0]])
+    assert it.median_depth([a]) is a

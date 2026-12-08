@@ -141,6 +141,19 @@ def depth_metres(msg) -> np.ndarray:
     return a if msg.encoding.lower() == "32fc1" else a * 1e-3
 
 
+def median_depth(frames) -> np.ndarray:
+    """The per-pixel median (m) of depth images of one size over their valid (> 0, finite)
+    values; 0 where none is valid. One frame is returned as it is."""
+    if len(frames) == 1:
+        return frames[0]
+    stack = np.stack([np.asarray(f, dtype=np.float64) for f in frames])
+    stack = np.where(np.isfinite(stack) & (stack > 0), stack, np.nan)
+    valid = np.isfinite(stack).any(axis=0)
+    out = np.zeros(stack.shape[1:])
+    out[valid] = np.nanmedian(stack[:, valid], axis=0)
+    return out
+
+
 def resample_mask(mask: np.ndarray, shape) -> np.ndarray:
     """Nearest-neighbour `mask` onto an image of `shape` (rows, cols)."""
     if mask.shape == tuple(shape):

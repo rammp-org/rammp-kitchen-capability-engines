@@ -1,30 +1,44 @@
-"""Shelf view's views by arm moves, option (a) of docs/shelf_view.md, and the SAM 3 scanner.
+"""Shelf view's views (shelf_view.Views) and the SAM 3 scanner.
 
-ArmViews is shelf_view's Views. Every move is cuRobo's (plan_to_pose / plan_to_joints, with the
-fridge's carcass and open door in its world: obstacles.py on the held front), executed by the
-driver as planned (execute_joint_trajectory at arm.go_to_speed_scale). The camera's optical frame
-(camera_frame) is what is placed, level and upright (poses.py); the tool frame's goal is that pose
-times the rigid camera -> tool transform (TF driver_ee_frame -> camera_frame, plus arm.tool_z).
+    PanViews  option (b) of docs/shelf_view.md, the default (row_views "pan"): the arm stays where
+              the scan ended; a row's view is a crop of the scan image that shows it best, centred
+              on the selected item (pan.py). A flick only changes the crop (R1).
+    ArmViews  option (a) (row_views "move"): the arm moves the camera to each row.
 
-    scan      for each scan height: the first (height offset, standoff) candidate that plans
+Both scan, grab and go home by the same arm moves. Every move is cuRobo's (plan_to_pose /
+plan_to_joints, with the fridge's carcass and open door in its world: obstacles.py on the held
+front), executed by the driver as planned (execute_joint_trajectory at arm.go_to_speed_scale).
+The camera's optical frame (camera_frame) is what is placed, level and upright (poses.py); the
+tool frame's goal is that pose times the rigid camera -> tool transform (TF driver_ee_frame ->
+camera_frame, plus arm.tool_z).
+
+    scan      first the overview: one view that sees the shelves (scan_overview_span_m of the
+              front's height, all its width) from the first of scan_overview_standoffs_m that is
+              far enough (pan.overview_standoffs) and plans; when none does, one view per
+              scan_heights. A view: the first (height offset, standoff) candidate that plans
               (poses.scan_candidates), executed; scan_settle_s, then one SAM 3 detect. A start
               inside cuRobo's joint-limit margin is first turned out of it (unwind_limits: a slow
               direct joint move, not collision-checked, at most unwind_max_rad). An item cut by
               the image's edge in one view that lies in an item seen whole in another is that
-              item, not a second one (items.part_of).
-    prepare   every row's view planned now, so a flick only executes (R1): the first row from
-              where the scan ended, then outward row by row from its neighbour, and back
-              (plan_to_joints to the neighbour's planned joints). A row whose plan fails is
-              reported (shelf_view drops it).
-    show_row  executes the planned move from the row shown; if the arm is not where that plan
-              starts, or there is none (rows changed), it plans one now.
-    grab      the camera level and centred on the item, grab_standoff_m from its face.
+              item, not a second one (items.part_of). Each detect's colour image is kept, with
+              the camera's pose, as a pan.Still.
+    prepare   (b) each row's still (pan.best). (a) every row's view planned now, so a flick only
+              executes (R1): the first row from where the scan ended, then outward row by row
+              from its neighbour, and back (plan_to_joints to the neighbour's planned joints). A
+              row whose plan fails is reported (shelf_view drops it).
+    show_row  (b) nothing moves. (a) executes the planned move from the row shown; if the arm is
+              not where that plan starts, or there is none (rows changed), it plans one now.
+    view      (b) the row's still and the crop on the selected item. (a) none: the live feed.
+    grab      the camera level and centred on the item, grab_standoff_m from its face (None
+              when cuRobo can't plan it: nothing moved).
     home      go_to_preset(home_preset).
-    redetect  a SAM 3 detect from the row's view, in a thread; the session drops what it misses.
+    redetect  (a) a SAM 3 detect from the row's view, in a thread; the session drops what it
+              misses. (b) none: the arm has not moved since the scan's detect.
 
-Scanner: one SAM 3 Detect (item_prompts) on the wrist colour image; each mask on the wrist depth
-frame of its stamp (aligned to colour), put in S by TF at that stamp; items.py places, filters
-(inside the fridge body) and merges them.
+Scanner: one SAM 3 Detect (item_prompts, each prompt's item class in item_prompt_classes) on the
+wrist colour image; each mask on the median of the scan_depth_frames wrist depth frames nearest
+its stamp (aligned to colour), put in S by TF at that stamp; items.py places, filters (inside the
+fridge body) and merges them.
 
 Every failure raises EngineError (the arm holds where it is).
 """
@@ -44,7 +58,7 @@ from capability_engine import EngineError
 
 from . import geometry as geo
 from . import items as itm
-from . import poses
+from . import pan, poses
 from .obstacles import fridge_boxes
 
 SAM3_WAIT_S = 2.0  # for the service to be there
@@ -59,6 +73,8 @@ LIMIT_MARGIN = re.compile(
 UNWIND_SPEED = 0.1  # rad/s, average joint speed of an unwind (min-jerk: peak ~1.9x)
 UNWIND_POINTS = 25
 CAPTURE_FRAMES = 30  # depth frames kept from the start of a SAM 3 call (~1 s at 30 Hz)
+COLOR_FRAMES = 15  # colour frames kept, the same way (~1.5 s at 10 Hz)
+CAMERA_INFO_WAIT_S = 2.0
 
 
 def refused(why: str) -> EngineError:
@@ -133,6 +149,10 @@ class Scanner:
 
         self._sam3, self._tf, self._front, self._log = sam3_client, tf, front, log
         self.prompts = [str(p) for p in cfg["item_prompts"]]
+        self.classes = dict(
+            zip(self.prompts, (str(c) for c in cfg["item_prompt_classes"]), strict=True)
+        )
+        self.depth_frames = int(cfg["scan_depth_frames"])
         self.color_topic = cfg["wrist_color_topic"]
         self.threshold = float(cfg["item_sam3_threshold"])
         self.z_range = [float(v) for v in cfg["item_depth_range_m"]]
@@ -143,19 +163,28 @@ class Scanner:
         self.topics = (cfg["wrist_depth_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
         self._depths = deque(maxlen=45)  # ~1.5 s at 30 Hz
+        self._colors = deque(maxlen=10)  # ~1 s at 10 Hz
         # SAM 3 segments the NEXT colour frame after the call, but may answer seconds later
-        # (its first call after start-up): the depth frames that follow a call are kept here
-        self._capture = deque(maxlen=CAPTURE_FRAMES)
+        # (its first call after start-up): the first frames that follow a call are kept here
+        self._capture, self._capture_colors = [], []
         self._cancelled = cancelled
         self._info = None
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
         sub(Image, self.topics[0], self._on_depth, qos)
         sub(CameraInfo, self.topics[1], self._on_info, qos)
+        sub(Image, self.color_topic, self._on_color, qos)
 
     def _on_depth(self, msg) -> None:  # on the executor: must never block
         with self._lock:
             self._depths.append(msg)
-            self._capture.append(msg)
+            if len(self._capture) < CAPTURE_FRAMES:
+                self._capture.append(msg)
+
+    def _on_color(self, msg) -> None:
+        with self._lock:
+            self._colors.append(msg)
+            if len(self._capture_colors) < COLOR_FRAMES:
+                self._capture_colors.append(msg)
 
     def _on_info(self, msg) -> None:
         with self._lock:
@@ -179,7 +208,7 @@ class Scanner:
             score_threshold=self.threshold,
         )
         with self._lock:
-            self._capture.clear()
+            self._capture, self._capture_colors = [], []
         done, fut = threading.Event(), self._sam3.call_async(req)
         fut.add_done_callback(lambda _: done.set())
         deadline = time.monotonic() + SAM3_TIMEOUT_S
@@ -207,52 +236,68 @@ class Scanner:
     def detect(self):
         """(items in S inside the fridge, merged, no ids yet; '') from one detect, or (None,
         why)."""
-        whole, cut, why = self.detect_parts()
+        whole, cut, why, _ = self.detect_parts()
         if whole is None:
             return None, why
         return itm.merge(whole + cut, self.merge_m), ""
 
+    def _nearest(self, frames, t, n):
+        """The n frames of `frames` nearest stamp t (ns) within SYNC_S, nearest first."""
+        near = sorted(frames, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t))[:n]
+        return [m for m in near if abs(itm_stamp_ns(m.header.stamp) - t) * 1e-9 <= SYNC_S]
+
     def detect_parts(self):
-        """detect()'s items split: (seen whole, cut by the image's edge, '') or (None, None,
-        why)."""
+        """detect()'s items split, and the image they were seen on: (seen whole, cut by the
+        image's edge, '', pan.Still or None) or (None, None, why, None)."""
         from tf2_ros import TransformException
 
         dets, why = self._call()
         if dets is None:
-            return None, None, why
-        li = dets.label_image
-        objs = [o for o in dets.objects if o.mask_id > 0]
-        if not objs:
-            return [], [], ""
-        if not (li.width and li.height):
-            return None, None, "SAM 3 sent no mask"
+            return None, None, why, None
         t = itm_stamp_ns(dets.header.stamp)
         with self._lock:
             info = self._info
-            depth_msg = min(
-                [*self._depths, *self._capture],
-                key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t),
-                default=None,
+            depths = self._nearest(
+                {id(m): m for m in [*self._depths, *self._capture]}.values(), t, self.depth_frames
             )
-        if info is None or depth_msg is None:
-            return None, None, f"no wrist depth / camera_info on {', '.join(self.topics)}"
-        dt = abs(itm_stamp_ns(depth_msg.header.stamp) - t) * 1e-9
-        if dt > SYNC_S:
-            why = f"no wrist depth frame within {SYNC_S}s of SAM 3's image ({dt:.2f}s)"
-            return None, None, why
-        depth = itm.depth_metres(depth_msg)
-        K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
-        K[0, :] *= depth.shape[1] / float(info.width)
-        K[1, :] *= depth.shape[0] / float(info.height)
+            colors = self._nearest([*self._colors, *self._capture_colors], t, 1)
+        if info is None:
+            return None, None, f"no wrist camera_info on {self.topics[1]}", None
         try:
             T_S_cam = self._pose_at(dets.header.frame_id, dets.header.stamp)
         except TransformException as exc:
-            return None, None, f"no TF {rammp_arm.FRAME} -> {dets.header.frame_id} ({exc})"
+            why = f"no TF {rammp_arm.FRAME} -> {dets.header.frame_id} ({exc})"
+            return None, None, why, None
+        still = None
+        if colors:
+            c = colors[0]
+            Kc = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
+            Kc[0, :] *= c.width / float(info.width or c.width)
+            Kc[1, :] *= c.height / float(info.height or c.height)
+            still = pan.Still(c, geo.invert_transform(T_S_cam), Kc, int(c.width), int(c.height), t)
+        li = dets.label_image
+        objs = [o for o in dets.objects if o.mask_id > 0]
+        if not objs:
+            return [], [], "", still
+        if not (li.width and li.height):
+            return None, None, "SAM 3 sent no mask", None
+        if not depths:
+            why = f"no wrist depth frame within {SYNC_S}s of SAM 3's image on {self.topics[0]}"
+            return None, None, why, None
+        depth = itm.median_depth([itm.depth_metres(m) for m in depths])
+        K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
+        K[0, :] *= depth.shape[1] / float(info.width)
+        K[1, :] *= depth.shape[0] / float(info.height)
         labels = itm.image_array(li)
         out = []
         for cut in (False, True):  # boxes are on the source (colour) image
             group = [
-                (o.mask_id, o.perception_class, float(o.score), tuple(float(v) for v in o.box))
+                (
+                    o.mask_id,
+                    self.classes.get(o.perception_class, o.perception_class),
+                    float(o.score),
+                    tuple(float(v) for v in o.box),
+                )
                 for o in objs
                 if itm.cut_by_edge(o.box, int(info.width), int(info.height)) == cut
             ]
@@ -277,7 +322,7 @@ class Scanner:
                 else:
                     kept.append(item)
             out.append(itm.merge(kept, self.merge_m))
-        return out[0], out[1], ""
+        return out[0], out[1], "", still
 
 
 def itm_stamp_ns(stamp) -> int:
@@ -291,8 +336,10 @@ def _place(i) -> str:
 # ------------------------------------------------------------------ the views
 
 
-class ArmViews:
-    """shelf_view's Views by arm moves. Make it inside execute()."""
+class _ArmMoves:
+    """What both Views do by arm moves: the scan, the grab and home. Make it inside execute()."""
+
+    moves_arm = True
 
     def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
         self._arm, self._ctx, self._log = engine.arm, ctx, engine.get_logger()
@@ -302,26 +349,24 @@ class ArmViews:
         self._cfg = c
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
         self.static_tf_timeout_s = float(c["static_tf_timeout_s"])
+        self.overview_standoffs = [float(v) for v in c["scan_overview_standoffs_m"]]
+        self.overview_span = float(c["scan_overview_span_m"])
+        self.overview_inset = float(c["scan_overview_inset_m"])
+        self.overview_down = float(c["scan_overview_down"])
         self.scan_heights = [float(v) for v in c["scan_heights"]]
         self.scan_across = float(c["scan_across"])
         self.scan_standoffs = [float(v) for v in c["scan_standoffs_m"]]
         self.scan_offsets = [float(v) for v in c["scan_height_offsets_m"]]
         self.settle_s = float(c["scan_settle_s"])
-        self.view_standoffs = [float(v) for v in c["view_standoffs_m"]]
-        self.view_margin = float(c["view_margin_m"])
         self.grab_standoff = float(c["grab_standoff_m"])
         self.home_preset = c["home_preset"]
         self.unwind = bool(c["unwind_limits"])
         self.unwind_extra = float(c["unwind_extra_rad"])
         self.unwind_max = float(c["unwind_max_rad"])
         self._T_cam_G = None
-        self._targets = {}  # row_id -> front coordinates of its view
-        self._joints = {}  # row_id -> its view's planned joints
-        self._plans = {}  # (from row_id or None, to row_id) -> Plan
         self._at = None  # the row shown (None: the scan's end)
-        self._redetect = None
-        self._redetect_gen = 0
-        self._lock = threading.Lock()
+        self._looked = 0  # scan views detected in
+        self.stills = []  # pan.Still of every scan view detected in, in order
 
     # ------------------------------------------------------------------ frames
 
@@ -358,6 +403,16 @@ class ArmViews:
             f"shelf view: the tool frame is {np.linalg.norm(self._T_cam_G[:3, 3]):.3f} m from "
             f"{self.camera_frame}"
         )
+
+    def _fov(self):
+        """(hfov, vfov) of the wrist colour camera (camera_info); refused without one."""
+        deadline = time.monotonic() + CAMERA_INFO_WAIT_S
+        while (cam := self._scanner.camera()) is None:
+            if time.monotonic() > deadline:
+                raise refused(f"no wrist camera_info on {self._scanner.topics[1]}")
+            self._ctx.checkpoint()
+            time.sleep(0.05)
+        return poses.fov(*cam)
 
     def tool_goal(self, q_front):
         """(position, quat) of the tool frame that puts the camera level at front coordinates
@@ -416,56 +471,39 @@ class ArmViews:
             raise refused(f"unwinding {moves}: {why_m}")
         return True
 
-    # ------------------------------------------------------------------ Views
+    # ------------------------------------------------------------------ the scan
 
     def scan(self) -> list:
         self.setup()
         self._push_world("scan")
-        found, cut, ctx, looked, why_not = [], [], self._ctx, 0, ""
-        for k, down in enumerate(self.scan_heights):
-            ctx.checkpoint()
+        hfov, vfov = self._fov()
+        front = self._front
+        shelves = dict(front, height=min(float(front["height"]), self.overview_span))
+        standoffs = pan.overview_standoffs(
+            shelves, hfov, vfov, self.overview_inset, self.overview_standoffs
+        )
+        found, cut, why_not, seen = [], [], [], False
+        if standoffs:
             cands = poses.scan_candidates(
-                self._front, down, self.scan_across, self.scan_standoffs, self.scan_offsets
+                front, self.overview_down, self.scan_across, standoffs, self.scan_offsets
             )
-            ctx.progress(
-                "scanning",
-                10.0 + 40.0 * k / len(self.scan_heights),
-                f"planning scan view {k + 1} of {len(self.scan_heights)}",
-            )
-            plan, why = self._first_plan(cands)
-            if plan is None:
-                why_not = why_not or f"no plan to scan view {k + 1}: {why}"
-                self._log.warning(
-                    f"scan view {k + 1} skipped: no plan to any of {len(cands)} "
-                    f"candidates; first: {why}"
-                )
-                continue
-            self._execute(plan, f"scan view {k + 1}")
-            time.sleep(self.settle_s)
-            ctx.progress(
-                "scanning",
-                10.0 + 40.0 * (k + 0.5) / len(self.scan_heights),
-                f"detecting in scan view {k + 1}",
-            )
-            got, parts, why = self._scanner.detect_parts()
-            if got is None:
-                why_not = why_not or f"scan view {k + 1}: {why}"
-                self._log.warning(f"scan view {k + 1}: {why}")
-                continue
-            looked += 1
+            seen = self._scan_view("the overview", cands, 10.0, found, cut, why_not)
+        else:
             self._log.info(
-                f"scan view {k + 1}: {len(got)} item(s): "
-                + ", ".join(_place(i) for i in got)
-                + (
-                    f"; cut by the image's edge: {', '.join(_place(i) for i in parts)}"
-                    if parts
-                    else ""
-                )
+                f"scan: no overview: none of scan_overview_standoffs_m "
+                f"{self.overview_standoffs} sees {shelves['width']:.2f} x "
+                f"{shelves['height']:.2f} m of shelves"
             )
-            found = itm.merge(found + got, self._scanner.merge_m)
-            cut += parts
-        if not looked:  # not an empty fridge: the scan saw nothing at all
-            raise refused(f"the scan failed: {why_not}")
+        if not seen:  # no overview: one view per scan height
+            n = len(self.scan_heights)
+            for k, down in enumerate(self.scan_heights):
+                cands = poses.scan_candidates(
+                    front, down, self.scan_across, self.scan_standoffs, self.scan_offsets
+                )
+                label = f"scan view {k + 1} of {n}"
+                self._scan_view(label, cands, 10.0 + 40.0 * k / n, found, cut, why_not)
+        if not self._looked:  # not an empty fridge: the scan saw nothing at all
+            raise refused(f"the scan failed: {why_not[0] if why_not else 'no view'}")
         # an item cut by the image's edge in one view and seen whole in another is that one
         kept = []
         for part in cut:
@@ -477,6 +515,38 @@ class ArmViews:
                     f"scan: {_place(part)}, cut by the image's edge, is the {_place(whole)}"
                 )
         return itm.assign_ids(itm.merge(found + kept, self._scanner.merge_m))
+
+    def _scan_view(self, label, cands, pct, found, cut, why_not) -> bool:
+        """One scan view: plan, move, settle, detect; its items into found / cut (in place), its
+        image into self.stills. False (and why into why_not) when it can't."""
+        self._ctx.checkpoint()
+        self._ctx.progress("scanning", pct, f"planning {label}")
+        plan, why = self._first_plan(cands)
+        if plan is None:
+            why_not.append(f"no plan to {label}: {why}")
+            self._log.warning(
+                f"{label} skipped: no plan to any of {len(cands)} candidates; first: {why}"
+            )
+            return False
+        self._execute(plan, label)
+        time.sleep(self.settle_s)
+        self._ctx.progress("scanning", pct + 5.0, f"detecting in {label}")
+        got, parts, why, still = self._scanner.detect_parts()
+        if got is None:
+            why_not.append(f"{label}: {why}")
+            self._log.warning(f"{label}: {why}")
+            return False
+        self._looked += 1
+        if still is not None:
+            self.stills.append(still)
+        self._log.info(
+            f"{label}: {len(got)} item(s): "
+            + ", ".join(_place(i) for i in got)
+            + (f"; cut by the image's edge: {', '.join(_place(i) for i in parts)}" if parts else "")
+        )
+        found[:] = itm.merge(found + got, self._scanner.merge_m)
+        cut += parts
+        return True
 
     def _first_plan(self, cands):
         """(the plan to the first of `cands` (front coordinates) cuRobo can plan to from the
@@ -495,11 +565,116 @@ class ArmViews:
             first_why = first_why or str(plan.message).strip() or "no plan"
         return None, first_why
 
-    def prepare(self, rows, order) -> dict:
+    # ------------------------------------------------------------------ grab, home
+
+    def start_redetect(self, row) -> None:
+        pass
+
+    def take_redetect(self):
+        return None
+
+    def grab(self, item) -> dict:
+        q = poses.grab_view(item, self.grab_standoff)
+        self._push_world("grab")
+        plan = self._plan_pose(q, self._arm.raw_joints())
+        if not plan.success:  # nothing moved: the user may choose another item
+            self._log.warning(f"no plan to the {item.cls} ({item.item_id}): {plan.message}")
+            return None
+        self._execute(plan, f"to the {item.cls}")
+        p, R = poses.camera_pose(self._front, q)
+        pos, quat = self.tool_goal(q)
+        out = {
+            "camera_frame": self.camera_frame,
+            "camera_position": [round(float(v), 4) for v in p],
+            "camera_quat": [round(float(v), 5) for v in geo.matrix_to_quat(R)],
+            "tool_position": [round(float(v), 4) for v in pos],
+            "tool_quat": [round(float(v), 5) for v in quat],
+            "wrist_box": None,
+        }
         cam = self._scanner.camera()
-        if cam is None:
-            raise refused(f"no wrist camera_info on {self._scanner.topics[1]}")
-        hfov, vfov = poses.fov(*cam)
+        if cam is not None:
+            box = itm.project_box(
+                item, self._front, geo.invert_transform(geo.make_transform(R, p)), cam[0]
+            )
+            out["wrist_box"] = None if box is None else [round(v, 1) for v in box]
+        return out
+
+    def home(self) -> None:
+        self._push_world("home")
+        for attempt in (1, 2):
+            self._base_ok()
+            if self._arm.go_to_preset(self.home_preset):
+                self._at = None
+                return
+            why = str(self._arm.last_error)
+            if attempt == 2 or not self._unwind_if(why):
+                raise refused(f"going home ({self.home_preset}): {why}")
+
+
+class PanViews(_ArmMoves):
+    """Option (b), digital pan: after the scan the arm stays still; each row is shown in the scan
+    image that shows it best, cropped round the row and centred on the selected item."""
+
+    moves_arm = False
+
+    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
+        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok)
+        self.max_zoom = float(cfg["pan_max_zoom"])
+        self.margin = float(cfg["pan_margin"])
+        self._still_of = {}  # row_id -> index into self.stills
+
+    def prepare(self, rows, order) -> dict:
+        why = {}
+        for r in rows:
+            k = pan.best(self.stills, r.items, self._front)
+            if k is None:
+                why[r.row_id] = "no scan image of it"
+                continue
+            self._still_of[r.row_id], why[r.row_id] = k, ""
+            st = self.stills[k]
+            out = [
+                i
+                for i, b in pan.boxes_on(st, r.items, self._front).items()
+                if b is None or b[0] < 0 or b[1] < 0 or b[2] > st.width or b[3] > st.height
+            ]
+            if out:
+                self._log.warning(
+                    f"row {r.row_id}: {', '.join(out)} not wholly in its scan image {k + 1}"
+                )
+        return why
+
+    def show_row(self, row_id):
+        self._at = row_id
+        return 0.0
+
+    def view(self, row, selected):
+        k = self._still_of.get(row.row_id)
+        if k is None:
+            return None, None
+        st = self.stills[k]
+        boxes = pan.boxes_on(st, row.items, self._front)
+        box = boxes.get(selected.item_id) if selected is not None else None
+        return st, pan.crop(
+            list(boxes.values()), box, st.width, st.height, self.max_zoom, self.margin
+        )
+
+
+class ArmViews(_ArmMoves):
+    """Option (a): the arm moves the camera level in front of each row; the feed is live."""
+
+    def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok):
+        super().__init__(engine, ctx, cfg, front, scanner, world, tf, base_ok)
+        self.view_standoffs = [float(v) for v in cfg["view_standoffs_m"]]
+        self.view_margin = float(cfg["view_margin_m"])
+        self._targets = {}  # row_id -> front coordinates of its view
+        self._joints = {}  # row_id -> its view's planned joints
+        self._plans = {}  # (from row_id or None, to row_id) -> Plan
+        self._redetect = None
+        self._redetect_gen = 0
+        self._lock = threading.Lock()
+
+    def prepare(self, rows, order) -> dict:
+        hfov, vfov = self._fov()
         self._push_world("row views")
         for r in rows:
             q, fits = poses.row_view(r.items, hfov, vfov, self.view_margin, self.view_standoffs)
@@ -558,8 +733,8 @@ class ArmViews:
         self._at = row_id
         return started
 
-    def crop(self):
-        return None
+    def view(self, row, selected):
+        return None, None
 
     def start_redetect(self, row) -> None:
         with self._lock:
@@ -583,38 +758,5 @@ class ArmViews:
             got, self._redetect = self._redetect, None
         return got
 
-    def grab(self, item) -> dict:
-        q = poses.grab_view(item, self.grab_standoff)
-        self._push_world("grab")
-        plan = self._plan_pose(q, self._arm.raw_joints())
-        if not plan.success:
-            raise refused(f"no plan to the {item.cls}: {plan.message}")
-        self._execute(plan, f"to the {item.cls}")
-        p, R = poses.camera_pose(self._front, q)
-        pos, quat = self.tool_goal(q)
-        out = {
-            "camera_frame": self.camera_frame,
-            "camera_position": [round(float(v), 4) for v in p],
-            "camera_quat": [round(float(v), 5) for v in geo.matrix_to_quat(R)],
-            "tool_position": [round(float(v), 4) for v in pos],
-            "tool_quat": [round(float(v), 5) for v in quat],
-            "wrist_box": None,
-        }
-        cam = self._scanner.camera()
-        if cam is not None:
-            box = itm.project_box(
-                item, self._front, geo.invert_transform(geo.make_transform(R, p)), cam[0]
-            )
-            out["wrist_box"] = None if box is None else [round(v, 1) for v in box]
-        return out
 
-    def home(self) -> None:
-        self._push_world("home")
-        for attempt in (1, 2):
-            self._base_ok()
-            if self._arm.go_to_preset(self.home_preset):
-                self._at = None
-                return
-            why = str(self._arm.last_error)
-            if attempt == 2 or not self._unwind_if(why):
-                raise refused(f"going home ({self.home_preset}): {why}")
+VIEWS = {"pan": PanViews, "move": ArmViews}  # row_views -> the Views

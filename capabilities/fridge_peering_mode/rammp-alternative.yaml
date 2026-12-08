@@ -100,7 +100,9 @@ params:
   wrist_depth_topic: "/wrist_camera/aligned_depth_to_color/image_raw"
   wrist_camera_info_topic: "/wrist_camera/color/camera_info"
   ui_overlay_hz: 10.0
-  item_prompts: ["food container", "cup", "can"]
+  item_prompts: ["food container", "cup", "mug", "can"]
+  item_prompt_classes: ["food container", "cup", "cup", "can"]
+  scan_depth_frames: 3
   item_sam3_threshold: 0.4
   item_mask_erode_px: 2
   item_depth_range_m: [0.1, 1.2]
@@ -108,11 +110,19 @@ params:
   item_outside_margin_m: 0.05
   item_merge_m: 0.05
   row_gap_m: 0.08
+  scan_overview_standoffs_m: [0.45, 0.5, 0.55, 0.6]
+  scan_overview_span_m: 0.5
+  scan_overview_inset_m: 0.05
+  scan_overview_down: 0.5
   scan_heights: [0.3, 0.7]
   scan_across: 0.6
   scan_standoffs_m: [0.1, 0.2]
   scan_height_offsets_m: [0.0, 0.1, -0.1]
   scan_settle_s: 0.3
+  row_views: "pan"
+  pan_max_zoom: 3.0
+  pan_margin: 0.05
+  pan_live: true
   view_standoffs_m: [0.2, 0.45]
   view_margin_m: 0.03
   grab_standoff_m: 0.3

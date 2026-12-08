@@ -15,23 +15,32 @@ fridge:
 1. **Fridge front.** odom3d's fridge box gives the fridge's front plane (`fridge_front_frame`). Up to
    `front_hold_frames` estimates are averaged and that front is **held** for the whole run: the
    scan, the row views, the item filter and cuRobo's fridge boxes all use it.
-1. **Scan.** The arm moves the wrist camera, level, in front of the fridge at each of
-   `scan_heights` and SAM 3 (`item_prompts`: food container, cup, can) finds the items there. Each
-   mask on the wrist depth gives an item's 3D centre, bottom height and size in `arm_mount`. Items
-   in front of the held front (the door's bins) or outside the fridge body are not items. The feed
-   shows a scanning animation meanwhile. Nothing found: "Nothing to grab in the fridge", then exit.
+1. **Scan.** The arm moves the wrist camera, level, to one **overview** in front of the fridge: the
+   first of `scan_overview_standoffs_m` far enough back to see the shelves (`scan_overview_span_m`
+   of the front's height, all its width) that cuRobo can plan. SAM 3 (`item_prompts`: food
+   container, cup, mug, can; `item_prompt_classes` names each prompt's class: a mug is a cup)
+   finds the items in one detect. When no overview plans, one view per `scan_heights`. Each mask on
+   the wrist depth (the median of `scan_depth_frames` frames) gives an item's 3D centre, bottom
+   height and size in `arm_mount`. Items in front of the held front (the door's bins) or outside the
+   fridge body are not items. The feed shows a scanning animation meanwhile. Nothing found:
+   "Nothing to grab in the fridge", then exit.
 1. **Rows.** Items whose bottoms lie within `row_gap_m` of each other share a row; rows top to
-   bottom, items left to right as the user sees them. Every row's view (camera level, centred on
-   its items, far enough back to fit them) is planned right after the scan, so a row change only
-   executes. A row that can't be planned is skipped ("Can't reach the bottom row"). The first row
-   shown is the one closest to the arm, its middle item selected.
+   bottom, items left to right as the user sees them. The first row shown is the one closest to the
+   arm, its middle item selected.
 1. **Choosing.** The feed shows every item of the row boxed, the selected one highlighted, "Row 1
    of 2" and joystick hints; the panel shows **Grab**, **Exit** and **Stop**. A flick left/right
-   moves the selection (no motion); up/down moves to the next row (the arm moves). Holding the
-   stick past the last item in any direction for `exit_hold_s` exits, with a countdown on the feed.
-   Each row reached is detected again; an item not seen again is dropped.
+   moves the selection; up/down moves to the next row. With `row_views: "pan"` (the default) the
+   arm stays still: the feed is the scan image that shows the row best (live while the camera is
+   where it was taken, `pan_live`), cropped round the row and centred on the selected item (at most
+   `pan_max_zoom`), and each flick only changes the crop. With `row_views: "move"` every row's view
+   (camera level, centred on its items, far enough back to fit them) is planned right after the
+   scan and a row change executes it; a row that can't be planned is skipped ("Can't reach the
+   bottom row"), and each row reached is detected again (an item not seen again is dropped).
+   Holding the stick past the last item in any direction for `exit_hold_s` exits, with a countdown
+   on the feed.
 1. **Grab** (panel): the camera moves level and centred on the selected item, `grab_standoff_m` from
-   its face. The run ends there, the arm holding, the base released to `IDLE` (the joystick does not
+   its face (no plan to it: "Can't reach the cup", nothing moves, choose again). The run ends there,
+   the arm holding, the base released to `IDLE` (the joystick does not
    drive). The item is in the result and on `~/selected_item` (latched). The action is
    `sticky_followup`: the fridge stays selected for the drinking task's grab.
 1. **Exit** (an edge held, the panel's Exit, nothing to grab): the arm goes to the driver's
@@ -168,33 +177,43 @@ The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The
 | `wrist_camera_info_topic` | `"/wrist_camera/color/camera_info"`                |
 | `ui_overlay_hz`           | `10.0`                                             |
 
-Items (items.py): SAM 3's item_prompts above item_sam3_threshold; each mask eroded item_mask_erode_px, its depth within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. Rows: bottoms within row_gap_m (m) of each other.
+Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections of the item class at the same place in item_prompt_classes (shown on the feed and in the result); each mask eroded item_mask_erode_px, its depth (the median of the scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. Rows: bottoms within row_gap_m (m) of each other.
 
-| Name                    | Default                            |
-| ----------------------- | ---------------------------------- |
-| `item_prompts`          | `["food container", "cup", "can"]` |
-| `item_sam3_threshold`   | `0.4`                              |
-| `item_mask_erode_px`    | `2`                                |
-| `item_depth_range_m`    | `[0.1, 1.2]`                       |
-| `item_min_depth_m`      | `0.0`                              |
-| `item_outside_margin_m` | `0.05`                             |
-| `item_merge_m`          | `0.05`                             |
-| `row_gap_m`             | `0.08`                             |
+| Name                    | Default                                   |
+| ----------------------- | ----------------------------------------- |
+| `item_prompts`          | `["food container", "cup", "mug", "can"]` |
+| `item_prompt_classes`   | `["food container", "cup", "cup", "can"]` |
+| `scan_depth_frames`     | `3`                                       |
+| `item_sam3_threshold`   | `0.4`                                     |
+| `item_mask_erode_px`    | `2`                                       |
+| `item_depth_range_m`    | `[0.1, 1.2]`                              |
+| `item_min_depth_m`      | `0.0`                                     |
+| `item_outside_margin_m` | `0.05`                                    |
+| `item_merge_m`          | `0.05`                                    |
+| `row_gap_m`             | `0.08`                                    |
 
-The scan (poses.py): the camera scan_standoffs_m (m) in front of the held front, at scan_across (a fraction across from the left as seen from the robot) and each of scan_heights (fractions down from the top); where cuRobo can't plan that, every scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still before each SAM 3 detect (and each re-detect).
+The scan (poses.py, pan.py): first one overview, the camera at scan_across (a fraction across from the left as seen from the robot) and scan_overview_down (a fraction down from the top), at the first of scan_overview_standoffs_m (m in front of the held front) from which it sees the front's width and scan_overview_span_m (m) of its height (the shelves) at scan_overview_inset_m (m) behind it. No overview that plans: one view per scan_heights (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still before each SAM 3 detect (and each re-detect).
 
-| Name                    | Default            |
-| ----------------------- | ------------------ |
-| `scan_heights`          | `[0.3, 0.7]`       |
-| `scan_across`           | `0.6`              |
-| `scan_standoffs_m`      | `[0.1, 0.2]`       |
-| `scan_height_offsets_m` | `[0.0, 0.1, -0.1]` |
-| `scan_settle_s`         | `0.3`              |
+| Name                        | Default                  |
+| --------------------------- | ------------------------ |
+| `scan_overview_standoffs_m` | `[0.45, 0.5, 0.55, 0.6]` |
+| `scan_overview_span_m`      | `0.5`                    |
+| `scan_overview_inset_m`     | `0.05`                   |
+| `scan_overview_down`        | `0.5`                    |
+| `scan_heights`              | `[0.3, 0.7]`             |
+| `scan_across`               | `0.6`                    |
+| `scan_standoffs_m`          | `[0.1, 0.2]`             |
+| `scan_height_offsets_m`     | `[0.0, 0.1, -0.1]`       |
+| `scan_settle_s`             | `0.3`                    |
 
-A row's view: level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset. redetect: each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
+A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset. redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
 | Name               | Default       |
 | ------------------ | ------------- |
+| `row_views`        | `"pan"`       |
+| `pan_max_zoom`     | `3.0`         |
+| `pan_margin`       | `0.05`        |
+| `pan_live`         | `true`        |
 | `view_standoffs_m` | `[0.2, 0.45]` |
 | `view_margin_m`    | `0.03`        |
 | `grab_standoff_m`  | `0.3`         |

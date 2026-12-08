@@ -3,17 +3,19 @@ exit (docs/shelf_view.md has the user flow and the requirements R1-R6).
 
     scan      Views.scan(): the arm takes the wrist camera in front of the fridge and finds every
               item. Nothing found: "Nothing to grab in the fridge", then exit.
-    rows      the items grouped into rows (rows.py); Views.prepare() plans every row's view right
-              away, so a step to another row only executes (R1). A row that can't be planned is
+    rows      the items grouped into rows (rows.py); Views.prepare() readies every row's view
+              right away, so a step to another row is quick (R1). A row that can't be shown is
               dropped ("Can't reach the bottom row"). The first row shown is the one closest to the
               arm's base, with its middle item selected.
-    navigate  a flick left / right moves the selection in the row (no motion); up / down moves to
-              the next row (Views.show_row: the view changes). Pushing toward a side with no next
-              item starts the exit countdown; held exit_hold_s, it exits. Each row reached is
+    navigate  a flick left / right moves the selection in the row; up / down moves to the next
+              row (Views.show_row: the view changes). Views.view() is the part of which image is
+              shown for the row and the selected item. Pushing toward a side with no next item
+              starts the exit countdown; held exit_hold_s, it exits. Each row reached may be
               re-detected (Views.start_redetect); items gone are dropped, a neighbour selected,
               and a row that empties disappears.
     grab      the panel's Grab: Views.grab() moves the camera level and centred on the selected
               item; the run ends there, the arm holding (the drinking task's grab starts from it).
+              No plan to it: "Can't reach the cup", nothing moved, and the user chooses again.
     exit      an edge held, the panel's Exit, or nothing to grab: Views.home() (the home preset),
               then once the stick has been centred centred_s, Io.hand_back() releases the base and
               hands driving back (R5).
@@ -21,10 +23,12 @@ exit (docs/shelf_view.md has the user flow and the requirements R1-R6).
               raises, or Io.base_lost() says so (SessionError base_not_shared). The arm holds where
               it is and driving is NOT handed back: that is the caller's finally.
 
-The Views behind the rows is one interface: (a) arm moves (arm_views.ArmViews), or (b) a digital
-pan within one wrist image per row (Views.crop()). What the user sees goes out as a Screen through
-Io.show(): the feed draws it on the wrist image (annotate.py), the panel shows its sentence and
-buttons. Progress goes to the orchestrator at least every progress_s (R6).
+The Views behind the rows is one interface: (b) a digital pan within the scan's wrist image(s),
+the arm still (arm_views.PanViews, the default: view() gives the image and the crop), or (a) an arm
+move per row (arm_views.ArmViews: view() gives none, the feed is the live camera). What the user
+sees goes out as a Screen through Io.show(): the feed draws it on the wrist image (annotate.py),
+the panel shows its sentence and buttons. Progress goes to the orchestrator at least every
+progress_s (R6).
 
 Pure: the views and the io are passed in (fakes in the tests). No ROS.
 """
@@ -75,7 +79,8 @@ class Screen:
     hints: tuple = ()
     message: str = ""  # a banner on the feed
     countdown: tuple | None = None  # (direction, fraction) of the exit countdown
-    crop: tuple | None = None  # (b) digital pan: the part of the wrist image shown
+    still: object = None  # (b) digital pan: the stored wrist image shown (None: the live one)
+    crop: tuple | None = None  # (b) digital pan: the part of the image shown
     buttons: tuple = ()  # the panel's buttons besides Stop
     panel: str = ""  # the panel's sentence
 
@@ -96,9 +101,9 @@ class Settings:
 
 
 class ShelfView:
-    """One run. `views`: Views (scan, prepare, show_row, crop, start_redetect, take_redetect,
-    grab, home); `io`: Io (now, sleep, checkpoint, progress, stick, button, base_lost, show, info,
-    warn, hand_back)."""
+    """One run. `views`: Views (moves_arm, scan, prepare, show_row, view, start_redetect,
+    take_redetect, grab, home); `io`: Io (now, sleep, checkpoint, progress, stick, button,
+    base_lost, show, info, warn, hand_back)."""
 
     def __init__(self, views, io, settings: Settings | None = None):
         self.views, self.io = views, io
@@ -159,8 +164,8 @@ class ShelfView:
             if got is not None and self._redetected(*got):
                 return self._exit("nothing_left", NOTHING)
             button = io.button()
-            if button == GRAB:
-                return self._grab()
+            if button == GRAB and (out := self._grab()) is not None:
+                return out
             if button == EXIT:
                 return self._exit("exit_button")
             event = self.stick.update(io.stick(), now, self.shelf.can_step)
@@ -185,8 +190,9 @@ class ShelfView:
     def _go_row(self, flicked_at) -> None:
         """Show the selected row: the view changes (the arm moves, in (a))."""
         row = self.shelf.current
-        self._show(MOVING, panel="Moving the camera to the next row.")
-        self._progress(MOVING, 0.0, "moving the camera", force=True)
+        if self.views.moves_arm:
+            self._show(MOVING, panel="Moving the camera to the next row.")
+            self._progress(MOVING, 0.0, "moving the camera", force=True)
         called = self.io.now()
         started = self.views.show_row(row.row_id)
         if flicked_at is not None and started is not None:
@@ -217,6 +223,12 @@ class ShelfView:
         self._show(GRABBING, message=text, panel=text)
         self._progress(GRABBING, 0.0, f"to {item.item_id}", force=True)
         pose = self.views.grab(item)
+        if pose is None:  # no plan to it: nothing moved, choose again
+            self.io.warn(f"shelf view: no plan to the grab view of {item.item_id}")
+            self._set_note(f"Can't reach the {item.cls}")
+            self._show(CHOOSING)
+            self._progress(CHOOSING, 100.0, self._where(), force=True)
+            return None
         self._progress(GRABBING, 100.0, f"in front of {item.item_id}", force=True)
         return self._result("grab", "grab", selected_item=item.to_dict(), grab=pose)
 
@@ -293,6 +305,9 @@ class ShelfView:
         if len(sh.rows) > 1:
             hints.append("^ v row")
         hints.append("hold at an end to exit")
+        still, crop = (
+            self.views.view(row, sh.selected) if phase in (CHOOSING, MOVING) else (None, None)
+        )
         self.io.show(
             Screen(
                 phase,
@@ -302,7 +317,8 @@ class ShelfView:
                 hints=tuple(hints) if phase == CHOOSING else (),
                 message=message,
                 countdown=self.stick.countdown(self.io.now()) if phase == CHOOSING else None,
-                crop=self.views.crop(),
+                still=still,
+                crop=crop,
                 buttons=(GRAB, EXIT) if phase == CHOOSING else (),
                 panel=panel or (CHOOSE_TEXT if phase == CHOOSING else message),
             )

@@ -9,10 +9,12 @@
              the run at once (the engine's own cancel: a move in flight stops), Grab and Exit go
              to the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
              for a run without the UI (standalone, the twin).
-  ShelfFeed  the newest wrist colour frame with the Screen drawn on it (annotate.py), on the UI's
-             camera feed at ui_overlay_hz from its own thread. Items are boxed by projecting their
-             3D boxes with the camera's pose at the frame's stamp (TF), so the boxes stay on them
-             while the arm moves, with no detection per frame.
+  ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
+             still (the digital pan: a scan image, cropped) -- the live frame, cropped the same
+             way, while the camera is where the still was taken (pan_live) -- on the UI's camera
+             feed at ui_overlay_hz from its own thread. Items are boxed by projecting their 3D
+             boxes with the camera's pose at the frame's stamp (TF; a still's own), so the boxes
+             stay on them while the arm moves, with no detection per frame.
 
 Nothing here commands the arm.
 """
@@ -36,6 +38,7 @@ BUTTONS = {
     EXIT: {"button_id": EXIT, "label": "Exit"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
+LIVE_TOL_M, LIVE_TOL_DEG = 0.005, 1.0  # the camera this close to a still's pose: show it live
 
 
 class Heartbeat:
@@ -220,6 +223,7 @@ class ShelfFeed:
         self._engine, self._ctx, self._tf, self._front = engine, ctx, tf, front
         self._log = engine.get_logger()
         self._hz = float(cfg["ui_overlay_hz"])
+        self._live = bool(cfg["pan_live"])
         self._topics = (cfg["wrist_color_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
         self._image = self._info = self._screen = None
@@ -261,13 +265,17 @@ class ShelfFeed:
             self._info = msg
 
     def _run(self) -> None:
-        sent = None
-        while not self._stop.wait(1.0 / self._hz):
+        sent, period = None, 1.0 / self._hz
+        due = time.monotonic()
+        while not self._stop.wait(max(0.0, (due := due + period) - time.monotonic())):
+            if time.monotonic() - due > period:  # fell behind (a slow render): no burst after it
+                due = time.monotonic()
             with self._lock:
                 image, info, screen = self._image, self._info, self._screen
-            if image is None or image is sent:
+            still = getattr(screen, "still", None)
+            if still is None and (image is None or image is sent):
                 continue
-            sent = image
+            sent = image  # a still is drawn every tick: its crop and countdown change
             try:
                 self._ctx.publish_overlay_image(self.frame(image, info, screen))
             except Exception as exc:  # noqa: BLE001 -- a picture only: never the run's problem
@@ -287,16 +295,35 @@ class ShelfFeed:
                 continue
         return None
 
-    def overlay(self, image, info, screen) -> annotate.Overlay:
-        """The Screen as annotate's Overlay on this image: the items' boxes projected."""
+    def source(self, image, screen):
+        """(the image to draw on, its T_cam_S, its K) for the Screen: the live `image` (T and K
+        None: from TF and camera_info), or the Screen's still, or the live image with the still's
+        K while the camera is where the still was taken."""
+        still = getattr(screen, "still", None)
+        if still is None:
+            return image, None, None
+        if (
+            self._live
+            and image is not None
+            and (int(image.width), int(image.height)) == (still.width, still.height)
+        ):
+            T = self._T_cam_S(image)
+            if T is not None and same_pose(T, still.T_cam_S):
+                return image, T, still.K
+        return still.image, still.T_cam_S, still.K
+
+    def overlay(self, image, info, screen, T=None, K=None) -> annotate.Overlay:
+        """The Screen as annotate's Overlay on this image: the items' boxes projected (with T_cam_S
+        T and intrinsics K when given, else TF at its stamp and camera_info)."""
         if screen is None:
             return annotate.Overlay()
         boxes = []
-        T = self._T_cam_S(image) if screen.items and info is not None else None
-        if T is not None:
+        if T is None and screen.items and info is not None:
+            T = self._T_cam_S(image)
             K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
             K[0, :] *= image.width / float(info.width or image.width)
             K[1, :] *= image.height / float(info.height or image.height)
+        if T is not None and K is not None:
             for item in screen.items:
                 box = itm.project_box(item, self._front, T, K)
                 if box is not None:
@@ -314,12 +341,13 @@ class ShelfFeed:
         )
 
     def frame(self, image, info, screen):
-        """`image` with the Screen drawn on it, as a new Image (the same header); `image` itself
-        when it can't be drawn on."""
+        """The Screen drawn on `image` (or on its still, see source()), as a new Image (the source's
+        header); the source itself when it can't be drawn on."""
+        image, T, K = self.source(image, screen)
         arr, bgr = image_array(image)
         if arr is None:
             return image
-        out = annotate.render(arr, self.overlay(image, info, screen), bgr=bgr)
+        out = annotate.render(arr, self.overlay(image, info, screen, T, K), bgr=bgr)
         from sensor_msgs.msg import Image
 
         msg = Image()
@@ -330,3 +358,13 @@ class ShelfFeed:
         msg.step = msg.width * 3
         msg.data = out.tobytes()
         return msg
+
+
+def same_pose(T_a, T_b) -> bool:
+    """Whether two camera poses (4x4) are within LIVE_TOL_M and LIVE_TOL_DEG of each other."""
+    A, B = np.asarray(T_a, dtype=float), np.asarray(T_b, dtype=float)
+    # the camera's position in S from T_cam_S: -R^T t
+    pa, pb = -A[:3, :3].T @ A[:3, 3], -B[:3, :3].T @ B[:3, 3]
+    c = (np.trace(A[:3, :3] @ B[:3, :3].T) - 1.0) / 2.0
+    angle = np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+    return bool(np.linalg.norm(pa - pb) <= LIVE_TOL_M and angle <= LIVE_TOL_DEG)
