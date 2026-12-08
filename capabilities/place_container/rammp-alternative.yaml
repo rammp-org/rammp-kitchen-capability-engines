@@ -153,6 +153,9 @@ params:
   # above at an angle, where the container fits shaded green, its outline at the spot with the most room; Place
   # here places there. false = the tappable spots on the camera image. view_frames: frames fused for it.
   picker_view: true
+  # A UI test entry beside place_here, "TEST: Choose a Spot (arm doesn't move)": the same picker and taps, then the
+  # place only as a dry run and where it would have gone. Off unless testing the picker on the robot.
+  test_button: false
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
   # No spot from odom3d's or the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from
