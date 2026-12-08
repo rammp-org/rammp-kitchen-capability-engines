@@ -461,7 +461,14 @@ mod(
 )
 mod("capability_engine.driver_state", Refused=Refused)
 JOINTS = [f"arm_joint_{i}" for i in range(1, 8)]
-mod("rammp_arm", FRAME="arm_mount", TOOL_Z=0.12, GO_TO_SPEED_SCALE=0.3, JOINTS=JOINTS)
+mod(
+    "rammp_arm",
+    FRAME="arm_mount",
+    TOOL_Z=0.12,
+    GO_TO_SPEED_SCALE=0.3,
+    JOINTS=JOINTS,
+    CONTINUOUS=[0, 2, 4, 6],
+)
 
 # ------------------------------------------------------------------ the package (real) + capability_ui (real)
 

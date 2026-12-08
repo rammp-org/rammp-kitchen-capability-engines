@@ -72,6 +72,7 @@ LIMIT_MARGIN = re.compile(
 )
 UNWIND_SPEED = 0.1  # rad/s, average joint speed of an unwind (min-jerk: peak ~1.9x)
 UNWIND_POINTS = 25
+MAX_PATH_TURN_RAD = math.pi  # no move sent turns a joint further than this (a wrapped reading)
 CAPTURE_FRAMES = 30  # depth frames kept from the start of a SAM 3 call (~1 s at 30 Hz)
 COLOR_FRAMES = 15  # colour frames kept, the same way (~1.5 s at 10 Hz)
 CAMERA_INFO_WAIT_S = 2.0
@@ -125,6 +126,8 @@ def smooth_joint_move(arm, q0, q1):
     collision-checked): for small moves away from a joint limit. (True, '') or (False, why)."""
     q0, q1 = np.asarray(q0, dtype=float), np.asarray(q1, dtype=float)
     delta = q1 - q0
+    if float(np.max(np.abs(delta))) > MAX_PATH_TURN_RAD:
+        return False, f"a joint would turn {math.degrees(float(np.max(np.abs(delta)))):.0f} deg"
     T = max(1.0, float(np.max(np.abs(delta))) / UNWIND_SPEED)
     points = []
     for k in range(UNWIND_POINTS + 1):
@@ -475,6 +478,12 @@ class _ArmMoves:
         """Run a cuRobo plan on the driver (at speed_scale, default arm.go_to_speed_scale). Seconds
         from the call to the first feedback of the moving arm (None if none came). Raises
         EngineError on a failure."""
+        turn = path_turn(plan.q)
+        if turn > MAX_PATH_TURN_RAD:
+            raise refused(
+                f"{label}: a joint would turn {math.degrees(turn):.0f} deg in one move "
+                f"(more than {math.degrees(MAX_PATH_TURN_RAD):.0f})"
+            )
         self._base_ok()
         self._ctx.checkpoint()
         first = []
@@ -896,9 +905,18 @@ class _ArmMoves:
 
 
 def joint_distance(q_a, q_b) -> float:
-    """The largest joint difference (rad), each wrapped to [-pi, pi] (continuous joints)."""
+    """The largest joint difference (rad); the continuous joints' wrapped to [-pi, pi] (the
+    driver reports them wrapped, a plan or a preset need not be), the others as they are."""
     d = np.asarray(q_a, dtype=float) - np.asarray(q_b, dtype=float)
-    return float(np.max(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi)))
+    c = rammp_arm.CONTINUOUS
+    d[c] = (d[c] + math.pi) % (2.0 * math.pi) - math.pi
+    return float(np.max(np.abs(d)))
+
+
+def path_turn(q) -> float:
+    """The largest distance (rad) any joint goes from where the path starts."""
+    q = np.asarray(q, dtype=float)
+    return float(np.max(np.abs(q - q[0]))) if q.size else 0.0
 
 
 def home_route(q_now, rev, tol_rad: float):

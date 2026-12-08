@@ -105,6 +105,7 @@ class Plan:
 
 
 Q0 = np.array([0.0, 0.3, 0.0, 1.6, 0.0, 0.8, 0.0])
+CONT = [0, 2, 4, 6]  # J1, J3, J5, J7
 HOME = np.array([0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785])  # presets.home
 P0 = np.array([0.3, 0.0, 0.5])  # the camera at the start, level, looking along +x
 LEVEL = np.column_stack([[0, -1.0, 0], [0, 0, -1.0], [1.0, 0, 0]])
@@ -114,12 +115,16 @@ class FakeArm:
     """No kinematics: a planned goal's joints map to its tool (= camera) pose. `turns`: the joint
     turn (rad) of each plan_to_pose in turn (then 0.2)."""
 
-    def __init__(self, turns=()):
+    def __init__(self, turns=(), joint=5, wrap=False):
         self.q, self.T = Q0.copy(), _T(LEVEL, P0)
         self.turns, self.poses, self.events, self.last_error = list(turns), {}, [], ""
+        self.joint, self.wrap = joint, wrap  # the joint a plan_to_pose turns; read wrapped
 
     def raw_joints(self):
-        return self.q.copy()
+        q = self.q.copy()
+        if self.wrap:  # as the real driver reports the continuous joints: in (-pi, pi]
+            q[CONT] = (q[CONT] + np.pi) % (2 * np.pi) - np.pi
+        return q
 
     def get_state(self):
         return {}
@@ -136,7 +141,8 @@ class FakeArm:
 
     def plan_to_pose(self, pos, quat, start):
         turn = self.turns.pop(0) if self.turns else 0.2
-        q = np.asarray(start, float) + np.r_[0, 0, 0, 0, 0, turn, 0]
+        q = np.asarray(start, float).copy()
+        q[self.joint] += turn
         self.poses[tuple(np.round(q, 6))] = av.geo.transform_from_pq(pos, quat)
         self.events.append(("plan_pose", turn))
         return self._plan(start, q)
@@ -147,7 +153,8 @@ class FakeArm:
 
     def execute_joint_trajectory(self, names, points, speed_scale=1.0, feedback=None, **kw):
         points = list(points)
-        assert np.allclose(points[0][1], self.q, atol=0.03), "not from the arm's joints"
+        assert av.joint_distance(points[0][1], self.q) < 0.03, "not from the arm's joints"
+        assert av.path_turn([p[1] for p in points]) <= np.pi, "a joint turns past half a turn"
         ts = [p[0] for p in points]
         assert ts[0] == 0.0 and all(b > a for a, b in zip(ts, ts[1:], strict=False))
         self.events.append(
@@ -340,6 +347,36 @@ def test_joint_distance_wraps():
     assert av.joint_distance(a, b) == pytest.approx(0.01)
     b[4] = 0.05
     assert av.joint_distance(a, b) == pytest.approx(0.05)
+    b[3] = 2 * np.pi - 0.01  # J4 is not continuous: not wrapped
+    assert av.joint_distance(a, b) == pytest.approx(2 * np.pi - 0.01)
+
+
+def test_lookat_exit_with_j3_read_wrapped_reverses_and_ends_at_home():
+    # the 12-08 case: from home the look-at turns J3 3.12 -> 3.52, which the driver reads -2.76
+    arm = FakeArm(turns=[0.4], joint=2, wrap=True)
+    arm.q = HOME.copy()
+    v, _, out, _ = run(arm, [(1.0, sv.EXIT)])
+    assert out["ended"] == "exit"
+    there, back = arm.executes()
+    assert there[3][2] == pytest.approx(HOME[2] + 0.4)  # read as -2.76
+    assert back[2][2] == pytest.approx(HOME[2] + 0.4 - 2 * np.pi)  # from the wrapped reading
+    assert back[3][2] == pytest.approx(HOME[2] - 2 * np.pi)  # 0.4 rad back, not a turn round
+    assert not [e for e in arm.events if e[0] in ("preset", "plan_joints")]
+    assert av.joint_distance(arm.raw_joints(), HOME) == pytest.approx(0.0, abs=1e-9)
+    assert any("it started at home" in m for m in v._log.lines)
+
+
+def test_no_move_turns_a_joint_past_half_a_turn():
+    arm = FakeArm()
+    v = views(arm)
+    q1 = Q0.copy()
+    q1[2] += 2 * np.pi  # the same pose a whole turn round
+    plan = arm._plan(Q0, q1)
+    with pytest.raises(Exception, match="would turn 360 deg"):
+        v._execute(plan, "test")
+    ok, why = av.smooth_joint_move(arm, Q0, q1)
+    assert not ok and "would turn 360 deg" in why
+    assert not arm.executes()
 
 
 def test_lookat_rejects_a_plan_turning_a_joint_too_far():
