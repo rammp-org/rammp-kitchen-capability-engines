@@ -2,7 +2,6 @@
 
 import numpy as np
 import pytest
-
 from fridge_peering_mode import front_measure as fm
 from fridge_peering_mode import geometry as geo
 
@@ -81,7 +80,7 @@ def sam(door="open", scores=None, door_found=True):
     if door != "closed" and inside.any():
         masks.append(("interior", inside))
     labels, dets = np.zeros((H, W), np.uint16), []
-    for mid, (role, m) in sorted(
+    for mid, (_, m) in sorted(
         enumerate(masks, start=1), key=lambda x: scores[x[1][0]]
     ):  # lowest score first: the higher score owns the overlap
         labels[m] = mid
@@ -152,19 +151,37 @@ def test_interior_inside_the_door_box_is_the_door():
 
 @pytest.mark.parametrize("door", ["open", "closed"])
 def test_depth_plane_is_the_face_frame(door):
-    _, _, depth = sam(door)
-    plane, why = fm.depth_plane(depth, K, T_S_CAM, odom3d_box(), AXES, 5.0)
+    labels, dets, depth = sam(door)
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    roi = fm.plane_roi(got, depth, K)
+    plane, why = fm.depth_plane(depth, K, T_S_CAM, roi, AXES, 5.0)
     assert why == ""
     off = fm.plane_offset(plane, AXES, 0.0, 0.45) + 0.055
     assert off == pytest.approx(FRONT_X, abs=0.012)
 
 
-def test_depth_plane_yawed_fridge_within_the_window():
-    _, _, depth = sam("open")
-    yaw = fm.robot_axes([np.cos(np.radians(3)), np.sin(np.radians(3)), 0], [0, 0, 1.0])
-    plane, _ = fm.depth_plane(depth, K, T_S_CAM, odom3d_box(), yaw, 5.0)
-    m, _ = plane
-    assert abs(np.degrees(np.arctan2(m[1], m[0]))) < 0.7  # found the true yaw, 0
+def test_depth_roi_leaves_out_the_door():
+    labels, dets, depth = sam("open")
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    roi = fm.plane_roi(got, depth, K)
+    _, lab = render(BODY + FRAME + [OPEN_DOOR])
+    door_px = lab == len(BODY) + len(FRAME) + 1
+    assert door_px.sum() > 500 and not (roi & door_px).any()
+    assert (roi & (lab > len(BODY)) & ~door_px).sum() > 300  # the face frame is in
+
+
+def test_plane_turned_past_the_window_refused():
+    rng = np.random.default_rng(1)
+    yaw = np.radians(15.0)  # a door-like face, 15 deg off forward
+    m = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    side = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+    t, z = rng.uniform(-0.25, 0.25, 4000), rng.uniform(0.2, 0.7, 4000)
+    P = 0.7 * m + t[:, None] * side + z[:, None] * np.array([0, 0, 1.0])
+    N = np.tile(-m, (len(P), 1))
+    plane = fm.face_plane(P, N, np.array([-0.1, -0.2, 1.1]), AXES[0], 5.0, AXES[2])
+    assert plane is not None and "turned" in fm.turned(plane, AXES, 5.0)
+    plane = fm.face_plane(P, N, np.array([-0.1, -0.2, 1.1]), AXES[0], 20.0, AXES[2])
+    assert fm.turned(plane, AXES, 20.0) == ""  # inside a wider window: kept
 
 
 def test_cross_check():

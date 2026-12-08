@@ -124,8 +124,9 @@ PARAMS = {
     # depth (scene_depth_topic) of its stamp: the door taken out, the 5th percentile of the
     # fridge's points along forward (door closed: its face + front_door_face_ahead_m, m),
     # cross-checked by the level plane facing the robot (the cabinet's face frame) in
-    # front_check_frames depth frames inside odom3d's 2D box (yaw within front_check_yaw_deg of
-    # forward, deg) + front_check_plane_ahead_m (m); more than front_max_disagreement_m (m)
+    # front_check_frames depth frames, looked for only round SAM 3's fridge and never on its door
+    # (yaw within front_check_yaw_deg of forward, deg, and not pinned at that edge) +
+    # front_check_plane_ahead_m (m); more than front_max_disagreement_m (m)
     # apart, or either failing, refuses the run with nothing moved. The front's normal is
     # forward; its width and height the fridge's fridge_width_m x fridge_height_m (m, the
     # ARCTIC CHEF's body, taped). "odom3d_unsafe": odom3d's box front as before (85-417 mm toward

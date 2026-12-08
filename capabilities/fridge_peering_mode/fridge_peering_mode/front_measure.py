@@ -8,13 +8,14 @@ rammp-demo-evidence 2026-12-08-fridge-front-estimator, errors of the held front 
 
   SAM 3   one Detect on the scene camera with front_prompts (fridge, door, interior), lifted with
           the registered depth frame of the same stamp. Door open (an interior is seen): the
-          fridge's pixels less the door's (its pixels and its box), those within NEAR_BAND_M of
+          fridge's pixels less the door's (grown DOOR_DILATE_PX), those within NEAR_BAND_M of
           their 30th percentile range; the front is the FRONT_PCT percentile of their offsets along
           the robot's forward axis (+2..+8 mm). Door closed (no interior): the door's face (the
           strongest 1 cm peak of its eroded pixels' offsets) + front_door_face_ahead_m
           (+4..+8 mm).
-  depth   per depth frame, inside odom3d's 2D box of the fridge (PAD of it added round it): the
-          nearest level plane facing the robot that is at least PLANE_MIN_WIDTH_M wide and
+  depth   per depth frame, inside SAM 3's fridge less its door, grown by FRAME_REACH_M to take in
+          the cabinet's face frame (and less the door's pixels grown the same): the nearest level
+          plane facing the robot that is at least PLANE_MIN_WIDTH_M wide and
           PLANE_MIN_HEIGHT_M tall with PLANE_MIN_FRAC of the strongest plane's points (the
           cabinet's face frame, or the closed door), its yaw within front_check_yaw_deg of
           forward, + front_check_plane_ahead_m; the median over front_check_frames frames
@@ -24,13 +25,14 @@ The front: SAM 3's, if the depth plane is within front_max_disagreement_m of it;
 either fails, none (the run is refused). Its normal is the robot's forward axis, level: no yaw is
 fitted (a free yaw fits the door or a wall; forward was within 0.8-3.3 deg of the truth). Its
 lateral centre comes from the interior's pixels (door open), else the door's (closed), else
-odom3d's box; its height centre from SAM 3's points within FACE_BAND_M of the front; its width and height are the fridge's known
-dims (fridge_width_m, fridge_height_m), not measured.
+odom3d's box; its height centre from SAM 3's points within FACE_BAND_M of the front; its width
+and height are the fridge's known dims (fridge_width_m, fridge_height_m), not measured.
 
 SAM 3's label image gives each pixel to one mask, the higher score winning where masks overlap: a
 lower-scored mask loses its overlap (a duplicate, or the door under the fridge's mask, can be left
-with no pixels at all). So a region is the union of every mask of its role, and the door is also
-removed by its box.
+with no pixels at all). So a region is the union of every mask of its role, and a mask left with
+under LOST_FRAC of its box also takes the fridge's pixels inside its box (the door to take out,
+the interior for the lateral centre).
 
 Pure (numpy, cv2) above FrontMeasure, which is the ROS side.
 """
@@ -40,7 +42,6 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -53,6 +54,7 @@ FRIDGE, DOOR, INTERIOR = "fridge", "door", "interior"
 ROLES = (FRIDGE, DOOR, INTERIOR)
 MIN_SCORE = {FRIDGE: 0.4, DOOR: 0.5, INTERIOR: 0.5}  # as the study
 INTERIOR_IN_DOOR = 0.7  # an "interior" whose box is this much inside the door's is the door
+LOST_FRAC = 0.3  # a mask owning less than this of its box lost its pixels to a higher score
 DOOR_DILATE_PX = 2  # the door's pixels grown by this (5 x 5) before they are removed
 DOOR_ERODE_PX = 4  # the closed door's pixels shrunk by this (9 x 9): its face only
 NEAR_PCT, NEAR_BAND_M = 30.0, 0.6  # SAM 3 points kept within this of this percentile's range
@@ -62,10 +64,13 @@ FACE_BAND_M = 0.05  # the height centre: from the points this close behind the f
 MIN_POINTS = 200  # depth points a SAM 3 estimate needs
 MIN_CENTRE_POINTS = 300  # ... a lateral centre from the interior or the door
 Z_RANGE = (0.15, 4.0)  # usable depth, m
-PAD = 0.15  # the depth plane's ROI: odom3d's box grown by this fraction of its size per side
+FRAME_REACH_M = 0.12  # the depth plane's ROI: SAM 3's fridge grown by this (the face frame)
 PLANE_STRIDE = 2  # px
-PLANE_MIN_WIDTH_M, PLANE_MIN_HEIGHT_M, PLANE_MIN_FRAC = 0.30, 0.25, 0.3
+# a face-frame plane: tall, but maybe only one stile wide (chair, 12-08: the hinge side's stile is
+# behind the open door and the door is out of the ROI; the far stile alone is 7 cm wide)
+PLANE_MIN_WIDTH_M, PLANE_MIN_HEIGHT_M, PLANE_MIN_FRAC = 0.05, 0.25, 0.3
 PLANE_BAND_M = 0.015
+YAW_EDGE_DEG = 0.5  # a plane whose yaw is this close to the window's edge is turned past it
 LEVEL_MAX_NZ = 0.3  # a point's normal is level if its up component is under this
 MIN_CHECK_FRAC = 0.5  # of the depth frames, at least this many must give a plane
 SAM3_WAIT_S, SAM3_TIMEOUT_S = 2.0, 10.0  # for the service; for one Detect (as arm_views)
@@ -164,11 +169,21 @@ def _mid(x):
 @dataclass
 class Regions:
     fridge: np.ndarray  # every fridge (and interior) mask's pixels
-    door: np.ndarray  # every door mask's pixels
-    door_box: tuple | None  # the best door's box
-    interior: np.ndarray  # the interior masks' pixels (not the door)
+    door: np.ndarray  # the door's pixels (its box too where it lost them), to take out
+    interior: np.ndarray  # the interior's pixels (recovered from its box where it lost them)
     closed: bool
     counts: dict = field(default_factory=dict)
+
+
+def _owned(labels, det, fallback):
+    """A detection's pixels in the label image; where it lost most of them (under fewer than
+    LOST_FRAC of its box) to a higher-scored mask, also `fallback`'s pixels inside its box."""
+    own = labels == det[0] if det[0] else np.zeros(labels.shape, bool)
+    box = [float(v) for v in det[3]]
+    area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+    if own.sum() < LOST_FRAC * area:
+        own = own | (fallback & box_mask(box, labels.shape))
+    return own
 
 
 def regions(labels, dets) -> tuple:
@@ -176,14 +191,9 @@ def regions(labels, dets) -> tuple:
     (None, why)."""
     labels = np.asarray(labels)
     keep = [d for d in dets if d[1] in ROLES and float(d[2]) >= MIN_SCORE[d[1]]]
-
-    def union(role, only=None):
-        ids = [d[0] for d in keep if d[1] == role and d[0] and (only is None or only(d))]
-        return np.isin(labels, ids) if ids else np.zeros(labels.shape, bool)
-
     fridges = [d for d in keep if d[1] == FRIDGE]
     doors = sorted((d for d in keep if d[1] == DOOR), key=lambda d: -float(d[2]))
-    door_box = tuple(float(v) for v in doors[0][3]) if doors else None
+    door_box = [float(v) for v in doors[0][3]] if doors else None
 
     def not_door(d):
         return door_box is None or _inside([float(v) for v in d[3]], door_box) < INTERIOR_IN_DOOR
@@ -194,11 +204,16 @@ def regions(labels, dets) -> tuple:
         return None, "SAM 3 found no fridge on the scene camera"
     if not doors and not interiors:
         return None, "SAM 3 found neither the fridge's door nor its inside"
-    interior = union(INTERIOR, not_door)
+    fridge = np.isin(labels, [d[0] for d in fridges if d[0]])
+    door = np.zeros(labels.shape, bool)
+    for d in doors:  # each door instance (a duplicate's pixels are the door too)
+        door |= _owned(labels, d, fridge)
+    interior = np.zeros(labels.shape, bool)
+    for d in interiors:
+        interior |= _owned(labels, d, fridge & ~door)
     return Regions(
-        fridge=union(FRIDGE) | interior,
-        door=union(DOOR),
-        door_box=door_box,
+        fridge=fridge | interior,
+        door=door,
         interior=interior,
         closed=not interiors,
         counts=counts,
@@ -213,6 +228,8 @@ class SamFront:
     closed: bool  # the door is shut
     lateral_from: str  # "interior", "door" or ""
     points: int
+    roi: np.ndarray = field(repr=False)  # the fridge's pixels less the door's: where its face is
+    door: np.ndarray = field(repr=False)  # the door's pixels (grown): never its face
 
 
 def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
@@ -229,10 +246,7 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
     P = lift(depth_m, K, T_S_cam)
     valid = np.isfinite(P).all(-1)
     if reg.closed:
-        door = reg.door.copy()
-        if reg.door_box is not None:  # its pixels under a higher-scored fridge mask
-            door |= reg.fridge & box_mask(reg.door_box, door.shape)
-        face = _shrink(door, DOOR_ERODE_PX) & valid
+        face = _shrink(reg.door, DOOR_ERODE_PX) & valid
         pts = P[face]
         if len(pts) < MIN_POINTS:
             return None, f"only {len(pts)} depth points on the closed door's face"
@@ -249,11 +263,12 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
             closed=True,
             lateral_from="door" if on.sum() >= MIN_CENTRE_POINTS else "",
             points=int(on.sum()),
+            roi=reg.fridge | reg.door,  # the closed door is the fridge's face
+            door=np.zeros(reg.door.shape, bool),
         ), ""
-    gone = reg.door
-    if reg.door_box is not None:
-        gone = gone | box_mask(reg.door_box, gone.shape)
-    region = reg.fridge & ~_grow(gone, DOOR_DILATE_PX) & valid
+    gone = _grow(reg.door, DOOR_DILATE_PX)
+    roi = reg.fridge & ~gone
+    region = roi & valid
     pts, z = P[region], depth_m[region]
     if len(pts) < MIN_POINTS:
         return None, f"only {len(pts)} depth points on the fridge once its door is taken out"
@@ -261,7 +276,7 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
     pts = pts[near]
     if len(pts) < MIN_POINTS:
         return None, f"only {len(pts)} depth points near the fridge's front"
-    inner = P[reg.interior & valid]
+    inner = P[reg.interior & ~gone & valid]
     lat = _mid(inner @ a) if len(inner) >= MIN_CENTRE_POINTS else None
     s = pts @ n
     offset = float(np.percentile(s, FRONT_PCT))
@@ -273,6 +288,8 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
         closed=False,
         lateral_from="interior" if lat is not None else "",
         points=int(len(pts)),
+        roi=roi,
+        door=gone,
     ), ""
 
 
@@ -337,18 +354,40 @@ def plane_offset(plane, axes, lateral, height):
     return float((d - m @ c) / (m @ n))
 
 
-def depth_plane(depth_m, K, T_S_cam, box, axes, yaw_deg):
-    """(plane, '') of one depth frame inside `box` (x0, y0, x1, y1, px on that image; PAD round it),
-    or (None, why)."""
+def plane_roi(sam: SamFront, depth_m, K, reach_m=FRAME_REACH_M):
+    """Where the depth cross-check looks: SAM 3's fridge less its door, grown by reach_m (at the
+    fridge's median depth) to take in the cabinet's face frame round it, less the door's pixels
+    grown the same: never the door, nothing far from the fridge."""
+    z = np.asarray(depth_m, dtype=float)[sam.roi]
+    z = z[np.isfinite(z) & (z > 0)]
+    r = int(round(float(K[0][0]) * reach_m / float(np.median(z)))) if len(z) else 0
+    return _grow(sam.roi, r) & ~_grow(sam.door, r)
+
+
+def depth_plane(depth_m, K, T_S_cam, roi, axes, yaw_deg):
+    """(plane, '') of one depth frame inside the pixel mask `roi` (plane_roi), or (None, why)."""
     n, a, up = axes
     Pc = lift_camera(depth_m, K, PLANE_STRIDE)
     P, N = to_S(Pc, T_S_cam), to_S(grid_normals(Pc), T_S_cam, point=False)
     rows, cols = P.shape[:2]
-    roi = box_mask(np.asarray(box, dtype=float) / PLANE_STRIDE, (rows, cols), PAD)
-    plane = face_plane(
-        P[roi], N[roi], np.asarray(T_S_cam, dtype=float)[:3, 3], n, yaw_deg, up
-    )
-    return (plane, "") if plane is not None else (None, "no plane facing the robot")
+    roi = np.asarray(roi, bool)[::PLANE_STRIDE, ::PLANE_STRIDE][:rows, :cols]
+    plane = face_plane(P[roi], N[roi], np.asarray(T_S_cam, dtype=float)[:3, 3], n, yaw_deg, up)
+    if plane is None:
+        return None, "no plane facing the robot"
+    why = turned(plane, axes, yaw_deg)
+    return (None, why) if why else (plane, "")
+
+
+def turned(plane, axes, yaw_deg) -> str:
+    """'' if the plane's yaw from forward is inside the window, else why not. The search keeps to
+    the window, so a plane turned further (the open door, 15 deg on the chair) comes out pinned at
+    its edge: that is refused too."""
+    n, a, _ = axes
+    yaw = float(np.degrees(np.arctan2(plane[0] @ a, plane[0] @ n)))
+    edge = yaw_deg > YAW_EDGE_DEG and abs(yaw) > yaw_deg - YAW_EDGE_DEG
+    if abs(yaw) > float(yaw_deg) + 1e-6 or edge:
+        return f"the plane is turned {yaw:+.1f} deg from forward (window {yaw_deg:g} deg)"
+    return ""
 
 
 # ------------------------------------------------------------------ the two together
@@ -519,29 +558,19 @@ class FrontMeasure:
         """(front, report) or raises MeasureError. axes: robot_axes in S."""
         t0 = time.monotonic()
         fut, done, deadline = self._detect()
-        frames, info = self._wait_frames(t0, FRAMES_WAIT_S)
-        box = prior.box
-        pool = ThreadPoolExecutor(max_workers=1)
-        planes = None
-        if box is not None:  # fit while SAM 3 works
-            planes = pool.submit(self._planes, frames, info, box, axes)
+        frames, info = self._wait_frames(t0, FRAMES_WAIT_S)  # while SAM 3 works
         while not done.wait(0.1):
             if self._cancelled():
-                pool.shutdown(wait=False)
                 raise MeasureError("cancelled")
             if time.monotonic() > deadline:
-                pool.shutdown(wait=False)
                 raise MeasureError("SAM 3 did not answer on the scene camera in time")
         t_sam = time.monotonic() - t0
         resp = fut.result()
         if not resp.success:
-            pool.shutdown(wait=False)
             raise MeasureError(f"SAM 3 on the scene camera: {resp.message}")
         dets = resp.detections
-        stamp_ns = _ns(dets.header.stamp)
-        depth_msg = self._depth_at(stamp_ns)
+        depth_msg = self._depth_at(_ns(dets.header.stamp))
         if depth_msg is None:
-            pool.shutdown(wait=False)
             raise MeasureError("no scene depth frame at the stamp SAM 3 detected on")
         role = {p: r for r, p in self.prompts.items()}
         objs = [
@@ -553,64 +582,50 @@ class FrontMeasure:
             labels = np.zeros((depth_msg.height, depth_msg.width), np.uint16)
         else:
             labels = itm.image_array(li)
-        depth = itm.depth_metres(depth_msg)
+        depth, K = itm.depth_metres(depth_msg), self._K(info, depth_msg)
         T = self._pose(depth_msg.header.frame_id, depth_msg.header.stamp)
-        sam, why = sam_front(
-            labels, objs, depth, self._K(info, depth_msg), T, axes, self.face_ahead
-        )
+        sam, why = sam_front(labels, objs, depth, K, T, axes, self.face_ahead)
         if sam is None:
-            pool.shutdown(wait=False)
             raise MeasureError(why)
         lateral, lat_from = sam.lateral, sam.lateral_from
         if lateral is None:
             if prior.front is None:
-                pool.shutdown(wait=False)
                 raise MeasureError("no lateral centre: no inside or door seen, and no odom3d box")
             lateral, lat_from = float(np.asarray(prior.front["origin"]) @ axes[1]), "odom3d"
-        if planes is None:  # no odom3d box: the depth plane inside SAM 3's fridge's box
-            fridge = [o for o in objs if o[1] in (FRIDGE, INTERIOR) and o[0]]
-            if not fridge:
-                pool.shutdown(wait=False)
-                raise MeasureError("no box to look for the fridge's face in")
-            bx = np.array([o[3] for o in fridge], dtype=float)
-            box = (bx[:, 0].min(), bx[:, 1].min(), bx[:, 2].max(), bx[:, 3].max())
-            planes = pool.submit(self._planes, frames, info, box, axes)
-        fits = planes.result()
-        pool.shutdown(wait=False)
+        roi = plane_roi(sam, depth, K)
+        fits = [self._plane(m, info, roi, axes) for m in frames]
         checks = [
             None if p is None else plane_offset(p, axes, lateral, sam.height) + self.plane_ahead
             for p in fits
         ]
+        yaws = [float(np.degrees(np.arctan2(p[0] @ axes[1], p[0] @ axes[0]))) for p in fits if p]
         med, why = cross_check(sam.offset, checks, len(frames), self.max_gap)
         report = {
             "sam3_m": round(sam.offset, 4),
             "depth_check_m": None if med is None else round(med, 4),
             "gap_mm": None if med is None else round(abs(med - sam.offset) * 1000.0, 1),
             "check_frames": f"{sum(c is not None for c in checks)}/{len(frames)}",
+            "check_yaw_deg": round(float(np.median(yaws)), 1) if yaws else None,
             "door": "closed" if sam.closed else "open",
+            "lateral_m": round(lateral, 4),
             "lateral_from": lat_from,
             "sam3_points": sam.points,
             "sam3_found": {r: sum(1 for o in objs if o[1] == r) for r in ROLES},
-            "roi": "odom3d" if prior.box is not None else "sam3",
             "sam3_s": round(t_sam, 2),
             "total_s": round(time.monotonic() - t0, 2),
         }
         if why:
             raise MeasureError(why, report)
-        front = front_dict(
-            sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth
-        )
+        front = front_dict(sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth)
         return front, report
 
-    def _planes(self, frames, info, box, axes):
-        out = []
-        for m in frames:
-            try:
-                T = self._pose(m.header.frame_id, m.header.stamp)
-                plane, _ = depth_plane(
-                    itm.depth_metres(m), self._K(info, m), T, box, axes, self.yaw_deg
-                )
-            except MeasureError:
-                plane = None
-            out.append(plane)
-        return out
+    def _plane(self, msg, info, roi, axes):
+        try:
+            T = self._pose(msg.header.frame_id, msg.header.stamp)
+        except MeasureError:
+            return None
+        depth = itm.depth_metres(msg)
+        if depth.shape != roi.shape:
+            return None
+        plane, _ = depth_plane(depth, self._K(info, msg), T, roi, axes, self.yaw_deg)
+        return plane
