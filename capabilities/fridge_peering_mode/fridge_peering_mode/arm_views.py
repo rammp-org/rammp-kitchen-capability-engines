@@ -147,6 +147,71 @@ def smooth_joint_move(arm, q0, q1):
 # ------------------------------------------------------------------ SAM 3 on the wrist camera
 
 
+def _on_image(box, still) -> bool:
+    return box[2] > 0 and box[3] > 0 and box[0] < still.width and box[1] < still.height
+
+
+def save_refine(dirpath, item, found, got, why, still, expected, log) -> None:
+    """The last look on disk when `dirpath` is set (grab_refine_debug_dir): <stamp>_<item>.png, the
+    colour frame with every detection's box (green: the one taken, white: the others) and where
+    the item was expected (yellow), and .json with the same numbers. Never raises."""
+    if not dirpath:
+        return
+    try:
+        import json
+        import os
+
+        import cv2
+
+        from .shelf_io import image_array
+
+        os.makedirs(dirpath, exist_ok=True)
+        stem = os.path.join(dirpath, f"{time.strftime('%Y%m%d-%H%M%S')}_{item.item_id}")
+        dets = [
+            {
+                "cls": f.cls,
+                "score": round(float(f.score), 3),
+                "center": [round(float(v), 4) for v in f.center],
+                "box": [round(float(v), 1) for v in f.box],
+            }
+            for f in (found or [])
+        ]
+        record = {
+            "item": item.to_dict(),
+            "taken": None if got is None else got.to_dict(),
+            "why": why,
+            "expected_box_px": None if expected is None else [round(v, 1) for v in expected],
+            "detections": dets,
+        }
+        with open(stem + ".json", "w") as fh:
+            json.dump(record, fh, indent=1)
+        if still is not None:
+            img, bgr = image_array(still.image)
+            if img is not None:
+                img = np.ascontiguousarray(img if img.ndim == 3 else np.dstack([img] * 3))
+                if not bgr:
+                    img = img[:, :, ::-1].copy()
+
+                def rect(b, colour, t=2):
+                    p0 = (int(round(b[0])), int(round(b[1])))
+                    p1 = (int(round(b[2])), int(round(b[3])))
+                    cv2.rectangle(img, p0, p1, colour, t)
+
+                for f in found or []:
+                    taken = got is not None and np.allclose(f.center, got.center)
+                    rect(f.box, (0, 200, 0) if taken else (255, 255, 255), 3 if taken else 1)
+                    cv2.putText(
+                        img, f"{f.cls} {f.score:.2f}", (int(f.box[0]), int(f.box[1]) - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+                    )
+                if expected is not None:
+                    rect(expected, (0, 220, 255), 2)
+                cv2.imwrite(stem + ".png", img)
+        log.info(f"grab: the last look saved to {stem}.json / .png")
+    except Exception as exc:  # noqa: BLE001 -- debugging aid only
+        log.warning(f"grab: the last look not saved ({exc!r})")
+
+
 class Scanner:
     """SAM 3's items on the wrist camera. Make it inside execute(): its subscriptions are the
     action's."""
@@ -810,6 +875,7 @@ class _ArmMoves:
         nothing moved (the user may choose again); a failure after the arm moved refuses the run,
         the arm holding."""
         above = shelf_grab.shelf_above(item, self._rows, float(self._cfg["row_gap_m"]))
+        self._log.info(f"grab: {shelf_grab.above_note(item, self._front, self._cfg, above)}")
         try:
             return shelf_grab.grab_selected(
                 item,
@@ -847,15 +913,38 @@ class _ArmMoves:
         held = self._scanner._front
         self._scanner._front = self._front  # the scan's front; the approach moved ours
         try:
-            found, why = self._scanner.detect()
+            whole, cut, why, still = self._scanner.detect_parts()
         finally:
             self._scanner._front = held
+        found = None if whole is None else itm.merge(whole + cut, self._scanner.merge_m)
         got = None
         if found is not None:
             got, why = shelf_grab.match_refined(item, found, float(self._cfg["grab_refine_tol_m"]))
+        expected = None
+        if still is not None:
+            expected = itm.project_box(item, self._front, still.T_cam_S, still.K)
+        save_refine(
+            self._cfg.get("grab_refine_debug_dir", ""), item, found, got, why, still, expected,
+            self._log,
+        )
         if got is None:
+            where = (
+                "no colour frame to project it on"
+                if still is None
+                else (
+                    "behind the camera"
+                    if expected is None
+                    else f"expected at px ({expected[0]:.0f}, {expected[1]:.0f})-"
+                    f"({expected[2]:.0f}, {expected[3]:.0f}) on the {still.width}x{still.height} "
+                    f"image"
+                    + ("" if _on_image(expected, still) else ": OUT OF THE FRAME")
+                )
+            )
             self.grab_why = f"the last look: {why}"
-            self._log.warning(f"grab: {item.item_id} refused, nothing moved: {self.grab_why}")
+            self._log.warning(
+                f"grab: {item.item_id} refused, nothing moved: {self.grab_why}; the {item.cls} "
+                f"{where}"
+            )
             return None
         shift = np.asarray(got.center) - np.asarray(item.center)
         self._log.info(

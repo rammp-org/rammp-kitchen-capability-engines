@@ -353,7 +353,11 @@ that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the a
 and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.7) of its height above its bottom (the
 shelf); the shelf boxes are built from the lower of the scan's and the last look's bottom.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
-nearest of its class within `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved.
+nearest of its class (or a synonym: cup / mug / coffee cup / drink cup, can / soda can / drink can) within
+`grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved, with where the item should
+have been on the image logged. Before it the camera is turned to look at the item (one planned move, reversed on the
+way back). Every last look is saved to `grab_refine_debug_dir` ("" saves nothing): the frame with its detections and
+the expected box, .png and .json.
 
 | Name                         | Default  |
 | ---------------------------- | -------- |
@@ -362,8 +366,8 @@ nearest of its class within `grab_refine_tol_m` (m) of where it was expected, el
 | `grab_reach_max_m`           | `1.15`   |
 | `grab_can_depth_m`           | `0.04`   |
 | `grab_can_lateral_m`         | `0.0`    |
-| `grab_min_raise_m`           | `0.03`   |
-| `grab_headroom_margin_m`     | `0.03`   |
+| `grab_min_raise_m`           | `0.01`   |
+| `grab_headroom_margin_m`     | `0.01`   |
 | `grab_shelf_thickness_m`     | `0.02`   |
 | `grab_curobo_shelf_clear_m`  | `0.02`   |
 | `grab_brim_height_m`         | `0.059`  |
@@ -377,6 +381,7 @@ nearest of its class within `grab_refine_tol_m` (m) of where it was expected, el
 | `grab_pre_j2_max_deg`        | `20.0`   |
 | `grab_ik_timeout_s`          | `10.0`   |
 | `grab_refine_tol_m`          | `0.05`   |
+| `grab_refine_debug_dir`      | `"/tmp/fpm_refine"` |
 | `grab_min_wrist_deg`         | `10.0`   |
 | `grab_wrist_swing_max_deg`   | `30.0`   |
 | `grab_min_elbow_deg`         | `20.0`   |

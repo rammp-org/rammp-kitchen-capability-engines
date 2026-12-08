@@ -75,6 +75,7 @@ GRAB_LIFT_M = 0.02  # the way back keeps the can this far over where it was gras
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
 BODY_MARGIN_M = 0.01  # the arm this far from the chair's seat and user (cuRobo's padded boxes)
+AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
@@ -402,6 +403,7 @@ class ApproachViews:
         self.base_frame = cfg["approach_base_frame"]
         self.last = None  # the last session's numbers (the result's "approach")
         self.last_rec = []  # the last follow's (t, joints) ticks
+        self.aimed = None  # the aim move before the last look (reversed on the way back)
 
     def __getattr__(self, name):
         return getattr(self._v, name)
@@ -411,6 +413,7 @@ class ApproachViews:
     def grab(self, item):
         v, io, log = self._v, self._io, self._log
         arm = v._arm
+        self.aimed = None
         centre = getattr(v, "_twitch_centre", None)
         if centre is not None:  # a pan twitch held at the selection: back to the look-at's end
             centre()
@@ -436,6 +439,10 @@ class ApproachViews:
         b_need, b_max, why = self._window(item, fwd, room, above)
         if b_need is None:
             log.warning(f"approach: the grab can't reach {item.item_id}: {why}; {room_why}")
+            if self._cfg.get("grab_mode") == "grasp":
+                from . import shelf_grab
+
+                log.info(f"approach: {shelf_grab.above_note(item, v._front, self._cfg, above)}")
             return None
         # 3 checked on the sim before anything moves: the line, then the arm folding back as the
         # chair closes in to b_max (the tool held in the room)
@@ -542,9 +549,8 @@ class ApproachViews:
                 "fold_min_clear_m": round(fold.min_clear, 3),
             }
             if out == GRAB:
-                grec = JointRecorder(arm, self._log)
-                with grec:  # the grab's joints as it goes: its way back is their reverse
-                    got = self._grab_here(item, fwd, b)
+                grec = JointRecorder(arm, self._log)  # the grab's joints: its way back
+                got = self._grab_here(item, fwd, b, grec)
                 if got is not None:
                     got = dict(got)
                     got.update(approach=self.last, chair_moved_m=round(b, 3))
@@ -560,7 +566,9 @@ class ApproachViews:
                 out = EXIT_BACK
         # the way back, every leg a joint path the arm has just been on, reversed (a Cartesian
         # stream back lets the 7-DoF arm drift in its null space: twin cp3, the upper arm on the
-        # seat): the chair home with the arm held still, the fold reversed, the line reversed
+        # seat): the aim reversed, the chair home with the arm held still, the fold reversed, the
+        # line reversed
+        self._unaim()
         if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
             io.info("approach: the chair backs out on the stick, the arm still")
             self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
@@ -571,6 +579,61 @@ class ApproachViews:
         self._back_to_look(rec1, planned)
         # shelf_view: "exit" goes on to its exit (home, hand-back); "back" to choosing again
         return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
+
+    def _aim(self, item):
+        """The camera turned from where it is to look at the item's centre, upright
+        (poses.look_at: image x level), by ONE planned move (level.plan_lookat's pattern, the
+        fridge's boxes in cuRobo's world): the line ends looking where the look-at did, which can
+        put an item near the fridge's edge out of the frame at this range (chair 12-08: cup_2, top
+        left, "no cup seen"). Returns the plan run (reversed on the way back), or None: already
+        within AIM_TOL_DEG, or no plan (logged; the last look runs from here)."""
+        from . import geometry as geo
+        from . import items as itm
+        from . import level as lvl
+        from . import poses
+        from .obstacles import fridge_boxes
+
+        v, log, arm = self._v, self._log, self._v._arm
+        ee = arm.ee_state()
+        R = Rotation.from_quat(ee.orientation).as_matrix()
+        T_S_G = geo.make_transform(R, np.asarray(ee.position) + R @ [0.0, 0.0, rammp_arm.TOOL_Z])
+        T_S_cam = T_S_G @ geo.invert_transform(v._T_cam_G)
+        up = itm.front_basis(v._front)[1][:, 2]
+        try:
+            R_cam = poses.look_at(T_S_cam[:3, 3], np.asarray(item.center, dtype=float), up)
+        except ValueError as exc:
+            log.warning(f"approach: no aim at {item.item_id}: {exc}")
+            return None
+        turn = float(np.degrees(Rotation.from_matrix(R_cam @ T_S_cam[:3, :3].T).magnitude()))
+        if turn < AIM_TOL_DEG:
+            log.info(f"approach: the camera already looks at {item.item_id} ({turn:.1f} deg)")
+            return None
+        T_S_cam_new = geo.make_transform(R_cam, T_S_cam[:3, 3])
+        T_S_G_new = T_S_cam_new @ v._T_cam_G
+        v._push_world("approach: the aim")
+        lv = getattr(v, "_level", None) if getattr(v, "lookat_level", False) else None
+        boxes = fridge_boxes(v._front, self._cfg) if lv is not None else ()
+        q_now = np.asarray(arm.raw_joints(), dtype=float)
+        plan = lvl.plan_lookat(
+            arm, lv, T_S_cam_new, T_S_G_new, q_now, boxes, rammp_arm.GO_TO_SPEED_SCALE, log
+        )
+        if not plan.success:
+            log.warning(
+                f"approach: no plan to aim the camera at {item.item_id} ({turn:.0f} deg): "
+                f"{str(plan.message).strip()}; the last look from here"
+            )
+            return None
+        log.info(f"approach: the camera turned {turn:.0f} deg to look at {item.item_id}")
+        self._run(plan, "approach: the aim")
+        self._settle()
+        return plan
+
+    def _unaim(self):
+        """The aim move reversed (back to the line's end), if there was one."""
+        aimed, self.aimed = self.aimed, None
+        if aimed is not None:
+            q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+            self._run(av.same_turn(av.reverse_plan(aimed), q_now), "approach: the aim, reversed")
 
     def _back_to_look(self, rec1, planned):
         """From the intermediate back to the look-at: the planned move or the line, reversed."""
@@ -610,6 +673,7 @@ class ApproachViews:
         )
         self._io.info(f"approach: bringing the {item.cls} out")
         self._replay(rec, "retreat: the grab, reversed")
+        self._unaim()
         self._back_to_look(rec1, planned)
         got["retreat"] = info
 
@@ -864,7 +928,7 @@ class ApproachViews:
 
         return ap.chair_window(ok_at, room, self.p)
 
-    def _grab_here(self, item, fwd, b):
+    def _grab_here(self, item, fwd, b, recorder=None):
         """The last look (the wrapped Views' refine_item, when it has one), then its grab
         (shelf_grab with grab_mode "grasp") from where the arm is, the chair b forward: the held
         front and the item moved -b along the chair's forward axis, as the arm sees them now. The
@@ -875,6 +939,8 @@ class ApproachViews:
             v._front = ap.shifted_front(v._front, d)
             item = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
         refine = getattr(v, "refine_item", None)
+        if refine is not None:
+            self.aimed = self._aim(item)  # the last look with the item in the middle of the frame
         if refine is None:
             self._log.warning("approach: no refine_item: grabbing on the moved estimate")
         else:
@@ -884,7 +950,10 @@ class ApproachViews:
             # the shelf boxes from the lower bottom of the two (twin cp3: the last look read the
             # can 2.5 cm high, and a shelf box built from it sat 3.7 cm over the real shelf)
             item = replace(got, bottom=min(float(got.bottom), float(item.bottom)))
-        return v.grab(item)
+        if recorder is None:
+            return v.grab(item)
+        with recorder:  # the grab's own moves only (not the aim: it is reversed by itself)
+            return v.grab(item)
 
     def _settle(self):
         arm, t_still = self._v._arm, None

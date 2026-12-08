@@ -8,6 +8,7 @@ grab_mode "grasp")."""
 import math
 import sys
 import types
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -126,11 +127,13 @@ def test_too_close_is_refused_too():
 
 def test_a_can_under_a_low_shelf_has_no_room_to_lift():
     above = (
-        CAN.bottom + CAN.size[2] + 0.02 + 0.05
-    )  # the shelf over it: 5 cm over its top, 2 cm thick
+        CAN.bottom + CAN.size[2] + 0.02 + 0.015
+    )  # the shelf over it: 1.5 cm over its top, 2 cm thick: 0.5 cm to raise it (1 cm margin)
     ok, why = sg.can_reach(CAN, FRONT, CFG, above=above)
     assert not ok and "to lift it" in why
-    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.12)
+    # 2 cm over it (chair 12-08, can_1): 1 cm, enough to slide it over the shelf's lip
+    assert sg.can_reach(CAN, FRONT, CFG, above=above + 0.005)[0]
+    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.105)
     assert sg.can_raise(CAN, FRONT, CFG) == pytest.approx(
         sg.CAN_RAISE_MAX_M
     )  # the ceiling far over it
@@ -325,7 +328,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
     assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
-    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03), 20.0))
+    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.01), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
     assert grasp.PRE_J2_MAX_DEG == -40.0
     ((label, names),) = world.pushed
@@ -599,9 +602,15 @@ class LastLook:
     def __init__(self, found, front):
         self._front, self.found, self.fronts = front, found, []
 
+    merge_m = 0.0
+
     def detect(self):
         self.fronts.append(self._front)
         return (self.found, "") if self.found is not None else (None, "SAM 3 did not answer")
+
+    def detect_parts(self):
+        found, why = self.detect()
+        return (found, [], why, None) if found is not None else (None, None, why, None)
 
 
 def test_refine_item_detects_in_the_moved_front_and_keeps_the_item_id():
@@ -633,3 +642,112 @@ def test_node_params_repeat_shelf_grabs():
 
     node = params()
     assert {k: node[k] for k in sg.PARAMS} == sg.PARAMS
+
+
+# ------------------------------------------------------------------ the pre-grasp cuRobo takes
+
+
+def test_a_can_too_near_a_side_wall_for_the_open_fingers_is_refused_at_grab_ready():
+    inside = FRONT["width"] / 2 - CFG["obstacle_wall_m"]  # 0.185
+    need = sg.CAN_OPEN_REACH_M + sg.PRE_CLEAR_M  # 0.117
+    ok, why = sg.can_reach(item("can", lateral=-(inside - need) - 0.01), near(0.1), CFG, 0.2)
+    assert not ok and why == (
+        "the can is 10.7 cm from the fridge's right wall; the open fingers need 11.7 cm"
+    )
+    ok, why = sg.can_reach(item("can", lateral=inside - need + 0.02), near(0.1), CFG, 0.2)
+    assert not ok and why.startswith("the can is 9.7 cm from the fridge's left wall")
+    assert sg.can_reach(item("can", lateral=inside - need - 0.001), near(0.1), CFG, 0.2)[0]
+    assert sg.wall_room(CAN, FRONT, CFG) == ""
+
+
+def test_pre_scene_gives_curobo_its_lowered_shelf_and_the_push_the_true_one():
+    scene = sg.pre_scene(CAN, FRONT, CFG, 0.2)
+    goal = {b["name"]: b for b in scene["goal_boxes"]}
+    path = {b["name"]: b for b in scene["path_boxes"]}
+    lowered = goal["fridge_peering_shelf_under"]["position"][2]
+    assert path["fridge_peering_shelf_under"]["position"][2] - lowered == pytest.approx(0.02)
+    assert "fridge_peering_door" in goal and "fridge_peering_shelf_over" in path
+    assert scene["clear_m"] == sg.PRE_CLEAR_M and scene["keep"] == sg.PRE_KEEP
+
+
+class PlanArm:
+    def __init__(self, ok):
+        self.ok, self.goals = list(ok), []
+
+    def plan_to_joints(self, q, start):
+        self.goals.append(q)
+        return types.SimpleNamespace(success=self.ok.pop(0), message="GRAPH_FAIL")
+
+
+def _cand(v, change=0.5):
+    return ([v] * 7, change, {"j6": [20, 30]}, (0.04, "x vs y"))
+
+
+def test_pick_pre_takes_the_first_candidate_curobo_plans_to():
+    targets = [(np.zeros(3), None)] * 3
+    arm, lines = PlanArm([False, True]), []
+    found = ["no pre-grasp of 4 clear", [_cand(0.1), _cand(0.2)], [_cand(0.3)]]
+    got = sg.pick_pre(arm, found, targets, np.zeros(7), lines.append)
+    assert got[0] == "no pre-grasp of 4 clear" and got[1][0] == [0.2] * 7 and got[2] == "not needed"
+    assert arm.goals == [[0.1] * 7, [0.2] * 7] and "cuRobo plans to it" in lines[0]
+
+
+def test_pick_pre_refuses_when_curobo_takes_none_within_its_plans():
+    targets = [(np.zeros(3), None)] * 2
+    arm = PlanArm([False] * 5)
+    found = [[_cand(0.1), _cand(0.2)], [_cand(0.3), _cand(0.4)]]
+    with pytest.raises(sg.GrabRefused, match="no usable pre-grasp: cuRobo: GRAPH_FAIL"):
+        sg.pick_pre(arm, found, targets, np.zeros(7), print)
+    assert len(arm.goals) == sg.PRE_PLANS
+
+
+def test_spheres_and_box_distance_on_a_two_link_arm():
+    from fridge_peering_mode import pre_grasp as pg
+
+    urdf = """<robot name="t">
+      <link name="arm_mount"/><link name="a"/><link name="arm_tool_frame"/>
+      <joint name="arm_joint_1" type="continuous"><parent link="arm_mount"/><child link="a"/>
+        <origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
+      <joint name="tool" type="fixed"><parent link="a"/><child link="arm_tool_frame"/>
+        <origin xyz="0.5 0 0"/></joint></robot>"""
+    sp = pg.Spheres(urdf, {"arm_tool_frame": ((0.0, 0.0, 0.0, 0.05),)}, buffer=0.0)
+    q = np.zeros(7)
+    q[0] = np.pi / 2
+    assert sp.centres(q)[0] == pytest.approx([0.0, 0.5, 0.1])
+    box = {"name": "wall", "position": [0.0, 0.7, 0.1], "rpy_deg": [0, 0, 0], "dims": [1, 0.2, 1]}
+    assert pg.clearance(sp, q, [box]) == (pytest.approx(0.05), "arm_tool_frame vs wall")
+    assert pg.box_distance(box, [[0.0, 0.7, 0.1]])[0] == pytest.approx(-0.1)  # inside: negative
+
+
+def test_the_last_look_takes_a_synonym_of_the_class():
+    """Chair 12-08: the last look of cup_2 "saw can, food container", no cup. A mug or a coffee
+    cup is the cup; a can is not."""
+    cup = item("cup")
+    mug = replace(item("cup"), cls="mug", item_id="x")
+    got, why = sg.match_refined(cup, [mug], 0.05)
+    assert got is not None and got.cls == "cup" and got.item_id == cup.item_id, why
+    got, why = sg.match_refined(cup, [replace(item("can"), item_id="y")], 0.05)
+    assert got is None and "no cup seen" in why
+    assert sg.same_class("soda can", "can") and not sg.same_class("can", "cup")
+
+
+def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_path):
+    import json
+
+    from fridge_peering_mode import arm_views, pan
+
+    img = types.SimpleNamespace(
+        encoding="rgb8", height=48, width=64, step=64 * 3, data=bytes(48 * 64 * 3)
+    )
+    still = pan.Still(img, np.eye(4), np.eye(3), 64, 48)
+    seen = [replace(item("can"), item_id="x", box=(2.0, 3.0, 20.0, 30.0))]
+    log = tl.Log() if hasattr(tl, "Log") else types.SimpleNamespace(info=print, warning=print)
+    arm_views.save_refine(
+        str(tmp_path), item("cup"), seen, None, "no cup seen", still, (70.0, 5.0, 90.0, 20.0), log
+    )
+    saved = sorted(p.suffix for p in tmp_path.iterdir())
+    assert saved == [".json", ".png"]
+    rec = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert rec["why"] == "no cup seen" and rec["detections"][0]["cls"] == "can"
+    assert rec["expected_box_px"] == [70.0, 5.0, 90.0, 20.0]
+    assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame
