@@ -21,7 +21,8 @@ CFG = {
     "obstacles": True,
     "obstacle_body_depth_m": 0.3683,
     "obstacle_wall_m": 0.04,
-    "obstacle_cabinet_side_m": 0.0794,
+    "obstacle_cabinet_gap_m": 0.0318,
+    "obstacle_cabinet_wall_m": 0.0476,
     "obstacle_cabinet_top_m": 0.06,
     "obstacle_cabinet_front_m": 0.0545,
     "door_hinge_side": "left",
@@ -66,9 +67,11 @@ def by_name(boxes):
     return {b["name"].removeprefix(ob.PREFIX): b for b in boxes}
 
 
-def test_six_boxes_named_and_positive():
+def test_ten_boxes_named_and_positive():
     boxes = by_name(ob.fridge_boxes(front(), CFG))
-    assert set(boxes) == {"left_wall", "right_wall", "top", "bottom", "back", "door"}
+    carcass = {"left_wall", "right_wall", "top", "bottom", "back"}
+    cabinet = {"cabinet_left", "cabinet_right", "cabinet_top", "cabinet_floor"}
+    assert set(boxes) == carcass | cabinet | {"door"}
     for b in boxes.values():
         assert all(d > 0 for d in b["dims"])
 
@@ -115,7 +118,11 @@ def test_opening_and_robot_side_free_walls_solid():
         assert not any(inside(b, p) for b in boxes), p
     named = by_name(boxes)
     assert inside(named["left_wall"], ORIGIN + [0.1, W / 2 - 0.01, 0.0])
-    assert inside(named["right_wall"], ORIGIN + [-0.03, -W / 2 - 0.05, 0.0])  # the cabinet's stile
+    assert inside(named["right_wall"], ORIGIN + [0.1, -W / 2 + 0.01, 0.0])
+    assert inside(named["cabinet_right"], ORIGIN + [-0.03, -W / 2 - 0.05, 0.0])  # its face frame
+    # in front of the body's own wall (where the closed door seals) and in the gap to the cabinet
+    for p in (ORIGIN + [-0.02, -W / 2 + 0.02, 0.0], ORIGIN + [-0.02, -W / 2 - 0.02, 0.0]):
+        assert not any(inside(b, p) for b in boxes), p
     assert inside(named["back"], ORIGIN + [0.36, 0.0, 0.0])
     # door at 95 deg: just past perpendicular, its middle in front of the left side
     door = named["door"]

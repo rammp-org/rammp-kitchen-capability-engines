@@ -637,7 +637,7 @@ print(f"24 scene homing on the front: goal {np.round(g, 4)} (expect {np.round(ex
 assert np.allclose(g, expect, atol=1e-6) and box["out"]["scene_homed"]
 sent = eng.arm.obstacles
 print(f"   cuRobo's world: {[b['name'] for b in sent[0]]} before planning, {sent[-1]} at the end")
-assert len(sent[0]) == 6 and sent[-1] == [] and all(len(x) == 6 for x in sent[:-1])
+assert len(sent[0]) == 10 and sent[-1] == [] and all(len(x) == 10 for x in sent[:-1])
 
 # 25. take_out's corridor from the front plane: the shelf case of 19 with the front at x 1.15
 class FixedFront:

@@ -9,11 +9,13 @@ ws11-fridge/scene/fridge_cabinet.yaml, the ARCTIC CHEF in its plywood cabinet). 
 arm.frame, unpadded (the planner adds its world_padding), in the dict form self.arm.set_obstacles
 takes (as the fridge and fridge_hook capabilities' world.py send them).
 
-    carcass  left and right walls, top, bottom and back, open at the front: each `obstacle_wall_m`
-             into the body from its outer face, the side walls and top also out to the cabinet
-             round it (`obstacle_cabinet_side_m`, `obstacle_cabinet_top_m`), from
-             `obstacle_cabinet_front_m` in front of the body (the cabinet's frame) back to
+    carcass  the body's left and right walls, top, bottom and back, open at the front: each
+             `obstacle_wall_m` into the body from its outer face, flush with its front, back to
              `obstacle_body_depth_m`
+    cabinet  the cabinet round the body, `obstacle_cabinet_gap_m` out from it and
+             `obstacle_cabinet_wall_m` thick: its sides, the rail `obstacle_cabinet_top_m` above
+             the body and the floor under it, from its face frame `obstacle_cabinet_front_m` in
+             front of the body back to `obstacle_body_depth_m`
     door     a slab `door_width_m` long and `door_depth_m` thick (the door with its bins) over the
              front's height, turned `door_open_deg` out toward the robot about a hinge pin on
              `door_hinge_side` (as seen from the robot), the pin `door_slab_m` -
@@ -68,8 +70,9 @@ def fridge_boxes(front, cfg) -> list:
     o = np.asarray(front["origin"], dtype=float)
     hw, hh = float(front["width"]) / 2.0, float(front["height"]) / 2.0
     depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
-    side, top = float(cfg["obstacle_cabinet_side_m"]), float(cfg["obstacle_cabinet_top_m"])
-    proud = float(cfg["obstacle_cabinet_front_m"])
+    gap, cw = float(cfg["obstacle_cabinet_gap_m"]), float(cfg["obstacle_cabinet_wall_m"])
+    top, proud = float(cfg["obstacle_cabinet_top_m"]), float(cfg["obstacle_cabinet_front_m"])
+    out_a = hw + gap + cw  # the cabinet's outer side
     B = np.column_stack([n, a, up])  # box axes: x into the fridge, y left, z up
 
     def slab(name, n0, n1, a0, a1, z0, z1):
@@ -77,11 +80,15 @@ def fridge_boxes(front, cfg) -> list:
         return _box(name, centre, B, (n1 - n0, a1 - a0, z1 - z0))
 
     out = [
-        slab("left_wall", -proud, depth, hw - wall, hw + side, -hh, hh),
-        slab("right_wall", -proud, depth, -hw - side, -hw + wall, -hh, hh),
-        slab("top", -proud, depth, -hw - side, hw + side, hh - wall, hh + top),
-        slab("bottom", -proud, depth, -hw, hw, -hh, -hh + wall),
+        slab("left_wall", 0.0, depth, hw - wall, hw, -hh, hh),
+        slab("right_wall", 0.0, depth, -hw, -hw + wall, -hh, hh),
+        slab("top", 0.0, depth, -hw, hw, hh - wall, hh),
+        slab("bottom", 0.0, depth, -hw, hw, -hh, -hh + wall),
         slab("back", depth - wall, depth, -hw, hw, -hh, hh),
+        slab("cabinet_left", -proud, depth, hw + gap, out_a, -hh - cw, hh + top + cw),
+        slab("cabinet_right", -proud, depth, -out_a, -hw - gap, -hh - cw, hh + top + cw),
+        slab("cabinet_top", -proud, depth, -out_a, out_a, hh + top, hh + top + cw),
+        slab("cabinet_floor", -proud, depth, -out_a, out_a, -hh - cw, -hh),
     ]
     return out + door_boxes(front, cfg)
 
@@ -114,11 +121,12 @@ def problems(cfg) -> list:
         "door_width_m",
         "door_depth_m",
         "door_slab_m",
+        "obstacle_cabinet_wall_m",
     ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
     for name in (
-        "obstacle_cabinet_side_m",
+        "obstacle_cabinet_gap_m",
         "obstacle_cabinet_top_m",
         "obstacle_cabinet_front_m",
         "door_pin_behind_face_m",

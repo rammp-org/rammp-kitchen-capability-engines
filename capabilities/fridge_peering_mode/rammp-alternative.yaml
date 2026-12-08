@@ -198,7 +198,8 @@ params:
   obstacles: true
   obstacle_body_depth_m: 0.3683
   obstacle_wall_m: 0.04
-  obstacle_cabinet_side_m: 0.0794
+  obstacle_cabinet_gap_m: 0.0318
+  obstacle_cabinet_wall_m: 0.0476
   obstacle_cabinet_top_m: 0.06
   obstacle_cabinet_front_m: 0.0545
   door_hinge_side: "left"

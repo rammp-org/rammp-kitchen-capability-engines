@@ -276,18 +276,20 @@ PARAMS = {
     "fridge_tf_timeout_s": 1.0,
     "ee_state_timeout_s": 0.2,
     # cuRobo plans peer's moves (scene homing, homing) round the fridge (obstacles.py): boxes on
-    # odom3d's front for the carcass, open at the front, and the open door with its bins. Sizes
-    # (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet):
-    # body depth without the door (taped), wall (estimated), the cabinet beside the body
-    # (taped: (cavity 0.5112 - door 0.4477) / 2 + wall 0.0476) and above it (estimated gap), its
-    # frame this far in front of the body (door slab + inset). The door: hinge on this side as
+    # odom3d's front for the body's carcass, open at the front, the cabinet round it and the open
+    # door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC
+    # CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's
+    # gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this
+    # far above the body (estimated), its face frame this far in front of the body (door slab +
+    # inset, estimated). The door: hinge on this side as
     # seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the
     # bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far
     # behind the slab's face (taped).
     "obstacles": True,
     "obstacle_body_depth_m": 0.3683,
     "obstacle_wall_m": 0.04,
-    "obstacle_cabinet_side_m": 0.0794,
+    "obstacle_cabinet_gap_m": 0.0318,
+    "obstacle_cabinet_wall_m": 0.0476,
     "obstacle_cabinet_top_m": 0.06,
     "obstacle_cabinet_front_m": 0.0545,
     "door_hinge_side": "left",
