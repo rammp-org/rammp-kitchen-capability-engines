@@ -69,34 +69,22 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
-  # this capability (fridge_peering_mode/node.py PARAMS)
+  # this capability (fridge_peering_mode/node.py PARAMS: the comments there say what each is)
   allow_execute: false
   base_shared: true
   base_shared_required: true
   base_owner_id: "fridge_peering_mode"
   base_enter_timeout_s: 3.0
   base_status_timeout_s: 1.5
+  base_hand_back_timeout_s: 5.0
   base_profile: 0
-  rate_hz: 50.0
-  stream_timeout_s: 0.2
   base_frame: "arm_mount"
-  fridge_frame: "fridge_frame"
-  verify_fridge_z: true
   driver_ee_frame: "arm_end_effector_link"
-  ee_link: "arm_tool_frame"
+  camera_frame: "wrist_camera_color_optical_frame"
   static_tf_timeout_s: 5.0
-  optical_axis: "+z"
-  roll_reference_ee_axis: "+x"
-  roll_reference_fridge_axis: "+x"
-  roll_deg: 180.0
   up_frame: "arm_mount"
   up_axis: "+z"
-  fridge_tf_wait_s: 5.0
-  standoff_distance: 0.4
-  offset_x: 0.0
-  offset_y: 0.0
-  search_when_no_fridge: true
-  search_range_m: 0.15
+  scene_forward_axis: "+x"
   front_detections_topic: "/perception/object_detections"
   front_class: "fridge"
   front_min_score: 0.3
@@ -105,96 +93,43 @@ params:
   front_frame: "fridge_front_frame"
   front_tf_hz: 10.0
   front_max_age_s: 5.0
-  scene_homing: true
-  scene_source: "auto"
-  scene_front_standoff_m: 0.05
-  scene_front_height_offsets_m: [0.0, 0.1, 0.2, -0.1]
-  scene_front_standoffs_m: [0.05, 0.1, 0.2]
-  scene_box_point: [0.75, 0.5]
-  scene_detections_topic: "/perception/object_detections"
-  scene_depth_topic: "/scene_camera/depth/image_rect_raw"
-  scene_camera_info_topic: "/scene_camera/color/camera_info"
-  scene_class: "fridge"
-  scene_min_score: 0.5
-  scene_window_frac: 0.1
-  scene_depth_percentile: 50.0
-  scene_depth_range_m: [0.3, 3.0]
-  scene_min_samples: 30
-  scene_frames: 5
-  scene_wait_s: 3.0
-  scene_standoff_m: 0.4
-  scene_approach: "robot_forward"
-  scene_forward_axis: "+x"
-  unwind_limits: true
-  unwind_extra_rad: 0.05
-  unwind_max_rad: 0.25
+  front_hold_frames: 5
+  front_hold_wait_s: 3.0
   sam3_service: "/perception/sam3/detect"
   wrist_color_topic: "/wrist_camera/color/image_raw"
   wrist_depth_topic: "/wrist_camera/aligned_depth_to_color/image_raw"
   wrist_camera_info_topic: "/wrist_camera/color/camera_info"
-  take_sam3_threshold: 0.4
-  # peer, once in front of the fridge: the wrist colour image on the UI's camera feed at
-  # ui_overlay_hz (0 = no feed), with the food and drink SAM 3 tracks boxed on it (track_enabled).
   ui_overlay_hz: 10.0
-  track_enabled: true
-  track_prompts: [food, drink]
-  track_sam3_threshold: 0.5
-  track_redetect_s: 2.0
-  track_max_objects: 10
-  track_lease_s: 10.0
-  take_mask_erode_px: 2
-  take_depth_range_m: [0.1, 1.2]
-  take_frames: 3
-  take_agree_m: 0.02
-  take_timeout_s: 20.0
-  fridge_depth_m: 0.45
-  corridor_clearance_m: 0.05
-  corridor_back_m: 0.15
-  take_fridge_tf_wait_s: 1.0
-  take_fridge_plane_max_age_s: 300.0
-  grasp_depth_m: 0.03
-  grasp_up_m: 0.0
-  pregrasp_m: 0.12
-  lift_m: 0.02
-  take_speed: 0.06
-  take_max_reach_m: 0.6
-  take_guard_margin_deg: 3.0
-  grip_open: 0.0
-  grip_force: 0.5
-  grip_empty_above: 0.97
-  grip_max_width_m: 0.085
-  twist_frame: "arm_mount"
-  max_speed: 0.08
-  kp_lin: 2.0
-  kp_ang: 2.0
-  max_lin: 0.12
-  max_ang: 0.4
-  max_lead_m: 0.05
-  lead_slowdown_m: 0.02
-  u_limits: [-0.35, 0.35]
-  v_limits: [-0.3, 0.3]
-  standoff_limits: [0.08, 0.45]
-  follow_mode: "continuous"
-  follow_settle_s: 0.5
-  follow_stale_s: 2.0
-  follow_w0: 2.0
-  follow_max_rate_deg_s: 4.0
-  follow_max_shift_rate: 0.02
-  follow_deadband_deg: 1.0
-  follow_deadband_m: 0.005
-  follow_max_tilt_deg: 15.0
-  follow_max_shift_m: 0.05
-  follow_max_step_deg: 5.0
-  follow_max_step_m: 0.03
+  item_prompts: ["food container", "cup", "can"]
+  item_sam3_threshold: 0.4
+  item_mask_erode_px: 2
+  item_depth_range_m: [0.1, 1.2]
+  item_min_depth_m: 0.0
+  item_outside_margin_m: 0.05
+  item_merge_m: 0.05
+  row_gap_m: 0.08
+  scan_heights: [0.3, 0.7]
+  scan_across: 0.6
+  scan_standoffs_m: [0.1, 0.2]
+  scan_height_offsets_m: [0.0, 0.1, -0.1]
+  scan_settle_s: 0.3
+  view_standoffs_m: [0.2, 0.45]
+  view_margin_m: 0.03
+  grab_standoff_m: 0.3
+  home_preset: "home"
+  redetect: true
+  redetect_match_m: 0.06
   joystick_topic: "/rammp/joystick/xy_twist"
-  stick_signs: [-1.0, 1.0]
-  deadzone: 0.0
-  expo: 2.0
   joystick_timeout_s: 0.25
-  fridge_tf_timeout_s: 1.0
-  ee_state_timeout_s: 0.2
-  # the fridge in cuRobo's world for peer's planned moves (obstacles.py; sizes: the ARCTIC CHEF
-  # in its cabinet, demo-twin fridge_cabinet.yaml)
+  flick_fire: 0.5
+  flick_rearm: 0.2
+  exit_hold_s: 1.5
+  centred_max: 0.05
+  centred_s: 0.5
+  progress_period_s: 5.0
+  unwind_limits: true
+  unwind_extra_rad: 0.05
+  unwind_max_rad: 0.25
   obstacles: true
   obstacle_body_depth_m: 0.3683
   obstacle_wall_m: 0.04
@@ -210,14 +145,9 @@ params:
   door_pin_behind_face_m: 0.019
 publishes:
   - /fridge_peering_mode/status
+  - /fridge_peering_mode/selected_item
   - /tf
   - /rammp/drive_command
-  - /fridge_peering_mode/goal_pose
-  - /fridge_peering_mode/commanded_twist
-  - /fridge_peering_mode/servo_target
-  - /fridge_peering_mode/followed_plane
-  - /fridge_peering_mode/take_out_grasp
-  - /fridge_peering_mode/take_out_object
 subscribes:
   - /tf
   - /tf_static
@@ -225,9 +155,7 @@ subscribes:
   - /rammp/mib/status
   - /base/control_status
   - /perception/object_detections
-  - /scene_camera/depth/image_rect_raw
-  - /scene_camera/color/camera_info
   - /wrist_camera/aligned_depth_to_color/image_raw
   - /wrist_camera/color/camera_info
   - /wrist_camera/color/image_raw
-  - /perception/sam3/object_detections
+  - /fridge_peering_mode/ui_button

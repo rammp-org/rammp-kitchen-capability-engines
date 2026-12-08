@@ -13,14 +13,9 @@ container:
 # `ros2 launch` for mock:=true.
 publishes:
   - /fridge_peering_mode/status
+  - /fridge_peering_mode/selected_item
   - /tf
   - /rammp/drive_command
-  - /fridge_peering_mode/goal_pose
-  - /fridge_peering_mode/commanded_twist
-  - /fridge_peering_mode/servo_target
-  - /fridge_peering_mode/followed_plane
-  - /fridge_peering_mode/take_out_grasp
-  - /fridge_peering_mode/take_out_object
 subscribes:
   - /tf
   - /tf_static
@@ -28,9 +23,7 @@ subscribes:
   - /rammp/mib/status
   - /base/control_status
   - /perception/object_detections
-  - /scene_camera/depth/image_rect_raw
-  - /scene_camera/color/camera_info
   - /wrist_camera/aligned_depth_to_color/image_raw
   - /wrist_camera/color/camera_info
   - /wrist_camera/color/image_raw
-  - /perception/sam3/object_detections
+  - /fridge_peering_mode/ui_button
