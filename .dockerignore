@@ -10,3 +10,4 @@ install/
 log/
 # Tooling that never runs in an image.
 capabilities/grab_container/training/
+capabilities/button_press/training/
