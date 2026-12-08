@@ -349,6 +349,14 @@ PARAMS = {
     "grab_container_clear_min_m": 0.005,
     "grab_pre_j2_max_deg": 20.0,
     "grab_ik_timeout_s": 10.0,
+    # The can's push and raise from its pre-grasp (#142's route_check joint paths, in the same
+    # process): J6 within grab_min_wrist_deg (deg) of 0 (the wrist singularity, on ee_twist) ->
+    # they follow those joints on joint_velocity, if J5 / J7 swing at most
+    # grab_wrist_swing_max_deg (deg); else refused, nothing moved. The raise is cut to the
+    # highest that keeps J4 grab_min_elbow_deg (deg) from straight (the arm stretched)
+    "grab_min_elbow_deg": 20.0,
+    "grab_min_wrist_deg": 10.0,
+    "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
 }
 

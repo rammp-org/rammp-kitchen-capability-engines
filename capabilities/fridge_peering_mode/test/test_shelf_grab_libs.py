@@ -230,12 +230,18 @@ def _intermediate(tool_model, q0, p1, R1, n=40):
     return q
 
 
+CHECKED = []  # (label, the joint path stream_move was given or None)
+
+
 def _grab_from(model, q0, it, monkeypatch, execute=True):
+    CHECKED.clear()
     logs, pushed = [], []
     monkeypatch.setattr(
         grasp.stream,
         "stream_move",
-        lambda arm, path, quat, speed, label, log, **k: pushed.append(label) or {},
+        lambda arm, path, quat, speed, label, log, **k: pushed.append(label)
+        or CHECKED.append((label, k.get("checked")))
+        or {},
     )
     arm = Arm(model, q0)
     t0 = __import__("time").monotonic()
@@ -276,3 +282,10 @@ def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, m
     assert change < 60, pre
     assert arm.moves == ["approach: view -> pre-grasp"] and pushed == ["push", "raise"]
     assert out["raised"] and dt < 5.0
+    # the push crosses J6 = 0 (the wrist singularity on ee_twist; 12-08 replay: J6 +4.8..-18.1
+    # deg, J5 / J7 swing a few deg): the push and the raise follow their checked joint paths
+    (w,) = (m for m in logs if m.startswith("grab: push and raise J6"))
+    lo, hi = (float(x) for x in w.split("J6 ")[1].split(" deg")[0].split(".."))
+    assert lo < 0.0 < hi, w
+    assert [label for label, c in CHECKED if c is not None] == ["push", "raise"], w
+    (cut,) = (m for m in logs if m.startswith("grab: the raise cut"))  # 14.5 cm stretches J4

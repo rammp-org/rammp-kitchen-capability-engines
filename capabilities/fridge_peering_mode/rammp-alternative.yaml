@@ -215,6 +215,9 @@ params:
   grab_container_clear_min_m: 0.005
   grab_pre_j2_max_deg: 20.0
   grab_ik_timeout_s: 10.0
+  grab_min_wrist_deg: 10.0
+  grab_wrist_swing_max_deg: 30.0
+  grab_min_elbow_deg: 20.0
   grab_refine_tol_m: 0.05
 publishes:
   - /base/setpoint/twist

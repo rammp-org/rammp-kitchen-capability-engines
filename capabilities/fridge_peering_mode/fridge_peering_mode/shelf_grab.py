@@ -93,6 +93,9 @@ PARAMS = {
     "grab_pre_j2_max_deg": 20.0,
     "grab_ik_timeout_s": 10.0,
     "grab_refine_tol_m": 0.05,
+    "grab_min_wrist_deg": 10.0,
+    "grab_wrist_swing_max_deg": 30.0,
+    "grab_min_elbow_deg": 20.0,
 }
 GRAB_MODES = ("grasp", "view")
 
@@ -122,6 +125,10 @@ def problems(cfg) -> list:
             out.append(f"{name} must be > 0, got {cfg[name]}")
     if not -120.0 <= cfg["grab_pre_j2_max_deg"] <= 120.0:
         out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
+    if not 0.0 <= cfg["grab_min_wrist_deg"] < 90.0 or not cfg["grab_wrist_swing_max_deg"] > 0.0:
+        out.append("grab_min_wrist_deg must be in [0, 90) and grab_wrist_swing_max_deg > 0")
+    if not 0.0 <= cfg["grab_min_elbow_deg"] < 90.0:
+        out.append("grab_min_elbow_deg must be in [0, 90)")
     if not cfg["grab_ik_timeout_s"] > 0.0 or not cfg["grab_refine_tol_m"] > 0.0:
         out.append("grab_ik_timeout_s and grab_refine_tol_m must be > 0")
     for name in ("grab_headroom_margin_m", "grab_curobo_shelf_clear_m", "grab_brim_tol_m"):
@@ -424,7 +431,7 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         HYBRID_RAISE_M=float(lift),
         PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
     ):
-        swap = {}
+        swap, stream_swap = {}, {}
         if execute and presolve is not None:
             _, p_grasp, _, R = grasp.can_targets(centre, yaw)
             targets = pre_targets(grasp, p_grasp, R)
@@ -437,10 +444,27 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                 consts,
                 ctx.checkpoint,
                 float(cfg["grab_ik_timeout_s"]),
+                p_grasp,
+                float(lift),
+                float(cfg["grab_min_elbow_deg"]),
             )
             log(f"grab: pre-grasp IK from the arm's joints in {dt:.1f} s (its own process)")
             swap["nearest_pre"] = solved_pre(grasp, targets, q_now, solved)
-        with constants(grasp, **swap):
+            checked, raise_ok = wrist_policy(solved, cfg, log)
+            if checked is not None:
+                stream_swap = {"stream_move": joint_push(grasp.stream, checked)}
+            if raise_ok is not None and raise_ok < lift - 1e-6:
+                if raise_ok < float(cfg["grab_min_raise_m"]):
+                    raise GrabRefused(
+                        f"the {item.cls} can be raised only {raise_ok * 100:.0f} cm before the "
+                        f"arm stretches straight"
+                    )
+                log(
+                    f"grab: the raise cut from {lift * 100:.0f} to {raise_ok * 100:.0f} cm (J4 at "
+                    f"least {cfg['grab_min_elbow_deg']:g} deg from straight)"
+                )
+                grasp.HYBRID_RAISE_M = float(raise_ok)  # put back with the block's constants
+        with constants(grasp, **swap), constants(getattr(grasp, "stream", None), **stream_swap):
             return grasp.grab(
                 arm,
                 None,
@@ -469,17 +493,79 @@ answer = os.fdopen(os.dup(1), "wb")
 os.dup2(2, 1)
 import numpy as np
 from grab_container import grasp, route_check
-urdf, targets, q_now, consts = pickle.load(sys.stdin.buffer)
+from scipy.spatial.transform import Rotation
+from grab_container import stream
+urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow = pickle.load(sys.stdin.buffer)
 for k, v in consts.items():
     setattr(grasp, k, np.asarray(v, dtype=float) if isinstance(v, list) else v)
 model = route_check.ToolModel(urdf)
+p_grasp = np.asarray(p_grasp, dtype=float)
+
+
+def manip(q):
+    _, _, lin, ang = model.fk(q)
+    J = np.vstack((lin, ang))
+    return float(np.sqrt(max(np.linalg.det(J @ J.T), 0.0)))
+
+
+def plan(p):
+    return [p.t.tolist(), p.q.tolist(), p.qd.tolist()]
+
+
+def wrist(q, pre, quat):
+    # the push and the raise as joint paths from the pre-grasp (#142's route_check: local IK,
+    # timed as streamed): J6 along them (0: the wrist singularity), J5 / J7's swing, the
+    # manipulability
+    R = Rotation.from_quat(quat)
+    try:
+        push = model.follow(
+            np.asarray(q), stream.FilletPath(np.asarray(pre), None, p_grasp), R, lambda: None
+        )
+    except route_check.Rejected as e:
+        return {"error": f"the push: {e}"}
+    # the raise: the highest (1 cm steps) that follows with |J4| >= min_elbow all along (J4 = 0:
+    # the arm stretched straight, the elbow singularity)
+    h, lift = float(raise_m), None
+    while h > 0.005:
+        try:
+            got = model.follow(
+                push.q[-1],
+                stream.FilletPath(p_grasp, None, p_grasp + np.array([0.0, 0.0, h])),
+                R,
+                lambda: None,
+                speed=grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS,
+                rot_speed=stream.ROT_SPEED_RADPS,
+            )
+            if np.degrees(np.abs(got.q[:, 3]).min()) >= min_elbow:
+                lift = got
+                break
+        except route_check.Rejected:
+            pass
+        h = round(h - 0.01, 3)
+    if lift is None:
+        return {"error": "no raise follows from the grasp with the elbow bent"}
+    qs = np.vstack([push.q, lift.q])
+    j6 = np.degrees(qs[:, 5])
+    swing = np.degrees(np.abs(np.diff(qs, axis=0))).sum(axis=0)
+    return {
+        "j6": [float(j6.min()), float(j6.max())],
+        "min_abs_j6": float(np.abs(j6).min()),
+        "swing_j5_j7": [float(swing[4]), float(swing[6])],
+        "manip_min": float(min(manip(x) for x in qs)),
+        "min_abs_j4": float(np.degrees(np.abs(qs[:, 3]).min())),
+        "raise_m": h,
+        "push": plan(push),
+        "raise": plan(lift),
+    }
+
+
 out = []
 for pre, quat in targets:
     try:
         q, change = grasp.nearest_pre(
             model, np.asarray(pre), np.asarray(quat), np.asarray(q_now), free_j7=True
         )
-        out.append(([float(v) for v in q], float(change)))
+        out.append(([float(v) for v in q], float(change), wrist(q, pre, quat)))
     except grasp.Abort as e:
         out.append(str(e))
 pickle.dump(out, answer)
@@ -496,7 +582,9 @@ def pre_targets(grasp, p_grasp, R) -> list:
     return [(p_grasp - s * R[:, 2], quat) for s in grasp.HYBRID_STANDOFFS_M]
 
 
-def presolve_pres(urdf, targets, q_now, consts, checkpoint, timeout_s):
+def presolve_pres(
+    urdf, targets, q_now, consts, checkpoint, timeout_s, p_grasp=None, raise_m=0.0, min_elbow=0.0
+):
     """(#142's nearest_pre for each target: (joints, change) or the Abort's text; seconds), solved
     in a child Python. In the node, #142's least_squares IK shares the GIL with the executor's
     threads and gives it up at every LAPACK call: the 3 x 24 seeds took 44-47 s on the chair
@@ -516,6 +604,9 @@ def presolve_pres(urdf, targets, q_now, consts, checkpoint, timeout_s):
             [([float(v) for v in p], [float(v) for v in q]) for p, q in targets],
             [float(v) for v in q_now],
             {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in consts.items()},
+            [float(v) for v in (p_grasp if p_grasp is not None else (0.0, 0.0, 0.0))],
+            float(raise_m),
+            float(min_elbow),
         )
     )
     t0 = time.monotonic()
@@ -564,6 +655,64 @@ def solved_pre(grasp, targets, q_now, solved):
         return real(model, pre, quat, q, *args, **kw)
 
     return nearest_pre
+
+
+def wrist_policy(solved, cfg, log):
+    """The wrist singularity on the can's push (#142's streamed push and raise run on the driver's
+    ee_twist, Kinova's Cartesian controller, which J6 = 0 puts on its wrist singularity). For the
+    pre-grasp #142 will take (the first stand-off that solved), from the child's joint paths:
+    None when |J6| stays >= grab_min_wrist_deg (the push on ee_twist, as #142 runs it); the push
+    and raise joint paths (Plans) when it doesn't but J5 and J7 swing at most
+    grab_wrist_swing_max_deg (the push and raise then follow those joints on joint_velocity,
+    #142's checked mode, where the singularity is only a point on the path); else GrabRefused.
+    Nothing has moved yet."""
+    from types import SimpleNamespace
+
+    got = next((g for g in solved if not isinstance(g, str)), None)
+    if got is None or len(got) < 3:
+        return None, None  # no pre-grasp: #142's own refusal follows
+    w = got[2]
+    if "error" in w:
+        raise GrabRefused(f"the can's push can't be followed from its pre-grasp: {w['error']}")
+    raise_ok = w.get("raise_m")
+    lo, hi = w["j6"]
+    s5, s7 = w["swing_j5_j7"]
+    log(
+        f"grab: push and raise J6 {lo:.1f}..{hi:.1f} deg (min |J6| {w['min_abs_j6']:.1f}), J5 / J7 "
+        f"swing {s5:.1f} / {s7:.1f} deg, manipulability >= {w['manip_min']:.4f}, min |J4| "
+        f"{w.get('min_abs_j4', float('nan')):.0f} deg, raise {w.get('raise_m', 0) * 100:.0f} cm"
+    )
+    if w["min_abs_j6"] >= float(cfg["grab_min_wrist_deg"]):
+        return None, raise_ok
+    if max(s5, s7) > float(cfg["grab_wrist_swing_max_deg"]):
+        raise GrabRefused(
+            f"the can's push passes the wrist singularity (J6 {lo:.0f}..{hi:.0f} deg) with J5 / J7 "
+            f"swinging {s5:.0f} / {s7:.0f} deg"
+        )
+    log(
+        f"grab: J6 within {cfg['grab_min_wrist_deg']:g} deg of 0 on the push: the push and raise "
+        f"follow their checked joint paths (joint_velocity), not ee_twist"
+    )
+    # what #142's JointReference reads of a Plan: t, q, qd
+    return {
+        k: SimpleNamespace(
+            **dict(zip(("t", "q", "qd"), (np.asarray(v, float) for v in w[k]), strict=False))
+        )
+        for k in ("push", "raise")
+    }, raise_ok
+
+
+def joint_push(stream, checked):
+    """#142's stream_move with `checked` (label -> joint Plan) passed for the push and the raise:
+    they follow those joints on joint_velocity (its checked mode). Anything else as it was."""
+    real = stream.stream_move
+
+    def stream_move(arm, path, quat, speed, label, log, *args, **kw):
+        if label in checked and kw.get("checked") is None:
+            kw["checked"] = checked[label]
+        return real(arm, path, quat, speed, label, log, *args, **kw)
+
+    return stream_move
 
 
 def take_out_cfg(cfg, check=None) -> dict:

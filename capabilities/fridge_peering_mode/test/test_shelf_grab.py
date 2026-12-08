@@ -459,7 +459,7 @@ def test_the_cans_pre_grasp_is_presolved_with_our_j2_cap_and_answered_from_it():
     grasp.nearest_pre = lambda *a, **k: real.append(a) or ([9.0] * 7, 0.0)
     asked, answered = [], []
 
-    def presolve(urdf, targets, q_now, consts, checkpoint, timeout_s):
+    def presolve(urdf, targets, q_now, consts, checkpoint, timeout_s, *rest):
         asked.append((urdf, targets, q_now, consts, timeout_s))
         return [("no pre-grasp within 100 deg"), ([0.1] * 7, 0.5), ([0.2] * 7, 0.4)], 0.7
 
@@ -509,6 +509,50 @@ def test_a_presolved_answer_is_used_only_for_its_target_from_the_same_joints():
     refused = sg.solved_pre(grasp, targets, np.zeros(7), ["too far"])
     with pytest.raises(grasp.Abort, match="too far"):
         refused("m", np.array([1.0, 0, 0]), None, np.zeros(7))
+
+
+def _wrist(lo, hi, swing=(2.0, 3.0), error=None):
+    if error:
+        return {"error": error}
+    plan = [[0.0, 1.0], [[0.0] * 7, [0.1] * 7], [[0.0] * 7, [0.0] * 7]]
+    return {
+        "j6": [lo, hi],
+        "min_abs_j6": 0.0 if lo <= 0.0 <= hi else min(abs(lo), abs(hi)),
+        "swing_j5_j7": list(swing),
+        "manip_min": 0.013,
+        "min_abs_j4": 22.0,
+        "raise_m": 0.06,
+        "push": plan,
+        "raise": plan,
+    }
+
+
+def test_the_wrist_singularity_on_the_push_is_streamed_in_joints_or_refused():
+    lines = []
+    cfg = dict(CFG, grab_min_wrist_deg=10.0, grab_wrist_swing_max_deg=30.0, grab_min_elbow_deg=20.0)
+    # clear of J6 = 0: #142's ee_twist push as it is (the first stand-off that solved is used)
+    got = sg.wrist_policy(["none", ([0.1] * 7, 0.5, _wrist(12.0, 40.0))], cfg, lines.append)
+    assert got == (None, 0.06)
+    # the replayed can (12-08 chair, offline on gen_1_5): J6 +4.8..-18.1 over push and raise,
+    # J5 / J7 swing 2 / 3 deg: the push and the raise follow their joint paths
+    got, raise_ok = sg.wrist_policy([([0.1] * 7, 0.5, _wrist(-18.1, 4.8))], cfg, lines.append)
+    assert set(got) == {"push", "raise"} and got["push"].q.shape == (2, 7) and raise_ok == 0.06
+    assert any("joint_velocity" in m for m in lines)
+    with pytest.raises(sg.GrabRefused, match="wrist singularity"):
+        sg.wrist_policy([([0.1] * 7, 0.5, _wrist(-18.0, 5.0, (45.0, 3.0)))], cfg, lines.append)
+    with pytest.raises(sg.GrabRefused, match="can't be followed"):
+        sg.wrist_policy([([0.1] * 7, 0.5, _wrist(0, 0, error="lost the branch"))], cfg, print)
+    assert sg.wrist_policy(["none solved"], cfg, print) == (None, None)  # #142 refuses itself
+
+
+def test_joint_push_passes_the_checked_paths_to_142s_stream_move():
+    seen = []
+    stream = types.SimpleNamespace(stream_move=lambda *a, **kw: seen.append((a[4], kw)))
+    move = sg.joint_push(stream, {"push": "P", "raise": "R"})
+    move("arm", "path", "q", 0.02, "push", print)
+    move("arm", "path", "q", 0.02, "raise", print)
+    move("arm", "path", "q", 0.02, "other", print)
+    assert seen == [("push", {"checked": "P"}), ("raise", {"checked": "R"}), ("other", {})]
 
 
 def test_presolve_refuses_after_its_timeout_and_stops_on_a_cancel(monkeypatch):

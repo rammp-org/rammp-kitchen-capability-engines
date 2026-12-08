@@ -340,7 +340,13 @@ raised #142's 0.15 m or less so it stays `grab_headroom_margin_m` (m) under the 
 one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each is moved `grab_curobo_shelf_clear_m`
 (m) away from the item (cuRobo's gripper spheres reach past the hull). A can's pre-grasp is #142's IK solution nearest
 the arm's joints (where the approach left it), with J2 at most `grab_pre_j2_max_deg` (deg) instead of #142's -40, and
-within #142's 100 deg of every joint; it is solved in a process of its own and refused after `grab_ik_timeout_s` (s).
+within #142's 100 deg of every joint; it is solved in a process of its own and refused after `grab_ik_timeout_s` (s). The
+same process follows #142's push and raise from it as joint paths (its `route_check`): when J6 comes within
+`grab_min_wrist_deg` (deg) of 0, the wrist singularity of the driver's Cartesian `ee_twist`, the push and the raise follow
+those joints on `joint_velocity` (#142's checked mode) instead, if J5 and J7 swing at most `grab_wrist_swing_max_deg`
+(deg) along them; otherwise the grab is refused before anything moves. The raise is cut to the highest (1 cm steps)
+that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the arm stretched: the elbow singularity),
+and refused under `grab_min_raise_m`.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
 nearest of its class within `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved.
 
@@ -366,6 +372,9 @@ nearest of its class within `grab_refine_tol_m` (m) of where it was expected, el
 | `grab_pre_j2_max_deg`        | `20.0`   |
 | `grab_ik_timeout_s`          | `10.0`   |
 | `grab_refine_tol_m`          | `0.05`   |
+| `grab_min_wrist_deg`         | `10.0`   |
+| `grab_wrist_swing_max_deg`   | `30.0`   |
+| `grab_min_elbow_deg`         | `20.0`   |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.
