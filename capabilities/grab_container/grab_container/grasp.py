@@ -113,6 +113,10 @@ HYBRID_STANDOFFS_M = (HYBRID_STANDOFF_M, 0.06, 0.04)
 # the chair's shake read 11-13 N on earlier streamed raises, so the raise alone stops at HYBRID_RAISE_STOP_FORCE_N.
 HYBRID_RAISE_M = 0.15
 HYBRID_RAISE_STOP_FORCE_N = 20.0
+# its average speed: twice the streamed route's raise (STREAM_RAISE_SPEED_MPS), 5 s for the 15 cm. A min-jerk move peaks
+# at 1.875x (5.6 cm/s); its peak acceleration (0.035 m/s^2) adds ~0.02 N on a held bowl, against the force stop above
+# (gen_1_5 2026-12-08 17:11: the raise read 14.7 N at 1.5 cm/s)
+HYBRID_RAISE_SPEED_MPS = 0.03
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
 GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
@@ -781,7 +785,7 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         result["raise_stream"] = (
             {"mock": True}
             if mock
-            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * HYBRID_RAISE_SPEED_MPS, "raise", log)
         )
         result["raised"] = True
         log("raised + holding")

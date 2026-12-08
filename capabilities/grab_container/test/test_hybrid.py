@@ -59,7 +59,7 @@ def test_hybrid_goes_to_the_nearest_pre_grasp_joints_pushes_straight_in_and_lift
     (p_label, push, p_quat, p_speed, p_kw, p_stop), (r_label, lift, r_quat, r_speed, r_kw, r_stop) = pushed
     assert (p_label, r_label, p_kw, r_kw) == ("push", "raise", {}, {})  # both ee_twist
     assert p_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.STREAM_APPROACH_SPEED_MPS)
-    assert r_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS)
+    assert r_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.HYBRID_RAISE_SPEED_MPS)
     approach = np.asarray(out["approach"])
     assert np.allclose(push.p1, out["grasp_point"]) and np.allclose(push.p0, asked[0])
     assert np.allclose((push.p1 - push.p0) / grasp.HYBRID_STANDOFF_M, approach)  # 8 cm straight in along the approach
