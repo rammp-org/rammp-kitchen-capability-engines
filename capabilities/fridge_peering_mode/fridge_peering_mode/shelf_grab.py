@@ -64,7 +64,15 @@ CAN, TAKE_OUT = "can", "take_out"
 ROUTES = {"can": CAN, "cup": CAN, "food container": TAKE_OUT}
 MOVED_RAD = 0.01  # a joint further than this from where the grab started: the arm moved
 CAN_TILT_DEG = 80.0  # grab_container grasp.APPROACH_TILT_DEG (the can's approach, 10 deg nose-down)
-CAN_RAISE_MAX_M = 0.15  # grab_container grasp.HYBRID_RAISE_M
+CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave the fridge")
+# the can's push is guarded (grab_stream): over grab_palm_contact_n within GUARD_LAST_M of its end
+# is the palm on the can, arrived (stop, close); #142's 12 N stop is a failure only before that
+GUARD_LAST_M = 0.03
+# the streamed push and raise checked against the gripper's true size (pre_grasp.SPHERES without
+# cuRobo's buffer) with this margin; PRE_CLEAR_M is for the cuRobo-planned move only
+PATH_CLEAR_M = 0.01
+CAN_HEIGHT_FRAC_MAX = 0.7  # height_fracs
+CAN_HEIGHT_FRAC_STEP = 0.05
 CAN_STANDOFF_M = 0.08  # grab_container grasp.HYBRID_STANDOFF_M: the streamed push
 # The can's pre-grasp as cuRobo takes a goal (pre_grasp.py): its spheres at least PRE_CLEAR_M off
 # its boxes (RAMMP-CuRobo gen3.yaml collision_activation_distance: the twin's "goal collides"
@@ -87,9 +95,11 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": -0.01,
+    "grab_can_depth_m": 0.015,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
+    "grab_raise_m": 0.015,
+    "grab_palm_contact_n": 5.0,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
@@ -107,7 +117,7 @@ PARAMS = {
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_min_elbow_deg": 20.0,
-    "grab_can_height_frac": 0.7,
+    "grab_can_height_frac": 0.6,
 }
 GRAB_MODES = ("grasp", "view")
 
@@ -139,6 +149,13 @@ def problems(cfg) -> list:
         out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
     if not 0.0 <= cfg["grab_min_wrist_deg"] < 90.0 or not cfg["grab_wrist_swing_max_deg"] > 0.0:
         out.append("grab_min_wrist_deg must be in [0, 90) and grab_wrist_swing_max_deg > 0")
+    if not cfg["grab_min_raise_m"] <= cfg["grab_raise_m"] <= CAN_RAISE_MAX_M:
+        out.append(
+            f"grab_raise_m must be in [grab_min_raise_m, {CAN_RAISE_MAX_M}], got "
+            f"{cfg['grab_raise_m']}"
+        )
+    if not 0.0 < cfg["grab_palm_contact_n"] < 12.0:
+        out.append("grab_palm_contact_n must be in (0, 12) (#142's stop is 12 N)")
     if not 0.3 <= cfg["grab_can_height_frac"] <= 0.9:
         out.append("grab_can_height_frac must be in [0.3, 0.9]")
     if not 0.0 <= cfg["grab_min_elbow_deg"] < 90.0:
@@ -188,31 +205,44 @@ def headroom(item, front, cfg, above=None) -> float:
 BACK_WALL_MARGIN_M = 0.005  # an item's far side this close to the back wall's inner face: move it
 BACK_WALL_GAP_M = 0.01  # the moved back wall's inner face this far behind the item's far side
 BACK_WALL_MOVE_MAX_M = 0.08  # further than this: the item reads into the wall, refused
+# the gripper's true-size spheres (pre_grasp.SPHERES, no buffer) reach this far past the tool
+# point along the approach (gen_1_5: arm_robotiq_85_base_link's front ring, 43 mm)
+GRIPPER_AHEAD_M = 0.043
 
 
 def back_wall_fit(item, front, cfg):
-    """(cfg, note): cfg with obstacle_body_depth_m deepened so the back wall's inner face is
-    BACK_WALL_GAP_M behind the item's far side (its depth plus its box's depth along n) when that
-    side reads within BACK_WALL_MARGIN_M of it or past it (chair 12-08: can_1 2.5 cm into the
-    modelled wall; the measurement beats the model); note '' when it is not moved. GrabRefused when
-    the move would be more than BACK_WALL_MOVE_MAX_M."""
+    """(cfg, note): with the back wall measured at the scan (cfg "back_wall_measured_m", set by
+    the views: arm_views.apply_back_wall), cfg as it is: the measurement, not a guess. Else cfg with
+    obstacle_body_depth_m deepened so the back wall's inner face is at least BACK_WALL_GAP_M
+    behind the item's far side (its depth plus its box's depth along n; chair 12-08: can_1 2.5 cm
+    into the modelled wall) and, for a can, GRIPPER_AHEAD_M + PATH_CLEAR_M behind the push's end
+    (the gripper at true size past the tool point; chair 12-08: its spheres 11 mm into the wall
+    moved for the can alone); note '' when it is not moved. GrabRefused when the move would be
+    more than BACK_WALL_MOVE_MAX_M."""
     from .items import to_front
 
+    if cfg.get("back_wall_measured_m") is not None:
+        return cfg, ""
     depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
     inner = depth - wall
     centre_depth = float(to_front(front, np.asarray(item.center, dtype=float))[0])
     far = max(float(item.depth) + float(item.size[0]), centre_depth + 0.5 * float(item.size[0]))
-    if far <= inner - BACK_WALL_MARGIN_M:
+    need = far + BACK_WALL_GAP_M
+    if route_of(item) == CAN:
+        end = float(to_front(front, can_point(item, front, cfg))[0])
+        need = max(need, end + GRIPPER_AHEAD_M + PATH_CLEAR_M)
+    if need <= inner and far <= inner - BACK_WALL_MARGIN_M:
         return cfg, ""
-    move = far + BACK_WALL_GAP_M - inner
+    move = need - inner
     if move > BACK_WALL_MOVE_MAX_M:
         raise GrabRefused(
             f"the {item.cls} reads {(far - inner) * 100:.1f} cm into the back wall (its far side "
             f"{far:.3f} m in, the wall's face {inner:.3f} m)"
         )
     note = (
-        f"the back wall moved {move * 100:.1f} cm behind {item.item_id} (the measurement beats "
-        f"the model: its far side {far:.3f} m in, the wall's face was {inner:.3f} m)"
+        f"the back wall moved {move * 100:.1f} cm back for {item.item_id} (not measured: its far "
+        f"side {far:.3f} m in, the gripper's front at the push's end {need - PATH_CLEAR_M:.3f} m"
+        f" for a can, the wall's face was {inner:.3f} m)"
     )
     return {**cfg, "obstacle_body_depth_m": depth + move}, note
 
@@ -230,8 +260,8 @@ def above_note(item, front, cfg, above) -> str:
     )
     return (
         f"{item.item_id}: top {top:.3f} (front height), {room * 100:.1f} cm of room over it to "
-        f"{src}; the raise is that less {cfg['grab_headroom_margin_m'] * 100:.0f} cm, at most "
-        f"{CAN_RAISE_MAX_M * 100:.0f} cm, at least {cfg['grab_min_raise_m'] * 100:.0f} cm"
+        f"{src}; the raise is grab_raise_m {cfg['grab_raise_m'] * 100:.1f} cm, refused with less "
+        f"than that plus {cfg['grab_headroom_margin_m'] * 100:.0f} cm of room"
     )
 
 
@@ -243,6 +273,52 @@ def can_centre(item, front, cfg) -> np.ndarray:
     _, _, up = front_axes(front)
     rise = float(item.bottom) + float(cfg["grab_can_height_frac"]) * float(item.size[2])
     return np.asarray(item.center, dtype=float) + (rise - float(item.height)) * up
+
+
+def gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log) -> list:
+    """`fracs` from the lowest whose push and raise keep the gripper (its true-size spheres, fixed
+    on the tool: no IK) PATH_CLEAR_M off the true boxes: the pre-grasp search at a height where
+    the gripper can't pass is seconds spent for nothing (twin cp4 at 60 %: 1.3 s). All of them
+    when none does (the search says why)."""
+    try:
+        from grab_container import route_check
+
+        from .pre_grasp import Gripper
+
+        g = Gripper(arm.robot_description(), route_check.ToolModel(arm.robot_description()).fk)
+    except Exception as exc:  # noqa: BLE001 -- the search checks it all anyway
+        log(f"grab: no gripper check before the pre-grasp search ({exc!r})")
+        return fracs
+    worst = []
+    for k, frac in enumerate(fracs):
+        centre = can_centre(item, front, {**cfg, "grab_can_height_frac": frac})
+        _, p_grasp, _, R = grasp.can_targets(centre, yaw)
+        pre = p_grasp - max(grasp.HYBRID_STANDOFFS_M) * R[:, 2]
+        ps = [pre + (p_grasp - pre) * s for s in np.linspace(0.0, 1.0, 9)]
+        ps.append(p_grasp + np.array([0.0, 0.0, float(lift)]))
+        d, where = min((g.clearance(p, R, scene["path_boxes"]) for p in ps), key=lambda c: c[0])
+        if d >= PATH_CLEAR_M:
+            if k:
+                log(
+                    f"grab: {', '.join(worst)}: the gripper's true size under "
+                    f"{PATH_CLEAR_M * 1000:.0f} mm on the push; {frac:.0%} up clears it "
+                    f"({d * 1000:.0f} mm)"
+                )
+            return fracs[k:]
+        worst.append(f"{frac:.0%} up: {where} {d * 1000:.0f} mm")
+    log(f"grab: no height clears the gripper on the push ({'; '.join(worst)})")
+    return fracs
+
+
+def height_fracs(frac: float) -> list:
+    """The heights up the can tried for its grasp, lowest first: grab_can_height_frac, then in
+    CAN_HEIGHT_FRAC_STEP steps up to CAN_HEIGHT_FRAC_MAX (the twin's proven 70 %). 60 % with the
+    pads 1.5 cm past the axis puts the gripper's lower edge 3-5 mm off the shelf under the can at
+    true size, under PATH_CLEAR_M (gen_1_5's model, the twin's cp4 can and the chair's)."""
+    out = [frac]
+    while out[-1] + CAN_HEIGHT_FRAC_STEP <= CAN_HEIGHT_FRAC_MAX + 1e-9:
+        out.append(round(out[-1] + CAN_HEIGHT_FRAC_STEP, 3))
+    return out
 
 
 def can_point(item, front, cfg) -> np.ndarray:
@@ -287,9 +363,13 @@ def reach_distance(item, front, cfg, arm_point=(0.0, 0.0, 0.0)) -> float | None:
 
 
 def can_raise(item, front, cfg, above=None) -> float:
-    """#142's raise, cut to the room over the can."""
+    """The can's raise: grab_raise_m (Alex 12-08: a cm or so leaves the fridge; the 15 cm raise
+    cut to the can's headroom put the wrist on the fridge's top panel, twin 12-08), or less when
+    the room over the can (less grab_headroom_margin_m) is less: can_reach refuses that under
+    grab_min_raise_m."""
     return min(
-        CAN_RAISE_MAX_M, headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"])
+        float(cfg["grab_raise_m"]),
+        headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"]),
     )
 
 
@@ -547,30 +627,50 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         HYBRID_RAISE_M=float(lift),
         PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
     ):
-        swap, stream_swap = {}, {}
+        swap, checked, guard = {}, None, {}
         if execute and presolve is not None:
-            _, p_grasp, _, R = grasp.can_targets(centre, yaw)
-            targets = pre_targets(grasp, p_grasp, R)
             q_now = np.asarray(arm.raw_joints(), dtype=float)
             consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS}
-            found, dt = presolve(
-                arm.robot_description(),
-                targets,
-                q_now,
-                consts,
-                ctx.checkpoint,
-                float(cfg["grab_ik_timeout_s"]),
-                p_grasp,
-                float(lift),
-                float(cfg["grab_min_elbow_deg"]),
-                pre_scene(item, front, cfg, above),
-            )
-            log(f"grab: pre-grasp IK from the arm's joints in {dt:.1f} s (its own process)")
-            solved = pick_pre(arm, found, targets, q_now, log)
+            scene = pre_scene(item, front, cfg, above)
+            fracs = height_fracs(float(cfg["grab_can_height_frac"]))
+            fracs = gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log)
+            for k, frac in enumerate(fracs):
+                centre = can_centre(item, front, {**cfg, "grab_can_height_frac": frac})
+                _, p_grasp, _, R = grasp.can_targets(centre, yaw)
+                targets = pre_targets(grasp, p_grasp, R)
+                found, dt = presolve(
+                    arm.robot_description(),
+                    targets,
+                    q_now,
+                    consts,
+                    ctx.checkpoint,
+                    float(cfg["grab_ik_timeout_s"]),
+                    p_grasp,
+                    float(lift),
+                    float(cfg["grab_min_elbow_deg"]),
+                    scene,
+                )
+                log(
+                    f"grab: pre-grasp IK {frac:.0%} up the {item.cls} from the arm's joints in "
+                    f"{dt:.1f} s (its own process)"
+                )
+                try:
+                    solved = pick_pre(arm, found, targets, q_now, log)
+                    break
+                except GrabRefused as e:
+                    if k == len(fracs) - 1:
+                        raise
+                    log(
+                        f"grab: {frac:.0%} up the {item.cls}: {e}; trying {fracs[k + 1]:.0%} "
+                        f"(the gripper's lower edge nearer the shelf than the checks allow)"
+                    )
+            if abs(frac - float(cfg["grab_can_height_frac"])) > 1e-6:
+                log(
+                    f"grab: the can grasped {frac:.0%} up (centre z {centre[2]:.3f}): "
+                    f"{cfg['grab_can_height_frac']:.0%} had no clear pre-grasp and push"
+                )
             swap["nearest_pre"] = solved_pre(grasp, targets, q_now, solved)
             checked, raise_ok = wrist_policy(solved, cfg, log)
-            if checked is not None:
-                stream_swap = {"stream_move": joint_push(grasp.stream, checked)}
             if raise_ok is not None and raise_ok < lift - 1e-6:
                 if raise_ok < float(cfg["grab_min_raise_m"]):
                     raise GrabRefused(
@@ -582,14 +682,23 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                     f"least {cfg['grab_min_elbow_deg']:g} deg from straight)"
                 )
                 grasp.HYBRID_RAISE_M = float(raise_ok)  # put back with the block's constants
-        with constants(grasp, **swap), constants(getattr(grasp, "stream", None), **stream_swap):
-            return grasp.grab(
+        stream = getattr(grasp, "stream", None)
+        stream_swap = {}
+        if stream is not None and hasattr(stream, "tool_state"):
+            stream_swap = {
+                "stream_move": grab_stream(
+                    stream, checked or {}, float(cfg["grab_palm_contact_n"]), log, guard
+                )
+            }
+        progress = can_progress(ctx.progress, item.cls)
+        with constants(grasp, **swap), constants(stream, **stream_swap):
+            out = grasp.grab(
                 arm,
                 None,
                 None,
                 bool(execute),
                 log,
-                ctx.progress,
+                progress,
                 pos,
                 route="hybrid",
                 yaw_deg=yaw,
@@ -597,6 +706,9 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                 checkpoint=ctx.checkpoint,
                 target="can",
             )
+        if guard:
+            out = {**out, "push_end": dict(guard)}
+        return out
 
 
 # ------------------------------------------------------------------ the pre-grasp IK, off the GIL
@@ -695,6 +807,7 @@ def pre_scene(item, front, cfg, above) -> dict:
     return {
         "goal_boxes": body + shelf_boxes(item, front, cfg, above, clear),
         "path_boxes": body + shelf_boxes(item, front, cfg, above, 0.0),
+        "path_clear_m": PATH_CLEAR_M,
         "clear_m": PRE_CLEAR_M,
         "keep": PRE_KEEP,
     }
@@ -819,6 +932,96 @@ def joint_push(stream, checked):
         return real(arm, path, quat, speed, label, log, *args, **kw)
 
     return stream_move
+
+
+class _Arrived(Exception):
+    """The guarded push met the can within GUARD_LAST_M of its end (grab_stream)."""
+
+    def __init__(self, left_m, force_n):
+        super().__init__(f"arrived {left_m:.3f} m short at {force_n:.1f} N")
+        self.left_m, self.force_n = float(left_m), float(force_n)
+
+
+def grab_stream(stream, checked, contact_n, log, state, last_m=GUARD_LAST_M):
+    """#142's stream_move for the can's grab: `checked` (label -> joint Plan) as joint_push; the
+    push GUARDED: the tool's force over `contact_n` off its start (stream_move's own measure)
+    within `last_m` of the push's end is the palm on the can: the stream stops there (its session
+    closed, the driver holding, as on any stop) and the grab goes on to the close as if it had
+    arrived. #142's STOP_FORCE_N before that is still a failure. The raise after an early
+    arrival starts where the push stopped (its checked joints shifted by the difference: a 1-2 cm
+    raise). `state` gets the push's end: {"arrived_early", "left_m", "force_n"}."""
+    real = stream.stream_move
+
+    def stream_move(arm, path, quat, speed, label, log_, *args, **kw):
+        if label in checked and kw.get("checked") is None:
+            kw["checked"] = checked[label]
+        if label == "raise" and state.get("arrived_early"):
+            p_now = np.asarray(stream.tool_state(arm)[0], dtype=float)
+            path = stream.FilletPath(p_now, None, p_now + (np.asarray(path.p1) - path.p0))
+            plan = kw.get("checked")
+            if plan is not None:
+                dq = np.asarray(arm.raw_joints(), dtype=float) - np.asarray(plan.q)[0]
+                kw["checked"] = type(plan)(**{**vars(plan), "q": np.asarray(plan.q) + dq})
+        if label != "push":
+            return real(arm, path, quat, speed, label, log_, *args, **kw)
+        real_state, f0 = stream.tool_state, []
+        p1 = np.asarray(path.p1, dtype=float)
+
+        def tool_state(a):
+            p, R, f = real_state(a)
+            f = np.asarray(f, dtype=float)
+            if not f0:
+                f0.append(f.copy())
+            df = float(np.linalg.norm(f - f0[0]))
+            left = float(np.linalg.norm(p1 - np.asarray(p, dtype=float)))
+            if left <= last_m and df >= contact_n:
+                raise _Arrived(left, df)
+            return p, R, f
+
+        stream.tool_state = tool_state
+        try:
+            got = real(arm, path, quat, speed, label, log_, *args, **kw)
+        except _Arrived as e:
+            state.update(arrived_early=True, left_m=e.left_m, force_n=e.force_n)
+            log(
+                f"grab: the push met the can {e.force_n:.1f} N (over {contact_n:g}) with "
+                f"{e.left_m * 100:.1f} cm of its {path.length * 100:.1f} cm to go: the palm on the "
+                f"can, arrived; closing"
+            )
+            return {"length_m": path.length, "arrived_early": True, "left_m": e.left_m,
+                    "peak_force_n": e.force_n}  # fmt: skip
+        finally:
+            stream.tool_state = real_state
+        state.update(arrived_early=False, left_m=0.0, force_n=float(got.get("peak_force_n", 0.0)))
+        log(
+            f"grab: the push reached its end ({path.length * 100:.1f} cm), peak force "
+            f"{state['force_n']:.1f} N: no palm contact over {contact_n:g} N"
+        )
+        return got
+
+    return stream_move
+
+
+# #142's progress phases for a can -> what the panel says (twin 12-08: "Can: moving to it" all
+# through the raise)
+CAN_PHASES = {
+    "grasp": "{Cls}: closing on it",
+    "raise": "{Cls}: lifting it",
+}
+
+
+def can_progress(progress, cls):
+    """ctx.progress for #142's grab with its close and raise named for the user."""
+
+    def call(phase, pct, message="", *args, **kw):
+        text = CAN_PHASES.get(phase)
+        if text and phase == "grasp" and "clos" not in str(message):
+            text = None  # "opening": still on the way
+        if text:
+            message = text.format(Cls=str(cls).capitalize())
+        return progress(phase, pct, message, *args, **kw)
+
+    return call
 
 
 def take_out_cfg(cfg, check=None) -> dict:

@@ -215,6 +215,34 @@ def candidates(grasp, model, pre, quat, q_ref, free_j7=True, rng=None) -> list:
     return sorted(found, key=lambda f: f[1])
 
 
+class Gripper:
+    """The gripper's spheres (its links in SPHERES, open) fixed in the tool frame: where they are
+    depends on the tool's pose alone, no IK. `tool_fk(q)` -> (position, scipy Rotation), the
+    tool's pose in arm_mount (route_check.ToolModel.fk's first two)."""
+
+    def __init__(self, urdf: str, tool_fk, buffer=0.0, links=("robotiq",)):
+        sp = Spheres(urdf, buffer=buffer)
+        q0 = np.zeros(7)
+        keep = np.array([any(k in link for k in links) for link in sp.links])
+        p, rot = tool_fk(q0)[:2]
+        R = rot.as_matrix() if hasattr(rot, "as_matrix") else np.asarray(rot)
+        self.local = (sp.centres(q0)[keep] - np.asarray(p)) @ R
+        self.radii = sp.radii[keep]
+        self.links = [link for link, k in zip(sp.links, keep, strict=True) if k]
+
+    def clearance(self, p_tool, R_tool, boxes) -> tuple:
+        """(the smallest sphere-surface distance to any box, 'link vs box') with the tool at
+        (p_tool, R_tool: 3 x 3)."""
+        c = np.asarray(p_tool, float) + self.local @ np.asarray(R_tool, float).T
+        best = (np.inf, "")
+        for b in boxes:
+            d = box_distance(b, c) - self.radii
+            i = int(np.argmin(d))
+            if d[i] < best[0]:
+                best = (float(d[i]), f"{self.links[i]} vs {b['name']}")
+        return best
+
+
 def _plan(p):
     return [p.t.tolist(), p.q.tolist(), p.qd.tolist()]
 
@@ -234,7 +262,7 @@ def wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min
     why = path_ok(push.q)
     if why:
         return {"error": f"the push: {why}"}
-    h, lift = float(raise_m), None
+    h, lift, raise_why = float(raise_m), None, ""
     while h > 0.005:
         try:
             got = model.follow(
@@ -245,14 +273,17 @@ def wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min
                 speed=grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS,
                 rot_speed=stream.ROT_SPEED_RADPS,
             )
-            if np.degrees(np.abs(got.q[:, 3]).min()) >= min_elbow:
+            why = path_ok(got.q)
+            if why:
+                raise_why = raise_why or f"the raise: {why}"
+            elif np.degrees(np.abs(got.q[:, 3]).min()) >= min_elbow:
                 lift = got
                 break
         except route_check.Rejected:
             pass
         h = round(h - 0.01, 3)
     if lift is None:
-        return {"error": "no raise follows from the grasp with the elbow bent"}
+        return {"error": raise_why or "no raise follows from the grasp with the elbow bent"}
     qs = np.vstack([push.q, lift.q])
     j6 = np.degrees(qs[:, 5])
     swing = np.degrees(np.abs(np.diff(qs, axis=0))).sum(axis=0)
@@ -311,10 +342,17 @@ def solve(urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None)
         return out
     spheres = Spheres(urdf)
     clear, keep = float(scene["clear_m"]), int(scene["keep"])
+    # the streamed push and raise: the spheres at their true size (no cuRobo buffer) at least
+    # path_clear_m off the true boxes ("path_clear_m" absent: cuRobo's spheres, 0 margin)
+    path_clear = scene.get("path_clear_m")
+    true_size = spheres if path_clear is None else Spheres(urdf, buffer=0.0)
+    path_clear = 0.0 if path_clear is None else float(path_clear)
 
     def path_ok(qs):
-        d = min((clearance(spheres, x, scene["path_boxes"]) for x in qs), key=lambda c: c[0])
-        return "" if d[0] >= 0.0 else f"{d[1]} {-d[0] * 1000:.0f} mm in"
+        d = min((clearance(true_size, x, scene["path_boxes"]) for x in qs), key=lambda c: c[0])
+        if d[0] >= path_clear:
+            return ""
+        return f"{d[1]} {d[0] * 1000:.0f} mm (needs {path_clear * 1000:.0f})"
 
     limit = np.radians(float(grasp.PRE_MAX_CHANGE_DEG))
     total = 0

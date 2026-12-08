@@ -185,7 +185,7 @@ The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The
 | `ui_overlay_aspect`       | `1.0`                                              |
 | `ui_overlay_height_px`    | `720`                                              |
 
-Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections of the item class at the same place in item_prompt_classes (shown on the feed and in the result); each mask eroded item_mask_erode_px, its depth (the median of the scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. Rows: bottoms within row_gap_m (m) of each other.
+Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections of the item class at the same place in item_prompt_classes (shown on the feed and in the result); each mask eroded item_mask_erode_px, its depth (the median of the scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. A can is item_can_diameter_m (m) wide and deep (its axis half that behind its measured face) and at least item_can_min_height_m (m) tall above its measured bottom: the mask's erosion and grazing edges read it smaller. Rows: bottoms within row_gap_m (m) of each other.
 
 | Name                    | Default                                   |
 | ----------------------- | ----------------------------------------- |
@@ -198,6 +198,8 @@ Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's 
 | `item_min_depth_m`      | `0.0`                                     |
 | `item_outside_margin_m` | `0.05`                                    |
 | `item_merge_m`          | `0.05`                                    |
+| `item_can_diameter_m`   | `0.066`                                   |
+| `item_can_min_height_m` | `0.115`                                   |
 | `row_gap_m`             | `0.08`                                    |
 
 The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move. lookat_level: the wrist camera's horizon kept level through the look-at and its reverse (level.py: the goal joints by a local IK from where the arm is, planned by cuRobo, then J7 turned at each waypoint to cancel the camera's roll; the roll before and after logged); cuRobo's HOLD_LEVEL can't do it (it pins the tool's whole tilt, and the look-at pitches the camera).
@@ -274,7 +276,7 @@ A move whose start is inside cuRobo's joint-limit margin (START_IN_LIMIT_MARGIN)
 | `unwind_extra_rad` | `0.05`  |
 | `unwind_max_rad`   | `0.25`  |
 
-CuRobo plans every move round the fridge (obstacles.py): boxes on the held front for the body's carcass, open at the front, the cabinet round it and the open door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this far above the body (estimated), its face frame this far in front of the body (door slab + inset, estimated). The door: hinge on this side as seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far behind the slab's face (taped).
+CuRobo plans every move round the fridge (obstacles.py): boxes on the held front for the body's carcass, open at the front, the cabinet round it and the open door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this far above the body (estimated), its face frame this far in front of the body (door slab + inset, estimated). The door: hinge on this side as seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far behind the slab's face (taped). The back wall is measured at the look-at (the deepest dense surface of the wrist depth inside the opening, outside the items' masks, on its near side) and logged beside the model's; more than 2 cm from it, the measured one (at most 8 cm from the model) is used for every box from then on (the aim, the line, the grab, the way back). Not measured, the grab moves the wall behind a can's far side and the gripper's front at the push's end.
 
 | Name                       | Default   |
 | -------------------------- | --------- |
@@ -294,9 +296,9 @@ CuRobo plans every move round the fridge (obstacles.py): boxes on the held front
 
 Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and retreat"). Off by default; the arm and the chair move only with allow_execute.
 
-| Name                          | Default        | Meaning                                                                                                                               |
-| ----------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `approach_enabled`            | `false`        | Grab starts an approach (docs/shelf_view.md, "Approach and retreat") instead of the planned move in front of the item                 |
+| Name                          | Default        | Meaning                                                                                                                                                                                                                                                                                                          |
+| ----------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `approach_enabled`            | `false`        | Grab starts an approach (docs/shelf_view.md, "Approach and retreat") instead of the planned move in front of the item                                                                                                                                                                                            |
 | `approach_chair`              | `false`        | the chair phase: the stick drives the chair (forward / back) with the gripper held in the room (needs the base held in SHARED). False: no chair motion at all; the grab runs straight from the intermediate (it must reach from there) and the arm comes back by the grab's own joints reversed, then the line's |
 | `approach_speed_mps`          | `0.1`          | the gripper's speed to the intermediate (by itself), and the retreat's at full stick (m/s, at most 0.15)                              |
 | `approach_accel_mps2`         | `0.3`          | its acceleration (m/s²)                                                                                                               |
@@ -336,8 +338,12 @@ for the joystick's retreat: neither goes home. grab_mode "view": the camera stop
 Grab ready (`shelf_grab.can_reach`): the grasp point within `grab_reach_min_m` .. `grab_reach_max_m` (m, level) of the
 arm's base, and room over the item to lift it. A can: the tool `grab_can_depth_m` (m) along the approach (#142's,
 80 deg from vertical along the fridge's normal) and `grab_can_lateral_m` (m) to its left of the item's centre;
-raised #142's 0.15 m or less so it stays `grab_headroom_margin_m` (m) under the shelf over it, refused under
-`grab_min_raise_m` (m). A food container: the tool `grab_brim_height_m` (m) over its shelf (an item more than
+(+: past its axis) raised `grab_raise_m` (m, at most 0.02: enough to leave the shelf), refused with less room than
+that plus `grab_headroom_margin_m` (m) under the shelf over it, or a raise under `grab_min_raise_m` (m). The push in is
+guarded: the tool's force more than `grab_palm_contact_n` (N) off its start within the push's last 3 cm is the palm on
+the can, taken as arrived (the stream stops, the gripper closes); #142's 12 N stop before that is a failure. The push
+and raise are checked against the gripper's true size (cuRobo's spheres without their 5 mm buffer) with 1 cm to the
+fridge's boxes; cuRobo's planned move to the pre-grasp keeps its 3 cm. A food container: the tool `grab_brim_height_m` (m) over its shelf (an item more than
 `grab_brim_tol_m` shorter is refused), `grab_container_depth_m` (m) along the line in from its face, the hand pitched
 `grab_container_pitch_deg` nose-down, the gripper at `grab_container_grip_open`, the pre-grasp
 `grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m); its lines in the fridge kept
@@ -351,7 +357,7 @@ same process follows #142's push and raise from it as joint paths (its `route_ch
 those joints on `joint_velocity` (#142's checked mode) instead, if J5 and J7 swing at most `grab_wrist_swing_max_deg`
 (deg) along them; otherwise the grab is refused before anything moves. The raise is cut to the highest (1 cm steps)
 that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the arm stretched: the elbow singularity),
-and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.7) of its height above its bottom (the
+and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.6) of its height above its bottom (the
 shelf); the shelf boxes are built from the lower of the scan's and the last look's bottom.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
 nearest of its class (or a synonym: cup / mug / coffee cup / drink cup, can / soda can / drink can) within
@@ -360,33 +366,35 @@ have been on the image logged. Before it the camera is turned to look at the ite
 way back). Every last look is saved to `grab_refine_debug_dir` ("" saves nothing): the frame with its detections and
 the expected box, .png and .json.
 
-| Name                         | Default  |
-| ---------------------------- | -------- |
-| `grab_mode`                  | `grasp`  |
-| `grab_reach_min_m`           | `0.7`    |
-| `grab_reach_max_m`           | `1.15`   |
-| `grab_can_depth_m`           | `-0.01`   |
-| `grab_can_lateral_m`         | `0.0`    |
-| `grab_min_raise_m`           | `0.01`   |
-| `grab_headroom_margin_m`     | `0.01`   |
-| `grab_shelf_thickness_m`     | `0.02`   |
-| `grab_curobo_shelf_clear_m`  | `0.02`   |
-| `grab_brim_height_m`         | `0.059`  |
-| `grab_brim_tol_m`            | `0.04`   |
-| `grab_container_depth_m`     | `-0.015` |
-| `grab_container_pitch_deg`   | `20.0`   |
-| `grab_container_grip_open`   | `0.5`    |
-| `grab_container_reach_in_m`  | `0.3`    |
-| `grab_container_lift_m`      | `0.02`   |
-| `grab_container_clear_min_m` | `0.005`  |
-| `grab_pre_j2_max_deg`        | `20.0`   |
-| `grab_ik_timeout_s`          | `10.0`   |
-| `grab_refine_tol_m`          | `0.05`   |
+| Name                         | Default             |
+| ---------------------------- | ------------------- |
+| `grab_mode`                  | `grasp`             |
+| `grab_reach_min_m`           | `0.7`               |
+| `grab_reach_max_m`           | `1.15`              |
+| `grab_can_depth_m`           | `0.015`             |
+| `grab_can_lateral_m`         | `0.0`               |
+| `grab_min_raise_m`           | `0.01`              |
+| `grab_raise_m`               | `0.015`             |
+| `grab_palm_contact_n`        | `5.0`               |
+| `grab_headroom_margin_m`     | `0.01`              |
+| `grab_shelf_thickness_m`     | `0.02`              |
+| `grab_curobo_shelf_clear_m`  | `0.02`              |
+| `grab_brim_height_m`         | `0.059`             |
+| `grab_brim_tol_m`            | `0.04`              |
+| `grab_container_depth_m`     | `-0.015`            |
+| `grab_container_pitch_deg`   | `20.0`              |
+| `grab_container_grip_open`   | `0.5`               |
+| `grab_container_reach_in_m`  | `0.3`               |
+| `grab_container_lift_m`      | `0.02`              |
+| `grab_container_clear_min_m` | `0.005`             |
+| `grab_pre_j2_max_deg`        | `20.0`              |
+| `grab_ik_timeout_s`          | `10.0`              |
+| `grab_refine_tol_m`          | `0.05`              |
 | `grab_refine_debug_dir`      | `"/tmp/fpm_refine"` |
-| `grab_min_wrist_deg`         | `10.0`   |
-| `grab_wrist_swing_max_deg`   | `30.0`   |
-| `grab_min_elbow_deg`         | `20.0`   |
-| `grab_can_height_frac`       | `0.7`    |
+| `grab_min_wrist_deg`         | `10.0`              |
+| `grab_wrist_swing_max_deg`   | `30.0`              |
+| `grab_min_elbow_deg`         | `20.0`              |
+| `grab_can_height_frac`       | `0.6`               |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

@@ -71,7 +71,7 @@ REPLAY_TOL_RAD = math.radians(5.0)  # the arm this close to where a recording en
 REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
 RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
 RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their reverse)
-GRAB_LIFT_M = 0.02  # the way back keeps the can this far over where it was grasped
+GRAB_LIFT_M = 0.015  # the way back keeps the can this far over where it was grasped (grab_raise_m)
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
 BODY_MARGIN_M = 0.01  # the arm this far from the chair's seat and user (cuRobo's padded boxes)
@@ -81,6 +81,26 @@ AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no a
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
+
+
+WALL_KEYS = ("obstacle_body_depth_m", "back_wall_measured_m")  # the views' measured back wall
+
+
+class _PhaseCtx:
+    """The views' ctx for the grab: progress also tells `on_phase(phase, message)`."""
+
+    def __init__(self, ctx, on_phase):
+        self._ctx, self._on_phase = ctx, on_phase
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    def progress(self, phase, pct, message="", *args, **kw):
+        try:
+            self._on_phase(phase, message)
+        except Exception:  # noqa: BLE001, S110 -- the panel's text must not stop the grab
+            pass
+        return self._ctx.progress(phase, pct, message, *args, **kw)
 
 
 @dataclass
@@ -134,7 +154,10 @@ def joint_line(qs, dt_step: float):
     return JointPath(True, "", t, q, qd)
 
 
-def _moved(rec, tol=math.radians(0.5)) -> bool:
+MOVED_TOL_RAD = math.radians(0.5)
+
+
+def _moved(rec, tol=MOVED_TOL_RAD) -> bool:
     if len(rec) < 2:
         return False
     q = np.array([r[1] for r in rec], dtype=float)
@@ -173,7 +196,9 @@ class JointRecorder:
     def _sample(self, q0, turned, q_prev):
         q = np.asarray(self._arm.raw_joints(), dtype=float)
         step = q - q_prev
-        step[rammp_arm.CONTINUOUS] = (step[rammp_arm.CONTINUOUS] + math.pi) % (2 * math.pi) - math.pi
+        step[rammp_arm.CONTINUOUS] = (step[rammp_arm.CONTINUOUS] + math.pi) % (
+            2 * math.pi
+        ) - math.pi
         turned += step
         ee = self._arm.ee_state()
         R = Rotation.from_quat(ee.orientation).as_matrix()
@@ -394,7 +419,7 @@ class ApproachViews:
     arm, ctx, front, world, moves); `io` shelf_view's Io; `base` a BaseLink or None (arm only)."""
 
     def __init__(self, views, io, cfg, base, shared_lost, log):
-        self._v, self._io, self._cfg, self._base = views, io, cfg, base
+        self._v, self._io, self._own_cfg, self._base = views, io, cfg, base
         self._lost = shared_lost  # '' while the chair is ours in SHARED
         self._log = log
         self.p = params_from(cfg)
@@ -658,7 +683,8 @@ class ApproachViews:
         if planned is not None:
             q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
             self._run(
-                av.same_turn(av.reverse_plan(planned), q_now), "approach: the planned move, reversed"
+                av.same_turn(av.reverse_plan(planned), q_now),
+                "approach: the planned move, reversed",
             )
         else:
             self._replay(rec1, "approach: the line, reversed")
@@ -679,7 +705,7 @@ class ApproachViews:
             [r[1] for r in grec.rec],
             [r[2] for r in grec.rec],
             v._front,
-            GRAB_LIFT_M,
+            self._lift(),
         )
         if rec is None:
             raise stopped(f"retreat: no way back with the {item.cls}: {info}")
@@ -690,6 +716,7 @@ class ApproachViews:
             f"close seen: {info['close_found']}"
         )
         self._io.info(f"approach: bringing the {item.cls} out")
+        self._show_phase(item, "return")
         self._replay(rec, "retreat: the grab, reversed")
         self._unaim()
         self._back_to_look(rec1, planned)
@@ -969,10 +996,56 @@ class ApproachViews:
             # the shelf boxes from the lower bottom of the two (twin cp3: the last look read the
             # can 2.5 cm high, and a shelf box built from it sat 3.7 cm over the real shelf)
             item = replace(got, bottom=min(float(got.bottom), float(item.bottom)))
-        if recorder is None:
-            return v.grab(item)
-        with recorder:  # the grab's own moves only (not the aim: it is reversed by itself)
-            return v.grab(item)
+        ctx = getattr(v, "_ctx", None)
+        if (
+            ctx is not None
+        ):  # the panel follows #142's phases (twin 12-08: "moving to it" all along)
+            v._ctx = _PhaseCtx(ctx, lambda phase, msg: self._grab_phase(item, phase, msg))
+        try:
+            if recorder is None:
+                return v.grab(item)
+            with recorder:  # the grab's own moves only (not the aim: it is reversed by itself)
+                return v.grab(item)
+        finally:
+            if ctx is not None:
+                v._ctx = ctx
+
+    @property
+    def _cfg(self) -> dict:
+        """The node's cfg with the back wall the views measured at the look-at (apply_back_wall)."""
+        vc = getattr(self._v, "_cfg", None) or {}
+        return {**self._own_cfg, **{k: vc[k] for k in WALL_KEYS if k in vc}}
+
+    def _lift(self) -> float:
+        """How far over where it was grasped the way back keeps the item: the grab's raise."""
+        return float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
+
+    def _grab_phase(self, item, phase, message):
+        if phase == "approach":
+            self._show_phase(item, "reach")
+        elif phase == "grasp" and "clos" in str(message):
+            self._show_phase(item, "close")
+        elif phase == "raise":
+            self._show_phase(item, "lift")
+
+    def _show_phase(self, item, what):
+        """The panel and the feed's title for a step of the grab or its way back."""
+        from .shelf_view import Screen
+
+        name, cls = item.cls.capitalize(), item.cls
+        title, panel = {
+            "reach": ("reaching in", f"Reaching in for the {cls}."),
+            "close": ("closing on it", f"Closing the gripper on the {cls}."),
+            "lift": ("lifting it", f"Lifting the {cls} off the shelf."),
+            "return": ("bringing it out", f"Bringing the {cls} out of the fridge."),
+            "back": ("backing out", f"The grab stopped: backing out from the {cls}."),
+        }[what]
+        try:
+            phase = ap.RETREATING if what in ("return", "back") else ap.APPROACHING
+            self._io.show(Screen(phase, title=f"{name}: {title}", message=title.capitalize(),
+                                 panel=panel))  # fmt: skip
+        except Exception as exc:  # noqa: BLE001 -- the panel's text must not stop the arm
+            self._log.warning(f"approach: panel not updated ({exc!r})")
 
     def _keep_scan_height(self, item, got):
         """The last look's item with the scan's height, bottom and centre height when it read the
@@ -989,7 +1062,9 @@ class ApproachViews:
         )
         return replace(
             got,
-            center=tuple(np.asarray(got.center, float) + (float(item.height) - float(got.height)) * up),
+            center=tuple(
+                np.asarray(got.center, float) + (float(item.height) - float(got.height)) * up
+            ),
             size=(float(got.size[0]), float(got.size[1]), float(item.size[2])),
             height=float(item.height),
             bottom=float(item.bottom),
@@ -1004,6 +1079,7 @@ class ApproachViews:
         log = self._log
         rec = [(t, q) for t, q, _ in grec.rec]
         log.warning(f"approach: the grab stopped ({exc}): backing out the way it went")
+        self._show_phase(item, "back")
         holding = False
         try:
             holding = float(self._v._arm.gripper_state().position) >= GRIP_HOLDING
@@ -1015,7 +1091,7 @@ class ApproachViews:
                 [r[1] for r in grec.rec],
                 [r[2] for r in grec.rec],
                 self._v._front,
-                GRAB_LIFT_M,
+                self._lift(),
             )
             if way is None:
                 raise stopped(f"retreat: no way back with the {item.cls}: {info}") from exc

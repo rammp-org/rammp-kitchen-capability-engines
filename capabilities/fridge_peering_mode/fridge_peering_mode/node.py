@@ -141,6 +141,9 @@ PARAMS = {
     "item_min_depth_m": 0.0,
     "item_outside_margin_m": 0.05,
     "item_merge_m": 0.05,
+    # a can is this wide and deep and at least this tall above its measured bottom (items.py)
+    "item_can_diameter_m": 0.066,
+    "item_can_min_height_m": 0.115,
     "row_gap_m": 0.08,
     # the scan (poses.py, pan.py): first one overview, the camera at scan_across (a fraction
     # across from the left as seen from the robot) and scan_overview_down (a fraction down from the
@@ -261,8 +264,8 @@ PARAMS = {
     # approach_accel_mps2) straight from the look pose toward shelf_grab's grasp point, its
     # orientation held, to approach_start_out_m in front of the front (or approach_reach_handoff_m
     # from the arm's base axis). approach_chair off (the default): no chair motion at all, the grab
-    # straight from there, then back by the joints it went by. 2 with approach_chair, the stick's y (dead zone
-    # approach_deadzone) drives the chair forward / back (approach_base_speed_mps,
+    # straight from there, then back by the joints it went by. 2 with approach_chair, the stick's
+    # y (dead zone approach_deadzone) drives the chair forward / back (approach_base_speed_mps,
     # approach_base_accel_mps2) while the gripper holds still in the room (odometry:
     # approach_odom_topic, approach_base_frame), within the window where shelf_grab.can_reach holds,
     # at most approach_base_max_m, its footprint approach_chair_boxes_m (6 numbers per box in
@@ -331,8 +334,10 @@ PARAMS = {
     # "view": the camera stops in front of it (grab_standoff_m). grab_execute false: planned only.
     # Grab ready: the grasp point within grab_reach_min_m .. grab_reach_max_m (m, level) of the
     # arm's base, room over it to lift it. A can: the tool grab_can_depth_m (m) along the approach
-    # and grab_can_lateral_m (m) to its left of our centre; raised #142's 0.15 m or less, so it
-    # stays grab_headroom_margin_m (m) under the shelf over it, refused under grab_min_raise_m (m).
+    # and grab_can_lateral_m (m) to its left of our centre (+: past its axis); raised
+    # grab_raise_m (m, at most 0.02), refused with less room than that plus grab_headroom_margin_m
+    # (m) under the shelf over it, or a raise under grab_min_raise_m (m). The push is guarded: the
+    # tool's force over grab_palm_contact_n (N) in its last 3 cm is the palm on the can (arrived).
     # A container: the take-out's cavity grasp with the shelf as the glass: the tool
     # grab_brim_height_m (m) over the shelf (the item at most grab_brim_tol_m shorter),
     # grab_container_depth_m (m) along the line in from its face, pitched grab_container_pitch_deg
@@ -346,9 +351,11 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": -0.01,
+    "grab_can_depth_m": 0.015,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
+    "grab_raise_m": 0.015,
+    "grab_palm_contact_n": 5.0,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
@@ -369,7 +376,7 @@ PARAMS = {
     # highest that keeps J4 grab_min_elbow_deg (deg) from straight (the arm stretched)
     "grab_min_elbow_deg": 20.0,
     # a can grasped this fraction of its height above its bottom (the shelf)
-    "grab_can_height_frac": 0.7,
+    "grab_can_height_frac": 0.6,
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
@@ -429,6 +436,8 @@ def _problems(cfg) -> list[str]:
         "base_status_timeout_s",
         "base_hand_back_timeout_s",
         "item_merge_m",
+        "item_can_diameter_m",
+        "item_can_min_height_m",
         "row_gap_m",
         "view_margin_m",
         "grab_standoff_m",
@@ -678,6 +687,7 @@ class Capability(CapabilityEngine):
                     ui.notice(STOPPED_MESSAGE, title=f"{TITLE}: stopped", style="warning")
                 raise
         finally:
+            ui.quiet()  # no Stop watcher, so no panel resent, once the action is over
             hb.stop()
 
     def _fpm_run(self, ctx, ui) -> dict:

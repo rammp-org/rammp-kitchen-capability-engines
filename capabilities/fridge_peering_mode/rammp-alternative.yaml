@@ -115,6 +115,8 @@ params:
   item_min_depth_m: 0.0
   item_outside_margin_m: 0.05
   item_merge_m: 0.05
+  item_can_diameter_m: 0.066
+  item_can_min_height_m: 0.115
   row_gap_m: 0.08
   scan_mode: "lookat"
   lookat_target: "auto"
@@ -204,9 +206,11 @@ params:
   grab_mode: grasp
   grab_reach_min_m: 0.7
   grab_reach_max_m: 1.15
-  grab_can_depth_m: -0.01
+  grab_can_depth_m: 0.015
   grab_can_lateral_m: 0.0
   grab_min_raise_m: 0.01
+  grab_raise_m: 0.015
+  grab_palm_contact_n: 5.0
   grab_headroom_margin_m: 0.01
   grab_shelf_thickness_m: 0.02
   grab_curobo_shelf_clear_m: 0.02
@@ -223,7 +227,7 @@ params:
   grab_min_wrist_deg: 10.0
   grab_wrist_swing_max_deg: 30.0
   grab_min_elbow_deg: 20.0
-  grab_can_height_frac: 0.7
+  grab_can_height_frac: 0.6
   grab_refine_tol_m: 0.05
   grab_refine_debug_dir: /tmp/fpm_refine
 publishes:

@@ -532,3 +532,37 @@ def test_lookat_without_an_arm_model_plans_as_before():
     v, _, out, _ = run(arm, [(1.0, sv.EXIT)], lookat_level=True, pan_twitch=True)
     assert out["ended"] == "exit" and v._level is None and v._twitch is None
     assert any("no arm model" in m for m in v._log.lines)
+
+
+def test_the_measured_back_wall_is_used_past_2_cm_capped_at_8_cm():
+    from fridge_peering_mode.arm_views import apply_back_wall
+
+    class Log:
+        def __init__(self):
+            self.lines = []
+
+        def info(self, m):
+            self.lines.append(m)
+
+        warning = info
+
+    cfg = {"obstacle_body_depth_m": 0.3683, "obstacle_wall_m": 0.02}
+    inner = 0.3483
+    log = Log()
+    near = apply_back_wall(cfg, (inner + 0.015, 900, ""), log)
+    assert near["obstacle_body_depth_m"] == cfg["obstacle_body_depth_m"]
+    assert (
+        near["back_wall_measured_m"] == pytest.approx(inner + 0.015)
+        and "model kept" in log.lines[-1]
+    )
+    deeper = apply_back_wall(cfg, (inner + 0.05, 900, ""), log)
+    assert deeper["obstacle_body_depth_m"] == pytest.approx(0.3683 + 0.05)
+    far = apply_back_wall(cfg, (inner + 0.20, 900, ""), log)
+    assert (
+        far["obstacle_body_depth_m"] == pytest.approx(0.3683 + 0.08) and "capped" in log.lines[-1]
+    )
+    shallow = apply_back_wall(cfg, (inner - 0.04, 900, ""), log)
+    assert shallow["obstacle_body_depth_m"] == pytest.approx(0.3683 - 0.04)
+    assert apply_back_wall(cfg, (None, 3, "too few"), log) is cfg and cfg == {
+        "obstacle_body_depth_m": 0.3683, "obstacle_wall_m": 0.02,
+    }  # fmt: skip

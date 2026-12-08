@@ -314,7 +314,11 @@ def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, m
     lo, hi = (float(x) for x in w.split("J6 ")[1].split(" deg")[0].split(".."))
     assert lo < 0.0 < hi, w
     assert [label for label, c in CHECKED if c is not None] == ["push", "raise"], w
-    (cut,) = (m for m in logs if m.startswith("grab: the raise cut"))  # 14.5 cm stretches J4
+    # the raise is 1.5 cm (grab_raise_m): J4 stays bent, nothing cut
+    assert not any(m.startswith("grab: the raise cut") for m in logs), logs
+    # 60 % up with the pads 1.5 cm past the axis is 3-5 mm off the shelf at true size: 65 % or 70 %
+    assert any(m.startswith("grab: the can grasped 65% up") or m.startswith(
+        "grab: the can grasped 70% up") for m in logs), logs  # fmt: skip
 
 
 # ------------------------------------------------------------------ the twin, 12-08 (gengar)

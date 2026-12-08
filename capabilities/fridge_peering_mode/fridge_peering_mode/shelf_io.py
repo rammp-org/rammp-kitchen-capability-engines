@@ -103,6 +103,9 @@ class RosIo:
         self._buttons = deque()
         self._panel = None
         self._closed = threading.Event()
+        # no more panels: set at the hand-back (the orchestrator takes the UI back with the chair:
+        # chair 12-08, "RequestUserInput goal rejected ... ui_control was reclaimed") and at close
+        self._panels_done = threading.Event()
         sub = engine.create_action_subscription
         # best effort, as the HMI sends it (a reliable subscription would get nothing)
         sub(XYTwist, cfg["joystick_topic"], self._on_joy, qos_profile_sensor_data)
@@ -142,10 +145,12 @@ class RosIo:
             if event and event.get("type") == "button":
                 self._button(str(event.get("button_id")), "the panel")
                 if not self._closed.is_set() and self._panel is not None:
-                    self._send(*self._panel)
+                    self._send(*self._panel, again=True)
 
     def close(self) -> None:
-        """Stop reading the UI's events (before a final notice reads them itself)."""
+        """Stop reading the UI's events (before a final notice reads them itself) and sending
+        panels."""
+        self._panels_done.set()
         self._closed.set()
         self._pump.join(timeout=2.0)
 
@@ -182,8 +187,11 @@ class RosIo:
             self._panel = panel
             self._send(*panel)
 
-    def _send(self, text, buttons) -> None:
+    def _send(self, text, buttons, again=False) -> None:
         from capability_ui import STOP
+
+        if self._panels_done.is_set():
+            return
 
         self._ui.send(text, [BUTTONS[b] for b in buttons] + [STOP])
 
@@ -201,6 +209,7 @@ class RosIo:
             s = self.stick()
             return s is None or (s[0] ** 2 + s[1] ** 2) ** 0.5 <= self.centred_max
 
+        self._panels_done.set()  # the hand-back's ENABLE gives the UI back with the chair
         return self._engine.fpm_hand_back(ready, self._ctx.cancelled, self.hand_back_s)
 
 

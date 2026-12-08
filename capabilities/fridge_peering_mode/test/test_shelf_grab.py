@@ -94,17 +94,19 @@ def test_routes_by_class():
     assert sg.can_reach(item("mug"), FRONT, CFG) == (False, "no grab for a mug")
 
 
-def test_can_grasp_point_is_70pc_up_the_can_plus_the_chosen_depth_along_80_deg():
+def test_can_grasp_point_is_60pc_up_the_can_plus_the_chosen_depth_along_80_deg():
     p = sg.can_point(CAN, FRONT, CFG)
     q = to_front(FRONT, p) - to_front(FRONT, CAN.center)
     tilt = math.radians(sg.CAN_TILT_DEG)
-    up = (0.7 - 0.5) * CAN.size[2]  # the centre is half way up; Alex: 70 % up
-    d = CFG["grab_can_depth_m"]  # -0.01: the pads on the axis (twin ip1: 0.04 put the palm on it)
-    assert d == pytest.approx(-0.01)
+    up = (0.6 - 0.5) * CAN.size[2]  # the centre is half way up; Alex 12-08: 60 % up
+    # +0.015: past the axis, the push guarded (Alex 12-08: an inch deeper; the palm on the can
+    # is arrived)
+    d = CFG["grab_can_depth_m"]
+    assert d == pytest.approx(0.015)
     assert q == pytest.approx([d * math.sin(tilt), 0.0, -d * math.cos(tilt) + up])
-    # the twin's cp4 can: 12.2 cm tall on the shelf at 0.388: grasped at 0.388 + 0.0854
+    # the twin's cp4 can: 12.2 cm tall on the shelf at 0.388: grasped at 0.388 + 0.0732
     c = sg.can_centre(CAN, FRONT, CFG)
-    assert c[2] - (CAN.center[2] - CAN.size[2] / 2) == pytest.approx(0.7 * CAN.size[2])
+    assert c[2] - (CAN.center[2] - CAN.size[2] / 2) == pytest.approx(0.6 * CAN.size[2])
 
 
 def test_container_point_is_its_face_at_brim_height_over_its_shelf():
@@ -116,8 +118,8 @@ def test_from_the_scan_park_a_deep_item_is_past_the_reach_and_says_how_much_clos
     deep = item("can", depth=0.30)
     ok, why = sg.can_reach(deep, FRONT, CFG)
     d = sg.reach_distance(deep, FRONT, CFG)
-    # the face, the radius, the tool -0.01 along 80 deg (the pads on the axis)
-    assert not ok and d == pytest.approx(0.835 + 0.30 + 0.033 - 0.0098, abs=0.01)
+    # the face, the radius, the tool +0.015 along 80 deg (past the axis)
+    assert not ok and d == pytest.approx(0.835 + 0.30 + 0.033 + 0.0148, abs=0.01)
     assert f"({d - 1.15:.2f} m closer)" in why
     closer = near(d - 1.1)
     assert sg.can_reach(item("can", depth=0.30, front=closer), closer, CFG) == (True, "")
@@ -136,10 +138,9 @@ def test_a_can_under_a_low_shelf_has_no_room_to_lift():
     assert not ok and "to lift it" in why
     # 2 cm over it (chair 12-08, can_1): 1 cm, enough to slide it over the shelf's lip
     assert sg.can_reach(CAN, FRONT, CFG, above=above + 0.005)[0]
-    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.105)
-    assert sg.can_raise(CAN, FRONT, CFG) == pytest.approx(
-        sg.CAN_RAISE_MAX_M
-    )  # the ceiling far over it
+    # 1.5 cm whatever the room (Alex 12-08: a cm or so leaves the fridge)
+    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.015)
+    assert sg.can_raise(CAN, FRONT, CFG) == pytest.approx(0.015)
 
 
 def test_a_short_item_has_no_brim_to_pinch():
@@ -331,7 +332,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
     assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
-    assert consts == pytest.approx((-0.01, 0.0, min(0.15, room - 0.01), 20.0))
+    assert room > 0.025 and consts == pytest.approx((0.015, 0.0, 0.015, 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
     assert grasp.PRE_J2_MAX_DEG == -40.0
     ((label, names),) = world.pushed
@@ -756,15 +757,103 @@ def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_p
     assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame
 
 
-def test_the_back_wall_moves_behind_a_can_that_reads_into_it_up_to_8_cm():
-    """Chair 12-08: can_1 re-measured with its far side 2.5 cm past the modelled back wall's face:
-    the wall moves 1 cm behind it (the measurement beats the model); past 8 cm, refused."""
+def test_the_back_wall_moves_behind_a_can_and_the_gripper_past_it_up_to_8_cm_unless_measured():
+    """Chair 12-08: can_1 re-measured with its far side 2.5 cm past the modelled back wall's face,
+    and the gripper's spheres 11 mm into the wall moved 1 cm behind it. Not measured: the wall
+    moves behind the can's far side and the gripper's front at the push's end (the tool point
+    +1.5 cm past the axis, GRIPPER_AHEAD_M past that) with PATH_CLEAR_M; past 8 cm, refused.
+    Measured at the scan: as it is."""
     inner = CFG["obstacle_body_depth_m"] - CFG["obstacle_wall_m"]
-    clear = item("can", depth=inner - 0.066 - 0.02)  # 2 cm off the wall: as it is
+    clear = item("can", depth=inner - 0.066 - 0.06)  # 6 cm off the wall: as it is
     assert sg.back_wall_fit(clear, FRONT, CFG) == (CFG, "")
+    end = 0.033 + 0.015 * math.sin(math.radians(sg.CAN_TILT_DEG))  # the push's end past the face
+    near_wall = item("can", depth=inner - 0.066 - 0.02)
+    cfg, _ = sg.back_wall_fit(near_wall, FRONT, CFG)
+    move = (inner - 0.086 + end + sg.GRIPPER_AHEAD_M + sg.PATH_CLEAR_M) - inner
+    assert cfg["obstacle_body_depth_m"] == pytest.approx(CFG["obstacle_body_depth_m"] + move)
     deep = item("can", depth=inner - 0.066 + 0.025, iid="can_1")
     cfg, note = sg.back_wall_fit(deep, FRONT, CFG)
-    assert cfg["obstacle_body_depth_m"] == pytest.approx(CFG["obstacle_body_depth_m"] + 0.035)
-    assert "back wall moved 3.5 cm behind can_1" in note and CFG["obstacle_body_depth_m"] == 0.3683
+    assert cfg["obstacle_body_depth_m"] == pytest.approx(
+        CFG["obstacle_body_depth_m"] + move + 0.045
+    )
+    assert (
+        "back wall moved 6.0 cm back for can_1" in note and CFG["obstacle_body_depth_m"] == 0.3683
+    )
     with pytest.raises(sg.GrabRefused, match="into the back wall"):
         sg.back_wall_fit(item("can", depth=inner + 0.02), FRONT, CFG)
+    measured = {**CFG, "back_wall_measured_m": inner}
+    assert sg.back_wall_fit(deep, FRONT, measured) == (measured, "")
+
+
+class _Stream:
+    """#142's stream module as far as grab_stream uses it: stream_move reads tool_state once
+    before its loop (f0) and every tick, stops over STOP_FORCE_N (Abort)."""
+
+    STOP_FORCE_N = 12.0
+
+    class Abort(Exception):
+        pass
+
+    class FilletPath:
+        def __init__(self, p0, _r, p1):
+            self.p0, self.p1 = np.asarray(p0, float), np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    def __init__(self, forces):
+        self.forces, self.calls, self.at = forces, [], 0
+
+    def tool_state(self, arm):
+        s = min(self.at, len(self.forces) - 1)
+        return (
+            self.p0 + (self.p1 - self.p0) * s / (len(self.forces) - 1),
+            None,
+            np.array([self.forces[s], 0.0, 0.0]),
+        )
+
+    def stream_move(self, arm, path, quat, speed, label, log, *a, checked=None):
+        self.calls.append((label, path.p0.copy(), path.p1.copy(), checked))
+        self.p0, self.p1, self.at = path.p0, path.p1, 0
+        _, _, f0 = self.tool_state(arm)
+        peak = 0.0
+        for i in range(len(self.forces)):
+            self.at = i
+            _, _, f = self.tool_state(arm)
+            peak = max(peak, float(np.linalg.norm(f - f0)))
+            if peak > self.STOP_FORCE_N:
+                raise self.Abort(f"{label}: force {peak:.1f} N")
+        return {"peak_force_n": peak}
+
+
+def _push(forces, checked=None):
+    st, state, logs = _Stream(forces), {}, []
+    arm = types.SimpleNamespace(raw_joints=lambda: np.zeros(7))
+    move = sg.grab_stream(st, checked or {}, 5.0, logs.append, state)  # wraps st.stream_move
+    path = _Stream.FilletPath([0, 0, 0], None, [0.08, 0, 0])
+    return st, state, logs, move, arm, path
+
+
+def test_the_guarded_push_takes_the_palm_on_the_can_in_its_last_3cm_as_arrived():
+    """Alex 12-08: the pads 2.5 cm deeper, the palm may meet the can: over grab_palm_contact_n
+    in the push's last 3 cm is arrived (the stream stops, the grab closes), and the raise
+    starts where the push stopped."""
+    # 9 ticks over 8 cm: 1 cm each; 6 N at 6 cm (2 cm to go)
+    st, state, logs, move, arm, path = _push([0, 0, 0, 0, 0, 0, 6, 6, 6])
+    got = move(arm, path, None, 0.03, "push", print)
+    assert got["arrived_early"] and state["arrived_early"]
+    assert state["left_m"] == pytest.approx(0.02) and state["force_n"] == pytest.approx(6.0)
+    assert any("palm on the can" in m for m in logs)
+    move(arm, _Stream.FilletPath([0.08, 0, 0], None, [0.08, 0, 0.015]), None, 0.02, "raise", print)
+    label, p0, p1, _ = st.calls[-1]
+    assert label == "raise" and p0 == pytest.approx([0.06, 0, 0])
+    assert p1 == pytest.approx([0.06, 0, 0.015])
+
+
+def test_the_guarded_push_fails_on_12N_before_its_last_3cm_and_runs_through_without_contact():
+    st, state, logs, move, arm, path = _push([0, 0, 13, 13, 13, 13, 13, 13, 13])
+    with pytest.raises(_Stream.Abort):
+        move(arm, path, None, 0.03, "push", print)
+    # 6 N at 3 cm in (5 to go): not arrived, the push goes on to its end
+    st, state, logs, move, arm, path = _push([0, 0, 0, 6, 0, 0, 0, 0, 0])
+    got = move(arm, path, None, 0.03, "push", print)
+    assert "arrived_early" not in got and state["arrived_early"] is False
+    assert any("reached its end" in m for m in logs)

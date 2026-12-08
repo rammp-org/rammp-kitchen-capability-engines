@@ -167,8 +167,11 @@ def resample_mask(mask: np.ndarray, shape) -> np.ndarray:
 # ------------------------------------------------------------------ points -> item
 
 
-def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
-    """(Item, '') from its points in S, or (None, why)."""
+def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id="", nominal=None):
+    """(Item, '') from its points in S, or (None, why). `nominal` {cls: (diameter, min height)}
+    (m): a round item of that class is that wide and deep (its axis half the diameter behind its
+    face) and at least that tall above its measured bottom: the mask's erosion and the grazing
+    edges read a 66 mm can 4.8 cm wide and 9.5 cm tall (chair 12-08)."""
     pts_S = np.asarray(pts_S, dtype=float).reshape(-1, 3)
     if len(pts_S) < MIN_POINTS:
         return None, f"only {len(pts_S)} depth points on the {cls}"
@@ -187,7 +190,11 @@ def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
     # points can't span more along n than its radius, so more is what lies behind it within the
     # outlier cut (the back wall a can stands against: chair 12-08, can_1 2.5 cm "into" it)
     deep = width if str(cls) in ROUND else max(float(hi[0] - face), width)
-    c = np.array([face + deep / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0])
+    size = (nominal or {}).get(str(cls))
+    if size is not None and str(cls) in ROUND:
+        deep = width = float(size[0])
+        tall = max(tall, float(size[1]))
+    c = np.array([face + deep / 2.0, (lo[1] + hi[1]) / 2.0, float(lo[2]) + tall / 2.0])
     return Item(
         item_id=item_id,
         cls=str(cls),
@@ -201,6 +208,51 @@ def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
         box=tuple(float(v) for v in box),
         stamp_ns=int(stamp_ns),
     ), ""
+
+
+# the back wall from the look-at's wrist depth (back_wall_depth)
+WALL_RANGE_M = (0.1, 2.0)  # camera depth range for the wall's points
+WALL_INSET_M = 0.05  # points this far inside the opening's sides, top and bottom (no side walls)
+WALL_MIN_DEPTH_M = 0.10  # and this far in from the front
+WALL_BIN_M = 0.01
+WALL_MIN_POINTS = 200
+WALL_PCT = 20.0  # the wall's face: this percentile of the deepest dense cluster (the nearer side)
+
+
+def back_wall_depth(depth_m, labels, K, T_S_cam, front, stride: int = 3):
+    """(the back wall's inner face along n from the front (m) or None, points used, why None) from
+    a wrist depth image: the pixels in no item's mask (`labels` 0; None: all) inside the opening
+    (WALL_INSET_M in from its sides, top and bottom, WALL_MIN_DEPTH_M behind its plane). The wall
+    is the deepest WALL_BIN_M bin holding at least max(30, 2 %) of them (sparse points past it,
+    seen through a gap, are not the wall); its face the WALL_PCT percentile of the points from 2
+    cm before that bin to 1 cm after it: the nearer side, no space invented."""
+    depth_m = np.asarray(depth_m, dtype=float)
+    free = np.ones(depth_m.shape, dtype=bool)
+    if labels is not None:
+        free = resample_mask(np.asarray(labels), depth_m.shape) == 0
+    mask = np.zeros_like(free)
+    mask[::stride, ::stride] = free[::stride, ::stride]
+    T = np.asarray(T_S_cam, dtype=float)
+    pts = mask_points(depth_m, mask, K, WALL_RANGE_M, max_points=40000)
+    if not len(pts):
+        return None, 0, "no depth inside the fridge"
+    q = to_front(front, pts @ T[:3, :3].T + T[:3, 3])
+    hw = float(front["width"]) / 2.0 - WALL_INSET_M
+    hh = float(front["height"]) / 2.0 - WALL_INSET_M
+    q = q[(q[:, 0] >= WALL_MIN_DEPTH_M) & (np.abs(q[:, 1]) <= hw) & (np.abs(q[:, 2]) <= hh)]
+    if len(q) < WALL_MIN_POINTS:
+        return None, len(q), f"only {len(q)} depth points inside the fridge"
+    d = q[:, 0]
+    edges = np.arange(d.min(), d.max() + WALL_BIN_M, WALL_BIN_M)
+    if len(edges) < 2:
+        edges = np.array([d.min(), d.min() + WALL_BIN_M])
+    counts, edges = np.histogram(d, bins=edges)
+    dense = np.nonzero(counts >= max(30, 0.02 * len(d)))[0]
+    if not len(dense):
+        return None, len(d), "no dense surface inside the fridge"
+    lo = edges[dense[-1]]
+    near = d[(d >= lo - 0.02) & (d <= lo + WALL_BIN_M + 0.01)]
+    return float(np.percentile(near, WALL_PCT)), int(len(near)), ""
 
 
 COVER_IOU = 0.7  # a detection's box this much on a higher-scored one's is that object again
@@ -228,11 +280,13 @@ def drop_covered(objects, labels, iou: float = COVER_IOU):
     return kept, covered
 
 
-def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z_range, stamp_ns):
+def items_from_masks(
+    labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z_range, stamp_ns, nominal=None
+):
     """(items, notes) from one detection: `labels` the mask image (mask ids, any size: resampled
     onto the depth's), `objects` [(mask_id, cls, score, box)], `depth_m` aligned to colour (m),
     `K` the depth image's intrinsics, `T_S_cam` the camera's pose in S. Items have no ids yet
-    (assign_ids). notes: why each object gave no item."""
+    (assign_ids). notes: why each object gave no item. `nominal`: item_from_points'."""
     items, notes = [], []
     labels = resample_mask(np.asarray(labels), depth_m.shape)
     R, t = np.asarray(T_S_cam, dtype=float)[:3, :3], np.asarray(T_S_cam, dtype=float)[:3, 3]
@@ -246,7 +300,7 @@ def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z
         mask = erode(raw, erode_px)
         pts = mask_points(depth_m, mask, K, z_range)
         item, why = item_from_points(
-            pts @ R.T + t, front, cls=cls, score=score, box=box, stamp_ns=stamp_ns
+            pts @ R.T + t, front, cls=cls, score=score, box=box, stamp_ns=stamp_ns, nominal=nominal
         )
         if item is None:
             notes.append(why)

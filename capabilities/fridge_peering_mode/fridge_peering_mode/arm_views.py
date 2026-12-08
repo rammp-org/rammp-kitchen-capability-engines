@@ -188,9 +188,11 @@ def save_refine(dirpath, item, found, got, why, still, expected, log) -> None:
         if still is not None:
             img, bgr = image_array(still.image)
             if img is not None:
-                img = np.ascontiguousarray(img if img.ndim == 3 else np.dstack([img] * 3))
+                # a writable copy: image_array's is a read-only view of the message (twin 12-08:
+                # OpenCV refused to draw on it)
+                img = np.array(img if img.ndim == 3 else np.dstack([img] * 3), copy=True)
                 if not bgr:
-                    img = img[:, :, ::-1].copy()
+                    img = np.ascontiguousarray(img[:, :, ::-1])
 
                 def rect(b, colour, t=2):
                     p0 = (int(round(b[0])), int(round(b[1])))
@@ -201,8 +203,13 @@ def save_refine(dirpath, item, found, got, why, still, expected, log) -> None:
                     taken = got is not None and np.allclose(f.center, got.center)
                     rect(f.box, (0, 200, 0) if taken else (255, 255, 255), 3 if taken else 1)
                     cv2.putText(
-                        img, f"{f.cls} {f.score:.2f}", (int(f.box[0]), int(f.box[1]) - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+                        img,
+                        f"{f.cls} {f.score:.2f}",
+                        (int(f.box[0]), int(f.box[1]) - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (255, 255, 255),
+                        1,
                     )
                 if expected is not None:
                     rect(expected, (0, 220, 255), 2)
@@ -210,6 +217,42 @@ def save_refine(dirpath, item, found, got, why, still, expected, log) -> None:
         log.info(f"grab: the last look saved to {stem}.json / .png")
     except Exception as exc:  # noqa: BLE001 -- debugging aid only
         log.warning(f"grab: the last look not saved ({exc!r})")
+
+
+BACK_WALL_TRUST_M = 0.02  # the measured back wall further than this from the model's: used
+BACK_WALL_CAP_M = 0.08  # at most this far from the model's
+
+
+def apply_back_wall(cfg, measured, log) -> dict:
+    """cfg with the back wall the look-at measured (items.back_wall_depth's (wall, points, why)):
+    logged beside the model's; further than BACK_WALL_TRUST_M from it, obstacle_body_depth_m moved
+    to it (at most BACK_WALL_CAP_M) for every box from now on (the aim, the line, the grab, the
+    way back). Measured, it is marked (back_wall_measured_m): shelf_grab.back_wall_fit then moves
+    nothing. A new dict: the node's cfg is not touched."""
+    if "obstacle_body_depth_m" not in cfg:  # no fridge model to correct
+        return cfg
+    depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
+    inner = depth - wall
+    face, points, why = measured if measured is not None else (None, 0, "no detect with depth")
+    if face is None:
+        log.warning(f"back wall: not measured ({why}): the model's face {inner:.3f} m in")
+        return cfg
+    diff = face - inner
+    use = (
+        inner
+        if abs(diff) <= BACK_WALL_TRUST_M
+        else inner + max(-BACK_WALL_CAP_M, min(BACK_WALL_CAP_M, diff))
+    )
+    log.info(
+        f"back wall: measured face {face:.3f} m in ({points} points), the model's {inner:.3f} "
+        f"({diff * 100:+.1f} cm): "
+        + (
+            "the model kept (within 2 cm)"
+            if use == inner
+            else f"using {use:.3f}" + (" (capped at 8 cm)" if abs(diff) > BACK_WALL_CAP_M else "")
+        )
+    )
+    return {**cfg, "obstacle_body_depth_m": use + wall, "back_wall_measured_m": face}
 
 
 class Scanner:
@@ -233,6 +276,10 @@ class Scanner:
         self.min_depth = float(cfg["item_min_depth_m"])
         self.margin = float(cfg["item_outside_margin_m"])
         self.merge_m = float(cfg["item_merge_m"])
+        # a can's true size (items.item_from_points): its axis half that behind its face
+        self.nominal = {
+            "can": (float(cfg["item_can_diameter_m"]), float(cfg["item_can_min_height_m"]))
+        }
         self.topics = (cfg["wrist_depth_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
         self._depths = deque(maxlen=45)  # ~1.5 s at 30 Hz
@@ -243,6 +290,7 @@ class Scanner:
         self._cancelled = cancelled
         self._info = None
         self.times = {}  # the last detect's phases (s): sam3_wait, capture, depth, items
+        self.back_wall = None  # the last detect's items.back_wall_depth (wall, points, why)
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
         sub(Image, self.topics[0], self._on_depth, qos)
         sub(CameraInfo, self.topics[1], self._on_info, qos)
@@ -371,6 +419,12 @@ class Scanner:
         K[0, :] *= depth.shape[1] / float(info.width)
         K[1, :] *= depth.shape[0] / float(info.height)
         labels = itm.image_array(li)
+        try:
+            self.back_wall = itm.back_wall_depth(depth, labels, K, T_S_cam, self._front)
+        except Exception as exc:  # noqa: BLE001 -- the model's wall stands
+            self.back_wall = (None, 0, f"failed: {exc!r}")
+        self.times["wall"] = time.monotonic() - t0
+        t0 = time.monotonic()
         dets_all = [
             (
                 o.mask_id,
@@ -404,6 +458,7 @@ class Scanner:
                 erode_px=self.erode,
                 z_range=self.z_range,
                 stamp_ns=t,
+                nominal=self.nominal,
             )
             for note in notes:
                 self._log.info(f"scan: {note}")
@@ -744,8 +799,10 @@ class _ArmMoves:
         time.sleep(self.settle_s)
         lap("settle")
         self._ctx.progress("scanning", 30.0, "detecting in the look at the fridge")
+        self._scanner.back_wall = None
         got, parts, why, still = self._scanner.detect_parts()
         lap("detect")
+        self._cfg = apply_back_wall(self._cfg, getattr(self._scanner, "back_wall", None), self._log)
         times.update(getattr(self._scanner, "times", {}) or {})
         total = sum(v for k, v in times.items() if k in LAPS)
         self._log.info(
@@ -924,7 +981,13 @@ class _ArmMoves:
         if still is not None:
             expected = itm.project_box(item, self._front, still.T_cam_S, still.K)
         save_refine(
-            self._cfg.get("grab_refine_debug_dir", ""), item, found, got, why, still, expected,
+            self._cfg.get("grab_refine_debug_dir", ""),
+            item,
+            found,
+            got,
+            why,
+            still,
+            expected,
             self._log,
         )
         if got is None:
@@ -936,8 +999,7 @@ class _ArmMoves:
                     if expected is None
                     else f"expected at px ({expected[0]:.0f}, {expected[1]:.0f})-"
                     f"({expected[2]:.0f}, {expected[3]:.0f}) on the {still.width}x{still.height} "
-                    f"image"
-                    + ("" if _on_image(expected, still) else ": OUT OF THE FRAME")
+                    f"image" + ("" if _on_image(expected, still) else ": OUT OF THE FRAME")
                 )
             )
             self.grab_why = f"the last look: {why}"
