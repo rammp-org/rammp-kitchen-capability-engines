@@ -2,6 +2,7 @@
 fitted outer edge lands on the true one, and the checks reject a wrong-sized ring, a ring cut off by
 the image's edge, too few frames and frames that disagree. grasp.grab hands `motion` to every move."""
 
+import time
 import types
 
 import numpy as np
@@ -72,6 +73,7 @@ class FakeCamera:
 
     def frame(self, timeout, after=None):
         if self.i >= len(self.frames):
+            time.sleep(timeout)  # as Camera.frame: no new frame within the timeout
             return None
         self.R, self.t, m, dm = self.frames[self.i]
         self.i += 1
@@ -129,10 +131,32 @@ def test_approach_yaw_is_round_the_brim_from_the_base(monkeypatch):
     assert np.degrees(np.arctan2(u[0] * v[1] - u[1] * v[0], u @ v)) == pytest.approx(30.0)
 
 
-def test_detect_ring_refuses_too_few_frames():
+def test_detect_ring_refuses_too_few_frames(monkeypatch):
+    monkeypatch.setattr(grasp, "DETECT_TIMEOUT_S", 0.6)
     cam = FakeCamera(frames([CENTRE] * (grasp.N_FRAMES - 1)))
     with pytest.raises(grasp.Abort, match="not seen stably"):
         grasp.detect_ring(cam, FakeModel(cam), 0.0)
+
+
+def test_a_stop_while_waiting_for_frames_is_honoured_within_a_slice():
+    """A stalled camera (no new frames): the checkpoint runs every FRAME_WAIT_S, so a cancel ends the wait then,
+    not at DETECT_TIMEOUT_S."""
+
+    class Cancelled(Exception):
+        pass
+
+    cam = FakeCamera([])
+    calls = []
+
+    def checkpoint():
+        calls.append(time.monotonic())
+        if len(calls) == 2:
+            raise Cancelled()
+
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        grasp.detect_ring(cam, FakeModel(cam), 0.0, checkpoint)
+    assert time.monotonic() - t0 < grasp.FRAME_WAIT_S + 0.3
 
 
 def test_detect_ring_refuses_frames_that_disagree():

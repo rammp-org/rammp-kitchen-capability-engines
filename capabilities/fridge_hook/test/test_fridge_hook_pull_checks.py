@@ -54,6 +54,9 @@ def test_dropouts_to_zero_neither_lose_the_grip_nor_spoil_the_reference():
     assert w.closure == 0.72 and w.held and not any(stops)
     w, stops = watch([0.72, 0.72, 0.0, 0.95, 0.95, 0.95], 0.72, stop=True)
     assert stops[-1]
+    # 12-08 firm pull: one dropout seen by the first two polls (the driver's 20 Hz reading, polled at 50 Hz)
+    w, stops = watch([0.0, 0.0, 0.694, 0.694, 0.694, 0.694], 0.694, stop=True)
+    assert w.closure == 0.694 and w.held and not any(stops)
 
 
 def test_hand_force_is_reported_with_its_rest_value():

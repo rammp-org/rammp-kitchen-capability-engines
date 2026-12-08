@@ -28,4 +28,4 @@ subscribes:
   - /wrist_camera/infra1/camera_info
   - /wrist_camera/infra2/image_rect_raw
   - /wrist_camera/infra2/camera_info
-  - /perception/object_detections_3d
+  - /perception/object_detections

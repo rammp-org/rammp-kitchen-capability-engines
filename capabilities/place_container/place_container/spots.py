@@ -22,6 +22,9 @@ From one scene-camera frame (depth aligned to colour, its K, arm_mount <- camera
 import numpy as np
 
 TABLE_CLASS = "table"  # the scene segmenter's class (rammp-perception docs/interface.md)
+# a Scene's class for the part of the table's top where the container cannot go (odom3d's table_clear, scene.py):
+# table, with something on it or next to it
+TAKEN_CLASS = "table taken"
 
 DEFAULTS = {
     "step": 0.09,  # m between spots

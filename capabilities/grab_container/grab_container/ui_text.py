@@ -31,6 +31,7 @@ DONE_NOT_RETURNED = (
 PHASES = {
     "home": ("Moving to the start position. The arm is moving.", 0.0),
     "locate": ("Finding the tupperware with the scene camera.", 2.0),
+    "route": ("Checking a safe way for the arm to reach the tupperware.", 3.0),
     "view": ("Moving the wrist camera above the tupperware. The arm is moving.", 5.0),
     "detect": ("Finding the tupperware's brim with the wrist camera.", 8.0),
     "open": ("Opening the gripper.", 10.0),
@@ -112,6 +113,48 @@ def reason(raw):
             lambda m: (
                 "The scene camera can't measure how far away the tupperware is.",
                 "Make sure the tupperware is in the scene camera's view, nothing in front of it.",
+            ),
+        ),
+        (
+            r"^No clear grab route at ([\d.]+) m from the arm mount",
+            lambda m: (
+                f"The arm stayed at home because it found no safe way to reach the tupperware {m[1]} m away.",
+                "Move the wheelchair or the tupperware so it sits comfortably in front of the arm, then try again.",
+            ),
+        ),
+        (
+            r"no /perception/table_clear",
+            lambda m: (
+                "The map of what's free on the table isn't coming, so the arm can't choose a way in.",
+                "Check that the object tracker is running, or ask for help.",
+            ),
+        ),
+        (
+            r"shows no clear table round the container",
+            lambda m: (
+                "The camera can't see clear table around the tupperware.",
+                "Make sure the tupperware stands on the table, in the scene camera's view.",
+            ),
+        ),
+        (
+            r"no clear approach on the table",
+            lambda m: (
+                "Things on the table, or its edge, block every way for the hand to reach the tupperware's brim.",
+                "Move what is next to the tupperware, or move it toward the middle of the table.",
+            ),
+        ),
+        (
+            r"route check: driver tool pose disagrees",
+            lambda m: (
+                "The arm's position doesn't match its model, so the way in can't be checked.",
+                "Ask for help: the arm driver may need a restart.",
+            ),
+        ),
+        (
+            r"detected brim route refused at the view",
+            lambda m: (
+                "From above the tupperware, the arm found no safe way in to the brim it saw.",
+                "Move the tupperware a little toward the middle of the table, then try again.",
             ),
         ),
         (

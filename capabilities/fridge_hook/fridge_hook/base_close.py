@@ -85,7 +85,9 @@ SETTINGS = {
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
     "arm_speed": 0.7,  # speed_scale of the reach-round, the back-off and home
-    "push_z_m": 0.45,  # arm_mount height of the push on the door (12-03: 0.62 closed it; the plan reaches down to 0.30)
+    # arm_mount height of the push on the door: above the handle bar, which was extended (12-06: at 0.45 the hand was
+    # at the bar's height and the arm stopped on contact going home; 0.60 is the tool height the user set on the arm)
+    "push_z_m": 0.60,
     "home": True,
     "look_back_max_m": 0.30,  # back up at most this far to see the whole door
 }
@@ -653,6 +655,7 @@ def run(
                 return
 
     def move_chair(distance):
+        node._drove = True  # the UI's Stopped and failure notices then say the wheelchair moved, and never retry
         return base_drive.move_chair(base, arm, ctx, distance, speed=base_speed, cfg=base_cfg, execute=execute)
 
     bag = motion._start_bag(run_dir)
@@ -720,49 +723,52 @@ def run(
             return report
 
         ctx.progress("close_base", 50.0, summary)
-        with node._contact_expected(execute):
-            ctx.checkpoint()
-            if not arm.go_to_ee_poses(
-                [
-                    PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
-                    PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
-                ]
-            ):
-                raise dc.Refused("the arm stopped during the reach around the door")
-            ctx.checkpoint()
-            actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
-            offset = np.linalg.norm(actual - pre["pre"][:3, 3])
-            if offset > 0.02:
-                raise dc.Refused(f"the tool is {100 * offset:.1f} cm from the planned pre-push pose")
-            if not chair_clear(door, actual, goal, distance, base_speed):
-                raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
-            base.request_mode("autonomous", profile=node.cfg["base_profile"])
-            close = Close(
-                fk,
-                actual,
-                goal,
-                quat,
-                odom_pose(base.odometry()),
-                distance,
-                base_speed,
-                force_stop_n,
-                hold_force_n,
-                base_cap=base_max_m,
-            )
+        ctx.checkpoint()
+        if not arm.go_to_ee_poses(
+            [
+                PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
+                PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
+            ]
+        ):
+            raise dc.Refused("the arm stopped during the reach around the door")
+        ctx.checkpoint()
+        actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+        offset = np.linalg.norm(actual - pre["pre"][:3, 3])
+        if offset > 0.02:
+            raise dc.Refused(f"the tool is {100 * offset:.1f} cm from the planned pre-push pose")
+        if not chair_clear(door, actual, goal, distance, base_speed):
+            raise dc.Refused("the actual pre-push pose does not give the planned chair clearance")
+        base.request_mode("autonomous", profile=node.cfg["base_profile"])
+        close = Close(
+            fk,
+            actual,
+            goal,
+            quat,
+            odom_pose(base.odometry()),
+            distance,
+            base_speed,
+            force_stop_n,
+            hold_force_n,
+            base_cap=base_max_m,
+        )
+        node._drove = True
+        with node._contact_expected(execute, "close_base"):  # the push, and the back-off off the door it pressed on
             why = stream_close(arm, base, close, paused=ctx.paused)
             threading.Thread(target=keep_still, daemon=True).start()
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
-            if home and why.startswith(("contact", "force", "line end", "no progress")):
+            go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
+            if go_home:
                 ctx.checkpoint()
                 pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
                 mount_rot, _ = close.mount_pose()
                 back = pos - BACK_OFF_M * (mount_rot.T @ close.u_o)
                 if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed):
                     raise dc.Refused("the arm stopped during the back-off")
-                ctx.checkpoint()
-                if not arm.go_to_preset("home", speed_scale=arm_speed):
-                    raise dc.Refused("the arm stopped on the way home")
+        if go_home:
+            ctx.checkpoint()
+            if not arm.go_to_preset("home", speed_scale=arm_speed):
+                raise dc.Refused("the arm stopped on the way home")
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:

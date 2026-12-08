@@ -66,3 +66,27 @@ def test_no_table_mask_or_no_matching_depth_frame_is_no_pair():
     unmasked = detections(10.0, "table")
     unmasked.objects[0].mask_id = 0
     assert scene.paired(depths, unmasked) is None
+
+
+def table_clear(t, taken=True, clear=True):
+    """odom3d's /perception/table_clear for one table: `table` (the part of its top that is taken) and `table clear`;
+    a part with no pixels is occluded, without a mask."""
+    objs = [
+        NS(perception_class=c, mask_id=m if seen else 0, state=0 if seen else 1, STATE_VISIBLE=0)
+        for c, seen, m in (("table", taken, 1), ("table clear", clear, 2))
+    ]
+    return NS(header=header(t), objects=objs)
+
+
+def test_table_clear_gives_the_clear_part_as_the_table_and_the_rest_as_taken():
+    depths = [NS(header=header(10.0 + k / 15)) for k in range(6)]
+    both = table_clear(10.0)
+    assert scene.paired(depths, both, scene.CLEAR_CLASSES) is depths[0]
+    assert scene.masks(both, scene.CLEAR_CLASSES) == [(scene.spots.TAKEN_CLASS, 1), (scene.spots.TABLE_CLASS, 2)]
+    bare = table_clear(10.0, taken=False)  # nothing on it: only the clear part has a mask
+    assert scene.paired(depths, bare, scene.CLEAR_CLASSES) is depths[0]
+    assert scene.masks(bare, scene.CLEAR_CLASSES) == [(scene.spots.TABLE_CLASS, 2)]
+    assert scene.paired(depths, table_clear(10.0, taken=False, clear=False), scene.CLEAR_CLASSES) is None
+    # the segmenter's own detections: its table is the table, the other classes as they are
+    raw = detections(10.0, "microwave", "table")
+    assert scene.masks(raw, scene.SEGMENTER_CLASSES) == [("microwave", 1), (scene.spots.TABLE_CLASS, 2)]
