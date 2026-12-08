@@ -30,6 +30,21 @@ NS_STEP_RAD = np.radians(3.0)  # at most this much null-space turn per solve: th
 IK_BATCH_TOL_RAD = np.radians(2.0)  # ik_batch's default orientation tolerance
 
 
+_I3 = np.eye(3)
+
+
+def _cross_rows(a, b):
+    """Row-wise cross products of (N, 3) arrays (np.cross's result, without its per-call overhead)."""
+    return np.stack(
+        (
+            a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1],
+            a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+            a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0],
+        ),
+        axis=1,
+    )
+
+
 def _floats(el, attr, default):
     return np.array([float(v) for v in (default if el is None else el.get(attr, default)).split()])
 
@@ -71,6 +86,54 @@ class Chain:
                 self.lower[k], self.upper[k] = float(lim.get("lower")), float(lim.get("upper"))
                 self.limited[k] = True
 
+        # the same chain as rotation matrices and offsets, each joint's turn by Rodrigues' formula from its axis's
+        # cross-product matrix: what poses / jacobian / ik use (scipy's Rotation per joint per call cost ~5x as much)
+        self._fast = []
+        for T, axis, k in self.steps:
+            if axis is None:
+                self._fast.append((T[:3, :3].copy(), T[:3, 3].copy(), None, None, None, None))
+            else:
+                K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+                self._fast.append((T[:3, :3].copy(), T[:3, 3].copy(), axis, k, K, K @ K))
+
+    def _fk_jac(self, q):
+        """One forward pass at joints `q` (7,): the tool's position (3,), rotation matrix (3, 3) and the 6x7 Jacobian
+        jacobian() documents."""
+        Rw, pw = _I3, np.zeros(3)
+        axes, points, cols = [], [], []
+        for Ro, po, axis, k, K, K2 in self._fast:
+            pw = pw + Rw @ po
+            Rw = Rw @ Ro
+            if axis is not None:
+                axes.append(Rw @ axis)
+                points.append(pw)
+                cols.append(k)
+                s, c = np.sin(q[k]), np.cos(q[k])
+                Rw = Rw @ (_I3 + s * K + (1.0 - c) * K2)
+        z, d = np.array(axes), pw - np.array(points)
+        J = np.zeros((6, len(q)))
+        J[:3, cols] = _cross_rows(z, d).T
+        J[3:, cols] = z.T
+        return pw, Rw, J
+
+    def _fk_batch(self, qs):
+        """Forward passes for `qs` (N, 7): tool positions (N, 3), rotation matrices (N, 3, 3), and per joint (in chain
+        order) its world axis (N, 3), origin (N, 3) and index."""
+        n = len(qs)
+        Rw = np.broadcast_to(np.eye(3), (n, 3, 3)).copy()
+        pw = np.zeros((n, 3))
+        axes, points, cols = [], [], []
+        for Ro, po, axis, k, K, K2 in self._fast:
+            pw = pw + Rw @ po
+            Rw = Rw @ Ro
+            if axis is not None:
+                axes.append(Rw @ axis)
+                points.append(pw)
+                cols.append(k)
+                s, c = np.sin(qs[:, k])[:, None, None], np.cos(qs[:, k])[:, None, None]
+                Rw = Rw @ (np.eye(3) + s * K + (1.0 - c) * K2)
+        return pw, Rw, axes, points, cols
+
     def wrist_equivalents(self, joints):
         """Equivalent J5/J7 representations allowed by the planner's joint guard."""
         options = [np.array(joints, dtype=float)]
@@ -88,14 +151,8 @@ class Chain:
     def poses(self, qs):
         """Tool poses for joint configurations `qs` ((N, 7) or (7,)): (positions (N, 3), quaternions xyzw (N, 4))."""
         qs = np.atleast_2d(np.asarray(qs, float))
-        T = np.broadcast_to(np.eye(4), (len(qs), 4, 4)).copy()
-        for origin, axis, k in self.steps:
-            T = T @ origin
-            if axis is not None:
-                rot = np.broadcast_to(np.eye(4), (len(qs), 4, 4)).copy()
-                rot[:, :3, :3] = R.from_rotvec(axis[None, :] * qs[:, k : k + 1]).as_matrix()
-                T = T @ rot
-        return T[:, :3, 3], R.from_matrix(T[:, :3, :3]).as_quat()
+        pos, rot, *_ = self._fk_batch(qs)
+        return pos, R.from_matrix(rot).as_quat()
 
     def joint_points(self, q):
         """Positions (arm_mount) of each joint's origin along the chain, then the tool's, at joints `q`: the arm as a
@@ -121,46 +178,18 @@ class Chain:
         """6x7 Jacobian of the tool at joints `q` (rows: linear velocity, then angular velocity in the root frame,
         the rotation-vector rate the IK's error uses), exact from one forward pass: a revolute joint with world
         axis z through point p moves the tool at z x (tip - p) and turns it at z."""
-        q = np.asarray(q, float)
-        T = np.eye(4)
-        axes, points, cols = [], [], []
-        for origin, axis, k in self.steps:
-            T = T @ origin
-            if axis is not None:
-                axes.append(T[:3, :3] @ axis)
-                points.append(T[:3, 3].copy())
-                cols.append(k)
-                rot = np.eye(4)
-                rot[:3, :3] = R.from_rotvec(axis * q[k]).as_matrix()
-                T = T @ rot
-        J = np.zeros((6, len(q)))
-        for z, p, k in zip(axes, points, cols, strict=True):
-            J[:3, k] += np.cross(z, T[:3, 3] - p)
-            J[3:, k] += z
-        return J
+        return self._fk_jac(np.asarray(q, float))[2]
 
     def fk_jac_batch(self, qs):
         """For joint configurations `qs` (N, 7): tool positions (N, 3), rotation matrices (N, 3, 3) and Jacobians
         (N, 6, 7) as jacobian(), all at once."""
         qs = np.atleast_2d(np.asarray(qs, float))
-        n = len(qs)
-        T = np.broadcast_to(np.eye(4), (n, 4, 4)).copy()
-        axes, points, cols = [], [], []
-        for origin, axis, k in self.steps:
-            T = T @ origin
-            if axis is not None:
-                axes.append(T[:, :3, :3] @ axis)
-                points.append(T[:, :3, 3].copy())
-                cols.append(k)
-                rot = np.broadcast_to(np.eye(4), (n, 4, 4)).copy()
-                rot[:, :3, :3] = R.from_rotvec(axis[None, :] * qs[:, k : k + 1]).as_matrix()
-                T = T @ rot
-        tip = T[:, :3, 3]
-        J = np.zeros((n, 6, qs.shape[1]))
+        tip, rot, axes, points, cols = self._fk_batch(qs)
+        J = np.zeros((len(qs), 6, qs.shape[1]))
         for z, p, k in zip(axes, points, cols, strict=True):
-            J[:, :3, k] += np.cross(z, tip - p)
+            J[:, :3, k] += _cross_rows(z, tip - p)
             J[:, 3:, k] += z
-        return tip, T[:, :3, :3], J
+        return tip, rot, J
 
     def ik_batch(self, pos, quat, q_seed, iters=30, tol_m=0.003, tol_rad=IK_BATCH_TOL_RAD):
         """ik() for many targets at once: tool positions `pos` (N, 3), quaternions `quat` (N, 4), seeds `q_seed`
@@ -209,9 +238,10 @@ class Chain:
             m = float(np.max(np.abs(ns)))
             if m > 1e-12:
                 q = q + ns * min(1.0, NS_STEP_RAD / m)
+        pos = np.asarray(pos, float)
         for it in range(iters + 1):  # the last pass only checks the last step's result
-            p, qt = self.pose(q)
-            e = np.r_[np.asarray(pos, float) - p, (target * R.from_quat(qt).inv()).as_rotvec()]
+            p, rot, J = self._fk_jac(q)
+            e = np.r_[pos - p, (target * R.from_matrix(rot).inv()).as_rotvec()]
             if np.linalg.norm(e[:3]) < tol_m and np.linalg.norm(e[3:]) < tol_rad:
                 break
             if it == iters:
@@ -220,7 +250,6 @@ class Chain:
                     f"local IK did not converge ({np.linalg.norm(e[:3]) * 1000:.1f} mm, "
                     f"{np.degrees(np.linalg.norm(e[3:])):.1f} deg off)",
                 )
-            J = self.jacobian(q)
             Jp = J.T @ np.linalg.inv(J @ J.T + IK_DAMP**2 * np.eye(6))
             q = q + np.clip(Jp @ e, -IK_MAX_STEP_RAD, IK_MAX_STEP_RAD)
         near = (q < self.lower + LIMIT_MARGIN_RAD) | (q > self.upper - LIMIT_MARGIN_RAD)

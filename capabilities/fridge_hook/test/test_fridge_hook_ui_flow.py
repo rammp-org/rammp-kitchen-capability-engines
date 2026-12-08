@@ -472,6 +472,7 @@ class DriveFlow(Flow):
         )
         node._go_to_start = lambda ctx, execute, speed, note, step: OK
         node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
+        node._door_checks = lambda: None
         node._contact_expected = lambda execute, action_id: contextlib.nullcontext()
         node._contact = Mock()  # the driver's contact thresholds: test_fridge_hook_contact_thresholds.py
         node._open_contact = lambda on: None

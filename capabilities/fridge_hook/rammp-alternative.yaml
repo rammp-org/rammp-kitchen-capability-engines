@@ -66,11 +66,16 @@ params:
   # NOT CLEARED FOR USE ON THE ARM: measured in simulation only, and a driver halt during the hold can
   # command joints cached at the end of the pull while the bar is gripped. Keep false.
   open_hook_hold_before_release: false
-  # Planning speed (all off: as before). open_swing_checks stretch: the swing's per-pose door checks
-  # that share one door world go to cuRobo as the legs of one request (pose: a request each).
+  # Planning speed. open_swing_checks local: the swing's per-pose door checks are made in the node with
+  # the planner's own spheres, padding and collision test (door_checks), not as ~40-60 cuRobo requests
+  # (pose: a request each; stretch: the ones sharing a door world as one request). Offline, on 198 handle
+  # placements, it planned the same open as pose at all but one (a cuRobo approach that varies run to
+  # run), and agreed with cuRobo on 3200 boundary probes. open_hook_library: the plan library
+  # (plan_library) that orders the lags and seeds the approach; "packaged", a path, or "" for none.
   # open_fresh_start_frame true: the run's start frame is the first one captured after the goal, not
   # the camera's last frame of the action before (a 2 s wait for its pose once it is over 10 s old).
-  open_swing_checks: pose
+  open_swing_checks: local
+  open_hook_library: packaged
   open_fresh_start_frame: false
   open_pull_kq: [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
   open_pull_zeta: 1.5
@@ -246,6 +251,14 @@ params:
   open_wrist_relook_enabled: false
   docking_target_handle_xy: [0.825, -0.235]
   docking_target_yaw_deg: -14.0
+  # Guided docking (with guided_docking_enabled): the last look carried by odometry between steps, the
+  # wrist camera's looks first, parked where the plan library hooked every planned handle within
+  # guided_ready_radius_m, and a ghost handle on the camera overlay. Not yet run on the chair.
+  guided_carry_estimates: true
+  guided_wrist_looks: true
+  guided_ready_radius_m: 0.04
+  guided_ready_min_planned: 4
+  guided_overlay: true
   docking_max_linear_speed: 0.05
   docking_max_yaw_speed: 0.12
   docking_axle_to_mount_xy: [0.11595, 0.284325]

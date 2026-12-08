@@ -9,9 +9,11 @@ import contextlib
 import math
 import time
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import rammp_arm
+import yaml
 from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine import arm as arm_module
 from capability_ui import RunUI, cancel_own_run
@@ -30,14 +32,17 @@ from . import (
     close_door,
     constants,
     docking,
+    guidance_overlay,
     motion,
     open_door,
+    plan_library,
     push_open,
     relocalize,
     scene_look,
     start_routine,
     ui_text,
 )
+from .door_checks import DoorChecks
 from .door_sweep import SweepBlocked
 from .kinematics import Chain
 from .perception import WristCamera
@@ -197,8 +202,14 @@ PARAMS = {
     # the hook grasp's tilt, deg (+ nose-down, 0 level); 25 is the front grasp's first tilt
     "open_hook_tilt_deg": 25,
     # the swing's checks against the door where it is (side and hook pulls). pose: one cuRobo request per 2 deg pose, as
-    # before. stretch: the same per-pose trajectories, the ones checked against one world (6 deg of door) in one request
+    # before. stretch: the same per-pose trajectories, the ones checked against one world (6 deg of door) in one
+    # request. local: the same trajectories checked here, with cuRobo's spheres, padding and test (door_checks; the
+    # 30 deg mount only, else pose), no planner request
     "open_swing_checks": "pose",
+    # the hook's plan library (plan_library): what the planner found offline for handles near this one orders the lags
+    # and seeds the approach. "packaged": the one shipped with this package (hook_library.jsonl); a path; "" for none.
+    # Used only when it was built with this configuration (plan_library.settings), else ignored with a warning
+    "open_hook_library": "packaged",
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -247,6 +258,20 @@ PARAMS = {
     "open_scene_fallback_enabled": False,  # retry a refused fixed-base wrist look on the scene camera
     "guided_docking_enabled": False,  # show checked drive steps on the Open UI buttons
     "guided_parking_instruction": "",  # deployment-specific floor mark for the initial arrival
+    # guided docking: between steps, the last look carried along by the chair's odometry instead of a new look, which
+    # comes only when that says the chair is parked (false: a look before every step, as before)
+    "guided_carry_estimates": True,
+    # guided docking's looks: the wrist camera first (the scene camera when the wrist sees no handle), so the look
+    # that ends the guidance is the open's own detection and no separate wrist confirmation follows (false: the scene
+    # camera's looks, then the wrist's confirmation, as before)
+    "guided_wrist_looks": True,
+    # guided docking is done where the open's plan library has planned every handle within guided_ready_radius_m of
+    # this one and hooked them all (at least guided_ready_min_planned of them); without a usable library, within
+    # docking's tolerance of docking_target_handle_xy / _yaw_deg, as before
+    "guided_ready_radius_m": 0.04,
+    "guided_ready_min_planned": 4,
+    # guided docking's camera overlay: the open's camera image with a ghost handle where it should be
+    "guided_overlay": True,
     "docking_target_handle_xy": docking.TARGET_HANDLE.tolist(),
     "docking_target_yaw_deg": float(np.degrees(docking.TARGET_YAW)),
     "docking_axle_to_mount_xy": list(docking.AXLE_TO_MOUNT[:2]),
@@ -468,6 +493,7 @@ class Capability(CapabilityEngine):
             cabinet_inflation_m=self.cfg["cabinet_inflation_m"],
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
+        open_door.PLAN_LIBRARY = self._plan_library()
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":
@@ -1016,6 +1042,7 @@ class Capability(CapabilityEngine):
             "docking_max_linear_speed": self.cfg["docking_max_linear_speed"],
             "docking_max_yaw_speed": self.cfg["docking_max_yaw_speed"],
         }
+        guidance = None
         with contextlib.ExitStack() as ui_motion:
 
             def moving():
@@ -1025,6 +1052,7 @@ class Capability(CapabilityEngine):
 
             if guided:
                 ui = self._ui
+                guidance = self._guidance_options(camera, scene, look, target_handle, ui)
 
                 def show(distance, turn):
                     message = docking.guidance_text(distance, turn)
@@ -1034,18 +1062,22 @@ class Capability(CapabilityEngine):
                     self._guided = True
                     ctx.progress("open", 0.0, message, pausable=False)
 
-                detected, iterations = docking.guide(
-                    self.base,
-                    self.arm,
-                    ctx,
-                    look,
-                    guard,
-                    axle_to_mount=mount,
-                    odom_to_axle=odom,
-                    show=show,
-                    coarse=autonomous,
-                    **target,
-                )
+                with ui.overlay_shown() if guidance["on_wait"] is not None else contextlib.nullcontext():
+                    detected, iterations = docking.guide(
+                        self.base,
+                        self.arm,
+                        ctx,
+                        guidance["look"],
+                        guard,
+                        axle_to_mount=mount,
+                        odom_to_axle=odom,
+                        show=show,
+                        coarse=autonomous,
+                        geometry=guidance["geometry"],
+                        ready=None if autonomous else guidance["ready"],
+                        on_wait=guidance["on_wait"],
+                        **target,
+                    )
                 ui.moving("Checking the parking position. Keep the wheelchair stopped.")
             if autonomous:
                 detected, iterations = docking.dock(
@@ -1068,7 +1100,63 @@ class Capability(CapabilityEngine):
                     **target,
                 )
         ctx.progress("open", 0.0, f"Dock confirmed after {iterations} correction(s)", pausable=False)
-        return detected if autonomous else confirm(detected)
+        if autonomous or (guided and guidance["wrist"](detected)):
+            return detected  # the guidance's last look is the wrist's: the open's detection itself
+        return confirm(detected)
+
+    def _guidance_options(self, camera, scene, scene_look_fn, target_handle, ui):
+        """guide()'s look, geometry, parked test and overlay for guided docking (the guided_* parameters), and
+        `wrist(detected)`: whether a detection guide() returned is the wrist camera's."""
+        wrist_looks = bool(self.cfg["guided_wrist_looks"]) and camera is not scene
+        wrist_ids = set()
+
+        def look():
+            if not wrist_looks:
+                return scene_look_fn()
+            camera.require_frames_after_now()
+            try:
+                detected = open_door.detect(self.arm, for_docking=True)
+            except dc.Refused as error:
+                self.get_logger().info(f"Guided docking: the wrist sees no handle ({error}). Trying the scene view.")
+                return scene_look_fn()
+            wrist_ids.add(id(detected[0]))
+            return detected
+
+        geometry = None
+        if self.cfg["guided_carry_estimates"]:
+
+            def geometry(handle, normal):
+                return open_door.geometry_from_handle(handle, normal, for_docking=True)
+
+        ready = None
+        lib = open_door.PLAN_LIBRARY
+        if lib is not None:
+            radius, least = float(self.cfg["guided_ready_radius_m"]), int(self.cfg["guided_ready_min_planned"])
+
+            def ready(handle, normal):
+                hooked, planned = lib.feasible(handle, plan_library.door_yaw_deg(normal), radius=radius)
+                return planned >= least and hooked == planned
+
+        on_wait = None
+        if self.cfg["guided_overlay"]:
+            from cv_bridge import CvBridge  # here: the image's, not needed to plan
+
+            bridge, length = CvBridge(), float(self.cfg.get("handle_length_m", 0.25))
+
+            def publish(handle, normal):
+                frame = camera.grab(0.2)
+                target = np.r_[target_handle, handle[2]]
+                image = guidance_overlay.draw(frame["rgb"], frame["K"], frame["base_T_cam"], target, handle, length)
+                ui.publish_overlay_image(bridge.cv2_to_imgmsg(image, "bgr8"))
+
+            on_wait = guidance_overlay.Throttle(publish, 0.25, time.monotonic, self.get_logger().warning)
+        return dict(
+            look=look,
+            geometry=geometry,
+            ready=ready,
+            on_wait=on_wait,
+            wrist=lambda detected: id(detected[0]) in wrist_ids,
+        )
 
     def _close_base(self, params, ctx):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
@@ -1203,7 +1291,9 @@ class Capability(CapabilityEngine):
         if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
             self._fk = Chain(self.arm.robot_description())
         world = self._planner_world()
-        planner = Planner(self.arm, world, self._fk, ctx.checkpoint, budget_s=constants.PLAN_BUDGET_S)
+        planner = Planner(
+            self.arm, world, self._fk, ctx.checkpoint, budget_s=constants.PLAN_BUDGET_S, door_checks=self._door_checks()
+        )
         if step_through:
             planner.confirm_phase = partial(self._confirm_open_phase, ctx)
             planner.confirm_phase("look")
@@ -1518,6 +1608,37 @@ class Capability(CapabilityEngine):
                 recoverable=True,
                 payload={"possibly_holding": True},
             )
+
+    def _plan_library(self):
+        """open_hook_library, if it was built with this configuration; None otherwise (the open plans unseeded)."""
+        path = self.cfg["open_hook_library"]
+        if not path or self.cfg["open_profile"] != "hook":
+            return None
+        if path == "packaged":
+            path = str(Path(__file__).with_name("hook_library.jsonl"))
+        try:
+            expected = plan_library.settings(self.cfg, self.cfg["planner_sweep_config"])
+        except OSError as e:
+            self.get_logger().warning(f"hook plan library: not used, the planner config is unreadable ({e})")
+            return None
+        return plan_library.PlanLibrary.load(path, expected, log=self.get_logger().info)
+
+    def _door_checks(self):
+        """open_swing_checks local: the swing's door checks on the CPU with the planner's collision model (door_checks),
+        built once from planner_sweep_config and the arm's model. None (cuRobo checks every stretch) for another mode,
+        without the 30 deg mount's planner config, or when that config can't be read."""
+        if self.cfg["open_swing_checks"] != "local" or self.cfg["mount_tilt_deg"] != 30:
+            return None
+        if getattr(self, "_door_checker", None) is None:
+            try:
+                self._door_checker = DoorChecks(self.cfg["planner_sweep_config"], self.arm.robot_description())
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as e:
+                self.get_logger().error(
+                    f"open_swing_checks local: the planner's collision model is unavailable ({e}); cuRobo checks "
+                    "every stretch of the swing instead"
+                )
+                return None
+        return self._door_checker
 
     def _planner_world(self):
         """Include the chair stand-in on the level mount."""

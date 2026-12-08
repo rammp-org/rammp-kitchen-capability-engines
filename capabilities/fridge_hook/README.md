@@ -69,7 +69,8 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
-| `open_swing_checks`                              | `pose`. `stretch` sends the swing's door checks that share a door world to cuRobo as one request.       |
+| `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.   |
+| `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |

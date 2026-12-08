@@ -543,6 +543,8 @@ def test_hook_lineup_is_the_front_grasps_first_unless_set():
             closed_door=Mock(),
             standoffs=lambda cand: [0.12, 0.08],
             approach_goals=lambda model, cand, standoff: used.append(standoff),
+            _library_hints=lambda planner, geom, cand, standoff: (None, None),  # no plan library
+            _hook_from=lambda planner, goals, q0, model, cand, geom, lags: None,
             HOOK_LINEUP_M=lineup,
             HOOK_TILT_DEG=5,
             say=Mock(),

@@ -61,8 +61,8 @@ from fridge_hook._door import timing
 from fridge_hook._door.common import Refused, quiet, save_door_geometry, say
 
 from . import constants as F
+from . import plan_library, proven, relocalize
 from . import planning as pl
-from . import proven, relocalize
 from . import pull_checks as C
 from . import push_open as P
 from . import side_grasp as S
@@ -121,6 +121,9 @@ HOOK_EXIT_LIMIT_MARGIN_DEG = 9.0
 # open_hook_lags_deg. More lag bends the wrist (J6) less: at the chair's park of 2026-11-30 these three end within
 # 6 deg of J6's limit between 84 and 94 deg of the pull, and 65 and 70 do not (WS11-HOOK2)
 HOOK_LAGS_DEG = (55.0, 60.0, 45.0)
+# the hook's plan library (plan_library.PlanLibrary; the node's open_hook_library), or None: what the planner found
+# offline for handles near this one orders the lags tried and seeds the approach. None: today's search, unseeded
+PLAN_LIBRARY = None
 REPLAN_DEG = 1.0  # after the grasp, the swing is planned again from the real joints if they are further than this off
 # The node's open_grip_check and open_door_angle_check (pull_checks.MODES), for every profile. off: as before.
 # Grip: report says when the bar left the jaws during the pull; stop also stops the arm there. Door angle: report
@@ -358,8 +361,8 @@ def configure(
     if not -40 <= int(hook_tilt_deg) <= 40:
         raise ValueError("open_hook_tilt_deg must be from -40 to 40 deg")
     HOOK_TILT_DEG = int(hook_tilt_deg)
-    if swing_checks not in ("pose", "stretch"):
-        raise ValueError("open_swing_checks must be pose or stretch")
+    if swing_checks not in ("pose", "stretch", "local"):
+        raise ValueError("open_swing_checks must be pose, stretch or local")
     pl.SEGMENT_CHECKS = swing_checks
     if hook_lineup_m is not None:
         if hook_lineup_m != 0 and not 0.05 <= hook_lineup_m <= 0.20:
@@ -753,9 +756,10 @@ def lineup_point(cand, standoff):
     return cand["pos"] - approach / np.linalg.norm(approach) * standoff
 
 
-def approach_goals(model, cand, standoff, q_lineup=None):
+def approach_goals(model, cand, standoff, q_lineup=None, lineup_label=None):
     """To the line-up point (a free leg; or a joint-space one to `q_lineup`, cuRobo's joints for it), then straight in
-    (the side grasp: the slide along the door, against side_grasp.hold_world)."""
+    (the side grasp: the slide along the door, against side_grasp.hold_world). `lineup_label`: the joint leg's label
+    (default: another arm configuration's)."""
     pre = lineup_point(cand, standoff)
     if q_lineup is None:
         first = pl.free(
@@ -771,7 +775,7 @@ def approach_goals(model, cand, standoff, q_lineup=None):
             q_lineup,
             pre,
             cand["quat"],
-            f"line up {standoff * 100:.0f} cm out (other arm configuration)",
+            lineup_label or f"line up {standoff * 100:.0f} cm out (other arm configuration)",
             model.full(0.0),
             blend=0.03,
             world_label="the closed door",
@@ -1400,6 +1404,21 @@ def detect(ai, *, for_docking=False):
     h_raw, orient, n, door_z, door_mid, hinge_seen = shared.detect_handle()
     if shared.PLACEMENT_NOTE is not None:
         say(shared.PLACEMENT_NOTE(h_raw, n, q0))
+    geom = geometry_from_handle(h_raw, n, orient, hinge_seen, door_z, door_mid, for_docking=for_docking)
+    return geom, q0
+
+
+DETECTOR_HANDLE_QUAT = np.array(
+    [-0.5, 0.5, 0.5, -0.5]
+)  # every look's handle orientation (_door.perception.HANDLE_QUAT)
+
+
+def geometry_from_handle(h_raw, n, orient=None, hinge_seen=None, door_z=None, door_mid=None, *, for_docking=False):
+    """detect()'s geometry dict for handle `h_raw` (arm_mount) on a door of outward normal `n`: from a look, or from no
+    look (the orchestrator's detection, or a look carried along by the chair's odometry; `orient` then the detector's
+    fixed handle orientation). `for_docking`: with the closed fridge's model (closed_model), unchecked for reach."""
+    h_raw, n = np.asarray(h_raw, float), np.asarray(n, float)
+    orient = DETECTOR_HANDLE_QUAT if orient is None else orient
     try:
         settings = {"check_reach": False} if for_docking else {}
         hinge, h, grasp, hinge_fields = shared.FIND_HINGE(h_raw, orient, n, hinge_seen, **settings)
@@ -1417,7 +1436,7 @@ def detect(ai, *, for_docking=False):
     )
     if for_docking:
         geom["closed_model"] = FridgeModel(closed_door(geom, h, grasp.position))
-    return geom, q0
+    return geom
 
 
 @timing.timed("wrist_relook")
@@ -2140,8 +2159,8 @@ class HookBackOff(_AfterPull):
         ]
 
 
-def _plan_hook(planner, plan, geom):
-    """Try a stationary hook from the already checked approach."""
+def _plan_hook(planner, plan, geom, lags=None):
+    """Try a stationary hook from the already checked approach, the hand lags `lags` in order (HOOK_LAGS_DEG)."""
     model = plan["model"]
     original = plan["cand"]
     if original.get("side") or original["flip"]:
@@ -2150,7 +2169,7 @@ def _plan_hook(planner, plan, geom):
     closed = closed_door(geom, cand["h"], cand["pos"], cand)
     try:
         check_open(model, planner.world, (HOOK_ANGLE_DEG + 2,), None)
-        for lag in HOOK_LAGS_DEG:
+        for lag in HOOK_LAGS_DEG if lags is None else lags:
             firm = None
             if HOOK_FIRM_DEG:
                 # firm, then light: the pull in two parts with a stop between them, the hand lagging only in the second
@@ -2209,6 +2228,38 @@ def _plan_hook(planner, plan, geom):
     return None
 
 
+def _library_hints(planner, geom, cand, standoff):
+    """(lags in the order to try, line-up joints or None) from PLAN_LIBRARY for this handle; (HOOK_LAGS_DEG, None)
+    without a library or with no planned handle near this one."""
+    lib = PLAN_LIBRARY
+    if lib is None:
+        return HOOK_LAGS_DEG, None
+    yaw = plan_library.door_yaw_deg(geom["n"])
+    lags = lib.lag_order(geom["h_raw"], yaw, HOOK_LAGS_DEG)
+    near = lib.seed(geom["h_raw"], yaw)
+    seed = None
+    if near is not None:
+        seed, why = planner.fk.ik(lineup_point(cand, standoff), cand["quat"], near)
+        if seed is None:
+            say(f"  library seed: no IK at this line-up from its joints ({why})")
+    hooked, planned = lib.feasible(geom["h_raw"], yaw)
+    say(
+        f"  plan library: {hooked} of {planned} planned handles near this one hooked; lags "
+        f"{', '.join(f'{lag:g}' for lag in lags)}; {'seeded' if seed is not None else 'no seed'}"
+    )
+    return lags, seed
+
+
+def _hook_from(planner, goals, q0, model, cand, geom, lags):
+    """The hook planned from approach `goals` (approach_goals), or None (the approach or every lag declined)."""
+    approach, why = planner.motion(goals, q0, from_arm=True)
+    if approach is None:
+        say(f"  hook approach declined: {why}")
+        return None
+    planner.join(approach, model.cabinet())
+    return _plan_hook(planner, dict(cand=cand, model=model, approach=approach), geom, lags)
+
+
 def _hook_preflight(planner, geom, q0, staging, free_speed=None):
     """Plan the validated front approach before searching the push fallback."""
     if F.GRASP == "side":
@@ -2224,13 +2275,25 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
         if planner.preflight_start(model.full(0.0), q0, parked):
             return None
         standoff = HOOK_LINEUP_M or standoffs(cand)[0]
-        approach, why = planner.motion(approach_goals(model, cand, standoff), q0, from_arm=True)
-        if approach is None:
-            say(f"  hook approach declined: {why}")
+        lags, seed = _library_hints(planner, geom, cand, standoff)
+        plan = None
+        if seed is not None:
+            # the joints the library's nearest handle lined up with: a joint plan there, and the hook from it
+            goals = approach_goals(model, cand, standoff, seed, f"line up {standoff * 100:.0f} cm out (library seed)")
+            try:
+                plan = _hook_from(planner, goals, q0, model, cand, geom, lags)
+            except (pl.OverBudget, pl.PlannerBusy, pl.StartNotClear):
+                raise  # the unseeded search would meet the same
+            except Refused as e:
+                say(f"  hook approach (library seed) declined: {e}")
+            if plan is None:
+                say("  the library's seed found no hook: the approach's pose goal, as without the library")
+        if plan is None:
+            plan = _hook_from(planner, approach_goals(model, cand, standoff), q0, model, cand, geom, lags)
+        if plan is None:
             return None
-        planner.join(approach, model.cabinet())
-        plan = _plan_hook(planner, dict(cand=cand, model=model, approach=approach), geom)
-        if plan is not None and free_speed is not None:
+        approach = plan["approach"]
+        if free_speed is not None:
             # Keep the preflight and fallback request order for refused hooks.
             # A declined retime leaves the original checked approach in place.
             try:

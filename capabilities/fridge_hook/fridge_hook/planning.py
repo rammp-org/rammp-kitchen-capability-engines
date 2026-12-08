@@ -57,8 +57,13 @@ SETTLE_S = 0.3  # after a motion, let the arm's state catch up
 # A through leg's segment checks (Planner._check_segments; the node's open_swing_checks). "pose": one cuRobo request
 # per pose whose (label, world) pair is its own object -- the hook and side swings, a request every 2 deg of door.
 # "stretch": the same per-pose trajectories, the ones that share a world sent as the legs of ONE request, stopping at
-# each pose
+# each pose. "local": the same per-stretch trajectories, each checked here against its stretch's door (door_checks:
+# cuRobo's spheres and padding, its collision test), no planner request (the leg's own cuRobo check and the join stay)
 SEGMENT_CHECKS = "pose"
+# The open's start check (Planner.preflight_start): True asks cuRobo first for a stationary trajectory at the measured
+# joints (the blend's per-state check: collision, self-collision, joint limits; ~10 ms), and the joint plan to the same
+# joints (~0.25 s, the check that names what the start collides with) only when that is refused
+STATIONARY_START_CHECK = True
 
 
 class StartNotClear(Refused):
@@ -172,7 +177,7 @@ class Planner:
     """The planner of one action: self.arm (`arm`), the world it pushes (`world`, PlannerWorld), the arm's forward
     kinematics (`fk`, kinematics.Chain) and `checkpoint` (the action's: a cancel stops a long search)."""
 
-    def __init__(self, arm, world, fk, checkpoint=None, budget_s=None):
+    def __init__(self, arm, world, fk, checkpoint=None, budget_s=None, door_checks=None):
         self.arm, self.world, self.fk = arm, world, fk
         self.checkpoint = checkpoint or (lambda: None)
         self.budget_s = budget_s  # the time one search may take (s); None: no limit
@@ -194,6 +199,8 @@ class Planner:
         # where the leg starts, so it isn't asked again from another start (11-09 sim: the push-open's 16 hand
         # placements x 8 wheelchair moves, all IK_FAIL, asked again for every grasp, ran a search out of its budget)
         self._unreachable = {}
+        self.door_checks = door_checks  # door_checks.DoorChecks for SEGMENT_CHECKS "local"; None: cuRobo checks
+        self.local_checks = 0  # stretches checked by door_checks
 
     def _key(self, goal, q_start, start_pose):
         r = lambda a: tuple(np.round(np.asarray(a, float).ravel(), 4))  # noqa: E731
@@ -263,10 +270,25 @@ class Planner:
             "fridge node (or another capability) planning at the same time? Nothing was planned."
         )
 
+    def _stationary(self, q, label):
+        """cuRobo's check of the arm held still at joints `q` (a three-state trajectory, 0.04 s) in the current
+        world."""
+        positions = np.tile(q, (3, 1))
+        hold = LocalPlan(True, label, np.array([0.0, 0.02, 0.04]), positions, np.zeros_like(positions))
+        return self._ask(
+            lambda: self.arm.blend(
+                [hold], [], speed_scale=[1.0], hold=[HOLD_NONE], hold_orientation=[None], **self.request_kwargs()
+            ),
+            label,
+        )
+
     def preflight_start(self, obstacles, measured, staging, *, grasp_retry=False):
         """Ask cuRobo to validate the measured start with all collision layers active."""
         self.push_world(obstacles, "the closed fridge")
         q = list(map(float, measured))
+        stationary = self._stationary(q, "check open start (stationary)") if STATIONARY_START_CHECK else None
+        if stationary is not None and stationary.success:
+            return None
         checked = self._ask(lambda: self.arm.plan_to_joints(q, q, **self.request_kwargs()), "check open start")
         if checked.success:
             return None
@@ -274,16 +296,8 @@ class Planner:
         if grasp_retry and "LIBRARY_VALIDATION_FAILED" in text and "velocity" in text:
             # A joint plan back to the identical measured state can take a detour and fail its velocity check.
             # The retry needs only a stationary collision and joint-limit check in the same full world.
-            positions = np.tile(q, (3, 1))
-            hold = LocalPlan(
-                True, "stationary wrist retry", np.array([0.0, 0.02, 0.04]), positions, np.zeros_like(positions)
-            )
-            stationary = self._ask(
-                lambda: self.arm.blend(
-                    [hold], [], speed_scale=[1.0], hold=[HOLD_NONE], hold_orientation=[None], **self.request_kwargs()
-                ),
-                "check stationary wrist retry",
-            )
+            if stationary is None:  # not asked above: a stationary hold needs no detour
+                stationary = self._stationary(q, "check stationary wrist retry")
             if stationary.success:
                 say("  wrist retry start validated as a stationary trajectory")
                 return None
@@ -446,6 +460,12 @@ class Planner:
             q = nq
         t, qq, qd = timed(np.asarray(q_start, float), np.asarray(qs), caps)
         plan = LocalPlan(True, "local IK", t, qq, qd)
+        local_first = goal.segment_worlds is not None and SEGMENT_CHECKS == "local" and self.door_checks is not None
+        if local_first:
+            # the door checks cost no planner request: a leg that meets the door fails before cuRobo is asked
+            why = self._check_segments(goal, np.asarray(q_start, float), np.asarray(qs), segments(goal, p0, q0))
+            if why:
+                return None, f"{goal.label}: {why}"
         # cuRobo checks it now, in this leg's own world: every state against the world, the chair's layers and the arm
         # itself, and the joint limits (a one-leg blend validates it), so a leg that clips something fails here, where
         # the search can still try another placement, not when the motion is joined
@@ -466,7 +486,7 @@ class Planner:
         if not res.success:
             self.last_failure["min_path_limit_margin_deg"] = self.limit_margin(qq)
             return None, f"{goal.label}: cuRobo rejects it ({_short(res.message)})"
-        if goal.segment_worlds is not None:
+        if goal.segment_worlds is not None and not local_first:
             why = self._check_segments(goal, np.asarray(q_start, float), np.asarray(qs), segments(goal, p0, q0))
             if why:
                 return None, f"{goal.label}: {why}"
@@ -475,8 +495,10 @@ class Planner:
     def _check_segments(self, goal, q_start, qs, segs):
         """Each run of points of a through leg (`qs`, the pose `segs` each is on its way to) checked by cuRobo against
         its segment's world (goal.segment_worlds): the states timed rest to rest on their own (only where they are is
-        checked; the leg's own timing was checked with it). Returns why it fails, or ''."""
-        start = 0
+        checked; the leg's own timing was checked with it). SEGMENT_CHECKS "local" (with door_checks): the same states
+        checked here against the same boxes and the chair's layers, all stretches in one pass, no planner request.
+        Returns why it fails, or ''."""
+        start, stretches = 0, []
         while start < len(qs):
             k = segs[start]
             end = start
@@ -485,6 +507,10 @@ class Planner:
             label, world = goal.segment_worlds[k]
             before = q_start if start == 0 else qs[start - 1]
             t, qq, qd = timed(before, qs[start : end + 1])
+            if SEGMENT_CHECKS == "local" and self.door_checks is not None:
+                stretches.append((label, start, qq, self.world.extra + list(world)))
+                start = end + 1
+                continue
             legs = [LocalPlan(True, "local IK", t, qq, qd)]
             if SEGMENT_CHECKS == "stretch":
                 # the poses after this one that are checked against the very same world: each one's own trajectory,
@@ -519,6 +545,23 @@ class Planner:
                 )
                 return f"against {label}, cuRobo rejects it ({_short(res.message)})"
             start = end + 1
+        if stretches:  # SEGMENT_CHECKS "local": every stretch at once, here, the first that meets its door reported
+            self.check_budget()
+            hit = self.door_checks.first_hit_stretches([(qq, boxes) for _, _, qq, boxes in stretches])
+            self.local_checks += len(stretches)
+            if hit is not None:
+                i, state, link, box, depth = hit
+                label, first, qq, _ = stretches[i]
+                self.last_failure.update(
+                    min_path_limit_margin_deg=self.limit_margin(qq),
+                    collision_world=label,
+                    first_segment_waypoint=first + 1,
+                    local_hit=dict(state=state, link=link, box=box, depth_mm=round(depth * 1000, 1)),
+                )
+                return (
+                    f"against {label}, the door check finds {link} {depth * 1000:.0f} mm into {box} (cuRobo's "
+                    "spheres and padding)"
+                )
         return ""
 
     @timing.timed("motion_plan")
@@ -694,7 +737,9 @@ class Planner:
 
     def summary(self):
         return (
-            f"{self.plans} cuRobo plans + {self.local} legs along the door ({self.cached} repeats skipped), "
+            f"{self.plans} cuRobo plans + {self.local} legs along the door ({self.cached} repeats skipped"
+            + (f", {self.local_checks} door stretches checked here" if self.local_checks else "")
+            + "), "
             f"{self.plan_s:.1f} s planning, "
             f"{self.world.pushes} world pushes ({getattr(self.world, 'push_s', 0.0):.1f} s), "
             f"{time.monotonic() - self.t0:.1f} s in all"
