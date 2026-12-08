@@ -4,6 +4,7 @@ import time
 from unittest.mock import Mock
 
 import pytest
+from capability_engine.driver_state import Refused as ArmRefused
 
 from fridge_hook._door.common import Refused
 from fridge_hook.planning import StartNotClear
@@ -31,6 +32,19 @@ def test_planner_world_sends_prefixed_boxes_and_preserves_local_names():
 
     before = time.monotonic()
     world.clear()
+    assert_clear(arm.set_obstacles.call_args, before)
+
+
+def test_planner_world_refuses_when_the_planner_does_not_answer():
+    arm = Mock()
+    arm.set_obstacles.side_effect = ArmRefused("update_scene: no answer in 5 s")
+    world = PlannerWorld(arm)
+    with pytest.raises(Refused, match="no answer"):
+        world.push([], "start")
+    arm.set_obstacles.side_effect = None
+    arm.set_obstacles.return_value = True, ""
+    before = time.monotonic()
+    world.clear()  # the unanswered request may still land
     assert_clear(arm.set_obstacles.call_args, before)
 
 

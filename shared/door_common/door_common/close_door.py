@@ -648,7 +648,7 @@ def _door_world_plan(ai, scene, rb, df, deg, args, goal, tilt=None):
     """cuRobo's own plan from where the arm is to joints `goal` (the swing start) with the door at `deg`, the body and
     the handle in ITS world (dc.door_in_curobo: it plans around them, not through), and why it can't be run as it is:
     _curobo_door_plan's checks against the same, unpadded model in the sim, and with `tilt` (max deg, start quat) the
-    hand's tilt. The world is put back before this returns: the plan is run exactly, nothing re-plans it. (plan, why)"""
+    hand's tilt. The door boxes are cleared before this returns. The checked plan is run as returned. (plan, why)"""
     with dc.door_in_curobo(ai, _door_boxes(df, deg, args), "to the swing start") as inside:
         if not inside:
             return None, "the door couldn't be put in cuRobo's world"
@@ -842,8 +842,7 @@ CLOSE_DEFAULTS = {
     "close_gripper": False,  # close the gripper before anything moves (a narrower hand); off: left as is
     "curobo": True,  # route, swing and back-out through cuRobo, checked against the door model (push: not)
     # no route of ours to the swing start: the door model (door, body, handle) put in cuRobo's world and cuRobo's own
-    # plan there, checked against the model in the sim too (route_over / the routes then unused). Writes the world where
-    # the planner reads it (common.DOOR_WORLD_DIR: on the host, under sheppy's robot config)
+    # plan there, checked against the model in the sim too (route_over / the routes then unused).
     "door_world": False,
 }
 

@@ -214,8 +214,8 @@ def _plan_motion(
         next_chain = state.chain + 1 if invalidates else state.chain
         return leg, PlanState(joints=None, chain=next_chain)
     # Worlds are a PLAN-time concern (spec §6): the planner must hold this
-    # leg's world BEFORE the plan is requested — SetWorld only at execution
-    # time means every trajectory was actually planned against the previous
+    # leg's world BEFORE the plan is requested — set only at execution
+    # time, every trajectory was actually planned against the previous
     # world (2026-08-24 review, critical). The client deduplicates pushes of
     # the world it already holds (one tracker, review 2026-09-02).
     ok, msg = ctx.client.set_world(world_path)
@@ -1223,10 +1223,11 @@ def flown_then_measured(ctx, runner, what="the step out of the padding"):
 
 def _with_the_table(home):
     """home_any, the planner handed the run's measured table while it plans (owner 2026-11-12; worlds.py): every
-    leg planned inside names the table world (WorldStore.home_plans), and the planner's own world is put back
-    when the plans are made, or refused. Not where the goal itself would stand in the planner's table (a
-    measured extent that reaches under where the arm rests): every plan would be refused, so the planner keeps
-    its own world and the plans are judged afterwards as before (under_table)."""
+    leg planned inside names the table world (WorldStore.home_plans), whose box the client sends the planner
+    (PlannerClient.set_world), and the box is cleared when the plans are made, or refused. Not where the goal
+    itself would stand in the planner's table (a measured extent that reaches under where the arm rests):
+    every plan would be refused, so the planner keeps its own world and the plans are judged afterwards as
+    before (under_table)."""
     import functools
 
     @functools.wraps(home)
@@ -1251,7 +1252,10 @@ def _with_the_table(home):
         finally:
             back = getattr(getattr(ctx, "client", None), "planner_own_world", None)
             if back is not None:
-                back()
+                try:
+                    back()
+                except Exception as e:  # never in place of how the planning ended; the box stays held
+                    say("%s the table box was not cleared (%s)" % (who, e))
 
     return planned_with_it
 

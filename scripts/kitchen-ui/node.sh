@@ -30,19 +30,13 @@ case "$C" in
       ros2 run microwave microwave_node --ros-args "${COMMON[@]}" ;;
   microwave_place)
     COMMON+=(-p "ui_test_mode:=${UI_TEST_MODE:-false}")
-    # Share the microwave node's door.json and the planner's world directory. Test mode exercises the same UI action
+    # Share the microwave node's door.json. Test mode exercises the same UI action
     # without planning or issuing arm, gripper or base commands.
-    MICROWAVE_WORLD_DIR=${MICROWAVE_WORLD_DIR:-$HOME/.ros/rammp_box_opening/worlds}
-    mkdir -p "$MICROWAVE_WORLD_DIR"
     run "$DDS" \
       -v /tmp/microwave_place_data:/config/microwave_place \
       -v /tmp/microwave_data:/microwave_data \
-      -v "$MICROWAVE_WORLD_DIR:$MICROWAVE_WORLD_DIR" \
-      -e "RAMMP_DOOR_WORLD_DIR=$MICROWAVE_WORLD_DIR" \
-      -e "RAMMP_DOOR_WORLD_PLANNER_DIR=$MICROWAVE_WORLD_DIR" \
       "$IMG" /module_ws/install/microwave_place/lib/microwave_place/microwave_place_node \
-      --ros-args "${COMMON[@]}" -p door_data_dir:=/microwave_data \
-      -p "worlds_dir:=$MICROWAVE_WORLD_DIR" -p arm.service_call_s:=30.0 ;;
+      --ros-args "${COMMON[@]}" -p door_data_dir:=/microwave_data -p arm.service_call_s:=30.0 ;;
   button_press)
     run "$DDS" -v /tmp/button_press_data:/button_press_data "$IMG" \
       ros2 run button_press button_press_node --ros-args "${COMMON[@]}" \

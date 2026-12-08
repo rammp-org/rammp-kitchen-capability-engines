@@ -41,11 +41,12 @@ params:
   # The arm driver's contact thresholds (N.m, joints 1..7) while an executed open holds or pushes the door, during
   # the close's arm motion and during close_base's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes
   # back afterwards. A value above the driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused
-  # and the action runs on the thresholds the driver has.
-  open_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
+  # and the action runs on the thresholds the driver has. The open's are the driver's loose profile: on the
+  # default's 12 N.m, joint 3 stopped a grasp at 12.09 as the jaws closed on the bar (12-08).
+  open_contact_thresholds: [24.0, 24.0, 18.0, 18.0, 6.0, 6.0, 6.0]
   close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   close_base_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
-  open_grasp_offset_m: 0.02
+  open_grasp_offset_m: 0.10
   open_base_moves: false
   # An open with no goal options requests execution. allow_execute still gates it.
   open_execute: true
@@ -56,7 +57,7 @@ params:
   open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
   open_hook_lags_deg: [65.0, 60.0, 55.0, 45.0]
-  open_hook_home_preset: ""
+  open_hook_home_preset: home
   # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
   # trajectory at the joints just measured (no streaming session), sent only when that reading is under
   # 0.1 s old and no joint is over 3 deg/s. A hold the driver accepts and then fails, or that ends over
@@ -82,24 +83,24 @@ params:
   base_tolerance: 0.01
   base_timeout_margin: 5.0
   base_profile: low
-  open_timing_enabled: false
-  stage_viz_enabled: false
+  open_timing_enabled: true
+  stage_viz_enabled: true
   motion_stop_details: false
   motion_camera_timeout_s: 0.0
   go_to_start_stepped: false
   open_early_empty_view_switch: false
-  open_preflight_s: 8.0
+  open_preflight_s: 72.0
   open_hook_preflight_s: 40.0
-  open_grip_check: "off"
-  open_door_angle_check: "off"
+  open_grip_check: report
+  open_door_angle_check: report
   open_push_first: [0.0]
   open_release_replan: search
   open_plan_during_pull: false
   open_release_reuse_m: 0.01
   open_push_point_deg: 2.0
   open_replan_while_releasing: false
-  sam3_timeout_s: 10.0
-  sam3_frame_keep_s: 3.0
+  sam3_timeout_s: 20.0
+  sam3_frame_keep_s: 8.0
   open_look_max_age_s: 0.0
   open_release_back_off_min_m: 0.0
   "arm.sender_id": fridge
@@ -109,7 +110,7 @@ params:
   open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).
-  mount_tilt_deg: 0
+  mount_tilt_deg: 30
   # The open's grasp: auto (front then side for a default push-open), side (in along the door from the hinge side, one finger behind the bar, tilted
   # -40 to 40 deg) or front (fingers across the bar, straight in). Picks the placement advice.
   grasp: front
@@ -129,23 +130,24 @@ params:
   sam3_service: /perception/sam3/detect
   sam3_prompts: [handle, door handle, black handle]
   sam3_threshold: 0.3
-  # Fridge geometry (m). Verify the appliance dimensions before enabling execution.
-  handle_centre_to_face_m: 0.070
-  # The hinge is 0.049 m into the door from the handle point
-  # (handle_centre_to_face_m + pin_behind_face_m), 0.374 m along it. See constants.py.
-  pin_behind_face_m: -0.021
-  hinge_along_door_m: 0.374
+  # Fridge geometry (m): the kitchenette's fridge with the extended handle, as measured on gen_1_5 (12-06).
+  # Verify the appliance dimensions before enabling execution.
+  handle_centre_to_face_m: 0.081
+  # The hinge is 0.100 m into the door from the handle point
+  # (handle_centre_to_face_m + pin_behind_face_m), 0.365 m along it.
+  pin_behind_face_m: 0.019
+  hinge_along_door_m: 0.365
   hinge_side: left
   door_width_m: 0.44958
   door_depth_m: 0.10668
   door_above_handle_m: 0.381
-  door_below_handle_m: 0.3937
+  door_below_handle_m: 0.425
   # Straight bar length between its mounts.
-  handle_length_m: 0.2032
+  handle_length_m: 0.3302
   body_depth_m: 0.35052  # 18 in overall (listing) less the 4.2 in door slab in front of it
   body_width_m: 0.4826
   body_height_m: 0.8382
-  support_height_m: 0.50
+  support_height_m: 0.4318
   support_floor_z_m: -0.502
   # Counters either side of the fridge, this wide each (m), floor to the fridge's top, fronts flush
   # to the closed door's front face: no plan passes behind that plane beside the fridge. 0 = none.
@@ -156,7 +158,7 @@ params:
   chair_keep_out_behind_m: 0.381
   chair_back_dir: [1.0, 0.0]
   # go_to_start pose, arm joints J1 through J7 in degrees.
-  start_joints_deg: [103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5]
+  start_joints_deg: [65.96, -49.42, -122.8, -130.55, 132.09, 104.52, 4.2]
   # go_to_start chooses the look pose from where the scene camera sees the handle: the wrist camera
   # look_standoff_m out from it and look_height_m above it, as a joint goal near start_joints_deg.
   # start_joints_deg when the scene look refuses. false: start_joints_deg always.
@@ -185,7 +187,7 @@ params:
   wrist_infra1_info_topic: /wrist_camera/infra1/camera_info
   wrist_infra2_topic: /wrist_camera/infra2/image_rect_raw
   wrist_infra2_info_topic: /wrist_camera/infra2/camera_info
-  boxes_topic: /perception/object_detections_3d
+  boxes_topic: /perception/object_detections
   # arm.*: the shared arm interface settings.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
@@ -227,9 +229,9 @@ params:
   "arm.gripper_moved": 0.002
   "arm.gripper_judge_after_s": 0.5
   "arm.gripper_still_s": 0.3
-  "arm.plan_timeout_s": 30.0
+  "arm.plan_timeout_s": 60.0
   "arm.service_wait_s": 5.0
-  "arm.service_call_s": 10.0
+  "arm.service_call_s": 30.0
   "arm.stream_timeout_s": 0.1
   "arm.publisher_match_s": 1.0
   "arm.close_stream_wait_s": 1.0
@@ -265,4 +267,4 @@ subscribes:
   - /wrist_camera/infra1/camera_info
   - /wrist_camera/infra2/image_rect_raw
   - /wrist_camera/infra2/camera_info
-  - /perception/object_detections_3d
+  - /perception/object_detections

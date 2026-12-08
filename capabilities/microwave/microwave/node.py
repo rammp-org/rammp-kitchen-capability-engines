@@ -95,6 +95,10 @@ PARAMS = {
     # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
     # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
     # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
+    # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
+    # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
+    "plan_workers": 8,
     "record_bag": True,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -126,6 +130,7 @@ UI_ACTIONS = {
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
+UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -263,6 +268,7 @@ class Capability(CapabilityEngine):
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
+        shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
         mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
         if self.cfg["mock_plan"] and mock_plan is None:
             raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
@@ -354,7 +360,8 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(action_id, error, bool(getattr(self, "_holding_handle", False))))
                 raise
-            ui.done(UI_DONE[action_id], mock=bool(result.get("mock")))
+            not_home = UI_NOT_HOME if result.get("returned_home") is False else ""
+            ui.done(UI_DONE[action_id] + not_home, mock=bool(result.get("mock")))
             return result
 
     def _say(self, text):
@@ -451,6 +458,7 @@ class Capability(CapabilityEngine):
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
         holding = self._holding_handle = False
+        returned_home = None  # the open's return home: None when the run didn't get as far as going there
 
         def on_hold(now):
             """From the grasp until the push-open lets go the hand is on the handle: a pause or cancel there would
@@ -494,11 +502,14 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     view_only=bool(params.get("view_only", False)),
                     on_hold=on_hold,
+                    # the door is open before the arm goes home: a stop on the way there must not leave it "closed"
+                    on_opened=lambda: ctx.update_object(self.instance_id, opened=True),
                     mock=self.mock,
                     before_grasp=None  # the mock has no driver to ask
                     if self.mock
                     else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
                 )
+                returned_home = open_door.RETURNED_HOME
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
                 # no camera dependency (just the view pose's joints + dc.DOOR_FILE, a prior open's geometry): runs
@@ -543,6 +554,8 @@ class Capability(CapabilityEngine):
         if execute:
             ctx.update_object(self.instance_id, opened=action_id == "open")
         extra = {"mock": True} if self.mock else {}
+        if returned_home is not None:
+            extra["returned_home"] = returned_home
         return {**extra, "executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR), "holding_handle": holding}
 
 

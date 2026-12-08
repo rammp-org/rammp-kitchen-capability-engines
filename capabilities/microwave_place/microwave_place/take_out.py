@@ -16,7 +16,6 @@ Steps 3-5 use position control. HOME and approach use cuRobo collision checking;
 local insertion, lift and withdrawal retain IK and are not collision-checked.
 """
 
-import re
 import time
 
 import numpy as np
@@ -82,26 +81,6 @@ def grasp_pose(model, q0, point, reach_in, grasp_depth, grasp_up):
     R = Rotation.from_rotvec(-pitch * np.cross([0.0, 0.0, 1.0], h)).as_matrix() @ R
     target = np.asarray(point, dtype=float) + grasp_depth * h + np.array([0.0, 0.0, grasp_up])
     return dict(heading=h, quat=Rotation.from_matrix(R).as_quat(), target=target, pre=target - reach_in * h)
-
-
-def set_approach_world(arm, world, log):
-    """Load the floor scene and require the planner's persistent flatbot layers.
-
-    The path is resolved by the planner, not by this capability's container.
-    Older planners without layer acknowledgements fail closed.
-    """
-    ok, message = arm.set_world(world)
-    if not ok:
-        raise pm.Refused(f"take-out: set_world({world}) failed: {message}")
-    config_layers = re.search(r"config layers: ([^|)]*)", message)
-    scene_layers = re.search(r"scene layers: ([^|)]*)", message)
-    for name in ("platform", "seat", "person"):
-        if config_layers is None or re.search(rf"\b{name} [1-9]\d*\b", config_layers[1]) is None:
-            raise pm.Refused(f"take-out: planner did not confirm config layer {name}: {message}")
-    if scene_layers is None or re.search(r"\bfloor [1-9]\d*\b", scene_layers[1]) is None:
-        raise pm.Refused(f"take-out: planner did not confirm the floor scene layer: {message}")
-    log(f"take-out approach world: {message}")
-    return message
 
 
 def plan_from_pregrasp(model, q_pre, cand, cfg):

@@ -6,6 +6,9 @@ real recorded door file (10-24).
 """
 
 import json
+import os
+import signal
+import time
 
 import numpy as np
 import pytest
@@ -74,6 +77,66 @@ def test_microwave_open_plans(door_sim):
     assert why is None
     assert plan["swing"] == 50
     assert plan["after"] == "push-open: not checked (no cuRobo)"
+
+
+def test_microwave_open_plans_the_same_in_parallel(door_sim, monkeypatch):
+    scene, rb = door_sim
+    door = _detection(MICROWAVE_DOOR)
+    args = (scene, rb, door, KINOVA_HOME, 50, 45, microwave_open.PushOpen(None))
+    serial, _ = open_door.plan_open(*args)
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    parallel, why = open_door.plan_open(*args)
+    assert why is None
+    for k in ("pitch", "side", "swing", "standoff", "margin"):
+        assert parallel[k] == serial[k]
+    for k in ("q_pre", "leg", "arc"):
+        np.testing.assert_array_equal(np.asarray(parallel[k]), np.asarray(serial[k]))
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _open_args(door_sim):
+    return (
+        *door_sim,
+        _detection(MICROWAVE_DOOR),
+        KINOVA_HOME,
+        50,
+        45,
+        microwave_open.PushOpen(None),
+    )
+
+
+def test_a_cancel_stops_the_parallel_search_though_its_workers_are_stuck(door_sim, monkeypatch):
+    t0 = time.monotonic()
+
+    def cancelled_after_a_moment():
+        if time.monotonic() - t0 > 0.5:  # the workers have their tilts by now
+            raise _Cancelled
+
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    monkeypatch.setattr(open_door, "_tilt_candidates", lambda **kw: time.sleep(30))
+    monkeypatch.setattr(open_door, "CHECKPOINT", cancelled_after_a_moment)
+    # as in the node: the workers are forked with a SIGTERM handler that doesn't exit
+    # (engine.main's node.stop)
+    node_handler = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        with pytest.raises(_Cancelled):
+            open_door.plan_open(*_open_args(door_sim))
+    finally:
+        signal.signal(signal.SIGTERM, node_handler)
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_a_parallel_search_that_loses_its_workers_is_refused(door_sim, monkeypatch):
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    monkeypatch.setattr(open_door, "PLAN_RESULT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(open_door, "_tilt_candidates", lambda **kw: os._exit(1))
+    t0 = time.monotonic()
+    with pytest.raises(dc.Refused, match="stopped answering"):
+        open_door.plan_open(*_open_args(door_sim))
+    assert time.monotonic() - t0 < 10.0
 
 
 def test_chair_boxes_are_the_planners_with_its_padding():
@@ -202,3 +265,125 @@ def test_a_missing_capability_value_fails_rather_than_borrowing_the_microwaves()
     assert dc.PARK_JOINTS is None
     with pytest.raises(dc.Refused, match="PARK_JOINTS"):
         dc.load_park()
+
+
+class _Refusing:
+    """plan_to_pose answering each ask with the next of `messages` (the last repeats)."""
+
+    def __init__(self, *messages):
+        self.messages, self.asks = list(messages), 0
+
+    def plan_to_pose(self, pos, quat, start, hold=0):
+        self.asks += 1
+        return Plan(False, self.messages[min(self.asks, len(self.messages)) - 1])
+
+
+OVER = (
+    "LIBRARY_VALIDATION_FAILED: plan rejected by post-validation: "
+    "arm_joint_1 acceleration {} > limit 25.000 rad/s^2"
+)
+IK_FAIL = "MotionGenStatus.IK_FAIL: no collision-free joint solution AT the goal"
+
+
+@pytest.mark.parametrize(
+    ("messages", "asks"),
+    [
+        ([IK_FAIL], 1),  # not re-asked
+        ([OVER.format("28.463")], 2),  # the same over-limit refusal twice: no more asks
+        ([OVER.format(f"{26 + k / 10:.3f}") for k in range(6)], 6),  # plans that vary: every ask
+    ],
+)
+def test_pose_plan_problem_stops_re_asking_what_wont_change(messages, asks):
+    ai = _Refusing(*messages)
+    pl, why = dc.pose_plan_problem(ai, np.zeros(7), [0.5, 0.0, 0.4], [0, 0, 0, 1], tries=2)
+    assert not pl.success and why.startswith("cuRobo can't plan it")
+    assert ai.asks == asks
+
+
+def test_the_view_pose_follows_the_door_in_the_fixed_views_shape(door_sim):
+    scene, rb = door_sim
+    q_ref = np.radians(microwave_open.VIEW_JOINTS_DEG)
+    pos_ref, _ = sim.tool_pose(scene, rb, q_ref)
+    shift = np.array(
+        [0.04, -0.07, 0.0]
+    )  # 12-03: the microwave stood 4 cm further out and 7 cm toward the user
+    q, pos = microwave_open._following_view(
+        object(), scene, rb, microwave_open.VIEW_REF_FACE + shift
+    )
+    np.testing.assert_allclose(pos, np.asarray(pos_ref) + shift, atol=1e-9)
+    np.testing.assert_allclose(sim.tool_pose(scene, rb, q)[0], pos, atol=2e-3)
+    assert np.degrees(np.max(np.abs(q - q_ref))) < microwave_open.VIEW_FOLLOW_MAX_JOINT_DEG
+
+
+def test_a_door_far_from_where_the_view_was_set_keeps_the_fixed_view(door_sim):
+    scene, rb = door_sim
+    far = microwave_open.VIEW_REF_FACE + [microwave_open.VIEW_FOLLOW_MAX_SHIFT_M + 0.05, 0.0, 0.0]
+    assert microwave_open._following_view(object(), scene, rb, far) is None
+
+
+def test_the_door_seen_before_is_reused_from_the_fixed_view_the_open_ends_at(door_sim, monkeypatch):
+    scene, rb = door_sim
+    face = microwave_open.VIEW_REF_FACE + [0.04, -0.07, 0.0]  # the view moves 8 cm with it
+    q_view, p_view = microwave_open._following_view(object(), scene, rb, face)
+    seen = dict(t=time.time(), face=face, n=np.array([-1.0, 0.0, 0.0]), box=None, p_view=p_view)
+    monkeypatch.setattr(microwave_open, "SCENE_DOOR", seen)
+    monkeypatch.setattr(dc, "camera", lambda: type("Camera", (), {"box_topic": ""})())
+
+    def looked():
+        raise AssertionError("looked for the door with the arm in the scene camera's way")
+
+    monkeypatch.setattr(microwave_open, "_detected_face", looked)
+    at_fixed_view = _Hand(scene, rb, np.radians(microwave_open.VIEW_JOINTS_DEG))
+    q, p = microwave_open.plan_view(at_fixed_view, scene, rb)
+    np.testing.assert_allclose(q, q_view)
+    assert microwave_open.SCENE_DOOR is seen
+
+
+class _Blender:
+    """An arm whose blend() answers `result`."""
+
+    def __init__(self, result):
+        self.result = result
+
+    def blend(self, legs, radius, **kw):
+        return self.result
+
+
+def _push_blend_run(monkeypatch, blended):
+    """What _run_push_blended runs for two checked moves and the return to the view pose, when the
+    planner's blend of them is `blended`."""
+    ran = []
+    leg = Plan(True, "ok", q=np.zeros((2, 7)))
+    moves = [("over", None, None, 0, True), ("down", None, None, 0, True)]
+    monkeypatch.setattr(microwave_open, "_push_moves", lambda P: moves)
+    monkeypatch.setattr(microwave_open, "_settled_off", lambda ai, q: 0.0)
+    monkeypatch.setattr(microwave_open, "_run_push_exact", lambda ai, P, lb, *a: ran.append(lb))
+    monkeypatch.setattr(dc, "free_move_problem", lambda *a, **kw: (leg, ""))
+    monkeypatch.setattr(dc, "run_checked_plan", lambda *a: ran.append("blend") or True)
+    monkeypatch.setattr(dc, "checked_curobo_move", lambda *a, **kw: ran.append("view") or True)
+    microwave_open._run_push_blended(
+        _Blender(blended),
+        None,
+        [("over", leg), ("down", leg)],
+        ("over", "down"),
+        {},
+        None,
+        end=np.zeros(7),
+        end_label="to the view pose",
+    )
+    return ran
+
+
+def test_the_push_opens_blend_runs_as_one_motion_to_the_view_pose(door_sim, monkeypatch):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
+    assert _push_blend_run(monkeypatch, blended) == ["blend"]
+
+
+def test_a_refused_blend_runs_move_by_move_and_still_ends_at_the_view_pose(door_sim, monkeypatch):
+    assert _push_blend_run(monkeypatch, Plan(False, "no")) == ["over", "down", "view"]
+
+
+def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
+    monkeypatch.setattr(dc, "FREE_MOVE_MIN_Z", 10.0)  # every sample is under it
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
+    assert _push_blend_run(monkeypatch, blended) == ["over", "down", "view"]
