@@ -95,6 +95,10 @@ PARAMS = {
     # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
     # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
     # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
+    # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
+    # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
+    "plan_workers": 8,
     "record_bag": True,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -263,6 +267,7 @@ class Capability(CapabilityEngine):
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
+        shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
         mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
         if self.cfg["mock_plan"] and mock_plan is None:
             raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
