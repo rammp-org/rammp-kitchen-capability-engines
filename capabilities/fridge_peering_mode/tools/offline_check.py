@@ -2018,14 +2018,14 @@ def c11(button):
         )
 
 
-# the grab (shelf_grab: #142 / #146 as libraries, not here) reaches 0.80 m: the cup needs a trim
+# the grab (shelf_grab: #142 / #146 as libraries, not here) reaches 0.75 m: the cup needs a trim
 APPROACH = {
     **LOOKAT,
     "grab_execute": True,
     "approach_enabled": True,
     "approach_chair": True,
     "grab_mode": "grasp",
-    "grab_reach_max_m": 0.80,
+    "grab_reach_max_m": 0.75,
 }
 
 
@@ -2070,6 +2070,11 @@ def fake_grab_steps(item, *, front, cfg, arm, ctx, log, world, execute, above, b
     time.sleep(0.1)  # the gripper opening
     go(GRAB_IN, 0.0, 8)
     time.sleep(0.1)
+    if W.stop_push:  # grab_container's push force stop, 3 / 4 of the way: GrabFailed, holding
+        go(GRAB_PUSH * 0.75, 0.0, 3)
+        from fridge_peering_mode import shelf_grab
+
+        raise shelf_grab.GrabFailed("push: a force of 12.2 N -- HOLDING HERE")
     go(GRAB_PUSH, 0.0, 4)
     time.sleep(0.5)  # the close
     go(0.0, GRAB_RAISE, 6)
@@ -2092,13 +2097,16 @@ def c12(how):
     view's exit), or pulled all the way back ("back": choosing again, then Exit)."""
     from fridge_peering_mode import arm_views, shelf_grab
 
-    shelf_grab.grab_selected = fake_grab_steps if how == "arm" else fake_grab_selected
+    shelf_grab.grab_selected = fake_grab_steps if how in ("arm", "stop") else fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
     FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
-    arm_only = {"approach_chair": False, "grab_reach_max_m": 0.90} if how == "arm" else {}
+    arm_only = (
+        {"approach_chair": False, "grab_reach_max_m": 0.90} if how in ("arm", "stop") else {}
+    )
     w = World({**APPROACH, **arm_only})
     w.grabbed = w.refined = None
     w.refuse_refine = how == "refine"
+    w.stop_push = how == "stop"
     seen = {}
 
     def phase():
@@ -2113,7 +2121,7 @@ def c12(how):
         w.choosing(what="the first row")
         seen["look"] = w.chair.room(w.arm.tool_at()[:3, 3])
         w.ctx.button("grab")
-        if how == "arm":  # no chair: the line, the grab, the way back, then home
+        if how in ("arm", "stop"):  # no chair: the line, the grab, the way back, then home
             w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
             return
         w.wait(chair_phase, "the chair phase", timeout=15.0)
@@ -2153,6 +2161,26 @@ def c12(how):
     FakeSim.fail_first = False
     L = f"12 approach, {how}"
     if not common(w, L, out, exc, sx, "grab" if how in ("grab", "arm") else "exit"):
+        return
+    if how == "stop":
+        after = [tr for tr in w.arm.trajs[W.trajs_at_grab :] if tr]
+        gp = np.array(W.grab_poses)
+        first = after[0] if after else []
+        end = after[2][-1][:3, 3] if len(after) >= 3 and after[2][-1] is not None else None
+        look_off = np.linalg.norm(w.chair.room(end) - seen["look"]) if end is not None else 1.0
+        check(
+            f"{L}: the push stopped: backed out by the grab's joints reversed (from where it "
+            f"stopped), the aim reversed, the line reversed to the look-at; then home, not held",
+            len(after) >= 3
+            and first[0] is not None
+            and np.linalg.norm(first[0][:3, 3] - gp[-1]) < 0.002
+            and look_off < 0.01
+            and out.get("why") == "grab_failed"
+            and bool(w.arm.presets())
+            and bool(w.mib.enables()),
+            f"{len(after)} trajectories, end {look_off * 1000:.1f} mm from the look-at, out "
+            f"{out.get('why')}, presets {len(w.arm.presets())}",
+        )
         return
     if how == "arm":
         c12_arm(w, L, out, seen)
@@ -2348,7 +2376,8 @@ if __name__ == "__main__":
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
     runs += [
-        ("12", lambda h=h: c12(h)) for h in ("arm", "grab", "refine", "exit", "back", "planned")
+        ("12", lambda h=h: c12(h))
+        for h in ("arm", "stop", "grab", "refine", "exit", "back", "planned")
     ]
     for n, fn in runs:
         if not only or n in only:

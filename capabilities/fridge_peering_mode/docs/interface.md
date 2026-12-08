@@ -364,7 +364,7 @@ the expected box, .png and .json.
 | `grab_mode`                  | `grasp`  |
 | `grab_reach_min_m`           | `0.7`    |
 | `grab_reach_max_m`           | `1.15`   |
-| `grab_can_depth_m`           | `0.04`   |
+| `grab_can_depth_m`           | `-0.01`   |
 | `grab_can_lateral_m`         | `0.0`    |
 | `grab_min_raise_m`           | `0.01`   |
 | `grab_headroom_margin_m`     | `0.01`   |

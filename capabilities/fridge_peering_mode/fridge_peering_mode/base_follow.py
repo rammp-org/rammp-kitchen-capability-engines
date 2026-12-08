@@ -71,6 +71,8 @@ REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
 RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
 RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their reverse)
 GRAB_LIFT_M = 0.02  # the way back keeps the can this far over where it was grasped
+REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
+GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
@@ -530,7 +532,21 @@ class ApproachViews:
             }
             if out == GRAB:
                 grec = JointRecorder(arm, self._log)  # the grab's joints: its way back
-                got = self._grab_here(item, fwd, b, grec)
+                try:
+                    got = self._grab_here(item, fwd, b, grec)
+                except EngineError as exc:
+                    if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
+                        [(r[0], r[1]) for r in grec.rec]
+                    ):
+                        raise
+                    self._grab_stopped(item, grec, exc)
+                    if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
+                        self._chair_home(f2)
+                    if f2 is not None and _moved(rec2):
+                        self._replay(rec2, "approach: the fold, reversed")
+                    self._back_to_look(rec1, planned)
+                    io.warn(f"approach: the grab of {item.item_id} stopped: backed out to the look")
+                    return {"ended": "exit", "why": "grab_failed"}
                 if got is not None:
                     got = dict(got)
                     got.update(approach=self.last, chair_moved_m=round(b, 3))
@@ -795,6 +811,7 @@ class ApproachViews:
             got = refine(item)
             if got is None:
                 return None
+            got = self._keep_scan_height(item, got)
             # the shelf boxes from the lower bottom of the two (twin cp3: the last look read the
             # can 2.5 cm high, and a shelf box built from it sat 3.7 cm over the real shelf)
             item = replace(got, bottom=min(float(got.bottom), float(item.bottom)))
@@ -802,6 +819,56 @@ class ApproachViews:
             return v.grab(item)
         with recorder:  # the grab's own moves only (not the aim: it is reversed by itself)
             return v.grab(item)
+
+    def _keep_scan_height(self, item, got):
+        """The last look's item with the scan's height, bottom and centre height when it read the
+        item less than REFINE_HEIGHT_MIN of the scan's height (a partial mask at close range:
+        chair 12-08, a 12.2 cm can read 6.2 cm tall and 2.5 cm high), else as it is."""
+        from . import items as itm
+
+        if float(got.size[2]) >= REFINE_HEIGHT_MIN * float(item.size[2]):
+            return got
+        up = itm.front_basis(self._v._front)[1][:, 2]
+        self._log.warning(
+            f"grab: the last look read {item.item_id} {got.size[2] * 100:.1f} cm tall, the scan "
+            f"{item.size[2] * 100:.1f} cm: the scan's height and bottom kept (a partial mask)"
+        )
+        return replace(
+            got,
+            center=tuple(np.asarray(got.center, float) + (float(item.height) - float(got.height)) * up),
+            size=(float(got.size[0]), float(got.size[1]), float(item.size[2])),
+            height=float(item.height),
+            bottom=float(item.bottom),
+        )
+
+    def _grab_stopped(self, item, grec, exc):
+        """The grab stopped after it moved (grab_container's push force stop, a stall: the driver
+        holds, pressed on what it met): back out instead of holding in the fridge. The gripper
+        open: the grab's recording reversed as it went (its first RELIEF_S the relief); closed on
+        the item: approach.grab_return's way back (the lift kept). Then the aim reversed; the
+        caller then takes the line back to the look-at. A failure here leaves the arm holding."""
+        log = self._log
+        rec = [(t, q) for t, q, _ in grec.rec]
+        log.warning(f"approach: the grab stopped ({exc}): backing out the way it went")
+        holding = False
+        try:
+            holding = float(self._v._arm.gripper_state().position) >= GRIP_HOLDING
+        except Exception as e:  # noqa: BLE001 -- unknown: as open (the recording reversed)
+            log.warning(f"approach: no gripper state ({e!r}): taken as open")
+        if holding:
+            way, info = ap.grab_return(
+                [r[0] for r in grec.rec],
+                [r[1] for r in grec.rec],
+                [r[2] for r in grec.rec],
+                self._v._front,
+                GRAB_LIFT_M,
+            )
+            if way is None:
+                raise stopped(f"retreat: no way back with the {item.cls}: {info}") from exc
+            self._replay(way, "approach: the stopped grab, reversed (holding)")
+        else:
+            self._replay(rec, "approach: the stopped grab, reversed")
+        self._unaim()
 
     def retreat(self, item, T_base_S, fwd, b_now, got, f2=None):
         """After the grab's lift, holding the item: back out along the chair's forward axis from
