@@ -326,8 +326,8 @@ def test_pre_shrink_is_undone_by_the_planners_padding(oven):
 
 
 def test_pre_shrink_leaves_the_planners_unpadded_names(oven):
-    # a planner config listing microwave boxes in no_pad_names (config/planner_unpadded_microwave.yaml) does not pad
-    # them: shrinking them too would leave cuRobo's walls and ceiling 2 cm short of the real ones
+    # a planner config listing microwave boxes in its no_pad_names does not pad them: shrinking them too would
+    # leave cuRobo's walls and ceiling 2 cm short of the real ones
     boxes = world.cavity_boxes(oven, *CAVITY)
     shrunk = {b["name"]: b for b in world.pre_shrink(boxes, 0.02, {"microwave_top", "microwave_left_wall"})}
     for b in boxes:
