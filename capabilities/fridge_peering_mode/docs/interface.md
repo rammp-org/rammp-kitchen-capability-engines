@@ -309,7 +309,7 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | `approach_reach_handoff_m`    | `0.6`          | the intermediate ends no further than this level distance from the arm's base axis                                                    |
 | `approach_reach_max_m`        | `0.68`         | the arm never reaches further                                                                                                         |
 | `approach_blend_m`            | `0.05`         | unused by the revised flow (the stick-driven allocation)                                                                              |
-| `approach_base_speed_mps`     | `0.08`         | the chair's speed at most (m/s)                                                                                                       |
+| `approach_base_speed_mps`     | `0.15`         | the chair's speed at most near the fridge (m/s, at most 0.15): the chair phase in and the back-out until the item is clear; chair_fence.py caps it further near its room |
 | `approach_base_accel_mps2`    | `0.08`         | the chair's commanded ramp (m/s²)                                                                                                     |
 | `approach_base_max_m`         | `0.15`         | the chair never drives further than this from where it started                                                                        |
 | `approach_trim_margin_m`      | `0.03`         | unused by the revised flow (the chair goes anywhere in shelf_grab.can_reach's window)                                                 |

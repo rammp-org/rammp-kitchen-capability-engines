@@ -65,6 +65,7 @@ class SharedBase:
         self.status_timeout_s = float(cfg["base_status_timeout_s"])
         self._lock = threading.Lock()
         self.state = None  # MibStatus.system_state
+        self.active_profile = None  # MibStatus.active_profile (its drive limits)
         self._status_at = 0.0
         self.error_message = ""
         self.token = None  # held only while the base is ours
@@ -101,6 +102,7 @@ class SharedBase:
                     f"{STATE_NAMES.get(msg.system_state, msg.system_state)}"
                 )
             self.state = msg.system_state
+            self.active_profile = int(getattr(msg, "active_profile", 0))
             self._status_at = time.monotonic()
             self.error_message = msg.error_message
             if self.token is not None and self._asked_shared and self._wanted is None:

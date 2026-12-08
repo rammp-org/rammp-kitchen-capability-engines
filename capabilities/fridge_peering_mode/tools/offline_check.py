@@ -499,6 +499,11 @@ mod("capability_engine.driver_state", Refused=Refused)
 mod("capability_engine.arm", SETPOINT_QOS=None)
 
 
+def fake_clear_of_body(joint_path, sim, margin_m, boxes=None):
+    """body_layers.clear_of_body's stand-in (no PyBullet): nothing near the seat or the user."""
+    return True, math.inf, "", ""
+
+
 class FakeSim:
     """capability_engine.sim for the approach's corridor check: no kinematics; IK fails past
     REACH_IK (level distance from the arm's base axis), the clearance is the tool point's
@@ -569,7 +574,10 @@ sys.path.insert(0, str(CAP.parents[1] / "shared" / "capability_ui"))
 from capability_ui import STOPPED_MESSAGE
 from fridge_peering_mode import geometry as geo
 from fridge_peering_mode import node, shelf_io
+from fridge_peering_mode import body_layers
 from fridge_peering_mode.shelf_view import LET_GO_TEXT, NOTHING
+
+body_layers.clear_of_body = fake_clear_of_body  # the fake sim has no links
 
 P = node.PARAMS
 S_FRAME, CAM_FRAME, EE_FRAME = "arm_mount", P["camera_frame"], P["driver_ee_frame"]

@@ -301,6 +301,29 @@ def test_the_chair_stops_at_its_room():
     assert not ticks[-1].ready  # out of reach: no Grab
 
 
+def test_at_015_mps_the_chair_stops_short_of_its_room_and_every_twist_could_be_its_last():
+    """Alex's 0.15 m/s near the fridge: the fence (chair_fence) caps the chair's command so that it
+    stops chair_fence.MARGIN_COLLISION_M short of its room even with no twist after this one; the
+    rig (0.4 s start-up, first-order lag) stays inside the room."""
+    from fridge_peering_mode import chair_fence as cf
+
+    p15 = ap.ApproachParams(base_speed=0.15, base_accel=0.3)
+    line, _ = along_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), p15)
+    f = ap.Follower(line, T_BASE_S, (0.0, 0.0, 0.0), p15, s_max=line.s_end, b_max=0.15)
+    rig = Rig(line)
+    worst = -math.inf
+    for _ in range(3000):
+        t = f.tick(rig.dt, p15.speed, (rig.x, rig.y, rig.h), 0.02, rig.p, rig.R, (0, 0, 0))
+        rig.step(t)
+        if t.base > 0.0:
+            in_flight = max(v for _, v in f.sent)
+            worst = max(worst, cf.stopping_distance(t.base, 0.02, in_flight) - (0.15 - t.b))
+    assert rig.x > 0.05  # it drove
+    assert rig.x <= 0.15 - cf.MARGIN_COLLISION_M + 0.005
+    assert worst <= -cf.MARGIN_COLLISION_M + 1e-6  # every twist sent could have been the last
+    assert max(v for _, v in f.sent) <= 0.15 + 1e-9
+
+
 def test_tracking_error_and_force_stop():
     line, _ = along_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     f, rig = follower(line), Rig(line)
@@ -431,7 +454,7 @@ def test_at_the_lines_end_the_chair_closes_in_with_the_tool_still_in_the_room():
     f = ap.Follower(line, T_BASE_S, (0.0, 0.0, 0.0), P, s_max=s_max, b_max=0.1, b_need=0.06)
     rig = Rig(line)
     ticks = run(f, rig, 1.0, 30.0, until=lambda t: t.ready)
-    assert ticks[-1].ready and 0.055 <= rig.x <= 0.1 + 0.005
+    assert ticks[-1].ready and 0.05 <= rig.x <= 0.1 + 0.005  # (the estimate leads odometry)
     assert off_line(line, rig) < 0.01
     # the tool never went past the corridor's end in the room
     P0 = T_BASE_S[:3, :3] @ line.p0 + T_BASE_S[:3, 3]

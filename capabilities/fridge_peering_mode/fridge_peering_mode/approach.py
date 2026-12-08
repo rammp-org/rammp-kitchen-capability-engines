@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from . import chair_fence as cf
 from . import items as itm
 from .obstacles import door_boxes, front_axes
 
@@ -85,7 +86,7 @@ class ApproachParams:
     reach_max: float = 0.68  # the arm never reaches further than this
     blend: float = 0.05  # the chair starts this far before the hand-off
     base_enabled: bool = True
-    base_speed: float = 0.08  # m/s, the chair's at most
+    base_speed: float = 0.15  # m/s, the chair's at most (chair_fence caps it near a fence)
     base_accel: float = 0.08  # m/s^2, its commanded ramp
     base_max: float = 0.15  # m, the chair never drives further than this from where it started
     trim_margin: float = 0.03  # m, the chair this far past where the grab first reaches the item
@@ -630,6 +631,8 @@ class Follower:
         self._started = None  # (when, odom) the chair's command went non-zero, until it moves
         self.moving = False
         self.stalled_s = 0.0  # how long the reference has sat at its lead limit
+        self.t = 0.0  # s since following started (the ticks' dt summed)
+        self.sent = []  # (t, |vb_cmd|) over the last chair_fence.IN_FLIGHT_S: the twists in flight
 
     def mount(self):
         """(R, p): arm_mount in odom now, from the estimate."""
@@ -695,15 +698,26 @@ class Follower:
                 vb_t = max(v_user / max(self.along, 1e-3), -p.base_speed)
                 v_t = max(v_user, min(vb * self.along, 0.0))  # the arm holds
                 chair = "back"
-        # the chair brakes in time: never past its room, never back past where it started (its
-        # lag, TAU_PLANT, and its ramp down at base_accel)
-        ahead = (self.b_max - b) if vb_t > 0.0 else (b if vb_t < 0.0 else 0.0)
-        ahead -= abs(vb) * (TAU_PLANT + 0.05)
-        vb_t = math.copysign(min(abs(vb_t), math.sqrt(2.0 * p.base_accel * max(ahead, 0.0))), vb_t)
+        # the chair's fence ahead (chair_fence: it stops short of its room or the reach window's
+        # far end even if this is its last twist and the odometry is stale), a clamp on the
+        # command, never a slower ramp down. Behind, where it started: no fence, only braking
+        self.t += dt
+        self.sent = [(t, v) for t, v in self.sent if t >= self.t - cf.IN_FLIGHT_S]
+        in_flight = max([v for _, v in self.sent] + [abs(vb)])
+        cap = 0.0
+        if vb_t > 0.0 or self.vb_cmd > 0.0:
+            cap = cf.allowed_speed(
+                self.b_max - b, odom_age, in_flight, cf.MARGIN_COLLISION_M, p.base_speed
+            )
+        elif vb_t < 0.0 or self.vb_cmd < 0.0:  # no fence behind: home, braking at base_accel
+            ahead = b - abs(vb) * (TAU_PLANT + 0.05)
+            cap = min(p.base_speed, math.sqrt(2.0 * p.base_accel * max(ahead, 0.0)))
+        vb_t = math.copysign(min(abs(vb_t), cap), vb_t)
         if abs(vb_t) < 0.01:  # too slow to start the chair: stop
             vb_t = 0.0
         self.v = _toward(self.v, v_t, p.accel * dt)
         self.vb_cmd = _toward(self.vb_cmd, vb_t, p.base_accel * dt)
+        self.vb_cmd = math.copysign(min(abs(self.vb_cmd), cap), self.vb_cmd)
         if (self.vb_cmd > 0.0 and b >= self.b_max) or (self.vb_cmd < 0.0 and b <= 0.0):
             self.vb_cmd = 0.0
         # the reference, within LEAD_M of the measured tool and within reach_max
@@ -765,6 +779,7 @@ class Follower:
             and abs(b) <= p.base_home_tol + 0.01
             and abs(vb) < STILL_MPS
         )
+        self.sent.append((self.t, abs(self.vb_cmd)))
         t = Tick(lin, ang, self.vb_cmd, s_meas, self.s_cmd, b, a_cmd, chair, ready, out, why)
         self.trace.append(
             (s_meas, self.s_cmd, b, vb, self.vb_cmd, v_user, float(np.linalg.norm(err)))
@@ -859,3 +874,31 @@ def grab_return(t, q, p_tool, front, lift_m: float):
     if len(out) < 2:
         return None, "the grab's recording has no way back"
     return out, info
+
+
+# ------------------------------------------------------------------ the retreat with the chair
+
+# RAMMP-mib-fw 53fe07b MIBconfig.hpp drive_profile_{low,normal,high}: (forward m/s, reverse m/s,
+# turn rad/s) at full stick. In ENABLED the MIB drives set_target(y, -x) (mib_system.cpp
+# apply_stick); in SHARED set_velocity(v, w) divides by these same maxima (the reverse one backing
+# up when set) and drives the same planner, accelerations and limits: a twist of stick_twist() is
+# the stick's ENABLED drive exactly
+MIB_PROFILES = {0: (0.35, 0.35, 1.0), 1: (0.75, 0.4, 1.0), 2: (1.0, 1.0, 3.14159)}
+FINGER_M = 0.03  # the fingertips past the tool point (the held item's extent counts if larger)
+
+
+def stick_twist(x, y, profile) -> tuple:
+    """(linear m/s, angular rad/s) for the stick (x right, y forward, each in [-1, 1]) as the MIB
+    drives it in ENABLED on `profile` (MibStatus.active_profile; unknown: LOW)."""
+    fwd, rev, turn = MIB_PROFILES.get(profile, MIB_PROFILES[0])
+    x = min(max(float(x), -1.0), 1.0)
+    y = min(max(float(y), -1.0), 1.0)
+    return y * (fwd if y >= 0.0 else rev), -x * turn
+
+
+def held_depth(front, p_tool, item) -> float:
+    """How deep (m, + into the fridge past its front) the held item or the fingertips reach, the
+    hand with its tool point at `p_tool` pointing into the fridge: the tool point's depth plus the
+    larger of half the item's depth and FINGER_M."""
+    reach = max(0.5 * float(item.size[0]), FINGER_M)
+    return float(itm.to_front(front, p_tool)[0]) + reach

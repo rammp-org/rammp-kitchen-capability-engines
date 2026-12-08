@@ -53,6 +53,7 @@ from capability_engine import EngineError
 
 from . import approach as ap
 from . import arm_views as av
+from . import body_layers
 from .obstacles import fridge_boxes
 
 RATE_HZ = 100.0
@@ -71,6 +72,9 @@ REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
 RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
 RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their reverse)
 GRAB_LIFT_M = 0.02  # the way back keeps the can this far over where it was grasped
+CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
+BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
+BODY_MARGIN_M = 0.01  # the arm this far from the chair's seat and user (cuRobo's padded boxes)
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
@@ -277,9 +281,14 @@ class BaseLink:
             time.sleep(0.02)
         return True
 
-    def drive(self, vx: float) -> None:
+    def profile(self):
+        """The MIB's active drive profile (MibStatus.active_profile), None before its status."""
+        return getattr(self._shared, "active_profile", None)
+
+    def drive(self, vx: float, wz: float = 0.0) -> None:
         m = self._Twist()
         m.twist.linear.x = float(vx)
+        m.twist.angular.z = float(wz)
         token = getattr(self._shared, "token", None)
         if token is not None:
             m.token = list(token)
@@ -302,9 +311,11 @@ class BaseLink:
 
 class SimCorridor:
     """approach.corridor's ik and clearance on the process's one sim (capability_engine.sim), the
-    fridge's boxes (obstacles.fridge_boxes on the held front) as bodies moved b toward the arm."""
+    fridge's boxes (obstacles.fridge_boxes on the held front) as bodies moved b toward the arm, and
+    the chair's seat and user (body_layers, as cuRobo pads them; they move with the arm): a link
+    BODY_MARGIN_M from those counts as `min_clear` from the fridge (the corridor's one number)."""
 
-    def __init__(self, front, cfg, u, seed):
+    def __init__(self, front, cfg, u, seed, min_clear=0.0):
         import pybullet as pb
 
         from capability_engine import sim
@@ -326,6 +337,8 @@ class SimCorridor:
             self.poses.append((np.asarray(b["position"], dtype=float), list(quat)))
         self._base = (list(base.position), list(base.orientation))
         self._at = None
+        self.min_clear = float(min_clear)
+        self.body_boxes = body_layers.load_boxes()  # raises when missing: never no check
 
     def ik(self, pos, quat):
         q, err = self.sim.solve_ik(self.scene, self.rb, pos, quat, self.seed)
@@ -352,7 +365,14 @@ class SimCorridor:
                     body, p, o, physicsClientId=self.rb.physics_client_id
                 )
             self._at = b
-        return self.sim.clearance(self.rb, q, self.bodies)
+        d, where = self.sim.clearance(self.rb, q, self.bodies)
+        _, d_body, link, box = body_layers.clear_of_body(
+            [q], (self.scene, self.rb), BODY_MARGIN_M, self.body_boxes
+        )
+        as_fridge = d_body - BODY_MARGIN_M + self.min_clear
+        if as_fridge < d:
+            return as_fridge, f"{link} {d_body * 100:.1f} cm from {box} (padded)"
+        return d, where
 
     def close(self):
         for body, _ in self.bodies:
@@ -420,7 +440,7 @@ class ApproachViews:
         # 3 checked on the sim before anything moves: the line, then the arm folding back as the
         # chair closes in to b_max (the tool held in the room)
         q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at: where back returns
-        check = SimCorridor(v._front, self._cfg, fwd, q_back)
+        check = SimCorridor(v._front, self._cfg, fwd, q_back, self.min_clear)
         try:
             t0 = time.monotonic()
             c = ap.corridor(line, 0.0, self.p, check.ik, check.clearance, self.min_clear, b_max=0.0)
@@ -458,7 +478,7 @@ class ApproachViews:
             if planned is None:
                 log.warning(f"approach: refused: no planned move to the intermediate: {why}")
                 return None
-            check = SimCorridor(v._front, self._cfg, fwd, planned.q[-1])
+            check = SimCorridor(v._front, self._cfg, fwd, planned.q[-1], self.min_clear)
             try:
                 fold = ap.fold_check(
                     line.at(line.s_end),
@@ -530,10 +550,10 @@ class ApproachViews:
                     got.update(approach=self.last, chair_moved_m=round(b, 3))
                     if got.get("executed") is not False:
                         if f2 is not None:
-                            self.retreat(item, T_base_S, fwd, b, got, f2)
+                            self.retreat(item, fwd, b, got, f2)
                         else:
                             self._retreat_arm(item, got, grec, rec1, planned)
-                        got["home_after"] = True  # shelf_view: home, then driving handed back
+                        got["home_after"] = True  # shelf_view: home (unless carried), hand back
                     return got
                 io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
                 v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
@@ -542,8 +562,8 @@ class ApproachViews:
         # stream back lets the 7-DoF arm drift in its null space: twin cp3, the upper arm on the
         # seat): the chair home with the arm held still, the fold reversed, the line reversed
         if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
-            io.info("approach: the chair backing out")
-            self._chair_home(f2)
+            io.info("approach: the chair backs out on the stick, the arm still")
+            self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
         if f2 is not None and _moved(rec2):
             io.info("approach: the arm unfolding as it folded")
             self._replay(rec2, "approach: the fold, reversed")
@@ -630,37 +650,169 @@ class ApproachViews:
         )
         self._run(path, label)
 
-    def _chair_home(self, f):
-        """The chair back to where its phase started (f's odometry anchor), the arm held still (no
-        stream: the driver holds the joints), braking in time; the twist with SharedBase's token."""
-        base, p = self._base, self.p
+    def _wheels_back(self, f, item, done, home=False, front=None):
+        """The chair backs while the stick is pulled back (y past -approach_deadzone), at
+        |y| x approach_base_speed_mps at most, and stops when it is let go; the stick's turn and
+        forward are not used. The arm is held still: no stream (the driver holds its joints).
+        Returns b (the chair's progress from f's anchor, odometry) once done(b, d) is true, d how
+        far it has backed. `home`: braking to stop at f's anchor (b = 0). Stale odometry, losing
+        SHARED or a cancel stop the chair (raises)."""
+        base, p, io, v = self._base, self.p, self._io, self._v
         if base is None or not p.base_enabled:
-            return
+            return f.chair_progress()
         x0, y0, h0 = f.odom0
         fwd0 = np.array([math.cos(h0), math.sin(h0)])
-        dt, v_cmd = 1.0 / 20.0, 0.0
-        t_end = time.monotonic() + abs(f.chair_progress()) / max(p.base_speed, 1e-3) * 3.0 + 5.0
+        dt, v_cmd, b_start = 1.0 / BACK_RATE_HZ, 0.0, None
+        name = item.cls.capitalize()
         try:
             while True:
+                v._ctx.checkpoint()
                 got = base.odometry()
                 if got is None or got[1] > ODOM_STALE_S:
                     raise stopped("the chair's odometry stopped")
                 (x, y, _), _ = got
                 b = f.b0 + float(np.array([x - x0, y - y0]) @ fwd0)
-                if b <= p.base_home_tol:
-                    return
-                if time.monotonic() > t_end:
-                    raise stopped(f"the chair is still {b * 100:.0f} cm out after its time")
+                b_start = b if b_start is None else b_start
+                if done(b, b_start - b):
+                    return b
                 why = self._lost()
                 if why:
                     raise stopped(why)
-                want = -min(p.base_speed, math.sqrt(2.0 * p.base_accel * max(b, 0.0)))
-                v_cmd = max(want, v_cmd - p.base_accel * dt)
+                sample = io.stick()
+                sy = 0.0 if sample is None else float(sample[1])
+                want = sy * p.base_speed if sy < -p.deadzone else 0.0
+                if home and want < 0.0:
+                    want = max(want, -math.sqrt(2.0 * p.base_accel * max(b, 0.0)))
+                # up at base_accel, at once to zero when let go (the MIB brakes on its profile)
+                v_cmd = 0.0 if want == 0.0 else max(want, v_cmd - p.base_accel * dt)
                 base.drive(v_cmd)
-                self._v._ctx.checkpoint()
+                msg = "Chair backing up" if v_cmd < 0.0 else "Pull the joystick back"
+                panel = (
+                    f"Pull the joystick back to back the chair out with the {item.cls}."
+                    if front is not None
+                    else "Pull the joystick back to back the chair out."
+                )
+                io.show(self._plain(ap.RETREATING, f"{name}: backing out", msg, panel))
                 time.sleep(dt)
         finally:
             base.stop()
+
+    def _plain(self, phase, title, message, panel, buttons=()):
+        from .shelf_view import Screen
+
+        return Screen(
+            phase, title=title, hints=("v back",), message=message, buttons=buttons, panel=panel
+        )
+
+    def retreat(self, item, fwd, b_grab, got, f2):
+        """After the grab's lift, with the chair (approach_chair): wheels first. The arm is held
+        still (no stream, no compensation); pulling the stick back reverses the chair
+        (approach_base_speed_mps at most, stopping when let go) until odometry puts the held item
+        and the fingertips approach_retreat_clear_m outside the fridge's front. From that tick,
+        without stopping, the carry: the stick drives the chair as in ENABLED (stick_twist on the
+        MIB's active profile: turning, no extra cap), forwarded in SHARED, while the arm goes to
+        the home preset holding the item's tilt (go_to_preset, HOLD_LEVEL), the fridge's and the
+        door's boxes dropped from cuRobo's world (its seat and user layers stay). Done once the
+        arm is there and the stick has been centred CARRY_CENTRED_S: shelf view then hands
+        driving back (ENABLED). A cancel stops the chair (and the arm's move)."""
+        v, log, arm = self._v, self._log, self._v._arm
+        ee = arm.ee_state()
+        R = Rotation.from_quat(ee.orientation).as_matrix()
+        p_tool = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+        fwd = np.asarray(fwd, dtype=float)
+        front_grab = v._front  # as the arm saw it at the grab (the chair b_grab in)
+        clear = float(self._cfg["approach_retreat_clear_m"])
+
+        def out_far(depth):
+            return depth <= -clear
+
+        def done(b, d):
+            return out_far(ap.held_depth(ap.shifted_front(front_grab, d * fwd), p_tool, item))
+
+        d0 = ap.held_depth(front_grab, p_tool, item)
+        log.info(
+            f"retreat: wheels first: the {item.cls} and the fingertips reach {d0 * 100:.0f} cm "
+            f"into the fridge; the chair backs on the stick until they are {clear * 100:.0f} cm out"
+        )
+        b_out = self._wheels_back(f2, item, done, front=front_grab)
+        backed = b_grab - b_out
+        v._front = ap.shifted_front(front_grab, backed * fwd)  # where the arm sees it now
+        log.info(f"retreat: the {item.cls} is out ({backed * 100:.0f} cm backed): the carry")
+        carried = self._carry(item)
+        got["retreat"] = {
+            "wheels_m": round(backed, 3),
+            "clear_m": clear,
+            "carried": carried,
+        }
+        got["carried"] = carried
+
+    def _carry(self, item) -> bool:
+        """The carry (retreat): the arm to the home preset, the tool's tilt held (HOLD_LEVEL), in
+        a thread; meanwhile the stick drives the chair as in ENABLED, forwarded in SHARED at
+        BACK_RATE_HZ. Returns once the arm's move has ended and the stick has been centred
+        CARRY_CENTRED_S: True if the arm reached the carry pose. Exit does not stop the driver's
+        move (no stop short of a cancel): the arm finishes it; the chair keeps following the stick.
+        A cancel stops the chair; losing SHARED stops it (raises)."""
+        import threading
+
+        v, io, base, log = self._v, self._io, self._base, self._log
+        world = getattr(v, "_world", None)
+        result = {}
+
+        def move():
+            try:
+                if world is not None:
+                    world.push([], "the carry: the fridge's boxes dropped")
+                else:
+                    v._arm.set_obstacles([])
+                hold = getattr(rammp_arm, "HOLD_LEVEL", 2)
+                result["ok"] = bool(v._arm.go_to_preset(v.home_preset, orientation_hold=hold))
+                if not result["ok"]:
+                    result["why"] = str(getattr(v._arm, "last_error", ""))
+            except Exception as exc:  # noqa: BLE001 -- reported; the chair loop goes on
+                result["ok"], result["why"] = False, repr(exc)
+
+        th = threading.Thread(target=move, name="carry", daemon=True)
+        th.start()
+        dt, centred_since = 1.0 / BACK_RATE_HZ, None
+        centred_max = float(self._cfg["centred_max"])
+        name = item.cls.capitalize()
+        try:
+            while True:
+                v._ctx.checkpoint()
+                why = self._lost()
+                if why:
+                    raise stopped(why)
+                sample, now = io.stick(), time.monotonic()
+                sx, sy = (0.0, 0.0) if sample is None else (float(sample[0]), float(sample[1]))
+                lin, ang = ap.stick_twist(sx, sy, base.profile())
+                base.drive(lin, ang)
+                if math.hypot(sx, sy) <= centred_max:
+                    centred_since = now if centred_since is None else centred_since
+                else:
+                    centred_since = None
+                if io.button() == EXIT:
+                    log.warning("carry: Exit: the arm's move to its carry pose can't be cut short")
+                arm_done = not th.is_alive()
+                if arm_done and centred_since is not None and now - centred_since >= CARRY_CENTRED_S:
+                    break
+                msg = "Driving" if not arm_done else "Let go of the joystick"
+                io.show(
+                    self._plain(
+                        ap.RETREATING,
+                        f"{name}: carrying",
+                        msg,
+                        f"Drive with the {item.cls}. Let go to finish.",
+                    )
+                )
+                time.sleep(dt)
+        finally:
+            base.stop()
+        if result.get("ok"):
+            log.info(f"carry: the arm holds the {item.cls} at {v.home_preset}, level")
+        else:
+            log.warning(f"carry: the arm did not reach its carry pose: {result.get('why', '')}")
+        return bool(result.get("ok"))
 
     def _plan_intermediate(self, line, q_now):
         """(plan, '') to the line's end pose, the tool as at the look-at, or (None, why): the level
@@ -733,53 +885,6 @@ class ApproachViews:
             # can 2.5 cm high, and a shelf box built from it sat 3.7 cm over the real shelf)
             item = replace(got, bottom=min(float(got.bottom), float(item.bottom)))
         return v.grab(item)
-
-    def retreat(self, item, T_base_S, fwd, b_now, got, f2=None):
-        """After the grab's lift, holding the item: back out along the chair's forward axis from
-        where the hand is to approach_start_out_m in front of the front, by itself at
-        approach_exit_speed_mps, as ONE joint trajectory: the joints corridor_back solved and
-        checked every 2 cm (no Cartesian stream: twin cp3). Then the chair home (f2's anchor),
-        the arm held still."""
-        v, log, arm = self._v, self._log, self._v._arm
-        fwd = np.asarray(fwd, dtype=float)
-        ee = arm.ee_state()
-        R = Rotation.from_quat(ee.orientation).as_matrix()
-        p_tool = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
-        front0 = ap.shifted_front(v._front, b_now * fwd)  # the front with the chair at 0
-        line0 = ap.back_line(p_tool + b_now * fwd, R, front0, fwd, self.p)
-        a_now = line0.s_end - b_now
-        q_now = np.asarray(arm.raw_joints(), dtype=float)
-        check = SimCorridor(front0, self._cfg, fwd, q_now)
-        try:
-            c = ap.corridor_back(
-                line0, b_now, a_now, self.p, check.ik, check.clearance, self.min_clear
-            )
-        finally:
-            check.close()
-        log.info(
-            f"retreat: {a_now * 100:.0f} cm back out by the arm, then the chair "
-            f"{b_now * 100:.0f} cm home; corridor {'clear' if c.ok else 'REFUSED'}, min clearance "
-            f"{c.min_clear * 100:.1f} cm ({c.where})"
-        )
-        if not c.ok:
-            raise stopped(f"no checked way back out with the {item.cls}: {c.why}")
-        path = joint_line([q for _, q in c.joints], 0.02 / max(self.p.exit_speed, 1e-3))
-        if path is not None:
-            path = av.same_turn(path, np.asarray(arm.raw_joints(), dtype=float))
-            off = float(np.max(np.abs(np.asarray(path.q[0]) - arm.raw_joints())))
-            if off > REPLAY_TOL_RAD:
-                raise stopped(f"retreat: the checked path starts {math.degrees(off):.1f} deg off")
-            self._io.info(f"approach: bringing the {item.cls} out")
-            v._execute(path, "retreat: out of the fridge (checked joints)", speed_scale=1.0)
-        if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
-            self._chair_home(f2)
-        b = f2.chair_progress() if f2 is not None else 0.0
-        v._front = ap.shifted_front(front0, -b * fwd) if abs(b) > 0.005 else front0
-        got["retreat"] = {
-            "line_m": round(line0.s_end, 3),
-            "chair_end_m": round(b, 3),
-            "corridor_min_clear_m": round(c.min_clear, 3),
-        }
 
     def _settle(self):
         arm, t_still = self._v._arm, None

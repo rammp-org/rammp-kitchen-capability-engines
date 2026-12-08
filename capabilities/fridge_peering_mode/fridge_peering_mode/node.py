@@ -289,7 +289,7 @@ PARAMS = {
     "approach_reach_handoff_m": 0.60,
     "approach_reach_max_m": 0.68,
     "approach_blend_m": 0.05,
-    "approach_base_speed_mps": 0.08,
+    "approach_base_speed_mps": 0.15,
     "approach_base_accel_mps2": 0.08,
     "approach_base_max_m": 0.15,
     "approach_trim_margin_m": 0.03,
