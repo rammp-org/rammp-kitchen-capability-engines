@@ -60,6 +60,7 @@ from . import geometry as geo
 from . import items as itm
 from . import level as lvl
 from . import pan, poses
+from . import twitch as tw
 from .obstacles import fridge_boxes
 
 SAM3_WAIT_S = 2.0  # for the service to be there
@@ -390,7 +391,8 @@ class _ArmMoves:
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
         self.lookat_level = bool(c.get("lookat_level", False))  # level.py: no camera roll
-        self._level = None
+        self.pan_twitch = bool(c.get("pan_twitch", False))  # twitch.py
+        self._level = self._twitch = None
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
         self.static_tf_timeout_s = float(c["static_tf_timeout_s"])
         self.overview_standoffs = [float(v) for v in c["scan_overview_standoffs_m"]]
@@ -443,7 +445,7 @@ class _ArmMoves:
         self._arm.get_state()
         T_W_G = geo.make_transform(np.eye(3), (0.0, 0.0, rammp_arm.TOOL_Z))
         self._T_cam_G = geo.invert_transform(T_W_cam) @ T_W_G
-        if self.scan_mode == "lookat" and self.lookat_level:
+        if self.scan_mode == "lookat" and (self.lookat_level or self.pan_twitch):
             self._level = self._level or lvl.make(self._arm, self._T_cam_G, T_W_G[2, 3], self._log)
         self._log.info(
             f"shelf view: the tool frame is {np.linalg.norm(self._T_cam_G[:3, 3]):.3f} m from "
@@ -756,6 +758,7 @@ class _ArmMoves:
         return None
 
     def grab(self, item) -> dict:
+        self._twitch_centre()
         q = poses.grab_view(item, self.grab_standoff)
         self._push_world("grab")
         t0 = time.monotonic()
@@ -797,6 +800,7 @@ class _ArmMoves:
         return out
 
     def home(self) -> None:
+        self._twitch_centre()
         self._push_world("home")
         if self._lookat_start is not None:
             self._home_lookat()
@@ -809,6 +813,36 @@ class _ArmMoves:
             why = str(self._arm.last_error)
             if attempt == 2 or not self._unwind_if(why):
                 raise refused(f"going home ({self.home_preset}): {why}")
+
+    def _twitch_prepare(self, items) -> None:
+        """pan_twitch: each item's twitch (twitch.py), after the look-at scan."""
+        if not (self.pan_twitch and self._lookat_start is not None and self._level is not None):
+            return
+        self._push_world("pan twitch")
+        self._twitch = tw.Twitcher(
+            self._arm,
+            self._level,
+            self._cfg,
+            self._arm.raw_joints(),
+            self._log,
+            itm.front_basis(self._front)[1][:, 2],
+        )
+        self._twitch.prepare(items)
+
+    def _twitch_centre(self) -> None:
+        """Twitching stopped and the arm back at the look-at's end (before any other move)."""
+        t, self._twitch = self._twitch, None
+        if t is not None:
+            try:
+                t.centre()
+            except Exception as exc:  # noqa: BLE001 -- home's own route takes it from here
+                self._log.warning(f"pan twitch: no return to the look-at's end ({exc!r})")
+
+    def close(self) -> None:
+        """The run's end (any): no twitch after it. Moves nothing."""
+        t, self._twitch = self._twitch, None
+        if t is not None:
+            t.stop()
 
     def _home_lookat(self) -> None:
         """scan_mode "lookat": home_route() decides. "reverse": a tiny move to the look-at's exact
@@ -1002,6 +1036,7 @@ class PanViews(_ArmMoves):
                 self._log.warning(
                     f"row {r.row_id}: {', '.join(out)} not wholly in its scan image {k + 1}"
                 )
+        self._twitch_prepare([i for r in rows for i in r.items])
         return why
 
     def show_row(self, row_id):
@@ -1013,6 +1048,8 @@ class PanViews(_ArmMoves):
         if k is None:
             return None, None
         st = self.stills[k]
+        if self._twitch is not None and selected is not None:
+            self._twitch.aim(selected.item_id)
         boxes = pan.boxes_on(st, row.items, self._front)
         box = boxes.get(selected.item_id) if selected is not None else None
         return st, pan.crop(

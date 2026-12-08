@@ -497,3 +497,38 @@ def test_lookat_target_source():
     assert lookat_from("auto", False) == "orchestrator"
     assert lookat_from("front", False) == "front"
     assert lookat_from("orchestrator", True) == "orchestrator"
+
+
+class FakeTwitch:
+    def __init__(self, arm):
+        self.arm, self.aimed = arm, []
+
+    def aim(self, item_id):
+        self.aimed.append(item_id)
+
+    def centre(self):
+        self.arm.events.append(("centre",))
+
+    def stop(self):
+        self.arm.events.append(("stop",))
+
+
+def test_pan_twitch_aims_each_selection_and_exit_centres_before_the_reverse():
+    arm = FakeArm()
+    v = views(arm, pan_twitch=True)
+    fake = FakeTwitch(arm)
+    v._twitch_prepare = lambda items: setattr(v, "_twitch", fake)
+    io = FakeIo(buttons=[(1.0, sv.EXIT)])
+    out = sv.ShelfView(v, io, sv.Settings(redetect=False)).run()
+    assert out["ended"] == "exit" and fake.aimed  # the selection shown was aimed at
+    kinds = [e[0] for e in arm.events]
+    assert kinds.index("centre") < len(kinds) - 1 - kinds[::-1].index("execute")  # then reverse
+    assert v._twitch is None
+    v.close()  # nothing left to stop
+
+
+def test_lookat_without_an_arm_model_plans_as_before():
+    arm = FakeArm()  # no robot_description: no Level, plan_to_pose as before
+    v, _, out, _ = run(arm, [(1.0, sv.EXIT)], lookat_level=True, pan_twitch=True)
+    assert out["ended"] == "exit" and v._level is None and v._twitch is None
+    assert any("no arm model" in m for m in v._log.lines)

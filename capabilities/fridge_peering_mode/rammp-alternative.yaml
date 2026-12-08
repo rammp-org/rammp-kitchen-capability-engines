@@ -138,6 +138,9 @@ params:
   pan_max_zoom: 2.0
   pan_margin: 0.05
   pan_live: true
+  pan_twitch: false
+  pan_twitch_max_deg: 4.0
+  pan_twitch_speed: 15.0
   view_standoffs_m: [0.2, 0.45]
   view_margin_m: 0.03
   grab_standoff_m: 0.3
