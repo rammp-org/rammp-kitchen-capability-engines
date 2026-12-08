@@ -30,6 +30,7 @@ def main():
     cli.add_argument("--device", default="0")
     cli.add_argument("--epochs", type=int, default=30)
     cli.add_argument("--batch", type=int, default=32)
+    cli.add_argument("--imgsz", type=int, default=640, help="long side the 640x400 frames are trained at")
     cli.add_argument("--threads", type=int, help="CPU training: ultralytics stops at 8 threads otherwise")
     args = cli.parse_args()
     if args.threads:
@@ -41,7 +42,7 @@ def main():
         device=args.device,
         epochs=args.epochs,
         batch=args.batch,
-        imgsz=640,
+        imgsz=args.imgsz,
         seed=81250,
         workers=8,
         optimizer="AdamW",
