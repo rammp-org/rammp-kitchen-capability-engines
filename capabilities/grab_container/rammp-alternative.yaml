@@ -57,6 +57,13 @@ params:
   # The route a goal without a "route" param takes (the UI's tap sends none): streamed, planned or hybrid
   # (cuRobo to the pre-grasp, a streamed push, a streamed raise; docs/interface.md).
   default_route: streamed
+  # grab_can (a tapped drink cup, a soda can): the grasp point off the can's tracked centre, along the approach and to
+  # its left seen along it (m), and the grip: the force ceiling (0..1) and how far the fingers close at most (0 open
+  # .. 1 closed). Floats: write 0.0, not 0.
+  can_depth_m: 0.061
+  can_lateral_m: -0.021
+  can_grip_force: 0.0
+  can_grip_close: 0.3
   # The approach's angle round the brim from the table's free space (odom3d's /perception/table_clear): the
   # angles in approach_sweep_deg (degrees round the brim from the point nearest the arm's base, counter-clockwise
   # from above; the farthest from 0 first) whose corridor on the table is clear go into the preflight, in that

@@ -38,6 +38,8 @@ GLOBALS = {
     "GRAB",
     "CONTAINER_CLASSES",
     "UI_GRAB",
+    "UI_CAN",
+    "CAN_CLASSES",
     "UI_GRAB_PARAMS",
     "UI_RETRY_STEPS",
     "UI_PROMPT_TIMEOUT_S",
@@ -162,7 +164,8 @@ def load():
         "ui_text": UI_TEXT,
         "grasp": SimpleNamespace(
             Abort=Abort,
-            ROUTES=("streamed", "planned"),
+            ROUTES=("streamed", "planned", "hybrid"),
+            TARGETS=("brim", "can"),
             GRASP_SOURCES=("ring", "gpd"),
             APPROACH_RADIUS_M=0.1,
             approach_yaw=lambda c, around_deg=None: 30.0 if around_deg is None else around_deg,
@@ -700,12 +703,13 @@ def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
     [
         ("food_container", {"grab_by_brim"}),
         ("food container", {"grab_by_brim"}),  # the scene segmenter's class, with its space
+        ("drink cup", {"grab_can"}),  # a soda can: the same grab, the fingers rolled 90 deg
         ("microwave", set()),
         ("table", set()),
-        (None, {"grab_by_brim"}),  # class unknown: every UI action
+        (None, {"grab_by_brim", "grab_can"}),  # class unknown: every UI action
     ],
 )
-def test_availability_offers_only_the_ui_grab_on_the_tupperware(scope, tapped, offered):
+def test_availability_offers_the_ui_grab_by_class(scope, tapped, offered):
     node = scope["Capability"]()
     objects = {} if tapped is None else {"obj": {"perception_class": tapped}}
     assert {a.action_id for a in node.availability("obj", {"objects": objects})} == offered
@@ -921,11 +925,12 @@ def test_a_ui_retry_finds_the_container_itself(scope):
     assert node.selections == [True, False, False]
 
 
-def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
+def test_direct_actions_stay_declared_and_the_tupperware_or_a_can_activates_the_engine(scope):
     cap = scope["Capability"]
-    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_by_brim"}
-    assert set(cap.perception_classes) == {"food_container", "food container"}
-    assert {a.action_id: a.label for a in cap.actions}["grab_by_brim"] == "Grab Tupperware by Brim"
+    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_by_brim", "grab_can"}
+    assert set(cap.perception_classes) == {"food_container", "food container", "drink cup", "drink_cup"}
+    labels = {a.action_id: a.label for a in cap.actions}
+    assert (labels["grab_by_brim"], labels["grab_can"]) == ("Grab Tupperware by Brim", "Grab can")
 
 
 # -- the words -----------------------------------------------------------------------------------------------------
@@ -941,3 +946,26 @@ def test_every_reported_step_has_words():
 def test_an_unknown_failure_keeps_its_own_words():
     what, todo = UI_TEXT.reason("something new broke -- the arm holds where it is")
     assert what == "Something new broke." and todo is None
+
+
+def test_grab_can_runs_the_grab_on_the_can_with_its_own_words(scope):
+    """The drink cup's button: the same one-press grab, with target "can" (always the hybrid route) and the can's
+    panel words."""
+    ctx = FakeCtx()
+    node = make(scope, ctx, steps=[("approach", 30.0), ("grasp", 70.0)])
+    routes = []
+    real_grab = node._grab
+    node._grab = lambda *a, **kw: routes.append((a[7], kw.get("target"))) or real_grab(*a, **kw)
+    node.execute("grab_can", {}, ctx)
+    assert node.calls == [("grab", {"execute": True, "target": "can"})]
+    assert routes == [("hybrid", "can")]
+    assert ctx.sent[0]["title"] == UI_TEXT.CAN["TITLE"]
+    assert any(p["message"] == UI_TEXT.CAN_PHASES["approach"][0] for p in ctx.sent)
+    assert ctx.sent[-1]["message"] == UI_TEXT.CAN["DONE"]
+
+
+def test_a_goal_with_an_unknown_target_is_refused(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    with pytest.raises(EngineError, match="target 'bottle'"):
+        node.execute("grab", {"execute": True, "target": "bottle"}, ctx)
