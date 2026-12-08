@@ -120,7 +120,7 @@ PARAMS = {
     "wrist_color_topic": "/wrist_camera/color/image_raw",
     "wrist_depth_topic": "/wrist_camera/aligned_depth_to_color/image_raw",
     "wrist_camera_info_topic": "/wrist_camera/color/camera_info",
-    "ui_overlay_hz": 10.0,
+    "ui_overlay_hz": 24.0,
     # items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections
     # of the item class at the same place in item_prompt_classes (shown on the feed and in the
     # result); each mask eroded item_mask_erode_px, its depth (the median of the

@@ -24,11 +24,12 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 
 import numpy as np
 import rammp_arm
 
-from . import annotate
+from . import annotate, pan
 from . import items as itm
 from .shelf_view import EXIT, GRAB, SCANNING
 
@@ -38,6 +39,7 @@ BUTTONS = {
     EXIT: {"button_id": EXIT, "label": "Exit"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
+PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
 LIVE_TOL_M, LIVE_TOL_DEG = 0.005, 1.0  # the camera this close to a still's pose: show it live
 
 
@@ -229,6 +231,9 @@ class ShelfFeed:
         self._image = self._info = self._screen = None
         self._stop = threading.Event()
         self._thread = None
+        # the digital pan eased between items and rows; its first frame already moves
+        self._tween = pan.CropTween(PAN_EASE_S, lead=1.0 / self._hz if self._hz > 0 else 0.0)
+        self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
 
     def set(self, screen) -> None:
         with self._lock:
@@ -254,6 +259,13 @@ class ShelfFeed:
         self._stop.set()
         self._thread.join(timeout=2.0)
         self._thread = None
+        if self.render_s:
+            ms = sorted(1000.0 * v for v in self.render_s)
+            self._log.info(
+                f"shelf view's feed: draw per frame {ms[len(ms) // 2]:.1f} ms median, "
+                f"{ms[-1]:.1f} ms max over the last {len(ms)} frames (budget "
+                f"{1000.0 / self._hz:.0f} ms at {self._hz:g} Hz)"
+            )
         self._ctx.set_overlay_visible(False)
 
     def _on_image(self, msg) -> None:  # on the executor: must never block
@@ -273,11 +285,13 @@ class ShelfFeed:
             with self._lock:
                 image, info, screen = self._image, self._info, self._screen
             still = getattr(screen, "still", None)
-            if still is None and (image is None or image is sent):
+            if still is None and (image is None or (image is sent and not animated(screen))):
                 continue
-            sent = image  # a still is drawn every tick: its crop and countdown change
+            sent = image  # an animated screen or a still is drawn every tick
             try:
+                t0 = time.monotonic()
                 self._ctx.publish_overlay_image(self.frame(image, info, screen))
+                self.render_s.append(time.monotonic() - t0)
             except Exception as exc:  # noqa: BLE001 -- a picture only: never the run's problem
                 self._log.warning(f"shelf view's feed: {exc!r}", throttle_duration_sec=10.0)
 
@@ -347,7 +361,12 @@ class ShelfFeed:
         arr, bgr = image_array(image)
         if arr is None:
             return image
-        out = annotate.render(arr, self.overlay(image, info, screen, T, K), bgr=bgr)
+        ov = self.overlay(image, info, screen, T, K)
+        if screen is not None:  # the pan eased (same image: the still, or live where it was taken)
+            key = (id(getattr(screen, "still", None)), arr.shape[:2])
+            full = (0, 0, arr.shape[1], arr.shape[0])
+            ov = replace(ov, crop=self._tween.at(screen.crop, full, key, time.monotonic()))
+        out = annotate.render(arr, ov, bgr=bgr)
         from sensor_msgs.msg import Image
 
         msg = Image()
@@ -358,6 +377,14 @@ class ShelfFeed:
         msg.step = msg.width * 3
         msg.data = out.tobytes()
         return msg
+
+
+def animated(screen) -> bool:
+    """Whether the drawn layer moves by itself (redrawn every tick, not only on a new camera
+    frame): the scanning line, the exit countdown, the pan."""
+    return screen is not None and (
+        screen.phase == SCANNING or screen.countdown is not None or screen.crop is not None
+    )
 
 
 def same_pose(T_a, T_b) -> bool:

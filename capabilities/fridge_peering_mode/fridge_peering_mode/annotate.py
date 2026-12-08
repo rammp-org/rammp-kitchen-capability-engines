@@ -25,7 +25,7 @@ _ON_ACCENT = (14, 15, 16)
 _ITEM = (47, 98, 232)  # series blue: every other item
 _EXIT = (224, 58, 47)  # series red: the exit ring's fill
 _TRACK = (90, 92, 94)  # status off: the exit ring's track
-_SCAN = (26, 156, 192)  # series cyan: the scan line
+_SCAN_GOLD = (255, 194, 61)  # #FFC23D: the scanning line's core (Alex's spec: golden, glowing)
 _BAR_ALPHA = 0.8
 _FONT = cv2.FONT_HERSHEY_DUPLEX
 _SIDES = ("left", "right", "up", "down")
@@ -71,8 +71,7 @@ def render(image: np.ndarray, overlay: Overlay, *, bgr: bool) -> np.ndarray:
         img, to_full, area = _framed(img, to_full, overlay, bgr)
     d = _Draw(img, bgr, area)
     if overlay.scanning is not None:
-        y = int(round((overlay.scanning % 1.0) * (h - 1)))
-        cv2.line(img, (0, y), (w - 1, y), d.c(_SCAN), d.px(3))
+        scan_glow(img, (overlay.scanning % 1.0) * (h - 1), bgr)
     title = d.title_size(overlay.title) if overlay.title else (0, 0)
     if overlay.hints:
         title = (0, 0)  # the title has its own band
@@ -96,6 +95,45 @@ def render(image: np.ndarray, overlay: Overlay, *, bgr: bool) -> np.ndarray:
 
 def _identity(xyxy):
     return xyxy
+
+
+_SPRITES = {}  # (h, w, bgr) -> (the scan line's glow, rows above its core)
+
+
+def _scan_sprite(h: int, w: int, bgr: bool):
+    """The scanning line's light, made once per image size: a golden core (2 px at 480p) with a
+    soft bloom below it and a longer fading trail above it (it sweeps down), as uint8 light to
+    add onto the image."""
+    key = (h, w, bgr)
+    if key not in _SPRITES:
+        s = h / 480.0
+        trail, below, core = max(4, int(90 * s)), max(2, int(16 * s)), max(1, int(1.5 * s))
+        dy = np.arange(-trail, below + 1, dtype=np.float32)
+        a = np.where(
+            dy < 0,
+            0.10 * np.exp(dy / (trail / 2.5)) + 0.45 * np.exp(dy / (5.0 * s + 1.0)),
+            0.55 * np.exp(-dy / (4.0 * s + 1.0)),
+        )
+        a[np.abs(dy) <= core] = 1.0
+        rgb = np.array(_SCAN_GOLD[::-1] if bgr else _SCAN_GOLD, np.float32)
+        col = np.clip(a[:, None] * rgb[None, :], 0, 255).astype(np.uint8)  # rows x 3
+        _SPRITES[key] = (
+            np.ascontiguousarray(np.broadcast_to(col[:, None, :], (len(a), w, 3))),
+            trail,
+        )
+    return _SPRITES[key]
+
+
+def scan_glow(img: np.ndarray, y: float, bgr: bool) -> None:
+    """The scanning line at row y, in place: its light added (saturating) onto the rows it
+    covers only, no full-image work per frame."""
+    h, w = img.shape[:2]
+    sprite, trail = _scan_sprite(h, w, bgr)
+    top = int(round(y)) - trail
+    a, b = max(top, 0), min(top + sprite.shape[0], h)
+    if b > a:
+        roi = img[a:b]
+        cv2.add(roi, sprite[a - top : b - top], dst=roi)
 
 
 def _framed(img, to_full, overlay, bgr):

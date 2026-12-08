@@ -9,7 +9,7 @@ from fridge_peering_mode.annotate import Box, Overlay, render, row_title
 ACCENT = (226, 104, 60)  # alex-style dark accent #e2683c, RGB
 ITEM = (47, 98, 232)  # series blue #2f62e8: every other item
 EXIT_FILL = (224, 58, 47)  # series red #e03a2f: the countdown's filled arc
-SCAN = (26, 156, 192)  # series cyan #1a9cc0: the scan line
+SCAN = (255, 194, 61)  # golden #FFC23D: the scan line's core
 H, W = 480, 640
 
 
@@ -156,6 +156,18 @@ def test_scan_line_follows_the_phase():
         out = render(black(), Overlay(scanning=phase), bgr=False)
         per_row = np.all(out == np.array(SCAN, np.uint8), axis=-1).sum(axis=1)
         assert abs(int(per_row.argmax()) - phase * (H - 1)) <= 6, phase
+
+
+def test_scan_line_glows_golden_with_a_trail_above():
+    y = int(round(0.3 * (H - 1)))  # above the "Scanning the fridge" banner
+    out = render(black(), Overlay(scanning=0.3), bgr=False).astype(int)
+    col = out[:, 5]
+    assert tuple(col[y]) == SCAN  # the core
+    assert col[y - 10].sum() > col[y + 10].sum() > 0  # the trail above outlasts the bloom below
+    assert col[y - 40].sum() > 0 and col[y + 40].sum() == 0
+    assert col[y - 10][0] >= col[y - 10][1] >= col[y - 10][2]  # warm: red >= green >= blue
+    bgr = render(black(), Overlay(scanning=0.3), bgr=True)
+    assert tuple(int(v) for v in bgr[y, 0]) == SCAN[::-1]
 
 
 def test_long_message_wraps():

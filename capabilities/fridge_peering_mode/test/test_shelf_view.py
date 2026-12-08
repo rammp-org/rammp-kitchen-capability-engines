@@ -230,10 +230,27 @@ def test_exit_by_holding_past_each_edge(push, before):
     assert io.handed_back[0] >= t0 + 3.0 + 0.5 - 1e-6
 
 
-def test_letting_go_cancels_the_countdown():
-    io = FakeIo(stick=script((1.0, (0, 0)), (2.0, (-1.0, 0))), buttons=[(4.0, sv.GRAB)])
+@pytest.mark.parametrize(
+    "push, before",
+    [
+        ((-1.0, 0.0), []),
+        ((1.0, 0.0), []),
+        ((0.0, -1.0), []),
+        ((0.0, 1.0), [(1.0, (0, 0)), (1.2, (0, 1.0)), (2.0, (0, 0))]),
+    ],
+)
+def test_letting_go_cancels_the_countdown(push, before):
+    # held 1 s of the 1.5 s, let go: the countdown runs on screen, then stops; no exit
+    t0 = before[-1][0] if before else 1.0
+    io = FakeIo(
+        stick=script(*before, (t0, (0, 0)), (t0 + 1.0, push)), buttons=[(t0 + 3.0, sv.GRAB)]
+    )
     out, _, io = run(io=io)
     assert out["ended"] == "grab"
+    shown = [(t, s.countdown) for t, s in io.screens if s.phase == sv.CHOOSING]
+    running = [c for t, c in shown if c and t0 < t < t0 + 1.0]
+    assert running and running[-1][1] > 0.5
+    assert all(c is None for t, c in shown if t > t0 + 1.1)
 
 
 def test_exit_button():

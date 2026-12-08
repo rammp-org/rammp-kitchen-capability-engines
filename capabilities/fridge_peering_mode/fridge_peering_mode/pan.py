@@ -108,3 +108,44 @@ def overview_standoffs(front, hfov: float, vfov: float, inset: float, standoffs)
         float(front["height"]) / 2 / math.tan(vfov / 2),
     )
     return [float(s) for s in standoffs if float(s) + float(inset) >= need]
+
+
+def ease_in_out(u: float) -> float:
+    """Sine ease-in-out on [0, 1]: moves from the first frame (6.7% at a sixth), stops smooth."""
+    u = min(max(float(u), 0.0), 1.0)
+    return 0.5 - 0.5 * math.cos(math.pi * u)
+
+
+class CropTween:
+    """The crop shown, eased from the old one to a new target over `duration` s (centre and zoom
+    together: both crops have the image's aspect). A new target mid-way starts from where the
+    shown crop is. `lead` (s): how far into the tween its first frame is, so the first frame after
+    a flick already moves. A new image (`key`) or no crop jumps. Pure."""
+
+    def __init__(self, duration: float = 0.25, lead: float = 0.0):
+        self.duration, self.lead = float(duration), float(lead)
+        self._key = None
+        self._from = self._to = None
+        self._t0 = 0.0
+
+    def at(self, target, full, key, now: float):
+        """The crop (x0, y0, x1, y1) to draw now, or None for the whole image. `full`: the whole
+        image as a crop, (0, 0, width, height)."""
+        goal = tuple(float(v) for v in (full if target is None else target))
+        if key != self._key or self._to is None:
+            self._key, self._from, self._to = key, goal, goal
+        elif goal != self._to:
+            self._from, self._to, self._t0 = self.shown(now), goal, now - self.lead
+        out = self.shown(now)
+        if all(abs(a - b) < 0.5 for a, b in zip(out, full, strict=True)):
+            return None
+        return tuple(int(round(v)) for v in out)
+
+    def shown(self, now: float):
+        if self._from is None:
+            return self._to
+        e = ease_in_out((now - self._t0) / self.duration if self.duration > 0 else 1.0)
+        return tuple(a + (b - a) * e for a, b in zip(self._from, self._to, strict=True))
+
+    def moving(self, now: float) -> bool:
+        return self._from != self._to and now - self._t0 < self.duration

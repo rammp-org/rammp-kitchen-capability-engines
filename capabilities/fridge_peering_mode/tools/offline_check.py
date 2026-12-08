@@ -1300,7 +1300,8 @@ def c2(mode, live=True):
         }
         trail["moves_before_grab"] = len([e for e in w.arm.events if e[0] == "execute"])
         trail["overlay_times"] = list(w.ctx.overlay_times[trail["overlays_at_first"] :])
-        trail["crops"] = [(ov.crop, ov.boxes) for _, ov in list(w.drawn) if ov.crop]
+        drawn = [d for d in list(w.drawn) if isinstance(d, tuple)]  # the newest: mid-frame
+        trail["crops"] = [(ov.crop, ov.boxes) for _, ov in drawn if ov.crop]
         time.sleep(0.3)
         w.ctx.button("grab")
 
@@ -1427,7 +1428,7 @@ def c2(mode, live=True):
         f"{len(imgs)} frames, {annotated} drawn on",
     )
     ious = []
-    for t, ov in w.drawn:
+    for t, ov in [d for d in w.drawn if isinstance(d, tuple)]:
         if t in raw:
             truth = mask_boxes(raw[t][1]).values()
             ious += [
