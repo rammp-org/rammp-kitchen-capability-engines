@@ -21,6 +21,7 @@ Nothing here commands the arm.
 
 from __future__ import annotations
 
+import array
 import threading
 import time
 from collections import deque
@@ -41,6 +42,8 @@ BUTTONS = {
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
 LIVE_TOL_M, LIVE_TOL_DEG = 0.005, 1.0  # the camera this close to a still's pose: show it live
+STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
+STAGES_LOG_S = 10.0  # the per-stage times logged this often while the feed runs
 
 
 class Heartbeat:
@@ -237,6 +240,8 @@ class ShelfFeed:
         # the digital pan eased between items and rows; its first frame already moves
         self._tween = pan.CropTween(PAN_EASE_S, lead=1.0 / self._hz if self._hz > 0 else 0.0)
         self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
+        self.stage_s = {k: deque(maxlen=240) for k in STAGES}  # the same, stage by stage
+        self._logged = time.monotonic()
 
     def set(self, screen) -> None:
         with self._lock:
@@ -273,7 +278,18 @@ class ShelfFeed:
                 f"{ms[-1]:.1f} ms max over the last {len(ms)} frames (budget "
                 f"{1000.0 / self._hz:.0f} ms at {self._hz:g} Hz)"
             )
+            self._log.info(self.stages_line())
         self._ctx.set_overlay_visible(False)
+
+    def stages_line(self) -> str:
+        """The last frames' time per stage, median / max ms."""
+        parts = []
+        for k, v in self.stage_s.items():
+            if v:
+                ms = sorted(1000.0 * x for x in v)
+                parts.append(f"{k} {ms[len(ms) // 2]:.1f}/{ms[-1]:.1f}")
+        n = len(self.stage_s["total"])
+        return f"shelf view's feed per stage, median/max ms over {n} frames: " + ", ".join(parts)
 
     def _on_image(self, msg) -> None:  # on the executor: must never block
         with self._lock:
@@ -297,8 +313,18 @@ class ShelfFeed:
             sent = image  # an animated screen or a still is drawn every tick
             try:
                 t0 = time.monotonic()
-                self._ctx.publish_overlay_image(self.frame(image, info, screen))
-                self.render_s.append(time.monotonic() - t0)
+                times = {}
+                msg = self.frame(image, info, screen, times)
+                t1 = time.monotonic()
+                self._ctx.publish_overlay_image(msg)
+                t2 = time.monotonic()
+                times["publish"], times["total"] = t2 - t1, t2 - t0
+                self.render_s.append(t2 - t0)
+                for k, v in times.items():
+                    self.stage_s[k].append(v)
+                if t2 - self._logged >= STAGES_LOG_S:
+                    self._logged = t2
+                    self._log.info(self.stages_line())
             except Exception as exc:  # noqa: BLE001 -- a picture only: never the run's problem
                 self._log.warning(f"shelf view's feed: {exc!r}", throttle_duration_sec=10.0)
 
@@ -361,19 +387,25 @@ class ShelfFeed:
             crop=screen.crop,
         )
 
-    def frame(self, image, info, screen):
+    def frame(self, image, info, screen, times=None):
         """The Screen drawn on `image` (or on its still, see source()), as a new Image (the source's
-        header); the source itself when it can't be drawn on."""
+        header); the source itself when it can't be drawn on. `times`: a dict to put each stage's
+        seconds in (STAGES but publish and total)."""
+        times = {} if times is None else times
+        t = time.monotonic()
         image, T, K = self.source(image, screen)
         arr, bgr = image_array(image)
         if arr is None:
             return image
+        times["source"], t = _lap(t)
         ov = self.overlay(image, info, screen, T, K)
         if screen is not None:  # the pan eased (same image: the still, or live where it was taken)
             key = (id(getattr(screen, "still", None)), arr.shape[:2])
             full = (0, 0, arr.shape[1], arr.shape[0])
             ov = replace(ov, crop=self._tween.at(screen.crop, full, key, time.monotonic()))
+        times["boxes"], t = _lap(t)
         out = annotate.render(arr, ov, bgr=bgr, aspect=self._aspect, height=self._height)
+        times["draw"], t = _lap(t)
         from sensor_msgs.msg import Image
 
         msg = Image()
@@ -382,8 +414,23 @@ class ShelfFeed:
         msg.encoding = "bgr8" if bgr else "rgb8"
         msg.is_bigendian = 0
         msg.step = msg.width * 3
-        msg.data = out.tobytes()
+        msg.data = image_data(out)
+        times["message"], t = _lap(t)
         return msg
+
+
+def image_data(arr: np.ndarray) -> array.array:
+    """An Image's data for `arr`: an array.array('B'), which rclpy's setter takes as it is.
+    Given bytes (or a list) it checks every byte in Python: ~60 ms for a 720 x 720 frame on a
+    laptop, ~380 ms on the Jetson (the 12-08 chair run's 2.5 fps feed)."""
+    data = array.array("B")
+    data.frombytes(np.ascontiguousarray(arr).data)
+    return data
+
+
+def _lap(t0):
+    t = time.monotonic()
+    return t - t0, t
 
 
 def animated(screen) -> bool:
