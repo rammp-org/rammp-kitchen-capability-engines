@@ -80,3 +80,90 @@ def test_the_taken_part_of_the_top_is_table_where_the_container_cannot_go():
 
     assert from_patch(bare.free).min() < 0.01  # free there on the bare table
     assert from_patch(v.free).min() >= 0.10 + R + 0.03 - 0.015  # now the footprint and the clearance from the patch
+
+
+def _tap(v, x, y, size=(800, 500), stream=table_view.OVERLAY_STREAM):
+    """The image_tapped event of a tap on the table point (x, y) of `v`'s picture streamed at `size`."""
+    ((u, w),), _ = table_view.project(v, [[x, y, float(spots.plane_z(v.plane, x, y))]])
+    return {
+        "type": "image_tapped",
+        "stream_id": stream,
+        "tap_point": [u * size[0] / v.size[0], w * size[1] / v.size[1]],
+        "image_size": list(size),
+    }
+
+
+def _free_far_from_spot(v, min_m=0.12):
+    ii, jj = np.nonzero(v.free)
+    xs, ys = v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell
+    k = int(np.argmax(np.hypot(xs - v.spot["x"], ys - v.spot["y"])))
+    assert np.hypot(xs[k] - v.spot["x"], ys[k] - v.spot["y"]) > min_m
+    return float(xs[k]), float(ys[k])
+
+
+def test_a_tap_on_the_picture_is_the_table_point_under_it():
+    """A tap on a green part of the picture (any streamed size) is the spot there, to within a grid cell."""
+    v = view()
+    x, y = _free_far_from_spot(v)
+    for size in ((800, 500), (640, 400), (1280, 800)):
+        spot, why = table_view.tapped(v, _tap(v, x, y, size))
+        assert not why and np.hypot(spot["x"] - x, spot["y"] - y) <= v.cell
+        assert spot["z"] == pytest.approx(spots.MOCK_TABLE["z"], abs=0.002)
+
+
+def test_a_tap_just_off_the_green_snaps_to_where_the_container_fits():
+    v = view()
+    x, y = _free_far_from_spot(v)
+    ii, jj = np.nonzero(v.free)
+    # a point 2 cm outside the free area, along the direction away from the free cells' middle
+    mid = np.array([v.lo[0] + (ii.mean() + 0.5) * v.cell, v.lo[1] + (jj.mean() + 0.5) * v.cell])
+    d = (np.array([x, y]) - mid) / np.linalg.norm(np.array([x, y]) - mid)
+    p = np.array([x, y])
+    while True:  # walk out to the first point not on a free cell, then 1.5 cm further
+        ij = np.floor((p - v.lo) / v.cell).astype(int)
+        if not v.free[ij[0], ij[1]]:
+            break
+        p = p + d * 0.005
+    p = p + d * 0.015
+    spot, why = table_view.tapped(v, _tap(v, *p))
+    assert not why and np.hypot(spot["x"] - p[0], spot["y"] - p[1]) <= table_view.TAP_SNAP_M
+    ij = np.floor((np.array([spot["x"], spot["y"]]) - v.lo) / v.cell).astype(int)
+    assert v.free[ij[0], ij[1]]
+
+
+def test_a_tap_where_the_container_does_not_fit_or_off_the_table_is_said():
+    v = view()
+    _, (x0, y0), (x1, y1), _ = spots.MOCK_BOXES[0]  # on top of an object on the table
+    spot, why = table_view.tapped(v, _tap(v, (x0 + x1) / 2, (y0 + y1) / 2))
+    assert spot is None and "doesn't fit" in why
+    corner = {
+        "type": "image_tapped",
+        "stream_id": table_view.OVERLAY_STREAM,
+        "tap_point": [2.0, 2.0],
+        "image_size": [800, 500],
+    }
+    spot, why = table_view.tapped(v, corner)  # the picture's corner: above the horizon or past the table
+    assert spot is None and ("isn't on the table" in why or "doesn't fit" in why)
+    spot, why = table_view.tapped(v, {**corner, "stream_id": "camera/wrist/color"})
+    assert spot is None and "doesn't read" in why
+    spot, why = table_view.tapped(v, {"type": "image_tapped", "stream_id": table_view.OVERLAY_STREAM})
+    assert spot is None and "without a point" in why
+
+
+def test_a_tap_on_the_scene_cameras_image_is_the_table_point_under_it():
+    """With the overlay switched to the scene camera, the tap is in that camera's pixels."""
+    sc = spots.synthetic_scene()
+    v = view(sc)
+    x, y = _free_far_from_spot(v)
+    p = np.array([x, y, float(spots.plane_z(v.plane, x, y)), 1.0])
+    q = np.linalg.inv(sc.T) @ p
+    u, w = sc.K[0, 0] * q[0] / q[2] + sc.K[0, 2], sc.K[1, 1] * q[1] / q[2] + sc.K[1, 2]
+    h_img, w_img = sc.depth_m.shape
+    event = {
+        "type": "image_tapped",
+        "stream_id": table_view.SCENE_STREAM,
+        "tap_point": [u / 2, w / 2],
+        "image_size": [w_img / 2, h_img / 2],
+    }  # streamed at half size
+    spot, why = table_view.tapped(v, event)
+    assert not why and np.hypot(spot["x"] - x, spot["y"] - y) <= v.cell

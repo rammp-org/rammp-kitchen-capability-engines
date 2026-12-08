@@ -14,6 +14,9 @@ frames without ROS.
 5. the picture: the frames' coloured points (5 mm voxels), free table tinted green, from a virtual camera
    `eye_offset` from the middle of the seen table, looking at it.
 `with_ring(view, x, y, radius)` is the picture with the container's outline at (x, y).
+`tapped(view, event)` is the spot under a tap on the UI's camera overlay (RunUI.ask's `on_image_tap` event), on the
+picker's picture or on the scene camera's image: the free cell nearest the tapped point of the table, within
+TAP_SNAP_M.
 """
 
 from types import SimpleNamespace
@@ -23,6 +26,9 @@ from scipy import ndimage
 
 from . import spots
 
+OVERLAY_STREAM = "engine/overlay"  # a tap on this run's own overlay feed: the picker's picture
+SCENE_STREAM = "camera/scene/color"  # ... on the scene camera's image, when the user switched the overlay to it
+TAP_SNAP_M = 0.03  # a tap this close to where the container fits picks the nearest place it fits (a fingertip)
 GREEN = np.array([40.0, 220.0, 90.0])
 RING = np.array([255, 230, 60], dtype=np.uint8)
 BACKGROUND = 28
@@ -97,6 +103,9 @@ def fuse(
         table_pts.append(pts[on_table])
         frames.append((pts, colour, on_table, taken))
     view = SimpleNamespace(problem="", plane=None, tilt_deg=None, inliers=np.zeros((0, 3)), spot=None, image=None)
+    if scenes:  # the scene camera, for taps on its image (`tapped`): the newest frame's
+        last = scenes[-1]
+        view.camera = (last.K, last.T, (last.depth_m.shape[1], last.depth_m.shape[0]))
     table_pts = np.vstack(table_pts) if table_pts else np.zeros((0, 3))
     if len(table_pts) < min_table_points:
         view.problem = "the table's mask covers too little of the scene camera's depth"
@@ -184,6 +193,60 @@ def fuse(
     if view.spot is None:
         view.problem = "no free spot big enough for the container within the arm's reach"
     return view
+
+
+def tapped(view, event, snap=TAP_SNAP_M):
+    """(spot, why) for a tap on the UI's camera overlay (`event`: RunUI.ask's on_image_tap event, `tap_point` [x, y]
+    in pixels of its `image_size` [width, height] frame of `stream_id`). spot: {x, y, z} of the free cell (where the
+    container's centre can go) nearest the table point under the tap, within `snap`; else None and `why`, in words
+    for the user (off the table, not where the container fits, a stream it can't read)."""
+    if view.plane is None or getattr(view, "free", None) is None:
+        return None, "there is no picture of the table to tap on"
+    try:
+        u, v = (float(x) for x in event["tap_point"])
+        w_img, h_img = (float(x) for x in event["image_size"])
+    except (KeyError, TypeError, ValueError):
+        return None, "the tap came without a point on the picture"
+    stream = event.get("stream_id", OVERLAY_STREAM)
+    if stream == OVERLAY_STREAM:  # the picture's virtual camera (fuse step 5): f, centred, square pixels
+        w, h = view.size
+        u, v = u * w / w_img, v * h / h_img
+        ray, eye = view.T[:3, :3] @ np.array([(u - w / 2) / view.f, (v - h / 2) / view.f, 1.0]), view.T[:3, 3]
+    elif stream == SCENE_STREAM and getattr(view, "camera", None) is not None:
+        K, T, (w, h) = view.camera
+        u, v = u * w / w_img, v * h / h_img
+        ray, eye = T[:3, :3] @ np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0]), T[:3, 3]
+    else:
+        return None, f"a tap on {stream!r}, which the picker doesn't read: tap the table's picture"
+    a, b, c = view.plane  # z = a x + b y + c: where eye + s ray meets it
+    denom = ray[2] - a * ray[0] - b * ray[1]
+    if abs(denom) < 1e-9:
+        return None, "that tap isn't on the table"
+    s = (a * eye[0] + b * eye[1] + c - eye[2]) / denom
+    if s <= 0:
+        return None, "that tap isn't on the table"
+    x, y = float(eye[0] + s * ray[0]), float(eye[1] + s * ray[1])
+    ij = np.floor((np.array([x, y]) - view.lo) / view.cell).astype(int)
+    inside = (ij >= 0).all() and ij[0] < view.free.shape[0] and ij[1] < view.free.shape[1]
+    r = int(np.ceil(snap / view.cell))
+    a0, b0 = ij - r
+    win = view.free[max(a0, 0) : max(ij[0] + r + 1, 0), max(b0, 0) : max(ij[1] + r + 1, 0)]
+    if win.size and win.any():
+        ii, jj = np.nonzero(win)
+        ii, jj = ii + max(a0, 0), jj + max(b0, 0)
+        cx = view.lo[0] + (ii + 0.5) * view.cell
+        cy = view.lo[1] + (jj + 0.5) * view.cell
+        d = np.hypot(cx - x, cy - y)
+        k = int(np.argmin(d))
+        if d[k] <= snap:
+            sx, sy = float(cx[k]), float(cy[k])
+            return dict(x=round(sx, 4), y=round(sy, 4), z=float(spots.plane_z(view.plane, sx, sy))), ""
+    if inside:
+        k = max(1, int(np.ceil(0.03 / view.cell)))  # on something standing on the table, or right beside it
+        near = view.obstacles[max(ij[0] - k, 0) : ij[0] + k + 1, max(ij[1] - k, 0) : ij[1] + k + 1]
+        if view.table[ij[0], ij[1]] or near.any():
+            return None, "the container doesn't fit there (green is where it fits)"
+    return None, "that tap isn't on the table"
 
 
 def _splat(view, points, colours, splat):

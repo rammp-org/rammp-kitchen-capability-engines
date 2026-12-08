@@ -639,9 +639,11 @@ class Capability(CapabilityEngine):
 
     def _pick_spot_view(self, pctx, run_ui, note=""):
         """The picker as a picture (table_view.py) on the UI's overlay feed: the table, where the container fits
-        (green), its outline at the free spot with the most room. Place here places there; Look again looks
-        again; Use marked spot (if a valid one is saved). Returns the place's params, as _pick_spot does.
-        Standalone: the marked spot (mock: the spot shown), else refused."""
+        (green), its outline at the free spot with the most room. A tap on the picture (or on the scene camera's
+        image, if the user switched the overlay to it) moves the outline to where it was tapped, if the container
+        fits there (table_view.tapped); a tap where it doesn't says so and leaves the outline. Place here places
+        at the outline; Look again looks again; Use marked spot (if a valid one is saved). Returns the place's
+        params, as _pick_spot does. Standalone: the marked spot (mock: the spot shown), else refused."""
         marked = self._marked_spot()
         overlay = _Overlay(run_ui, self.get_logger())
         try:
@@ -652,15 +654,34 @@ class Capability(CapabilityEngine):
                 finally:
                     run_ui.quiet()
                 spot = None if view.problem else view.spot
+                radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                 if view.image is not None:
-                    radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                     overlay.show(table_view.with_ring(view, spot["x"], spot["y"], radius) if spot else view.image)
                 if spot:
                     buttons, message = [ui.PLACE, ui.LOOK], ui.view_message(note)
                 else:
                     buttons, message = [ui.LOOK], ui.no_spot_message(view.problem, marked is not None, note)
                 buttons += [ui.MARKED] if marked is not None else []
-                answer = run_ui.ask(message, buttons)
+                chosen = {"spot": spot, "how": "the free spot with the most room"}
+
+                def on_image_tap(event, view=view, chosen=chosen, radius=radius):
+                    tapped, why = table_view.tapped(view, event)
+                    where = f"{event.get('stream_id')} at {event.get('tap_point')} of {event.get('image_size')}"
+                    if tapped is None:
+                        self.get_logger().info(f"place_here: tap on {where}: {why}")
+                        run_ui.select_object(None, message=ui.tap_refused_message(why))
+                        return
+                    self.get_logger().info(
+                        f"place_here: tap on {where} -> spot x={tapped['x']:.3f} y={tapped['y']:.3f}"
+                    )
+                    chosen["spot"], chosen["how"] = tapped, "where the user tapped"
+                    overlay.show(table_view.with_ring(view, tapped["x"], tapped["y"], radius))
+                    run_ui.select_object(None, message=ui.VIEW_TAPPED)
+
+                # taps only with a spot on offer: no green to tap otherwise, or the look's checks (the camera against
+                # the arm) refused it
+                answer = run_ui.ask(message, buttons, on_image_tap=on_image_tap if spot else None)
+                spot = chosen["spot"]
                 note = ""
                 if answer is None:
                     if run_ui.connected:
@@ -679,9 +700,9 @@ class Capability(CapabilityEngine):
                 if answer == ui.PLACE["button_id"] and spot:
                     table_z = spot["z"] + float(self.cfg["table_z_bias"])
                     self.get_logger().info(
-                        f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
-                        f"+{self.cfg['table_z_bias']:.3f} bias), from the table ({view.source}) over {view.frames} "
-                        "frames"
+                        f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f} ({chosen['how']}), table z "
+                        f"{table_z:.3f} (incl. +{self.cfg['table_z_bias']:.3f} bias), from the table ({view.source}) "
+                        f"over {view.frames} frames"
                     )
                     return dict(x=spot["x"], y=spot["y"], table_z=table_z)
         finally:

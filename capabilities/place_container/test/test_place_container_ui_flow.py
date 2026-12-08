@@ -466,6 +466,65 @@ def test_the_picture_picker_shows_the_spot_and_places_there(make):
     assert looking and [b["label"] for b in looking[0]["panel"]["buttons"]] == ["Stop"]  # Stop works while it looks
 
 
+def _picker_view():
+    """The view the mock picker shows (node._fuse on the made-up table)."""
+    return table_view.fuse(
+        [spots.synthetic_scene()],
+        footprint_r=PLAN.BOWL_RADIUS + PLAN.LIP_WIDTH,
+        edge_margin=CFG["spot_edge_margin"],
+        clearance=CFG["spot_clearance"],
+        reach=tuple(CFG["reach"]),
+        max_tilt_deg=CFG["max_table_tilt_deg"],
+    )
+
+
+def _image_tap(v, x, y, size=(640, 400)):
+    ((u, w),), _ = table_view.project(v, [[x, y, float(spots.plane_z(v.plane, x, y))]])
+    return {
+        "type": "image_tapped",
+        "stream_id": "engine/overlay",
+        "tap_point": [u * size[0] / 800, w * size[1] / 500],
+        "image_size": list(size),
+    }
+
+
+def test_a_tap_on_the_picture_moves_the_spot_and_places_there(make):
+    """The user taps a green part of the picture away from the offered spot: the outline moves there (a new
+    overlay frame), the panel says so, and Place here places at the tapped spot."""
+    v = _picker_view()
+    ii, jj = np.nonzero(v.free)
+    xs, ys = v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell
+    k = int(np.argmax(np.hypot(xs - v.spot["x"], ys - v.spot["y"])))
+    x, y = float(xs[k]), float(ys[k])
+    assert np.hypot(x - v.spot["x"], y - v.spot["y"]) > 0.12
+    node, ctx = make([[_image_tap(v, x, y)], [press("place")]])
+    node.cfg["picker_view"] = True
+    node._place_here({}, ctx)
+    _, params, _ = node._act.call_args.args
+    assert np.hypot(params["x"] - x, params["y"] - y) <= v.cell + 1e-6
+    assert params["table_z"] == pytest.approx(spots.MOCK_TABLE["z"] + CFG["table_z_bias"], abs=0.003)
+    assert ui.VIEW_TAPPED in [p["message"] for p in ctx.panels()]
+    assert len(ctx.overlays) >= 2  # the picture again, with the outline where it was tapped
+    assert not np.array_equal(
+        ctx.overlays[0].data if hasattr(ctx.overlays[0], "data") else ctx.overlays[0],
+        ctx.overlays[-1].data if hasattr(ctx.overlays[-1], "data") else ctx.overlays[-1],
+    )
+
+
+def test_a_tap_where_the_container_does_not_fit_keeps_the_spot(make):
+    """A tap on an object on the table: the panel says the container doesn't fit there, and Place here places at
+    the spot that was offered."""
+    v = _picker_view()
+    _, (x0, y0), (x1, y1), _ = spots.MOCK_BOXES[0]
+    node, ctx = make([[_image_tap(v, (x0 + x1) / 2, (y0 + y1) / 2)], [press("place")]])
+    node.cfg["picker_view"] = True
+    node._place_here({}, ctx)
+    _, params, _ = node._act.call_args.args
+    assert np.hypot(params["x"] - v.spot["x"], params["y"] - v.spot["y"]) < 1e-3
+    refused = [p["message"] for p in ctx.panels() if "doesn't fit" in p["message"]]
+    assert refused and "tap inside the green" in refused[0]
+
+
 def test_the_picture_picker_looks_again(make):
     node, ctx = make([[press("look")], [press("place")]])
     node.cfg["picker_view"] = True
