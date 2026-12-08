@@ -99,7 +99,9 @@ def test_can_grasp_point_is_70pc_up_the_can_plus_the_chosen_depth_along_80_deg()
     q = to_front(FRONT, p) - to_front(FRONT, CAN.center)
     tilt = math.radians(sg.CAN_TILT_DEG)
     up = (0.7 - 0.5) * CAN.size[2]  # the centre is half way up; Alex: 70 % up
-    assert q == pytest.approx([0.04 * math.sin(tilt), 0.0, -0.04 * math.cos(tilt) + up])
+    d = CFG["grab_can_depth_m"]  # -0.01: the pads on the axis (twin ip1: 0.04 put the palm on it)
+    assert d == pytest.approx(-0.01)
+    assert q == pytest.approx([d * math.sin(tilt), 0.0, -d * math.cos(tilt) + up])
     # the twin's cp4 can: 12.2 cm tall on the shelf at 0.388: grasped at 0.388 + 0.0854
     c = sg.can_centre(CAN, FRONT, CFG)
     assert c[2] - (CAN.center[2] - CAN.size[2] / 2) == pytest.approx(0.7 * CAN.size[2])
@@ -111,13 +113,14 @@ def test_container_point_is_its_face_at_brim_height_over_its_shelf():
 
 
 def test_from_the_scan_park_a_deep_item_is_past_the_reach_and_says_how_much_closer():
-    deep = item("can", depth=0.28)
+    deep = item("can", depth=0.30)
     ok, why = sg.can_reach(deep, FRONT, CFG)
     d = sg.reach_distance(deep, FRONT, CFG)
-    assert not ok and d == pytest.approx(0.835 + 0.28 + 0.033 + 0.039, abs=0.01)
+    # the face, the radius, the tool -0.01 along 80 deg (the pads on the axis)
+    assert not ok and d == pytest.approx(0.835 + 0.30 + 0.033 - 0.0098, abs=0.01)
     assert f"({d - 1.15:.2f} m closer)" in why
     closer = near(d - 1.1)
-    assert sg.can_reach(item("can", depth=0.28, front=closer), closer, CFG) == (True, "")
+    assert sg.can_reach(item("can", depth=0.30, front=closer), closer, CFG) == (True, "")
 
 
 def test_too_close_is_refused_too():
@@ -328,7 +331,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
     assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
-    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.01), 20.0))
+    assert consts == pytest.approx((-0.01, 0.0, min(0.15, room - 0.01), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
     assert grasp.PRE_J2_MAX_DEG == -40.0
     ((label, names),) = world.pushed
@@ -396,7 +399,7 @@ def test_refused_after_the_arm_moved_is_grab_failed_and_constants_put_back(it, s
 
 def test_not_ready_and_a_refused_world_move_nothing():
     with pytest.raises(sg.GrabRefused, match="closer"):
-        grab(item("can", depth=0.28), front=FRONT)
+        grab(item("can", depth=0.30), front=FRONT)
     with pytest.raises(sg.GrabRefused, match="cuRobo"):
         grab(CAN, world=World(ok=False))
 
@@ -751,3 +754,17 @@ def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_p
     assert rec["why"] == "no cup seen" and rec["detections"][0]["cls"] == "can"
     assert rec["expected_box_px"] == [70.0, 5.0, 90.0, 20.0]
     assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame
+
+
+def test_the_back_wall_moves_behind_a_can_that_reads_into_it_up_to_8_cm():
+    """Chair 12-08: can_1 re-measured with its far side 2.5 cm past the modelled back wall's face:
+    the wall moves 1 cm behind it (the measurement beats the model); past 8 cm, refused."""
+    inner = CFG["obstacle_body_depth_m"] - CFG["obstacle_wall_m"]
+    clear = item("can", depth=inner - 0.066 - 0.02)  # 2 cm off the wall: as it is
+    assert sg.back_wall_fit(clear, FRONT, CFG) == (CFG, "")
+    deep = item("can", depth=inner - 0.066 + 0.025, iid="can_1")
+    cfg, note = sg.back_wall_fit(deep, FRONT, CFG)
+    assert cfg["obstacle_body_depth_m"] == pytest.approx(CFG["obstacle_body_depth_m"] + 0.035)
+    assert "back wall moved 3.5 cm behind can_1" in note and CFG["obstacle_body_depth_m"] == 0.3683
+    with pytest.raises(sg.GrabRefused, match="into the back wall"):
+        sg.back_wall_fit(item("can", depth=inner + 0.02), FRONT, CFG)

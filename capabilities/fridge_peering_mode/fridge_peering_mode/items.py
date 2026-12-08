@@ -30,6 +30,7 @@ import numpy as np
 
 MAX_POINTS = 4000  # mask points used per item (subsampled)
 MIN_POINTS = 20
+ROUND = ("can", "cup")  # classes as deep as wide (item_from_points)
 FRONT_PCT = 10.0  # the item's face: this percentile of its points along n
 EXTENT_PCT = (5.0, 95.0)  # its extents: between these percentiles
 EDGE_PX = 2  # a mask's box within this of the image's edge: the item may run on past it
@@ -182,7 +183,10 @@ def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
     lo, hi = np.percentile(q, EXTENT_PCT, axis=0)
     face = float(np.percentile(q[:, 0], FRONT_PCT))
     width, tall = float(hi[1] - lo[1]), float(hi[2] - lo[2])
-    deep = max(float(hi[0] - face), width)
+    # a can or a cup is round: as deep as wide, its axis half its width behind its face. Its
+    # points can't span more along n than its radius, so more is what lies behind it within the
+    # outlier cut (the back wall a can stands against: chair 12-08, can_1 2.5 cm "into" it)
+    deep = width if str(cls) in ROUND else max(float(hi[0] - face), width)
     c = np.array([face + deep / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0])
     return Item(
         item_id=item_id,

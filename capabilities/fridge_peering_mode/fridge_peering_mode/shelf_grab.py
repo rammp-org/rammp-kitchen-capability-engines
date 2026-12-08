@@ -87,7 +87,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.04,
+    "grab_can_depth_m": -0.01,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
     "grab_headroom_margin_m": 0.01,
@@ -183,6 +183,38 @@ def headroom(item, front, cfg, above=None) -> float:
     if above is not None:
         return float(above) - float(cfg["grab_shelf_thickness_m"]) - top
     return float(front["height"]) / 2.0 - float(cfg["obstacle_wall_m"]) - top
+
+
+BACK_WALL_MARGIN_M = 0.005  # an item's far side this close to the back wall's inner face: move it
+BACK_WALL_GAP_M = 0.01  # the moved back wall's inner face this far behind the item's far side
+BACK_WALL_MOVE_MAX_M = 0.08  # further than this: the item reads into the wall, refused
+
+
+def back_wall_fit(item, front, cfg):
+    """(cfg, note): cfg with obstacle_body_depth_m deepened so the back wall's inner face is
+    BACK_WALL_GAP_M behind the item's far side (its depth plus its box's depth along n) when that
+    side reads within BACK_WALL_MARGIN_M of it or past it (chair 12-08: can_1 2.5 cm into the
+    modelled wall; the measurement beats the model); note '' when it is not moved. GrabRefused when
+    the move would be more than BACK_WALL_MOVE_MAX_M."""
+    from .items import to_front
+
+    depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
+    inner = depth - wall
+    centre_depth = float(to_front(front, np.asarray(item.center, dtype=float))[0])
+    far = max(float(item.depth) + float(item.size[0]), centre_depth + 0.5 * float(item.size[0]))
+    if far <= inner - BACK_WALL_MARGIN_M:
+        return cfg, ""
+    move = far + BACK_WALL_GAP_M - inner
+    if move > BACK_WALL_MOVE_MAX_M:
+        raise GrabRefused(
+            f"the {item.cls} reads {(far - inner) * 100:.1f} cm into the back wall (its far side "
+            f"{far:.3f} m in, the wall's face {inner:.3f} m)"
+        )
+    note = (
+        f"the back wall moved {move * 100:.1f} cm behind {item.item_id} (the measurement beats "
+        f"the model: its far side {far:.3f} m in, the wall's face was {inner:.3f} m)"
+    )
+    return {**cfg, "obstacle_body_depth_m": depth + move}, note
 
 
 def above_note(item, front, cfg, above) -> str:
@@ -445,6 +477,9 @@ def grab_selected(
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
+    cfg, moved = back_wall_fit(item, front, cfg)
+    if moved:
+        log(f"grab: {moved}")
     if libs is None and presolve is None:
         presolve = presolve_pres
     grasp, take_out, place_motion, collision_world = libs or _libs()
