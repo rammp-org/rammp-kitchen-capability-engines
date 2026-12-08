@@ -647,7 +647,7 @@ def test_the_planner_is_sent_the_table_box_before_the_plans_and_an_empty_scene_a
     client, sent = ctx.client, []
     client.world_held = None
     client._send_boxes = lambda boxes, timeout_s=10.0: (sent.append([b["name"] for b in boxes]), (True, "ok"))[1]
-    client.set_world = lambda world: PlannerClient.set_world(client, world)
+    client.set_world = lambda world, timeout_s=10.0: PlannerClient.set_world(client, world, timeout_s)
     client.planner_own_world = lambda: PlannerClient.planner_own_world(client)
 
     class AsPlanLeg(Planner):

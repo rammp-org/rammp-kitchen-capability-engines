@@ -1595,7 +1595,7 @@ class PlannerClient:
         return "failed", info
 
     # -- services / gripper ------------------------------------------------
-    def set_world(self, world):
+    def set_world(self, world, timeout_s=10.0):
         """Box opening sends the planner no world (worlds.py): it plans in
         the one its deployment started it with, world_empty.yaml on flatbot.
         Kept as the one place every plan and replan asks, so nothing is
@@ -1613,7 +1613,8 @@ class PlannerClient:
         behind. A table box the planner refuses (another planning frame,
         say) is said once and HOME is planned as without one. So is one that
         gets no answer, which may still land: it counts as held, and is
-        cleared when the plans are made (planner_own_world)."""
+        cleared when the plans are made (planner_own_world). `timeout_s`
+        is _send_boxes's."""
         from box_opening import worlds
 
         want = str(world)
@@ -1624,17 +1625,19 @@ class PlannerClient:
             return True, "held"
         box = worlds.table_box(want)
         if box is not None:
-            ok, msg = self._send_boxes([box])
+            # held from before it is sent: should the wait for its answer raise, the box is still cleared
+            was, self.world_held = self.world_held, want
+            ok, msg = self._send_boxes([box], timeout_s)
             if not ok and not getattr(self, "_table_box_refused", False):
                 self._table_box_refused = True
                 log.info("[client] the planner did not take the table box (%s): HOME is planned without it" % msg)
             if ok is not False:
-                self.world_held = want
                 return True, msg
+            self.world_held = was
             want = worlds.PLANNER_WORLD  # refused: the planner keeps the boxes it had
             if want == self.world_held:
                 return True, "the planner keeps its own world: %s" % msg
-        ok, msg = self._send_boxes([])
+        ok, msg = self._send_boxes([], timeout_s)
         if ok:
             self.world_held = want
             return True, msg
@@ -1646,9 +1649,10 @@ class PlannerClient:
         """(ok, message) of the planner's update_scene with `boxes` (world obstacles' dicts, upright, in the
         planning frame) as ALL the boxes added to its world: an empty list clears them. Its own world stays,
         and it pads each box as it pads that. ok False: refused, or never sent (no service), and the planner
-        keeps the boxes it had; None: no answer in `timeout_s`, and the request may still land. A service
-        call and nothing else: no goal goes to the arm."""
-        if UpdateScene is None or not self._update_scene.wait_for_service(timeout_sec=2.0):
+        keeps the boxes it had; None: no answer in `timeout_s`, and the request may still land. The service
+        is waited for 2 s first, or `timeout_s` where that is less (the exit clear's). A service call and
+        nothing else: no goal goes to the arm."""
+        if UpdateScene is None or not self._update_scene.wait_for_service(timeout_sec=min(2.0, timeout_s)):
             return False, "no update_scene service"
         req = UpdateScene.Request(frame_id=self._base_frame, replace=True)
         for b in boxes:
@@ -1663,14 +1667,14 @@ class PlannerClient:
             return None, "update_scene did not answer in %.0f s" % timeout_s
         return bool(res.success), str(res.message or "")
 
-    def planner_own_world(self):
+    def planner_own_world(self, timeout_s=10.0):
         """Clear the table box if this client may have left it in the planner (after a way HOME is planned or
-        re-planned, and as a run ends: cli_common.init_runtime). Nothing is sent where the planner holds none
-        of box opening's."""
+        re-planned, and as a run ends: cli_common.init_runtime, with a `timeout_s` that fits the node's
+        kill). Nothing is sent where the planner holds none of box opening's."""
         from box_opening import worlds
 
         if worlds.table_box_on() and worlds.table_box(self.world_held) is not None:
-            self.set_world(worlds.PLANNER_WORLD)
+            self.set_world(worlds.PLANNER_WORLD, timeout_s)
 
     def gripper_cmd(self, position):
         """Command the gripper and wait (knuckle rad: 0.0 open .. 0.8 closed);

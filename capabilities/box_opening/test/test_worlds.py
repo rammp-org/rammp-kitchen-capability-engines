@@ -53,7 +53,8 @@ def test_the_client_sends_the_planner_nothing(monkeypatch):
     client = SimpleNamespace(world_held=None)  # no _send_boxes: a service call would raise
     ok, msg = PlannerClient.set_world(client, PLANNER_WORLD)
     assert ok and client.world_held == PLANNER_WORLD and "sends the planner nothing" in msg
-    PlannerClient.planner_own_world(client)  # nor as a run ends
+    PlannerClient.planner_own_world(client)  # nor after a way HOME is planned
+    PlannerClient.planner_own_world(client, 1.0)  # nor as a run ends
 
 
 def test_the_measured_table_is_the_missions_and_overrides_the_bench_files():
@@ -208,8 +209,8 @@ def _client(answer=lambda boxes: (True, "ok")):
         return answer(boxes)
 
     c = SimpleNamespace(world_held=None, _send_boxes=send, sent=sent)
-    c.set_world = lambda w: PlannerClient.set_world(c, w)
-    c.planner_own_world = lambda: PlannerClient.planner_own_world(c)
+    c.set_world = lambda w, timeout_s=10.0: PlannerClient.set_world(c, w, timeout_s)
+    c.planner_own_world = lambda timeout_s=10.0: PlannerClient.planner_own_world(c, timeout_s)
     return c
 
 
@@ -270,13 +271,46 @@ def test_a_clear_that_fails_is_asked_again_before_the_next_plan(table_on):
     assert c.set_world(PLANNER_WORLD)[0] and c.sent[-1] == [] and c.world_held == PLANNER_WORLD
 
 
+def test_a_table_box_whose_wait_raises_after_it_was_sent_is_still_cleared_as_the_run_ends(table_on):
+    """A Ctrl+C while the request's answer is waited for: the box may be in the planner, so it counts as held
+    from before it is sent, and the clear at exit goes out."""
+    world = _table_world()
+
+    def interrupted(boxes):
+        if boxes:
+            raise KeyboardInterrupt
+        return True, "ok"
+
+    c = _client(interrupted)
+    assert c.set_world(PLANNER_WORLD)[0] and c.world_held == PLANNER_WORLD
+    with pytest.raises(KeyboardInterrupt):
+        c.set_world(world)
+    assert c.world_held == world
+    c.planner_own_world()
+    assert c.sent[-1] == [] and c.world_held == PLANNER_WORLD
+
+
+def test_the_exit_clear_is_bounded_and_a_runs_own_clears_keep_their_timeouts(table_on):
+    world = _table_world()
+    waits = []
+    c = _client()
+    send = c._send_boxes
+    c._send_boxes = lambda boxes, timeout_s=10.0: (waits.append(timeout_s), send(boxes))[1]
+    c.set_world(world)
+    c.planner_own_world()  # a run's own clear, after its plans
+    c.set_world(world)
+    c.planner_own_world(1.0)  # the exit's
+    assert waits == [10.0, 10.0, 10.0, 1.0] and c.world_held == PLANNER_WORLD
+
+
 class _Scene:
     """The planner's update_scene service, as a PlannerClient holds it: every request kept, answered at once."""
 
     def __init__(self, up=True, answers=True):
-        self.up, self.answers, self.requests = up, answers, []
+        self.up, self.answers, self.requests, self.waited = up, answers, [], []
 
     def wait_for_service(self, timeout_sec=None):
+        self.waited.append(timeout_sec)
         return self.up
 
     def call_async(self, request):
@@ -306,6 +340,9 @@ def test_the_request_is_update_scene_replace_in_the_planning_frame_with_no_path_
     assert [p.x, p.y, p.z] == pytest.approx(box["position"]) and [d.x, d.y, d.z] == pytest.approx(box["dims"])
     assert (q.x, q.y, q.z, q.w) == (0.0, 0.0, 0.0, 1.0)  # upright
     assert clear.frame_id == "arm_mount" and clear.replace is True and list(clear.boxes) == []  # the clear
+    assert c._update_scene.waited == [2.0, 2.0]  # a run's own: 2 s for the service, 10 s for its answer
+    PlannerClient._send_boxes(c, [], timeout_s=1.0)  # the exit clear's: no longer for the service than the answer
+    assert c._update_scene.waited[-1] == 1.0
     # no service: nothing was sent (False, a refusal); no answer in time: it may still land (None)
     c._update_scene = _Scene(up=False)
     assert PlannerClient._send_boxes(c, [box])[0] is False and not c._update_scene.requests
