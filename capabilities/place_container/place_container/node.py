@@ -225,10 +225,6 @@ PARAMS = {
     # from above at an angle, where the container fits shaded green, its outline at the spot with the most room;
     # Place here places there. false = the tappable spots on the camera image (spots.py)
     "picker_view": True,
-    # A UI test entry beside place_here: place_here_test ("TEST: Choose a Spot"), the same picker and taps, then the
-    # place only as a dry run (plan and check, nothing moves) and where it would have gone. false (the default): not
-    # offered
-    "test_button": False,
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
@@ -422,8 +418,6 @@ class Capability(CapabilityEngine):
     actions = [
         # The UI's tap on a table: pick a spot on the scene camera's view, then the place for real, back to the start
         Action("place_here", ui.PLACE_HERE),
-        # The same picker, then the place only as a dry run (test_button: offered on the UI only when it is true)
-        Action("place_here_test", ui.PLACE_HERE_TEST),
         Action("place", "Place the container on the table", params_schema=PLACE),
         Action("mark", "Save the fingertip position as the spot", params_schema={"type": "object"}),
         Action("retreat", "Back the hand straight out", params_schema=EXECUTE),
@@ -452,8 +446,6 @@ class Capability(CapabilityEngine):
         place_here is the UI's tap-to-place (_place_here)."""
         if action_id == "place_here":
             return self._place_here(params, ctx)
-        if action_id == "place_here_test":
-            return self._place_here(params, ctx, test=True)
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -482,18 +474,14 @@ class Capability(CapabilityEngine):
 
     # -- place_here: the UI's tap-to-place ---------------------------------------------------------
 
-    def _place_here(self, params, ctx, test=False):
+    def _place_here(self, params, ctx):
         """The spot picker (_pick_spot), then the place there for real under a progress panel with Stop, then
         a Done notice. A refusal before anything moved goes back to the picker with the reason; a failure after
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
-        action_id = "place_here_test" if test else "place_here"
-        pctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
-        run_ui = RunUI(pctx, ui.title(action_id), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
+        run_ui = RunUI(pctx, ui.title("place_here"), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
-        if test:  # the same picker, then the place's dry run only (_place_here_test): nothing moves
-            choice = {k: params[k] for k in ("x", "y", "table_z") if k in params} or self._pick_spot(pctx, run_ui)
-            return self._place_here_test(pctx, run_ui, choice)
         if not self.mock and not self.cfg["allow_execute"]:
             run_ui.refuse(ui.REFUSED_OFF_UI)
             raise EngineError("refused", ui.REFUSED_OFF, recoverable=True)
@@ -526,27 +514,6 @@ class Capability(CapabilityEngine):
                 raise
         run_ui.done(ui.PLACED, mock=self.mock)
         return result
-
-    def _place_here_test(self, pctx, run_ui, choice):
-        """place_here_test after the picker: the place at `choice` as a dry run (`execute` false, so _act plans and
-        checks it and nothing moves; an empty gripper allowed, to try it without the container), then a notice of
-        where the container would go and whether it would plan. Not recorded."""
-        run_ui.moving(ui.TEST_CHECKING)
-        spot = dict(choice) if choice else None
-        how = pctx.picked_how if getattr(pctx, "picked_how", None) else "the spot chosen"
-        try:
-            result = self._act("place", {**dict(choice), "execute": False, "allow_empty_gripper": True}, pctx)
-            plans, detail = True, ""
-        except Cancelled:
-            raise
-        except EngineError as e:
-            result, plans, detail = {}, False, ui.reason(str(e))[0]
-        self.get_logger().info(
-            f"place_here_test: spot {spot or 'marked'} ({how}); the place {'plans' if plans else 'is refused'}"
-            + (f": {detail}" if detail else "")
-        )
-        run_ui.done(ui.test_result_message(spot, how, plans, detail))
-        return {"executed": False, "test": True, "spot": spot or "marked", "plans": plans, "plan": result.get("plan")}
 
     def _place_here_run(self, pctx, choice):
         """The place itself (recorded): at `choice` (x, y, table_z), or {} for the marked spot."""
@@ -731,7 +698,6 @@ class Capability(CapabilityEngine):
                 if answer == ui.MARKED["button_id"]:
                     return {}
                 if answer == ui.PLACE["button_id"] and spot:
-                    pctx.picked_how = chosen["how"]
                     table_z = spot["z"] + float(self.cfg["table_z_bias"])
                     self.get_logger().info(
                         f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f} ({chosen['how']}), table z "
@@ -994,12 +960,10 @@ class Capability(CapabilityEngine):
             raise EngineError(type(e).__name__, why, recoverable=True) from e
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only place_here (one tap, no params), and with test_button place_here_test. place / mark /
-        retreat / reset stay
+        """The UI is offered only place_here (one tap, no params). place / mark / retreat / reset stay
         callable directly: from the UI, with no params, they would only dry-run (microwave's UI actions
         do the same, feature/14-microwave-close)."""
-        offered = {"place_here", *(["place_here_test"] if self.cfg.get("test_button") else [])}
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in offered]
+        return [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
 
     # -- actions -------------------------------------------------------------------------------
 

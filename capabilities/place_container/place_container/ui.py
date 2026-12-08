@@ -16,7 +16,6 @@ from capability_ui import explain as plain_explain
 
 OK = "ok"  # the error panel's button
 PLACE_HERE = "Place Tupperware on Table"  # the one-tap action's label on the UI's action list
-PLACE_HERE_TEST = "TEST: Choose a Spot (arm doesn't move)"  # place_here_test's label (only with test_button)
 
 # place_here's spot picker: its buttons (RunUI adds Stop)
 PLACE = {"button_id": "place", "label": "Place here"}
@@ -38,7 +37,6 @@ REFUSED_OFF_UI = (
 
 TITLES = {
     "place_here": "Placing the container",
-    "place_here_test": "Test: choosing a spot",
     "place": "Placing the container",
     "mark": "Marking the spot",
     "retreat": "Backing the hand away",
@@ -46,7 +44,6 @@ TITLES = {
 }
 FAILED_TITLES = {
     "place_here": "Couldn't place the container",
-    "place_here_test": "Test: couldn't choose a spot",
     "place": "Couldn't place the container",
     "mark": "Couldn't mark the spot",
     "retreat": "Couldn't back the hand away",
@@ -123,26 +120,6 @@ VIEW_TAPPED = (
     "The yellow circle is where you tapped. Press Place here to put the container there, or tap somewhere else "
     "in the green."
 )
-
-
-TEST_CHECKING = "Test only, the arm won't move: checking whether the arm could place the container there..."
-
-
-def test_result_message(spot, how, plans, detail=""):
-    """place_here_test's end (node._place_here_test): where the container would go, and whether the place would plan
-    from where the arm is now (its dry run: nothing moved)."""
-    where = (
-        f"The container would go at x {spot['x']:.2f} m, y {spot['y']:.2f} m from the arm's base ({how}), on the table "
-        f"at z {spot['table_z']:.3f} m."
-        if spot
-        else "The container would go at the marked spot."
-    )
-    verdict = (
-        "From where the arm is now, the place would plan."
-        if plans
-        else f"From where the arm is now, the place would be refused: {detail}"
-    )
-    return f"Test only: the arm didn't move. {where} {verdict}"
 
 
 def view_message(note=""):

@@ -30,7 +30,6 @@ from place_container.scene import NoTableMask  # noqa: E402
 
 METHODS = {
     "_place_here",
-    "_place_here_test",
     "_place_here_run",
     "_pick_spot",
     "_find_spots",
@@ -524,34 +523,6 @@ def test_a_tap_where_the_container_does_not_fit_keeps_the_spot(make):
     assert np.hypot(params["x"] - v.spot["x"], params["y"] - v.spot["y"]) < 1e-3
     refused = [p["message"] for p in ctx.panels() if "doesn't fit" in p["message"]]
     assert refused and "tap inside the green" in refused[0]
-
-
-def test_the_test_button_picks_a_spot_and_only_dry_runs_the_place(make):
-    """place_here_test: the same picker and taps; Place here then runs the place as a dry run (execute false, an
-    empty gripper allowed) and says where the container would go. The place for real never runs."""
-    v = _picker_view()
-    ii, jj = np.nonzero(v.free)
-    xs, ys = v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell
-    k = int(np.argmax(np.hypot(xs - v.spot["x"], ys - v.spot["y"])))
-    node, ctx = make([[_image_tap(v, float(xs[k]), float(ys[k]))], [press("place")]])
-    node.cfg["picker_view"] = True
-    node._place_here_run = Mock(side_effect=AssertionError("the real place must not run"))
-    result = node._place_here({}, ctx, test=True)
-    action, params, _ = node._act.call_args.args
-    assert action == "place" and params["execute"] is False and params["allow_empty_gripper"] is True
-    assert np.hypot(params["x"] - xs[k], params["y"] - ys[k]) <= v.cell + 1e-6
-    assert result["test"] is True and result["executed"] is False and result["plans"] is True
-    done = ctx.panels()[-1]["message"]
-    assert done.startswith("Test only: the arm didn't move.") and "where the user tapped" in done
-    assert "would plan" in done
-
-
-def test_the_test_button_says_when_the_place_would_be_refused(make):
-    node, ctx = make([[press("place")]], act=Mock(side_effect=EngineError("refused", "no hand angle plans -- x")))
-    node.cfg["picker_view"] = True
-    result = node._place_here({}, ctx, test=True)
-    assert result["plans"] is False
-    assert "would be refused" in ctx.panels()[-1]["message"]
 
 
 def test_the_picture_picker_looks_again(make):
