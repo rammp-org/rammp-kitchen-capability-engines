@@ -239,7 +239,10 @@ def main():
     (out / "overlays").mkdir(parents=True, exist_ok=True)
     template = None
     with (out / "labels.jsonl").open("w") as labels:
-        for run, spec in seeds.items():
+        # the run with the closest look first: its metric layout is the template for the others
+        for run, spec in sorted(
+            seeds.items(), key=lambda item: not any(c.get("template") for c in item[1]["clusters"])
+        ):
             run_dir = frames / run
             rows = [json.loads(line) for line in (run_dir / "frames.jsonl").read_text().splitlines()]
             done, world = {}, None

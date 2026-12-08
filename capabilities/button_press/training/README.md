@@ -15,15 +15,15 @@ model is not wired into the node. The scripts are kept as they ran on
 
 ## Files
 
-| Step        | Files                                                                                                                                                                                          |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Real frames | `extract-bags.py` (wrist RGB-D and camera pose from the run bags), `label-real.py` with `real-seeds.json` (the hand-checked labels)                                                            |
-| Object      | `mesh.py` (domes, knob, display bezel, handle), `textures.py` (the printed face, reflected rooms, tiles, wood), both into `assets/`                                                            |
-| Render      | `render.py` (staged as `job.py`), `editor-jobs.py` (staged as `render.py`), `launch-render.sh`, `sheet.py`                                                                                     |
-| Dataset     | `prepare.py` (labels, visibility, the camera's look), `dataset-sheet.py`                                                                                                                       |
-| Train       | `train.py`                                                                                                                                                                                     |
-| Evaluate    | `evaluate.py` (the model, `dome_pattern.detect`, and the model with the rim shift, on the real frames), `evaluate-synth.py` (the model on the rendered validation frames, by camera elevation) |
-| Environment | `pyproject.toml`, `uv.lock` (run with `uv`)                                                                                                                                                    |
+| Step        | Files                                                                                                                                                                                                                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real frames | `extract-bags.py` (wrist RGB-D and camera pose from the run bags), `label-real.py` with `real-seeds.json` (the hand-checked labels)                                                                                                                                                               |
+| Object      | `mesh.py` (domes, knob, display bezel, handle), `textures.py` (the printed face, reflected rooms, tiles, wood), both into `assets/`                                                                                                                                                               |
+| Render      | `render.py` (staged as `job.py`), `editor-jobs.py` (staged as `render.py`), `launch-render.sh`, `sheet.py`                                                                                                                                                                                        |
+| Dataset     | `prepare.py` (labels, visibility, the camera's look), `dataset-sheet.py`                                                                                                                                                                                                                          |
+| Train       | `train.py`, `models/` (pose models smaller than nano: half the width, no stride-32 branch, both)                                                                                                                                                                                                  |
+| Evaluate    | `evaluate.py` (the model, `dome_pattern.detect`, and the model with the rim shift, on the real frames), `evaluate-synth.py` (the model on the rendered validation frames, by camera elevation), `size-sweep.py` (one row per weights and input size: found, error, false positives, GFLOPs, time) |
+| Environment | `pyproject.toml`, `uv.lock` (run with `uv`)                                                                                                                                                                                                                                                       |
 
 ## How the pieces fit
 

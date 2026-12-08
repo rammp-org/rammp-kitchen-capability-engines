@@ -2,6 +2,11 @@
 
     uv run python train.py DATA_YAML --runs RUNS_DIR --name NAME [--weights yolo11s-pose.pt]
         [--device cpu --threads 24]
+    uv run python train.py DATA_YAML --runs RUNS_DIR --name NAME --weights models/button-pose-p34.yaml
+        [--pretrained yolo11n-pose.pt]
+
+--weights may be a model definition (models/ holds the ones smaller than nano); it then starts
+from scratch, or with --pretrained from that file's layers of the same name and shape.
 
 No flips (the five buttons are named by where they are) and no mosaic (the block is found by
 its surroundings: the labels, the knob, the panel's edge). Rotation, scale and shift stay on;
@@ -21,6 +26,7 @@ def main():
     cli.add_argument("--runs", type=Path, required=True)
     cli.add_argument("--name", required=True)
     cli.add_argument("--weights", default="yolo11s-pose.pt")
+    cli.add_argument("--pretrained", help="with a model definition: weights to take the matching layers from")
     cli.add_argument("--device", default="0")
     cli.add_argument("--epochs", type=int, default=30)
     cli.add_argument("--batch", type=int, default=32)
@@ -54,7 +60,7 @@ def main():
         hsv_s=0.5,
         hsv_v=0.4,
         pose=20.0,
-        pretrained=True,
+        pretrained=args.pretrained or True,
         amp=True,
         plots=False,
     )
