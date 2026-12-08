@@ -4,7 +4,7 @@
 #
 #   scripts/kitchen-ui/node.sh <fridge|microwave|microwave_place|button_press|place_container|box_opening|grab_container>
 #
-# KUI_TAG, ALLOW_EXECUTE, MOCK, UI_TEST_MODE as up.sh; FRIDGE_GRASP=front|side for the fridge (default front).
+# KUI_TAG, ALLOW_EXECUTE, MOCK, UI_TEST_MODE, RECORD_BAG as up.sh; FRIDGE_GRASP=front|side for the fridge (default front).
 C=${1:?capability}
 IMG=ghcr.io/rammp-org/rammp-kitchen-capability-engines/$C:${KUI_TAG:-dev}
 if [ "${UI_TEST_MODE:-false}" = true ] && [ "${ALLOW_EXECUTE:-true}" != false ]; then
@@ -14,7 +14,7 @@ DDS='file:///etc/cyclonedds/config.xml,<Discovery><ParticipantIndex>none</Partic
 # the fridge's Cyclone on eno1: the MIB's network, for /base/odom (the wheelchair-drives buttons)
 ENO1='<CycloneDDS><Domain id="any"><General><Interfaces><NetworkInterface name="eno1"/></Interfaces></General><Discovery><ParticipantIndex>none</ParticipantIndex></Discovery></Domain></CycloneDDS>'
 COMMON=(-p use_orchestrator:=true -p "allow_execute:=${ALLOW_EXECUTE:-true}" \
-  -p "mock:=${MOCK:-false}")
+  -p "mock:=${MOCK:-false}" -p "record_bag:=${RECORD_BAG:-true}")
 run() {  # run <cyclone uri> <docker args...> -- <command...>
   local uri=$1
   shift
@@ -23,28 +23,28 @@ run() {  # run <cyclone uri> <docker args...> -- <command...>
 echo "kitchenui: $C from $IMG"
 case "$C" in
   fridge)
-    run "$ENO1" -v /tmp/fridge_data:/fridge_data "$IMG" \
+    run "$ENO1" -v /home/snorlax/daily/data/fridge:/fridge_data "$IMG" \
       ros2 run fridge fridge_node --ros-args "${COMMON[@]}" -p mount_tilt_deg:=30 -p "grasp:=${GRASP:-${FRIDGE_GRASP:-front}}" ;;
   microwave)
-    run "$DDS" -v /tmp/microwave_data:/microwave_data "$IMG" \
+    run "$DDS" -v /home/snorlax/daily/data/microwave:/microwave_data "$IMG" \
       ros2 run microwave microwave_node --ros-args "${COMMON[@]}" ;;
   microwave_place)
     COMMON+=(-p "ui_test_mode:=${UI_TEST_MODE:-false}")
     # Share the microwave node's door.json. Test mode exercises the same UI action
     # without planning or issuing arm, gripper or base commands.
     run "$DDS" \
-      -v /tmp/microwave_place_data:/config/microwave_place \
-      -v /tmp/microwave_data:/microwave_data \
+      -v /home/snorlax/daily/data/microwave_place:/config/microwave_place \
+      -v /home/snorlax/daily/data/microwave:/microwave_data \
       "$IMG" /module_ws/install/microwave_place/lib/microwave_place/microwave_place_node \
       --ros-args "${COMMON[@]}" -p door_data_dir:=/microwave_data -p arm.service_call_s:=30.0 ;;
   button_press)
-    run "$DDS" -v /tmp/button_press_data:/button_press_data "$IMG" \
+    run "$DDS" -v /home/snorlax/daily/data/button_press:/button_press_data "$IMG" \
       ros2 run button_press button_press_node --ros-args "${COMMON[@]}" \
       -p "mount_rpy_deg:=[0.0, 30.0, 0.0]" -p "camera_frame:=''" \
       -p depth_topic:=depth/image_rect_raw -p scene_depth_topic:=depth/image_rect_raw \
       -p log_dir:=/button_press_data -p arm.go_to_track_m:=0.05 ;;
   place_container)
-    run "$DDS" -v /tmp/place_container_data:/config/place_container "$IMG" \
+    run "$DDS" -v /home/snorlax/daily/data/place_container:/config/place_container "$IMG" \
       ros2 run place_container place_container_node --ros-args "${COMMON[@]}" ;;
   box_opening)
     # no ros2 run: as PID 1 it would not pass Ctrl-C on to the run (N4); its state dir keeps the finger calibration.

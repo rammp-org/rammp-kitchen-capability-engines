@@ -216,7 +216,7 @@ The fridge sends collision boxes through the planner service. Microwave_place sh
 # N1 fridge (mount_tilt_deg 30 on flatbot; grasp front: the straight-in grasp, the one the demo uses and that opened
 # the door from the UI on 11-12. The node defaults to side; -p grasp:=side for that one)
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS_ENO1" \
-  -v /tmp/fridge_data:/fridge_data \
+  -v /home/snorlax/daily/data/fridge:/fridge_data \
   $KCE/fridge:dev \
   ros2 run fridge fridge_node --ros-args -p use_orchestrator:=false -p allow_execute:=true \
   -p mount_tilt_deg:=30 -p grasp:=front
@@ -226,14 +226,14 @@ docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_U
 # RADIANS, as decimals (0.0, not 0), e.g.  -p "take_home_joints:=[1.7984, -0.5358, -2.9606, -2.1476, 1.774, 1.9206, 0.0436]"
 # (Before the run, step 1, says how to read them). Parameters are read at startup: a new pose = restart this node.
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
-  -v /tmp/microwave_place_data:/config/microwave_place -v /tmp/microwave_data:/microwave_data \
+  -v /home/snorlax/daily/data/microwave_place:/config/microwave_place -v /home/snorlax/daily/data/microwave:/microwave_data \
   $KCE/microwave_place:dev \
   ros2 run microwave_place microwave_place_node --ros-args -p use_orchestrator:=false -p allow_execute:=true \
   -p arm.service_call_s:=30.0
 
 # N3 place_container
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
-  -v /tmp/place_container_data:/config/place_container \
+  -v /home/snorlax/daily/data/place_container:/config/place_container \
   $KCE/place_container:dev \
   ros2 run place_container place_container_node --ros-args -p use_orchestrator:=false -p allow_execute:=true
 
@@ -250,13 +250,13 @@ docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_U
 
 # N5 microwave
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
-  -v /tmp/microwave_data:/microwave_data \
+  -v /home/snorlax/daily/data/microwave:/microwave_data \
   $KCE/microwave:dev \
   ros2 run microwave microwave_node --ros-args -p use_orchestrator:=false -p allow_execute:=true
 
 # N6 button_press (its code defaults are not flatbot's: these -p are the fragment's flatbot values)
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 -e CYCLONEDDS_URI="$DDS" \
-  -v /tmp/button_press_data:/button_press_data \
+  -v /home/snorlax/daily/data/button_press:/button_press_data \
   $KCE/button_press:dev \
   ros2 run button_press button_press_node --ros-args -p use_orchestrator:=false -p allow_execute:=false \
   -p "mount_rpy_deg:=[0.0, 30.0, 0.0]" -p "camera_frame:=''" \
@@ -489,7 +489,7 @@ The capability clears its temporary obstacles when it finishes.
 ### 9. Close microwave (`microwave`, empty hand)
 
 The close starts from the view pose (its dry run stops there otherwise) and needs the door the push-open saved
-(`/tmp/microwave_data/door.json`). These are the settings that closed it on 11-12 (what the UI's Close Microwave
+(`/home/snorlax/daily/data/microwave/door.json`). These are the settings that closed it on 11-12 (what the UI's Close Microwave
 Door sends):
 
 ```bash
@@ -592,17 +592,18 @@ move the arm; with it false they refuse with a message). Try the buttons first w
 
 ## Runs and logs
 
-| Capability      | On the host                                                                    |
-| --------------- | ------------------------------------------------------------------------------ |
-| fridge          | `/tmp/fridge_data/` (`door.json`, `runs/`, `detections/`)                      |
-| microwave       | `/tmp/microwave_data/` (`door.json`, `runs/`, `detections/`)                   |
-| microwave_place | `/tmp/microwave_place_data/` (`runs/<action>_<time>/`, `plans/`)               |
-| place_container | `/tmp/place_container_data/` (`start.json`, `spot.json`, `runs/`, `descents/`) |
-| box_opening     | `~/.ros/box_opening/` (`runs/run-<time>.jsonl`, `gripper.json`)                |
-| button_press    | `/tmp/button_press_data/press_<time>/`                                         |
-| home_arm        | its terminal (N7) only                                                         |
+| Capability      | On the host                                                                                   |
+| --------------- | --------------------------------------------------------------------------------------------- |
+| fridge          | `/home/snorlax/daily/data/fridge/` (`door.json`, `runs/`, `detections/`)                      |
+| microwave       | `/home/snorlax/daily/data/microwave/` (`door.json`, `runs/`, `detections/`)                   |
+| microwave_place | `/home/snorlax/daily/data/microwave_place/` (`runs/<action>_<time>/`, `plans/`)               |
+| place_container | `/home/snorlax/daily/data/place_container/` (`start.json`, `spot.json`, `runs/`, `descents/`) |
+| box_opening     | `~/.ros/box_opening/` (`runs/run-<time>.jsonl`, `gripper.json`)                               |
+| button_press    | `/home/snorlax/daily/data/button_press/press_<time>/`                                         |
+| home_arm        | its terminal (N7) only                                                                        |
 
-Most runs carry a rosbag. `/tmp` is cleared on reboot: copy the session off after it.
+Most runs carry a rosbag. These folders are on the robot's disk and stay across reboots. To run without rosbags,
+start a node with `-p record_bag:=false`, or all of them with `RECORD_BAG=false scripts/kitchen-ui/up.sh`.
 
 ## Known gaps
 

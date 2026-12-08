@@ -25,7 +25,7 @@ container:
   # The door geometry and grasp the open saves (the close reads them back) and every run's log:
   # kept on the host, across container restarts.
   volumes:
-    - /tmp/microwave_data:/microwave_data
+    - /home/snorlax/daily/data/microwave:/microwave_data
   # The GPU, through JetPack's NVIDIA runtime, not --gpus (10-29 on snorlax: "invoking the NVIDIA Container Runtime
   # Hook directly ... is not supported"). It was for the YOLO handle detector, gone 11-09; nothing needs it now.
   runtime: nvidia

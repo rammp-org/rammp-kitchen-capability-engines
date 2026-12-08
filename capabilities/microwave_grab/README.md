@@ -460,7 +460,7 @@ Reopen/re-detect after moving the wheelchair or microwave: the saved coordinates
 are in `arm_mount`, not an appliance-fixed frame.
 
 The opener defaults to `/microwave_data/door.json`. Its real fragment mounts
-host `/tmp/microwave_data` there. The grab real fragment mounts that same directory
+host `/home/snorlax/daily/data/microwave` there. The grab real fragment mounts that same directory
 read-only. Override these mappings together if the deployment uses another path.
 Native launch also accepts `door_geometry_file:=...`.
 

@@ -35,7 +35,7 @@ sheppy up flatbot --manifest december_2026/sheppy-manifest.yaml && sheppy status
 # On eno1, the sensor network the MIB (the base) is on; the default config picks enp3s0 and never sees the base.
 docker run --rm -it --network host --ipc host -e ROS_DOMAIN_ID=0 \
   -e 'CYCLONEDDS_URI=<CycloneDDS><Domain id="any"><General><Interfaces><NetworkInterface name="eno1"/></Interfaces></General><Discovery><ParticipantIndex>none</ParticipantIndex></Discovery></Domain></CycloneDDS>' \
-  -v /tmp/fridge_data:/fridge_data \
+  -v /home/snorlax/daily/data/fridge:/fridge_data \
   ghcr.io/rammp-org/rammp-kitchen-capability-engines/fridge:dev \
   ros2 run fridge fridge_node --ros-args -p use_orchestrator:=false -p allow_execute:=true \
   -p mount_tilt_deg:=30 -p grasp:=side
@@ -321,7 +321,7 @@ run that plans OK also writes `door.json`, for testing the close without an exec
 - **Speed:** the close runs at 0.7 by default. **Keep it at 0.7 or more**: slower, the swing doesn't carry the door
   shut.
 - **Several closes in a row:** a close that swings the door saves it as 45° open in `door.json`
-  (`/tmp/fridge_data/door.json` on the robot). The next close then plans for a door at 45° and, with the door really
+  (`/home/snorlax/daily/data/fridge/door.json` on the robot). The next close then plans for a door at 45° and, with the door really
   open further, refuses. Give the door's real
   angle in the close goal's `params_json`, e.g. `{\"execute\": true, \"chair_moved\": true, \"door_deg\": 90}` (or set
   `"door_open_deg"` in `door.json` back to it).
@@ -334,9 +334,8 @@ when the gripper is closed at its start, and not when it is open.
 
 ## Runs
 
-Saved in `/tmp/fridge_data/` (`door.json`, `runs/`, `detections/`). Each run has a `console.log` and a rosbag of the
-cameras, boxer's boxes and TF (`-p record_bag:=false` turns it off). Copy them off after a session: `/tmp` is cleared on
-reboot.
+Saved in `/home/snorlax/daily/data/fridge/` (`door.json`, `runs/`, `detections/`). Each run has a `console.log` and a rosbag of the
+cameras, boxer's boxes and TF (`-p record_bag:=false` turns it off). The folder is on the robot's disk and stays across reboots.
 
 ## Building offline (no internet)
 

@@ -24,8 +24,8 @@ container:
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/button_press/lib/button_press/button_press_node"]
   volumes:
-    # Every run's folder (run.jsonl, console.log, bag/), kept on the host. /tmp on the Jetson: copy it off.
-    - /tmp/button_press_data:/button_press_data
+    # Every run's folder (run.jsonl, console.log, bag/), kept on the host's disk, across reboots.
+    - /home/snorlax/daily/data/button_press:/button_press_data
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; see Parameters in docs/interface.md.
 params:

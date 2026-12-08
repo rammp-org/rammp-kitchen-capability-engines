@@ -24,7 +24,7 @@ container:
   # The door geometry and grasp the open saves (the close reads them back) and every run's log:
   # kept on the host, across container restarts.
   volumes:
-    - /tmp/fridge_data:/fridge_data
+    - /home/snorlax/daily/data/fridge:/fridge_data
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
