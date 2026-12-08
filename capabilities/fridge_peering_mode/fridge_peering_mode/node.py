@@ -9,9 +9,11 @@ selected item, which goes out in the result and on ~/selected_item) or exit (the
 the joystick drives again once it is let go). shelf_view.py has the run's logic; arm_views.py the
 arm moves and the scanner; shelf_io.py the joystick, the panel, the base and the wrist feed.
 
-The fridge front (odom3d's 3D box of the fridge, fridge_front.FrontTracker) is averaged when the
-run starts and held for the whole run: the scan, the row views, the item filter (door bins) and
-cuRobo's fridge boxes (obstacles.py) all use the held front.
+The fridge front is measured when the run starts (front_measure.py: SAM 3 on the scene camera with
+the door taken out, cross-checked by a depth plane; the run is refused, nothing moved, when they
+disagree) and held for the whole run: the scan, the row views, the item filter (door bins) and
+cuRobo's fridge boxes (obstacles.py) all use it. odom3d's tracked fridge (fridge_front.FrontTracker)
+gives only where to look and, failing better, the lateral centre.
 
 SAFETY: the arm moves only with `allow_execute:=true`; otherwise the action is offered greyed out
 and refused. There is no deadman and this node never publishes /estop: someone stands at the
@@ -47,6 +49,7 @@ from . import items as itm
 from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
+from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
 from .shelf_io import Heartbeat, RosIo, ShelfFeed
 from .shelf_view import SessionError, Settings, ShelfView
@@ -57,6 +60,7 @@ TITLE = "Look Inside Fridge"
 SCAN_MODES = ("lookat", "views")
 LOOKAT_TARGETS = ("auto", "front", "orchestrator")
 DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow_execute false"
+FRONT_SOURCES = ("sam3_checked", "odom3d_unsafe")
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
 # fragment's params:). /ee_state's frame and the goals' frame are arm.frame, not one of these.
@@ -92,8 +96,9 @@ PARAMS = {
     # base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near
     # extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame
     # (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s
-    # (s) old. A run averages up to front_hold_frames estimates seen within front_hold_wait_s (s)
-    # and holds that for the whole run
+    # (s) old. With front_source odom3d_unsafe, a run averages up to front_hold_frames estimates
+    # seen within front_hold_wait_s (s) and holds that; otherwise odom3d's fridge only gives the
+    # depth cross-check's 2D box and, failing better, the front's lateral centre
     "front_detections_topic": "/perception/object_detections",
     "front_class": "fridge",
     "front_min_score": 0.3,
@@ -114,6 +119,31 @@ PARAMS = {
     "front_max_age_s": 5.0,
     "front_hold_frames": 5,
     "front_hold_wait_s": 3.0,
+    # the front a run holds (front_measure.py). front_source "sam3_checked": one SAM 3 Detect on
+    # scene_color_topic with the fridge, door and interior prompts, lifted with the registered
+    # depth (scene_depth_topic) of its stamp: the door taken out, the 5th percentile of the
+    # fridge's points along forward (door closed: its face + front_door_face_ahead_m, m),
+    # cross-checked by the level plane facing the robot (the cabinet's face frame) in
+    # front_check_frames depth frames inside odom3d's 2D box (yaw within front_check_yaw_deg of
+    # forward, deg) + front_check_plane_ahead_m (m); more than front_max_disagreement_m (m)
+    # apart, or either failing, refuses the run with nothing moved. The front's normal is
+    # forward; its width and height the fridge's fridge_width_m x fridge_height_m (m, the
+    # ARCTIC CHEF's body, taped). "odom3d_unsafe": odom3d's box front as before (85-417 mm toward
+    # the robot on the chair: only for a fridge the arm can't reach)
+    "front_source": "sam3_checked",
+    "scene_color_topic": "/scene_camera/color/image_raw",
+    "scene_depth_topic": "/scene_camera/depth/image_raw",
+    "scene_camera_info_topic": "/scene_camera/color/camera_info",
+    "front_fridge_prompt": "refrigerator",
+    "front_door_prompt": "refrigerator door",
+    "front_interior_prompt": "refrigerator interior",
+    "front_door_face_ahead_m": 0.0505,
+    "front_check_plane_ahead_m": 0.055,
+    "front_check_frames": 15,
+    "front_check_yaw_deg": 5.0,
+    "front_max_disagreement_m": 0.03,
+    "fridge_width_m": 0.4477,
+    "fridge_height_m": 0.8262,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the
     # wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none), as
     # frames ui_overlay_height_px tall (0: the camera's) of aspect ui_overlay_aspect (width /
@@ -467,6 +497,9 @@ def _problems(cfg) -> list[str]:
         "progress_period_s",
         "unwind_max_rad",
         "feed_live_max_age_s",
+        "front_max_disagreement_m",
+        "fridge_width_m",
+        "fridge_height_m",
     ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
@@ -489,6 +522,18 @@ def _problems(cfg) -> list[str]:
         out.append("front_fixed_origin_m wants 3 numbers, front_fixed_size_m 2")
     if cfg["front_hold_frames"] < 1:
         out.append("front_hold_frames must be >= 1")
+    if cfg["front_source"] not in FRONT_SOURCES:
+        out.append(f"front_source must be one of {FRONT_SOURCES}, got {cfg['front_source']!r}")
+    if cfg["front_check_frames"] < 1:
+        out.append("front_check_frames must be >= 1")
+    if not 0.0 <= cfg["front_check_yaw_deg"] <= 20.0:
+        out.append(f"front_check_yaw_deg must be in [0, 20], got {cfg['front_check_yaw_deg']}")
+    for name in ("front_door_face_ahead_m", "front_check_plane_ahead_m"):
+        if not 0.0 <= cfg[name] <= 0.2:
+            out.append(f"{name} must be in [0, 0.2], got {cfg[name]}")
+    for name in ("front_fridge_prompt", "front_door_prompt", "front_interior_prompt"):
+        if not str(cfg[name]).strip():
+            out.append(f"{name} must not be empty")
     if cfg["base_profile"] not in (0, 1, 2):
         out.append("base_profile must be 0 (LOW), 1 (NORMAL) or 2 (HIGH)")
     if cfg["front_normal"] not in FRONT_NORMALS:
@@ -724,32 +769,102 @@ class Capability(CapabilityEngine):
     def _fpm_run(self, ctx, ui) -> dict:
         cfg, log = self.fpm_cfg, self.get_logger()
         ctx.checkpoint()
+        t0 = time.monotonic()
         self._fpm_enter_base(ctx)
+        t_base = time.monotonic() - t0
         try:
-            ctx.progress(LOOK, 0.0, "holding the fridge front")
-            got = self.fpm_front.hold(
-                ctx, int(cfg["front_hold_frames"]), float(cfg["front_hold_wait_s"])
-            )
-            if got is None:
-                raise EngineError(
-                    "no_fridge",
-                    f"no fridge front from odom3d within {cfg['front_hold_wait_s']:g} s on "
-                    f"{cfg['front_detections_topic']} (is odom3d up, the fridge in the scene "
-                    f"camera's view?) -- nothing moved",
-                    recoverable=True,
-                )
-            front, frames, iid = got
+            ctx.progress(LOOK, 0.0, "measuring the fridge front")
+            if cfg["front_source"] == "odom3d_unsafe":
+                front, iid, report = self._fpm_odom3d_front(ctx)
+            else:
+                front, iid, report = self._fpm_measure_front(ctx)
+            t_front = time.monotonic() - t0 - t_base
+            log.info(f"shelf view: base SHARED in {t_base:.2f} s, front held in {t_front:.2f} s")
             o, n = front["origin"], front["normal"]
             log.info(
-                f"shelf view: holding the fridge front ({iid}, {frames} estimate(s)): "
+                f"shelf view: holding the fridge front ({iid}, {cfg['front_source']}): "
                 f"({o[0]:.3f}, {o[1]:.3f}, {o[2]:.3f}), {front['width']:.2f} x "
-                f"{front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, {n[2]:+.2f})"
+                f"{front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, {n[2]:+.2f}); {report}"
             )
-            return self._fpm_session(ctx, ui, front, iid)
+            self.fpm_front.hold_for_run(front)
+            out = self._fpm_session(ctx, ui, front, iid)
+            out["front"]["source"] = cfg["front_source"]
+            out["front"]["measured"] = report
+            out["timing"] = {"base_s": round(t_base, 2), "front_hold_s": round(t_front, 2)}
+            return out
         finally:
+            self.fpm_front.hold_for_run(None)
             if self._fpm_base_held:  # not handed back: a grab, a stop, a failure -> IDLE
                 self._fpm_base_held = False
                 self.fpm_base.exit()
+
+    def _fpm_measure_front(self, ctx):
+        """(front, odom3d's instance id or "sam3", report): front_measure's, or EngineError
+        "front_unsure" (nothing moved)."""
+        cfg, log = self.fpm_cfg, self.get_logger()
+        tf = self.create_action_tf_buffer()
+        try:
+            up = self._fpm_lookup(ctx, tf, cfg["up_frame"]) @ geo.axis_vector(cfg["up_axis"])
+            fwd = self._fpm_lookup(ctx, tf, cfg["base_frame"]) @ geo.axis_vector(
+                cfg["scene_forward_axis"]
+            )
+            measure = FrontMeasure(self, cfg, self.fpm_sam3, tf, log, ctx.cancelled)
+            prior = self.fpm_front.prior()
+            front, report = measure.measure(robot_axes(fwd, up), prior)
+        except MeasureError as e:
+            ctx.checkpoint()  # a cancel is a cancel
+            log.warning(f"shelf view: no fridge front: {e}; measured {e.report}")
+            raise EngineError(
+                "front_unsure",
+                f"couldn't measure where the fridge's front is: {e} -- nothing moved",
+                recoverable=True,
+            ) from e
+        if prior.front is not None:
+            off = (np.asarray(prior.front["origin"]) - front["origin"]) @ front["normal"]
+            report["odom3d_toward_robot_mm"] = round(float(-off) * 1000.0, 1)
+        return front, prior.instance_id or "sam3", report
+
+    def _fpm_lookup(self, ctx, tf, frame):
+        """The rotation of `frame` in arm.frame (S) from the action's TF, waiting up to
+        static_tf_timeout_s for it."""
+        import rammp_arm
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+
+        S = rammp_arm.FRAME
+        if frame.lstrip("/") == S:
+            return np.eye(3)
+        deadline = time.monotonic() + float(self.fpm_cfg["static_tf_timeout_s"])
+        while True:
+            try:
+                r = tf.lookup_transform(S, frame, Time()).transform.rotation
+                return geo.quat_to_matrix((r.x, r.y, r.z, r.w))
+            except TransformException as exc:
+                if time.monotonic() > deadline:
+                    raise MeasureError(f"no TF {S} -> {frame} ({exc})") from exc
+            ctx.checkpoint()
+            time.sleep(0.05)
+
+    def _fpm_odom3d_front(self, ctx):
+        """odom3d's box front averaged over front_hold_frames (front_source odom3d_unsafe)."""
+        cfg = self.fpm_cfg
+        self.get_logger().warning(
+            "shelf view: front_source odom3d_unsafe: the fridge front is odom3d's box, 85-417 mm "
+            "toward the robot on the chair; the arm's moves near the fridge are not safe on it"
+        )
+        got = self.fpm_front.hold(
+            ctx, int(cfg["front_hold_frames"]), float(cfg["front_hold_wait_s"])
+        )
+        if got is None:
+            raise EngineError(
+                "no_fridge",
+                f"no fridge front from odom3d within {cfg['front_hold_wait_s']:g} s on "
+                f"{cfg['front_detections_topic']} (is odom3d up, the fridge in the scene "
+                f"camera's view?) -- nothing moved",
+                recoverable=True,
+            )
+        front, frames, iid = got
+        return front, iid, {"odom3d_estimates": frames}
 
     def _fpm_session(self, ctx, ui, front, iid) -> dict:
         cfg, log = self.fpm_cfg, self.get_logger()

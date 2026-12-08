@@ -24,6 +24,12 @@ From the best `front_class` object (has_pose, score >= front_min_score), in arm.
 The extent along n comes from the mask's nearest points, so an open door the segmenter counts as
 fridge moves the plane toward the robot: the error is to the safe side (more back-off).
 
+odom3d's front is biased (85-417 mm toward the robot, its centre toward the hinge: see
+front_measure.py), so shelf view no longer moves on it: a run measures its own front
+(front_measure.FrontMeasure) and uses odom3d's fridge only for its 2D box (where to look for the
+fridge's face) and, when nothing better is seen, its lateral centre (prior()). While a run holds a
+front, that front is the one published as TF (hold_for_run).
+
 Node-level, not per action (the plane is wanted between actions and in RViz): its subscription,
 TF listener and broadcaster live as long as the node. The callbacks never block.
 """
@@ -151,7 +157,8 @@ class FrontTracker:
         self._up_U = geo.axis_vector(cfg["up_axis"])
         self._fwd_B = geo.axis_vector(cfg["scene_forward_axis"])
         self._lock = threading.Lock()
-        self._latest = None  # (front dict, monotonic time, instance_id)
+        self._latest = None  # (front dict, monotonic time, instance_id, 2D box or None)
+        self._held = None  # a run's measured front: published instead of odom3d's
         self._chosen_id = None  # the track the last estimate came from
         self._warned = set()
         self._buffer = Buffer()
@@ -222,8 +229,11 @@ class FrontTracker:
         if float(n @ (front["origin"])) <= 0.0:
             self._warn_once("behind", "fridge front: the fridge is not ahead of the arm; ignored")
             return
+        box = tuple(float(v) for v in obj.box) if len(obj.box) == 4 else None
+        if box is not None and (obj.state != STATE_VISIBLE or box[2] <= box[0] or box[3] <= box[1]):
+            box = None  # occluded: its box is old
         with self._lock:
-            self._latest = (front, time.monotonic(), obj.instance_id)
+            self._latest = (front, time.monotonic(), obj.instance_id, box)
         self._chosen_id = obj.instance_id
         if switched:
             o = front["origin"]
@@ -254,9 +264,25 @@ class FrontTracker:
             got = self._latest
         if got is None:
             return None
-        front, t, iid = got
+        front, t, iid, _ = got
         age = time.monotonic() - t
         return (front, age, iid) if age <= limit else None
+
+    def prior(self):
+        """front_measure.Odom3dPrior of the latest estimate at most front_max_age_s old (front and
+        box None when there is none)."""
+        from .front_measure import Odom3dPrior
+
+        with self._lock:
+            got = self._latest
+        if got is None or time.monotonic() - got[1] > self.max_age_s:
+            return Odom3dPrior(None, None, "")
+        return Odom3dPrior(got[0], got[3], got[2])
+
+    def hold_for_run(self, front) -> None:
+        """Publish `front` as TF instead of odom3d's while a run holds it (None: odom3d's again)."""
+        with self._lock:
+            self._held = front
 
     def hold(self, ctx, frames: int, wait_s: float):
         """The front averaged over up to `frames` estimates (each a new one, at most
@@ -294,7 +320,9 @@ class FrontTracker:
     def _publish(self) -> None:
         from geometry_msgs.msg import TransformStamped
 
-        got = self.latest()
+        with self._lock:
+            held = self._held
+        got = self.latest() if held is None else (held,)
         if got is None:
             return
         front = got[0]
