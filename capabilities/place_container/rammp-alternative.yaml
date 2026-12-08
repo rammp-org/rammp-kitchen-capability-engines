@@ -153,6 +153,13 @@ params:
   # above at an angle, where the container fits shaded green, its outline at the spot with the most room; Place
   # here places there. false = the tappable spots on the camera image. view_frames: frames fused for it.
   picker_view: true
+  # The picker's green only where the place plans from the arm's current pose (the place's own dry run, cuRobo off;
+  # Place here still checks the chosen spot in full). greedy: the spots nearest the arm first, stopping at the first
+  # that plans: the green is that spot and the place goes exactly there (one check took ~25 s on the Jetson).
+  reach_filter: true
+  reach_filter_greedy: true
+  reach_filter_greedy_s: 60.0
+  reach_filter_budget_s: 25.0
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
   # No spot from odom3d's or the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from

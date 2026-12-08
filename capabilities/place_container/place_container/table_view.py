@@ -30,6 +30,16 @@ OVERLAY_STREAM = "engine/overlay"  # a tap on this run's own overlay feed: the p
 SCENE_STREAM = "camera/scene/color"  # ... on the scene camera's image, when the user switched the overlay to it
 TAP_SNAP_M = 0.03  # a tap this close to where the container fits picks the nearest place it fits (a fingertip)
 GREEN = np.array([40.0, 220.0, 90.0])
+# The scene camera's depth on a bare table bands by +-3 cm at 1 m, seen from the chair: what is on the table and what is
+# the table both use a tolerance that grows with range, as odom3d's table_clear does (rammp-perception core.DEFAULTS)
+TOL_NEAR, TOL_GROWTH, TOL_FROM, TOL_MAX = 0.012, 0.1, 0.6, 0.05
+
+
+def range_tol(rng):
+    """The on-the-table height tolerance (m) at range `rng` (m) from the camera."""
+    return np.minimum(TOL_NEAR + TOL_GROWTH * np.clip(np.asarray(rng) - TOL_FROM, 0.0, None) ** 2, TOL_MAX)
+
+
 RING = np.array([255, 230, 60], dtype=np.uint8)
 BACKGROUND = 28
 
@@ -88,6 +98,11 @@ def fuse(
     size=(800, 500),
     eye_offset=(-0.8, -0.35, 0.6),
     splat=2,
+    feasible=None,
+    feasible_step=0.05,
+    feasible_max=30,
+    feasible_radius=0.08,
+    feasible_greedy=False,
 ):
     """The picker's view of `scenes` (see the module's docstring). `problem` says why there is nothing to tap."""
     table_pts, frames = [], []
@@ -101,7 +116,7 @@ def fuse(
         rgb = getattr(sc, "rgb", None)
         colour = rgb.reshape(-1, 3)[idx].astype(float) if rgb is not None else np.full((len(pts), 3), 150.0)
         table_pts.append(pts[on_table])
-        frames.append((pts, colour, on_table, taken))
+        frames.append((pts, colour, on_table, taken, np.linalg.norm(pts - sc.T[:3, 3], axis=1)))
     view = SimpleNamespace(problem="", plane=None, tilt_deg=None, inliers=np.zeros((0, 3)), spot=None, image=None)
     if scenes:  # the scene camera, for taps on its image (`tapped`): the newest frame's
         last = scenes[-1]
@@ -131,12 +146,13 @@ def fuse(
     shape = tuple(int(n) for n in np.ceil((hi - lo) / cell).astype(int) + 1)
     seen, blocked = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
     cloud_p, cloud_c = [], []
-    for pts, colour, on_table, taken in frames:
+    for pts, colour, on_table, taken, rng in frames:
         h = pts[:, 2] - spots.plane_z(plane, pts[:, 0], pts[:, 1])
         ij = np.floor((pts[:, :2] - lo) / cell).astype(int)
         inside = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1])
-        tbl = inside & on_table & (np.abs(h) < inlier_tol)
-        obst = inside & (((h > obstacle_h[0]) & (h < obstacle_h[1])) | taken)
+        tol = np.maximum(range_tol(rng), inlier_tol)
+        tbl = inside & on_table & (np.abs(h) < tol)
+        obst = inside & (((h > np.maximum(obstacle_h[0], 1.5 * tol)) & (h < obstacle_h[1])) | taken)
         for x, y, r in exclude:
             obst &= np.hypot(pts[:, 0] - x, pts[:, 1] - y) > r
         np.add.at(seen, (ij[tbl, 0], ij[tbl, 1]), 1)
@@ -146,6 +162,9 @@ def fuse(
         cloud_c.append(colour[near])
     table = ndimage.binary_closing(seen > 0, np.ones((5, 5), bool))  # the gaps between depth rows at grazing view
     obstacles = blocked >= 3  # flying pixels
+    # unseen table enclosed by the table, or by the table and what stands on it (no depth on a patch of it, the shadow
+    # behind an object): table. What stands on it stays an obstacle; past the table's edges stays unseen
+    table = table | (ndimage.binary_fill_holes(table | obstacles) & ~obstacles)
     on = ndimage.binary_erosion(table, _disk((footprint_r + edge_margin) / cell), border_value=0)
     clear = ~ndimage.binary_dilation(obstacles, _disk((footprint_r + clearance) / cell))
     gx, gy = np.meshgrid(
@@ -154,7 +173,54 @@ def fuse(
     r = np.hypot(gx, gy)
     free = on & clear & (r >= reach[0]) & (r <= reach[1])
     view.lo, view.cell, view.free, view.table, view.obstacles = lo, cell, free, table, obstacles
-    if free.any():  # 4. the free cell with the most room round it
+    view.checked = []
+    if feasible is not None and free.any():  # 3b. only where the arm can put the container down
+        ii, jj = np.nonzero(free)
+        step = feasible_step
+        while True:  # a grid of samples over the free cells, coarser until there are at most feasible_max
+            key = np.floor(np.stack([gx[ii, jj], gy[ii, jj]], 1) / step).astype(int)
+            _, first = np.unique(key, axis=0, return_index=True)
+            if len(first) <= feasible_max:
+                break
+            step *= 1.25
+        sx, sy = gx[ii[first], jj[first]], gy[ii[first], jj[first]]
+        if feasible_greedy:  # nearest the arm's base first: the filter stops at the first spot that plans
+            order = list(np.argsort(np.hypot(sx, sy)))
+        else:  # spread out: the roomiest first, then each next one the farthest from those already in the order
+            room = ndimage.distance_transform_edt(free)[ii[first], jj[first]]
+            order, d = [int(np.argmax(room))], np.full(len(sx), np.inf)
+            while len(order) < len(sx):
+                last = order[-1]
+                d = np.minimum(d, np.hypot(sx - sx[last], sy - sy[last]))
+                d[order] = -1.0
+                order.append(int(np.argmax(d)))
+        sx, sy = sx[order], sy[order]
+        answers = list(feasible(sx, sy, spots.plane_z(plane, sx, sy)))
+        ok = np.array([bool(a and a[0]) for a in answers], bool)
+        view.checked = [
+            (float(x), float(y), None if a is None else bool(a[0]), "" if a is None else a[1])
+            for x, y, a in zip(sx, sy, answers, strict=False)
+        ]
+        # each free cell takes the answer of the nearest checked sample within feasible_radius; none near: not green
+        checked = np.array([a is not None for a in answers], bool)
+        near_ok = np.zeros(shape, bool)
+        if checked.any():
+            cx, cy, cok = sx[checked], sy[checked], ok[checked]
+            fi, fj = np.nonzero(free)
+            dd = np.hypot(gx[fi, fj][:, None] - cx[None], gy[fi, fj][:, None] - cy[None])
+            k = np.argmin(dd, axis=1)
+            take = (dd[np.arange(len(fi)), k] <= feasible_radius) & cok[k]
+            near_ok[fi[take], fj[take]] = True
+        free = free & near_ok
+        view.free = free
+        # the spots that planned, exactly: with feasible_greedy the place goes to one of these, not a cell beside it
+        view.ok_spots = [(float(x), float(y)) for x, y, a in zip(sx, sy, answers, strict=False) if a and a[0]]
+        if not free.any():
+            view.problem = "the arm can't put the container down anywhere it fits on the table from where it is now"
+    if feasible_greedy and getattr(view, "ok_spots", None):  # 4. greedy: the spot that planned, exactly
+        x, y = view.ok_spots[0]
+        view.spot = dict(x=round(x, 4), y=round(y, 4), z=float(spots.plane_z(plane, x, y)))
+    elif free.any():  # 4. the free cell with the most room round it
         room = ndimage.distance_transform_edt(free)
         a, b = np.unravel_index(np.argmax(room), room.shape)
         x, y = float(gx[a, b]), float(gy[a, b])
@@ -189,8 +255,10 @@ def fuse(
     spread = np.percentile(uv, 98, axis=0) - np.percentile(uv, 2, axis=0) + 1e-9
     view.f = float(min(0.9 * view.size[0] / spread[0], 0.8 * view.size[1] / spread[1]))
     view.image = _splat(view, vp, vc, splat)
+    view.greedy = bool(feasible_greedy)
+    _mark_checked(view)
 
-    if view.spot is None:
+    if view.spot is None and not view.problem:
         view.problem = "no free spot big enough for the container within the arm's reach"
     return view
 
@@ -226,6 +294,14 @@ def tapped(view, event, snap=TAP_SNAP_M):
     if s <= 0:
         return None, "that tap isn't on the table"
     x, y = float(eye[0] + s * ray[0]), float(eye[1] + s * ray[1])
+    ok_spots = getattr(view, "ok_spots", None)
+    if ok_spots and getattr(view, "greedy", False):  # only the spots the reach filter saw plan, exactly
+        d = [np.hypot(x - ox, y - oy) for ox, oy in ok_spots]
+        k = int(np.argmin(d))
+        if d[k] <= 0.08:
+            ox, oy = ok_spots[k]
+            return dict(x=round(ox, 4), y=round(oy, 4), z=float(spots.plane_z(view.plane, ox, oy))), ""
+        return None, "the arm can only put it down at the green spot (checked from where it is now): tap that"
     ij = np.floor((np.array([x, y]) - view.lo) / view.cell).astype(int)
     inside = (ij >= 0).all() and ij[0] < view.free.shape[0] and ij[1] < view.free.shape[1]
     r = int(np.ceil(snap / view.cell))
@@ -247,6 +323,26 @@ def tapped(view, event, snap=TAP_SNAP_M):
         if view.table[ij[0], ij[1]] or near.any():
             return None, "the container doesn't fit there (green is where it fits)"
     return None, "that tap isn't on the table"
+
+
+def _mark_checked(view):
+    """The reach filter's samples on the picture: a green dot where the place plans, a red cross where it doesn't, a
+    grey dot where it ran out of time."""
+    for x, y, ok, _ in getattr(view, "checked", []):
+        (uv,), _ = project(view, [[x, y, float(spots.plane_z(view.plane, x, y))]])
+        u, v = int(round(uv[0])), int(round(uv[1]))
+        h, w = view.image.shape[:2]
+        for du in range(-4, 5):
+            for dv in range(-4, 5):
+                a, b = u + du, v + dv
+                if not (0 <= a < w and 0 <= b < h):
+                    continue
+                if ok is None and du * du + dv * dv <= 9:
+                    view.image[b, a] = (150, 150, 150)
+                elif ok and du * du + dv * dv <= 12:
+                    view.image[b, a] = (30, 200, 60)
+                elif ok is False and (abs(du) == abs(dv)):
+                    view.image[b, a] = (230, 40, 40)
 
 
 def _splat(view, points, colours, splat):

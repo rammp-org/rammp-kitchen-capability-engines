@@ -44,6 +44,7 @@ import contextlib
 import json
 import threading
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -225,6 +226,18 @@ PARAMS = {
     # from above at an angle, where the container fits shaded green, its outline at the spot with the most room;
     # Place here places there. false = the tappable spots on the camera image (spots.py)
     "picker_view": True,
+    # place_here's reach filter: the picker's green only where the place plans from the arm's current pose (the
+    # place's own dry run, cuRobo off: the chosen spot is still checked in full at Place here). On gen_1_5, after a
+    # grab, most of the table the camera calls free could not be placed on (J4's limit, the descent's reach, the
+    # person's boxes). false: the green is every free spot, as before
+    "reach_filter": True,
+    # greedy: check the free spots nearest the arm first and stop at the first that plans; the green is that spot and
+    # the place goes exactly there (a spot a few cm from one that plans can still be refused). One check took ~25 s on
+    # the Jetson. false: spread the checks over the green, reach_filter_budget_s in all, each free cell taking the
+    # answer of the nearest check within 8 cm
+    "reach_filter_greedy": True,
+    "reach_filter_greedy_s": 60.0,  # greedy: at most this long a look; no spot planned by then: none offered
+    "reach_filter_budget_s": 25.0,  # spread: at most this long a look; free spots not checked in time are not green
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
@@ -789,9 +802,54 @@ class Capability(CapabilityEngine):
             problem=problem, image=None, spot=None, frames=0, tilt_deg=None, source=source, mask_problem=mask_problem
         )
 
+    def _can_place(self, xs, ys, zs):
+        """For each table point: (does the place plan there from the arm's current pose, why not), or None if
+        reach_filter_budget_s ran out before it (the dry run of _place, cuRobo off: fast). The picker's reach filter."""
+        model = plan.Model(self.cfg["tip_past_tool"], self.cfg["pitch_deg"])
+        quiet = types.SimpleNamespace(checkpoint=lambda: None, progress=lambda *a, **k: None)
+        saved = self.cfg["curobo_check"]
+        self.cfg["curobo_check"] = False
+        greedy = bool(self.cfg.get("reach_filter_greedy"))
+        budget = float(self.cfg.get("reach_filter_greedy_s" if greedy else "reach_filter_budget_s", 25.0))
+        out, t0 = [], time.monotonic()
+        try:
+            for x, y, z in zip(xs, ys, zs, strict=False):
+                if time.monotonic() - t0 > budget or (greedy and any(a and a[0] for a in out)):
+                    out.append(None)
+                    continue
+                spot = dict(x=float(x), y=float(y), table_z=float(z) + float(self.cfg["table_z_bias"]))
+                t1 = time.monotonic()
+                try:
+                    self._place(model, {**spot, "allow_empty_gripper": True}, False, quiet, lambda text: None)
+                    out.append((True, ""))
+                except plan.Refused as e:
+                    out.append((False, str(e)))
+                ok, why = out[-1]
+                self.get_logger().info(
+                    f"place_here: reach filter: x={x:.3f} y={y:.3f}: {'plans' if ok else 'refused'} "
+                    f"({time.monotonic() - t1:.1f} s){'' if ok else ' -- ' + why[:220]}"
+                )
+        finally:
+            self.cfg["curobo_check"] = saved
+        n_ok = sum(1 for a in out if a and a[0])
+        n_done = sum(1 for a in out if a is not None)
+        mode = " (greedy: nearest the arm first, stop at the first that plans)" if greedy else ""
+        self.get_logger().info(
+            f"place_here: reach filter{mode}: "
+            f"{n_ok} of {n_done} checked spots plan ({len(out) - n_done} not checked"
+            + (")" if greedy and n_ok else f" in the {budget:.0f} s budget)")
+            + f", {time.monotonic() - t0:.1f} s"
+        )
+        return out
+
     def _fuse(self, scenes):
+        feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
+        greedy = bool(self.cfg.get("reach_filter_greedy"))
         view = table_view.fuse(
             scenes,
+            feasible=feasible,
+            feasible_greedy=greedy,
+            feasible_radius=0.015 if greedy else 0.08,
             footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
             edge_margin=float(self.cfg["spot_edge_margin"]),
             clearance=float(self.cfg["spot_clearance"]),

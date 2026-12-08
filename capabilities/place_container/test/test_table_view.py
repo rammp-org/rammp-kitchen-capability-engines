@@ -167,3 +167,97 @@ def test_a_tap_on_the_scene_cameras_image_is_the_table_point_under_it():
     }  # streamed at half size
     spot, why = table_view.tapped(v, event)
     assert not why and np.hypot(spot["x"] - x, spot["y"] - y) <= v.cell
+
+
+def _raised(scene, dh, where):
+    """`scene` with the table's depth points where `where(points, range)` moved `dh` up (along their camera rays)."""
+    pts, idx = spots.cloud(scene.depth_m, scene.K, scene.T)
+    eye = scene.T[:3, 3]
+    rng = np.linalg.norm(pts - eye, axis=1)
+    on_table = (scene.labels.ravel()[idx] == 1) & where(pts, rng)
+    d = scene.depth_m.ravel().copy()
+    dirs = (pts - eye) / d[idx][:, None]  # base frame, per unit of camera z
+    d[idx[on_table]] += dh / dirs[on_table, 2]
+    out = spots.Scene(d.reshape(scene.depth_m.shape), scene.K, scene.T, scene.labels, scene.objects)
+    out.rgb = getattr(scene, "rgb", None)
+    return out
+
+
+def test_depth_bands_far_from_the_camera_are_table_not_obstacles():
+    """The scene camera's depth on a bare table bands by +-3 cm at 1 m (seen from the chair): bands 2.5 cm high more
+    than 1 m from the camera are within the range's tolerance (as odom3d's table_clear has it), so they are table, not
+    obstacles; a fixed 1.5 cm called them obstacles. The cup is still an obstacle."""
+    clean = view()
+    bands = _raised(spots.synthetic_scene(), 0.025, lambda p, r: (r > 1.0) & (np.floor(p[:, 0] / 0.05) % 3 == 0))
+    v = view(bands)
+    assert v.free.sum() >= 0.9 * clean.free.sum()
+    _, (x0, y0), (x1, y1), _ = spots.MOCK_BOXES[0]
+    ii, jj = np.nonzero(v.free)
+    xs, ys = v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell
+    gap = np.hypot(
+        np.maximum.reduce([x0 - xs, np.zeros_like(xs), xs - x1]),
+        np.maximum.reduce([y0 - ys, np.zeros_like(ys), ys - y1]),
+    )
+    assert gap.min() >= R + 0.03 - 0.015  # nothing free within the footprint and clearance of the cup
+    assert table_view.range_tol(0.5) == pytest.approx(0.012) and table_view.range_tol(3.0) == pytest.approx(0.05)
+
+
+def test_a_patch_of_the_table_without_depth_is_still_table():
+    """No depth on a patch inside the table (the depth drops out, or the shadow behind something): it is enclosed by
+    the table, so it is table, and the container can go across it."""
+    sc = spots.synthetic_scene()
+    v0 = view(sc)
+    x, y = v0.spot["x"], v0.spot["y"]
+    pts, idx = spots.cloud(sc.depth_m, sc.K, sc.T)
+    hole = idx[(np.abs(pts[:, 0] - x) < 0.08) & (np.abs(pts[:, 1] - y) < 0.08)]
+    d = sc.depth_m.ravel().copy()
+    d[hole] = 0.0
+    holed = spots.Scene(d.reshape(sc.depth_m.shape), sc.K, sc.T, sc.labels, sc.objects)
+    v = view(holed)
+    ij = np.floor((np.array([x, y]) - v.lo) / v.cell).astype(int)
+    assert v.table[ij[0], ij[1]] and v.free[ij[0], ij[1]]
+
+
+def _feasible_beyond(x_min, greedy):
+    """A reach check for fuse: plans where x > x_min; greedy: nothing checked after the first that plans."""
+
+    def check(xs, ys, zs):
+        out = []
+        for x in xs:
+            if greedy and any(a and a[0] for a in out):
+                out.append(None)
+            else:
+                out.append((bool(x > x_min), "" if x > x_min else "the descent can't reach"))
+        return out
+
+    return check
+
+
+def test_the_greedy_reach_filter_offers_the_nearest_spot_that_plans_and_places_exactly_there():
+    v0 = view()
+    v = view(feasible=_feasible_beyond(0.80, True), feasible_greedy=True, feasible_radius=0.015)
+    assert not v.problem and len(v.ok_spots) == 1
+    x, y = v.ok_spots[0]
+    assert x > 0.80 and (v.spot["x"], v.spot["y"]) == pytest.approx((x, y), abs=1e-3)
+    checked = [c for c in v.checked if c[2] is not None]
+    assert checked[-1][2] is True and all(c[2] is False for c in checked[:-1])  # stopped at the first that plans
+    for cx, cy, _, _ in checked[:-1]:  # the ones before it are nearer the arm
+        assert np.hypot(cx, cy) <= np.hypot(x, y) + 1e-9
+    assert v.free.sum() < 0.05 * v0.free.sum()  # the green is that spot
+    spot, why = table_view.tapped(v, _tap(v, x + 0.04, y + 0.03))  # a tap near it: exactly it
+    assert not why and (spot["x"], spot["y"]) == pytest.approx((x, y), abs=1e-3)
+    spot, why = table_view.tapped(v, _tap(v, x - 0.25, y))
+    assert spot is None and "green spot" in why
+
+
+def test_the_spread_reach_filter_keeps_only_the_green_near_checks_that_plan():
+    v0 = view()
+    v = view(feasible=_feasible_beyond(0.85, False), feasible_radius=0.08)
+    ii, jj = np.nonzero(v.free)
+    assert len(ii) and (v.lo[0] + (ii + 0.5) * v.cell).min() > 0.85 - 0.08 - 0.01
+    assert 0 < v.free.sum() < v0.free.sum()
+
+
+def test_no_spot_that_plans_is_said():
+    v = view(feasible=lambda xs, ys, zs: [(False, "past a joint limit")] * len(xs), feasible_greedy=True)
+    assert v.spot is None and "can't put the container down" in v.problem
