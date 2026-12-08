@@ -1,0 +1,280 @@
+"""Shelf view's items: SAM 3's masks on the wrist camera + its aligned depth -> items placed in 3D.
+
+An item is a food container, a cup or a can (the prompts SAM 3 found it with). Its points (the
+mask's pixels, eroded, at the depth frame of the mask's stamp, deprojected and put in arm.frame S)
+are described in the held fridge front's axes (fridge_front.FrontTracker's front, held fixed for
+the run):
+
+    n   level, INTO the fridge          depth    along n from the front plane (+ = inside)
+    a   level, to the robot's LEFT      lateral  along a from the front's centre (+ = left)
+    up  world up                        height   along up from the front's centre
+
+Only the item's face toward the camera is seen, so its depth extent is a guess: the larger of what
+the points span along n and its width (cans, cups and most containers are about as deep as wide).
+
+Items outside the fridge body -- in front of the front plane (the door's bins), or past its sides,
+top or bottom -- are not items (in_fridge). Two detections closer than merge_m are one item (the
+same thing found by two prompts, or from two scan views): the higher score is kept.
+
+Pure (numpy only): the ROS side hands in arrays and plain tuples.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+
+import numpy as np
+
+MAX_POINTS = 4000  # mask points used per item (subsampled)
+MIN_POINTS = 20
+FRONT_PCT = 10.0  # the item's face: this percentile of its points along n
+EXTENT_PCT = (5.0, 95.0)  # its extents: between these percentiles
+
+
+@dataclass(frozen=True)
+class Item:
+    item_id: str  # "<class>_<n>", unique in one run ("food_container_1")
+    cls: str  # the prompt that found it
+    score: float
+    center: tuple  # (x, y, z) in S: the centre of its 3D box
+    size: tuple  # (depth, width, height): its box's extents along (n, a, up), m
+    depth: float  # its face toward the robot, along n from the front plane (+ = inside), m
+    lateral: float  # its centre along a (+ = left as seen from the robot), m
+    height: float  # its centre along up, m
+    bottom: float  # its lowest point along up, m
+    box: tuple  # (x0, y0, x1, y1) on the wrist image it was found in, px
+    stamp_ns: int  # that image's stamp
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        for k in ("center", "size", "box"):
+            d[k] = [round(float(v), 4) for v in d[k]]
+        for k in ("score", "depth", "lateral", "height", "bottom"):
+            d[k] = round(float(d[k]), 4)
+        return d
+
+
+# ------------------------------------------------------------------ the front's axes
+
+
+def front_basis(front):
+    """(origin, B) of a FrontTracker front: B's columns are (n, a, up), level, in S."""
+    n = np.asarray(front["normal"], dtype=float)
+    up = -np.asarray(front["R"], dtype=float)[:, 1]  # its y is world down
+    up = up - float(up @ n) * n
+    up /= np.linalg.norm(up)
+    return np.asarray(front["origin"], dtype=float), np.column_stack([n, np.cross(up, n), up])
+
+
+def to_front(front, pts_S) -> np.ndarray:
+    """Points in S (N x 3, or one 3-vector) -> (depth, lateral, height) in the front's axes."""
+    o, B = front_basis(front)
+    return (np.asarray(pts_S, dtype=float) - o) @ B
+
+
+def from_front(front, q) -> np.ndarray:
+    """(depth, lateral, height) in the front's axes -> a point in S."""
+    o, B = front_basis(front)
+    return o + B @ np.asarray(q, dtype=float)
+
+
+# ------------------------------------------------------------------ pixels -> points
+
+
+def erode(mask: np.ndarray, r: int) -> np.ndarray:
+    """Binary erosion by a (2r+1) square: drops the mask's edge pixels (mixed depth)."""
+    if r <= 0:
+        return mask
+    h, w = mask.shape
+    pad = np.zeros((h + 2 * r, w + 2 * r), dtype=bool)
+    pad[r:-r, r:-r] = mask
+    out = np.ones_like(mask, dtype=bool)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            out &= pad[r + dy : r + dy + h, r + dx : r + dx + w]
+    return out
+
+
+def deproject(K, u, v, z) -> np.ndarray:
+    """Pixels (u, v) at depth z (m) -> points in the optical frame (x right, y down, z forward);
+    scalars give a 3-vector, arrays a 3 x N array."""
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    return np.array([(u - cx) / fx * z, (v - cy) / fy * z, z])
+
+
+def mask_points(depth_m, mask, K, z_range, max_points=MAX_POINTS) -> np.ndarray:
+    """The mask's valid-depth pixels as camera-frame points (N x 3), subsampled to max_points."""
+    rows, cols = np.nonzero(mask)
+    z = depth_m[rows, cols]
+    ok = np.isfinite(z) & (z >= z_range[0]) & (z <= z_range[1])
+    rows, cols, z = rows[ok], cols[ok], z[ok]
+    if rows.size > max_points:
+        keep = np.linspace(0, rows.size - 1, max_points).astype(int)
+        rows, cols, z = rows[keep], cols[keep], z[keep]
+    if not z.size:
+        return np.zeros((0, 3))
+    return deproject(K, cols.astype(float), rows.astype(float), z).T
+
+
+def image_array(msg) -> np.ndarray:
+    """A sensor_msgs/Image as a 2D array (16UC1 / mono16 -> uint16, 32FC1 -> float32)."""
+    enc = msg.encoding.lower()
+    big = bool(msg.is_bigendian)
+    if enc in ("16uc1", "mono16"):
+        dt = np.dtype(">u2" if big else "<u2")
+    elif enc == "32fc1":
+        dt = np.dtype(">f4" if big else "<f4")
+    else:
+        raise ValueError(f"unsupported image encoding {msg.encoding!r} (want 16UC1, 32FC1, mono16)")
+    a = np.frombuffer(bytes(msg.data), dtype=dt)
+    return a.reshape(msg.height, msg.step // dt.itemsize)[:, : msg.width]
+
+
+def depth_metres(msg) -> np.ndarray:
+    """Depth image in metres (16UC1 is mm, 32FC1 is m); 0 / NaN stay invalid."""
+    a = image_array(msg).astype(np.float64)
+    return a if msg.encoding.lower() == "32fc1" else a * 1e-3
+
+
+def resample_mask(mask: np.ndarray, shape) -> np.ndarray:
+    """Nearest-neighbour `mask` onto an image of `shape` (rows, cols)."""
+    if mask.shape == tuple(shape):
+        return mask
+    rr = (np.arange(shape[0]) * mask.shape[0] / shape[0]).astype(int)
+    cc = (np.arange(shape[1]) * mask.shape[1] / shape[1]).astype(int)
+    return mask[rr][:, cc]
+
+
+# ------------------------------------------------------------------ points -> item
+
+
+def item_from_points(pts_S, front, *, cls, score, box, stamp_ns, item_id=""):
+    """(Item, '') from its points in S, or (None, why)."""
+    pts_S = np.asarray(pts_S, dtype=float).reshape(-1, 3)
+    if len(pts_S) < MIN_POINTS:
+        return None, f"only {len(pts_S)} depth points on the {cls}"
+    q = to_front(front, pts_S)
+    # background seen through the mask's edges: far off the median along the line of sight
+    d = q[:, 0]
+    med = float(np.median(d))
+    mad = 1.4826 * float(np.median(np.abs(d - med)))
+    q = q[np.abs(d - med) <= max(0.05, 3.0 * mad)]
+    if len(q) < MIN_POINTS:
+        return None, f"too few depth points on the {cls} after dropping outliers"
+    lo, hi = np.percentile(q, EXTENT_PCT, axis=0)
+    face = float(np.percentile(q[:, 0], FRONT_PCT))
+    width, tall = float(hi[1] - lo[1]), float(hi[2] - lo[2])
+    deep = max(float(hi[0] - face), width)
+    c = np.array([face + deep / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0])
+    return Item(
+        item_id=item_id,
+        cls=str(cls),
+        score=float(score),
+        center=tuple(float(v) for v in from_front(front, c)),
+        size=(deep, width, tall),
+        depth=face,
+        lateral=float(c[1]),
+        height=float(c[2]),
+        bottom=float(lo[2]),
+        box=tuple(float(v) for v in box),
+        stamp_ns=int(stamp_ns),
+    ), ""
+
+
+def items_from_masks(labels, objects, depth_m, K, T_S_cam, front, *, erode_px, z_range, stamp_ns):
+    """(items, notes) from one detection: `labels` the mask image (mask ids, any size: resampled
+    onto the depth's), `objects` [(mask_id, cls, score, box)], `depth_m` aligned to colour (m),
+    `K` the depth image's intrinsics, `T_S_cam` the camera's pose in S. Items have no ids yet
+    (assign_ids). notes: why each object gave no item."""
+    items, notes = [], []
+    labels = resample_mask(np.asarray(labels), depth_m.shape)
+    R, t = np.asarray(T_S_cam, dtype=float)[:3, :3], np.asarray(T_S_cam, dtype=float)[:3, 3]
+    for mask_id, cls, score, box in objects:
+        if not mask_id:
+            notes.append(f"{cls}: no mask")
+            continue
+        mask = erode(labels == mask_id, erode_px)
+        pts = mask_points(depth_m, mask, K, z_range)
+        item, why = item_from_points(
+            pts @ R.T + t, front, cls=cls, score=score, box=box, stamp_ns=stamp_ns
+        )
+        if item is None:
+            notes.append(why)
+        else:
+            items.append(item)
+    return items, notes
+
+
+# ------------------------------------------------------------------ which are items
+
+
+def in_fridge(item: Item, front, min_depth: float, margin: float) -> str:
+    """'' if the item is inside the fridge body, else why not. min_depth (m, + = into the fridge):
+    how far behind the front plane its face must be; margin (m): how far past the body's sides, top
+    and bottom its centre may be."""
+    if item.depth < min_depth:
+        return (
+            f"{item.cls} {item.depth * 100:+.0f} cm from the fridge front: in front of it (the "
+            f"door's bins)"
+        )
+    if abs(item.lateral) > float(front["width"]) / 2.0 + margin:
+        return f"{item.cls} {item.lateral * 100:+.0f} cm across: beside the fridge"
+    if abs(item.height) > float(front["height"]) / 2.0 + margin:
+        return f"{item.cls} {item.height * 100:+.0f} cm up: above or below the fridge"
+    return ""
+
+
+def merge(items, merge_m: float) -> list:
+    """`items` without duplicates: of two whose centres lie within merge_m, the higher score."""
+    out = []
+    for it in sorted(items, key=lambda i: -i.score):
+        c = np.asarray(it.center)
+        if all(np.linalg.norm(c - np.asarray(o.center)) > merge_m for o in out):
+            out.append(it)
+    return out
+
+
+def assign_ids(items, taken=()) -> list:
+    """`items` with ids "<class>_<n>" (spaces as underscores), n counting from 1 per class,
+    skipping ids in `taken`."""
+    used, out = set(taken), []
+    for it in items:
+        base, k = it.cls.strip().replace(" ", "_"), 1
+        while f"{base}_{k}" in used:
+            k += 1
+        used.add(f"{base}_{k}")
+        out.append(replace(it, item_id=f"{base}_{k}"))
+    return out
+
+
+def missing(expected, seen, match_m: float) -> list:
+    """The ids of `expected` items with no item of `seen` within match_m of its centre."""
+    seen_c = [np.asarray(s.center) for s in seen]
+    return [
+        e.item_id
+        for e in expected
+        if all(np.linalg.norm(np.asarray(e.center) - c) > match_m for c in seen_c)
+    ]
+
+
+# ------------------------------------------------------------------ onto an image
+
+
+def corners(item: Item, front) -> np.ndarray:
+    """The 8 corners of the item's box in S (8 x 3)."""
+    _, B = front_basis(front)
+    h = np.asarray(item.size, dtype=float) / 2.0
+    signs = np.array([[i, j, k] for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)], dtype=float)
+    return np.asarray(item.center, dtype=float) + (signs * h) @ B.T
+
+
+def project_box(item: Item, front, T_cam_S, K, min_z: float = 0.02):
+    """The item's 3D box on an image (x0, y0, x1, y1) px: T_cam_S takes S to the camera's optical
+    frame, K its intrinsics. None when any corner is behind (or within min_z of) the camera."""
+    T = np.asarray(T_cam_S, dtype=float)
+    p = corners(item, front) @ T[:3, :3].T + T[:3, 3]
+    if float(p[:, 2].min()) < min_z:
+        return None
+    u = K[0, 0] * p[:, 0] / p[:, 2] + K[0, 2]
+    v = K[1, 1] * p[:, 1] / p[:, 2] + K[1, 2]
+    return (float(u.min()), float(v.min()), float(u.max()), float(v.max()))
