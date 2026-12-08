@@ -321,6 +321,7 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | `approach_max_joint_turn_deg` | `120.0`        | any joint turned this far in one approach stops it                                                                                    |
 | `approach_corridor_clear_m`   | `0.02`         | the arm's least clearance to the fridge's boxes (the door included) over the intermediate and the fold, checked before anything moves |
 | `approach_exit_speed_mps`     | `0.05`         | the automatic back-out after an exit or a refusal                                                                                     |
+| `approach_retreat_clear_m`    | `0.1`          | the retreat with the chair: the held item and the fingertips this far out of the front (odometry) before the carry starts, without stopping |
 | `approach_base_frame`         | `"base_link"`  | the chair's frame (its forward axis: the chair's travel)                                                                              |
 | `approach_odom_topic`         | `"/base/odom"` | the chair's odometry                                                                                                                  |
 

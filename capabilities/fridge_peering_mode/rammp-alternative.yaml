@@ -198,6 +198,7 @@ params:
   approach_max_joint_turn_deg: 120.0
   approach_corridor_clear_m: 0.02
   approach_exit_speed_mps: 0.05
+  approach_retreat_clear_m: 0.1
   approach_base_frame: "base_link"
   approach_odom_topic: "/base/odom"
   grab_mode: grasp

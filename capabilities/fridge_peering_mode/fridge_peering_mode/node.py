@@ -321,6 +321,9 @@ PARAMS = {
     "approach_max_joint_turn_deg": 120.0,
     "approach_corridor_clear_m": 0.02,
     "approach_exit_speed_mps": 0.05,
+    # the retreat with the chair: the held item and the fingertips this far out of the front before
+    # the chair goes on to the carry (driving as in ENABLED, the arm home holding the item level)
+    "approach_retreat_clear_m": 0.10,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
     # Grab (shelf_grab.py), grab_mode "grasp": a can or cup by grab_container's grab_can (#142), a
@@ -520,6 +523,8 @@ def _problems(cfg) -> list[str]:
             out.append("approach_max_joint_turn_deg must be in (0, 180]")
         if not cfg["approach_corridor_clear_m"] >= 0.0:
             out.append("approach_corridor_clear_m must be >= 0")
+        if not 0.03 <= cfg["approach_retreat_clear_m"] <= 0.5:
+            out.append("approach_retreat_clear_m must be in [0.03, 0.5]")
     out += obstacles.problems(cfg)
     out += shelf_grab.problems(cfg)
     try:
