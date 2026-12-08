@@ -1,848 +1,1689 @@
 # ruff: noqa
-"""Offline check of fridge_peering_mode's search mode: no ROS, no arm.
+"""Offline end-to-end check of Look Inside Fridge (shelf view): no ROS, no arm, no planner.
 
-Stubs rclpy, the msgs and capability_engine, fakes a kinematic arm (it integrates the commanded
-twist) and a TF tree whose fridge_frame appears on cue. Scratch check, not a repo test (it prints).
+Drives the REAL node.Capability.execute("look_inside_fridge", {}, ctx) with fakes, so integration
+bugs show up before the MuJoCo twin. rclpy, tf2_ros, the messages and capability_engine are stubbed
+(fake modules registered in sys.modules before the package is imported); the real capability_ui
+(RunUI) is used. The messages are strict: a field the real interface lacks is an error. The fakes:
 
-    uv run --no-project --with numpy python3 capabilities/fridge_peering_mode/tools/offline_check.py capabilities/fridge_peering_mode
+  arm      no kinematics: a plan's last joints are a fresh vector mapped to its tool pose; executing
+           it puts the arm there (each move 0.12 s; a cancel stops it). Goals can be refused (the
+           scan's 0.1 m standoff always, a row's view in one check), and a start inside the
+           joint-limit margin is refused (START_IN_LIMIT_MARGIN) until unwound.
+  TF       arm_mount, the flange and the wrist camera from the arm's pose (by stamp), the scene
+           camera fixed.
+  camera   ray-casts the scene from the wrist camera's pose at 30 Hz: colour, 16UC1 depth (mm),
+           camera_info. A fridge (front plane x = 0.60 m in arm_mount) with an opaque shelf,
+           2 food containers and a can on it, a cup below it (its top seen cut over the shelf from
+           the upper scan view), and a can in the door's bin in front of the front plane.
+  SAM 3    Detect on the next wrist frame: a mask per visible item of a prompted class.
+  odom3d   the fridge's 3D box in the scene camera's optical frame, 10 Hz, a little noise.
+  MIB      acquire / release, MibStatus every 500 ms, DriveCommand SHARED / DISABLE / ENABLE.
+  ctx      progress, checkpoint (cancel flag), panels (a notice's Done is tapped at once), UI
+           events, the overlay feed. A pilot thread publishes the joystick at 30 Hz.
+
+Checks 1-9 are the brief's; 10 is the spec's re-detect edge case. Scratch check, not a repo test:
+one line per check, exit 1 on any failure, about 45 s. Extra arguments pick checks ("2 5");
+VERBOSE=1 prints the node's log.
+
+    uv run --no-project --with numpy --with opencv-python-headless python3 \
+        capabilities/fridge_peering_mode/tools/offline_check.py capabilities/fridge_peering_mode
 """
-import sys, time, types
+
+import bisect, math, os, re, sys, threading, time, types
+from collections import deque
+from pathlib import Path
+
 import numpy as np
 
+VERBOSE = bool(os.environ.get("VERBOSE"))
+W = None  # the current World: what every stub talks to
+
+
 def mod(name, **kw):
-    m = types.ModuleType(name); m.__dict__.update(kw); sys.modules[name] = m; return m
+    m = types.ModuleType(name)
+    m.__dict__.update(kw)
+    sys.modules[name] = m
+    return m
 
-class ArmError(Exception): pass
-class StateTimeout(ArmError): pass
-class Refused(ArmError): pass
-class EStopped(Refused): pass
-class ControlTaken(ArmError): pass
-class StreamClosed(ArmError): pass
-class Cancelled(Exception): pass
-class EngineError(Exception):
-    def __init__(self, code, msg="", recoverable=False):
-        super().__init__(msg or code); self.error_code = code
-mod("capability_engine", ArmError=ArmError, EngineError=EngineError, StateTimeout=StateTimeout,
-    Action=lambda *a, **k: None, CapabilityEngine=object, ControlTaken=ControlTaken, EStopped=EStopped,
-    StreamClosed=StreamClosed, run=None)
-mod("capability_engine.driver_state", Refused=Refused)
-mod("capability_ui", RunUI=None, cancel_own_run=None, sentence=str)  # node.py's panels: not run here
-_KNOTS = {"refuse": None}
-def _cartesian_knots(sim, ee_start, q_start, traj, log=None):
-    if _KNOTS["refuse"]:
-        log(_KNOTS["refuse"]); return None, None
-    return [np.asarray(q_start)] * len(traj), [0.1] * len(traj)
-mod("rammp_arm", FRAME="arm_mount", TOOL_Z=0.12, GO_TO_SPEED_SCALE=0.3, CART_SPEED=0.16,
-    JOINTS=[f"arm_joint_{i}" for i in range(1, 8)], cartesian_knots=_cartesian_knots)
-_sim = mod("capability_engine.sim", J4_GUARD_DEG=144.0, J6_GUARD_DEG=115.0, make_sim=lambda: None)
-sys.modules["capability_engine"].sim = _sim
 
-class _Obj:
-    def __init__(self, **kw): self.__dict__.update(kw)
-def _v3(): return _Obj(x=0.0, y=0.0, z=0.0)
-class PoseStamped:
-    def __init__(self):
-        self.header = _Obj(frame_id="", stamp=None)
-        self.pose = _Obj(position=_v3(), orientation=_Obj(x=0., y=0., z=0., w=1.))
-class TwistStamped:
-    def __init__(self):
-        self.header = _Obj(frame_id="", stamp=None); self.twist = _Obj(linear=_v3(), angular=_v3())
-class TransformStamped:
-    def __init__(self):
-        self.header = _Obj(frame_id="", stamp=None); self.child_frame_id = ""
-        self.transform = _Obj(translation=_v3(), rotation=_Obj(x=0., y=0., z=0., w=1.))
-mod("geometry_msgs"); mod("geometry_msgs.msg", PoseStamped=PoseStamped, TwistStamped=TwistStamped,
-                          TransformStamped=TransformStamped)
-class Joy:
-    def __init__(self, axes, buttons): self.axes, self.buttons = axes, buttons
-class CameraInfo: pass
-class Image: pass
-mod("sensor_msgs"); mod("sensor_msgs.msg", Joy=Joy, CameraInfo=CameraInfo, Image=Image)
-class XYTwist:
-    BUTTONS_NONE, BUTTONS_JOYSTICK = 0, 1
-    def __init__(self, x=0.0, y=0.0, twist=0.0, buttons=0):
-        self.x, self.y, self.twist, self.buttons = x, y, twist, buttons
-mod("rammp_peripheral_interfaces"); mod("rammp_peripheral_interfaces.msg", XYTwist=XYTwist)
-class DriveCommand:
-    REQUEST_DISABLE, REQUEST_ENABLE, REQUEST_AUTONOMOUS, REQUEST_SHARED = 0, 1, 2, 3
-    PROFILE_LOW, PROFILE_NORMAL, PROFILE_HIGH = 0, 1, 2
-    def __init__(self, request=0, profile=0, push_assist=False):
-        self.request, self.profile, self.push_assist = request, profile, push_assist
-class MibStatus:
-    (SYSTEM_STATE_INITIALIZING, SYSTEM_STATE_IDLE, SYSTEM_STATE_ENABLED, SYSTEM_STATE_ERROR,
-     SYSTEM_STATE_AUTONOMOUS, SYSTEM_STATE_SHARED, SYSTEM_STATE_ESTOP, SYSTEM_STATE_PUSH_ASSIST) = range(8)
-mod("rammp_base_interfaces"); mod("rammp_base_interfaces.msg", DriveCommand=DriveCommand, MibStatus=MibStatus)
-class _Srv:
-    def __init__(self, **kw): self.__dict__.update(kw)
-class AcquireControl: Request = _Srv
-class ReleaseControl: Request = _Srv
-mod("rammp_common_interfaces"); mod("rammp_common_interfaces.msg", ControlStatus=object)
-mod("rammp_common_interfaces.srv", AcquireControl=AcquireControl, ReleaseControl=ReleaseControl)
-class ObjectDetections: pass
-mod("rammp_perception_interfaces"); mod("rammp_perception_interfaces.msg", ObjectDetections=ObjectDetections)
-class TransformException(Exception): pass
-BUFFER_TF = {"tf": None}   # what every tf2_ros.Buffer() looks up (the test's fake TF tree)
-class Buffer:
-    def lookup_transform(self, target, source, t): return BUFFER_TF["tf"].lookup_transform(target, source, t)
-class TransformListener:
-    def __init__(self, *a, **kw): pass
-class TransformBroadcaster:
-    sent = []
-    def __init__(self, node): pass
-    def sendTransform(self, t): TransformBroadcaster.sent.append(t)
-mod("tf2_ros", TransformException=TransformException, Buffer=Buffer, TransformListener=TransformListener,
-    TransformBroadcaster=TransformBroadcaster)
+class Obj:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def __repr__(self):
+        return f"Obj({self.__dict__})"
+
+
+class Msg(Obj):
+    """A message: _fields' defaults (callables are factories), then the kwargs. Strict like a real
+    (slotted) ROS message: a field the interface does not have is an AttributeError. The _fields are
+    rammp-interfaces-ros2's (checked 2026-12-08)."""
+
+    _fields = {}
+
+    def __init__(self, **kw):
+        for k, v in self._fields.items():
+            setattr(self, k, v() if callable(v) else v)
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+    def __setattr__(self, k, v):
+        if k not in self._fields:
+            raise AttributeError(f"{type(self).__name__} has no field {k!r}")
+        object.__setattr__(self, k, v)
+
+
+class V3(Msg):
+    _fields = {"x": 0.0, "y": 0.0, "z": 0.0}
+
+
+class Q4(Msg):
+    _fields = {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+
+
+class Pose(Msg):
+    _fields = {"position": V3, "orientation": Q4}
+
+
+class Stamp(Msg):
+    _fields = {"sec": 0, "nanosec": 0}
+
+
+class Header(Msg):
+    _fields = {"stamp": Stamp, "frame_id": ""}
+
+
+# ------------------------------------------------------------------ rclpy, tf2_ros, messages
+
+
 class Time:
-    def __init__(self, ns=0): self.nanoseconds = ns
-    @staticmethod
-    def from_msg(m): return Time(m)
-    def to_msg(self): return self.nanoseconds
-mod("rclpy"); mod("rclpy.time", Time=Time)
-mod("rclpy.callback_groups", ReentrantCallbackGroup=lambda: None)
-mod("rclpy.qos", DurabilityPolicy=_Obj(TRANSIENT_LOCAL=1), ReliabilityPolicy=_Obj(RELIABLE=1, BEST_EFFORT=2),
-    HistoryPolicy=_Obj(KEEP_LAST=1),
-    QoSProfile=lambda **kw: kw, qos_profile_sensor_data=None)
+    def __init__(self, seconds=0, nanoseconds=0):
+        self.nanoseconds = int(seconds * 1e9) + int(nanoseconds)
 
-import math, threading
-from pathlib import Path
-# the capability directory (the one holding the fridge_peering_mode package)
-CAP = Path(sys.argv[1] if len(sys.argv) > 1 else "capabilities/fridge_peering_mode").resolve()
-sys.path.insert(0, str(CAP))
-stubs = sys.modules[__name__]
-from fridge_peering_mode import geometry as geo
-from fridge_peering_mode.node import PARAMS
-from fridge_peering_mode.streaming import PeerSession, search_frame
-from fridge_peering_mode import streaming
+    @classmethod
+    def from_msg(cls, m):
+        return cls(nanoseconds=int(m.sec) * 10**9 + int(m.nanosec))
 
-def now_ns(): return time.monotonic_ns()
+    def to_msg(self):
+        return Stamp(sec=self.nanoseconds // 10**9, nanosec=self.nanoseconds % 10**9)
 
-class Log:
-    def __init__(self): self.lines = []
-    def _l(self, lvl, m, **kw): self.lines.append((lvl, m))
-    def info(self, m, **kw): self._l("I", m)
-    def warning(self, m, **kw): self._l("W", m)
-    def error(self, m, **kw): self._l("E", m)
 
 class Clock:
-    def now(self): return Time(now_ns())
+    def now(self):
+        return Time(nanoseconds=time.monotonic_ns())
 
-class EE:
-    def __init__(self, p, q, lin, ang): self.position, self.orientation = p, q; self.linear, self.angular = lin, ang; self.age_s = 0.0; self.frame_id = "arm_mount"
 
-class Arm:
-    """Kinematic flange: integrates the commanded twist."""
-    def __init__(self):
-        # flange 0.5 m up, camera (tool z) looking along world +x
-        R = np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]]).astype(float)  # z->+x
-        self.T = geo.make_transform(R, [0.3, 0.0, 0.5]); self.v = np.zeros(3); self.w = np.zeros(3)
-        self.t = time.monotonic(); self.last_error = ""; self.gotos = []
-        self.q = np.zeros(7); self.trajs = []; self.plans = []
-    def _integrate(self):
-        t = time.monotonic(); dt = t - self.t; self.t = t
-        self.T[:3, 3] += self.v * dt
-        if np.linalg.norm(self.w) > 0:
-            self.T[:3, :3] = geo.axis_angle_matrix(self.w, np.linalg.norm(self.w) * dt) @ self.T[:3, :3]
-    def ee_state(self):
-        self._integrate()
-        return EE(self.T[:3, 3].copy(), geo.matrix_to_quat(self.T[:3, :3]), self.v.copy(), self.w.copy())
-    def _margin_msg(self, q):
-        if abs(q[3]) > 2.57 - 0.1:
-            return (f"  RammpArm: {{}} ended PLANNING_FAILED START_IN_LIMIT_MARGIN: start: arm_joint_4 "
-                    f"is {2.57 - abs(q[3]):.3f} rad from its position limit [-2.570, 2.570], inside "
-                    f"joint_limit_margin_rad 0.100 \u2014 jog it away from the limit first")
-        return ""
-    def raw_joints(self): return self.q.copy()
-    def set_obstacles(self, boxes, *, even_if_cancelled=False, deadline=None):
-        self.obstacles = getattr(self, "obstacles", []); self.obstacles.append(list(boxes))
-        return True, ""
-    def tool(self):
-        return self.T @ geo.make_transform(np.eye(3), [0, 0, 0.12])
-    def get_state(self):
-        T = self.tool(); return {"ee_pos": np.r_[T[:3, 3], geo.matrix_to_quat(T[:3, :3])]}
-    def move_cartesian(self, traj, impedance=None, speed_scale=1.0):
-        self.carts = getattr(self, "carts", []); self.carts.append((traj, speed_scale))
-        pos, quat = traj[-1]
-        self.T = geo.transform_from_pq(pos, quat) @ geo.make_transform(np.eye(3), [0, 0, -0.12])
-        return True
-    grip = 0.0
-    object_at = None    # where the object really is (the grasp closes on it only there)
-    def gripper(self, position, timeout_s=4.0, force=None, speed=None):
-        if position < 0.5:
-            self.grip = 0.0
-        else:
-            near = self.object_at is not None and np.linalg.norm(self.tool()[:3, 3] - self.object_at) < 0.05
-            self.grip = 0.55 if near else 1.0
-        return True
-    def gripper_state(self): return stubs._Obj(position=self.grip)
-    def execute_joint_trajectory(self, names, points, **kw):
-        assert list(names) == [f"arm_joint_{i}" for i in range(1, 8)]
-        self.trajs.append(points); self.q = np.array(points[-1][1])
-        return stubs._Obj(error_code=0, error_string="")
-    unreachable = None   # pos -> True where cuRobo finds no collision-free IK (seat / person boxes)
-    IK_FAIL = ("  RammpArm: {} ended PLANNING_FAILED MotionGenStatus.IK_FAIL: no collision-free joint "
-               "solution AT the goal")
-    def _goal_msg(self, pos, q):
-        msg = self._margin_msg(q)
-        if not msg and self.unreachable is not None and self.unreachable(np.asarray(pos)):
-            msg = self.IK_FAIL
-        return msg
-    def plan_to_pose(self, pos, quat, start):
-        self.plans.append(np.array(start)); self.plan_goals = getattr(self, "plan_goals", []) + [np.array(pos)]
-        msg = self._goal_msg(pos, start).format("plan")
-        return stubs._Obj(success=not msg, message=msg, planning_time=0.1)
-    def go_to_ee_pose(self, pos, quat, label, scale):
-        msg = self._goal_msg(pos, self.q)
-        if msg:
-            self.last_error = msg.format(label); return False
-        self.gotos.append((np.array(pos), scale))
-        T_SG = geo.transform_from_pq(pos, quat)
-        self.T = T_SG @ geo.make_transform(np.eye(3), [0, 0, -0.12]); return True
-    class _S:
-        def __init__(s, arm): s.arm = arm
-        def __enter__(s): return s
-        def __exit__(s, *a): s.arm._integrate(); s.arm.v[:] = 0; s.arm.w[:] = 0
-        def send(s, tw): s.arm._integrate(); s.arm.v = np.array(tw[:3]); s.arm.w = np.array(tw[3:])
-    def stream(self, c, timeout_s): return Arm._S(self)
+mod("rclpy")
+mod("rclpy.time", Time=Time)
+mod("rclpy.callback_groups", ReentrantCallbackGroup=lambda: None)
+mod(
+    "rclpy.qos",
+    DurabilityPolicy=Obj(TRANSIENT_LOCAL="transient_local", VOLATILE="volatile"),
+    ReliabilityPolicy=Obj(RELIABLE="reliable", BEST_EFFORT="best_effort"),
+    HistoryPolicy=Obj(KEEP_LAST="keep_last"),
+    QoSProfile=lambda **kw: dict(kw),
+    qos_profile_sensor_data="sensor_data",
+)
 
-class TF:
-    """arm_mount root; tool frame rigid at flange +0.12 z; fridge_frame once `fridge` is set."""
-    def __init__(self): self.fridge = None; self.arm = None
+
+class TransformException(Exception):
+    pass
+
+
+class Buffer:  # FrontTracker's node-level buffer: the current World's TF
     def lookup_transform(self, target, source, t):
-        def tf(T, stamp=0):
-            q = geo.matrix_to_quat(T[:3, :3]); p = T[:3, 3]
-            o = stubs._Obj
-            return o(header=o(stamp=stamp), transform=o(translation=o(x=p[0], y=p[1], z=p[2]),
-                     rotation=o(x=q[0], y=q[1], z=q[2], w=q[3])))
-        if (target, source) == ("arm_end_effector_link", "arm_tool_frame"):
-            return tf(geo.make_transform(np.eye(3), [0, 0, 0.12]))
-        if (target, source) == ("arm_mount", "wrist_camera_color_optical_frame") and self.arm:
-            return tf(self.arm.tool(), now_ns())
-        if (target, source) == ("arm_mount", "scene_camera_color_optical_frame"):
-            R = np.column_stack([[0, -1, 0], [0, 0, -1], [1, 0, 0]]).astype(float)
-            return tf(geo.make_transform(R, [0.0, 0.0, 0.8]))
-        if (target, source) == ("arm_mount", "fridge_frame"):
-            if self.fridge is None: raise TransformException("no fridge_frame")
-            return tf(self.fridge, now_ns())
-        raise TransformException(f"{target}->{source}")
+        return W.tf.lookup_transform(target, source, t)
+
+
+class TransformListener:
+    def __init__(self, *a, **kw):
+        pass
+
+
+class TransformBroadcaster:
+    def __init__(self, node):
+        pass
+
+    def sendTransform(self, t):
+        W.front_tf_sent += 1
+
+
+mod(
+    "tf2_ros",
+    TransformException=TransformException,
+    Buffer=Buffer,
+    TransformListener=TransformListener,
+    TransformBroadcaster=TransformBroadcaster,
+)
+
+
+class TransformStamped(Msg):
+    _fields = {"header": Header, "child_frame_id": "", "transform": lambda: Transform()}
+
+
+class Transform(Msg):
+    _fields = {"translation": V3, "rotation": Q4}
+
+
+mod("geometry_msgs")
+mod("geometry_msgs.msg", TransformStamped=TransformStamped)
+
+
+class Image(Msg):
+    _fields = {
+        "header": Header,
+        "height": 0,
+        "width": 0,
+        "encoding": "",
+        "is_bigendian": 0,
+        "step": 0,
+        "data": b"",
+    }
+
+
+class CameraInfo(Msg):
+    _fields = {
+        "header": Header,
+        "height": 0,
+        "width": 0,
+        "distortion_model": "",
+        "d": list,
+        "k": lambda: [0.0] * 9,
+        "r": lambda: [0.0] * 9,
+        "p": lambda: [0.0] * 12,
+    }
+
+
+mod("sensor_msgs")
+mod("sensor_msgs.msg", Image=Image, CameraInfo=CameraInfo)
+
+
+class String(Msg):
+    _fields = {"data": ""}
+
+
+mod("std_msgs")
+mod("std_msgs.msg", String=String)
+
+
+class DetectedObject(Msg):
+    STATE_VISIBLE = 0
+    _fields = {
+        "instance_id": "",
+        "perception_class": "",
+        "score": 0.0,
+        "state": 0,
+        "mask_id": 0,
+        "has_pose": False,
+        "box": lambda: [0.0] * 4,
+        "pose": Pose,
+        "size": V3,
+    }
+
+
+class ObjectDetections(Msg):
+    _fields = {"header": Header, "objects": list, "label_image": Image}
+
+
+class Detect:
+    class Request(Msg):
+        _fields = {"prompts": list, "image_topic": "", "score_threshold": 0.0}
+
+    class Response(Msg):
+        _fields = {"success": False, "message": "", "detections": ObjectDetections}
+
+
+mod("rammp_perception_interfaces")
+mod(
+    "rammp_perception_interfaces.msg",
+    ObjectDetections=ObjectDetections,
+    DetectedObject=DetectedObject,
+)
+mod("rammp_perception_interfaces.srv", Detect=Detect)
+
+
+class XYTwist(Msg):
+    _fields = {"x": 0.0, "y": 0.0, "twist": 0.0, "buttons": 0}
+
+
+mod("rammp_peripheral_interfaces")
+mod("rammp_peripheral_interfaces.msg", XYTwist=XYTwist)
+
+
+class DriveCommand(Msg):
+    REQUEST_DISABLE, REQUEST_ENABLE, REQUEST_AUTONOMOUS, REQUEST_SHARED = 0, 1, 2, 3
+    _fields = {"request": 0, "profile": 0, "push_assist": False}
+
+
+class MibStatus(Msg):
+    (
+        SYSTEM_STATE_INITIALIZING,
+        SYSTEM_STATE_IDLE,
+        SYSTEM_STATE_ENABLED,
+        SYSTEM_STATE_ERROR,
+        SYSTEM_STATE_AUTONOMOUS,
+        SYSTEM_STATE_SHARED,
+        SYSTEM_STATE_ESTOP,
+        SYSTEM_STATE_PUSH_ASSIST,
+    ) = range(8)
+    _fields = {
+        "system_state": 0,
+        "active_profile": 0,
+        "error_message": "",
+        "seq": 0,
+        "status_text": "",
+    }
+
+
+REQUEST_NAMES = {0: "DISABLE", 1: "ENABLE", 2: "AUTONOMOUS", 3: "SHARED"}
+mod("rammp_base_interfaces")
+mod("rammp_base_interfaces.msg", DriveCommand=DriveCommand, MibStatus=MibStatus)
+
+
+class AcquireControl:
+    class Request(Msg):
+        _fields = {"owner_id": ""}
+
+    class Response(Msg):
+        _fields = {"accepted": False, "token": list, "generation": 0, "message": ""}
+
+
+class ReleaseControl:
+    class Request(Msg):
+        _fields = {"token": list}
+
+    class Response(Msg):
+        _fields = {"released": False, "message": ""}
+
+
+class ControlStatus(Msg):
+    _fields = {
+        "header": Header,
+        "arbitration_enabled": True,
+        "estopped": False,
+        "owned": False,
+        "owner_id": "",
+        "generation": 0,
+        "rejected_count": 0,
+    }
+
+
+mod("rammp_common_interfaces")
+mod("rammp_common_interfaces.msg", ControlStatus=ControlStatus)
+mod("rammp_common_interfaces.srv", AcquireControl=AcquireControl, ReleaseControl=ReleaseControl)
+
+
+class Control:
+    class Request(Msg):
+        PAUSE, RESUME, CANCEL = 0, 1, 2
+        _fields = {"command": 0}
+
+    class Response(Msg):
+        _fields = {"accepted": False, "message": ""}
+
+
+mod("rammp_orchestrator_interfaces")
+mod("rammp_orchestrator_interfaces.srv", Control=Control)
+
+# ------------------------------------------------------------------ capability_engine, rammp_arm
+
+
+class ArmError(Exception):
+    pass
+
+
+class Refused(ArmError):
+    pass
+
+
+class EStopped(Refused):
+    pass
+
+
+class ControlTaken(ArmError):
+    pass
+
+
+class StreamClosed(ArmError):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+class EngineError(Exception):
+    def __init__(self, error_code, message="", recoverable=False, *, payload=None):
+        super().__init__(message or error_code)
+        self.error_code, self.recoverable = error_code, recoverable
+
+
+class Action:
+    def __init__(
+        self, action_id, label, params_schema=None, sticky_followup=False, perception_classes=None
+    ):
+        self.action_id, self.label, self.params_schema = action_id, label, params_schema or {}
+        self.sticky_followup, self.perception_classes = (
+            sticky_followup,
+            list(perception_classes or []),
+        )
+
+
+class Log:
+    def __init__(self):
+        self.lines = []
+
+    def _l(self, lvl, m):
+        self.lines.append((time.monotonic(), lvl, m))
+        if VERBOSE:
+            print(f"    [{lvl}] {m}")
+
+    def info(self, m, **kw):
+        self._l("I", m)
+
+    def warning(self, m, **kw):
+        self._l("W", m)
+
+    def warn(self, m, **kw):
+        self._l("W", m)
+
+    def error(self, m, **kw):
+        self._l("E", m)
+
+    def debug(self, m, **kw):
+        pass
+
+    def has(self, pattern):
+        return any(re.search(pattern, m) for _, _, m in self.lines)
+
+
+class CapabilityEngine:
+    """The engine's surface node.py uses, wired to the current World."""
+
+    actions = []
+
+    def __init__(self, engine_id):
+        self.engine_id, self.mock, self._w = engine_id, False, W
+        self.arm = W.arm
+        W.engine = self
+
+    def declare_parameter(self, name, default):
+        return Obj(value=self._w.overrides.get(name, default))
+
+    def get_logger(self):
+        return self._w.log
+
+    def get_clock(self):
+        return Clock()
+
+    def create_client(self, srv_type, name, callback_group=None):
+        return self._w.client(srv_type, name)
+
+    def create_subscription(self, msg_type, topic, cb, qos, callback_group=None):
+        self._w.sub(topic, cb, qos)
+
+    def create_publisher(self, msg_type, topic, qos):
+        return self._w.publisher(topic, qos)
+
+    def create_timer(self, period, cb, callback_group=None):
+        self._w.loop(1.0 / period, cb, f"timer {cb.__name__}")
+
+    def create_action_subscription(self, msg_type, topic, cb, qos):
+        self._w.sub(topic, cb, qos)
+
+    def create_action_tf_buffer(self):
+        return self._w.tf
+
+    def availability(self, instance_id, world_state):
+        return [Obj(action_id=a.action_id, available=True, reason="") for a in self.actions]
+
+    def _on_control(self, request, response):  # the engine's CANCEL: the run's cancel flag
+        if request.command == Control.Request.CANCEL:
+            self._w.ctx.cancel.set()
+        response.accepted, response.message = True, "ok"
+        return response
+
+
+mod(
+    "capability_engine",
+    ArmError=ArmError,
+    EngineError=EngineError,
+    Cancelled=Cancelled,
+    Action=Action,
+    CapabilityEngine=CapabilityEngine,
+    ControlTaken=ControlTaken,
+    EStopped=EStopped,
+    StreamClosed=StreamClosed,
+    run=None,
+)
+mod("capability_engine.driver_state", Refused=Refused)
+JOINTS = [f"arm_joint_{i}" for i in range(1, 8)]
+mod("rammp_arm", FRAME="arm_mount", TOOL_Z=0.12, GO_TO_SPEED_SCALE=0.3, JOINTS=JOINTS)
+
+# ------------------------------------------------------------------ the package (real) + capability_ui (real)
+
+CAP = Path(sys.argv[1] if len(sys.argv) > 1 else "capabilities/fridge_peering_mode").resolve()
+sys.path.insert(0, str(CAP))
+sys.path.insert(0, str(CAP.parents[1] / "shared" / "capability_ui"))
+from capability_ui import STOPPED_MESSAGE
+from fridge_peering_mode import geometry as geo
+from fridge_peering_mode import node, shelf_io
+from fridge_peering_mode.shelf_view import LET_GO_TEXT, NOTHING
+
+P = node.PARAMS
+S_FRAME, CAM_FRAME, EE_FRAME = "arm_mount", P["camera_frame"], P["driver_ee_frame"]
+SCENE_CAM = "scene_camera_color_optical_frame"
+JOY = P["joystick_topic"]
+# shrunk so the whole script runs in about a minute (printed at the start)
+FAST = {
+    "scan_settle_s": 0.1,
+    "exit_hold_s": 0.6,
+    "progress_period_s": 1.0,
+    "front_hold_wait_s": 2.0,
+}
+BASE = {"allow_execute": True, **FAST}
+MOVE_S = 0.12  # every arm move takes this long
+CAMERA_HZ, MIB_HZ = 30, 2  # the RealSense's rate; MibStatus every 500 ms
+LIMIT_Q4 = 2.57  # arm_joint_4's limit; cuRobo's margin 0.1 rad
+
+
+def tf_msg(T, stamp=None):
+    q, p = geo.matrix_to_quat(T[:3, :3]), T[:3, 3]
+    return TransformStamped(
+        header=Header(stamp=stamp or Stamp()),
+        transform=Transform(
+            translation=V3(x=p[0], y=p[1], z=p[2]), rotation=Q4(x=q[0], y=q[1], z=q[2], w=q[3])
+        ),
+    )
+
+
+def rot_z(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+
+
+LEVEL = np.column_stack([[0, -1, 0], [0, 0, -1], [1, 0, 0]]).astype(
+    float
+)  # optical z = +x, y = down
+T_W_G = geo.make_transform(np.eye(3), (0, 0, 0.12))  # flange -> tool frame (rammp_arm.TOOL_Z)
+T_W_CAM = geo.make_transform(rot_z(90), (0.0, -0.065, 0.03))  # flange -> wrist camera optical
+T_CAM_G = geo.invert_transform(T_W_CAM) @ T_W_G
+HOME_G = geo.make_transform(LEVEL, (0.25, 0.0, 0.60)) @ T_CAM_G
+HOME_Q = np.array([0.0, 0.3, 0.0, 2.52, 0.0, 0.8, 0.0])  # joint 4 inside cuRobo's limit margin
+
+# ------------------------------------------------------------------ the scene (arm_mount: x forward, y left, z up)
+
+FRONT_X, FRIDGE_W, FRIDGE_Z, FRIDGE_H, FRIDGE_D = 0.60, 0.45, (0.20, 0.70), 0.50, 0.37
+BACK_X = FRONT_X + FRIDGE_D
+
+
+def box(c, size):
+    c, s = np.asarray(c, float), np.asarray(size, float) / 2
+    return c - s, c + s
+
+
+# name, class, centre, size (depth x, width y, height z): depth == width, as items.py assumes
+ITEMS = [
+    ("fc_left", "food container", (0.82, 0.10, 0.55), (0.12, 0.12, 0.10)),
+    ("fc_mid", "food container", (0.82, -0.04, 0.55), (0.12, 0.12, 0.10)),
+    ("can", "can", (0.783, -0.15, 0.56), (0.066, 0.066, 0.12)),
+    # tall enough that scan view 1 (above the shelf) sees its top cut by the image's bottom edge
+    ("cup", "cup", (0.80, 0.0, 0.315), (0.08, 0.08, 0.13)),
+    ("door_bin_can", "can", (0.56, -0.10, 0.33), (0.05, 0.05, 0.05)),  # in front of the front plane
+]
+TRUE_CENTRE = {n: np.array(c) for n, _, c, _ in ITEMS}
+hw, (z0, z1) = FRIDGE_W / 2, FRIDGE_Z
+STRUCTURE = [
+    box(((BACK_X - 0.02 + BACK_X) / 2, 0, 0.45), (0.04, FRIDGE_W, FRIDGE_H)),  # back
+    ((FRONT_X, hw - 0.04, z0), (BACK_X, hw, z1)),
+    ((FRONT_X, -hw, z0), (BACK_X, -hw + 0.04, z1)),
+    ((FRONT_X, -hw, z1 - 0.04), (BACK_X, hw, z1)),
+    ((FRONT_X, -hw, z0), (BACK_X, hw, z0 + 0.04)),
+    ((FRONT_X, -hw + 0.04, 0.48), (BACK_X - 0.04, hw - 0.04, 0.50)),  # the shelf
+]
+BOXES = [(k + 1, *box(c, s)) for k, (_, _, c, s) in enumerate(ITEMS)] + [
+    (0, lo, hi) for lo, hi in STRUCTURE
+]
+COLOURS = np.array(
+    [
+        [90, 90, 100],
+        [220, 60, 60],
+        [60, 200, 60],
+        [230, 200, 40],
+        [60, 120, 230],
+        [200, 80, 200],
+        [240, 150, 60],
+    ],
+    np.uint8,
+)
+assert len(COLOURS) == len(ITEMS) + 2  # nothing hit, the fridge, each item
+CW, CH, FX, CX, CY = 320, 180, 190.0, 160.0, 90.0
+K = [FX, 0, CX, 0, FX, CY, 0, 0, 1]
+_PIX = np.stack(
+    [*np.meshgrid((np.arange(CW) - CX) / FX, (np.arange(CH) - CY) / FX), np.ones((CH, CW))], -1
+)
+
+
+def render(T_S_cam, hidden=()):
+    """(rgb, depth mm uint16, item label: index in ITEMS + 1, 0 none) from a camera at T_S_cam."""
+    D = _PIX @ T_S_cam[:3, :3].T  # optical z = 1: the ray parameter is the depth
+    o = T_S_cam[:3, 3]
+    best, label = np.full((CH, CW), np.inf), np.full((CH, CW), -1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for lab, lo, hi in (b for b in BOXES if b[0] not in hidden):
+            t1, t2 = (lo - o) / D, (hi - o) / D
+            tmin = np.nanmax(np.minimum(t1, t2), axis=-1)
+            tmax = np.nanmin(np.maximum(t1, t2), axis=-1)
+            hit = (tmax >= tmin) & (tmin > 1e-6) & (tmin < best)
+            best[hit], label[hit] = tmin[hit], lab
+    depth = np.where(np.isfinite(best), np.round(best * 1000.0), 0).astype(np.uint16)
+    rgb = COLOURS[label + 1]
+    return rgb, depth, np.maximum(label, 0)
+
+
+def image_msg(arr, encoding, stamp):
+    h, w = arr.shape[:2]
+    step = w * (3 if encoding == "rgb8" else 2)
+    data = (
+        arr.astype("<u2").tobytes() if encoding != "rgb8" else np.ascontiguousarray(arr).tobytes()
+    )
+    return Image(
+        header=Header(stamp=stamp, frame_id=CAM_FRAME),
+        height=h,
+        width=w,
+        encoding=encoding,
+        is_bigendian=0,
+        step=step,
+        data=data,
+    )
+
+
+# ------------------------------------------------------------------ the fakes
+
+
+class Plan(Obj):
+    pass
+
+
+class FakeArm:
+    """cuRobo + the driver without kinematics. Every move takes MOVE_S; a cancel stops it."""
+
+    def __init__(self, world, unreachable):
+        self.w, self.unreachable = world, list(unreachable)
+        self.lock = threading.Lock()
+        self.q, self.hist = HOME_Q.copy(), [(0, HOME_G)]
+        self.poses, self.k = {}, 0
+        self.events, self.last_error = [], ""
+
+    @staticmethod
+    def key(q):
+        return tuple(np.round(np.asarray(q, float), 5))
+
+    def tool_at(self, t_ns=0):
+        with self.lock:
+            if not t_ns:
+                return self.hist[-1][1]
+            i = bisect.bisect_right([t for t, _ in self.hist], t_ns)
+            return self.hist[max(i - 1, 0)][1]
+
+    def camera_at(self, t_ns=0):
+        return self.tool_at(t_ns) @ geo.invert_transform(T_CAM_G)
+
+    def camera_now(self):
+        """(stamp ns, camera pose) taken together: a frame's stamp and the pose it is rendered at
+        must agree with what TF says at that stamp."""
+        with self.lock:
+            return time.monotonic_ns(), self.hist[-1][1] @ geo.invert_transform(T_CAM_G)
+
+    def raw_joints(self):
+        with self.lock:
+            return self.q.copy()
+
+    def get_state(self):
+        T = self.tool_at()
+        return {
+            "position": self.raw_joints(),
+            "ee_pos": np.r_[T[:3, 3], geo.matrix_to_quat(T[:3, :3])],
+        }
+
+    def set_obstacles(self, boxes, *, even_if_cancelled=False, deadline=None):
+        self.events.append(("obstacles", list(boxes), even_if_cancelled))
+        return True, ""
+
+    def _plan(self, start, T_goal):
+        self.k += 1
+        q = np.array([0.1 * self.k, 0.3, 0.0, 1.6, 0.0, 0.8, 0.0])
+        self.poses[self.key(q)] = T_goal
+        start = np.asarray(start, float)
+        return Plan(
+            success=True,
+            message="",
+            t=np.array([0.0, 0.5, 1.0]),
+            q=np.array([start, (start + q) / 2, q]),
+            qd=np.zeros((3, 7)),
+            planning_time=0.05,
+        )
+
+    def _refusal(self, start, T_goal):
+        q4 = abs(float(np.asarray(start)[3]))
+        if q4 > LIMIT_Q4 - 0.1:
+            return (
+                f"PLANNING_FAILED START_IN_LIMIT_MARGIN: start: arm_joint_4 is {LIMIT_Q4 - q4:.3f} rad "
+                f"from its position limit [-{LIMIT_Q4:.3f}, {LIMIT_Q4:.3f}], inside "
+                f"joint_limit_margin_rad 0.100 -- jog it away from the limit first"
+            )
+        cam = (T_goal @ geo.invert_transform(T_CAM_G))[:3, 3]
+        for rule in self.unreachable:
+            if rule(cam):
+                return "PLANNING_FAILED MotionGenStatus.IK_FAIL: no collision-free joint solution at the goal"
+        return ""
+
+    def plan_to_pose(self, pos, quat, start_joints, hold=0, *, deadline=None):
+        T = geo.transform_from_pq(pos, quat)
+        why = self._refusal(start_joints, T)
+        self.events.append(("plan_pose", (T @ geo.invert_transform(T_CAM_G))[:3, 3].round(3), why))
+        return Plan(success=False, message=why) if why else self._plan(start_joints, T)
+
+    def plan_to_joints(self, q_goal, start_joints, *, deadline=None):
+        self.events.append(("plan_joints",))
+        T = self.poses.get(self.key(q_goal))
+        if T is None:
+            return Plan(success=False, message="PLANNING_FAILED: unknown goal joints")
+        plan = self._plan(start_joints, T)
+        plan.q[-1] = np.asarray(q_goal, float)
+        return plan
+
+    def _move(self, T, q):
+        end = time.monotonic() + MOVE_S
+        while time.monotonic() < end:
+            if self.w.ctx.cancel.is_set():
+                raise Cancelled()
+            time.sleep(0.01)
+        with self.lock:
+            self.hist.append((time.monotonic_ns(), T))
+            self.q = np.asarray(q, float).copy()
+
+    def execute_joint_trajectory(self, names, points, *, speed_scale=1.0, feedback=None, **kw):
+        assert list(names) == JOINTS, names
+        points = list(points)
+        start = np.asarray(points[0][1], float)
+        assert (
+            np.max(np.abs(start - self.raw_joints())) < 0.03
+        ), "a trajectory not from the arm's joints"
+        self.events.append(("execute", len(points), speed_scale, feedback is not None))
+        if feedback is not None:
+            feedback(Obj(fraction_complete=0.0, actual=self.raw_joints()))
+        q = np.asarray(points[-1][1], float)
+        self._move(self.poses.get(self.key(q), self.tool_at()), q)
+        return Obj(error_code=0, error_string="", final_error=np.zeros(7))
+
+    def go_to_preset(self, name, speed_scale=None, **kw):
+        self.events.append(("preset", name, time.monotonic()))
+        self._move(HOME_G, HOME_Q)
+        return True
+
+    # what happened
+    def kinds(self):
+        return [e[0] for e in self.events]
+
+    def moved(self):
+        return any(k in ("execute", "preset") for k in self.kinds())
+
+    def presets(self):
+        return [e for e in self.events if e[0] == "preset"]
+
+
+class FakeTF:
+    def __init__(self, world):
+        self.w = world
+
+    def pose(self, frame, t_ns):
+        f = frame.lstrip("/")
+        if f == S_FRAME:
+            return np.eye(4)
+        if f == CAM_FRAME:
+            return self.w.arm.camera_at(t_ns)
+        if f == EE_FRAME:
+            return self.w.arm.tool_at(t_ns) @ geo.invert_transform(T_W_G)
+        if f == SCENE_CAM:
+            return T_S_SCENE
+        raise TransformException(f"no frame {frame!r}")
+
+    def lookup_transform(self, target, source, t=None):
+        t_ns = getattr(t, "nanoseconds", 0)
+        T = geo.invert_transform(self.pose(target, t_ns)) @ self.pose(source, t_ns)
+        return tf_msg(T, Time(nanoseconds=t_ns).to_msg())
+
+
+# the scene camera: 1.1 m up, 0.2 m right, looking forward and 27 deg down
+_z = np.array([1.0, 0.0, -0.5]) / np.linalg.norm([1.0, 0.0, -0.5])
+_x = np.array([0.0, -1.0, 0.0])
+T_S_SCENE = geo.make_transform(np.column_stack([_x, np.cross(_z, _x), _z]), (-0.1, -0.2, 1.1))
+FRIDGE_BOX_C = np.array([FRONT_X + FRIDGE_D / 2, 0.0, sum(FRIDGE_Z) / 2])
+
+
+class Future:
+    def __init__(self):
+        self._lock, self._done, self._res, self._cbs = threading.Lock(), False, None, []
+
+    def add_done_callback(self, cb):
+        with self._lock:
+            if not self._done:
+                self._cbs.append(cb)
+                return
+        cb(self)
+
+    def set(self, res):
+        with self._lock:
+            self._res, self._done, cbs = res, True, self._cbs
+        for cb in cbs:
+            cb(self)
+
+    def result(self):
+        return self._res
+
+
+class FakeClient:
+    def __init__(self, srv_type, name, handler):
+        self.srv_type, self.srv_name, self._h = srv_type, name, handler
+
+    def wait_for_service(self, timeout_sec=None):
+        return True
+
+    def call_async(self, req):
+        fut = Future()
+        threading.Thread(target=lambda: fut.set(self._h(req)), daemon=True).start()
+        return fut
+
+
+class Camera:
+    """The wrist camera: renders the scene at 10 Hz from the arm's pose and publishes colour, depth
+    (aligned) and camera_info with one stamp."""
+
+    def __init__(self, world):
+        self.w, self.cond, self.seq, self.latest = world, threading.Condition(), 0, None
+        self.raw = deque(maxlen=300)  # (stamp ns, (rgb bytes, item labels))
+
+    def tick(self):
+        t_ns, T = self.w.arm.camera_now()
+        rgb, depth, labels = render(T, self.w.hidden)
+        stamp = Time(nanoseconds=t_ns).to_msg()
+        info = CameraInfo(
+            header=Header(stamp=stamp, frame_id=CAM_FRAME), k=list(K), width=CW, height=CH
+        )
+        color = image_msg(rgb, "rgb8", stamp)
+        self.raw.append((t_ns, (color.data, labels.astype(np.uint8))))
+        self.w.publish(P["wrist_camera_info_topic"], info)
+        self.w.publish(P["wrist_depth_topic"], image_msg(depth, "16UC1", stamp))
+        self.w.publish(P["wrist_color_topic"], color)
+        with self.cond:
+            self.latest, self.seq = (stamp, labels), self.seq + 1
+            self.cond.notify_all()
+
+    def next_frame(self, timeout=2.0):
+        with self.cond:
+            s = self.seq
+            self.cond.wait_for(lambda: self.seq > s, timeout)
+            return self.latest
+
+
+class FakeSam:
+    def __init__(self, world, empty):
+        self.w, self.empty, self.calls = world, empty, 0
+
+    def detect(self, req):
+        stamp, labels = self.w.camera.next_frame()
+        time.sleep(0.05)
+        self.calls += 1
+        out, objs = np.zeros_like(labels, dtype=np.uint16), []
+        for k, (_, cls, _, _) in enumerate(ITEMS, start=1):
+            m = labels == k
+            if self.empty or cls not in req.prompts or m.sum() < 30:
+                continue
+            mid = len(objs) + 1
+            out[m] = mid
+            ys, xs = np.nonzero(m)
+            objs.append(
+                DetectedObject(
+                    mask_id=mid,
+                    perception_class=cls,
+                    score=0.9,
+                    box=[
+                        float(xs.min()),
+                        float(ys.min()),
+                        float(xs.max() + 1),
+                        float(ys.max() + 1),
+                    ],
+                )
+            )
+        li = image_msg(out, "mono16", stamp)
+        dets = ObjectDetections(
+            header=Header(stamp=stamp, frame_id=CAM_FRAME), objects=objs, label_image=li
+        )
+        return Detect.Response(success=True, message="", detections=dets)
+
+
+class FakeMib:
+    IDLE, ENABLED, SHARED = (
+        MibStatus.SYSTEM_STATE_IDLE,
+        MibStatus.SYSTEM_STATE_ENABLED,
+        MibStatus.SYSTEM_STATE_SHARED,
+    )
+
+    def __init__(self, world):
+        self.w, self.state, self.log = (
+            world,
+            self.ENABLED,
+            [],
+        )  # (t, what, stick, stick last off centre)
+
+    def _rec(self, what):
+        x, y, off = self.w.pilot.now()
+        self.log.append((time.monotonic(), what, (x, y), off))
+
+    def tick(self):
+        self.w.publish("/rammp/mib/status", MibStatus(system_state=self.state, error_message=""))
+
+    def drive(self, cmd):
+        self._rec(REQUEST_NAMES[cmd.request])
+        if cmd.request == DriveCommand.REQUEST_SHARED and self.state in (self.IDLE, self.ENABLED):
+            self.state = self.SHARED
+        elif cmd.request == DriveCommand.REQUEST_DISABLE:
+            self.state = self.IDLE
+        elif cmd.request == DriveCommand.REQUEST_ENABLE and self.state == self.IDLE:
+            self.state = self.ENABLED
+
+    def acquire(self, req):
+        self._rec("acquire")
+        return AcquireControl.Response(accepted=True, token=[1, 2, 3, 4], generation=1, message="")
+
+    def release(self, req):
+        self._rec("release")
+        if self.state == self.SHARED:
+            self.state = self.IDLE
+        return ReleaseControl.Response(released=True, message="")
+
+    def lose(self):
+        self._rec("lost (to IDLE)")
+        self.state = self.IDLE
+
+    def whats(self):
+        out = []
+        for _, w, _, _ in self.log:
+            if not out or out[-1] != w:
+                out.append(w)
+        return out
+
+    def enables(self):
+        return [e for e in self.log if e[1] == "ENABLE"]
+
+
+class Pilot:
+    """The HMI joystick at 30 Hz. Remembers when the stick was last off centre."""
+
+    def __init__(self, world):
+        self.w, self.lock, self.x, self.y, self.off = world, threading.Lock(), 0.0, 0.0, -1e9
+
+    def set(self, x, y):
+        with self.lock:
+            if math.hypot(self.x, self.y) > 0.01 or math.hypot(x, y) > 0.01:
+                self.off = time.monotonic()
+            self.x, self.y = x, y
+
+    def now(self):
+        with self.lock:
+            return self.x, self.y, self.off
+
+    def tick(self):
+        x, y, _ = self.now()
+        if math.hypot(x, y) > 0.01:
+            with self.lock:
+                self.off = time.monotonic()
+        self.w.publish(JOY, XYTwist(x=x, y=y))
+
+    def push(self, d, mag=0.9):
+        self.set(*{"left": (-mag, 0), "right": (mag, 0), "up": (0, mag), "down": (0, -mag)}[d])
+
+    def flick(self, d):
+        self.push(d)
+        time.sleep(0.15)
+        self.set(0.0, 0.0)
+        time.sleep(0.12)  # centred a few samples
+
 
 class Ctx:
-    def __init__(self): self.progresses = []; self.cancel = False
-    def progress(self, phase, pct, msg="", pausable=True): self.progresses.append((phase, msg))
+    def __init__(self):
+        self.cancel = threading.Event()
+        self.progress_log, self.panels, self.events = [], [], deque()
+        self.overlays, self.visible = [], []
+
+    def progress(self, phase, pct, message="", pausable=True):
+        self.progress_log.append((time.monotonic(), phase, pct, message))
+
     def checkpoint(self):
-        if self.cancel: raise stubs.Cancelled()
+        if self.cancel.is_set():
+            raise Cancelled()
 
-class Engine:
-    def __init__(self): self.arm = Arm(); self._log = Log(); self.tf = TF(); self.tf.arm = self.arm
-    def get_logger(self): return self._log
-    def get_clock(self): return Clock()
-    def create_action_tf_buffer(self): return self.tf
-    def create_action_subscription(self, t, topic, cb, q):
-        self.subs = getattr(self, "subs", {}); self.subs[topic] = cb
-        if topic == "/rammp/joystick/xy_twist": self.joy_cb = cb
-    def create_action_publisher(self, t, topic, q): return stubs._Obj(publish=lambda m: None)
+    def cancelled(self):
+        return self.cancel.is_set()
 
-def fridge_T():
-    # back wall 1.0 m ahead along +x, +z into it; detector axes: y = down
-    from fridge_peering_mode.plane_follow import detector_rotation
-    R = detector_rotation([1, 0, 0], [0, 0, 1])
-    return geo.make_transform(R, [1.3, 0.0, 0.5])
+    def update_user_panel(self, panel_json=None, objects=None, selected_instance_id=None):
+        self.panels.append(panel_json)
+        if panel_json and any(b.get("button_id") == "done" for b in panel_json.get("buttons", ())):
+            self.events.append({"type": "button", "button_id": "done"})  # the pilot taps Done
+        return True
 
-def make(**over):
-    cfg = dict(PARAMS); cfg.update(fridge_tf_wait_s=0.4, follow_mode="off",
-                                   scene_homing=False, scene_wait_s=1.0); cfg.update(over)
-    eng, ctx = Engine(), Ctx()
-    s = PeerSession(eng, ctx, cfg, execute=True, speed=1.0)
-    return eng, ctx, s
+    def poll_ui_event(self):
+        try:
+            return self.events.popleft()
+        except IndexError:
+            return None
 
-def joy(eng, axes=(0, 0, 0, 0, 0), buttons=None):
-    """The stick as XYTwist. `axes` keeps the old (u, ...) order: u + = left = stick x -; the
-    joystick's y (forward) is axes[1] (v, up). Buttons: every press sets XYTwist's button bit."""
-    if hasattr(eng, "joy_cb"):
-        eng.joy_cb(XYTwist(x=-float(axes[0]), y=float(axes[1]), twist=0.7 if buttons else 0.0,
-                           buttons=1 if buttons else 0))
+    def publish_overlay_image(self, image):
+        self.overlays.append(image)
+        return True
 
-W, H, MASK = 640, 400, 7
-BOX = [100.0, 50.0, 500.0, 350.0]
-def _scene_images():
-    depth = np.full((H, W), 1500, dtype="<u2")           # the fridge's inside, 1.5 m away
-    labels = np.zeros((H, W), dtype="<u2")
-    labels[50:350, 100:500] = MASK
-    depth[150:250, 360:400] = 600; labels[150:250, 360:400] = 0   # the arm in front, not fridge
-    return depth, labels
-_DEPTH, _LABELS = _scene_images()
-def _img(a, enc):
-    o = stubs._Obj
-    return o(header=None, height=a.shape[0], width=a.shape[1], step=a.shape[1] * 2,
-             encoding=enc, is_bigendian=0, data=a.tobytes())
-def scene(eng):
-    o = stubs._Obj
-    t = now_ns(); st = o(sec=t // 10**9, nanosec=t % 10**9)
-    eng.subs["/scene_camera/color/camera_info"](o(width=W, height=H,
-        k=[400.0, 0, 320.0, 0, 400.0, 200.0, 0, 0, 1]))
-    d = _img(_DEPTH, "16UC1"); d.header = o(stamp=st, frame_id="scene_camera_color_optical_frame")
-    eng.subs["/scene_camera/depth/image_rect_raw"](d)
-    li = _img(_LABELS, "mono16")
-    fr = o(perception_class="fridge", state=0, score=0.9, box=BOX, mask_id=MASK)
-    tb = o(perception_class="table", state=0, score=0.3, box=[386, 203, 639, 250], mask_id=9)
-    eng.subs["/perception/object_detections"](o(
-        header=o(stamp=st, frame_id="scene_camera_color_optical_frame"), objects=[fr, tb],
-        label_image=li))
-WW, WH = 640, 480
-def _wrist_images(half_w=20, cols=(300, 341), depth_mm=480):
-    depth = np.full((WH, WW), 1000, dtype="<u2")                 # the back of the shelf, 1 m
-    labels = np.zeros((WH, WW), dtype="<u2")
-    # this fake camera is the tool frame: image rows run across (world y), columns down (world -z)
-    labels[240 - half_w:241 + half_w, cols[0]:cols[1]] = 3; depth[labels == 3] = depth_mm
-    return depth, labels
-def wrist(eng):
-    o = stubs._Obj
-    t = now_ns(); st = o(sec=t // 10**9, nanosec=t % 10**9)
-    eng.subs["/wrist_camera/color/camera_info"](o(width=WW, height=WH,
-        k=[500.0, 0, 320.0, 0, 500.0, 240.0, 0, 0, 1]))
-    d = _img(eng.wrist_depth, "16UC1"); d.header = o(stamp=st, frame_id="wrist_camera_color_optical_frame")
-    eng.subs["/wrist_camera/aligned_depth_to_color/image_raw"](d)
-class FakeSam3:
-    srv_name = "/perception/sam3/detect"
-    def __init__(self, eng): self.eng = eng; self.calls = 0
-    def wait_for_service(self, timeout_sec): return True
-    class srv_type:
-        Request = staticmethod(lambda **kw: stubs._Obj(**kw))
-    def call_async(self, req):
-        self.calls += 1; o = stubs._Obj; t = now_ns()
-        st = o(sec=t // 10**9, nanosec=t % 10**9)
-        li = _img(self.eng.wrist_labels, "mono16")
-        dets = o(header=o(stamp=st, frame_id="wrist_camera_color_optical_frame"),
-                 objects=[o(mask_id=3, score=0.8, perception_class=req.prompts[0])], label_image=li)
-        resp = o(success=True, message="", detections=dets)
-        return o(add_done_callback=lambda cb: cb(None), result=lambda: resp)
-def pump(eng, seconds, axes=(0, 0, 0, 0, 0), buttons=None):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        joy(eng, axes, buttons)
-        if getattr(eng, "scene_on", False): scene(eng)
-        if getattr(eng, "wrist_on", False): wrist(eng)
-        time.sleep(0.02)
+    def set_overlay_visible(self, visible):
+        self.visible.append(visible)
+        return True
 
-def run_bg(s, **kw):
-    box = {}
-    def go():
-        try: box["out"] = s.run(**kw)
-        except Exception as e: box["err"] = e
-    th = threading.Thread(target=go, daemon=True); th.start(); return th, box
+    def button(self, b):
+        self.events.append({"type": "button", "button_id": b})
 
-# --- 1. no fridge, teleop false: fails no_fridge
-eng, ctx, s = make()
-try:
-    s.run(teleop=False, max_teleop_s=None); print("FAIL 1: no error")
-except EngineError as e:
-    assert e.error_code == "no_fridge", e; print("1 ok: teleop false ->", e.error_code)
+    def panel_texts(self):
+        return [
+            re.sub(r"\s+", " ", re.sub(r"</?[^>]*>", " ", p.get("message", ""))).strip()
+            for p in self.panels
+            if p
+        ]
 
-# --- 2. search_when_no_fridge false: fails no_fridge
-eng, ctx, s = make(search_when_no_fridge=False)
-try:
-    s.run(teleop=True, max_teleop_s=None); print("FAIL 2")
-except EngineError as e:
-    print("2 ok: search disabled ->", e.error_code)
 
-# --- 3. search: the stick moves the camera (left, level), clamps at search_range_m; a fridge seen
-#        while moving is not homed on; let go -> it homes by itself -> wall teleop -> max_teleop_s
-eng, ctx, s = make()
-start = eng.arm.T[:3, 3].copy()
-th, box = run_bg(s, teleop=True, max_teleop_s=9.0)
-pump(eng, 0.8)  # wait out fridge_tf_wait_s; neutral arms the stick
-assert s._mode == "search", s._mode
-pump(eng, 1.5, axes=(1.0, 0, 0, 0, 0))   # full left
-moved = eng.arm.T[:3, 3] - start
-print(f"3a search moved flange by {np.round(moved, 3)} (expect +y = left of a camera looking +x)")
-assert moved[1] > 0.05 and abs(moved[2]) < 0.01 and abs(moved[0]) < 0.01
-pump(eng, 3.0, axes=(1.0, 0, 0, 0, 0))   # keep pushing: clamps at search_range_m
-moved = eng.arm.T[:3, 3] - start
-print(f"3b after clamping, |u| = {moved[1]:.3f} m (search_range_m = 0.15)")
-assert moved[1] < 0.15 + 0.01
-eng.tf.fridge = fridge_T()               # appears while the stick is still pushed
-pump(eng, 0.6, axes=(1.0, 0, 0, 0, 0))
-print("3c fridge seen while moving: gotos", len(eng.arm.gotos), "(expect 0)")
-pump(eng, 2.0)                           # let go: still -> homes by itself
-assert any("fridge detected" in m for _, m in ctx.progresses), ctx.progresses
-assert len(eng.arm.gotos) == 1 and s._mode == "wall", (len(eng.arm.gotos), s._mode)
-print(f"3d homed by itself: tool goal {np.round(eng.arm.gotos[-1][0], 3)} (expect x=0.9)")
-th.join(10)
-print("3e result:", box)
-assert box["out"]["ended"] == "max_teleop_s" and box["out"]["homes"] == 1
-assert box["out"]["searches"] == 1
+class Pub:
+    def __init__(self, topic, qos, sink=None):
+        self.topic, self.qos, self.sink, self.msgs = topic, qos, sink, []
 
-# --- 4. buttons do nothing: pressing every button changes nothing
-eng, ctx, s = make()
-eng.tf.fridge = fridge_T()
-th, box = run_bg(s, teleop=True, max_teleop_s=1.5)
-pump(eng, 1.0, buttons=range(11))
-th.join(3)
-print("4 buttons ignored:", box)
-assert box["out"]["ended"] == "max_teleop_s" and box["out"]["homes"] == 1
+    def publish(self, msg):
+        self.msgs.append(msg)
+        if self.sink:
+            self.sink(msg)
 
-# --- 7. scene homing, no fridge TF yet -> search -> TF appears -> fine home -> wall
-eng, ctx, s = make(scene_homing=True); eng.scene_on = True
-th, box = run_bg(s, teleop=True, max_teleop_s=4.0)
-pump(eng, 2.0)
-assert eng.arm.gotos, "expected the scene homing move"
-g = eng.arm.gotos[0][0]
-print(f"7a scene goal {np.round(g, 3)} (expect (1.1, -0.3, 0.8): 1/4 from the box's right, "
-      f"middle, 1.5 m deep with the closer 'arm' pixels outside the mask ignored, 0.4 m back)")
-assert np.allclose(g, [1.1, -0.3, 0.8], atol=0.01), g
-assert s._mode == "search", s._mode
-eng.tf.fridge = fridge_T()
-pump(eng, 1.5)
-assert len(eng.arm.gotos) == 2 and s._mode == "wall", (len(eng.arm.gotos), s._mode)
-print(f"7b then fine homing on fridge_frame: {np.round(eng.arm.gotos[1][0], 3)}")
-th.join(6); print("7c result:", box)
-assert box["out"]["scene_homed"] and box["out"]["homes"] == 1 and box["out"]["searches"] == 1
 
-# --- 8. scene homing with the fridge TF already there: home twice, straight to wall teleop
-eng, ctx, s = make(scene_homing=True); eng.scene_on = True; eng.tf.fridge = fridge_T()
-th, box = run_bg(s, teleop=True, max_teleop_s=1.0)
-pump(eng, 3.0); th.join(3)
-print("8 fridge TF present:", len(eng.arm.gotos), "moves,", box)
-assert len(eng.arm.gotos) == 2 and box["out"]["searches"] == 0
+class World:
+    def __init__(self, overrides=None, unreachable=(), sam_empty=False):
+        global W
+        W = self
+        self.overrides = {**BASE, **(overrides or {})}
+        self.subs, self.pubs, self.threads = {}, {}, []
+        self.stop_ev = threading.Event()
+        self.log, self.ctx, self.screens, self.drawn, self.front_tf_sent = Log(), Ctx(), [], [], 0
+        self.arm = FakeArm(self, [scan_near_rule, *unreachable])
+        self.tf, self.pilot, self.mib = FakeTF(self), Pilot(self), FakeMib(self)
+        self.camera, self.sam = Camera(self), FakeSam(self, sam_empty)
+        self.rng = np.random.default_rng(7)
+        self.engine, self.hidden = None, set()  # hidden: labels taken out of the fridge
 
-# --- 9. no fridge in the scene camera: skipped with a warning, then as before (search)
-eng, ctx, s = make(scene_homing=True)
-th, box = run_bg(s, teleop=True, max_teleop_s=1.0)
-pump(eng, 3.5); th.join(3)
-warn = [m for l, m in eng._log.lines if "scene homing skipped" in m]
-print("9 no scene detections:", warn[0] if warn else None, "|", box)
-assert warn and not box["out"]["scene_homed"] and box["out"]["searches"] == 1
+    # the stubs' side
+    def sub(self, topic, cb, qos):
+        self.subs.setdefault(topic, []).append(cb)
 
-# --- 10. teleop false, no fridge TF: success "scene_homed"
-eng, ctx, s = make(scene_homing=True); eng.scene_on = True
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 2.5); th.join(3)
-print("10 teleop false:", box)
-assert box["out"]["ended"] == "scene_homed"
+    def publish(self, topic, msg):
+        for cb in list(self.subs.get(topic, ())):
+            cb(msg)
 
-# --- 11. start inside cuRobo's J4 margin: unwind J4 only, then the scene move succeeds
-eng, ctx, s = make(scene_homing=True); eng.scene_on = True
-eng.arm.q[3] = 2.539                                  # the log: 0.031 rad from 2.570
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 6.0); th.join(3)
-tr = eng.arm.trajs[0]
-moved = np.abs(tr[-1][1] - tr[0][1])
-print(f"11 unwind: J4 {tr[0][1][3]:.3f} -> {tr[-1][1][3]:.3f} rad over {tr[-1][0]:.1f} s, other "
-      f"joints moved {moved[[0,1,2,4,5,6]].max():.3f}; ends at rest "
-      f"(v {np.abs(tr[-1][2]).max():.3f}); then {len(eng.arm.gotos)} move(s); {box}")
-assert abs(tr[-1][1][3] - (2.57 - 0.15)) < 1e-9 and moved[[0,1,2,4,5,6]].max() == 0
-assert len(eng.arm.gotos) == 1 and box["out"]["scene_homed"]
+    def publisher(self, topic, qos):
+        sink = self.mib.drive if topic == "/rammp/drive_command" else None
+        self.pubs[topic] = Pub(topic, qos, sink)
+        return self.pubs[topic]
 
-# --- 12. dry run, same start: nothing executed, the plan is tried from the unwound joints
-eng, ctx, s = make(scene_homing=True); eng.scene_on = True; s.execute = False
-eng.arm.q[3] = 2.539
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 3.0); th.join(3)
-print("12 dry run: trajectories", len(eng.arm.trajs), "| plan starts J4",
-      [round(float(q[3]), 3) for q in eng.arm.plans], "|", box["out"]["ended"])
-assert not eng.arm.trajs and abs(eng.arm.plans[-1][3] - 2.42) < 1e-9
+    def client(self, srv_type, name):
+        h = {
+            P["sam3_service"]: self.sam.detect,
+            "/base/acquire_control": self.mib.acquire,
+            "/base/release_control": self.mib.release,
+        }[name]
+        return FakeClient(srv_type, name, h)
 
-# --- 13. a joint too far into its margin for unwind_max_rad: not moved, skipped with the reason
-eng, ctx, s = make(scene_homing=True, unwind_max_rad=0.05); eng.scene_on = True
-eng.arm.q[3] = 2.539
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 3.0); th.join(3)
-w = [m for l, m in eng._log.lines if "not unwound" in m]
-print("13 over unwind_max_rad:", w[0][-90:] if w else None)
-assert not eng.arm.trajs and w
+    def loop(self, hz, fn, name):
+        def run():
+            while not self.stop_ev.wait(1.0 / hz):
+                try:
+                    fn()
+                except Exception as e:
+                    LOOP_ERRORS.append(f"{name}: {e!r}")
+                    self.log.error(f"fake loop {name}: {e!r}")
 
-# --- take_out
-from fridge_peering_mode.take_out import TakeOutSession
-def make_take(execute=True, half_w=20, images=None, **over):
-    cfg = dict(PARAMS); cfg.update(take_timeout_s=3.0); cfg.update(over)
-    eng, ctx = Engine(), Ctx()
-    eng.wrist_depth, eng.wrist_labels = images or _wrist_images(half_w)
-    eng.fpm_sam3 = FakeSam3(eng); eng.wrist_on = True
-    eng.arm.q[3] = 2.539           # J4 145.5 deg: past move_cartesian's 144 deg guard
-    eng.arm.object_at = np.array([0.93, 0.0, 0.5])
-    return eng, ctx, TakeOutSession(eng, ctx, cfg, execute=execute, speed=1.0)
-def run_take(s, label="water bottle"):
-    box = {}
-    def go():
-        try: box["out"] = s.run(label)
-        except Exception as e: box["err"] = e
-    th = threading.Thread(target=go, daemon=True); th.start(); return th, box
+        th = threading.Thread(target=run, name=name, daemon=True)
+        th.start()
+        self.threads.append(th)
 
-# 14. execute: unwind J4, detect, reach in, close on it, lift, back to the start
-eng, ctx, s = make_take()
-start = eng.arm.tool()[:3, 3].copy()
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-assert "out" in box, box
-plan = box["out"]["plan"]
-print(f"14 take_out: J4 unwound to {np.degrees(eng.arm.q[3]):.1f} deg; object centre "
-      f"{plan['object_center']}, {plan['object_width_cm']} cm wide; grasp {plan['grasp_tool']} "
-      f"(expect (0.93, 0, 0.5)), pre-grasp {plan['pregrasp_tool']}; gripper "
-      f"{box['out']['gripper']}; end {box['out']['end_off_cm']} cm from the start")
-assert abs(np.degrees(eng.arm.q[3]) - 141.0) < 1e-6
-assert np.allclose(plan["grasp_tool"], [0.93, 0.0, 0.5], atol=0.005)
-appr, out = eng.arm.carts[0][0], eng.arm.carts[1][0]
-print(f"   no fridge_frame -> {plan['corridor']}; approach {plan['approach']}")
-assert "corridor_back_m" in plan["corridor"]
-assert np.allclose(appr[0][0], [0.27, 0, 0.5], atol=0.005)   # backed out 15 cm first
-assert np.allclose(appr[-2][0], [0.81, 0, 0.5], atol=0.005) and np.allclose(appr[-1][0], [0.93, 0, 0.5], atol=0.005)
-assert np.allclose(out[0][0], [0.93, 0, 0.52], atol=0.005) and np.allclose(out[-1][0], start)
-assert box["out"]["gripper"] == 0.55 and box["out"]["end_off_cm"] == 0.0
+    def odom3d(self):
+        c = FRIDGE_BOX_C + self.rng.normal(0, 0.004, 3)
+        T = geo.invert_transform(T_S_SCENE) @ geo.make_transform(np.eye(3), c)
+        o = DetectedObject(
+            instance_id="fridge_1", perception_class="fridge", score=0.8, has_pose=True
+        )
+        o.pose.position.x, o.pose.position.y, o.pose.position.z = T[:3, 3]
+        q = geo.matrix_to_quat(T[:3, :3])
+        o.pose.orientation.x, o.pose.orientation.y, o.pose.orientation.z, o.pose.orientation.w = q
+        o.size.x, o.size.y, o.size.z = FRIDGE_D, FRIDGE_W, FRIDGE_H
+        self.publish(
+            P["front_detections_topic"],
+            ObjectDetections(
+                header=Header(stamp=Clock().now().to_msg(), frame_id=SCENE_CAM), objects=[o]
+            ),
+        )
 
-# 15. dry run: plans and returns, nothing moves (not even the J4 unwind)
-eng, ctx, s = make_take(execute=False)
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-print("15 dry run: moves", len(getattr(eng.arm, "carts", [])), "joint moves", len(eng.arm.trajs),
-      "| grasp", box["out"]["plan"]["grasp_tool"])
-assert not getattr(eng.arm, "carts", []) and not eng.arm.trajs
+    def start(self):
+        for hz, fn, n in (
+            (CAMERA_HZ, self.camera.tick, "camera"),
+            (MIB_HZ, self.mib.tick, "mib"),
+            (10, self.odom3d, "odom3d"),
+            (30, self.pilot.tick, "pilot"),
+        ):
+            self.loop(hz, fn, n)
 
-# 16. missed: the gripper closes on nothing -> opens, backs out to the start, refused
-eng, ctx, s = make_take(); eng.arm.object_at = np.array([0.99, 0.0, 0.5])  # it isn't where it was seen
-start = None
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-print("16 missed:", box.get("err"), "| gripper", eng.arm.grip, "| last move ends at",
-      np.round(eng.arm.carts[-1][0][-1][0], 3))
-assert "missed" in str(box["err"]) and eng.arm.grip == 0.0 and len(eng.arm.carts) == 2
+    def stop(self):
+        self.stop_ev.set()
+        for th in self.threads:
+            th.join(timeout=1.0)
 
-# 17. too wide for the gripper: refused before anything moves
-eng, ctx, s = make_take(half_w=60)
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-print("17 too wide:", box.get("err"))
-assert "wide" in str(box["err"]) and not getattr(eng.arm, "carts", [])
+    # the script's side
+    def screen(self):
+        return self.screens[-1][1] if self.screens else None
 
-# 18. the arm model can't follow the lines: refused before anything moves
-_KNOTS["refuse"] = "  RammpArm: waypoint 2/2 step 4/6: IK err 3.1 cm -- nothing sent."
-eng, ctx, s = make_take()
-th, box = run_take(s); pump(eng, 3.0); th.join(3); _KNOTS["refuse"] = None
-print("18 IK refused:", box.get("err"))
-assert "straight lines" in str(box["err"]) and not getattr(eng.arm, "carts", [])
+    def wait(self, pred, what, timeout=8.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return
+            time.sleep(0.02)
+        raise TimeoutError(f"timed out waiting for {what}")
 
-# 19. shelves: the camera inside the fridge, the object one shelf (10 cm) lower, 10 cm off the wall.
-#     Back out level to the corridor, down there, level in; out the same way
-def wall_at(x):
-    from fridge_peering_mode.plane_follow import detector_rotation
-    return geo.make_transform(detector_rotation([1, 0, 0], [0, 0, 1]), [x, 0.0, 0.5])
-def shelf_take(**kw):
-    eng, ctx, s = make_take(images=_wrist_images(20, cols=(453, 474), depth_mm=350), **kw)
-    eng.arm.T[:3, 3] = [1.03, 0.0, 0.5]                    # tool at x 1.15, inside the fridge
-    eng.arm.object_at = np.array([1.53, 0.0, 0.4])
-    return eng, ctx, s
-eng, ctx, s = shelf_take(); eng.tf.fridge = wall_at(1.6)   # corridor plane: 1.6 - (0.45 + 0.05) = 1.1
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-assert "out" in box, box
-plan = box["out"]["plan"]; appr, out = eng.arm.carts[0][0], eng.arm.carts[1][0]
-fmt = lambda leg: [np.round(p, 2).tolist() for p, _ in leg]
-print(f"19 shelves ({plan['corridor']}):\n   approach {fmt(appr)}\n   out      {fmt(out)}")
-assert np.allclose([p for p, _ in appr], [[1.1, 0, 0.5], [1.1, 0, 0.4], [1.41, 0, 0.4], [1.53, 0, 0.4]], atol=0.005)
-assert np.allclose([p for p, _ in out], [[1.53, 0, 0.42], [1.41, 0, 0.42], [1.1, 0, 0.42], [1.1, 0, 0.5],
-                                         [1.15, 0, 0.5]], atol=0.005)
-# every move inside the corridor plane (x > 1.1) is level
-for first, leg in ((np.r_[1.15, 0, 0.5], appr), (np.r_[1.53, 0, 0.4], out)):
-    pts = [first] + [p for p, _ in leg]
-    for k, (a, b) in enumerate(zip(pts, pts[1:])):
-        is_lift = leg is out and k == 0 and np.allclose(b - a, [0, 0, 0.02], atol=1e-3)
-        if max(a[0], b[0]) > 1.1 + 1e-6 and not is_lift:
-            assert abs(a[2] - b[2]) < 1e-6, (a, b)
-print("   inside the corridor every move is level (but the 2 cm lift off the shelf): ok")
+    def choosing(self, pred=lambda s: True, what="a row shown"):
+        self.wait(
+            lambda: (s := self.screen()) is not None and s.phase == "choosing" and pred(s), what
+        )
+        return self.screen()
 
-# 20. no live fridge_frame, but the last peer's homing plane: used
-eng, ctx, s = shelf_take()
-eng.fpm_last_fridge_plane = (np.array([1.0, 0, 0]), np.array([1.6, 0, 0.5]), time.monotonic() - 30)
-th, box = run_take(s); pump(eng, 4.0); th.join(3)
-print("20 from the last peer:", box["out"]["plan"]["corridor"])
-assert "last peer" in box["out"]["plan"]["corridor"]
-assert np.allclose(eng.arm.carts[0][0][0][0], [1.1, 0, 0.5], atol=0.005)
+    def step(self, d):
+        before = self.screen().selected
+        self.pilot.flick(d)
+        s = self.choosing(lambda s: s.selected != before, f"the selection to move {d}")
+        return name_of(s), s
 
-# 21. a line of sight 80 deg off the fridge's axis: refused, not backed out along it
-eng, ctx, s = shelf_take(); eng.tf.fridge = geo.make_transform(
-    __import__("fridge_peering_mode.plane_follow", fromlist=["x"]).detector_rotation(
-        [math.cos(math.radians(80)), -math.sin(math.radians(80)), 0], [0, 0, 1]), [1.6, 0.0, 0.5])
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-print("21 oblique:", box.get("err"))
-assert "oblique" in str(box.get("err")) and not getattr(eng.arm, "carts", [])
 
-# --- the fridge front from odom3d
-from fridge_peering_mode import fridge_front as ff
-from fridge_peering_mode.plane_follow import detector_rotation
-def Rz(deg):
-    c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-    return np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1.0]])
-UP = np.array([0, 0, 1.0])
-C_S, R_BOX, SIZE = np.array([1.5, -0.3, 0.6]), Rz(20), np.array([0.5, 0.6, 1.2])  # odom 20 deg off the arm
+_orig_set = shelf_io.ShelfFeed.set
 
-# 22. the front plane: robot_forward and box_face on a box axis-aligned in an odom 20 deg off the arm
-f = ff.front_from_box(C_S, R_BOX, SIZE, np.array([1.0, 0, 0]), UP)
-half = (math.cos(math.radians(20)) * 0.5 + math.sin(math.radians(20)) * 0.6) / 2
-print(f"22 robot_forward: origin {np.round(f['origin'], 4)} (expect x {1.5 - half:.4f}), width "
-      f"{f['width']:.3f}, height {f['height']:.2f}, z axis {np.round(f['R'][:, 2], 3)}, x axis (right) "
-      f"{np.round(f['R'][:, 0], 3)}")
-assert np.allclose(f["origin"], [1.5 - half, -0.3, 0.6]) and abs(f["height"] - 1.2) < 1e-9
-assert np.allclose(f["R"][:, 0], [0, -1, 0]) and np.allclose(f["R"][:, 1], [0, 0, -1])
-n = ff.front_normal("box_face", C_S, R_BOX, np.array([1.0, 0, 0]), UP)
-f2 = ff.front_from_box(C_S, R_BOX, SIZE, n, UP)
-print(f"   box_face: normal {np.round(n, 3)} (the box's x, 20 deg), origin {np.round(f2['origin'], 3)}, "
-      f"width {f2['width']:.2f} (expect 0.60)")
-assert np.allclose(n, R_BOX[:, 0]) and np.allclose(f2["origin"], C_S - 0.25 * n) and abs(f2["width"] - 0.6) < 1e-9
 
-# 23. FrontTracker on an odom3d message: the box in the scene camera's optical frame -> TF fridge_front_frame
-class FakeNode:
-    def __init__(self): self._log = Log(); self.subs = {}; self.timers = []
-    def get_logger(self): return self._log
-    def get_clock(self): return Clock()
-    def create_subscription(self, t, topic, cb, qos, callback_group=None): self.subs[topic] = cb
-    def create_timer(self, period, cb, callback_group=None): self.timers.append(cb)
-def odom3d_msg(c_S, R_S_box, size, score=0.8, cls="fridge", iid="fridge_1", state=0, extra=()):
-    o = stubs._Obj
-    tf_tree = TF()
-    t = tf_tree.lookup_transform("arm_mount", "scene_camera_color_optical_frame", None).transform
-    T_SC = geo.transform_from_pq((t.translation.x, t.translation.y, t.translation.z),
-                                 (t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w))
-    T_CB = geo.invert_transform(T_SC) @ geo.make_transform(R_S_box, c_S)
-    q = geo.matrix_to_quat(T_CB[:3, :3]); p = T_CB[:3, 3]
-    obj = o(instance_id=iid, perception_class=cls, score=score, state=state, has_pose=True,
-            pose=o(position=o(x=p[0], y=p[1], z=p[2]), orientation=o(x=q[0], y=q[1], z=q[2], w=q[3])),
-            size=o(x=size[0], y=size[1], z=size[2]), mask_id=0)
-    table = o(instance_id="table_2", perception_class="table", score=0.9, state=0, has_pose=True,
-              pose=obj.pose, size=obj.size, mask_id=0)
-    return o(header=o(frame_id="scene_camera_color_optical_frame", stamp=None),
-             objects=[table, obj, *extra])
-BUFFER_TF["tf"] = TF()
-node = FakeNode()
-tracker = ff.FrontTracker(node, dict(PARAMS))
-assert tracker.latest() is None
-node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE))
-front, age, iid = tracker.latest()
-node.timers[0]()
-sent = TransformBroadcaster.sent[-1]
-print(f"23 tracker: {iid} front {np.round(front['origin'], 4)}; TF {sent.header.frame_id} -> "
-      f"{sent.child_frame_id} at ({sent.transform.translation.x:.4f}, {sent.transform.translation.y:.4f}, "
-      f"{sent.transform.translation.z:.4f})")
-assert iid == "fridge_1" and np.allclose(front["origin"], [1.5 - half, -0.3, 0.6], atol=1e-9)
-assert sent.child_frame_id == "fridge_front_frame" and abs(sent.transform.translation.x - (1.5 - half)) < 1e-9
-node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE, score=0.1))  # below front_min_score
-assert tracker.latest()[2] == "fridge_1" and np.allclose(tracker.latest()[0]["origin"], front["origin"])
-tracker.max_age_s = 0.0; time.sleep(0.01); n_sent = len(TransformBroadcaster.sent); node.timers[0]()
-assert tracker.latest() is None and len(TransformBroadcaster.sent) == n_sent   # stale: neither used nor published
-print("   below front_min_score ignored; stale: not used, not published")
+def _recording_set(self, screen):
+    if not W.screens or W.screens[-1][1] != screen:
+        W.screens.append((time.monotonic(), screen))
+    _orig_set(self, screen)
 
-# 24. scene homing on the front (scene_source auto): ee_link 0.10 m in front, 3/4 across the face
-eng, ctx, s = make(scene_homing=True)
-tracker.max_age_s = 5.0; node.subs["/perception/object_detections"](odom3d_msg(C_S, R_BOX, SIZE))
-eng.fpm_front = tracker
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 2.0); th.join(3)
-g = eng.arm.gotos[0][0]
-w = f["width"]
-expect = np.array([1.5 - half - 0.05, -0.3 - 0.25 * w, 0.6])   # scene_front_standoff_m 0.05
-print(f"24 scene homing on the front: goal {np.round(g, 4)} (expect {np.round(expect, 4)}); "
-      f"{[m for l, m in eng._log.lines if 'fridge front' in m][0][:70]}...")
-assert np.allclose(g, expect, atol=1e-6) and box["out"]["scene_homed"]
-sent = eng.arm.obstacles
-print(f"   cuRobo's world: {[b['name'] for b in sent[0]]} before planning, {sent[-1]} at the end")
-assert len(sent[0]) == 10 and sent[-1] == [] and all(len(x) == 10 for x in sent[:-1])
 
-# 25. take_out's corridor from the front plane: the shelf case of 19 with the front at x 1.15
-class FixedFront:
-    frame = "fridge_front_frame"
-    def __init__(self, front): self.front = front
-    def latest(self, max_age_s=None): return (self.front, 0.3, "fridge_1")
-    def wait(self, ctx, wait_s): return self.latest()
-eng, ctx, s = shelf_take()
-eng.fpm_front = FixedFront(ff.front_from_box(np.array([1.4, 0.0, 0.5]), np.eye(3), np.array([0.5, 0.6, 1.2]),
-                                         np.array([1.0, 0, 0]), UP))   # front plane x 1.15 -> corridor x 1.10
-th, box = run_take(s); pump(eng, 3.0); th.join(3)
-plan = box["out"]["plan"]; appr = eng.arm.carts[0][0]
-print(f"25 take_out corridor ({plan['corridor']}): approach {[np.round(p, 2).tolist() for p, _ in appr]}")
-assert "fridge front" in plan["corridor"]
-assert np.allclose([p for p, _ in appr], [[1.1, 0, 0.5], [1.1, 0, 0.4], [1.41, 0, 0.4], [1.53, 0, 0.4]], atol=0.005)
+shelf_io.ShelfFeed.set = _recording_set
+_orig_render = shelf_io.annotate.render
 
-# 26. XYTwist mapping: x right -> u = -x (the camera moves right), y forward -> v up; expo on the
-#     magnitude, direction kept; twist and buttons ignored; non-finite -> neutral
-eng, ctx, s = make()
-cases = [((1.0, 0.0), (-1.0, 0.0)), ((0.0, 1.0), (0.0, 1.0)), ((0.0, -0.5), (0.0, -0.25)),
-         ((0.6, 0.8), (-0.6, 0.8)), ((0.3, 0.4), (-0.15, 0.2))]
-for (x, y), (u, v) in cases:
-    got = s._read_stick(XYTwist(x=x, y=y, twist=1.0, buttons=1))
-    assert np.allclose(got, (u, v, 0.0)), ((x, y), got)
-assert s._read_stick(XYTwist(x=float("nan"), y=0.5)) == (0.0, 0.0, 0.0)
-s2 = make(deadzone=0.2)[2]
-assert s2._read_stick(XYTwist(x=0.1, y=0.1)) == (0.0, 0.0, 0.0)
-print("26 XYTwist: right -> u -1 (camera right), forward -> v +1 (up), |0.5| -> 0.25 (expo 2), "
-      "diagonal keeps direction, twist/buttons ignored, NaN -> neutral, radial deadzone: ok")
 
-# 27. two fridge tracks: an occluded stale one (higher score) and a visible one -> the visible one;
-#     the switch is logged with every candidate
-node = FakeNode(); tracker = ff.FrontTracker(node, dict(PARAMS)); cb = node.subs["/perception/object_detections"]
-cb(odom3d_msg(C_S, R_BOX, SIZE, score=0.9, iid="fridge_8"))                  # first: only fridge_8
-stale = odom3d_msg(np.array([0.9, 0.2, 0.3]), np.eye(3), np.array([0.2, 0.2, 0.7]), score=0.95,
-                   iid="fridge_8", state=1).objects[1]
-cb(odom3d_msg(C_S, R_BOX, SIZE, score=0.6, iid="fridge_3", extra=(stale,)))
-front, age, iid = tracker.latest()
-sw = [m for l, m in node._log.lines if "now from" in m]
-print(f"27 two tracks -> {iid}; {sw[0][:140]}...")
-assert iid == "fridge_3" and np.allclose(front["origin"], [1.5 - half, -0.3, 0.6]) and "fridge_8 (occluded" in sw[0]
-only_occluded = odom3d_msg(C_S, R_BOX, SIZE, score=0.7, iid="fridge_3", state=1)
-cb(only_occluded); assert tracker.latest()[2] == "fridge_3"   # occluded is fine when it is the only one
-print("   an occluded track is still used when it is the only fridge (the arm in front of it)")
+def _recording_render(image, overlay, *, bgr):  # what the feed drew, by the frame's stamp
+    W.drawn.append(overlay)
+    return _orig_render(image, overlay, bgr=bgr)
 
-# 28. the first scene-homing goal can't be planned (IK_FAIL below 0.30 m, like the seat/person
-#     boxes): the candidates are planned, nothing moving, and the first that plans is the goal
-eng, ctx, s = make(scene_homing=True)
-eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
-                                         np.array([1.0, 0, 0]), UP))    # front plane x 0.6, centre z 0.26
-eng.arm.unreachable = lambda p: p[2] < 0.30
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 2.0); th.join(3)
-g = eng.arm.gotos[0][0]
-w = [m for l, m in eng._log.lines if "could not be planned" in m]
-print(f"28 IK_FAIL at the first goal: went to {np.round(g, 3)} after {len(eng.arm.plan_goals)} plans; {w[0][:110]}")
-assert len(eng.arm.gotos) == 1 and abs(g[2] - 0.36) < 1e-6 and abs(g[0] - 0.55) < 1e-6   # +0.1 m, 0.05 m standoff
 
-# 29. none can be planned: skipped with the reason, nothing moves, then as before (search)
-eng, ctx, s = make(scene_homing=True)
-eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
-                                         np.array([1.0, 0, 0]), UP))
-eng.arm.unreachable = lambda p: True
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 2.5); th.join(3)
-w = [m for l, m in eng._log.lines if "could plan none" in m]
-print(f"29 none reachable: {len(eng.arm.plan_goals)} plans, 0 moves; {w[0][:120]}...")
-assert not eng.arm.gotos and len(eng.arm.plan_goals) == len(s._front_candidates()) and "IK_FAIL" in w[0]
+shelf_io.annotate.render = _recording_render
+_orig_frame = shelf_io.ShelfFeed.frame
 
-# 30. start inside the J4 margin AND the first goal unreachable: planned from the unwound joints,
-#     then J4 is unwound for real and the reachable goal is used
-eng, ctx, s = make(scene_homing=True)
-eng.fpm_front = FixedFront(ff.front_from_box(np.array([0.7, 0.1, 0.26]), np.eye(3), np.array([0.2, 0.22, 0.74]),
-                                         np.array([1.0, 0, 0]), UP))
-eng.arm.unreachable = lambda p: p[2] < 0.30; eng.arm.q[3] = 2.539
-th, box = run_bg(s, teleop=False, max_teleop_s=None)
-pump(eng, 4.0); th.join(3)
-print(f"30 J4 margin + IK_FAIL: J4 unwound to {eng.arm.q[3]:.3f}, went to {np.round(eng.arm.gotos[0][0], 3)}")
-assert abs(eng.arm.q[3] - 2.42) < 1e-9 and abs(eng.arm.gotos[0][0][2] - 0.36) < 1e-6
 
-# --- the wheelchair base in SHARED (base_shared.py) against a simulated MIB
-from fridge_peering_mode.base_shared import SharedBase
-MS = MibStatus
-class FakeMib:
-    """The MIB's state machine as its docs describe it, ticking MibStatus + ControlStatus."""
-    def __init__(self, state=MS.SYSTEM_STATE_ENABLED):
-        self.state, self.gen, self.owner, self.token, self.estopped = state, 0, "", None, False
-        self.drive_cmds, self.releases, self.subs, self.timers, self.alive = [], 0, {}, [], True
-    # the node's side
-    def get_logger(self): return self.log
-    def create_subscription(self, t, topic, cb, qos, callback_group=None): self.subs[topic] = cb
-    def create_timer(self, period, cb, callback_group=None): self.timers.append(cb)
-    def create_publisher(self, t, topic, qos):
-        assert topic == "/rammp/drive_command"
-        return stubs._Obj(publish=self.on_drive)
-    def create_client(self, t, name, callback_group=None):
-        mib = self
-        class C:
-            srv_name = name
-            def wait_for_service(self, timeout_sec): return True
-            def call_async(self, req):
-                res = mib.on_acquire(req) if name == "/base/acquire_control" else mib.on_release(req)
-                return stubs._Obj(add_done_callback=lambda cb: cb(None), result=lambda: res)
-        return C()
-    # the MIB's side
-    def on_acquire(self, req):
-        if self.estopped:
-            return stubs._Obj(accepted=False, token=[0] * 16, generation=self.gen, message="e-stopped")
-        self.gen += 1; self.owner = req.owner_id; self.token = list(range(self.gen, self.gen + 16))
-        return stubs._Obj(accepted=True, token=np.array(self.token, dtype=np.uint8), generation=self.gen, message="")
-    def on_release(self, req):
-        self.releases += 1
-        if req.token == self.token:
-            self.owner, self.token = "", None
-            if self.state in (MS.SYSTEM_STATE_SHARED, MS.SYSTEM_STATE_AUTONOMOUS): self.state = MS.SYSTEM_STATE_IDLE
-            return stubs._Obj(released=True, message="")
-        return stubs._Obj(released=False, message="not the live token")
-    def on_drive(self, cmd):
-        self.drive_cmds.append(cmd.request)
-        if cmd.request == DriveCommand.REQUEST_SHARED and self.state in (1, 2, 7): self.state = MS.SYSTEM_STATE_SHARED
-        elif cmd.request == DriveCommand.REQUEST_DISABLE and self.state in (2, 4, 5):
-            self.state = MS.SYSTEM_STATE_IDLE; self.owner, self.token = "", None
-    def estop(self):
-        self.state, self.estopped, self.owner, self.token = MS.SYSTEM_STATE_ESTOP, True, "", None
-    def tick(self):
-        if not self.alive: return
-        self.subs["/rammp/mib/status"](stubs._Obj(system_state=self.state, error_message="No error"))
-        self.subs["/base/control_status"](stubs._Obj(owned=self.token is not None, owner_id=self.owner,
-                                                     generation=self.gen, estopped=self.estopped))
-        for t in self.timers: t()
-def run_mib(mib, stop):
-    while not stop.is_set(): mib.tick(); time.sleep(0.05)
-def shared(state=MS.SYSTEM_STATE_ENABLED):
-    mib = FakeMib(state); mib.log = Log()
-    base = SharedBase(mib, dict(PARAMS)); stop = threading.Event()
-    threading.Thread(target=run_mib, args=(mib, stop), daemon=True).start(); time.sleep(0.15)
-    return mib, base, stop
+def _recording_frame(self, image, info, screen):
+    n = len(W.drawn)
+    out = _orig_frame(self, image, info, screen)
+    if len(W.drawn) > n:
+        W.drawn[-1] = (Time.from_msg(image.header.stamp).nanoseconds, W.drawn[-1])
+    return out
 
-# 31. ENABLED (the user driving) -> acquire, SHARED: ours, the chair still; exit -> released, IDLE
-mib, base, stop = shared()
-ok, why = base.enter(Ctx(), 3.0)
-print(f"31 enter from ENABLED: {ok} {why!r}; MIB {base.state_name()}, owner {mib.owner!r}, check {base.check()!r}")
-assert ok and mib.state == MS.SYSTEM_STATE_SHARED and base.check() == "" and mib.owner == "fridge_peering_mode"
-assert DriveCommand.REQUEST_SHARED in mib.drive_cmds and base.token == mib.token   # numpy -> plain ints, same token
-n_shared = mib.drive_cmds.count(DriveCommand.REQUEST_SHARED); time.sleep(1.2)
-assert mib.drive_cmds.count(DriveCommand.REQUEST_SHARED) == n_shared, "kept asking after the answer"
-base.exit(); time.sleep(0.3)
-print(f"   exit: released {mib.releases}x, MIB {base.state_name()}; then {base.check()!r}")
-assert mib.state == MS.SYSTEM_STATE_IDLE and mib.releases == 1 and base.check() == "the base is not ours"
-stop.set()
 
-# 32. already SHARED (another node's): the acquire alone takes it, no SHARED request needed
-mib, base, stop = shared(MS.SYSTEM_STATE_SHARED)
-ok, _ = base.enter(Ctx(), 3.0)
-print(f"32 already SHARED: {ok}, SHARED requests sent {mib.drive_cmds.count(3)}")
-assert ok and base.check() == ""; base.exit(); stop.set()
+shelf_io.ShelfFeed.frame = _recording_frame
 
-# 33. the e-stop mid-action: lost (and not re-requested)
-mib, base, stop = shared(); base.enter(Ctx(), 3.0); mib.estop(); time.sleep(0.3)
-why = base.check(); print(f"33 e-stop: {why!r}; SHARED requests after it: "
-                          f"{mib.drive_cmds[-3:]}")
-assert why and "SHARED" in why or "revoked" in why
-n = mib.drive_cmds.count(3); time.sleep(1.0); assert mib.drive_cmds.count(3) == n
-base.exit(); stop.set()
 
-# 34. another node acquires: our token is dead
-mib, base, stop = shared(); base.enter(Ctx(), 3.0)
-mib.on_acquire(_Srv(owner_id="nav")); time.sleep(0.3)
-print(f"34 another grant: {base.check()!r}"); assert "another grant" in base.check()
-base.exit(); stop.set()
+def iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - ix * iy
+    return ix * iy / u if u > 0 else 0.0
 
-# 35. the MIB goes quiet: lost after base_status_timeout_s
-mib, base, stop = shared(); base.enter(Ctx(), 3.0); mib.alive = False; time.sleep(1.7)
-print(f"35 MIB quiet: {base.check()!r}"); assert "no /rammp/mib/status" in base.check()
-mib.alive = True; base.exit(); stop.set()
 
-# 36. e-stopped at the start: acquire refused -> not entered, nothing asked, no DISABLE
-mib, base, stop = shared(); mib.estop()
-ok, why = base.enter(Ctx(), 1.0)
-print(f"36 e-stopped: {ok} {why!r}; drive commands {mib.drive_cmds}")
-assert not ok and "refused" in why and mib.drive_cmds == []
-base.exit(); assert mib.drive_cmds == [] ; stop.set()
+def mask_boxes(labels):
+    out = {}
+    for k in np.unique(labels):
+        if k:
+            ys, xs = np.nonzero(labels == k)
+            out[int(k)] = (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
+    return out
 
-# 37. teleop ends with the arm holding when the base stops being SHARED mid-teleop
-eng, ctx, s = make(); eng.tf.fridge = fridge_T()
-lost = {"why": ""}; eng.fpm_base_lost = lambda: lost["why"]
-th, box = run_bg(s, teleop=True, max_teleop_s=10.0)
-pump(eng, 1.5, axes=(1.0, 0, 0, 0, 0)); assert s._mode == "wall" and th.is_alive()
-lost["why"] = "the base left SHARED (ESTOP: e-stop pressed)"
-pump(eng, 0.5); th.join(2)
-err = box.get("err")
-print(f"37 base lost in teleop: {getattr(err, 'error_code', None)}: {err}; stream closed, arm v {np.round(eng.arm.v, 3)}")
-assert getattr(err, "error_code", None) == "base_not_shared" and not np.any(eng.arm.v)
 
-# 38. the 5 cm standoff: scene homing on the front puts ee_link 0.05 m in front of the plane
-eng, ctx, s = make(scene_homing=True)
-eng.fpm_front = FixedFront(ff.front_from_box(np.array([1.2, 0.0, 0.6]), np.eye(3), np.array([0.4, 0.6, 1.2]),
-                                         np.array([1.0, 0, 0]), UP))   # front plane x 1.0
-th, box = run_bg(s, teleop=False, max_teleop_s=None); pump(eng, 2.0); th.join(3)
-print(f"38 standoff: scene goal x {eng.arm.gotos[0][0][0]:.3f} (front plane at 1.000)")
-assert abs(eng.arm.gotos[0][0][0] - 0.95) < 1e-9
+def scan_near_rule(cam):  # cuRobo can't place the camera 0.1 m from the front: the scan takes 0.2 m
+    return abs(cam[0] - (FRONT_X - 0.1)) < 0.004
 
-# --- 6. search frame looking down 45 deg: standoff axis is level
-R = geo.axis_angle_matrix([0, 1, 0], math.radians(45)) @ np.column_stack([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
-T = search_frame(R, np.zeros(3), [0, 0, 1], [0, 0, 1])
-print("6 pitched-down camera: plane z =", np.round(T[:3, 2], 3), "(level)")
-assert abs(T[2, 2]) < 1e-9
-print("ALL OK")
+
+def name_of_item(item):
+    n = min(TRUE_CENTRE, key=lambda k: np.linalg.norm(TRUE_CENTRE[k] - np.asarray(item.center)))
+    return n
+
+
+def name_of(screen):
+    return name_of_item(next(i for i in screen.items if i.item_id == screen.selected))
+
+
+# ------------------------------------------------------------------ running and checking
+
+FAILS, LOOP_ERRORS, T_START = [], [], time.monotonic()
+
+
+def check(label, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'}  {label}" + (f"  ({detail})" if detail else ""))
+    if not ok:
+        FAILS.append(label)
+    return ok
+
+
+def session(world, script, timeout=25.0):
+    """Construct the capability in `world`, run execute() in a thread while `script(world)` plays
+    the pilot. Returns (result or None, exception or None, script exception or None)."""
+    cap = node.Capability()
+    world.start()
+    got = {}
+
+    def run():
+        try:
+            got["out"] = cap.execute(node.LOOK, {}, world.ctx)
+        except BaseException as e:
+            got["exc"] = e
+
+    th = threading.Thread(target=run, name="execute", daemon=True)
+    th.start()
+    script_exc = None
+    try:
+        script(world)
+    except Exception as e:
+        script_exc = e
+        world.ctx.cancel.set()  # unstick the run
+    th.join(timeout)
+    if th.is_alive():
+        got["exc"] = TimeoutError("execute() did not return")
+        world.ctx.cancel.set()
+        th.join(3)
+    world.stop()
+    if (script_exc or got.get("exc")) and VERBOSE:
+        print(f"    script: {script_exc!r}, execute: {got.get('exc')!r}")
+    return got.get("out"), got.get("exc"), script_exc
+
+
+def common(world, label, out, exc, sx, ended=None):
+    if sx is not None or (ended and (out is None or out.get("ended") != ended)):
+        tail = "; ".join(m for _, lvl, m in world.log.lines[-6:] if lvl in "WE")
+        check(
+            f"{label}: ran",
+            False,
+            f"script {sx!r}, execute {exc!r}, out {out and out.get('ended')}; log: {tail}",
+        )
+        return False
+    return True
+
+
+def progress_gap(world):
+    t = [p[0] for p in world.ctx.progress_log]
+    return max(np.diff(t)) if len(t) > 1 else 0.0
+
+
+def shown(world, pattern):
+    return any(re.search(pattern, s.message or "") for _, s in world.screens)
+
+
+def enable_ok(world, label):
+    en, presets = world.mib.enables(), world.arm.presets()
+    ok = bool(en) and bool(presets) and en[0][0] > presets[-1][2]
+    gap = en[0][0] - en[0][3] if en else float("nan")
+    centred = en and math.hypot(*en[0][2]) < 0.01
+    when = (
+        f"ENABLE {gap:.2f} s after the stick was let go" if gap < 1e6 else "the stick never moved"
+    )
+    check(
+        f"{label}: home preset, then ENABLE once the stick was centred {P['centred_s']} s",
+        ok and centred and gap >= P["centred_s"] - 0.02,
+        f"MIB {' > '.join(world.mib.whats())}; {when}",
+    )
+
+
+# 1 ---------------------------------------------------------------------------------------------
+
+
+def c1():
+    bad = node._problems(dict(P))
+    check("1 _problems(PARAMS) == []", bad == [], "; ".join(bad))
+
+
+# 2 ---------------------------------------------------------------------------------------------
+
+
+def c2():
+    w = World()
+    trail = {}
+
+    def script(w):
+        s = w.choosing(what="the first row")
+        trail["first"] = ([name_of_item(i) for i in s.items], s.title, name_of(s), w.screens[-1][0])
+        seq = [name_of(s)]
+        titles = {s.title}
+        for d in ("up", "left", "right", "right", "down", "up", "right"):
+            n, s = w.step(d)
+            seq.append(n)
+            titles.add(s.title)
+        trail["seq"], trail["titles"] = seq, titles
+        trail["found"] = {
+            name_of_item(i): float(
+                np.linalg.norm(TRUE_CENTRE[name_of_item(i)] - np.asarray(i.center))
+            )
+            for _, sc in w.screens
+            for i in sc.items
+        }
+        time.sleep(0.3)
+        w.ctx.button("grab")
+
+    out, exc, sx = session(w, script)
+    L = "2 full session"
+    if not common(w, L, out, exc, sx, "grab"):
+        return
+    found = trail["found"]
+    check(
+        f"{L}: scan found 4 items, the door-bin can filtered",
+        w.log.has(r"scan found 4 item")
+        and w.log.has(r"door's bins")
+        and set(found) == {"fc_left", "fc_mid", "can", "cup"},
+    )
+    check(
+        f"{L}: the cup's top seen cut over the shelf from scan view 1 is the cup, not a second one",
+        w.log.has(r"cup .*, cut by the image's edge, is the cup"),
+    )
+    check(
+        f"{L}: placed within 3 cm",
+        max(found.values()) < 0.03,
+        ", ".join(f"{k} {v * 100:.1f}" for k, v in found.items()),
+    )
+    check(
+        f"{L}: 2 rows, the first shown is the one closest to the arm (the cup's)",
+        trail["first"][0] == ["cup"] and out["rows"] == 2 and out["items"] == 4,
+        f"{trail['first'][:2]}",
+    )
+    check(
+        f"{L}: scan view fell back to 0.2 m; start unwound out of the limit margin first",
+        w.log.has("turning arm_joint_4")
+        and any(e[0] == "execute" and e[1] == 26 for e in w.arm.events),
+    )
+    expect = ["cup", "fc_mid", "fc_left", "fc_mid", "can", "cup", "fc_mid", "can"]
+    check(
+        f"{L}: flicked through every item and both rows",
+        trail["seq"] == expect and len(trail["titles"]) == 2,
+        " > ".join(trail["seq"]),
+    )
+    check(
+        f"{L}: every row move ran a plan made right after the scan (R1)",
+        len(out["row_moves"]) == 3 and not w.log.has("planned now"),
+        f"row moves {out['row_moves']} s after the flick",
+    )
+    sel = out.get("selected_item", {})
+    check(
+        f"{L}: Grab ended it with the can",
+        out["ended"] == "grab"
+        and sel.get("cls") == "can"
+        and name_of_item(Obj(center=sel["center"])) == "can",
+        f"{sel.get('item_id')} at {sel.get('center')}",
+    )
+    pub = w.pubs.get("~/selected_item")
+    msg = pub.msgs[-1] if pub and pub.msgs else None
+    check(
+        f"{L}: ~/selected_item latched with that item",
+        msg is not None
+        and pub.qos.get("durability") == "transient_local"
+        and msg.objects[0].perception_class == "can"
+        and msg.objects[0].instance_id == sel.get("item_id")
+        and msg.header.frame_id == "arm_mount",
+    )
+    check(
+        f"{L}: base released to IDLE, no ENABLE",
+        w.mib.whats()[:3] == ["acquire", "SHARED", "release"]
+        and not w.mib.enables()
+        and w.mib.state == FakeMib.IDLE,
+        " > ".join(w.mib.whats()),
+    )
+    kinds = w.arm.kinds()
+    obs = [e for e in w.arm.events if e[0] == "obstacles"]
+    check(
+        f"{L}: fridge boxes set before the first plan, cleared ([]) at the end",
+        kinds.index("obstacles") < kinds.index("plan_pose")
+        and obs[-1][1] == []
+        and obs[-1][2] is True
+        and len(obs[0][1]) == 10,
+        f"{len(obs)} set_obstacles calls",
+    )
+    raw = dict(w.camera.raw)
+    imgs = w.ctx.overlays
+    annotated = sum(
+        1
+        for m in imgs
+        if raw.get(Time.from_msg(m.header.stamp).nanoseconds, (m.data,))[0] != m.data
+    )
+    check(
+        f"{L}: annotated feed frames (rgb8, {CW}x{CH})",
+        imgs
+        and all(m.encoding == "rgb8" and (m.width, m.height) == (CW, CH) for m in imgs)
+        and annotated > 5
+        and w.ctx.visible[:1] == [True]
+        and w.ctx.visible[-1] is False,
+        f"{len(imgs)} frames, {annotated} drawn on",
+    )
+    ious = []
+    for t, ov in w.drawn:
+        if t in raw:
+            truth = mask_boxes(raw[t][1]).values()
+            ious += [
+                max((iou(b.xyxy, tb) for tb in truth), default=0.0)
+                for b in ov.boxes
+                if b.xyxy[0] >= 0 and b.xyxy[1] >= 0 and b.xyxy[2] <= CW and b.xyxy[3] <= CH
+            ]
+    check(
+        f"{L}: the feed's boxes sit on the items (IoU with the true masks)",
+        ious and min(ious) > 0.4,
+        f"{len(ious)} boxes, IoU min {min(ious or [0]):.2f}, median {np.median(ious or [0]):.2f}",
+    )
+    cam = w.arm.camera_at()
+    c, s = TRUE_CENTRE["can"], ITEMS[2][3]
+    want = np.array([c[0] - s[0] / 2 - P["grab_standoff_m"], c[1], c[2]])
+    err = float(np.linalg.norm(cam[:3, 3] - want))
+    rot = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(LEVEL.T @ cam[:3, :3]) - 1) / 2))))
+    wb, can_box = (
+        out["grab"]["wrist_box"],
+        mask_boxes(render(cam)[2]).get(3),
+    )  # the camera may not tick after the move
+    check(
+        f"{L}: grab pose: camera level, centred on the can, grab_standoff_m from its face; wrist_box on it",
+        err < 0.02 and rot < 1.0 and wb and can_box and iou(wb, can_box) > 0.4,
+        f"{err * 100:.1f} cm, {rot:.2f} deg off; wrist_box IoU {iou(wb, can_box) if wb and can_box else 0:.2f}",
+    )
+    bars = [[b["button_id"] for b in p.get("buttons", ())] for p in w.ctx.panels if p]
+    check(
+        f"{L}: the panel offers Grab, Exit and Stop; Stop on every panel",
+        ["grab", "exit", "stop"] in bars and all("stop" in b or b == ["done"] for b in bars),
+    )
+    check(
+        f"{L}: each row reached re-detected, nothing dropped",
+        w.sam.calls >= 2 + 4 and not w.log.has("not seen again"),
+        f"{w.sam.calls} SAM 3 calls",
+    )
+    gap = progress_gap(w)
+    check(
+        f"{L}: progress at least every progress_period_s ({FAST['progress_period_s']} s) + 0.6 s",
+        gap <= FAST["progress_period_s"] + 0.6,
+        f"largest gap {gap:.2f} s",
+    )
+    check(
+        f"{L}: first row within R2's 10 s",
+        out["first_row_s"] is not None and out["first_row_s"] < 10,
+        f"scan {out['scan_s']} s, first row {out['first_row_s']} s, row moves {out['row_moves']} s",
+    )
+
+
+# 3 ---------------------------------------------------------------------------------------------
+
+
+def c3(edge):
+    w = World()
+
+    def script(w):
+        w.choosing(what="the first row")
+        if edge == "up":
+            w.step("up")
+        w.pilot.push(edge)
+        w.wait(lambda: w.screen().phase in ("exiting", "let_go"), "the exit")
+        w.wait(lambda: w.screen().phase == "let_go", "the let-go message")
+        time.sleep(0.3)  # still held past the arm getting home
+        w.pilot.set(0.0, 0.0)
+
+    out, exc, sx = session(w, script)
+    L = f"3 exit by holding {edge}"
+    if not common(w, L, out, exc, sx, "exit"):
+        return
+    cd = [s.countdown for _, s in w.screens if s.countdown]
+    check(
+        f"{L}: countdown shown, ended=exit why=edge_{edge}",
+        out["why"] == f"edge_{edge}" and cd and cd[-1][0] == edge and out["driving"] == "enabled",
+        f"countdown to {max(c[1] for c in cd):.2f}" if cd else "no countdown",
+    )
+    check(f"{L}: 'Let go of the joystick to drive' while held", shown(w, re.escape(LET_GO_TEXT)))
+    enable_ok(w, L)
+
+
+# 4 ---------------------------------------------------------------------------------------------
+
+
+def c4():
+    w = World()
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.ctx.button("exit")
+
+    out, exc, sx = session(w, script)
+    L = "4 Exit button"
+    if not common(w, L, out, exc, sx, "exit"):
+        return
+    check(f"{L}: ended=exit why=exit_button", out["why"] == "exit_button")
+    enable_ok(w, L)
+
+
+# 5 ---------------------------------------------------------------------------------------------
+
+
+def c5():
+    w = World()
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.step("up")
+        w.pilot.flick("left")
+        w.ctx.button("stop")
+
+    out, exc, sx = session(w, script)
+    L = "5 Stop mid-navigation"
+    if sx is not None:
+        common(w, L, out, exc, sx)
+        return
+    check(f"{L}: Cancelled propagates from execute()", isinstance(exc, Cancelled), repr(exc))
+    check(
+        f"{L}: no home move, base released to IDLE, no ENABLE",
+        not w.arm.presets()
+        and "release" in w.mib.whats()
+        and not w.mib.enables()
+        and w.mib.state == FakeMib.IDLE,
+        " > ".join(w.mib.whats()),
+    )
+    check(
+        f"{L}: the Stopped notice",
+        any(STOPPED_MESSAGE.split(".")[0] in t for t in w.ctx.panel_texts())
+        and w.ctx.progress_log[-1][1] == "stopped",
+    )
+    check(
+        f"{L}: fridge boxes cleared",
+        w.arm.events[-1][0] == "obstacles" and w.arm.events[-1][1] == [],
+    )
+
+
+# 6 ---------------------------------------------------------------------------------------------
+
+
+def c6():
+    w = World()
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.mib.lose()
+
+    out, exc, sx = session(w, script)
+    L = "6 base lost mid-run"
+    if sx is not None:
+        common(w, L, out, exc, sx)
+        return
+    check(
+        f"{L}: EngineError base_not_shared",
+        isinstance(exc, EngineError) and exc.error_code == "base_not_shared",
+        str(exc),
+    )
+    check(
+        f"{L}: arm holds (no home), no ENABLE",
+        not w.arm.presets() and not w.mib.enables(),
+        " > ".join(w.mib.whats()),
+    )
+    check(f"{L}: failure notice", any(p and p.get("style") == "error" for p in w.ctx.panels))
+
+
+# 7 ---------------------------------------------------------------------------------------------
+
+
+def c7():
+    w = World(sam_empty=True)
+    out, exc, sx = session(w, lambda w: None)
+    L = "7 nothing found"
+    if not common(w, L, out, exc, sx, "exit"):
+        return
+    check(
+        f"{L}: '{NOTHING}' on the feed and the panel, ended=exit why=nothing_found",
+        out["why"] == "nothing_found"
+        and shown(w, NOTHING)
+        and any(NOTHING in t for t in w.ctx.panel_texts()),
+    )
+    enable_ok(w, L)
+
+
+# 8 ---------------------------------------------------------------------------------------------
+
+
+def c8():
+    w = World(unreachable=[lambda cam: cam[2] < 0.42 and cam[0] > 0.45])  # the cup row's view
+    trail = {}
+
+    def script(w):
+        s = w.choosing(what="the first row")
+        trail["first"] = (s.title, sorted(name_of_item(i) for i in s.items), s.message)
+        for d in ("down", "up"):  # no row that way: a countdown, let go before it ends
+            w.pilot.push(d)
+            w.wait(lambda: (w.screen().countdown or ("",))[0] == d, f"the {d} countdown")
+            w.pilot.set(0.0, 0.0)
+            w.choosing(lambda s: s.countdown is None, "the countdown cancelled")
+        n, s = w.step("left")
+        trail["titles"] = {sc.title for _, sc in w.screens if sc.title}
+        time.sleep(0.2)
+        w.publish("~/ui_button", String(data="grab"))
+
+    out, exc, sx = session(w, script)
+    L = "8 one row unreachable"
+    if not common(w, L, out, exc, sx, "grab"):
+        return
+    note = shown(w, "Can't reach the bottom row")
+    check(
+        f"{L}: the bottom row skipped with a note",
+        out["dropped"] == ["bottom"] and out["rows"] == 1 and note,
+        f"dropped {out['dropped']}, first row {trail['first']}, note on the feed: {note}",
+    )
+    check(
+        f"{L}: navigation only in the top row",
+        trail["titles"] == {"Row 1 of 1"} and trail["first"][1] == ["can", "fc_left", "fc_mid"],
+    )
+    check(
+        f"{L}: ~/ui_button grab",
+        out["ended"] == "grab" and out["selected_item"]["cls"] == "food container",
+    )
+
+
+# 9 ---------------------------------------------------------------------------------------------
+
+
+def c9():
+    w = World({"allow_execute": False})
+    out, exc, sx = session(w, lambda w: None)
+    L = "9 allow_execute false"
+    check(
+        f"{L}: refused with execution_disabled",
+        isinstance(exc, EngineError) and exc.error_code == "execution_disabled",
+        repr(exc),
+    )
+    check(f"{L}: nothing moved, the base untouched", not w.arm.events and not w.mib.log)
+    av = w.engine.availability(
+        "fridge_1", {"objects": {"fridge_1": {"perception_class": "fridge"}}}
+    )
+    check(
+        f"{L}: availability() unavailable, with the reason",
+        av and all(not a.available and a.reason == node.DISABLED_REASON for a in av),
+    )
+
+
+# 10 (extra, the spec's edge case) ----------------------------------------------------------------
+
+
+def c10():
+    w = World()
+    label = {n: k for k, (n, _, _, _) in enumerate(ITEMS, start=1)}
+    trail = {}
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.hidden.add(label["fc_mid"])  # taken out while the cup row is shown
+        w.pilot.flick("up")  # the top row, onto fc_mid (nearest across); its re-detect misses it
+        s = w.choosing(lambda s: len(s.items) == 2, "fc_mid dropped")
+        trail["top"] = (name_of(s), sorted(name_of_item(i) for i in s.items))
+        w.hidden.add(label["cup"])
+        w.pilot.flick("down")  # the cup row: its re-detect misses the cup, the row disappears
+        s = w.choosing(lambda s: s.title == "Row 1 of 1", "the cup row gone")
+        trail["after"] = (name_of(s), s.title)
+        time.sleep(0.2)
+        w.ctx.button("exit")
+
+    out, exc, sx = session(w, script)
+    L = "10 re-detect drops a missing item / an emptied row"
+    if not common(w, L, out, exc, sx, "exit"):
+        return
+    check(
+        f"{L}: fc_mid dropped, its right neighbour selected",
+        trail["top"] == ("can", ["can", "fc_left"]),
+        f"{trail['top']}",
+    )
+    check(
+        f"{L}: the cup's row disappeared, the top row shown again",
+        trail["after"][1] == "Row 1 of 1"
+        and out["rows"] == 1
+        and out["items"] == 2
+        and out["why"] == "exit_button",
+        f"{trail['after']}",
+    )
+
+
+if __name__ == "__main__":
+    print(f"offline_check: {CAP}; shrunk params: {FAST}; every arm move {MOVE_S} s")
+    for R in (np.eye(3), LEVEL, rot_z(37) @ LEVEL):  # the fakes' own quaternions round-trip
+        assert np.allclose(geo.quat_to_matrix(geo.matrix_to_quat(R)), R)
+    only = set(sys.argv[2:])  # e.g. "2 3": just those checks
+    runs = [("1", c1), ("2", c2)] + [
+        ("3", lambda e=e: c3(e)) for e in ("left", "right", "up", "down")
+    ]
+    runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
+    for n, fn in runs:
+        if not only or n in only:
+            fn()
+    check(
+        "no exception in any subscription callback or timer (the package's or the fakes')",
+        not LOOP_ERRORS,
+        "; ".join(sorted(set(LOOP_ERRORS)))[:300],
+    )
+    print(
+        f"{'FAILED ' + str(len(FAILS)) if FAILS else 'all passed'} in {time.monotonic() - T_START:.1f} s"
+    )
+    sys.exit(1 if FAILS else 0)
