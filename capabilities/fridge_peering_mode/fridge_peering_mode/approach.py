@@ -884,7 +884,9 @@ def grab_return(t, q, p_tool, front, lift_m: float):
 # up when set) and drives the same planner, accelerations and limits: a twist of stick_twist() is
 # the stick's ENABLED drive exactly
 MIB_PROFILES = {0: (0.35, 0.35, 1.0), 1: (0.75, 0.4, 1.0), 2: (1.0, 1.0, 3.14159)}
-FINGER_M = 0.03  # the fingertips past the tool point (the held item's extent counts if larger)
+# the gripper past the tool point (the held item's extent counts if larger): its true-size spheres
+# reach 43 mm ahead (shelf_grab.GRIPPER_AHEAD_M, gen_1_5)
+FINGER_M = 0.043
 
 
 def stick_twist(x, y, profile) -> tuple:

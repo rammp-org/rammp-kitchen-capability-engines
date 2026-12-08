@@ -49,6 +49,9 @@ _Avoid_: teleop, reach, drive in
 
 ## Retreat
 
-Bringing the grabbed item out: the wheelchair joystick backs the gripper out of the storage space
-in a straight line, and the wheelchair backs up once the gripper is out, back to where it started.
+Bringing the grabbed item out, wheels first: the arm holds still while pulling the wheelchair
+joystick back reverses the wheelchair. Once the item and the fingertips are clear of the storage
+space, the carry starts without stopping: the joystick drives the wheelchair as it normally does
+while the arm brings the item in to its carry pose. Driving is handed back once the arm is there
+and the joystick is let go. Without the wheelchair, the arm alone goes back the way it came.
 _Avoid_: back off, pull out

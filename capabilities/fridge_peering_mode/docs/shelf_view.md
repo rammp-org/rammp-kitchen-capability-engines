@@ -206,19 +206,35 @@ hooks in `node.py` and `shelf_view._grab`.
 
 ### Retreat after the grab
 
-- **Built.** After the lift, the retreat line runs from where the hand is, back along the chair's
-  forward axis, to `approach_start_out_m` in front of the front, the hand's orientation held
-  (`approach.back_line`).
-- **It is checked first** like the approach (`approach.corridor_back`): IK from the arm's joints
-  back to the line's start, every arm/chair split with the chair between its trim and home. The
-  sim checks the hand; the item is not modelled.
-- **Pulling back:** the arm alone backs the item out until the tool is `approach_clear_m` (0.08)
-  out of the front. Then the chair reverses at up to 0.08 m/s with the arm holding, until it is
-  back where it started (1 cm). Then the arm alone again, to the line's start.
-- **Exit:** held sideways 1.5 s, it backs out by itself at 0.05 m/s.
-- **The end:** shelf view goes home with the item (a planned move, the fridge's boxes where the
-  chair now has them) and hands driving back once the stick has been centred for 0.5 s (R5). The
-  run ends `grab`, with `grab.approach`, `grab.chair_moved_m` and `grab.retreat` in the result.
+- **Wheels first** (`approach_chair` true, `base_follow.retreat`). After the lift the arm is held
+  still: no stream, no compensation, the driver holding its joints. Pulling the stick back
+  reverses the chair at up to `approach_base_speed_mps` (0.15 m/s), and it stops as soon as the
+  stick is let go (`_wheels_back`). The stick's turn and forward do nothing here.
+- **Out:** odometry moves the held front with the chair. Once the held item and the fingertips
+  (`approach.held_depth`: the tool point, the item's half depth and `FINGER_M` past it) are
+  `approach_retreat_clear_m` (0.10 m) outside the front, the carry starts on that tick, without
+  stopping the chair.
+- **The carry** (`_carry`): the stick drives the chair exactly as in ENABLED, forwarded in SHARED
+  (`approach.stick_twist` on the MIB's active profile: the same speeds and turning, no extra cap;
+  Alex: "let the user drive gently if they want"). At the same time the arm goes to the home preset
+  holding the item's tilt (`go_to_preset`, `HOLD_LEVEL`) with the fridge's and the door's boxes
+  dropped from cuRobo's world; the seat and user layers stay. Driving is handed back (ENABLE)
+  once the arm's move has ended and the stick has been centred `CARRY_CENTRED_S` (0.5 s). The
+  chair is never stopped just to switch.
+- **Exit during the carry:** logged only. `go_to_preset` can't be stopped short of a cancel, so
+  the arm finishes its move while the chair keeps following the stick. A cancel stops the chair
+  (and the arm's move); losing SHARED stops the chair.
+- **Arm only** (`approach_chair` false, the default): the grab's own recorded joints reversed
+  (`approach.grab_return`: the raise down to `grab_raise_m` over the grasp, holding the item,
+  then the push and the move to the pre-grasp with that lift kept inside the fridge), the aim
+  reversed, then the line or the planned move back to the look-at. Shelf view's exit then goes
+  home. No Cartesian stream on the way back.
+- **Exits before the grab** with the chair: the chair reverses on the stick first with the arm
+  frozen (the same `_wheels_back`, braking to stop where it started), then the arm goes back by
+  its reversed joint paths.
+- **The end:** the run ends `grab`, with `grab.approach`, `grab.chair_moved_m` and
+  `grab.retreat` (`wheels_m`, `clear_m`, `carried`) in the result. Carried, shelf view doesn't go
+  home again.
 
 ### Exit, cancel and stop, at every stage
 
@@ -229,7 +245,7 @@ hooks in `node.py` and `shelf_view._grab`.
 | The chair phase                 | the chair reverses home by itself, the arm back to the look pose, then home, hand-back | zero twists at once (5x), and the MIB stops the chair 300 ms after the last twist; then the release to IDLE |
 | Pulled back with the chair home | back to the look pose; choosing again                                                  | as above                                                                                                    |
 | The last look and the grab      | as for the grab routine                                                                | its own contract: the arm holds, the gripper as it was                                                      |
-| Retreat with the item           | backs out by itself, the chair home, then home and hand-back                           | as above                                                                                                    |
+| Retreat with the item           | the chair backs on the stick; in the carry, logged only (the arm finishes its move)    | as above                                                                                                    |
 
 Every way out of the loop zeroes the chair before anything else (`finally`). The stream's exit
 then holds the arm. Driving is handed back only after an exit, with the arm home and the stick
@@ -241,7 +257,9 @@ centred.
 - **The chair phase:** "Cup: drive up to it"; the banner "Drive forward", "Grab ready" or "Can't
   get closer to the cup"; hints "^ drive forward", "v back", "hold \< or > to exit". The panel
   shows Exit, and Grab once ready.
-- **The retreat:** "Cup: 12 cm to bring out", "Pull the joystick to bring the cup out".
+- **The grab:** "Cup: reaching in", "Cup: closing on it", "Cup: lifting it".
+- **The retreat:** "Cup: backing out", "Pull the joystick back to back the chair out with the
+  cup", then "Cup: carrying" while the arm comes home. Arm only: "Cup: bringing it out".
 - **No item boxes while the chair moves:** they are placed in `arm_mount`, and the chair moving
   would put them off.
 

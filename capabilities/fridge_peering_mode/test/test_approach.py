@@ -508,3 +508,36 @@ def test_retreat_after_the_grab_backs_out_then_the_chair_goes_home():
     assert rig.x == pytest.approx(-b_now, abs=0.015)  # the chair backed up to where it started
     first_back = next(t for t in ticks if t.base < 0.0)
     assert first_back.s_cmd <= line0.s_clear + 1e-3
+
+
+@pytest.mark.parametrize(
+    "profile, x, y, want",
+    [
+        (0, 0.0, 1.0, (0.35, 0.0)),  # LOW forward
+        (0, 0.0, -0.5, (-0.175, 0.0)),  # LOW reverse, half stick
+        (1, 0.0, -1.0, (-0.4, 0.0)),  # NORMAL reverse max
+        (2, 1.0, 0.0, (0.0, -3.14159)),  # HIGH, full right: turning clockwise
+        (7, 0.0, 2.0, (0.35, 0.0)),  # unknown profile: LOW; the stick clamped
+    ],
+)
+def test_the_carry_drives_the_chair_as_enabled_on_the_active_profile(profile, x, y, want):
+    """The MIB in ENABLED: set_target(y, -x) on its profile's forward / reverse / turn maxima; in
+    SHARED set_velocity divides by the same maxima: forwarding stick_twist is ENABLED, no cap."""
+    assert ap.stick_twist(x, y, profile) == pytest.approx(want)
+
+
+def test_the_held_item_or_the_gripper_whichever_reaches_further():
+    front = {
+        "origin": np.array([0.8, 0.0, 0.3]),
+        "R": np.column_stack([[0, -1.0, 0], [0, 0, -1.0], [1.0, 0, 0]]),
+        "normal": np.array([1.0, 0, 0]),
+        "width": 0.45,
+        "height": 0.83,
+    }
+    can = Item("can_1", "can", 0.9, (0.9, 0, 0.3), (0.066, 0.066, 0.12), 0.1, 0.0, 0.0, -0.06,
+               (0, 0, 1, 1), 0)  # fmt: skip
+    tub = Item("food_1", "food container", 0.9, (0.9, 0, 0.3), (0.16, 0.12, 0.08), 0.1, 0.0, 0.0,
+               -0.04, (0, 0, 1, 1), 0)  # fmt: skip
+    p = np.array([0.85, 0.0, 0.3])  # the tool point 5 cm in
+    assert ap.held_depth(front, p, can) == pytest.approx(0.05 + ap.FINGER_M)
+    assert ap.held_depth(front, p, tub) == pytest.approx(0.05 + 0.08)

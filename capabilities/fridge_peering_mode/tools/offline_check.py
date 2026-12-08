@@ -2059,7 +2059,7 @@ def fake_grab_steps(item, *, front, cfg, arm, ctx, log, world, execute, above, b
     (0.5 s still), the raise (GRAB_RAISE up). The joints on the fake chain (FakeStream's)."""
     W.grabbed = (item, front)
     W.grab_poses = []
-    W.trajs_at_grab = len(arm.trajs)
+    W.trajs_at_grab, W.events_at_grab = len(arm.trajs), len(arm.events)
     arm.chain = (arm.raw_joints(), arm.tool_at().copy())  # the grab's moves decode from here
 
     def go(dx, dz, n):
@@ -2108,7 +2108,9 @@ def c12(how):
     view's exit), or pulled all the way back ("back": choosing again, then Exit)."""
     from fridge_peering_mode import arm_views, shelf_grab
 
-    shelf_grab.grab_selected = fake_grab_steps if how in ("arm", "stop") else fake_grab_selected
+    # the grab with the chair: the tool into the fridge and up (the back-out has to bring it out)
+    steps = how in ("arm", "stop", "grab")
+    shelf_grab.grab_selected = fake_grab_steps if steps else fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
     FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
     arm_only = {"approach_chair": False, "grab_reach_max_m": 0.90} if how in ("arm", "stop") else {}
@@ -2227,7 +2229,9 @@ def c12(how):
             and drift < 0.01,
             f"chair {seen['chair_in'] * 100:.1f} cm, gripper moved {drift * 1000:.1f} mm",
         )
-        last = w.arm.trajs[-1][-1] if w.arm.trajs and w.arm.trajs[-1] else None
+        # the last known end: home's look-at reversed after it is a fake plan (no poses)
+        ends = [tr[-1] for tr in w.arm.trajs if tr and tr[-1] is not None]
+        last = ends[-1] if ends else None
         check(
             f"{L}: the chair home, the planned move reversed to the look-at, then home",
             abs(w.chair.x) < 0.02
