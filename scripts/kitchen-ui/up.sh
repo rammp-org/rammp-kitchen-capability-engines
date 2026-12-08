@@ -11,7 +11,6 @@
 #   KUI_TAG=<git-sha>       the capability images' tag (defaults to this checkout's short SHA; build them first)
 #   ALLOW_EXECUTE=true      false: physical actions are refused; UI_TEST_MODE permits only its no-motion place test
 #   UI_TEST_MODE=true       microwave placement UI route test; requires ALLOW_EXECUTE=false, never moves the arm
-#   MICROWAVE_WORLD_DIR     shared planner/door world path (default: ~/.ros/rammp_box_opening/worlds)
 #   MOCK=false              true: every capability runs its mock (nothing detected or moved)
 #   ROS_WS=~/ros2_ws        rammp-UI-bridge and rammp-orchestrator built natively (and their interfaces)
 #   ORCH_WS=~/orch_hotfix_ws  rammp-orchestrator hotfix/execute-timeout-param (no 120 s limit, action labels),
@@ -27,7 +26,6 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 UI_TEST_MODE=${UI_TEST_MODE:-false}
 ALLOW_EXECUTE=${ALLOW_EXECUTE:-true}
-MICROWAVE_WORLD_DIR=${MICROWAVE_WORLD_DIR:-$HOME/.ros/rammp_box_opening/worlds}
 if [ "$UI_TEST_MODE" = true ] && [ "$ALLOW_EXECUTE" != false ]; then
   echo "kitchenui: UI_TEST_MODE=true requires ALLOW_EXECUTE=false"; exit 2
 fi
@@ -77,7 +75,7 @@ for obj in "${OBJECTS[@]}"; do
   sleep 1
 done
 for c in $CAPS; do
-  win "$c" "KUI_TAG=$KUI_TAG ALLOW_EXECUTE=$ALLOW_EXECUTE UI_TEST_MODE=$UI_TEST_MODE MOCK=$MOCK MICROWAVE_WORLD_DIR=$MICROWAVE_WORLD_DIR $HERE/node.sh $c"
+  win "$c" "KUI_TAG=$KUI_TAG ALLOW_EXECUTE=$ALLOW_EXECUTE UI_TEST_MODE=$UI_TEST_MODE MOCK=$MOCK $HERE/node.sh $c"
 done
 for c in $CAPS; do wait_for "$c" "registered" 120 && echo "kitchenui: $c registered"; done
 echo "kitchenui: up: $CAPS (fridge grasp $GRASP, images $KUI_TAG, allow_execute $ALLOW_EXECUTE, mock $MOCK)."
