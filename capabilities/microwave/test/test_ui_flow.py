@@ -138,7 +138,7 @@ def flow():
 
     scope = load(
         NODE,
-        {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "_PanelCtx"},
+        {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "UI_NOT_HOME", "_PanelCtx"},
         {"_ui_run", "_ui_stopped_note"},
         EngineError=EngineError,
         Cancelled=Cancelled,
@@ -188,6 +188,16 @@ def test_one_press_open_runs_the_open_executing(flow):
     assert moving["message"] == "Open Microwave Door: the arm is moving."
     assert moving["buttons"] == [STOP]
     assert ctx.sent[-1]["message"] == "Microwave door opened."
+    assert ctx.sent[-1]["buttons"] == [DONE]
+
+
+def test_an_open_that_did_not_return_home_is_done_and_says_so(flow):
+    node, ctx, _, _ = flow
+    node.execute.return_value = {"executed": True, "returned_home": False}
+    assert node._ui_run("open_door_ui", ctx)["returned_home"] is False
+    assert ctx.sent[-1]["message"] == (
+        "Microwave door opened. The arm didn't return home: it is holding where it stopped."
+    )
     assert ctx.sent[-1]["buttons"] == [DONE]
 
 
