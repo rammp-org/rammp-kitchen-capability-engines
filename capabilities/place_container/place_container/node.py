@@ -243,6 +243,11 @@ PARAMS = {
     # the spots nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the
     # chair parks where it was when the spot was taken
     "preferred_spot": [0.0, 0.0],
+    # greedy, with no preferred_spot: the free spots whose container edge leaves place_away_gap (m) from what the
+    # segmenter calls this class (its mask's depth points) first, nearest the arm; then the rest, the most room from it
+    # first. So the container doesn't go down against the microwave, where it is hard to grab again. "" = off
+    "place_away_from": "microwave",
+    "place_away_gap": 0.15,
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
@@ -800,7 +805,19 @@ class Capability(CapabilityEngine):
         except RuntimeError as e:
             problem, mask_problem = f"the scene camera isn't ready ({e})", False
         else:
-            view = self._fuse(scenes)
+            away = self.cfg.get("place_away_from") or ""
+            avoid = pctx.camera.object_points(away) if away and not self._preferred_spot() else None
+            if away and not self._preferred_spot():
+                gap_cm = float(self.cfg.get("place_away_gap", 0.15)) * 100
+                self.get_logger().info(
+                    f"place_here: {away}: "
+                    + (
+                        f"{len(avoid)} points, the spots {gap_cm:.0f} cm from it first"
+                        if avoid is not None
+                        else "not seen: the spots nearest the arm first"
+                    )
+                )
+            view = self._fuse(scenes, avoid)
             view.source = source
             return view
         return SimpleNamespace(
@@ -838,7 +855,13 @@ class Capability(CapabilityEngine):
             self.cfg["curobo_check"] = saved
         n_ok = sum(1 for a in out if a and a[0])
         n_done = sum(1 for a in out if a is not None)
-        first = "nearest the preferred spot" if self._preferred_spot() else "nearest the arm"
+        first = (
+            "nearest the preferred spot"
+            if self._preferred_spot()
+            else f"away from the {self.cfg['place_away_from']}, nearest the arm"
+            if self.cfg.get("place_away_from")
+            else "nearest the arm"
+        )
         mode = f" (greedy: {first} first, stop at the first that plans)" if greedy else ""
         self.get_logger().info(
             f"place_here: reach filter{mode}: "
@@ -852,7 +875,7 @@ class Capability(CapabilityEngine):
         p = [float(v) for v in (self.cfg.get("preferred_spot") or [])]
         return (p[0], p[1]) if len(p) == 2 and (p[0], p[1]) != (0.0, 0.0) else None
 
-    def _fuse(self, scenes):
+    def _fuse(self, scenes, avoid=None):
         feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
         greedy = bool(self.cfg.get("reach_filter_greedy"))
         view = table_view.fuse(
@@ -860,6 +883,8 @@ class Capability(CapabilityEngine):
             feasible=feasible,
             feasible_greedy=greedy,
             feasible_prefer=self._preferred_spot(),
+            feasible_avoid=avoid,
+            feasible_avoid_gap=float(self.cfg.get("place_away_gap", 0.15)),
             feasible_radius=0.015 if greedy else 0.08,
             footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
             edge_margin=float(self.cfg["spot_edge_margin"]),

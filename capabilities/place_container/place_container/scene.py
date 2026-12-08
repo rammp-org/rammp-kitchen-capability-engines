@@ -153,6 +153,35 @@ class SceneCamera:
                 if clear_topic:  # odom3d works it out only while this subscription is there
                     node.create_action_subscription(ObjectDetections, clear_topic, self._set("_clear"), qos)
 
+    def object_points(self, perception_class, max_points=2000):
+        """(N, 2) x, y (m, base frame) of the newest segmenter frame's visible `perception_class` masks, on the
+        depth frame they were computed on; None when there is none (not detected, no depth of that stamp, no tf)."""
+        from rclpy.time import Time
+
+        with self._lock:
+            dets, depths, info = self._detections, list(self._depths), self._info
+        if dets is None or info is None:
+            return None
+        ids = [
+            int(o.mask_id)
+            for o in dets.objects
+            if o.perception_class == perception_class and o.mask_id and o.state == o.STATE_VISIBLE
+        ]
+        t = stamp_s(dets.header)
+        depth = next((d for d in reversed(depths) if abs(stamp_s(d.header) - t) <= PAIR_TOL_S), None)
+        if not ids or depth is None:
+            return None
+        frame = depth.header.frame_id.lstrip("/") or info.header.frame_id.lstrip("/")
+        try:
+            T = matrix(self.tf.lookup_transform(self.base_frame, frame, Time()).transform)
+        except Exception:  # tf2's own exceptions
+            return None
+        pts, idx = spots.cloud(depth_metres(depth), np.asarray(info.k).reshape(3, 3), T)
+        pts = pts[np.isin(label_array(dets.label_image).ravel()[idx], ids)]
+        if not len(pts):
+            return None
+        return pts[:: max(1, len(pts) // max_points), :2]
+
     def _add_depth(self, msg):
         with self._lock:
             self._depths.append(msg)

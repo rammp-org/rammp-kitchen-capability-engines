@@ -274,6 +274,20 @@ def test_a_preferred_spot_that_is_not_free_starts_the_search_nearest_it():
     assert np.hypot(x - far[0], y - far[1]) < np.hypot(near_arm[0] - far[0], near_arm[1] - far[1])
 
 
+def test_the_greedy_filter_tries_the_spots_away_from_the_microwave_first():
+    v0 = view()
+    near_arm = view(feasible=_feasible_beyond(0.0, True), feasible_greedy=True, feasible_radius=0.015).ok_spots[0]
+    mw = np.array([[near_arm[0] + dx, near_arm[1] + dy] for dx in (-0.1, 0.0, 0.1) for dy in (-0.1, 0.0, 0.1)])
+    v = view(feasible=_feasible_beyond(0.0, True), feasible_greedy=True, feasible_radius=0.015, feasible_avoid=mw)
+    x, y = v.ok_spots[0]
+    gap = np.hypot(mw[:, 0] - x, mw[:, 1] - y).min() - R
+    assert gap >= 0.15 and v.checked[0][2] is True  # the first one checked leaves the gap, and it planned
+    ii, jj = np.nonzero(v0.free)  # of the free cells that leave the gap, it is about the nearest the arm
+    cx, cy = v0.lo[0] + (ii + 0.5) * v0.cell, v0.lo[1] + (jj + 0.5) * v0.cell
+    ok = np.array([np.hypot(mw[:, 0] - a, mw[:, 1] - b).min() - R >= 0.15 for a, b in zip(cx, cy, strict=True)])
+    assert np.hypot(x, y) <= np.hypot(cx[ok], cy[ok]).min() + 0.1
+
+
 def test_the_spread_reach_filter_keeps_only_the_green_near_checks_that_plan():
     v0 = view()
     v = view(feasible=_feasible_beyond(0.85, False), feasible_radius=0.08)

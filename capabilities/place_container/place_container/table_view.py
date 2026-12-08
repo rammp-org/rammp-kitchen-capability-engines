@@ -104,6 +104,8 @@ def fuse(
     feasible_radius=0.08,
     feasible_greedy=False,
     feasible_prefer=None,
+    feasible_avoid=None,
+    feasible_avoid_gap=0.15,
 ):
     """The picker's view of `scenes` (see the module's docstring). `problem` says why there is nothing to tap."""
     table_pts, frames = [], []
@@ -193,6 +195,15 @@ def fuse(
                 px, py = float(gx[ii[k], jj[k]]), float(gy[ii[k], jj[k]])
             sx, sy = np.r_[px, sx], np.r_[py, sy]
             order = list(np.argsort(np.hypot(sx - px, sy - py), kind="stable"))
+        elif feasible_greedy and feasible_avoid is not None and len(feasible_avoid):
+            # the spots that leave the container's edge feasible_avoid_gap from those points first, nearest the arm's
+            # base; then the rest, the most room from them first
+            av = np.asarray(feasible_avoid, float)[:, :2]
+            gap = np.array([np.hypot(av[:, 0] - x, av[:, 1] - y).min() for x, y in zip(sx, sy, strict=True)])
+            gap -= footprint_r
+            far = gap >= feasible_avoid_gap
+            order = list(np.flatnonzero(far)[np.argsort(np.hypot(sx[far], sy[far]))])
+            order += list(np.flatnonzero(~far)[np.argsort(-gap[~far])])
         elif feasible_greedy:  # nearest the arm's base first: the filter stops at the first spot that plans
             order = list(np.argsort(np.hypot(sx, sy)))
         else:  # spread out: the roomiest first, then each next one the farthest from those already in the order
