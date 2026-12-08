@@ -1346,7 +1346,7 @@ class Runner:
             else:
                 plan = self.client.plan_to_joints(rest[0], live)
             plan_s = time.monotonic() - t_plan
-            # a way HOME is re-planned with the run's table in the planner's world (worlds.py): its own back
+            # a way HOME is re-planned with the run's table box in the planner's world (worlds.py): cleared
             back = getattr(self.client, "planner_own_world", None)
             if back is not None:
                 back()

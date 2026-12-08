@@ -9,6 +9,7 @@ off Cyclone DDS, the middleware sheppy's driver and planner containers speak.
 """
 
 import argparse
+import atexit
 import os
 import sys
 import time
@@ -135,7 +136,11 @@ def init_runtime(execute):
     install_sigint(abort)
     # not "box_opening": that is the engine node, which runs this command line as its child
     node = rclpy.create_node("box_opening_run")
-    return node, PlannerClient(node, abort=abort, motion_enabled=bool(execute))
+    client = PlannerClient(node, abort=abort, motion_enabled=bool(execute))
+    # however the run ends (done, refused, failed, a Ctrl+C): a table box it may have left in the planner is
+    # cleared, a service call of at most 12 s that sends the arm nothing (PlannerClient.planner_own_world)
+    atexit.register(client.planner_own_world)
+    return node, client
 
 
 def arm_urdf_file():

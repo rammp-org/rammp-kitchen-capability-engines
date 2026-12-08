@@ -602,15 +602,11 @@ def test_the_ways_up_stop_being_tried_once_they_have_taken_too_long_to_plan(monk
 START_IN_WORLD = "MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start state collides with the world"
 
 
-def _shared_folder(monkeypatch, tmp_path):
-    """_body_ctx's planner config given a world of its own, and a folder shared with the planner."""
+def _table_box_on(monkeypatch):
+    """The table box switched on (the node's planner_table_box); the planner's padding is _body_ctx's config's."""
     from box_opening import worlds
 
-    (tmp_path / "planner.yaml").write_text("robot: robot.yaml\nworld: world.yaml\nlayers: [layer_test.yaml]\n")
-    (tmp_path / "world.yaml").write_text("base_frame: arm_mount\nobstacles: []\n")
-    table = worlds.PlannerTable(tmp_path / "out", "/box_opening", tmp_path / "planner.yaml")
-    monkeypatch.setattr(worlds, "_PLANNER_TABLE", [table])
-    return table
+    monkeypatch.setenv(worlds.PLANNER_TABLE_BOX_ENV, "1")
 
 
 class Sees(Planner):
@@ -626,24 +622,47 @@ class Sees(Planner):
 
 
 def test_the_planner_holds_the_measured_table_while_home_is_planned_and_its_own_world_after(monkeypatch, tmp_path):
-    from box_opening.worlds import PLANNER_WORLD
+    from box_opening.worlds import PLANNER_WORLD, table_box
 
     ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
-    table = _shared_folder(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
     back = []
     ctx.client.planner_own_world = lambda: back.append(ctx.worlds.home_table_held)
     plan, said = Sees(ctx), []
     legs = core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, plan, say=said.append)
     assert [leg.name for leg in legs] == ["home"]
-    assert plan.worlds and all(table.ours(w) for w in plan.worlds)  # every leg planned inside names the table world
+    assert plan.worlds and all(table_box(w) for w in plan.worlds)  # every leg planned inside names the table world
     assert back == [False]  # the planner's own asked back once the plans are made, the table no longer named
     assert ctx.worlds.push_name("bench", tag="bare")[1] == PLANNER_WORLD
     assert any("the planner holds the measured table" in s for s in said)
 
 
-def test_the_planners_own_world_is_put_back_where_no_home_plans(monkeypatch, tmp_path):
+def test_the_planner_is_sent_the_table_box_before_the_plans_and_an_empty_scene_after(monkeypatch, tmp_path):
+    """The client's own set_world and planner_own_world under home_any (the planner's update_scene a stand-in):
+    the box is in the planner's world before the first plan is asked for, and cleared once the plans are made."""
+    from box_opening.runtime.client import PlannerClient
+
     ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
-    _shared_folder(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
+    client, sent = ctx.client, []
+    client.world_held = None
+    client._send_boxes = lambda boxes, timeout_s=10.0: (sent.append([b["name"] for b in boxes]), (True, "ok"))[1]
+    client.set_world = lambda world: PlannerClient.set_world(client, world)
+    client.planner_own_world = lambda: PlannerClient.planner_own_world(client)
+
+    class AsPlanLeg(Planner):
+        def __call__(self, at, name, q_goal):
+            client.set_world(ctx.worlds.push_name("bench", tag="bare")[1])  # as core.plan_leg, before its plan
+            assert sent[-1] == ["box_opening_table"]
+            return super().__call__(at, name, q_goal)
+
+    core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, AsPlanLeg(), say=lambda s: None)
+    assert sent == [["box_opening_table"], []]
+
+
+def test_the_table_box_is_cleared_where_no_home_plans(monkeypatch, tmp_path):
+    ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
     back = []
     ctx.client.planner_own_world = lambda: back.append(1)
     plan = Planner(home_fails=99, from_start_only=False, waypoints_fail=True)
@@ -653,7 +672,21 @@ def test_the_planners_own_world_is_put_back_where_no_home_plans(monkeypatch, tmp
     assert back == [1] and not ctx.worlds.home_table_held
 
 
-def test_with_no_folder_shared_home_is_planned_in_the_planners_own_world(monkeypatch, tmp_path):
+def test_the_table_box_is_cleared_where_a_cancel_ends_the_planning(monkeypatch, tmp_path):
+    ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
+    back = []
+    ctx.client.planner_own_world = lambda: back.append(1)
+
+    def cancelled(at, name, q_goal):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, cancelled, say=lambda s: None)
+    assert back == [1] and not ctx.worlds.home_table_held
+
+
+def test_with_the_table_box_off_home_is_planned_in_the_planners_own_world(monkeypatch, tmp_path):
     from box_opening.worlds import PLANNER_WORLD
 
     ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
@@ -675,7 +708,7 @@ def test_a_start_the_planner_refuses_for_its_table_is_lifted_clear_first(monkeyp
     # with no table in the planner's world that refusal is the planner's own word, and nothing is lifted
     with pytest.raises(RuntimeError, match="INVALID_START_STATE"):
         core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, InTable(), say=lambda s: None)
-    _shared_folder(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
     said = []
     legs = core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, InTable(), say=said.append)
     assert [leg.name for leg in legs] == ["home-lift", "home"]
@@ -686,7 +719,7 @@ def test_a_goal_that_would_itself_stand_in_the_planners_table_keeps_the_planner_
     from box_opening.worlds import PLANNER_WORLD
 
     ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
-    _shared_folder(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
     assert core._rests_in(HOME, ctx.worlds.home_table_block()) is None  # HOME rests clear of the table seen
     everywhere = (-2.0, 2.0, -2.0, 2.0, 5.0)  # a block that takes in the whole arm
     assert "under its top" in core._rests_in(HOME, everywhere)
