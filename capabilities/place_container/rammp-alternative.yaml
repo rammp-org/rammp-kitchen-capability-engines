@@ -90,10 +90,12 @@ params:
   # go_to_joint_config to our checked joints first (if cuRobo swings the hand for the pose), then
   # lift -> transit.
   adjust_mode: pose
-  # With blend: joints = the carrying motion through our planned joints (go_to_joint_configs), so the
-  # arm keeps the start's posture; pose = hand poses, cuRobo picks the joints (it chose another posture
-  # at the spot on 2026-11-10, and reset could not undo it).
-  carry_targets: joints
+  # level (the engine's default) = the carry starts from however the start holds the container: straight to
+  # above the spot at the lowest height that plans, the hand only turning about vertical, the elbow kept clear of
+  # the chair and its user, then straight down; every sample is checked before anything moves. joints = through
+  # our planned joints (go_to_joint_configs); after a grab (arm at home) it couldn't lower the container to most
+  # of the table on 2026-12-08. pose = hand poses, cuRobo picks the joints (another posture on 2026-11-10).
+  carry_targets: level
   # After the gripper opens, the hand goes this far (m) straight down before the retreat, which then
   # doesn't lift; 0.0 = off (the retreat lifts by hold_press).
   release_drop: 0.01
