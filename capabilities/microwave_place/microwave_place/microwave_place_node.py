@@ -104,6 +104,8 @@ FRIDGE_DOOR_GAP = (
 )
 
 # ROS parameter -> default.
+HOLDING_MIN = 0.05  # gripper position (0 = open) under which it holds nothing (place_container's rule)
+
 PARAMS = {
     "allow_execute": False,
     # Routes the touchscreen's place action to a test-only result without planning or commanding hardware.
@@ -188,6 +190,11 @@ PARAMS = {
     "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
     "closer": 0.02,
+    # after the gripper opens on the glass, the hand pitched this far nose-down (deg, about the tool frame) before
+    # the level back-out, so the container slides off the fingers. 0: straight back out. With grab_container's brim
+    # pinch (a finger above the brim, one below) the 10 deg pitch pressed the upper finger onto the brim and the
+    # back-out dragged the container toward the opening (gen_1_5, 2026-12-08 17:23 UTC)
+    "release_tilt_deg": 0.0,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
     # (0 and to the right: a hand-guided place on gen_1_5, 2026-12-08, came in from the right at -35 to -12 deg)
     "heading_offsets_deg": [0.0, -15.0, -30.0],
@@ -197,6 +204,15 @@ PARAMS = {
     # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already in
     # the mouth), tried in this order, each with every side shift and heading; the first that passes wins
     "insert_out_m": [0.03, -0.03],
+    # the search gives up (refused, nothing moved) once it has spent this long (s) without a candidate that passes;
+    # 0 = no limit. 36 candidates at 5-20 s each on the Orin could take 10 min
+    "search_budget_s": 120.0,
+    # before moving, locate the opening again and refuse (nothing moved) if it is more than recheck_m / recheck_deg
+    # from the fit the plan was made on: the chair rolled, or the fit was off, while it planned (a twin sweep on
+    # 2026-12-08: plans made from a fit 2-3 cm off still cleared or were refused, but with less margin to the person)
+    "recheck_before_move": True,
+    "recheck_m": 0.01,
+    "recheck_deg": 2.0,
     # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
     "clear_min": 0.01,
     # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
@@ -207,6 +223,10 @@ PARAMS = {
     "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_pullback_m": 0.05,
+    # take_out: added to the container point the wrist camera finds (m, arm_mount x, y, z) before the grasp is
+    # planned: the wrist camera's hand-eye calibration error. gen_1_5 (2026-12-08): the wrist camera reads 2.1 cm to
+    # the left, so [0.0, -0.021, 0.0] there; [0, 0, 0] = none
+    "wrist_offset_m": [0.0, 0.0, 0.0],
     # Saved viewing configuration: arm_joint_1..7 in radians, captured 2026-11-11.
     "take_home_joints": [
         -2.9723690063395423,
@@ -700,6 +720,13 @@ class Capability(CapabilityEngine):
     def _place(self, model, execute, ctx, log):
         c = self.cfg
         q0 = np.asarray(self.arm.raw_joints(), dtype=float)
+        if execute:  # a dry run may be tried with an empty hand
+            grip = float(self.arm.gripper_state().position)
+            if grip < HOLDING_MIN:
+                raise place_motion.Refused(
+                    f"the gripper is at {grip:.2f} (0 = open; under {HOLDING_MIN} holds nothing): it isn't holding the "
+                    "container. Next: grab the container first (grab_container); nothing was moved"
+                )
         oven, loc, boxes, curobo_boxes, world_info, stamp = self._oven_obstacles(ctx, log)
         outgoing = [{**box, "name": f"microwave_place_{box['name']}"} for box in curobo_boxes]
         with _place_obstacles(door_common.planner_obstacles(self.arm, outgoing, "microwave place")) as (ok, message):
@@ -751,6 +778,8 @@ class Capability(CapabilityEngine):
                 if not execute:
                     log("DRY RUN -- all checks passed, nothing commanded")
                     return {"executed": False, "plan": summary}
+                if c.get("recheck_before_move", True):
+                    self._recheck_fit(loc["fit"], ctx, log)
                 # 6. execute
                 with _started("place"):
                     result = place_motion.run_place(
@@ -800,7 +829,14 @@ class Capability(CapabilityEngine):
             log,
             ctx.checkpoint,
         )
-        cand = take_out.grasp_pose(model, q0, rim["point"], c["reach_in"], c["grasp_depth"], c["grasp_up"])
+        offset = np.asarray(c.get("wrist_offset_m", [0.0, 0.0, 0.0]), dtype=float)
+        point = np.asarray(rim["point"], dtype=float) + offset
+        if np.any(offset):
+            log(
+                f"take_out: the wrist camera's container point moved by {np.round(offset * 100, 1).tolist()} cm "
+                "(wrist_offset_m, its hand-eye calibration)"
+            )
+        cand = take_out.grasp_pose(model, q0, point, c["reach_in"], c["grasp_depth"], c["grasp_up"])
         ctx.progress("plan", 0.0)
         ctx.checkpoint()
         legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
@@ -907,6 +943,38 @@ class Capability(CapabilityEngine):
             f"along {world_info['along_cm']}, across {world_info['across_cm']}, up {world_info['up_cm']}"
         )
         return oven, loc, boxes, curobo_boxes, world_info, stamp
+
+    def _recheck_fit(self, fit, ctx, log):
+        """Locate the opening once more just before moving; Refused (nothing moved) if it is more than recheck_m or
+        recheck_deg from `fit`, the one the plan was made on."""
+        c = self.cfg
+        ctx.progress("recheck", 0.0)
+        topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
+        try:
+            loc = microwave_detection.locate(
+                self,
+                rammp_arm.FRAME,
+                topics,
+                int(c["frames"]),
+                c["timeout_s"],
+                c["agree_m"],
+                c["agree_deg"],
+                lambda text: None,
+                camera=microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics),
+                checkpoint=ctx.checkpoint,
+            )
+        except microwave_detection.NotLocated as e:
+            raise place_motion.Refused(
+                f"the check before moving couldn't locate the microwave again ({e}); nothing was moved"
+            ) from e
+        d, turn = place_motion.fit_moved(fit, loc["fit"])
+        log(f"recheck before moving: the opening is {d * 100:.1f} cm and {turn:.1f} deg from the fit the plan used")
+        if d > float(c["recheck_m"]) or turn > float(c["recheck_deg"]):
+            raise place_motion.Refused(
+                f"the microwave moved {d * 100:.1f} cm and {turn:.1f} deg (max {float(c['recheck_m']) * 100:.0f} cm, "
+                f"{float(c['recheck_deg']):g} deg) between locating it and moving: the chair rolled or the fit was "
+                "off. Nothing was moved; hold the chair still and try again"
+            )
 
     def _live_dock(self):
         return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0

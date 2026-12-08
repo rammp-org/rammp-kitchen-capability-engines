@@ -89,6 +89,10 @@ params:
   pitch_up_deg: 0.0
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
   closer: 0.02
+  # after the gripper opens on the glass, the hand pitched this far nose-down (deg) before the level back-out; 0 =
+  # straight back out (with grab_container's brim pinch the pitch pressed the upper finger on the brim and the
+  # back-out dragged the container, gen_1_5 2026-12-08)
+  release_tilt_deg: 0.0
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins (0 and
   # to the right: a hand-guided place on gen_1_5, 2026-12-08, came in from the right at -35 to -12 deg)
   heading_offsets_deg: [0.0, -15.0, -30.0]
@@ -98,6 +102,13 @@ params:
   # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
   # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
   insert_out_m: [0.03, -0.03]
+  # the search gives up (refused, nothing moved) after this long (s) without a candidate that passes; 0 = no limit
+  search_budget_s: 120.0
+  # before moving, locate the opening again; refuse (nothing moved) if it is more than recheck_m / recheck_deg from
+  # the fit the plan was made on (the chair rolled, or the fit was off)
+  recheck_before_move: true
+  recheck_m: 0.01
+  recheck_deg: 2.0
   # the whole oven from the cavity fit (collision_world): the hollow cavity and the open door at true size on the
   # arm model, every leg from the side shift to the back-out checked against them with the container in the hand;
   # cuRobo gets the oven's body and the door. false: the scene's microwave box and door.json's door, first motion only
@@ -136,6 +147,9 @@ params:
   take_approach_speed_scale: 0.3
   take_exit_speed_scale: 0.3
   take_pullback_m: 0.05
+  # take_out: added to the wrist camera's container point (m, arm_mount): its hand-eye calibration error
+  # (gen_1_5 2026-12-08: it reads 2.1 cm to the left, so [0.0, -0.021, 0.0] there)
+  wrist_offset_m: [0.0, 0.0, 0.0]
   take_home_joints: [-2.9723690063395423, 0.4406113803695808, -0.4320526131268245, -2.4519407240189826, 2.8028915598374065, -0.9451441529603253, -1.413206432450548]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is

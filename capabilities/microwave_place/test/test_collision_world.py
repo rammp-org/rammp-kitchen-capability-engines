@@ -436,3 +436,45 @@ def test_lowering_held_up_above_its_line_does_not_let_go():
     scope, lower, _ = lowering(0.01, stops_at=0.32)
     with pytest.raises(scope["Refused"], match="NOT letting go"):
         lower()
+
+
+def test_fit_moved_says_how_far_the_opening_moved_and_turned():
+    fit_moved = production(["fit_moved"], {"np": np})["fit_moved"]
+    a = dict(point=[1.0, 0.0, 0.25], insertion_axis=[1.0, 0.0, 0.0])
+    yaw = np.radians(3.0)
+    b = dict(point=[1.0, 0.012, 0.25], insertion_axis=[np.cos(yaw), np.sin(yaw), 0.0])
+    d, turn = fit_moved(a, b)
+    assert d == pytest.approx(0.012) and turn == pytest.approx(3.0)
+    assert fit_moved(a, a) == pytest.approx((0.0, 0.0))
+
+
+def test_the_search_gives_up_after_its_budget_without_planning_more():
+    class Refused(Exception):
+        pass
+
+    class StageFailed(Exception):
+        def __init__(self, stage, reason):
+            super().__init__(reason)
+            self.stage, self.reason = stage, reason
+
+    clock = iter([0.0, 0.0, 5.0, 200.0, 400.0])
+    calls = []
+
+    def plan_side_shift(*args):
+        calls.append(args)
+        raise StageFailed("side shift", "too close")
+
+    scope = dict(
+        np=np,
+        Refused=Refused,
+        StageFailed=StageFailed,
+        INSERT_OUT=0.03,
+        cm=lambda d: round(d * 100, 1),
+        plan_side_shift=plan_side_shift,
+        time=SimpleNamespace(monotonic=lambda: next(clock)),
+    )
+    search = production(["search_place"], scope)["search_place"]
+    cfg = dict(insert_out_m=[0.03], side_shifts_cm=[3.0, -3.0, 6.0], heading_offsets_deg=[0.0], search_budget_s=120.0)
+    with pytest.raises(Refused, match="120 s search budget"):
+        search(None, None, None, None, None, cfg, lambda text: None)
+    assert len(calls) == 2  # tried at 0 and 5 s; the third at 200 s is past the budget, so never planned
