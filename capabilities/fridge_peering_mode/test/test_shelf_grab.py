@@ -206,6 +206,7 @@ def fake_libs(arm, fail=None):
     grasp = types.ModuleType("grasp")
     grasp.Abort = type("Abort", (Exception,), {})
     grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M = 0.061, -0.021, 0.15
+    grasp.PRE_J2_MAX_DEG = -40.0
     pm = types.ModuleType("place_motion")
     pm.Refused = type("Refused", (Exception,), {})
     pm.CHECK_WITHIN, pm.LINE_STEP_DEG = 0.05, 1.0
@@ -235,7 +236,17 @@ def fake_libs(arm, fail=None):
 
     def grab(arm_, camera, model, execute, log, progress, view, **kw):
         arm.events.append(
-            ("grab", execute, kw, (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M))
+            (
+                "grab",
+                execute,
+                kw,
+                (
+                    grasp.CAN_DEPTH_M,
+                    grasp.CAN_LATERAL_M,
+                    grasp.HYBRID_RAISE_M,
+                    grasp.PRE_J2_MAX_DEG,
+                ),
+            )
         )
         step("approach", grasp.Abort)
         if execute:
@@ -309,8 +320,9 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
     assert np.allclose(kw["container"], item(cls).center)
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
-    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03)))
+    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
+    assert grasp.PRE_J2_MAX_DEG == -40.0
     ((label, names),) = world.pushed
     assert label == "grab" and names[-2:] == [
         "fridge_peering_shelf_under",
@@ -426,7 +438,145 @@ def test_shelf_view_grab_button_runs_the_grab_and_a_refusal_lets_the_user_choose
     out = sv.ShelfView(v, io, sv.Settings(redetect=False)).run()
     assert len(calls) == 2 and out["ended"] == "grab" and out["grab"]["executed"] is False
     assert any("refused, nothing moved" in m for m in v._log.lines)
+    # the shelf view says why, not "no plan to the grab view"
+    assert any("not grabbed, nothing moved: the can is 1.20 m" in str(m) for m in io.logs)
+    assert not any("no plan to the grab view" in str(m) for m in io.logs)
     assert libs  # the real modules are never imported here
+
+
+# ------------------------------------------------------------------ the pre-grasp IK presolved
+
+
+def test_the_cans_pre_grasp_is_presolved_with_our_j2_cap_and_answered_from_it():
+    arm = Arm()
+    grasp, to, pm, cw = fake_libs(arm)
+    grasp.HYBRID_STANDOFFS_M = (0.08, 0.06, 0.04)
+    grasp.PRE_SEEDS, grasp.PRE_MAX_CHANGE_DEG = 24, 100.0
+    grasp.PRE_LIMIT_DEG = np.array([np.inf, 122.4, np.inf, 141.4, np.inf, 113.8, np.inf])
+    R = np.eye(3)
+    grasp.can_targets = lambda c, yaw: (None, np.asarray(c) + [0.04, 0, 0], None, R)
+    real = []
+    grasp.nearest_pre = lambda *a, **k: real.append(a) or ([9.0] * 7, 0.0)
+    asked, answered = [], []
+
+    def presolve(urdf, targets, q_now, consts, checkpoint, timeout_s):
+        asked.append((urdf, targets, q_now, consts, timeout_s))
+        return [("no pre-grasp within 100 deg"), ([0.1] * 7, 0.5), ([0.2] * 7, 0.4)], 0.7
+
+    arm.robot_description = lambda: "<robot/>"
+    inner = grasp.grab
+
+    def grab_(*a, **kw):  # as _grab_hybrid: the longest stand-off that answers
+        for (p, quat), s_ in zip(asked[0][1], grasp.HYBRID_STANDOFFS_M, strict=True):
+            try:
+                answered.append((s_, grasp.nearest_pre("model", p, quat, arm.raw_joints())))
+                break
+            except grasp.Abort as e:
+                answered.append((s_, str(e)))
+        return inner(*a, **kw)
+
+    grasp.grab = grab_
+    sg.grab_selected(
+        CAN,
+        front=near(0.1),
+        cfg=CFG,
+        arm=arm,
+        ctx=Ctx(),
+        log=lambda s: None,
+        execute=True,
+        libs=(grasp, to, pm, cw),
+        presolve=presolve,
+    )
+    ((urdf, targets, q_now, consts, timeout_s),) = asked
+    p_grasp = np.asarray(CAN.center) + [0.04, 0, 0]
+    for (p, _), s_ in zip(targets, (0.08, 0.06, 0.04), strict=True):  # back along R's z
+        assert p == pytest.approx(p_grasp - [0, 0, s_])
+    assert consts["PRE_J2_MAX_DEG"] == 20.0 and consts["PRE_MAX_CHANGE_DEG"] == 100.0
+    assert timeout_s == 10.0 and urdf == "<robot/>" and np.allclose(q_now, 0)
+    assert answered == [(0.08, "no pre-grasp within 100 deg"), (0.06, ([0.1] * 7, 0.5))]
+    assert not real  # nothing solved again in the node's process
+    assert grasp.nearest_pre.__name__ == "<lambda>"  # put back
+
+
+def test_a_presolved_answer_is_used_only_for_its_target_from_the_same_joints():
+    grasp = types.SimpleNamespace(Abort=type("Abort", (Exception,), {}))
+    grasp.nearest_pre = lambda *a, **k: "real"
+    targets = [(np.array([1.0, 0, 0]), [0, 0, 0, 1])]
+    pre = sg.solved_pre(grasp, targets, np.zeros(7), [([0.3] * 7, 0.2)])
+    assert pre("m", np.array([1.0, 0, 0]), None, np.zeros(7) + 0.001) == ([0.3] * 7, 0.2)
+    assert pre("m", np.array([1.1, 0, 0]), None, np.zeros(7)) == "real"
+    assert pre("m", np.array([1.0, 0, 0]), None, np.zeros(7) + 0.1) == "real"
+    refused = sg.solved_pre(grasp, targets, np.zeros(7), ["too far"])
+    with pytest.raises(grasp.Abort, match="too far"):
+        refused("m", np.array([1.0, 0, 0]), None, np.zeros(7))
+
+
+def test_presolve_refuses_after_its_timeout_and_stops_on_a_cancel(monkeypatch):
+    monkeypatch.setattr(sg, "_CHILD", "import time; time.sleep(30)")
+    with pytest.raises(sg.GrabRefused, match="took over 0.3 s"):
+        sg.presolve_pres("", [], np.zeros(7), {}, lambda: None, 0.3)
+
+    class Cancelled(Exception):
+        pass
+
+    def cancel():
+        raise Cancelled
+
+    with pytest.raises(Cancelled):
+        sg.presolve_pres("", [], np.zeros(7), {}, cancel, 5.0)
+    monkeypatch.setattr(sg, "_CHILD", "import sys; sys.exit('no grab_container')")
+    with pytest.raises(sg.GrabRefused, match="IK failed: no grab_container"):
+        sg.presolve_pres("", [], np.zeros(7), {}, lambda: None, 5.0)
+
+
+# ------------------------------------------------------------------ the last look (refine_item)
+
+
+def test_match_refined_takes_the_nearest_of_its_class_within_the_tolerance():
+    can = CAN
+    moved = item("can", lateral=0.02, iid="can_9")
+    far = item("can", lateral=0.12, iid="can_8")
+    cup = item("cup", lateral=0.0, iid="cup_3")
+    got, why = sg.match_refined(can, [cup, far, moved], 0.05)
+    assert why == "" and got.item_id == can.item_id and got.center == moved.center
+    got, why = sg.match_refined(can, [cup, far], 0.05)
+    assert got is None and "12.0 cm from where it was expected" in why
+    got, why = sg.match_refined(can, [cup], 0.05)
+    assert got is None and why == "no can seen (saw cup)"
+    assert sg.match_refined(can, [], 0.05)[1] == "no can seen (saw nothing)"
+
+
+class LastLook:
+    def __init__(self, found, front):
+        self._front, self.found, self.fronts = front, found, []
+
+    def detect(self):
+        self.fronts.append(self._front)
+        return (self.found, "") if self.found is not None else (None, "SAM 3 did not answer")
+
+
+def test_refine_item_detects_in_the_moved_front_and_keeps_the_item_id():
+    v = tl.views(tl.FakeArm(), grab_mode="grasp", grab_refine_tol_m=0.05)
+    moved_front = near(0.1)
+    v._front = moved_front  # the approach's chair move
+    held = {"origin": np.zeros(3)}
+    seen = item("can", lateral=0.02, iid="can_7", front=moved_front)
+    v._scanner = LastLook([item("cup", iid="cup_1", front=moved_front), seen], held)
+    expected = item("can", front=moved_front)
+    got = v.refine_item(expected)
+    assert got.item_id == expected.item_id and got.center == seen.center
+    assert v._scanner.fronts == [moved_front] and v._scanner._front is held  # put back
+    assert any("re-measured" in m for m in v._log.lines)
+
+
+def test_refine_item_refuses_with_its_reason():
+    v = tl.views(tl.FakeArm(), grab_mode="grasp", grab_refine_tol_m=0.05)
+    v._scanner = LastLook([item("can", lateral=0.2, front=v._front)], v._front)
+    assert v.refine_item(item("can", front=v._front)) is None
+    assert "the last look: the nearest can is 20.0 cm" in v.grab_why
+    v._scanner = LastLook(None, v._front)
+    assert v.refine_item(item("can", front=v._front)) is None
+    assert v.grab_why == "the last look: SAM 3 did not answer"
 
 
 def test_node_params_repeat_shelf_grabs():
