@@ -1,6 +1,7 @@
 """Approach and retreat (docs/shelf_view.md, "Approach and retreat"): the joystick moves the gripper
 along one straight line to the selected item and back, and the chair follows when the arm runs out
-of reach. Pure (numpy and scipy only): the loop that streams it is base_follow.py.
+of reach. Pure (numpy and scipy only): base_follow.py runs it (the line as the joints corridor()
+checked, the drive-in by ChairDrive).
 
 The line. Fixed in the room (odom) once the arm is at its start and still. It runs along the
 CHAIR'S forward axis (level), through the item's grasp point, so the chair driving straight moves

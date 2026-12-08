@@ -19,7 +19,9 @@ pad measured on 12-01, so padded it is the true pad, [[-0.512, -0.060, 0.313], [
                                    every waypoint's least distance from any arm link (the gripper
                                    open, its widest) to any box: (ok, min_dist, link, box)
     check_path(joint_path, sim)    the approach's and the grab's rule for every move (move_guard):
-                                   the whole path, densified to DENSE_STEP_RAD, at least
+                                   the whole path, its free-spinning joints stepping the short
+                                   way from point to point as the driver turns them (unwrap),
+                                   densified to DENSE_STEP_RAD, at least
                                    SEAT_CLEAR_M from the padded seat and PERSON_CLEAR_M from the
                                    person's boxes as the layer writes them (unpadded), and
                                    forearm_need from the user's forearm on the armrest
@@ -54,6 +56,11 @@ SEAT_CLEAR_M = 0.01
 FOREARM_CLEAR_M = 0.10
 FOREARM_SLACK_M = 0.005
 DENSE_STEP_RAD = math.radians(2.0)  # a path checked at least this finely (the largest joint step)
+# J1/J3/J5/J7 spin freely, and the driver takes every commanded step on them the short way round
+# (capability_engine.sim's note: 09-29 hardware test); a step this near half a turn has no clear
+# direction, so a path with one is refused (= sim.MAX_CONTINUOUS_DELTA_DEG)
+CONTINUOUS = (0, 2, 4, 6)
+MAX_CONTINUOUS_STEP_RAD = math.radians(170.0)
 
 
 class Box(NamedTuple):
@@ -209,9 +216,31 @@ def forearm_need(d_start: float, d_end: float, clear_m: float = FOREARM_CLEAR_M)
     return clear_m if near >= clear_m else max(0.0, near - FOREARM_SLACK_M)
 
 
-def densify(joint_path, max_step_rad: float = DENSE_STEP_RAD) -> np.ndarray:
-    """The path with waypoints added so no joint moves more than max_step_rad between two."""
+def unwrap(joint_path) -> np.ndarray:
+    """The path with each continuous joint stepping the short way from the point before, as the
+    driver runs it (twin 12-08, c904d3b: a line predicted J3 ending at +3.0149 for -3.2683, and the
+    check interpolated +330 deg through the person, 14 cm into its boxes)."""
+    q = np.atleast_2d(np.asarray(joint_path, dtype=float)).copy()
+    c = list(CONTINUOUS)
+    d = np.diff(q[:, c], axis=0)
+    d = (d + math.pi) % (2 * math.pi) - math.pi
+    q[1:, c] = q[0, c] + np.cumsum(d, axis=0)
+    return q
+
+
+def largest_continuous_step(joint_path) -> float:
+    """The largest short-way step (rad) of a continuous joint between two points of the path."""
     q = np.atleast_2d(np.asarray(joint_path, dtype=float))
+    if len(q) < 2:
+        return 0.0
+    d = np.diff(q[:, list(CONTINUOUS)], axis=0)
+    return float(np.max(np.abs((d + math.pi) % (2 * math.pi) - math.pi)))
+
+
+def densify(joint_path, max_step_rad: float = DENSE_STEP_RAD) -> np.ndarray:
+    """The path (unwrapped: unwrap) with waypoints added so no joint moves more than max_step_rad
+    between two."""
+    q = unwrap(joint_path)
     out = [q[0]]
     for a, b in zip(q[:-1], q[1:], strict=True):
         n = max(1, int(math.ceil(float(np.max(np.abs(b - a))) / max_step_rad)))
@@ -247,6 +276,7 @@ def check_path(
     forearm_need). `boxes`: (seat, person) to use instead of the package's layers. Raises when the
     layers can't be read (no boxes is never no check)."""
     seat, person = seat_and_person() if boxes is None else boxes
+    jump = largest_continuous_step(joint_path)
     q = densify(joint_path)
     _, d_p, l_p, b_p = clear_of_body(q, sim, person_m, person)
     _, d_s, l_s, b_s = clear_of_body(q, sim, seat_m, seat)
@@ -258,6 +288,11 @@ def check_path(
         d1 = clear_of_body(q[-1:], sim, forearm_m, forearm)[1]
         need_f = forearm_need(d0, d1, forearm_m)
     why = []
+    if jump > MAX_CONTINUOUS_STEP_RAD:
+        why.append(
+            f"a free-spinning joint steps {math.degrees(jump):.0f} deg between two points (which "
+            f"way the driver turns it is not clear)"
+        )
     if d_f < need_f:
         why.append(
             f"{at_f.split(' vs ')[0]} {d_f * 100:.1f} cm from the user's forearm (needs "

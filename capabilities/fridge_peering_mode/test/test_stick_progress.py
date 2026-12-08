@@ -2,13 +2,13 @@
 the table with the can), and the orchestrator cancels a run silent for 120 s. Each loop is run on
 a virtual clock with the stick held for HELD_S, and must send progress at least every MAX_GAP_S
 (PROGRESS_S 5 s, throttled per tick, so 10 s is a fail with margin): the approach's drive-in and
-its exit countdown (base_follow.drive_in, and follow's), the retreat's wheels-back and carry, and
-shelf view's choosing loop with its exit countdown and the let-go wait."""
+its exit countdown (base_follow.drive_in, and _run_in's while the arm moves), the retreat's
+wheels-back and carry, and shelf view's choosing loop with its exit countdown and the let-go
+wait."""
 
 import math
 import threading
 import types
-from contextlib import contextmanager
 from dataclasses import replace
 
 import numpy as np
@@ -87,10 +87,6 @@ class FakeArm:
             linear=(0.0, 0.0, 0.0),
         )
 
-    @contextmanager
-    def stream(self, controller, timeout_s=0.2):
-        yield types.SimpleNamespace(send=lambda twist: None)
-
 
 class FakeFollower:
     """The chair phase as the stick holds it: never ready, never out, the chair 5 cm in."""
@@ -117,12 +113,26 @@ def session(monkeypatch, io):
         arm.tick()
 
     monkeypatch.setattr(bf, "time", types.SimpleNamespace(monotonic=io.now, sleep=sleep))
+
+    def execute(path, label, speed_scale=1.0, monitor=None):
+        """The driver: the path's time on the virtual clock, its monitor polled every 10 ms; a
+        true one stops the arm there (no failure)."""
+        t0 = io.t
+        while io.t - t0 < float(path.t[-1]):
+            if monitor is not None and monitor():
+                v.stopped_after = io.t - t0
+                return None
+            sleep(0.01)
+        return None
+
     v = types.SimpleNamespace(
         _ctx=types.SimpleNamespace(checkpoint=io.checkpoint),
         _arm=arm,
         _world=None,
         home_preset="home",
         _cfg={},
+        _execute=execute,
+        stopped_after=None,
     )
     a = object.__new__(bf.ApproachViews)
     a._v, a._io, a._own_cfg, a._base = v, io, {"centred_max": 0.05}, FakeBase(io)
@@ -162,19 +172,35 @@ def test_approach_drive_in_with_the_stick_held(monkeypatch, b_stop):
     assert all(p == ap.APPROACHING for _, p in io.progresses)
 
 
-def test_approach_follow_with_the_stick_held(monkeypatch):
-    io = FakeIo(stick=held(HELD_S, (0.0, 1.0)), buttons=[(HELD_S, bf.EXIT)], limit=HELD_S + 10.0)
+def long_move(seconds):
+    t = np.linspace(0.0, seconds, 11)
+    q = np.zeros((11, 7))
+    q[:, 1] = np.linspace(0.0, 0.3, 11)
+    return bf.JointPath(True, "", t, q, np.zeros_like(q))
+
+
+def test_the_move_in_with_the_stick_held_sideways_short_of_exit(monkeypatch):
+    # held just under exit_fire: no countdown; the move runs to its end with progress all along
+    io = FakeIo(stick=held(HELD_S, (0.45, 0.0)), limit=HELD_S + 10.0)
     a = session(monkeypatch, io)
-    assert a.follow(FakeFollower(), CAN) == bf.EXIT
+    out = a._run_in(long_move(HELD_S), CAN, "approach: to the intermediate (line)", "line")
+    assert out == "arrived" and a._v.stopped_after is None
     assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
 
 
-def test_approach_with_the_stick_held_sideways_short_of_exit(monkeypatch):
-    # held just under exit_fire: no countdown, the loop goes on as long as the stick is held
-    io = FakeIo(stick=held(HELD_S, (0.45, 0.0)), buttons=[(HELD_S, bf.EXIT)], limit=HELD_S + 10.0)
+@pytest.mark.parametrize(
+    "stick, buttons, by",
+    [
+        (None, [(2.0, bf.EXIT)], 2.1),  # Exit pressed 2 s in
+        (lambda t: (1.0, 0.0) if t >= 1.0 else (0.0, 0.0), [], 1.0 + 1.6),  # held sideways
+    ],
+)
+def test_exit_stops_the_move_in_where_it_is(monkeypatch, stick, buttons, by):
+    io = FakeIo(stick=stick, buttons=buttons, limit=30.0)
     a = session(monkeypatch, io)
-    assert a.follow(FakeFollower(), CAN) == bf.EXIT
-    assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
+    out = a._run_in(long_move(20.0), CAN, "approach: to the intermediate (line)", "line")
+    assert out == bf.EXIT and a._v.stopped_after is not None and a._v.stopped_after <= by
+    assert io.screens and all(bf.EXIT in s.buttons for _, s in io.screens)
 
 
 @pytest.mark.parametrize(

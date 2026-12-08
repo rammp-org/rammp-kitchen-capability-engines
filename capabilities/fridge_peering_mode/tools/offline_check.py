@@ -508,13 +508,18 @@ class FakeSim:
     """capability_engine.sim for the approach's corridor check: no kinematics; IK fails past
     REACH_IK (level distance from the arm's base axis), the clearance is the tool point's
     distance from the fridge's side walls and shelf top in the plane across the line, the
-    fridge's boxes moved b toward the arm by the check."""
+    fridge's boxes moved b toward the arm by the check. Each IK answer's pose is registered with
+    the world's fake arm (`arm`), and the joint segment from its seed (FakeArm.pose_of reads a
+    point between them as the tool between their poses): the line runs as these joints."""
 
     MAX_STEP_JUMP_DEG = 20.0
     REACH_IK = 0.75
     calls = []
+    arm = None  # the world's FakeArm
+    solved = []  # (joints, tool position) of every IK answer, in order
     sims = 0  # make_sim calls (one per corridor check)
     fail_first = False  # the session's first check's IK fails everywhere (a low item's line)
+    fail_sim = None  # ... that check's sim (the first to ask for IK; the guard's never does)
 
     @classmethod
     def make_sim(cls):
@@ -526,9 +531,19 @@ class FakeSim:
     @classmethod
     def solve_ik(cls, scene, rb, pos, quat, seed):
         q = np.asarray(seed, float) + 0.001  # near the seed: a continuous path
-        if cls.fail_first and cls.sims == 1:
+        if cls.fail_first and cls.fail_sim is None:
+            cls.fail_sim = cls.sims
+        if cls.fail_first and cls.sims == cls.fail_sim:
             return q, 1.0
-        return q, (0.0 if math.hypot(pos[0], pos[1]) <= cls.REACH_IK else 1.0)
+        err = 0.0 if math.hypot(pos[0], pos[1]) <= cls.REACH_IK else 1.0
+        if err == 0.0 and cls.arm is not None:
+            G = geo.make_transform(geo.quat_to_matrix(quat), pos)
+            G0 = cls.arm.pose_of(seed)
+            cls.arm.poses[cls.arm.key(q)] = G
+            if G0 is not None:
+                cls.arm.segments.append((np.asarray(seed, float), q.copy(), G0, G))
+            cls.solved.append((q.copy(), np.asarray(pos, float)))
+        return q, err
 
     @staticmethod
     def short_delta(a, b):
@@ -622,6 +637,9 @@ T_W_CAM = geo.make_transform(rot_z(90), (0.0, -0.065, 0.03))  # flange -> wrist 
 T_CAM_G = geo.invert_transform(T_W_CAM) @ T_W_G
 HOME_G = geo.make_transform(LEVEL, (0.25, 0.0, 0.60)) @ T_CAM_G
 HOME_Q = np.array([0.0, 0.3, 0.0, 2.52, 0.0, 0.8, 0.0])  # joint 4 inside cuRobo's limit margin
+# the approach's home_joints_rad: 3 deg of J1 from where the fake arm starts, at the same tool pose
+# (home's look-at in reverse ends 3 deg from it: on to the guarded home, a plan to these joints)
+APPROACH_HOME_Q = HOME_Q + np.radians([3.0, 0, 0, 0, 0, 0, 0])
 
 # ------------------------------------------------------------------ the scene (arm_mount: x forward, y left, z up)
 
@@ -728,6 +746,8 @@ class FakeArm:
         self.events, self.last_error = [], ""
         self.trajs = []  # each executed trajectory's points as tool poses (None: unknown)
         self.chain = None  # (joints, tool pose) the first stream started from: see pose_of
+        self.segments = []  # (q_a, q_b, pose a, pose b): FakeSim's IK steps, see pose_of
+        self.poses[self.key(APPROACH_HOME_Q)] = HOME_G  # the guarded home's plan
 
     @staticmethod
     def key(q):
@@ -819,7 +839,8 @@ class FakeArm:
 
     def pose_of(self, q):
         """A registered pose, else the fake chain's (J2 / J4 / J6 the tool's x / y / z offset from
-        where the first stream started, the other joints as there), else None."""
+        where the grab started, the other joints as there), else, on the joint segment of one of
+        FakeSim's IK steps (the latest first), the tool as far between its poses, else None."""
         q = np.asarray(q, float)
         T = self.poses.get(self.key(q))
         if T is None and self.chain is not None:
@@ -827,7 +848,21 @@ class FakeArm:
             if np.allclose(q[[0, 2, 4, 6]], q0[[0, 2, 4, 6]], atol=1e-6):
                 T = G0.copy()
                 T[:3, 3] += (q - q0)[[1, 3, 5]]
+        if T is None:
+            for qa, qb, Ga, Gb in reversed(self.segments):
+                d = qb - qa
+                lam = float(np.dot(q - qa, d) / max(float(np.dot(d, d)), 1e-18))
+                if -1e-6 <= lam <= 1 + 1e-6 and np.allclose(qa + lam * d, q, atol=1e-7):
+                    T = Ga.copy()
+                    T[:3, 3] = Ga[:3, 3] + lam * (Gb[:3, 3] - Ga[:3, 3])
+                    break
         return T
+
+    def homes(self):
+        """The trajectories that ended at home (the guarded home: planned to home_joints_rad)."""
+        return [
+            tr for tr in self.trajs if tr and tr[-1] is not None and np.allclose(tr[-1], HOME_G)
+        ]
 
     def execute_joint_trajectory(self, names, points, *, speed_scale=1.0, feedback=None, **kw):
         assert list(names) == JOINTS, names
@@ -2122,6 +2157,7 @@ APPROACH = {
     "approach_chair": True,
     "grab_mode": "grasp",
     "grab_reach_max_m": 0.75,
+    "home_joints_rad": [float(v) for v in APPROACH_HOME_Q],
 }
 
 
@@ -2186,7 +2222,8 @@ class FakeLevel:
     """level.Level's local IK and camera poses on the fake arm (it has no chain): goal() makes
     new joints near the seed (J1 0.01 rad further each time) and registers the pose with the
     fake arm; cameras() reads registered poses (home: HOME_G at home_joints_rad), else the tool
-    where it is. The approach's aim, its planned intermediate and the carry use it."""
+    where it is; nothing in the fridge is hit. The guarded look-at, the approach's aim, its
+    planned intermediate and the carry use it."""
 
     def __init__(self, arm, home):
         self.arm, self.home, self.k = arm, np.asarray(home, float), 0
@@ -2210,17 +2247,20 @@ class FakeLevel:
 
         return lvl.Levelled(plan, (0.0, 0.0), (0.0, 0.0), "the fake arm")
 
+    def blocked(self, qs, boxes):
+        return ""
 
-def with_fake_level(session):
-    """ApproachViews._session with a FakeLevel on the views when they have no arm chain."""
 
-    def run(self, item):
-        v = self._v
-        if getattr(v, "_level", None) is None:
-            v._level = FakeLevel(v._arm, P["home_joints_rad"])
-        return session(self, item)
+def with_fake_level(init):
+    """ApproachViews.__init__ with a FakeLevel on the views (they have no arm chain): the guarded
+    session's look-at plans to its local goal from the start."""
 
-    run.real = session
+    def run(self, views, *a, **k):
+        if getattr(views, "_level", None) is None:
+            views._level = FakeLevel(views._arm, views.home_joints)
+        return init(self, views, *a, **k)
+
+    run.real = init
     return run
 
 
@@ -2231,8 +2271,9 @@ def fake_refine(views, item):
 
 
 def c12(how):
-    """Approach (approach_enabled): Grab streams the gripper by itself straight from the look-at
-    toward the item, to the intermediate in front of the fridge; then the stick drives the chair
+    """Approach (approach_enabled): Grab moves the gripper by itself straight from the look-at
+    toward the item, to the intermediate in front of the fridge, as one joint trajectory of the
+    joints the corridor checked; then the stick drives the chair
     (forward / back) with the arm riding along, its joints held (chair 12-08). Then Grab when ready ("grab": the
     last look, the grab, the retreat), the last look refusing ("refine": the chair home, the arm
     back, choosing again), held sideways ("exit": the chair home by itself, the arm back, shelf
@@ -2240,15 +2281,16 @@ def c12(how):
     from fridge_peering_mode import arm_views, shelf_grab
     from fridge_peering_mode import base_follow as bf
 
-    if not hasattr(bf.ApproachViews._session, "real"):
-        bf.ApproachViews._session = with_fake_level(bf.ApproachViews._session)
+    if not hasattr(bf.ApproachViews.__init__, "real"):
+        bf.ApproachViews.__init__ = with_fake_level(bf.ApproachViews.__init__)
     # the grab with the chair: the tool into the fridge and up (the back-out has to bring it out)
     steps = how in ("arm", "stop", "grab")
     shelf_grab.grab_selected = fake_grab_steps if steps else fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
-    FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
+    FakeSim.sims, FakeSim.fail_first, FakeSim.fail_sim = 0, how == "planned", None
     arm_only = {"approach_chair": False, "grab_reach_max_m": 0.90} if how in ("arm", "stop") else {}
     w = World({**APPROACH, **arm_only})
+    FakeSim.arm, FakeSim.solved = w.arm, []
     w.grabbed = w.refined = None
     w.refuse_refine = how == "refine"
     w.stop_push = how == "stop"
@@ -2284,7 +2326,8 @@ def c12(how):
     def script(w):
         w.choosing(what="the first row")
         seen["look"] = w.chair.room(w.arm.tool_at()[:3, 3])
-        seen["ev_grab"] = len(w.arm.events)
+        seen["look_G"] = w.arm.tool_at().copy()
+        seen["ev_grab"], seen["trajs_grab"] = len(w.arm.events), len(w.arm.trajs)
         w.ctx.button("grab")
         if how in ("arm", "stop"):  # no chair: the line, the grab, the way back, then home
             w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
@@ -2292,6 +2335,7 @@ def c12(how):
         w.wait(chair_phase, "the chair phase", timeout=15.0)
         time.sleep(0.3)
         riding("drive0")
+        seen["trajs_drive0"] = len(w.arm.trajs)
         seen["push"] = time.monotonic()
         w.pilot.set(0.0, 0.9)
         if how in ("grab", "refine"):
@@ -2350,10 +2394,11 @@ def c12(how):
             and np.linalg.norm(first[0][:3, 3] - gp[-1]) < 0.002
             and look_off < 0.01
             and out.get("why") == "grab_failed"
-            and bool(w.arm.presets())
+            and bool(w.arm.homes())
+            and not w.arm.presets()
             and bool(w.mib.enables()),
             f"{len(after)} trajectories, end {look_off * 1000:.1f} mm from the look-at, out "
-            f"{out.get('why')}, presets {len(w.arm.presets())}",
+            f"{out.get('why')}, homes {len(w.arm.homes())}, presets {len(w.arm.presets())}",
         )
         return
     if how == "arm":
@@ -2376,25 +2421,48 @@ def c12(how):
         # the last known end: home's look-at reversed after it is a fake plan (no poses)
         ends = [tr[-1] for tr in w.arm.trajs if tr and tr[-1] is not None]
         last = ends[-1] if ends else None
+        back = [tr for tr in w.arm.trajs[seen["trajs_grab"] :] if tr and tr[-1] is not None]
+        at_look = [tr for tr in back if np.linalg.norm(w.chair.room(tr[-1][:3, 3]) - seen["look"])
+                   < 0.01]  # fmt: skip
         check(
-            f"{L}: the chair home, the planned move reversed to the look-at, then home",
+            f"{L}: the chair home, the planned move reversed to the look-at, then home by a "
+            f"checked plan (no preset)",
             abs(w.chair.x) < 0.02
             and last is not None
-            and np.linalg.norm(w.chair.room(last[:3, 3]) - seen["look"]) < 0.01
-            and bool(w.arm.presets())
+            and bool(at_look)
+            and bool(w.arm.homes())
+            and not w.arm.presets()
             and bool(w.mib.enables()),
-            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}",
+            f"chair {w.chair.x * 100:.1f} cm, {len(at_look)} moves back to the look-at, homes "
+            f"{len(w.arm.homes())}, presets {len(w.arm.presets())}",
         )
         return
-    # 1 the intermediate: one straight line in the room, toward the item
-    pts = np.array([r for _, _, r in w.streams[0].sent])
+
+    # 1 the intermediate: one straight line in the room, toward the item, as ONE joint
+    # trajectory through the joints the corridor's IK gave (each point on their polyline)
+    def reach(tr):
+        ends = [g for g in (tr[0], tr[-1]) if g is not None] if tr else []
+        return np.linalg.norm(ends[-1][:3, 3] - ends[0][:3, 3]) if len(ends) == 2 else 0.0
+
+    line = max(w.arm.trajs[seen["trajs_grab"] : seen["trajs_drive0"]], key=reach)
+    known = all(g is not None for g in line)
+    pts = np.array([g[:3, 3] for g in line if g is not None])  # arm_mount (the chair still)
     d = pts - pts[0]
     u = d[-1] / np.linalg.norm(d[-1])
     across = np.linalg.norm(d - np.outer(d @ u, u), axis=1)
+    msgs = [m for _, _, m in w.log.lines]
     check(
-        f"{L}: the gripper went by itself straight from the look-at toward the item",
-        np.linalg.norm(d[-1]) > 0.02 and across.max() < 0.005 and u[0] > 0.3,
-        f"{np.linalg.norm(d[-1]) * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off, u {u}",
+        f"{L}: the gripper went by itself straight from the look-at toward the item: one joint "
+        f"trajectory of the corridor's checked joints (logged as a line), no stream",
+        known
+        and np.linalg.norm(d[-1]) > 0.02
+        and across.max() < 0.005
+        and u[0] > 0.3
+        and np.linalg.norm(pts[0] - seen["look_G"][:3, 3]) < 0.001
+        and any(m.startswith("move [line] approach: to the intermediate") for m in msgs)
+        and not w.streams,
+        f"{np.linalg.norm(d[-1]) * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off, u {u}, "
+        f"{len(line)} points all known {known}, {len(w.streams)} streams",
     )
     # 2 the chair phase: the stick drives the chair at once; the gripper still in the room
     tw = w.chair.twists
@@ -2488,7 +2556,6 @@ def c12(how):
         out_s = len(
             [st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)]
         )
-        line_pts = np.array([r for _, _, r in w.streams[0].sent])
         rets = [tr for tr in w.arm.trajs if tr and all(g is not None for g in tr)]
         back = [g[:3, 3] for tr in rets[-1:] for g in tr]  # the line reversed (the arm rode)
         front = np.asarray(w.front_origin if hasattr(w, "front_origin") else out["front"]["origin"])
@@ -2508,13 +2575,15 @@ def c12(how):
             f"{seen.get('still', 0.0) * 1000:.1f} mm while centred",
         )
         check(
-            f"{L}: the chair back where it started, then home and driving handed back",
+            f"{L}: the chair back where it started, then home (a checked plan, no preset) and "
+            f"driving handed back",
             abs(w.chair.x) < 0.02
             and abs(seen.get("chair_back", 0.0)) < 0.02
-            and bool(w.arm.presets())
+            and bool(w.arm.homes())
+            and not w.arm.presets()
             and bool(w.mib.enables()),
-            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
-            f"ENABLEs {len(w.mib.enables())}",
+            f"chair {w.chair.x * 100:.1f} cm, homes {len(w.arm.homes())}, presets "
+            f"{len(w.arm.presets())}, ENABLEs {len(w.mib.enables())}",
         )
 
 
@@ -2554,10 +2623,7 @@ def c12_arm(w, L, out, seen):
         not w.chair.twists and abs(w.chair.x) < 1e-6 and w.refined is not None and bool(w.grabbed),
         f"{len(w.chair.twists)} twists, refined {w.refined is not None}",
     )
-    moved_streams = [
-        st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)
-    ]
-    check(f"{L}: one stream only (the line in); nothing streamed back", len(moved_streams) == 1)
+    check(f"{L}: no stream: the line in one joint trajectory, nothing streamed", not w.streams)
     r = out["grab"].get("retreat", {})
     after = [tr for tr in w.arm.trajs[W.trajs_at_grab :] if tr]
     aims = [e for e in w.log.lines if "the camera turned" in e[2]]
@@ -2594,9 +2660,13 @@ def c12_arm(w, L, out, seen):
         f"{len(aims)} aims, {len(after)} trajectories after the grab",
     )
     check(
-        f"{L}: then home and driving handed back",
-        bool(w.arm.presets()) and bool(w.mib.enables()) and out["ended"] == "grab",
-        f"presets {len(w.arm.presets())}, ENABLEs {len(w.mib.enables())}",
+        f"{L}: then home (a checked plan, no preset) and driving handed back",
+        bool(w.arm.homes())
+        and not w.arm.presets()
+        and bool(w.mib.enables())
+        and out["ended"] == "grab",
+        f"homes {len(w.arm.homes())}, presets {len(w.arm.presets())}, ENABLEs "
+        f"{len(w.mib.enables())}",
     )
 
 

@@ -1,24 +1,27 @@
-"""Every arm move of the approach and the grab: checked against the chair and its user before it
-runs, and logged so a run can be replayed (chair 12-08, run a5edf33: an aim move planned by cuRobo's
-own IK from a folded arm came "really close to Chris's space").
+"""Every arm move of shelf view's session with the approach: checked against the chair and its
+user before it runs, and logged so a run can be replayed (chair 12-08, run a5edf33: an aim move
+planned by cuRobo's own IK from a folded arm came "really close to Chris's space").
 
-    MoveGuard   check(q_path, label, kind): body_layers.check_path on the whole joint path, at
-                least PERSON_CLEAR_M from the person's boxes, SEAT_CLEAR_M from the padded seat and
-                body_layers.forearm_need from the user's forearm (approach_forearm_box_m);
-                refused (MoveRefused, nothing sent) otherwise. Every move is logged once: its kind
-                (line, aim, plan, back-out, stream, ...), label, start and end joints (rad), its
-                points and its least distances to the person and the user's forearm. A stream's
-                joints are not known before it runs: it opens only on a permit, given by a check of
-                its predicted joints (kind "stream"); its start and end joints are logged when it
+    MoveGuard   check(q_path, label, kind): body_layers.check_path on the whole joint path (its
+                free-spinning joints the short way from point to point, as the driver turns
+                them), at least PERSON_CLEAR_M from the person's boxes, SEAT_CLEAR_M from the
+                padded seat and body_layers.forearm_need from the user's forearm
+                (approach_forearm_box_m); refused (MoveRefused, nothing sent; last_refused why)
+                otherwise. Every move is logged once: its kind (line, aim, plan, back-out, stream,
+                ...), label, start and end joints (rad), its points and its least distances to the
+                person and the user's forearm. A stream's joints are not known before it runs
+                (#142's push and raise): it opens only on a permit, given by a check of its
+                predicted joints (kind "stream"); its start and end joints are logged when it
                 closes.
-    GuardedArm  the RammpArm as the approach and the grab use it (base_follow swaps it in for the
-                session): execute_joint_trajectory checked first; go_to_joint_config runs the plan
-                cuRobo made for that goal (shelf_grab.pick_pre's, else a new plan_to_joints),
-                checked, by execute_joint_trajectory; go_to_ee_pose(s), go_to_joint_configs,
-                go_to_preset and move_joints refused (the driver plans those unseen, and a pose
-                goal is cuRobo's free IK); a plan_to_pose plan (cuRobo's free IK) may be made (a
-                dry run's) but never sent; stream() only with a permit. Everything else is the
-                arm's.
+    GuardedArm  the RammpArm as shelf view's session uses it with approach_enabled (base_follow's
+                ApproachViews swaps it into the views it wraps: the look-at, the pan twitches, the
+                approach, the grab and home): execute_joint_trajectory checked first;
+                go_to_joint_config runs the plan cuRobo made for that goal (shelf_grab.pick_pre's,
+                else a new plan_to_joints), checked, by execute_joint_trajectory; go_to_ee_pose(s),
+                go_to_joint_configs, go_to_preset and move_joints refused (the driver plans those
+                unseen, and a pose goal is cuRobo's free IK); a plan_to_pose plan (cuRobo's free
+                IK) may be made (a dry run's) but never sent; stream() only with a permit.
+                Everything else is the arm's.
 
 `measure(q_path) -> body_layers.PathCheck` is the check (body_layers.check_path on the process's
 sim by default; a stand-in in tests).
@@ -58,6 +61,7 @@ class MoveGuard:
         self._lock = threading.Lock()
         self.permits = 0  # streams allowed to open (one per checked prediction)
         self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
+        self.last_refused = ""  # why the last refused move was refused
 
     def _check(self, q):
         if self._measure is not None:
@@ -93,7 +97,8 @@ class MoveGuard:
         self.moves.append((kind, label, q[0].copy(), q[-1].copy(), len(q), got.person_m, fa))
         if not got.ok:
             self._log.warning(f"{line} -- REFUSED, nothing sent: {got.why}")
-            raise MoveRefused(f"{label}: {got.why}")
+            self.last_refused = f"{label}: {got.why}"
+            raise MoveRefused(self.last_refused)
         self._log.info(line)
         if kind == "stream":
             self.permits += 1
@@ -142,9 +147,12 @@ class GuardedArm:
         return refused
 
     @contextmanager
-    def labelled(self, kind: str, label: str):
-        """The next trajectories sent are logged as `kind` / `label`."""
-        old, self._label = self._label, (kind, label)
+    def labelled(self, kind: str, label: str, keep: bool = False):
+        """The next trajectories sent are logged as `kind` / `label`; `keep`: unless an outer
+        labelled() already names them."""
+        old = self._label
+        if not (keep and old[1]):
+            self._label = (kind, label)
         try:
             yield
         finally:
@@ -176,6 +184,7 @@ class GuardedArm:
         end = np.asarray(q[-1], dtype=float)
         if any(np.allclose(end, f, atol=1e-6) for f in self._free_ik):
             self._error = f"{label or 'a joint trajectory'}: a cuRobo free-IK plan (plan_to_pose)"
+            self.guard.last_refused = self._error
             self.guard._log.warning(f"move [{kind}] {self._error} -- REFUSED, nothing sent")
             return SimpleNamespace(error_code=REFUSED_CODE, error_string=f"refused: {self._error}")
         try:

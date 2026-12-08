@@ -133,9 +133,14 @@ hooks in `node.py` and `shelf_view._grab`.
   `approach_reach_handoff_m` (0.60 m) from the arm's base axis if that comes first. If the tool is
   already there, the line is empty and the chair does the rest.
 
-- **The move:** one `ee_twist` stream runs it by itself at `approach_speed_mps` (0.10 m/s, 0.3
-  m/s²), the tool point under a P term on `/ee_state`. Exit, or the stick held sideways, stops it
-  and backs out.
+- **The move:** ONE joint trajectory runs it by itself: the joints the sim's IK gave every 2 cm
+  of the line (the corridor check's, unwrapped: each free-spinning joint the short way from the
+  last), linear in joints between them, min-jerk along the line with the tool at most
+  `approach_speed_mps` (0.10 m/s) and no joint past 0.5 rad/s (`base_follow.line_joint_path`).
+  What the checks saw is what the arm runs: a5edf33's `ee_twist` stream of the same line took
+  the elbow its own way (half_arm_2 2.5 cm from the forearm box where the check saw 5.2 cm, and
+  J5 and J7 26 deg off at the end). Exit, or the stick held sideways, stops it where it is
+  (the driver's monitor) and it backs out along the same joints (`base_follow.back_along`).
 
 - **When the line can't be followed** (the sim's IK loses it, a low item: the elbow folds to its
   limit; or it passes over the user's forearm): ONE move to the same intermediate pose instead,
@@ -234,10 +239,19 @@ hooks in `node.py` and `shelf_view._grab`.
   kind (stream, plan, aim, back-out, relief, line), start and end joints and least distance to the
   user, so a run can be replayed. `go_to_ee_pose(s)`, `go_to_preset` and other moves the driver
   plans unseen are refused, and a plan from cuRobo's own IK (`plan_to_pose`) is never sent.
-- **At run time** the line's stream stops (the arm holds, the chair gets zero twists) when the tool
-  is 3 cm off its reference, on a 12 N force change, when a joint has turned
-  `approach_max_joint_turn_deg` (120) in one stream (summed wrapped steps), or when `/ee_state` or
-  odometry goes stale.
+  The guard covers the whole session from the look-at on (`ApproachViews` wraps the views' arm
+  when it is made): the look-at goes to its local IK goal by cuRobo's `plan_to_joints`, else by a
+  joint path clear of the fridge's boxes, the first that passes the body check (never cuRobo's
+  own IK: twin c904d3b fell back to it after a GRAPH_FAIL at the armrest); the pan twitches are
+  checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
+  driver's preset; the back-off is to a local IK goal. Every path is checked with its
+  free-spinning joints stepping the short way from point to point, as the driver turns them, and a
+  step near half a turn (over 170 deg) is refused (twin c904d3b: the sim's IK gave the line's end
+  J3 as +3.0149 for -3.2683, and the check swept J3 +330 deg through the person).
+- **At run time** the move to the intermediate stops (the arm holds) on a 12 N force change
+  (then 0.5 s of it back), when `/ee_state` goes stale or SHARED is lost, or when the driver
+  aborts it; a path turning a joint more than `approach_max_joint_turn_deg` (120) is refused
+  before it is sent.
 - **Not modelled:** the shelves inside the fridge. The line stops outside the front.
 
 ### 3. The last look, and 4. the grab
@@ -248,7 +262,7 @@ hooks in `node.py` and `shelf_view._grab`.
   the refined item or `None`. Then the views' `grab(item)` (`shelf_grab.grab_selected`, #142's
   can or #146's take-out) plans from the current pose.
 - **A refusal** (the last look or the grab; nothing moved): the chair reverses home by itself,
-  then the arm streams back along the line to the look pose, and the pilot chooses again.
+  then the arm goes back along the line's joints to the look pose, and the pilot chooses again.
 - **The grab** ends holding the item, lifted, in the fridge. Then the retreat.
 
 ### Retreat after the grab
@@ -287,17 +301,17 @@ hooks in `node.py` and `shelf_view._grab`.
 
 ### Exit, cancel and stop, at every stage
 
-| Stage                           | Exit (held sideways 1.5 s, or the Exit button)                                         | Stop, cancel, e-stop, lost SHARED, any stop above                                                           |
-| ------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| The check (nothing moved)       | the pilot is back to choosing                                                          | the arm holds where it is                                                                                   |
-| To the intermediate (by itself) | stops, backs along the line to the look pose at 0.05 m/s, then home and hand-back      | the stream closes (the driver holds the measured pose); no hand-back                                        |
-| The drive-in                    | the chair reverses home by itself, the arm back to the look pose, then home, hand-back | zero twists at once (5x), and the MIB stops the chair 300 ms after the last twist; then the release to IDLE |
-| Pulled back with the chair home | back to the look pose; choosing again                                                  | as above                                                                                                    |
-| The last look and the grab      | as for the grab routine                                                                | its own contract: the arm holds, the gripper as it was                                                      |
-| Retreat with the item           | the chair backs on the stick; in the carry, logged only (the arm finishes its move)    | as above                                                                                                    |
+| Stage                           | Exit (held sideways 1.5 s, or the Exit button)                                                  | Stop, cancel, e-stop, lost SHARED, any stop above                                                           |
+| ------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| The check (nothing moved)       | the pilot is back to choosing                                                                   | the arm holds where it is                                                                                   |
+| To the intermediate (by itself) | stops where it is, backs along its joints to the look pose at 0.05 m/s, then home and hand-back | the trajectory is cancelled (the driver stops and holds the arm); no hand-back                              |
+| The drive-in                    | the chair reverses home by itself, the arm back to the look pose, then home, hand-back          | zero twists at once (5x), and the MIB stops the chair 300 ms after the last twist; then the release to IDLE |
+| Pulled back with the chair home | back to the look pose; choosing again                                                           | as above                                                                                                    |
+| The last look and the grab      | as for the grab routine                                                                         | its own contract: the arm holds, the gripper as it was                                                      |
+| Retreat with the item           | the chair backs on the stick; in the carry, logged only (the arm finishes its move)             | as above                                                                                                    |
 
-Every way out of the loop zeroes the chair before anything else (`finally`). The stream's exit
-then holds the arm. Driving is handed back only after an exit, with the arm home and the stick
+Every way out of the loop zeroes the chair before anything else (`finally`). A cancelled
+trajectory leaves the driver holding the arm. Driving is handed back only after an exit, with the arm home and the stick
 centred.
 
 ### What the UI shows
@@ -309,6 +323,10 @@ centred.
 - **The grab:** "Cup: reaching in", "Cup: closing on it", "Cup: lifting it".
 - **The retreat:** "Cup: backing out", "Pull the joystick back to back the chair out with the
   cup", then "Cup: carrying" while the arm comes home. Arm only: "Cup: bringing it out".
+- **A refusal:** back to choosing, the reason on the feed and the panel for 5 s
+  (`Settings.refusal_s`): "Can't reach without passing over your arm" (the user's forearm),
+  "Can't reach without coming too close to you" (the person or the seat), else "Can't reach the
+  cup"; the full reason is logged and in `grab_why`.
 - **No item boxes while the chair moves:** they are placed in `arm_mount`, and the chair moving
   would put them off.
 

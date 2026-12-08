@@ -349,3 +349,149 @@ def test_joint_paths_end_where_asked_and_move_first_joints_first():
     p = paths["J2, J6 first, then the rest"]
     k = int(np.flatnonzero(np.isclose(p.q[:, 1], q1[1]) & np.isclose(p.q[:, 5], q1[5]))[0])
     assert np.allclose(p.q[k, [0, 2, 3, 4, 6]], q0[[0, 2, 3, 4, 6]])
+
+
+# ------------------------------------------------------------------ the free-spinning joints (twin)
+
+# twin 12-08, c904d3b: the look-at's joints, and the line's end as the sim's IK gave it (J3 wrapped
+# to +3.0149 for -3.2683): checked as given, J3 swept +330 deg through the person
+TWIN_Q0 = np.array([0.5236, -1.9579, -2.7498, -2.1849, -0.3495, -1.3180, 1.9323])
+TWIN_Q1 = np.array([0.1060, -0.7997, 3.0149, -2.2469, -0.9127, 0.0893, 2.3498])
+J3_END = 3.0149 - 2 * math.pi  # -3.2683
+
+
+def test_the_twin_line_end_is_unwrapped_where_a_path_is_checked(fake_body):
+    q = body_layers.unwrap([TWIN_Q0, TWIN_Q1])
+    assert q[-1][2] == pytest.approx(J3_END, abs=1e-4) and np.allclose(q[0], TWIN_Q0)
+    dense = body_layers.densify([TWIN_Q0, TWIN_Q1])
+    assert np.max(np.abs(np.diff(dense, axis=0))) <= body_layers.DENSE_STEP_RAD + 1e-9
+    assert dense[:, 2].min() >= J3_END - 1e-6 and dense[:, 2].max() <= TWIN_Q0[2] + 1e-6
+    # J5's 32 deg (J3's is 30 the short way, 330 the long)
+    assert body_layers.largest_continuous_step([TWIN_Q0, TWIN_Q1]) == pytest.approx(0.5632, 1e-3)
+    # the guard checks the short way: J6's 81 deg sets the points (J3's 330 would set 166)
+    got = mg.MoveGuard(Log(), fake_body).check([TWIN_Q0, TWIN_Q1], "approach: the line", "line")
+    assert got.points == 1 + math.ceil((TWIN_Q1[5] - TWIN_Q0[5]) / body_layers.DENSE_STEP_RAD)
+
+
+def test_a_half_turn_step_on_a_free_joint_is_refused(fake_body):
+    q = np.zeros((2, 7))
+    q[1, 6] = math.radians(175.0)  # which way the driver turns J7 is not clear
+    with pytest.raises(mg.MoveRefused, match="free-spinning joint steps 175 deg"):
+        mg.MoveGuard(Log(), fake_body).check(q, "a move", "plan")
+
+
+def test_the_corridors_ik_and_joint_paths_go_the_short_way():
+    wrap = lambda a, b: (np.asarray(b) - np.asarray(a) + math.pi) % (2 * math.pi) - math.pi  # noqa: E731
+    c = object.__new__(bf.SimCorridor)
+    c.sim = types.SimpleNamespace(
+        solve_ik=lambda scene, rb, pos, quat, seed: (TWIN_Q1.copy(), 0.0),
+        short_delta=wrap,
+        MAX_STEP_JUMP_DEG=180.0,
+    )
+    c.scene = c.rb = None
+    c.seed, c.start = TWIN_Q0.copy(), TWIN_Q0.copy()
+    q = c.ik((0.5, 0.0, 0.4), (0, 0, 0, 1))
+    assert q[2] == pytest.approx(J3_END, abs=1e-4)  # the IK's +3.0149, on the seed's turn
+    for _, p in bf.joint_paths(TWIN_Q0, TWIN_Q1):
+        assert p.q[-1][2] == pytest.approx(J3_END, abs=1e-4)
+        assert np.all(np.diff(p.q[:, 2]) <= 1e-9)  # J3 only ever goes the short way, down
+
+
+# ------------------------------------------------------------------ the line as the joints checked
+
+
+def line_knots(n=11, length=0.20):
+    s = np.linspace(0.0, length, n)
+    q = np.linspace(TWIN_Q0, body_layers.unwrap([TWIN_Q0, TWIN_Q1])[-1], n)
+    q[-1] = TWIN_Q1  # the IK's wrapped reading at the end
+    return [(float(a), qq) for a, qq in zip(s, q, strict=True)]
+
+
+def test_the_line_runs_as_the_joints_the_corridor_checked():
+    knots = line_knots()
+    p = bf.line_joint_path(knots, TWIN_Q0, speed=0.10)
+    assert np.allclose(p.q[0], TWIN_Q0) and p.q[-1][2] == pytest.approx(J3_END, abs=1e-4)
+    dt = np.diff(p.t)
+    assert np.all(dt > 0) and dt.max() <= bf.LINE_DT_S + 1e-9
+    assert np.allclose(p.qd[[0, -1]], 0.0)
+    rates = np.abs(np.diff(p.q, axis=0)) / dt[:, None]
+    assert rates.max() <= bf.LINE_JOINT_RAD_S * 1.01  # no joint faster than its cap
+    assert p.t[-1] >= 1.875 * 0.20 / 0.10 - 1e-9  # the tool no faster than approach_speed
+    # every point on the checked polyline: each joint between its knots' values, in order of s
+    k = np.array([q for _, q in knots])
+    k[-1] = body_layers.unwrap([TWIN_Q0, TWIN_Q1])[-1]
+    lo, hi = k.min(axis=0) - 1e-9, k.max(axis=0) + 1e-9
+    assert np.all((p.q >= lo) & (p.q <= hi))
+
+
+def test_back_along_starts_where_the_arm_stopped_and_ends_at_the_look_at():
+    p = bf.line_joint_path(line_knots(), TWIN_Q0, speed=0.10)
+    mid = len(p.q) // 2
+    q_now = p.q[mid].copy()
+    q_now[2] += 2 * math.pi  # as the driver reports it: another turn
+    b = bf.back_along(p, q_now, slow=2.0)
+    assert np.allclose(b.q[0], p.q[mid]) and np.allclose(b.q[-1], TWIN_Q0)
+    assert np.all(np.diff(b.t) > 0) and np.allclose(b.qd[[0, -1]], 0.0)
+    assert b.t[-1] >= (p.t[mid] - p.t[0]) * 2.0 - 1e-9  # at the exit speed's pace
+    assert np.all(np.diff(b.q[:, 1]) <= 1e-9)  # J2 straight back the way it came
+    assert bf.back_along(p, TWIN_Q0) is None  # still at the look-at: nothing to do
+
+
+def test_a_planned_move_runs_at_the_pace_it_was_planned_for():
+    plan = types.SimpleNamespace(
+        t=np.array([0.0, 1.0]), q=np.zeros((2, 7)), qd=np.ones((2, 7)), message=""
+    )
+    p = bf.at_pace(plan, 0.3)
+    assert p.t[-1] == pytest.approx(1.0 / 0.3) and np.allclose(p.qd, 0.3)
+
+
+# ------------------------------------------------------------------ the look-at under the guard
+
+
+class LocalGoal:
+    """A Level stand-in: the goal 0.2 rad of J2 from the seed; nothing in the fridge hit."""
+
+    def __init__(self, j2=0.2):
+        self.j2 = j2
+
+    def goal(self, T_S_cam, q_seed):
+        return np.asarray(q_seed, dtype=float) + np.r_[0.0, self.j2, 0, 0, 0, 0, 0], ""
+
+    def level(self, plan, boxes=(), speed_scale=1.0):
+        return types.SimpleNamespace(plan=plan)
+
+    def blocked(self, qs, boxes):
+        return ""
+
+
+def test_the_guarded_look_at_takes_a_checked_joint_path_when_curobo_has_no_plan(fake_body):
+    raw, arm, log = guarded(fake_body)
+    raw.plan_to_joints = lambda *a, **k: types.SimpleNamespace(
+        success=False, message="GRAPH_FAIL: start in collision (armrest)"
+    )
+    raw.plan_to_pose = lambda *a, **k: pytest.fail("cuRobo's own IK in the approach")
+    got = lvl.plan_lookat(arm, LocalGoal(0.05), np.eye(4), np.eye(4), raw.q, (), 0.5, log,
+                          free_ik=False)  # fmt: skip
+    assert got.success and np.allclose(got.q[-1], np.r_[0.0, 0.05, 0, 0, 0, 0, 0])
+    assert any("move [preview] look-at: by a joint line" in m for _, m in log.lines)
+    # every way to it within 10 cm of the person: refused, nothing sent
+    got = lvl.plan_lookat(arm, LocalGoal(0.25), np.eye(4), np.eye(4), raw.q, (), 0.5, log,
+                          free_ik=False)  # fmt: skip
+    assert not got.success and "clears the user" in got.message and raw.sent == []
+
+
+def test_home_under_the_guard_is_a_checked_plan_to_the_home_joints(fake_body):
+    from fridge_peering_mode import arm_views as av
+
+    raw, arm, log = guarded(fake_body)
+    raw.q = np.array([0.0, 0.05, 3.0, 0, 0, 0, 0])
+    v = object.__new__(av._ArmMoves)
+    v._arm, v._log, v.home_preset = arm, log, "home"
+    v._ctx = types.SimpleNamespace(checkpoint=lambda: None)
+    v._base_ok = lambda: None
+    v.home_joints = np.array([0.0, 0.0, -3.0, 0, 0, 0, 0])  # J3 0.28 rad the short way
+    assert v._go_home() is True  # never go_to_preset (FakeArm fails the test if called)
+    assert raw.planned[-1][2] == pytest.approx(-3.0 + 2 * math.pi)
+    assert any("move [plan] home" in m for _, m in log.lines)
+    v.home_joints = None
+    assert v._go_home() is False

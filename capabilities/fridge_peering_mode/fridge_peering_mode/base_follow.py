@@ -1,6 +1,6 @@
 """Approach and retreat on the robot (docs/shelf_view.md, "Approach and retreat"): the views wrapper
-that turns the panel's Grab into an approach, the 100 Hz loop that streams it, the chair's link and
-the corridor check on the shared sim. The allocation and the line are approach.py's (pure).
+that turns the panel's Grab into an approach, its moves, the chair's link and the corridor check on
+the shared sim. The allocation and the line are approach.py's (pure).
 
     ApproachViews  wraps a shelf view's Views (approach_enabled): grab(item) runs one approach
                    session instead of the planned move in front of the item. Everything else is
@@ -16,8 +16,10 @@ the corridor check on the shared sim. The allocation and the line are approach.p
                      the chair drives in (approach.ride_check): where it must stop. Refused
                      (nothing moved, the user chooses again) when that is short of the pre-grasp
                      distance (approach.pregrasp_b) or the grab needs the chair past it
-                   4 follow(auto=+1): the arm streams to the intermediate by itself (Exit or held
-                     sideways stops it and backs out)
+                   4 _run_in: the arm to the intermediate by itself, as ONE joint trajectory: the
+                     line's joints the corridor checked (line_joint_path), or the planned move;
+                     Exit or held sideways stops it where it is and it backs out along the same
+                     joints (back_along)
                    5 drive_in (approach.ChairDrive): the arm holds its joints (no stream) and rides
                      with the chair; the stick drives the chair as in ENABLED (its turn ignored),
                      capped at 0.15 m/s and stopping by itself short of contact; "Drive forward"
@@ -27,17 +29,11 @@ the corridor check on the shared sim. The allocation and the line are approach.p
                      the retreat (as the approach's, holding the item) and shelf view's exit.
                      Refused, Exit or held sideways: the chair backs home on the stick, then the
                      arm back along the line to the look-at (choosing again, or shelf view's exit)
-                   Every arm move is body-checked and logged first (move_guard.GuardedArm, swapped
-                   in for the session): 10 cm from the user, never cuRobo's own IK.
-    follow         one ee_twist stream session (the driver closes it 0.2 s after the last
-                   setpoint and holds), a tick every 10 ms: /ee_state (the flange; the tool point
-                   arm.tool_z along its z), odometry, the stick -> Follower.tick -> the flange's
-                   twist. The chair's twist every 5th tick (20 Hz; the MIB stops it 300 ms after
-                   the last). Stops (the arm holds, the chair gets zero twists, the run ends with
-                   EngineError): the Follower's (tracking, force), stale /ee_state or odometry,
-                   losing SHARED, any joint more than approach_max_joint_turn_deg from where the
-                   stream started (summed wrapped steps: a wrapped reading never counts as a turn).
-                   A cancel raises out of send(); every way out zeroes the chair first.
+                   Every arm move of the shelf view session, from the look-at on, is body-checked
+                   and logged first (move_guard.GuardedArm, swapped in when the views are
+                   wrapped): 10 cm from the user, never cuRobo's own IK, home by a checked plan.
+                   No Cartesian stream: what the guard checked is what the arm runs (the grab's
+                   own push and raise aside: #142's, checked as predicted).
     BaseLink       /base/odom and the chair's TwistSetpoint (/base/setpoint/twist) for this action
                    only, the twist carrying the token base_shared.SharedBase holds (the MIB drives
                    on the token holder's twists in SHARED; the joystick drives nothing there).
@@ -61,17 +57,11 @@ from . import body_layers
 from . import chair_fence as cf
 from .obstacles import fridge_boxes
 
-RATE_HZ = 100.0
-BASE_EVERY = 5  # ticks between the chair's twists (20 Hz)
-SHOW_EVERY = 3  # ticks between screens (~33 Hz)
-STREAM_TIMEOUT_S = 0.2
 EE_STALE_S = 0.1
 ODOM_STALE_S = 0.25
 ODOM_WAIT_S = 2.0
 STILL_S = 0.3  # the arm still this long at the line's start before the line is fixed
 STOP_REPEATS = 5  # zero twists to the chair on every way out
-ARRIVED_M = 0.005  # the tool this close to the intermediate's end: arrived
-CONTROLLER = "ee_twist"
 REPLAY_TOL_RAD = math.radians(5.0)  # the arm this close to where a recording ends to replay it
 REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
 RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
@@ -212,12 +202,13 @@ FIRST_JOINTS = ((1, 5), (1, 3, 5), (1,), (0, 1), (0, 1, 2, 3), (4, 5, 6))
 
 
 def joint_paths(q0, q1, speed: float = JOINT_PATH_SPEED_RAD_S) -> list:
-    """[(name, JointPath)] from q0 to q1 (unwrapped: q1 as given): one min-jerk joint line, then
-    two legs each, FIRST_JOINTS moved first (the rest held), then the rest. Each leg at rest at
-    both ends, at most `speed` on its largest joint."""
+    """[(name, JointPath)] from q0 to q1 (its free-spinning joints the short way from q0): one
+    min-jerk joint line, then two legs each, FIRST_JOINTS moved first (the rest held), then the
+    rest. Each leg at rest at both ends, at most `speed` on its largest joint."""
     from . import twitch as tw
 
-    q0, q1 = np.asarray(q0, dtype=float), np.asarray(q1, dtype=float)
+    q0 = np.asarray(q0, dtype=float)
+    q1 = q0 + _wrapped(np.asarray(q1, dtype=float) - q0)
 
     def legs(*qs):
         t, q, qd, t0 = [], [], [], 0.0
@@ -244,22 +235,104 @@ def joint_paths(q0, q1, speed: float = JOINT_PATH_SPEED_RAD_S) -> list:
     return out
 
 
+def nearest_point(q, q_now) -> int:
+    """The index of the point of joint path `q` nearest q_now (largest joint, wrapped)."""
+    d = np.asarray(q, dtype=float) - np.asarray(q_now, dtype=float)
+    return int(np.argmin(np.max(np.abs(_wrapped(d.T).T), axis=1)))
+
+
 def relief_path(path, q_now, last_s: float = RELIEF_S):
     """After `path` stopped part way (the arm at q_now): the last_s s of it before the point
     nearest q_now, reversed, starting at q_now. None when it had not gone anywhere."""
     q = np.asarray(path.q, dtype=float)
     t = np.asarray(path.t, dtype=float)
-    k = int(np.argmin(np.max(np.abs(q - q_now), axis=1)))
+    k = nearest_point(q, q_now)
     if k == 0:
         return None
     j = int(np.searchsorted(t, t[k] - last_s))
     j = min(j, k - 1)
-    qs = np.vstack([q_now, q[j:k][::-1]])
+    q_at = q[k] + _wrapped(np.asarray(q_now, dtype=float) - q[k])  # q_now on the path's turns
+    qs = np.vstack([q_at, q[j:k][::-1]])
     ts = np.concatenate([[0.0], t[k] - t[j:k][::-1]])
     ts = np.maximum.accumulate(ts + np.arange(len(ts)) * 1e-3)
     qd = np.gradient(qs, ts, axis=0) if len(ts) > 1 else np.zeros_like(qs)
     qd[0] = qd[-1] = 0.0
     return JointPath(True, "", ts, qs, qd)
+
+
+LINE_DT_S = 0.02  # a joint path built here has a point this often (cuRobo's interpolation_dt)
+LINE_JOINT_RAD_S = 0.5  # ... and no joint faster than this (the line, the way back along a path)
+
+
+def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
+    """Joints `qs` at path parameter `u` (non-decreasing; repeats dropped) as one JointPath of
+    `duration` s, at rest at both ends: u(t) min-jerk, each joint linear in u between two points
+    (the path body_layers.densify checks), a point every dt. None when it goes nowhere."""
+    qs, u = np.asarray(qs, dtype=float), np.asarray(u, dtype=float)
+    keep = np.r_[True, np.diff(u) > 1e-9]
+    qs, u = qs[keep], u[keep]
+    if len(u) < 2:
+        return None
+    T = float(duration)
+    t = np.linspace(0.0, T, max(2, int(math.ceil(T / dt))) + 1)
+    tau = t / T
+    s = u[0] + (u[-1] - u[0]) * (10 * tau**3 - 15 * tau**4 + 6 * tau**5)
+    q = np.column_stack([np.interp(s, u, qs[:, j]) for j in range(qs.shape[1])])
+    q[0], q[-1] = qs[0], qs[-1]
+    qd = np.gradient(q, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", t, q, qd)
+
+
+def line_joint_path(knots, q_start, speed: float, joint_speed: float = LINE_JOINT_RAD_S):
+    """The line's checked joints as the joint trajectory the arm runs (chair 12-08, a5edf33: the
+    line streamed as a Cartesian twist took the elbow its own way, half_arm_2 2.5 cm from the
+    user's forearm where the check had seen 5.2 cm, and ended 26 deg off in J5 and J7).
+    `knots`: approach.corridor's [(s, joints)], every ~2 cm along the line from the look-at,
+    `q_start` (the arm's joints) for the first. The tool at most `speed` (m/s) along the line and
+    no joint past joint_speed; min-jerk in s. None for fewer than 2."""
+    a = np.array([k[0] for k in knots], dtype=float)
+    if len(a) < 2 or a[-1] - a[0] <= 0.0:
+        return None
+    q = np.array([k[1] for k in knots], dtype=float)
+    q[0] = np.asarray(q_start, dtype=float)
+    q = body_layers.unwrap(q)
+    T = max(1.0, 1.875 * float(a[-1] - a[0]) / max(speed, 1e-3))  # min-jerk's peak: 1.875 x mean
+    path = timed_path(q, a, T)
+    # every speed scales as 1/T: stretched until the fastest joint is at joint_speed at most
+    peak = float(np.max(np.abs(np.diff(path.q, axis=0)) / np.diff(path.t)[:, None]))
+    return path if peak <= joint_speed else timed_path(q, a, T * peak / joint_speed)
+
+
+def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_RAD_S):
+    """From q_now back to the start of `path` (a JointPath it ran, all or part of) along its own
+    joints: the point nearest q_now, then every point before it, reversed; min-jerk over the
+    largest joint's travel, `slow` x as long as that part took going, no joint past joint_speed.
+    Starts at q_now (on the path's turns: same_turn it before sending). None when it had not gone
+    anywhere."""
+    q, t = np.asarray(path.q, dtype=float), np.asarray(path.t, dtype=float)
+    k = nearest_point(q, q_now)
+    if k == 0:
+        return None
+    q_at = q[k] + _wrapped(np.asarray(q_now, dtype=float) - q[k])
+    qs = np.vstack([q_at, q[:k][::-1]])
+    u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
+    if u[-1] < 1e-6:
+        return None
+    T = max(1.0, float(t[k] - t[0]) * slow, 1.875 * float(u[-1]) / joint_speed)
+    return timed_path(qs, u, T)
+
+
+def at_pace(plan, speed_scale: float):
+    """A cuRobo plan timed to run at speed_scale 1 as it would at `speed_scale`."""
+    k = max(float(speed_scale), 1e-3)
+    return JointPath(
+        True,
+        getattr(plan, "message", ""),
+        np.asarray(plan.t, dtype=float) / k,
+        np.asarray(plan.q, dtype=float),
+        np.asarray(plan.qd, dtype=float) * k,
+    )
 
 
 class JointRecorder:
@@ -456,14 +529,18 @@ class SimCorridor:
             self.forearm_need = body_layers.forearm_need(d0, math.inf)
 
     def ik(self, pos, quat):
+        """Joints for the tool at (pos, quat), continued from the last (the seed): the free-spinning
+        joints the short way from it, as the driver turns them (the sim's IK wraps them to
+        (-pi, pi]: twin 12-08, c904d3b, J3 at +3.0149 for -3.2683)."""
         q, err = self.sim.solve_ik(self.scene, self.rb, pos, quat, self.seed)
         if err > 0.005:
             return None
-        step = np.abs(self.sim.short_delta(self.seed, q))
+        q = self.seed + self.sim.short_delta(self.seed, q)
+        step = np.abs(q - self.seed)
         if np.degrees(step.max()) > self.sim.MAX_STEP_JUMP_DEG:
             return None  # a jump: not the path a resolved-rate twist follows
-        if float(np.max(np.abs(self.sim.short_delta(self.start, q)))) > math.pi:
-            return None
+        if float(np.max(np.abs(q - self.start))) > math.pi:
+            return None  # half a turn from where it started: not this line's
         self.seed = np.asarray(q, dtype=float)
         return self.seed
 
@@ -527,8 +604,14 @@ class ApproachViews:
         self.forearm = body_layers.forearm_boxes(cfg["approach_forearm_box_m"])
         self.grab_note = ""  # shelf view's note for a refusal ("" its own)
         self.last = None  # the last session's numbers (the result's "approach")
-        self.last_rec = []  # the last follow's (t, joints) ticks
         self.aimed = None  # the aim move before the last look (reversed on the way back)
+        # every arm move from here on (the look-at, its twitches, the approach, the grab, home)
+        # through one guard (move_guard): checked against the chair and its user, and logged
+        from .move_guard import GuardedArm, MoveGuard
+
+        self.guard = MoveGuard(log, forearm=self.forearm)
+        if not isinstance(views._arm, GuardedArm):
+            views._arm = GuardedArm(views._arm, self.guard)
 
     def __getattr__(self, name):
         return getattr(self._v, name)
@@ -536,19 +619,24 @@ class ApproachViews:
     # -------------------------------------------------------------- the session
 
     def grab(self, item):
-        """One approach session (the module's docstring), every arm move through a GuardedArm:
-        checked against the chair and its user before it is sent, and logged (move_guard)."""
-        from .move_guard import GuardedArm, MoveGuard
-
-        v = self._v
-        raw = v._arm
-        self.guard = MoveGuard(self._log, forearm=self.forearm)
+        """One approach session (the module's docstring), every arm move through the GuardedArm:
+        checked against the chair and its user before it is sent, and logged (move_guard). None
+        when refused, nothing moved: grab_why the reason, grab_note the panel's."""
         self.grab_note = ""
-        v._arm = GuardedArm(raw, self.guard)
-        try:
-            return self._session(item)
-        finally:
-            v._arm = raw
+        self._v.grab_why = ""
+        return self._session(item)
+
+    def _refused(self, why: str, note: str = "") -> None:
+        """A refusal for shelf view: `why` logged and its grab_why; the panel's note `note`, else
+        one for the body check's reason (the user's forearm, the person or the seat), else shelf
+        view's own ("Can't reach the ...")."""
+        if not note:
+            if "forearm" in why:
+                note = "Can't reach without passing over your arm"
+            elif "person/" in why or "seat/" in why:
+                note = "Can't reach without coming too close to you"
+        self.grab_note = note
+        self._v.grab_why = why
 
     def _labelled(self, kind, label):
         from contextlib import nullcontext
@@ -574,6 +662,7 @@ class ApproachViews:
         line, why = ap.intermediate_line(p_tool, R_tool, target, v._front, self.p)
         if line is None:
             log.warning(f"approach: no line to {item.item_id}: {why}")
+            self._refused(f"no line to it: {why}")
             return None
         # 2 the chair's window: where the grab reaches the item (can_reach), within its room
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
@@ -589,6 +678,7 @@ class ApproachViews:
                 from . import shelf_grab
 
                 log.info(f"approach: {shelf_grab.above_note(item, v._front, self._cfg, above)}")
+            self._refused(f"the grab can't reach it: {why}; {room_why}")
             return None
         # 3 checked on the sim before anything moves: the line, then the arm riding with the
         # chair (its joints held at the line's end) as the chair drives in to b_max
@@ -611,8 +701,14 @@ class ApproachViews:
             f"{c.s_max * 100:.0f} cm, min clearance {c.min_clear * 100:.1f} cm ({c.where}); "
             f"{time.monotonic() - t0:.2f} s"
         )
-        planned = None
-        if not line_ok:
+        planned, kind = None, "line"
+        if line_ok:  # the checked joints, run as they are (line_joint_path)
+            planned = line_joint_path(c.joints, q_back, self.p.speed)
+            if planned is None:
+                log.warning("approach: refused, nothing moved: the line has no length")
+                self._refused("the line has no length")
+                return None
+        else:
             # a low item (the straight tool line out of the look-at folds the elbow to its limit),
             # or the line passes over the user's forearm (twin 12-08 chair repro: the elbow 2.5 cm
             # over it): ONE move to the same intermediate pose instead, to the joints of a local
@@ -625,9 +721,12 @@ class ApproachViews:
             planned, why, kind = self._plan_intermediate(line, q_back, fwd)
             if planned is None:
                 log.warning(f"approach: refused: no planned move to the intermediate: {why}")
-                if "forearm" in why or "forearm" in (c.why or ""):
-                    self.grab_note = "Can't reach without passing over your arm"
-                    v.grab_why = f"{self.grab_note}: {why}"
+                self._refused(
+                    f"no move to the intermediate: {why}",
+                    "Can't reach without passing over your arm"
+                    if "forearm" in why or "forearm" in (c.why or "")
+                    else "",
+                )
                 return None
             check = SimCorridor(
                 v._front, self._cfg, fwd, planned.q[-1], self.min_clear, self.forearm
@@ -646,7 +745,7 @@ class ApproachViews:
         b_contact = ride.b_max if ride.why else math.inf
         b_goal = min(b_ready, b_max, b_contact - cf.MARGIN_COLLISION_M)
         short = b_ready - b_goal
-        path = "ONE PLANNED MOVE" if planned is not None else "the straight line"
+        path = "the straight line" if kind == "line" else "ONE PLANNED MOVE"
         log.info(
             f"approach: to the intermediate by {path}; riding with the chair: clear to "
             f"{ride.b_max * 100:.0f} cm ({ride.why or 'all of it'}; min clearance "
@@ -670,31 +769,31 @@ class ApproachViews:
                 f"{item.item_id} ({ride.why})"
             )
             log.warning(f"approach: refused, nothing moved: {why}")
+            self._refused(why)
             return None
-        # 4 to the intermediate, by itself (Exit stops it and backs out); the line's joints
-        # predicted by the corridor check are the stream's
-        if planned is not None:
-            self._run(planned, f"approach: to the intermediate ({kind})", kind)
-            self._settle()
-            out = "arrived"
-        else:
-            from .move_guard import MoveRefused
-
-            try:
-                self.guard.check(
-                    [q for _, q in c.joints], "approach: the line to the intermediate", "stream"
-                )
-            except MoveRefused as e:
-                log.warning(f"approach: refused, nothing moved: {e}")
-                return None
-            v._push_world("approach: the intermediate")
-            odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
-            f1 = ap.Follower(
-                line, T_base_S, odom, self.p, s_max=line.s_end, b_max=0.0, offer_grab=False
+        # 4 to the intermediate, by itself, as ONE joint trajectory: the joints just checked are
+        # the joints sent (the guard checks them again, logged); Exit or held sideways stops it
+        # and it backs out along them
+        turn = av.path_turn(planned.q)
+        if turn > self.max_turn:
+            log.warning(
+                f"approach: refused, nothing moved: a joint turns {math.degrees(turn):.0f} deg "
+                f"to the intermediate (approach_max_joint_turn_deg "
+                f"{math.degrees(self.max_turn):.0f})"
             )
-            with self._labelled("stream", "approach: the line to the intermediate"):
-                out = self.follow(f1, item, auto=1.0)
-        rec1 = self.last_rec  # the line's joints as the arm went: the way back is their reverse
+            self._refused(f"a joint turns {math.degrees(turn):.0f} deg to the intermediate")
+            return None
+        self.guard.last_refused = ""
+        try:
+            out = self._run_in(planned, item, f"approach: to the intermediate ({kind})", kind)
+        except EngineError:
+            if not self.guard.last_refused:  # not the guard's refusal: it moved; it goes up
+                raise
+            log.warning(f"approach: refused, nothing moved: {self.guard.last_refused}")
+            self._refused(self.guard.last_refused)
+            return None
+        if out == "arrived":
+            self._settle()
         f2 = None
         if out == "arrived":
             if self.p.base_enabled:
@@ -729,7 +828,7 @@ class ApproachViews:
                         self._wheels_back(
                             f2, item, lambda b, _: b <= self.p.base_home_tol, home=True
                         )
-                    self._back_to_look(rec1, planned)
+                    self._back_to_look(planned)
                     io.warn(f"approach: the grab of {item.item_id} stopped: backed out to the look")
                     return {"ended": "exit", "why": "grab_failed"}
                 if got is not None:
@@ -739,10 +838,11 @@ class ApproachViews:
                         if f2 is not None:
                             self.retreat(item, fwd, b, got, f2)
                         else:
-                            self._retreat_arm(item, got, grec, rec1, planned)
+                            self._retreat_arm(item, got, grec, planned)
                         got["home_after"] = True  # shelf_view: home (unless carried), hand back
                     return got
                 io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
+                self._refused(getattr(v, "grab_why", "") or "the grab was refused")
                 v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
                 out = EXIT_BACK
         # the way back, every leg a joint path the arm has just been on, reversed (a Cartesian
@@ -753,7 +853,7 @@ class ApproachViews:
             io.info("approach: the chair backs out on the stick, the arm still")
             self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
         io.info("approach: back to the look-at")
-        self._back_to_look(rec1, planned)
+        self._back_to_look(planned)
         # shelf_view: "exit" goes on to its exit (home, hand-back); "back" to choosing again
         return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
 
@@ -839,18 +939,18 @@ class ApproachViews:
                 av.same_turn(av.reverse_plan(aimed), q_now), "approach: the aim, reversed", "aim"
             )
 
-    def _back_to_look(self, rec1, planned):
-        """From the intermediate back to the look-at: the planned move or the line, reversed."""
-        if planned is not None:
-            q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
-            self._run(
-                av.same_turn(av.reverse_plan(planned), q_now),
-                "approach: the planned move, reversed",
-            )
-        else:
-            self._replay(rec1, "approach: the line, reversed")
+    def _back_to_look(self, planned):
+        """Back to the look-at along the joint path the arm went out by (the line's or the planned
+        move's), from the point of it nearest where the arm is (all of it from the intermediate,
+        less after an Exit part way): back_along, at approach_exit_speed_mps /
+        approach_speed_mps of its pace."""
+        q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+        back = back_along(planned, q_now, self.p.speed / max(self.p.exit_speed, 1e-3))
+        if back is None:
+            return
+        self._run(av.same_turn(back, q_now), "approach: back to the look-at", "back-out")
 
-    def _retreat_arm(self, item, got, grec, rec1, planned):
+    def _retreat_arm(self, item, got, grec, planned):
         """After the grab's lift, the arm alone (approach_chair off), every leg a joint trajectory
         through joints the arm has just been on (no Cartesian stream: twin cp3): the grab's own
         recording reversed (approach.grab_return: the raise down to GRAB_LIFT_M over the grasp,
@@ -880,28 +980,35 @@ class ApproachViews:
         self._show_phase(item, "return")
         self._replay(rec, "retreat: the grab, reversed")
         self._unaim()
-        self._back_to_look(rec1, planned)
+        self._back_to_look(planned)
         got["retreat"] = info
 
-    def _run(self, path, label, kind="back-out"):
+    def _run(self, path, label, kind="back-out", monitor=None):
         """_execute (the 180-degree guard; the guard's body check, logged as `kind`) at the path's
-        own pace. A stop part way (the driver aborts, the arm holding where it stopped): RELIEF_S
-        of the path back the way it came, then the stop goes up."""
+        own pace; `monitor` as _execute's. A stop part way (the driver aborts, the arm holding
+        where it stopped): RELIEF_S of the path back the way it came, then the stop goes up."""
+        extra = {} if monitor is None else {"monitor": monitor}
         try:
             with self._labelled(kind, label):
-                self._v._execute(path, label, speed_scale=1.0)
+                self._v._execute(path, label, speed_scale=1.0, **extra)
         except EngineError as exc:
             if "refused:" in str(exc):  # the guard's: nothing was sent
                 raise
-            back = relief_path(path, np.asarray(self._v._arm.raw_joints(), dtype=float))
-            if back is not None:
-                try:
-                    self._log.warning(f"{label}: stopped; backing {RELIEF_S:g} s the way it came")
-                    with self._labelled("relief", f"{label}: relief"):
-                        self._v._execute(back, f"{label}: relief", speed_scale=1.0)
-                except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
-                    self._log.error(f"{label}: no relief move ({exc!r}): the arm holds")
+            self._relief(path, label)
             raise
+
+    def _relief(self, path, label):
+        """RELIEF_S of `path` before where the arm stopped on it, reversed (relief_path); a
+        failure here leaves the arm holding (logged)."""
+        back = relief_path(path, np.asarray(self._v._arm.raw_joints(), dtype=float))
+        if back is None:
+            return
+        try:
+            self._log.warning(f"{label}: stopped; backing {RELIEF_S:g} s the way it came")
+            with self._labelled("relief", f"{label}: relief"):
+                self._v._execute(back, f"{label}: relief", speed_scale=1.0)
+        except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
+            self._log.error(f"{label}: no relief move ({exc!r}): the arm holds")
 
     def _replay(self, rec, label):
         """Send `rec` ((t, joints) as the arm went, joints unwrapped) reversed as one joint
@@ -1193,13 +1300,16 @@ class ApproachViews:
         q_goal, why = lv.goal(T_S_cam, q_now)
         if q_goal is None:
             return None, f"no local IK goal ({why}); no cuRobo free IK here", ""
-        q_goal = np.asarray(q_goal, dtype=float)
+        q_goal = q_now + _wrapped(np.asarray(q_goal, dtype=float) - q_now)  # the short way
         cands = []
         plan = v._arm.plan_to_joints(q_goal, q_now)
         if getattr(plan, "success", False):
             out = lv.level(plan, fridge_boxes(v._front, self._cfg), rammp_arm.GO_TO_SPEED_SCALE)
             log.info(f"look-at: {lvl.describe(out)}")
-            cands.append(("plan", "cuRobo's plan_to_joints", out.plan))
+            # run at speed scale 1 by _run: timed now at the go-to pace it was levelled for
+            cands.append(
+                ("plan", "cuRobo's plan_to_joints", at_pace(out.plan, rammp_arm.GO_TO_SPEED_SCALE))
+            )
         else:
             log.info(f"approach: no cuRobo joint plan ({getattr(plan, 'message', '')})")
         cands += [("joint path", name, path) for name, path in joint_paths(q_now, q_goal)]
@@ -1417,108 +1527,74 @@ class ApproachViews:
 
     # -------------------------------------------------------------- the loop
 
-    def follow(self, f: ap.Follower, item, auto: float | None = None, retreat=False) -> str:
-        """Stream until Grab (ready), exit, out (back at the start, chair home) or a stop. `auto`:
-        a fixed stick (the retreat after an exit), the stick and the buttons then unused."""
-        v, io, base = self._v, self._io, self._base
-        arm = v._arm
+    def _run_in(self, path, item, label, kind) -> str:
+        """`path` (a JointPath from where the arm is) run by _run, logged as `kind`; while it runs
+        (the driver's monitor, ~100 Hz) the panel shows the move with Exit, and it stops where it
+        is on Exit or the stick held sideways (EXIT: the caller backs out along it); "arrived" at
+        its end. Stops (the arm holds, EngineError): losing SHARED, stale /ee_state, a force on
+        the gripper past approach_force_stop_n (then RELIEF_S of the path back first), a cancel,
+        the driver's own abort (_run's relief)."""
+        io, arm, log = self._io, self._v._arm, self._log
         hold = ap.SideHold(self.p)
-        dt = 1.0 / RATE_HZ
-        q_prev = np.asarray(arm.raw_joints(), dtype=float)
-        turned = np.zeros(len(q_prev))
-        k, last = 0, time.monotonic()
-        q0 = q_prev.copy()
-        rec = self.last_rec = [(time.monotonic(), q0.copy())]  # unwrapped: q0 + summed steps
-        relief = False
-        phase = ap.RETREATING if ((auto is not None and auto < 0) or retreat) else ap.APPROACHING
         beat = _Beat(io)
-        beat(phase, 0.0, f"{phase} {item.item_id}: the stick moves the gripper")
-        try:
-            with arm.stream(CONTROLLER, timeout_s=STREAM_TIMEOUT_S) as s:
-                while True:
-                    now = time.monotonic()
-                    ee = arm.ee_state()
-                    if ee.age_s > EE_STALE_S:
-                        raise stopped(f"/ee_state is {ee.age_s:.2f} s old")
-                    R = Rotation.from_quat(ee.orientation).as_matrix()
-                    p_tool = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
-                    q = np.asarray(arm.raw_joints(), dtype=float)
-                    step = q - q_prev
-                    step[rammp_arm.CONTINUOUS] = (step[rammp_arm.CONTINUOUS] + math.pi) % (
-                        2 * math.pi
-                    ) - math.pi
-                    turned += step
-                    q_prev = q
-                    rec.append((now, q0 + turned))
-                    if float(np.max(np.abs(turned))) > self.max_turn:
-                        raise stopped(
-                            f"a joint turned {math.degrees(np.max(np.abs(turned))):.0f}"
-                            f" deg in the approach"
-                        )
-                    if base is not None and self.p.base_enabled:
-                        got = base.odometry()
-                        if got is None or got[1] > ODOM_STALE_S:
-                            raise stopped("the chair's odometry stopped")
-                        odom, age = got
-                    else:
-                        odom, age = f.odom0, 0.0
-                    sample = io.stick() if auto is None or auto > 0 else None
-                    y = auto if auto is not None else (None if sample is None else sample[1])
-                    x = 0.0 if auto is not None else (None if sample is None else sample[0])
-                    tk = f.tick(
-                        min(max(now - last, 1e-3), 0.05),
-                        ap.stick_speed(x, y, self.p),
-                        odom,
-                        age,
-                        p_tool,
-                        R,
-                        ee.force,
-                    )
-                    last = now
-                    if tk.why:
-                        relief = "force" in tk.why or "blocked" in tk.why
-                        raise stopped(tk.why)
-                    s.send(ap.flange_twist(tk.lin, tk.ang, R, rammp_arm.TOOL_Z))
-                    if k % BASE_EVERY == 0:
-                        why = self._lost()
-                        if why:
-                            raise stopped(why)
-                        if base is not None and self.p.base_enabled:
-                            base.drive(tk.base)
-                    if auto is None or auto > 0:  # Exit (or held sideways) also stops the move in
-                        button = io.button()
-                        if button == GRAB and tk.ready and auto is None:
-                            return GRAB
-                        if button == EXIT or hold.update(sample, now):
-                            return EXIT
-                    if auto is not None and auto > 0:
-                        if tk.s_cmd >= f.s_max - 1e-6 and tk.s >= f.s_max - ARRIVED_M:
-                            return "arrived"
-                    elif tk.out and (auto is not None or (y is not None and y < -self.p.deadzone)):
-                        return "out"
-                    beat(phase, 0.0, self._progress_text(phase, item, tk, hold, now))
-                    if k % SHOW_EVERY == 0:
-                        io.show(self._screen(item, f, tk, hold, now, auto, retreat))
-                    k += 1
-                    time.sleep(max(0.0, dt - (time.monotonic() - now)))
-        except EngineError:
-            if relief:  # not left pressing on what it met: back the way it just came
-                self._relieve(rec)
-            raise
-        finally:
-            if base is not None:
-                base.stop()
+        f0 = np.asarray(arm.ee_state().force, dtype=float)[:3]
+        stop, k = {}, [0]
+        t0, T = time.monotonic(), float(path.t[-1])
+        log.info(
+            f"{label}: {len(path.t)} points over {T:.1f} s, from {move_joints_text(path.q[0])} to "
+            f"{move_joints_text(path.q[-1])} rad"
+        )
 
-    @staticmethod
-    def _progress_text(phase, item, tk, hold, now) -> str:
-        text = f"{phase} {item.item_id}: the gripper {max(0.0, tk.s) * 100:.0f} cm along"
-        if tk.b:
-            text += f", the chair {tk.b * 100:.0f} cm in"
-        if tk.ready:
-            text += ", grab ready"
-        if hold.countdown(now) is not None:
-            text += ", exit countdown"
-        return text
+        def monitor():
+            now = time.monotonic()
+            why = self._lost()
+            ee = arm.ee_state()
+            df = float(np.linalg.norm(np.asarray(ee.force, dtype=float)[:3] - f0))
+            if not why and ee.age_s > EE_STALE_S:
+                why = f"/ee_state is {ee.age_s:.2f} s old"
+            if not why and df > self.p.force_stop:
+                why, stop["relief"] = f"a force of {df:.0f} N on the gripper", True
+            if why:
+                stop["why"] = why
+                return True
+            sample = io.stick()
+            if io.button() == EXIT or hold.update(sample, now):
+                stop["exit"] = now - t0
+                return True
+            done = min(1.0, (now - t0) / max(T, 1e-3))
+            beat(
+                ap.APPROACHING,
+                0.0,
+                f"{ap.APPROACHING} {item.item_id}: the gripper on its way to it, {done * 100:.0f}%"
+                + (", exit countdown" if hold.countdown(now) is not None else ""),
+            )
+            if k[0] % 10 == 0:
+                io.show(self._move_screen(item, hold, now))
+            k[0] += 1
+            return False
+
+        self._run(path, label, kind, monitor=monitor)
+        if "why" in stop:
+            if stop.get("relief"):
+                self._relief(path, label)
+            raise stopped(stop["why"])
+        if "exit" in stop:
+            log.info(f"{label}: Exit after {stop['exit']:.1f} s: the arm stopped; backing out")
+            return EXIT
+        return "arrived"
+
+    def _move_screen(self, item, hold, now):
+        from .shelf_view import Screen
+
+        return Screen(
+            ap.APPROACHING,
+            title=f"{item.cls.capitalize()}: moving to it",
+            hints=("hold < or > to exit",),
+            message="",
+            countdown=hold.countdown(now),
+            buttons=(EXIT,),
+            panel=f"Moving the gripper toward the {item.cls}.",
+        )
 
     def drive_in(self, d: ap.ChairDrive, item) -> str:
         """The drive-in (`d`, approach.ChairDrive), at BACK_RATE_HZ: the arm holds its joints (no
@@ -1619,65 +1695,5 @@ class ApproachViews:
             message=msg,
             countdown=hold.countdown(now),
             buttons=(GRAB, EXIT) if tk.ready else (EXIT,),
-            panel=panel,
-        )
-
-    def _relieve(self, rec):
-        """After a force or stall stop (the stream closed, the arm holding where it met
-        something): RELIEF_S of the joints it just came by, reversed, at their own pace. Logged;
-        a failure here leaves it holding."""
-        path = reversed_path(rec, 1.0, RELIEF_S)
-        if path is None or not _moved([(t, q) for t, q in zip(path.t, path.q, strict=True)]):
-            return
-        try:
-            path = av.same_turn(path, np.asarray(self._v._arm.raw_joints(), dtype=float))
-            self._log.warning(
-                f"approach: backing {RELIEF_S:g} s along the joints it came by, off what it met"
-            )
-            with self._labelled("relief", "approach: relief"):
-                self._v._execute(path, "approach: relief", speed_scale=1.0)
-        except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
-            self._log.error(f"approach: no relief move ({exc!r}): the arm holds")
-
-    def _screen(self, item, f, tk, hold, now, auto, retreat=False):
-        from .shelf_view import Screen
-
-        name = item.cls.capitalize()
-        exit_hint = "hold < or > to exit"
-        if auto is not None and auto > 0:
-            title = f"{name}: moving to it"
-            msg, hints, panel = "", (exit_hint,), f"Moving the gripper toward the {item.cls}."
-        elif auto is not None:
-            title, msg, hints, panel = f"{name}: backing out", "Backing out", (), "Backing out."
-        elif retreat:
-            title = f"{name}: {max(0.0, tk.s) * 100:.0f} cm to bring out"
-            msg = "Chair backing up" if tk.chair == "back" else ""
-            hints = ("v bring it out", exit_hint)
-            panel = f"Pull the joystick to bring the {item.cls} out."
-        else:  # the chair phase
-            title = f"{name}: drive up to it"
-            hints = ("^ drive forward", "v back", exit_hint)
-            if tk.ready:
-                msg, panel = "Grab ready", f"Grab ready: press Grab to pick up the {item.cls}."
-            elif tk.b < f.b_need - 0.005:
-                msg = "Drive forward"
-                panel = f"Push the joystick to drive closer to the {item.cls}."
-            elif tk.b >= f.b_max - 0.005:
-                msg, panel = f"Can't get closer to the {item.cls}", "Stop here."
-            else:
-                msg, panel = "", "Hold still."
-        buttons = (
-            (GRAB, EXIT)
-            if tk.ready and auto is None and not retreat
-            else (() if auto is not None and auto < 0 else (EXIT,))
-        )
-        phase = ap.RETREATING if (auto is not None and auto < 0) or retreat else ap.APPROACHING
-        return Screen(
-            phase,
-            title=title,
-            hints=hints,
-            message=msg,
-            countdown=None if auto is not None and auto < 0 else hold.countdown(now),
-            buttons=buttons,
             panel=panel,
         )

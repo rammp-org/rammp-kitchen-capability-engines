@@ -263,11 +263,13 @@ PARAMS = {
     "door_pin_behind_face_m": 0.019,
     # approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and
     # retreat"). approach_enabled: Grab starts an approach instead of the planned move in front of
-    # the item. 1 the intermediate: the tool streamed by itself (approach_speed_mps,
-    # approach_accel_mps2) straight from the look pose toward shelf_grab's grasp point, its
-    # orientation held, to approach_start_out_m in front of the front (or approach_reach_handoff_m
-    # from the arm's base axis). approach_chair off (the default): no chair motion at all, the grab
-    # straight from there, then back by the joints it went by. 2 with approach_chair, the drive-in:
+    # the item. 1 the intermediate: the tool moved by itself (at most approach_speed_mps) straight
+    # from the look pose toward shelf_grab's grasp point, its orientation held, to
+    # approach_start_out_m in front of the front (or approach_reach_handoff_m from the arm's base
+    # axis), as ONE joint trajectory of the joints the corridor check saw (no Cartesian stream;
+    # approach_accel_mps2 is the joystick follower's, unused by it). approach_chair off (the
+    # default): no chair motion at all, the grab straight from there, then back by the joints it
+    # went by. 2 with approach_chair, the drive-in:
     # the arm holds its joints and rides with the chair; the stick drives the chair as in ENABLED
     # (the MIB's active profile; its turn ignored), capped at 0.15 m/s and stopping by itself short
     # of contact (chair_fence; odometry: approach_odom_topic, approach_base_frame), until the
@@ -539,6 +541,8 @@ def _problems(cfg) -> list[str]:
             out.append("approach_enabled moves the arm on Grab: it needs grab_execute true")
         if cfg["row_views"] != "pan" or cfg["scan_mode"] != "lookat":
             out.append('approach_enabled wants scan_mode "lookat" and row_views "pan"')
+        if not cfg["lookat_level"]:  # its local IK: the look-at's goal, never cuRobo's free IK
+            out.append("approach_enabled wants lookat_level true (the look-at's local IK goal)")
         if not 0.0 < cfg["approach_max_joint_turn_deg"] <= 180.0:
             out.append("approach_max_joint_turn_deg must be in (0, 180]")
         if not cfg["approach_corridor_clear_m"] >= 0.0:

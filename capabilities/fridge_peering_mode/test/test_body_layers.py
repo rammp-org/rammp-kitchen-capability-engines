@@ -163,3 +163,24 @@ def test_out_of_the_look_at_without_passing_over_the_forearm(arm):
     assert up.ok and up.forearm_m >= 0.05 and up.person_m >= bl.PERSON_CLEAR_M
     # and its reverse, the way back
     assert bl.check_path(paths["J2, J6 first, then the rest"].q[::-1], arm, forearm=fa).ok
+
+
+# the twin's run of c904d3b (12-08, 19-chair-c904d3b): the look-at, and the line's end as the
+# sim's IK gave it, J3 wrapped to +3.0149 for -3.2683
+C904_LOOKAT = np.array([0.5236, -1.9579, -2.7498, -2.1849, -0.3495, -1.3180, 1.9323])
+C904_LINE_END = np.array([0.1060, -0.7997, 3.0149, -2.2469, -0.9127, 0.0893, 2.3498])
+
+
+def test_a_wrapped_line_end_is_checked_the_short_way(arm):
+    fa = bl.forearm_boxes(FOREARM)
+    got = bl.check_path([C904_LOOKAT, C904_LINE_END], arm, forearm=fa)
+    assert got.person_m == pytest.approx(0.105, abs=0.003) and got.person_m >= bl.PERSON_CLEAR_M
+    # as a joint line it still passes 3.0 cm over the forearm (its rule: no nearer than the
+    # look-at's 5.2 less 5 mm); the line itself is the corridor's joints, checked as they run
+    assert not got.ok and "forearm" in got.why and "person/" not in got.why
+    assert got.forearm_m == pytest.approx(0.030, abs=0.003)
+    # the long way (J3 +330 deg, as c904d3b's densify swept it): through the person
+    long_way = np.linspace(C904_LOOKAT, C904_LINE_END, 4)
+    long_way[:, 2] = np.linspace(C904_LOOKAT[2], C904_LINE_END[2], 4)  # 110 deg steps, upward
+    bad = bl.check_path(long_way, arm, forearm=fa)
+    assert not bad.ok and bad.person_m < 0.0

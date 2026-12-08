@@ -634,10 +634,11 @@ class _ArmMoves:
         pos, quat = self.tool_goal(q_front)
         return self._arm.plan_to_pose(pos, quat, start)
 
-    def _execute(self, plan, label: str, speed_scale=None):
+    def _execute(self, plan, label: str, speed_scale=None, monitor=None):
         """Run a cuRobo plan on the driver (at speed_scale, default arm.go_to_speed_scale). Seconds
         from the call to the first feedback of the moving arm (None if none came). Raises
-        EngineError on a failure."""
+        EngineError on a failure. `monitor`: polled while it runs (arm.execute_joint_trajectory's);
+        true stops the arm where it is, and that is no failure."""
         turn = path_turn(plan.q)
         if turn > MAX_PATH_TURN_RAD:
             raise refused(
@@ -652,18 +653,44 @@ class _ArmMoves:
             if not first:
                 first.append(time.monotonic())
 
+        stopped = []
+        extra = {}
+        if monitor is not None:
+
+            def watch():
+                if monitor():
+                    stopped.append(time.monotonic())
+                    return True
+                return False
+
+            extra["monitor"] = watch
         t0 = time.monotonic()
-        res = self._arm.execute_joint_trajectory(
-            list(rammp_arm.JOINTS),
-            [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
-            speed_scale=max(
-                0.01, rammp_arm.GO_TO_SPEED_SCALE if speed_scale is None else speed_scale
-            ),
-            feedback=feedback,
-        )
-        if res.error_code != 0:
+        with self._label("plan", label):
+            res = self._arm.execute_joint_trajectory(
+                list(rammp_arm.JOINTS),
+                [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
+                speed_scale=max(
+                    0.01, rammp_arm.GO_TO_SPEED_SCALE if speed_scale is None else speed_scale
+                ),
+                feedback=feedback,
+                **extra,
+            )
+        if res.error_code != 0 and not stopped:
             raise refused(f"{label}: {res.error_string or f'driver error {res.error_code}'}")
         return (first[0] - t0) if first else None
+
+    @property
+    def guarded(self) -> bool:
+        """The arm is a move_guard.GuardedArm (the approach): every move body-checked, no cuRobo
+        free IK, no driver-planned preset."""
+        return hasattr(self._arm, "check_path")
+
+    def _label(self, kind, label):
+        """The guard's log label for the moves sent inside (an outer one, base_follow's, kept)."""
+        from contextlib import nullcontext
+
+        lab = getattr(self._arm, "labelled", None)
+        return nullcontext() if lab is None else lab(kind, label, keep=True)
 
     def _unwind_if(self, why: str) -> bool:
         """Turn the joints cuRobo said are inside their limit margin out of it. True if it did."""
@@ -760,6 +787,7 @@ class _ArmMoves:
                 fridge_boxes(self._front, self._cfg) if lv is not None else (),
                 self._lookat_speed_scale(),
                 self._log,
+                free_ik=not self.guarded,
             )
             dt = time.monotonic() - t0
             shift = float(np.linalg.norm(np.asarray(p) - np.asarray(cands[0])))
@@ -1056,7 +1084,7 @@ class _ArmMoves:
             return
         for attempt in (1, 2):
             self._base_ok()
-            if self._arm.go_to_preset(self.home_preset):
+            if self._go_home():
                 self._at = None
                 return
             why = str(self._arm.last_error)
@@ -1176,10 +1204,32 @@ class _ArmMoves:
         if not ok:
             raise refused(f"home: onto the look-at's end: {why}")
 
+    def _go_home(self) -> bool:
+        """The home preset; guarded (the approach), cuRobo's plan_to_joints to home_joints_rad
+        instead, body-checked by the guard when it runs (go_to_preset is planned by the driver,
+        unseen). False (last_error why) when it fails or is refused."""
+        if not self.guarded:
+            return bool(self._arm.go_to_preset(self.home_preset))
+        if self.home_joints is None:
+            self._log.warning("home: home_joints_rad unset: no checked move home")
+            return False
+        q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+        goal = q_now + wrapped(self.home_joints - q_now)  # the short way round
+        plan = self._arm.plan_to_joints(goal, q_now)
+        if not plan.success:
+            self._log.warning(f"home: no cuRobo plan to home_joints_rad: {plan.message}")
+            return False
+        try:
+            self._execute(plan, f"home ({self.home_preset}'s joints, planned)")
+        except EngineError as exc:
+            self._log.warning(f"home: {exc}")
+            return False
+        return True
+
     def _try_preset(self, label) -> bool:
         self._base_ok()
         self._log.info(f"{label} ({self.home_preset})")
-        if self._arm.go_to_preset(self.home_preset):
+        if self._go_home():
             self._at = None
             self._log.info(f"{label}: done")
             return True
@@ -1194,12 +1244,29 @@ class _ArmMoves:
         T[:3, 3] = T[:3, 3] - self.lookat_backoff * n
         G = T @ self._T_cam_G
         self._log.info(f"home: backing the camera off {self.lookat_backoff:.2f} m")
-        plan = self._arm.plan_to_pose(
-            G[:3, 3], geo.matrix_to_quat(G[:3, :3]), self._arm.raw_joints()
-        )
+        if self.guarded:  # a local IK goal on the arm's branch: never cuRobo's free IK
+            if self._level is None:
+                raise refused("no local IK for the back-off (no arm chain)")
+            q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+            q_goal, why = self._level.goal(T, q_now)
+            if q_goal is None:
+                raise refused(f"no local IK for the back-off: {why}")
+            plan = self._arm.plan_to_joints(q_goal, q_now)
+        else:
+            plan = self._arm.plan_to_pose(
+                G[:3, 3], geo.matrix_to_quat(G[:3, :3]), self._arm.raw_joints()
+            )
         if not plan.success:
             raise refused(f"no plan for the back-off: {plan.message}")
         self._execute(plan, "home (the back-off)", speed)
+
+
+def wrapped(dq):
+    """A joint step with the continuous joints' wrapped to (-pi, pi]."""
+    dq = np.array(dq, dtype=float)
+    c = rammp_arm.CONTINUOUS
+    dq[c] = (dq[c] + np.pi) % (2 * np.pi) - np.pi
+    return dq
 
 
 def joint_distance(q_a, q_b) -> float:

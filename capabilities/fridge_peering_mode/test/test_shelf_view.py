@@ -436,6 +436,26 @@ def test_a_grab_that_cannot_be_planned_lets_the_user_choose_again():
     assert any(s.message == "Can't reach the cup" for _, s in io.screens)
 
 
+def test_a_refused_approach_shows_why_on_the_panel_for_a_few_seconds():
+    # twin 12-08 (c904d3b): every grab refused, the panel back to "Choose an item..." with no reason
+    views = FakeViews()
+    note = "Can't reach without passing over your arm"
+
+    def refused(it):
+        views.calls.append(("grab", it.item_id))
+        views.grab_note, views.grab_why = note, "half_arm_2_link 3.7 cm from the user's forearm"
+        return None
+
+    views.grab = refused
+    io = FakeIo(buttons=[(1.0, sv.GRAB)], stick=script((12.0, (0.0, 0.0)), (20.0, (1.0, 0.0))))
+    run(views, io)
+    after = [(t, s) for t, s in io.screens if s.phase == sv.CHOOSING and t >= 1.0]
+    shown = [t for t, s in after if s.panel == note and s.message == note]
+    assert shown and min(shown) - 1.0 < 0.2 and max(shown) - 1.0 >= sv.Settings().refusal_s - 0.2
+    assert any(s.panel == sv.CHOOSE_TEXT for t, s in after if t > 1.0 + sv.Settings().refusal_s)
+    assert any("forearm" in m for m in io.logs)  # the reason itself, logged
+
+
 class ApproachingViews(FakeViews):
     """grab() as base_follow.ApproachViews answers it: "back" (pulled back to the line's start)
     the first time, then "exit" (held sideways: it backed out by itself)."""

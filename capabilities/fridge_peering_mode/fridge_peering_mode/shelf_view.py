@@ -93,6 +93,7 @@ class Settings:
     loop_s: float = 1.0 / 30.0  # the joystick's rate
     progress_s: float = 5.0  # progress at least this often (R6: the orchestrator's 120 s)
     note_s: float = 3.0  # a note ("Can't reach the bottom row") stays on the feed this long
+    refusal_s: float = 5.0  # a refused grab's reason stays on the feed and the panel this long
     redetect: bool = True  # re-detect each row reached and drop the items gone
     match_m: float = 0.06  # a re-detected item within this of a known one is that one
     arm_point: tuple = (0.0, 0.0, 0.0)  # the arm's base in S: the first row is the closest to it
@@ -231,13 +232,19 @@ class ShelfView:
         if pose is not None and pose.get("ended") == "exit":  # approach: exit after backing out
             return self._exit(pose.get("why", "approach_exit"))
         if pose is not None and pose.get("ended") == "back":  # approach: pulled back to the start
+            note = getattr(self.views, "grab_note", "")
+            if note:  # backed out after a refusal: why, for a few seconds
+                self._set_note(note, self.s.refusal_s)
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
         if pose is None:  # no plan to it: nothing moved, choose again
             why = getattr(self.views, "grab_why", "") or "no plan to it"
             self.io.warn(f"shelf view: {item.item_id} not grabbed, nothing moved: {why}")
-            self._set_note(getattr(self.views, "grab_note", "") or f"Can't reach the {item.cls}")
+            self._set_note(
+                getattr(self.views, "grab_note", "") or f"Can't reach the {item.cls}",
+                self.s.refusal_s,
+            )
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
@@ -314,12 +321,15 @@ class ShelfView:
             self._last_progress, self._phase = now, phase
             self.io.progress(phase, pct, message)
 
-    def _set_note(self, text: str) -> None:
-        self._note, self._note_until = text, self.io.now() + self.s.note_s
+    def _set_note(self, text: str, seconds: float | None = None) -> None:
+        """`text` on the feed (and, choosing, the panel) for `seconds` (note_s)."""
+        self._note = text
+        self._note_until = self.io.now() + (self.s.note_s if seconds is None else seconds)
 
     def _show(self, phase: str, message: str = "", panel: str = "") -> None:
-        if not message and self._note and self.io.now() < self._note_until:
-            message = self._note
+        note = self._note if self._note and self.io.now() < self._note_until else ""
+        if not message and note:
+            message = note
         sh = self.shelf
         if sh is None or sh.empty or phase in (SCANNING, EXITING, LET_GO):
             self.io.show(Screen(phase, message=message, panel=panel or message))
@@ -346,7 +356,7 @@ class ShelfView:
                 still=still,
                 crop=crop,
                 buttons=(GRAB, EXIT) if phase == CHOOSING else (),
-                panel=panel or (CHOOSE_TEXT if phase == CHOOSING else message),
+                panel=panel or ((note or CHOOSE_TEXT) if phase == CHOOSING else message),
             )
         )
 

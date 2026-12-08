@@ -173,9 +173,13 @@ def make(arm, T_cam_G, tool_z: float, log):
 def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik=True):
     """The look-at's plan to the camera at T_S_cam (the tool at T_S_G), from `start`. With a Level
     `lv`: to the joints of a local IK from start (plan_to_joints), else plan_to_pose; then
-    levelled (logged). Without one: plan_to_pose, as it was. `free_ik` False (the approach): never
-    plan_to_pose (cuRobo's own IK, which can pick another branch: chair 12-08, from J4 at -142 deg
-    "close to Chris's space"): no local goal or no joint plan is a failed plan."""
+    levelled (logged). Without one: plan_to_pose, as it was. `free_ik` False (the approach's
+    guarded session, move_guard): never plan_to_pose (cuRobo's own IK, which can pick another
+    branch: chair 12-08, from J4 at -142 deg "close to Chris's space", and a5edf33's 37 deg
+    look-at after "no joint plan (GRAPH_FAIL)"): to the local goal by the levelled plan_to_joints,
+    else by a joint path (base_follow.joint_paths: a joint line, or some joints first) clear of
+    the fridge's `boxes` (blocked); each body-checked before it is chosen (arm.check_path, kind
+    "preview": 10 cm from the user). None of them: a failed plan."""
     from types import SimpleNamespace
 
     from . import geometry as geo
@@ -191,17 +195,57 @@ def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik
         return by_pose() if free_ik else failed("no local IK (no arm chain)")
     q_goal, why = lv.goal(T_S_cam, start)
     plan = arm.plan_to_joints(q_goal, start) if q_goal is not None else None
-    if plan is None or not plan.success:
-        text = f"no local IK goal ({why})" if q_goal is None else f"no joint plan ({plan.message})"
-        if not free_ik:
-            return failed(text)
-        log.info(f"look-at: {text}: cuRobo's own IK")
-        plan = by_pose()
-    if not plan.success:
-        return plan
-    out = lv.level(plan, boxes, speed_scale)
-    log.info(f"look-at: {describe(out)}")
-    return out.plan
+    if free_ik:
+        if plan is None or not plan.success:
+            text = (
+                f"no local IK goal ({why})" if q_goal is None else f"no joint plan ({plan.message})"
+            )
+            log.info(f"look-at: {text}: cuRobo's own IK")
+            plan = by_pose()
+        if not plan.success:
+            return plan
+        out = lv.level(plan, boxes, speed_scale)
+        log.info(f"look-at: {describe(out)}")
+        return out.plan
+    if q_goal is None:
+        return failed(f"no local IK goal ({why})")
+    return _guarded(arm, lv, plan, start, q_goal, boxes, speed_scale, log, failed)
+
+
+def _guarded(arm, lv, plan, start, q_goal, boxes, speed_scale, log, failed):
+    """plan_lookat's choice with free_ik False: the first of the levelled plan_to_joints and the
+    joint paths to q_goal that passes the body check (and, a joint path, the fridge's boxes)."""
+    from .base_follow import JOINT_PATH_SPEED_RAD_S, joint_paths
+    from .body_layers import densify
+    from .move_guard import MoveRefused
+
+    check = getattr(arm, "check_path", None)
+    cands = []
+    if plan is not None and plan.success:
+        out = lv.level(plan, boxes, speed_scale)
+        log.info(f"look-at: {describe(out)}")
+        cands.append(("cuRobo's plan_to_joints", out.plan))
+    else:
+        log.info(f"look-at: no joint plan ({getattr(plan, 'message', '')}): joint paths instead")
+    # timed so that, run at speed_scale, the largest joint goes at JOINT_PATH_SPEED_RAD_S
+    speed = JOINT_PATH_SPEED_RAD_S / max(float(speed_scale), 1e-3)
+    cands += list(joint_paths(start, q_goal, speed))
+    whys = []
+    for name, path in cands:
+        if name != "cuRobo's plan_to_joints":
+            hit = lv.blocked(densify(path.q), boxes)
+            if hit:
+                whys.append(f"{name}: the tool reaches {hit}")
+                continue
+        if check is not None:
+            try:
+                check(np.asarray(path.q, dtype=float), f"look-at: by {name}", "preview")
+            except MoveRefused as e:
+                whys.append(str(e))
+                continue
+        log.info(f"look-at: by {name}")
+        return path
+    return failed("no move to the look-at clears the user and the fridge: " + "; ".join(whys))
 
 
 def camera_in_ee(T_cam_G, tool_z: float) -> np.ndarray:
