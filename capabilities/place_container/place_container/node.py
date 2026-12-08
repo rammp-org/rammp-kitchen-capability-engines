@@ -838,7 +838,8 @@ class Capability(CapabilityEngine):
             self.cfg["curobo_check"] = saved
         n_ok = sum(1 for a in out if a and a[0])
         n_done = sum(1 for a in out if a is not None)
-        mode = " (greedy: nearest the arm first, stop at the first that plans)" if greedy else ""
+        first = "nearest the preferred spot" if self._preferred_spot() else "nearest the arm"
+        mode = f" (greedy: {first} first, stop at the first that plans)" if greedy else ""
         self.get_logger().info(
             f"place_here: reach filter{mode}: "
             f"{n_ok} of {n_done} checked spots plan ({len(out) - n_done} not checked"
