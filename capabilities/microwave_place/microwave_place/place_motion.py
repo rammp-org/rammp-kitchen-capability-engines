@@ -1223,6 +1223,15 @@ def plan_side_shift(model, checker, q0, shift_m, cfg):
     return line
 
 
+def fit_moved(a, b):
+    """How far the located opening moved between two fits (microwave_detection.fit_interior's): (the placement
+    point's distance, m; the insertion axis's turn about vertical, deg)."""
+    d = float(np.linalg.norm(np.asarray(a["point"], dtype=float) - np.asarray(b["point"], dtype=float)))
+    na, nb = (np.asarray(f["insertion_axis"], dtype=float)[:2] for f in (a, b))
+    turn = float(np.degrees(np.arctan2(na[0] * nb[1] - na[1] * nb[0], na @ nb)))
+    return d, abs(turn)
+
+
 def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
     """For each stand-off of insert_out_m in turn (the pre-insert pose: the box that far outside the outer front, - =
     already in the mouth; a shorter one keeps the arm less folded when the chair is close), each of side_shifts_cm
@@ -1231,11 +1240,22 @@ def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
     every stage wins: (cand, with cand["shift"] the side shift's joints; cuRobo's plan; plan_place_in's result;
     attempts). Refused listing every attempt."""
     c, attempts = cfg, []
+    budget, t0 = float(c.get("search_budget_s", 0.0)), time.monotonic()
     for out in c.get("insert_out_m", [INSERT_OUT]):
         for s_cm in c["side_shifts_cm"]:
             for off in c["heading_offsets_deg"]:
                 tried = dict(shift_cm=float(s_cm), offset_deg=float(off), insert_out_cm=cm(out))
                 tag = f"stand-off {cm(out):+.0f} cm, shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
+                if budget > 0 and time.monotonic() - t0 > budget:
+                    raise Refused(
+                        f"nothing passed in the {budget:.0f} s search budget ({len(attempts)} tried; "
+                        "search_budget_s): "
+                        + "; ".join(
+                            f"shift {a['shift_cm']:+.0f} heading {a['offset_deg']:+.0f} stand-off "
+                            f"{a['insert_out_cm']:+.0f} {a['stage']}: {a['reason']}"
+                            for a in attempts
+                        )
+                    )
                 try:
                     shift = plan_side_shift(model, checker, q0, float(s_cm) / 100.0, c)
                     if c.get("pitch_up_deg", 0.0) > 0:

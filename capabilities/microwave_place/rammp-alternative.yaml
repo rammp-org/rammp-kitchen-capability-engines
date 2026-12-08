@@ -98,6 +98,13 @@ params:
   # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
   # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
   insert_out_m: [0.03, -0.03]
+  # the search gives up (refused, nothing moved) after this long (s) without a candidate that passes; 0 = no limit
+  search_budget_s: 120.0
+  # before moving, locate the opening again; refuse (nothing moved) if it is more than recheck_m / recheck_deg from
+  # the fit the plan was made on (the chair rolled, or the fit was off)
+  recheck_before_move: true
+  recheck_m: 0.01
+  recheck_deg: 2.0
   # the whole oven from the cavity fit (collision_world): the hollow cavity and the open door at true size on the
   # arm model, every leg from the side shift to the back-out checked against them with the container in the hand;
   # cuRobo gets the oven's body and the door. false: the scene's microwave box and door.json's door, first motion only

@@ -152,11 +152,14 @@ def test_place_refusal_stops_before_planning(reply):
     capability = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "Capability")
     place = next(item for item in capability.body if isinstance(item, ast.FunctionDef) and item.name == "_place")
     motion = SimpleNamespace(Refused=Refused, Checker=Mock(), search_place=Mock())
-    scope.update(np=np, place_motion=motion, door_common=SimpleNamespace(planner_obstacles=planner_obstacles))
+    scope.update(
+        np=np, place_motion=motion, door_common=SimpleNamespace(planner_obstacles=planner_obstacles), HOLDING_MIN=0.05
+    )
     function(NODE, "_place_obstacles", scope)
     exec(compile(ast.Module(body=[place], type_ignores=[]), str(NODE), "exec"), scope)
     arm = Mock()
     arm.raw_joints.return_value = [0] * 7
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)  # holding the container
     arm.set_obstacles.side_effect = [reply, (True, "cleared")]
     box = {"name": "microwave", "position": [0, 0, 1], "dims": [1, 1, 1]}
     node = SimpleNamespace(cfg={}, arm=arm, _oven_obstacles=Mock(return_value=(None, None, [box], [box], {}, "now")))
