@@ -190,6 +190,11 @@ PARAMS = {
     "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
     "closer": 0.02,
+    # after the gripper opens on the glass, the hand pitched this far nose-down (deg, about the tool frame) before
+    # the level back-out, so the container slides off the fingers. 0: straight back out. With grab_container's brim
+    # pinch (a finger above the brim, one below) the 10 deg pitch pressed the upper finger onto the brim and the
+    # back-out dragged the container toward the opening (gen_1_5, 2026-12-08 17:23 UTC)
+    "release_tilt_deg": 0.0,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
     # (0 and to the right: a hand-guided place on gen_1_5, 2026-12-08, came in from the right at -35 to -12 deg)
     "heading_offsets_deg": [0.0, -15.0, -30.0],
@@ -218,6 +223,10 @@ PARAMS = {
     "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_pullback_m": 0.05,
+    # take_out: added to the container point the wrist camera finds (m, arm_mount x, y, z) before the grasp is
+    # planned: the wrist camera's hand-eye calibration error. gen_1_5 (2026-12-08): the wrist camera reads 2.1 cm to
+    # the left, so [0.0, -0.021, 0.0] there; [0, 0, 0] = none
+    "wrist_offset_m": [0.0, 0.0, 0.0],
     # Saved viewing configuration: arm_joint_1..7 in radians, captured 2026-11-11.
     "take_home_joints": [
         -2.9723690063395423,
@@ -820,7 +829,14 @@ class Capability(CapabilityEngine):
             log,
             ctx.checkpoint,
         )
-        cand = take_out.grasp_pose(model, q0, rim["point"], c["reach_in"], c["grasp_depth"], c["grasp_up"])
+        offset = np.asarray(c.get("wrist_offset_m", [0.0, 0.0, 0.0]), dtype=float)
+        point = np.asarray(rim["point"], dtype=float) + offset
+        if np.any(offset):
+            log(
+                f"take_out: the wrist camera's container point moved by {np.round(offset * 100, 1).tolist()} cm "
+                "(wrist_offset_m, its hand-eye calibration)"
+            )
+        cand = take_out.grasp_pose(model, q0, point, c["reach_in"], c["grasp_depth"], c["grasp_up"])
         ctx.progress("plan", 0.0)
         ctx.checkpoint()
         legs = take_out.plan_take_out(self.arm, model, q0, cand, c)

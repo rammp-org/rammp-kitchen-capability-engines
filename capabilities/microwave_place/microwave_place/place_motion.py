@@ -1110,7 +1110,7 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
     # the release and back-out, from where the model has the lowering stop
     i_hold = contact_index(descent, floor_z, BOX_BELOW if held is None else CONTAINER_BELOW)
     q_hold = descent[1][i_hold]
-    tilt_line = plan_tilt(model, q_hold, RELEASE_TILT_DEG + cfg.get("pitch_up_deg", 0.0))
+    tilt_line = plan_tilt(model, q_hold, cfg.get("release_tilt_deg", RELEASE_TILT_DEG) + cfg.get("pitch_up_deg", 0.0))
     back = plan_level_back_out(model, tilt_line[-1], pre)
     if held is not None:
         released = RELEASE_OPEN * GRIPPER_FULL_RAD
@@ -1483,11 +1483,9 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
         # 2. the tilt, in impedance
         ctx.progress("tilt", 0.0)
         q = np.asarray(arm.raw_joints(), dtype=float)
-        tilt = plan_tilt(model, q, RELEASE_TILT_DEG + c.get("pitch_up_deg", 0.0))
-        log(
-            f"-> release tilt: the hand {RELEASE_TILT_DEG + c.get('pitch_up_deg', 0.0):g} deg nose-down about the "
-            "tool frame (impedance)"
-        )
+        tilt_deg = c.get("release_tilt_deg", RELEASE_TILT_DEG) + c.get("pitch_up_deg", 0.0)
+        tilt = plan_tilt(model, q, tilt_deg)
+        log(f"-> release tilt: the hand {tilt_deg:g} deg nose-down about the " "tool frame (impedance)")
         ok = arm.move_joints(tilt[1:], speed_scale=TILT_SPEED_SCALE, impedance=compliant(c["gains"]))
         wait_still(arm, STILL_AFTER_S)
     finally:
