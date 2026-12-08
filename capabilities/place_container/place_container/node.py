@@ -1041,7 +1041,10 @@ class Capability(CapabilityEngine):
                     ctx.progress("reset", 0.0)
                     try:
                         self._reset(model, {"execute": True, "empty": True}, True, log)
-                    except plan.Refused as e:  # the container is down: say so, don't go back to the picker
+                    except plan.Refused as e:
+                        if "STOPPED" in str(e):  # the reset moved and was stopped (e-stop, an aborted goal): a failure
+                            raise
+                        # refused before it moved: the container is down, say so, don't go back to the picker
                         self.get_logger().warning(f"place_here: placed, but not back at the start: {e}")
                         result = {**result, "not_back": str(e)}
                 return result
