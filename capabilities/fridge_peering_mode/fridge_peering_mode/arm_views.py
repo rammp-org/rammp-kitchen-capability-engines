@@ -332,8 +332,12 @@ class ArmViews:
         return T[:3, 3], geo.matrix_to_quat(T[:3, :3])
 
     def _push_world(self, label: str) -> None:
-        if self._world is not None:
-            self._world.push(fridge_boxes(self._front, self._cfg), label)
+        """The fridge's boxes in cuRobo's world before a plan; refused, nothing is planned (the
+        views run inside the fridge's opening)."""
+        if self._world is not None and not self._world.push(
+            fridge_boxes(self._front, self._cfg), label
+        ):
+            raise refused(f"{label}: cuRobo did not take the fridge's collision boxes")
 
     def _plan_pose(self, q_front, start):
         pos, quat = self.tool_goal(q_front)
