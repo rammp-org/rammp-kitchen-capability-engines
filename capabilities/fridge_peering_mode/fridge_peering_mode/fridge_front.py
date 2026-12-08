@@ -16,7 +16,7 @@ From the best `front_class` object (has_pose, score >= front_min_score), in arm.
   origin     the box's centre moved back along n to its near extent along n, then front_offset_m
              along n (+ = into the fridge): the plane of the front, at the box's centre height and
              across
-  axes       the plane detector's convention (plane_follow.detector_rotation): z = n, y = world
+  axes       the plane detector's convention (geometry.detector_rotation): z = n, y = world
              down, x = y cross z (right, as seen from the robot)
   width,     the box's extent along x and along up
   height
@@ -38,7 +38,6 @@ import rammp_arm
 from tf2_ros import TransformException
 
 from . import geometry as geo
-from . import plane_follow as pf
 
 FRONT_NORMALS = ("robot_forward", "box_face", "from_arm")
 
@@ -76,7 +75,7 @@ def front_from_box(c_S, R_S_box, size, n, up, offset=0.0) -> dict:
     c_S, size = np.asarray(c_S, dtype=float), np.asarray(size, dtype=float)
     half = np.abs(R_S_box.T @ n) @ (size / 2.0)  # the box's half extent along n
     origin = c_S - (half - offset) * n
-    R = pf.detector_rotation(n, up)
+    R = geo.detector_rotation(n, up)
     return dict(
         origin=origin,
         R=R,
@@ -84,6 +83,21 @@ def front_from_box(c_S, R_S_box, size, n, up, offset=0.0) -> dict:
         width=float(np.abs(R_S_box.T @ R[:, 0]) @ size),
         height=float(np.abs(R_S_box.T @ up) @ size),
         depth=float(2.0 * half),
+    )
+
+
+def average_fronts(fronts) -> dict:
+    """One front from several estimates of it (front_from_box dicts): the mean origin, normal (made
+    level again), width, height and depth, its axes rebuilt. Shelf view holds this for a run."""
+    up = -np.asarray(fronts[0]["R"], dtype=float)[:, 1]
+    n = level_unit(np.sum([np.asarray(f["normal"], dtype=float) for f in fronts], axis=0), up)
+    return dict(
+        origin=np.mean([np.asarray(f["origin"], dtype=float) for f in fronts], axis=0),
+        R=geo.detector_rotation(n, up),
+        normal=n,
+        width=float(np.mean([f["width"] for f in fronts])),
+        height=float(np.mean([f["height"] for f in fronts])),
+        depth=float(np.mean([f["depth"] for f in fronts])),
     )
 
 
@@ -95,7 +109,9 @@ def candidates(msg, cls: str, min_score: float):
     return [
         o
         for o in msg.objects
-        if o.perception_class == cls and o.has_pose and o.score >= min_score
+        if o.perception_class == cls
+        and o.has_pose
+        and o.score >= min_score
         and min(o.size.x, o.size.y, o.size.z) > 0.0
     ]
 
@@ -139,7 +155,10 @@ class FrontTracker:
         self._tfb = TransformBroadcaster(node)
         group = ReentrantCallbackGroup()
         node.create_subscription(
-            ObjectDetections, self.topic, self._on_dets, qos_profile_sensor_data,
+            ObjectDetections,
+            self.topic,
+            self._on_dets,
+            qos_profile_sensor_data,
             callback_group=group,
         )
         node.create_timer(1.0 / float(cfg["front_tf_hz"]), self._publish, callback_group=group)
@@ -221,6 +240,29 @@ class FrontTracker:
         front, t, iid = got
         age = time.monotonic() - t
         return (front, age, iid) if age <= limit else None
+
+    def hold(self, ctx, frames: int, wait_s: float):
+        """The front averaged over up to `frames` estimates (each a new one, at most
+        front_max_age_s old) seen within wait_s, honouring pause and cancel: (front, how many,
+        instance_id), or None. Shelf view holds it for the whole run (the arm in front of the
+        fridge hides it from the scene camera)."""
+        deadline = time.monotonic() + wait_s
+        got, seen = [], None
+        while len(got) < frames and time.monotonic() <= deadline:
+            with self._lock:
+                latest = self._latest
+            if (
+                latest is not None
+                and latest[1] != seen
+                and (time.monotonic() - latest[1] <= self.max_age_s)
+            ):
+                seen = latest[1]
+                got.append(latest)
+            ctx.checkpoint()
+            time.sleep(0.05)
+        if not got:
+            return None
+        return average_fronts([g[0] for g in got]), len(got), got[-1][2]
 
     def wait(self, ctx, wait_s: float):
         """latest(), polled for up to wait_s (honouring pause and cancel)."""

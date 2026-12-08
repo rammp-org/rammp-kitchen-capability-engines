@@ -12,9 +12,14 @@ chair stays still (the MIB stops it 300 ms after the last setpoint, and stays in
   check   still ours: MibStatus SHARED and fresh (base_status_timeout_s), and ControlStatus has
           not moved on (another node's grant, a revoke, the e-stop, our own exit).
   exit    /base/release_control (one reliable call: from SHARED it stops the chair and drops to
-          IDLE), then DISABLE repeated until IDLE (at most DISABLE_TRIES). Every exit lands in
-          IDLE: the user re-enables driving from the joystick. Never DISABLE unless SHARED was
-          asked for (it would stop a user driving in ENABLED).
+          IDLE), then DISABLE repeated until IDLE (at most DISABLE_TRIES). A stop, a cancel or a
+          failure lands in IDLE: the user re-enables driving from the joystick. Never DISABLE
+          unless SHARED was asked for (it would stop a user driving in ENABLED).
+  hand    shelf view's exit, once the arm is home and the stick has been centred: exit, then
+  back    from IDLE, DriveCommand ENABLE repeated until ENABLED (at most ENABLE_TRIES): the
+          joystick drives again with no press on the HMI. The MIB does not check the stick on
+          ENABLE (a held stick drives the chair at once), so ENABLE waits for the caller's
+          ready() and is never sent once the action is cancelled.
 
 Every endpoint is the node's, made once at startup: the MIB's docs found subscriptions that are
 made and destroyed repeatedly sometimes never match. MibStatus and DriveCommand are best effort
@@ -30,10 +35,17 @@ REPEAT_S = 0.5  # DriveCommand repeat period (MibStatus ticks every 500 ms)
 CALL_TIMEOUT_S = 3.0
 SERVICE_WAIT_S = 2.0
 DISABLE_TRIES = 10  # DISABLE repeats on the way out, then no more (the release stopped it)
+ENABLE_TRIES = 10  # ENABLE repeats on a hand-back
 
 STATE_NAMES = {
-    0: "INITIALIZING", 1: "IDLE", 2: "ENABLED", 3: "ERROR", 4: "AUTONOMOUS", 5: "SHARED",
-    6: "ESTOP", 7: "PUSH_ASSIST",
+    0: "INITIALIZING",
+    1: "IDLE",
+    2: "ENABLED",
+    3: "ERROR",
+    4: "AUTONOMOUS",
+    5: "SHARED",
+    6: "ESTOP",
+    7: "PUSH_ASSIST",
 }
 
 
@@ -214,6 +226,41 @@ class SharedBase:
                 if self.state != idle:
                     self._wanted = (self.DriveCommand.REQUEST_DISABLE, idle, DISABLE_TRIES)
             self._repeat()
-            self._log.info(
-                "base: released; it goes to IDLE -- re-enable driving from the joystick"
-            )
+            self._log.info("base: released; it goes to IDLE -- re-enable driving from the joystick")
+
+    def hand_back(self, ready, cancelled, timeout_s: float) -> str:
+        """Release the base (exit()), then ENABLE it from IDLE: the joystick drives the chair
+        again. Call only once the arm is home and the stick has been centred (R5). `ready()`:
+        whether the stick is still centred (ENABLE waits for it); `cancelled()`: nothing more is
+        sent once it is true. '' once ENABLED, else why not (the base is left IDLE: the user
+        re-enables driving from the joystick). Never raises."""
+        S = self.MibStatus
+        self.exit()
+        deadline = time.monotonic() + timeout_s
+
+        def wait_for(cond, what):
+            while not cond():
+                if cancelled():
+                    return f"cancelled while waiting for {what}"
+                if time.monotonic() > deadline:
+                    return f"no {what} within {timeout_s:g} s (the base is {self.state_name()})"
+                time.sleep(0.05)
+            return ""
+
+        why = wait_for(lambda: self.state == S.SYSTEM_STATE_IDLE, "IDLE") or wait_for(
+            ready, "centred stick"
+        )
+        if why:
+            self._log.warning(f"base: not handed back: {why}")
+            return why
+        with self._lock:
+            self._wanted = (self.DriveCommand.REQUEST_ENABLE, S.SYSTEM_STATE_ENABLED, ENABLE_TRIES)
+        self._repeat()
+        why = wait_for(lambda: self.state == S.SYSTEM_STATE_ENABLED, "ENABLED")
+        with self._lock:
+            self._wanted = None
+        if why:
+            self._log.warning(f"base: not handed back: {why}")
+            return why
+        self._log.info("base: ENABLED -- the joystick drives the chair again")
+        return ""

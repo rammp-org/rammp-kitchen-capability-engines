@@ -3,7 +3,7 @@
 <package format="3">
   <name>fridge_peering_mode</name>
   <version>0.1.0</version>
-  <description>Look inside the open fridge with the wrist camera (scene homing, back-wall homing, joystick teleop on the wall) and take an object out of it by label (SAM 3)</description>
+  <description>Shelf view of an open fridge: the wrist camera scans it (SAM 3), the user steps between the items with the wheelchair joystick, then the arm stops in front of the one to grab, or goes home</description>
   <maintainer email="TODO@example.com">TODO</maintainer>
   <license>Proprietary</license>
 
@@ -15,12 +15,13 @@
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>rammp_perception_interfaces</exec_depend>
   <exec_depend>rammp_peripheral_interfaces</exec_depend>
   <exec_depend>rammp_base_interfaces</exec_depend>
   <exec_depend>rammp_common_interfaces</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
-  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

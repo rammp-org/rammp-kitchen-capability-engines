@@ -1,0 +1,332 @@
+"""Shelf view's ROS side of shelf_view.Io, and the wrist feed it draws on.
+
+  Heartbeat  the action's ctx, its last progress() re-sent every progress_period_s while nothing
+             else is: the orchestrator cancels a run silent for 120 s (R6), and a planned move or
+             a final notice can block the run's own loop longer than that period.
+  RosIo      the joystick (XYTwist on joystick_topic, best effort; a sample older than
+             joystick_timeout_s is none), the panel (capability_ui RunUI: Grab, Exit, Stop), the
+             base (SharedBase). One thread reads the UI's events for the whole run: Stop cancels
+             the run at once (the engine's own cancel: a move in flight stops), Grab and Exit go
+             to the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
+             for a run without the UI (standalone, the twin).
+  ShelfFeed  the newest wrist colour frame with the Screen drawn on it (annotate.py), on the UI's
+             camera feed at ui_overlay_hz from its own thread. Items are boxed by projecting their
+             3D boxes with the camera's pose at the frame's stamp (TF), so the boxes stay on them
+             while the arm moves, with no detection per frame.
+
+Nothing here commands the arm.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+
+import numpy as np
+import rammp_arm
+
+from . import annotate
+from . import items as itm
+from .shelf_view import EXIT, GRAB, SCANNING
+
+STOP_ID = "stop"
+BUTTONS = {
+    GRAB: {"button_id": GRAB, "label": "Grab"},
+    EXIT: {"button_id": EXIT, "label": "Exit"},
+}
+SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
+
+
+class Heartbeat:
+    """The action's ctx, with its last progress re-sent every period_s while nothing else is."""
+
+    def __init__(self, ctx, period_s: float):
+        self._ctx, self._period = ctx, float(period_s)
+        self._lock = threading.Lock()
+        self._last, self._at = None, time.monotonic()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    def progress(self, phase, pct, message="", pausable=True):
+        with self._lock:
+            self._last, self._at = (phase, pct, message, pausable), time.monotonic()
+        self._ctx.progress(phase, pct, message, pausable)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.wait(0.5):
+            with self._lock:
+                last, due = self._last, time.monotonic() - self._at >= self._period
+            if last is not None and due:
+                try:
+                    self.progress(*last)
+                except Exception:  # noqa: BLE001 -- the goal may have ended under us
+                    return
+
+
+class RosIo:
+    """shelf_view's Io on ROS. Make it inside execute(); close() in a finally."""
+
+    def __init__(self, engine, ctx, ui, cfg, base, feed, cancel):
+        from rammp_peripheral_interfaces.msg import XYTwist
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
+
+        self._engine, self._ctx, self._ui, self._base, self._feed = engine, ctx, ui, base, feed
+        self._log = engine.get_logger()
+        self._cancel = cancel
+        self.joy_timeout_s = float(cfg["joystick_timeout_s"])
+        self.centred_max = float(cfg["centred_max"])
+        self.hand_back_s = float(cfg["base_hand_back_timeout_s"])
+        self._lock = threading.Lock()
+        self._joy = None  # (x, y, monotonic)
+        self._buttons = deque()
+        self._panel = None
+        self._closed = threading.Event()
+        sub = engine.create_action_subscription
+        # best effort, as the HMI sends it (a reliable subscription would get nothing)
+        sub(XYTwist, cfg["joystick_topic"], self._on_joy, qos_profile_sensor_data)
+        sub(String, "~/ui_button", self._on_button_topic, 10)
+        self._pump = threading.Thread(target=self._pump_ui, name="shelf_ui", daemon=True)
+        self._pump.start()
+
+    # ------------------------------------------------------------------ inputs
+
+    def _on_joy(self, msg) -> None:  # on the executor: must never block
+        with self._lock:
+            self._joy = (float(msg.x), float(msg.y), time.monotonic())
+
+    def _on_button_topic(self, msg) -> None:
+        self._button(str(msg.data).strip().lower(), "~/ui_button")
+
+    def _button(self, button_id: str, source: str) -> None:
+        if button_id == STOP_ID:
+            if not self._ui.user_stopped:
+                self._ui.user_stopped = True
+                self._log.warning(f"shelf view: Stop ({source}); cancelling the run")
+                self._cancel()
+        elif button_id in BUTTONS:
+            self._log.info(f"shelf view: {button_id} ({source})")
+            with self._lock:
+                self._buttons.append(button_id)
+
+    def _pump_ui(self) -> None:
+        """The only reader of the UI's events while the run lasts. A button ends the panel's goal:
+        the panel is sent again so the next one opens."""
+        while not self._closed.wait(0.1):
+            try:
+                event = self._ctx.poll_ui_event()
+            except Exception as exc:  # noqa: BLE001 -- keep reading
+                self._log.warning(f"shelf view: UI event: {exc!r}", throttle_duration_sec=5.0)
+                continue
+            if event and event.get("type") == "button":
+                self._button(str(event.get("button_id")), "the panel")
+                if not self._closed.is_set() and self._panel is not None:
+                    self._send(*self._panel)
+
+    def close(self) -> None:
+        """Stop reading the UI's events (before a final notice reads them itself)."""
+        self._closed.set()
+        self._pump.join(timeout=2.0)
+
+    # ------------------------------------------------------------------ shelf_view.Io
+
+    now = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+    def checkpoint(self) -> None:
+        self._ctx.checkpoint()
+
+    def progress(self, phase, pct, message) -> None:
+        self._ctx.progress(phase, pct, message)
+
+    def stick(self):
+        with self._lock:
+            joy = self._joy
+        if joy is None or time.monotonic() - joy[2] > self.joy_timeout_s:
+            return None
+        return joy[0], joy[1]
+
+    def button(self):
+        with self._lock:
+            return self._buttons.popleft() if self._buttons else None
+
+    def base_lost(self) -> str:
+        return self._engine.fpm_base_lost()
+
+    def show(self, screen) -> None:
+        if self._feed is not None:
+            self._feed.set(screen)
+        panel = (screen.panel, tuple(screen.buttons))
+        if screen.panel and panel != self._panel:
+            self._panel = panel
+            self._send(*panel)
+
+    def _send(self, text, buttons) -> None:
+        from capability_ui import STOP
+
+        self._ui.send(text, [BUTTONS[b] for b in buttons] + [STOP])
+
+    def info(self, msg) -> None:
+        self._log.info(msg)
+
+    def warn(self, msg) -> None:
+        self._log.warning(msg)
+
+    def hand_back(self) -> str:
+        if self._base is None:
+            return "base_shared is off: nothing to hand back"
+
+        def ready():  # still centred (or no fresh sample: the MIB may stop sending in IDLE)
+            s = self.stick()
+            return s is None or (s[0] ** 2 + s[1] ** 2) ** 0.5 <= self.centred_max
+
+        return self._engine.fpm_hand_back(ready, self._ctx.cancelled, self.hand_back_s)
+
+
+# ------------------------------------------------------------------ the feed
+
+
+def image_array(msg):
+    """(H x W x 3 uint8, bgr) of an rgb8 / bgr8 image, (H x W uint8, False) of mono8, else
+    (None, False)."""
+    enc = msg.encoding.lower()
+    h, w = int(msg.height), int(msg.width)
+    if enc in ("rgb8", "bgr8"):
+        a = np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)[:, : w * 3]
+        return a.reshape(h, w, 3), enc == "bgr8"
+    if enc == "mono8":
+        return np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)[:, :w], False
+    return None, False
+
+
+class ShelfFeed:
+    """The wrist camera with the Screen drawn on it, on the UI's camera feed. start() once inside
+    execute(), stop() in a finally."""
+
+    def __init__(self, engine, ctx, cfg, tf, front):
+        self._engine, self._ctx, self._tf, self._front = engine, ctx, tf, front
+        self._log = engine.get_logger()
+        self._hz = float(cfg["ui_overlay_hz"])
+        self._topics = (cfg["wrist_color_topic"], cfg["wrist_camera_info_topic"])
+        self._lock = threading.Lock()
+        self._image = self._info = self._screen = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def set(self, screen) -> None:
+        with self._lock:
+            self._screen = screen
+
+    def start(self) -> None:
+        if self._hz <= 0 or self._thread is not None:
+            return
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo, Image
+
+        sub = self._engine.create_action_subscription
+        sub(Image, self._topics[0], self._on_image, qos_profile_sensor_data)
+        sub(CameraInfo, self._topics[1], self._on_info, qos_profile_sensor_data)
+        self._ctx.set_overlay_visible(True)
+        self._thread = threading.Thread(target=self._run, name="shelf_feed", daemon=True)
+        self._thread.start()
+        self._log.info(f"shelf view's feed on the UI: {self._topics[0]} at {self._hz:g} Hz")
+
+    def stop(self) -> None:
+        if self._thread is None:
+            return
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._thread = None
+        self._ctx.set_overlay_visible(False)
+
+    def _on_image(self, msg) -> None:  # on the executor: must never block
+        with self._lock:
+            self._image = msg
+
+    def _on_info(self, msg) -> None:
+        with self._lock:
+            self._info = msg
+
+    def _run(self) -> None:
+        sent = None
+        while not self._stop.wait(1.0 / self._hz):
+            with self._lock:
+                image, info, screen = self._image, self._info, self._screen
+            if image is None or image is sent:
+                continue
+            sent = image
+            try:
+                self._ctx.publish_overlay_image(self.frame(image, info, screen))
+            except Exception as exc:  # noqa: BLE001 -- a picture only: never the run's problem
+                self._log.warning(f"shelf view's feed: {exc!r}", throttle_duration_sec=10.0)
+
+    def _T_cam_S(self, image):
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+
+        from .arm_views import tf_matrix
+
+        S, frame = rammp_arm.FRAME, image.header.frame_id
+        for t in (Time.from_msg(image.header.stamp), Time()):
+            try:
+                return tf_matrix(self._tf.lookup_transform(frame, S, t))
+            except TransformException:
+                continue
+        return None
+
+    def overlay(self, image, info, screen) -> annotate.Overlay:
+        """The Screen as annotate's Overlay on this image: the items' boxes projected."""
+        if screen is None:
+            return annotate.Overlay()
+        boxes = []
+        T = self._T_cam_S(image) if screen.items and info is not None else None
+        if T is not None:
+            K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
+            K[0, :] *= image.width / float(info.width or image.width)
+            K[1, :] *= image.height / float(info.height or image.height)
+            for item in screen.items:
+                box = itm.project_box(item, self._front, T, K)
+                if box is not None:
+                    boxes.append(annotate.Box(box, item.cls, item.item_id == screen.selected))
+        return annotate.Overlay(
+            boxes=tuple(boxes),
+            title=screen.title,
+            hints=tuple(screen.hints),
+            message=screen.message,
+            countdown=screen.countdown,
+            scanning=(time.monotonic() % SCAN_PERIOD_S) / SCAN_PERIOD_S
+            if screen.phase == SCANNING
+            else None,
+            crop=screen.crop,
+        )
+
+    def frame(self, image, info, screen):
+        """`image` with the Screen drawn on it, as a new Image (the same header); `image` itself
+        when it can't be drawn on."""
+        arr, bgr = image_array(image)
+        if arr is None:
+            return image
+        out = annotate.render(arr, self.overlay(image, info, screen), bgr=bgr)
+        from sensor_msgs.msg import Image
+
+        msg = Image()
+        msg.header = image.header
+        msg.height, msg.width = int(out.shape[0]), int(out.shape[1])
+        msg.encoding = "bgr8" if bgr else "rgb8"
+        msg.is_bigendian = 0
+        msg.step = msg.width * 3
+        msg.data = out.tobytes()
+        return msg
