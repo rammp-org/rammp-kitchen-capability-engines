@@ -64,6 +64,10 @@ class GripWatch:
             return bool(self.stop and self.lost)
         if not np.isfinite(position):
             return bool(self.stop and self.lost)
+        if position < self._latch[0] - GRIP_LOST_MARGIN:
+            # wider than at the grasp: nothing opens the jaws in a pull, so a bad reading (12-08: 0.000 with the jaws
+            # at 0.694 became the reference, and the next good reading read as a loss) -- skipped like a missed one
+            return bool(self.stop and self.lost)
         if len(self._latch) < 3:  # the reference: the median of the grasp reading and the first two here
             self._latch.append(position)
             self.closure = float(np.median(self._latch))
