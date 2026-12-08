@@ -151,3 +151,17 @@ def test_the_packaged_library_matches_the_fragment():
     built = plan_library.read(packaged)["meta"]["settings"]
     expected = json.loads(json.dumps({k: frag.get(k) for k in plan_library.SETTINGS_KEYS}))
     assert {k: built.get(k) for k in plan_library.SETTINGS_KEYS} == expected
+
+
+def test_a_library_not_used_is_a_warning(tmp_path):
+    """Loaded: info. Not used (unreadable, or built with other settings): warn, so a run without it is visible."""
+    planner = write_config(tmp_path)
+    path = tmp_path / "lib.jsonl"
+    path.write_text(plan_library.dumps(build([dict(x=0.85, y=-0.25, z=0.32, yaw=0.0, ok=False)], dict())))
+    info, warn = [], []
+    assert PlanLibrary.load(path, plan_library.settings(CFG, planner), log=info.append, warn=warn.append) is None
+    assert not info and "not used" in warn[-1]
+    assert PlanLibrary.load(tmp_path / "missing.jsonl", None, log=info.append, warn=warn.append) is None
+    assert not info and len(warn) == 2
+    assert PlanLibrary.load(path, None, log=info.append, warn=warn.append) is not None
+    assert "planned handles" in info[-1] and len(warn) == 2
