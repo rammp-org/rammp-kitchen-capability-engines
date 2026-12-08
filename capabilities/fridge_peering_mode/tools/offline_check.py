@@ -22,7 +22,9 @@ bugs show up before the MuJoCo twin. rclpy, tf2_ros, the messages and capability
   ctx      progress, checkpoint (cancel flag), panels (a notice's Done is tapped at once), UI
            events, the overlay feed. A pilot thread publishes the joystick at 30 Hz.
 
-Checks 1-9 are the brief's; 10 is the spec's re-detect edge case. Scratch check, not a repo test:
+Checks 1-9 are the brief's; 10 is the spec's re-detect edge case. Check 2 runs the digital pan
+(row_views "pan", the default: live, then on the stored scan image) and the arm moves ("move",
+with no overview: one scan view per height); 8 and 10 are arm moves only. Scratch check, not a repo test:
 one line per check, exit 1 on any failure, about 45 s. Extra arguments pick checks ("2 5");
 VERBOSE=1 prints the node's log.
 
@@ -956,7 +958,7 @@ class Ctx:
     def __init__(self):
         self.cancel = threading.Event()
         self.progress_log, self.panels, self.events = [], [], deque()
-        self.overlays, self.visible = [], []
+        self.overlays, self.overlay_times, self.visible = [], [], []
 
     def progress(self, phase, pct, message="", pausable=True):
         self.progress_log.append((time.monotonic(), phase, pct, message))
@@ -982,6 +984,7 @@ class Ctx:
 
     def publish_overlay_image(self, image):
         self.overlays.append(image)
+        self.overlay_times.append(time.monotonic())
         return True
 
     def set_overlay_visible(self, visible):
@@ -1266,13 +1269,19 @@ def c1():
 # 2 ---------------------------------------------------------------------------------------------
 
 
-def c2():
-    w = World()
+NO_OVERVIEW = {"scan_overview_standoffs_m": [0.1]}  # too close for an overview: a view per height
+
+
+def c2(mode, live=True):
+    pan = mode == "pan"
+    w = World({"row_views": mode, "pan_live": live, **({} if pan else NO_OVERVIEW)})
     trail = {}
 
     def script(w):
         s = w.choosing(what="the first row")
         trail["first"] = ([name_of_item(i) for i in s.items], s.title, name_of(s), w.screens[-1][0])
+        trail["moves_at_first"] = len([e for e in w.arm.events if e[0] == "execute"])
+        trail["overlays_at_first"] = len(w.ctx.overlay_times)
         seq = [name_of(s)]
         titles = {s.title}
         for d in ("up", "left", "right", "right", "down", "up", "right"):
@@ -1287,11 +1296,14 @@ def c2():
             for _, sc in w.screens
             for i in sc.items
         }
+        trail["moves_before_grab"] = len([e for e in w.arm.events if e[0] == "execute"])
+        trail["overlay_times"] = list(w.ctx.overlay_times[trail["overlays_at_first"] :])
+        trail["crops"] = [(ov.crop, ov.boxes) for _, ov in list(w.drawn) if ov.crop]
         time.sleep(0.3)
         w.ctx.button("grab")
 
     out, exc, sx = session(w, script)
-    L = "2 full session"
+    L = f"2 full session ({mode}{'' if live else ', the stored scan image'})"
     if not common(w, L, out, exc, sx, "grab"):
         return
     found = trail["found"]
@@ -1301,10 +1313,18 @@ def c2():
         and w.log.has(r"door's bins")
         and set(found) == {"fc_left", "fc_mid", "can", "cup"},
     )
-    check(
-        f"{L}: the cup's top seen cut over the shelf from scan view 1 is the cup, not a second one",
-        w.log.has(r"cup .*, cut by the image's edge, is the cup"),
-    )
+    if pan:
+        check(
+            f"{L}: one overview, one SAM 3 detect for the whole scan, no re-detect",
+            w.log.has(r"the overview: \d item") and w.sam.calls == 1,
+            f"{w.sam.calls} SAM 3 calls",
+        )
+    else:
+        check(
+            f"{L}: no overview fits: one view per height; the cup's top seen cut over the shelf "
+            f"from scan view 1 is the cup, not a second one",
+            w.log.has("no overview") and w.log.has(r"cup .*, cut by the image's edge, is the cup"),
+        )
     check(
         f"{L}: placed within 3 cm",
         max(found.values()) < 0.03,
@@ -1316,7 +1336,7 @@ def c2():
         f"{trail['first'][:2]}",
     )
     check(
-        f"{L}: scan view fell back to 0.2 m; start unwound out of the limit margin first",
+        f"{L}: the scan's start unwound out of the limit margin first",
         w.log.has("turning arm_joint_4")
         and any(e[0] == "execute" and e[1] == 26 for e in w.arm.events),
     )
@@ -1326,11 +1346,33 @@ def c2():
         trail["seq"] == expect and len(trail["titles"]) == 2,
         " > ".join(trail["seq"]),
     )
-    check(
-        f"{L}: every row move ran a plan made right after the scan (R1)",
-        len(out["row_moves"]) == 3 and not w.log.has("planned now"),
-        f"row moves {out['row_moves']} s after the flick",
-    )
+    if pan:
+        check(
+            f"{L}: no arm move while choosing; a row change is instant (R1)",
+            trail["moves_before_grab"] == trail["moves_at_first"]
+            and len(out["row_moves"]) == 3
+            and max(out["row_moves"]) < 0.1,
+            f"row changes {out['row_moves']} s after the flick",
+        )
+        crops = trail["crops"]
+        check(
+            f"{L}: the feed pans: the scan image cropped, the crop following the selection",
+            len({c for c, _ in crops}) >= 4 and all(any(b.selected for b in bx) for _, bx in crops),
+            f"{len({c for c, _ in crops})} different crops",
+        )
+        ot = trail["overlay_times"]
+        rate = (len(ot) - 1) / (ot[-1] - ot[0]) if len(ot) > 2 else 0.0
+        check(
+            f"{L}: the feed at >= 10 Hz while choosing (ui_overlay_hz {P['ui_overlay_hz']:g})",
+            rate >= 9.8,
+            f"{rate:.1f} Hz over {len(ot)} frames",
+        )
+    else:
+        check(
+            f"{L}: every row move ran a plan made right after the scan (R1)",
+            len(out["row_moves"]) == 3 and not w.log.has("planned now"),
+            f"row moves {out['row_moves']} s after the flick",
+        )
     sel = out.get("selected_item", {})
     check(
         f"{L}: Grab ended it with the can",
@@ -1415,11 +1457,12 @@ def c2():
         f"{L}: the panel offers Grab, Exit and Stop; Stop on every panel",
         ["grab", "exit", "stop"] in bars and all("stop" in b or b == ["done"] for b in bars),
     )
-    check(
-        f"{L}: each row reached re-detected, nothing dropped",
-        w.sam.calls >= 2 + 4 and not w.log.has("not seen again"),
-        f"{w.sam.calls} SAM 3 calls",
-    )
+    if not pan:
+        check(
+            f"{L}: each row reached re-detected, nothing dropped",
+            w.sam.calls >= 2 + 4 and not w.log.has("not seen again"),
+            f"{w.sam.calls} SAM 3 calls",
+        )
     gap = progress_gap(w)
     check(
         f"{L}: progress at least every progress_period_s ({FAST['progress_period_s']} s) + 0.6 s",
@@ -1567,8 +1610,8 @@ def c7():
 # 8 ---------------------------------------------------------------------------------------------
 
 
-def c8():
-    w = World(unreachable=[lambda cam: cam[2] < 0.42 and cam[0] > 0.45])  # the cup row's view
+def c8():  # (a) only: a pan plans no row views
+    w = World({"row_views": "move"}, unreachable=[lambda cam: cam[2] < 0.42 and cam[0] > 0.45])
     trail = {}
 
     def script(w):
@@ -1629,8 +1672,8 @@ def c9():
 # 10 (extra, the spec's edge case) ----------------------------------------------------------------
 
 
-def c10():
-    w = World()
+def c10():  # (a) only: a pan re-detects nothing (the arm has not moved since the scan)
+    w = World({"row_views": "move"})
     label = {n: k for k, (n, _, _, _) in enumerate(ITEMS, start=1)}
     trail = {}
 
@@ -1671,7 +1714,8 @@ if __name__ == "__main__":
     for R in (np.eye(3), LEVEL, rot_z(37) @ LEVEL):  # the fakes' own quaternions round-trip
         assert np.allclose(geo.quat_to_matrix(geo.matrix_to_quat(R)), R)
     only = set(sys.argv[2:])  # e.g. "2 3": just those checks
-    runs = [("1", c1), ("2", c2)] + [
+    runs = [("1", c1), ("2", lambda: c2("pan")), ("2", lambda: c2("pan", live=False))]
+    runs += [("2", lambda: c2("move"))] + [
         ("3", lambda e=e: c3(e)) for e in ("left", "right", "up", "down")
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
