@@ -21,6 +21,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .gripper_hulls import HULLS
+
 # cuRobo's collision spheres (link frame x, y, z, radius; m) for gen3 + Robotiq 2F-85, the gripper
 # locked open: RAMMP-CuRobo core/rammp_curobo/configs/robot_gen3_2f85.yaml at 516e814, with its
 # collision_sphere_buffer. A copy: regenerate when that file changes
@@ -92,6 +94,15 @@ SPHERES = {
     "arm_robotiq_85_right_finger_link": ((0.010026, 4.1e-05, 0.019663, 0.03),),
     "arm_robotiq_85_right_finger_tip_link": ((0.021578, 3.7e-05, 0.031998, 0.02),),
 }
+# The streamed push and raise at true size: the gripper's links as their collision meshes' hulls
+# (gripper_hulls: points, radius 0), the arm's as cuRobo's spheres without their buffer. cuRobo's
+# spheres put the base link's ring 45 mm out across the jaw, where the housing ends 37 mm out and
+# nothing reaches past z 0.09 but the open fingers along it: 47 mm too low over the shelf for a
+# can (twin ip1, 59059b8: 21.3 mm against the twin's 68.0; the hulls 68.1)
+TRUE_SIZE = {
+    **{link: ss for link, ss in SPHERES.items() if "robotiq" not in link},
+    **{link: tuple((*p, 0.0) for p in pts) for link, pts in HULLS.items()},
+}
 DEDUP_RAD = np.radians(3.0)  # two IK solutions closer than this on every joint are one
 
 
@@ -151,13 +162,15 @@ class Spheres:
                 local.append((x, y, z))
                 radii.append(r + buffer)
         self.local, self.radii = np.asarray(local, float), np.asarray(radii, float)
+        names = np.asarray(self.links)
+        self._groups = [(link, np.nonzero(names == link)[0]) for link in dict.fromkeys(self.links)]
 
     def centres(self, q) -> np.ndarray:
         poses = self.fk(q)
         out = np.empty_like(self.local)
-        for i, link in enumerate(self.links):
+        for link, idx in self._groups:
             p, R = poses[link]
-            out[i] = p + R @ self.local[i]
+            out[idx] = p + self.local[idx] @ R.T
         return out
 
 
@@ -216,12 +229,12 @@ def candidates(grasp, model, pre, quat, q_ref, free_j7=True, rng=None) -> list:
 
 
 class Gripper:
-    """The gripper's spheres (its links in SPHERES, open) fixed in the tool frame: where they are
-    depends on the tool's pose alone, no IK. `tool_fk(q)` -> (position, scipy Rotation), the
-    tool's pose in arm_mount (route_check.ToolModel.fk's first two)."""
+    """The gripper at true size (TRUE_SIZE: its meshes' hulls, open) fixed in the tool frame:
+    where it is depends on the tool's pose alone, no IK. `tool_fk(q)` -> (position, scipy
+    Rotation), the tool's pose in arm_mount (route_check.ToolModel.fk's first two)."""
 
     def __init__(self, urdf: str, tool_fk, buffer=0.0, links=("robotiq",)):
-        sp = Spheres(urdf, buffer=buffer)
+        sp = Spheres(urdf, TRUE_SIZE, buffer=buffer)
         q0 = np.zeros(7)
         keep = np.array([any(k in link for k in links) for link in sp.links])
         p, rot = tool_fk(q0)[:2]
@@ -229,6 +242,12 @@ class Gripper:
         self.local = (sp.centres(q0)[keep] - np.asarray(p)) @ R
         self.radii = sp.radii[keep]
         self.links = [link for link, k in zip(sp.links, keep, strict=True) if k]
+
+    def ahead(self, R_tool, direction) -> float:
+        """How far (m) the spheres reach past the tool point along `direction` (unit), the tool
+        turned R_tool (3 x 3)."""
+        d = np.asarray(direction, float)
+        return float(np.max(self.local @ np.asarray(R_tool, float).T @ d + self.radii))
 
     def clearance(self, p_tool, R_tool, boxes) -> tuple:
         """(the smallest sphere-surface distance to any box, 'link vs box') with the tool at
@@ -345,7 +364,7 @@ def solve(urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None)
     # the streamed push and raise: the spheres at their true size (no cuRobo buffer) at least
     # path_clear_m off the true boxes ("path_clear_m" absent: cuRobo's spheres, 0 margin)
     path_clear = scene.get("path_clear_m")
-    true_size = spheres if path_clear is None else Spheres(urdf, buffer=0.0)
+    true_size = spheres if path_clear is None else Spheres(urdf, TRUE_SIZE, buffer=0.0)
     path_clear = 0.0 if path_clear is None else float(path_clear)
 
     def path_ok(qs):

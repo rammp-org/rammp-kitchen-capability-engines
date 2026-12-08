@@ -79,7 +79,7 @@ GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
 
 
-WALL_KEYS = ("obstacle_body_depth_m", "back_wall_measured_m")  # the views' measured back wall
+WALL_KEYS = ("obstacle_body_depth_m", "back_wall_measured_m", "back_wall_model_depth_m")
 
 
 class _PhaseCtx:
