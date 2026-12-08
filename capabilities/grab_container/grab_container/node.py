@@ -67,6 +67,13 @@ BACK_OFF_SPEED_MPS = 0.02
 # user's knee, ~13 cm above the lap: level at the container's heading, joints in limits, > 40 mm from the seat and
 # person boxes (searched in demo-twin, 2026-12-07; the first reached on gen_1_5 the same day).
 CARRY_POSES = ((0.45, 0.05, 0.45), (0.40, 0.0, 0.45), (0.45, 0.0, 0.45), (0.40, 0.05, 0.50), (0.45, 0.05, 0.50))
+# grasp.py's can constants the node's parameters set (grab_can): parameter -> (constant, lowest, highest)
+CAN_PARAMS = {
+    "can_depth_m": ("CAN_DEPTH_M", -0.05, 0.10),
+    "can_lateral_m": ("CAN_LATERAL_M", -0.05, 0.05),
+    "can_grip_force": ("CAN_GRIP_FORCE", 0.0, 1.0),
+    "can_grip_close": ("CAN_GRIP_CLOSE", 0.0, 1.0),
+}
 # free_space.py's constants the node's parameters set: parameter -> (constant, lowest, highest)
 FREE_SPACE_PARAMS = {
     "free_space_corridor_length_m": ("CORRIDOR_LENGTH_M", 0.05, 0.6),
@@ -114,6 +121,8 @@ PARAMS = {
     "free_space_from_home": True,
     # free_space.py's corridor and what counts as free in it (FREE_SPACE_PARAMS above; docs/interface.md)
     **{name: getattr(free_space, const) for name, (const, _lo, _hi) in FREE_SPACE_PARAMS.items()},
+    # grab_can's grasp point off the can's tracked centre and its grip (CAN_PARAMS above; docs/interface.md)
+    **{name: getattr(grasp, const) for name, (const, _lo, _hi) in CAN_PARAMS.items()},
     # the streamed approach's and raise's speeds (and the approach's turning rate) x this (grasp.STREAM_SPEED_SCALE)
     "stream_speed_scale": 1.0,
     # new frames whose brim edges must agree to AGREE_M (grasp.N_FRAMES)
@@ -145,6 +154,8 @@ GRAB = {
         "route": {"type": "string", "enum": list(grasp.ROUTES), "default": grasp.ROUTES[0]},
         "approach_radius_m": {"type": "number", "minimum": 0.0, "default": grasp.APPROACH_RADIUS_M},
         "grasp_source": {"type": "string", "enum": list(grasp.GRASP_SOURCES)},
+        # what it grips: the tupperware's brim, or a can's side (always the hybrid route)
+        "target": {"type": "string", "enum": list(grasp.TARGETS), "default": grasp.TARGETS[0]},
     },
 }
 
@@ -153,6 +164,9 @@ GRAB = {
 CONTAINER_CLASSES = ["food_container", "food container"]
 # The UI's one press: grab, executing, its other params at their defaults (stiff position control)
 UI_GRAB = "grab_by_brim"
+# the button on a drink-cup tap: the same grab on a soda can's side (grasp's target "can")
+UI_CAN = "grab_can"
+CAN_CLASSES = ["drink cup", "drink_cup"]
 UI_GRAB_PARAMS = {"execute": True}
 # Steps (ui_text.step) whose failure comes before the hand reaches for the brim: the UI offers the grab again
 UI_RETRY_STEPS = ("", "home", "locate", "view", "detect")
@@ -203,15 +217,16 @@ MOCK_TOOL_T_CAM = (np.eye(3), np.array([0.03, 0.0, 0.05]))
 class _PhaseCtx:
     """The action's ctx, remembering the run's last step (ui_text.step) and showing each on the UI's panel."""
 
-    def __init__(self, ctx, ui):
+    def __init__(self, ctx, ui, target="brim"):
         self._ctx = ctx
         self._ui = ui
+        self._target = target
         self.step = ""
 
     def progress(self, phase, pct, message="", pausable=True):
         self.step = ui_text.step(phase, pct)
         self._ctx.progress(phase, pct, message, pausable)
-        text, bar = ui_text.progress(phase, pct, message)
+        text, bar = ui_text.progress(phase, pct, message, self._target)
         self._ui.moving(text, bar, phase)
 
     def __getattr__(self, name):
@@ -221,12 +236,13 @@ class _PhaseCtx:
 class Capability(CapabilityEngine):
     display_name = "Grab container"
     # a tupperware tap activates the engine and offers the UI's grab (availability)
-    perception_classes = list(CONTAINER_CLASSES)
+    perception_classes = list(CONTAINER_CLASSES) + list(CAN_CLASSES)
     required_resources = ["arm", "gripper"]
     actions = [
         Action("grab", "Grab the container", params_schema=GRAB),
         Action("park", "Park at the scan pose", params_schema=EXECUTE),
         Action(UI_GRAB, ui_text.LABEL, perception_classes=list(CONTAINER_CLASSES)),
+        Action(UI_CAN, ui_text.CAN["LABEL"], perception_classes=list(CAN_CLASSES)),
     ]
 
     def __init__(self, **node_kwargs):
@@ -242,11 +258,12 @@ class Capability(CapabilityEngine):
         grasp.GRASP_OFFSET_BASE = np.asarray(self.cfg["grasp_offset_m"], dtype=float)
         grasp.GRASP_AROUND_DEG = float(self.cfg["grasp_around_deg"])
         grasp.STREAM_SPEED_SCALE = float(self.cfg["stream_speed_scale"])
-        for name, (const, lo, hi) in FREE_SPACE_PARAMS.items():
-            value = float(self.cfg[name])
-            if not lo <= value <= hi:
-                raise ValueError(f"{name} {value}: must be in [{lo:.4g}, {hi:.4g}]")
-            setattr(free_space, const, value)
+        for params, module in ((FREE_SPACE_PARAMS, free_space), (CAN_PARAMS, grasp)):
+            for name, (const, lo, hi) in params.items():
+                value = float(self.cfg[name])
+                if not lo <= value <= hi:
+                    raise ValueError(f"{name} {value}: must be in [{lo:.4g}, {hi:.4g}]")
+                setattr(module, const, value)
         if not 0 < grasp.STREAM_SPEED_SCALE <= 2.5:  # 3x tripped the tracking stop on gen_1_5
             raise ValueError(f"stream_speed_scale {grasp.STREAM_SPEED_SCALE}: must be in (0, 2.5]")
         if self.cfg["grasp_source"] not in grasp.GRASP_SOURCES:
@@ -272,7 +289,7 @@ class Capability(CapabilityEngine):
         something: `world_state["gripper"]["holding"]`, box_opening's own gate -- a successful grab writes
         this as the gripper closes (`_grab`'s `held` callback), so a second tupperware stays refused until
         the first is let go elsewhere (place_container, microwave_place)."""
-        offered = [a for a in super().availability(instance_id, world_state) if a.action_id == UI_GRAB]
+        offered = [a for a in super().availability(instance_id, world_state) if a.action_id in (UI_GRAB, UI_CAN)]
         holding = (world_state.get("gripper") or {}).get("holding")
         if holding:
             why = f"the gripper holds {holding}: empty it, attended, before the next grab"
@@ -280,8 +297,8 @@ class Capability(CapabilityEngine):
         return offered
 
     def execute(self, action_id, params, ctx):
-        if action_id == UI_GRAB:
-            return self._ui_run(ctx)
+        if action_id in (UI_GRAB, UI_CAN):
+            return self._ui_run(ctx, "can" if action_id == UI_CAN else "brim")
         return self._direct(action_id, params, ctx)
 
     def _direct(self, action_id, params, ctx, sensors=None, use_selection=True):
@@ -326,6 +343,11 @@ class Capability(CapabilityEngine):
                 raise EngineError(
                     "bad_params", f"route {route!r} / approach_radius_m {radius!r}: route is one of {grasp.ROUTES}"
                 )
+            target = params.get("target", grasp.TARGETS[0])
+            if target not in grasp.TARGETS:
+                raise EngineError("bad_params", f"target {target!r}: one of {grasp.TARGETS}")
+            if target == "can":
+                route = "hybrid"  # a can's grasp has no other route
             source = params.get("grasp_source", self.cfg.get("grasp_source", grasp.GRASP_SOURCES[0]))
             if source not in grasp.GRASP_SOURCES:
                 raise EngineError("bad_params", f"grasp_source {source!r}: one of {grasp.GRASP_SOURCES}")
@@ -349,6 +371,7 @@ class Capability(CapabilityEngine):
                 use_selection,
                 grasp_source=source,
                 table_clear=table_clear,
+                target=target,
             )
             extra = {"mock": True} if self.mock else {}
             return {**result, **extra, "note": note}
@@ -405,7 +428,7 @@ class Capability(CapabilityEngine):
         )
         return wrist, scene_cam, scene.SceneDetections(self, cfg["detections_topic"]), table_clear
 
-    def _ui_run(self, ctx):
+    def _ui_run(self, ctx, target="brim"):
         """The UI's one press: `grab` executing, under capability_ui.RunUI. A progress panel with Stop names each
         step (Stop cancels this run: the motion in flight stops), then Done, failed or Stopped (saying what the
         hand holds). A refusal before the hand reached for the brim (UI_RETRY_STEPS) shows its reason and offers
@@ -416,7 +439,9 @@ class Capability(CapabilityEngine):
         (the engine drops them when this action ends). Before each wait for a tap, a ctx.progress tells the
         orchestrator the action is alive (feat/orchestrator resets its 120 s execute timeout on each), and no wait
         is longer than that: a notice NOTICE_TIMEOUT_S (60 s), the retry question UI_PROMPT_TIMEOUT_S."""
-        ui = RunUI(ctx, ui_text.TITLE, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        words = ui_text.words(target)  # the tupperware's or the can's
+        action = UI_CAN if target == "can" else UI_GRAB
+        ui = RunUI(ctx, words["TITLE"], cancel=lambda: cancel_own_run(self), logger=self.get_logger())
 
         def waiting(what):  # the orchestrator's progress before a wait (never shown on the UI)
             ctx.progress("ui", 100.0, f"waiting for {what} on the UI", pausable=False)
@@ -426,7 +451,7 @@ class Capability(CapabilityEngine):
             ui.refuse(ui_text.disabled())
             raise EngineError(
                 "execution_disabled",
-                f"{ui_text.TITLE} is disabled: launch with allow_execute:=true for an attended run.",
+                f"{words['TITLE']} is disabled: launch with allow_execute:=true for an attended run.",
                 recoverable=True,
             )
         kept = []
@@ -439,50 +464,54 @@ class Capability(CapabilityEngine):
 
         def stopped_note(run_ctx):
             waiting("Done")  # called just before the Stopped notice
-            return ui_text.hand(run_ctx.step)
+            return ui_text.hand(run_ctx.step, target)
 
         tries = 0
         while True:
             ctx.checkpoint()
-            run_ctx = _PhaseCtx(ctx, ui)
+            run_ctx = _PhaseCtx(ctx, ui, target)
             tries += 1  # a retry finds the container again, from home: the selection's point is the failed try's
             try:
                 result = ui.motion(
-                    ui_text.MOVING,
+                    words["MOVING"],
                     lambda run_ctx=run_ctx, first=tries == 1: self._direct(
-                        "grab", dict(UI_GRAB_PARAMS), run_ctx, sensors, first
+                        "grab",
+                        dict(UI_GRAB_PARAMS, **({"target": target} if target != "brim" else {})),
+                        run_ctx,
+                        sensors,
+                        first,
                     ),
                     stopped_note=lambda run_ctx=run_ctx: stopped_note(run_ctx),
                 )
             except EngineError as error:
-                self.get_logger().error(f"{UI_GRAB}: {error}")
+                self.get_logger().error(f"{action}: {error}")
                 if ui.user_stopped or ctx.cancelled():
                     raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
                 if error.recoverable and error.error_code == "refused" and run_ctx.step in UI_RETRY_STEPS:
                     waiting(ui_text.RETRY_LABEL)
                     message = f"{ui_text.retry(str(error))} Press {ui_text.RETRY_LABEL} to try again."
                     retry = [{"button_id": "retry", "label": ui_text.RETRY_LABEL}]
-                    title = f"{ui_text.TITLE}: not done"
+                    title = f"{words['TITLE']}: not done"
                     # RunUI.retry's question, with a wait under the orchestrator's 120 s
                     if ui.ask(message, retry, UI_PROMPT_TIMEOUT_S, title=title, style="warning") == "retry":
                         continue
                     raise  # no UI session, no answer in time
                 waiting("Done")
-                ui.error(ui_text.failure(str(error), ui_text.hand(run_ctx.step)))
+                ui.error(ui_text.failure(str(error), ui_text.hand(run_ctx.step, target)))
                 raise
             except Exception as error:  # Cancelled, an arm error (e-stop, control taken), the detector, a bug
-                self.get_logger().error(f"{UI_GRAB}: {error!r}")
+                self.get_logger().error(f"{action}: {error!r}")
                 if not (ui.user_stopped or ctx.cancelled()):
                     waiting("Done")
-                    ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step)))
+                    ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step, target)))
                 raise
             waiting("Done")
             if result.get("mock"):
-                ui.done(ui_text.DONE, mock=True)
+                ui.done(words["DONE"], mock=True)
             elif not result.get("raised", True):
-                ui.done(ui_text.DONE_NOT_RAISED)
+                ui.done(words["DONE_NOT_RAISED"])
             else:
-                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
+                ui.done(words["DONE"] if result.get("returned", True) else words["DONE_NOT_RETURNED"])
             return result
 
     def _grab(
@@ -500,6 +529,7 @@ class Capability(CapabilityEngine):
         use_selection=True,
         grasp_source=grasp.GRASP_SOURCES[0],
         table_clear=None,
+        target="brim",
     ):
         """The container's coarse position: the orchestrator's detection of the selected container
         (scene.selected_container, the activate's world state) when `use_selection` and it has one fresh, and
@@ -530,6 +560,8 @@ class Capability(CapabilityEngine):
         if use_selection and not self.mock:
             record = (self.world_state_snapshot.get("objects") or {}).get(self.instance_id) or {}
             c = scene.selected_container(record, scene_cam)
+        if c is None and target == "can" and not self.mock:  # the scene's own search finds tupperware only
+            raise grasp.Abort("can: no fresh detection of the tapped can -- tap it again with it in view")
         if c is not None:
             name, by = self.instance_id, "the orchestrator's detection"
             t_T_c = scene.tool_T_cam(self.arm, wrist)
@@ -728,6 +760,7 @@ class Capability(CapabilityEngine):
             gpd_threads=int(self.cfg.get("gpd_threads", 4)),
             checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
             check_route=check_route,
+            target=target,
             **motion,
         )
         if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at

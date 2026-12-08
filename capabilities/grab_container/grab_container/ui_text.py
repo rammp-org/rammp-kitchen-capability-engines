@@ -42,6 +42,49 @@ PHASES = {
 }
 
 
+# The same panels for grab_can (a soda can's side, the fingers closing side to side; no wrist detection)
+CAN = {
+    "TITLE": "Grab can",
+    "LABEL": "Grab can",
+    "MOVING": "Grabbing the can from the side: the arm is moving.",
+    "DONE": "The gripper closed on the can, lifted it and brought it back to the start position. Check by eye that "
+    "it is holding it.",
+    "DONE_NOT_RAISED": "The gripper closed on the can, but the lift didn't run. Check the grip by eye.",
+    "DONE_NOT_RETURNED": "The gripper closed on the can and lifted it, but the arm couldn't bring it back to the start "
+    "position: it is holding it where it lifted it. Check the grip by eye.",
+}
+CAN_PHASES = {
+    **PHASES,
+    "view": ("Moving the wrist camera above the can. The arm is moving.", 5.0),
+    "detect": ("Working out where to hold the can.", 8.0),
+    "approach": ("Reaching in around the can. The arm is moving.", 30.0),
+    "close": ("Closing the gripper gently on the can.", 70.0),
+    "raise": ("Lifting the can. The arm is moving.", 85.0),
+    "return": ("Bringing the can back to the start position. The arm is moving.", 95.0),
+}
+CAN_HAND = {
+    "open": "The hand is above the can; nothing is held.",
+    "approach": "The open hand is at or near the can; nothing is held.",
+    "close": "The gripper was closing on the can: it may be holding it.",
+    "raise": "The gripper is closed on the can: check by eye that it is holding it.",
+    "return": "The gripper is closed on the can, on the way back: check by eye that it is holding it.",
+}
+
+
+def words(target="brim"):
+    """The run's panel words: TITLE, LABEL, MOVING, DONE, DONE_NOT_RAISED, DONE_NOT_RETURNED (grasp's target)."""
+    if target == "can":
+        return dict(CAN)
+    return {
+        "TITLE": TITLE,
+        "LABEL": LABEL,
+        "MOVING": MOVING,
+        "DONE": DONE,
+        "DONE_NOT_RAISED": DONE_NOT_RAISED,
+        "DONE_NOT_RETURNED": DONE_NOT_RETURNED,
+    }
+
+
 def step(phase, pct=0.0):
     """The step of the grab a progress report (`phase`, `pct`) is: PHASES' key, or `phase` itself."""
     if phase == "grasp":
@@ -49,13 +92,16 @@ def step(phase, pct=0.0):
     return phase
 
 
-def progress(phase, pct=0.0, message=""):
+def progress(phase, pct=0.0, message="", target="brim"):
     """(words, bar %) for the progress panel."""
-    return PHASES.get(step(phase, pct), (W.sentence(message or phase), None))
+    phases = CAN_PHASES if target == "can" else PHASES
+    return phases.get(step(phase, pct), (W.sentence(message or phase), None))
 
 
-def hand(step_):
+def hand(step_, target="brim"):
     """What the hand holds after a stop or failure in `step_` (step(): the run's last progress report)."""
+    if target == "can":
+        return CAN_HAND.get(step_, "Nothing has been grasped.")
     notes = {
         "open": "The hand is above the tupperware; nothing is held.",
         "approach": "The open hand is at or near the tupperware's brim; nothing is held.",

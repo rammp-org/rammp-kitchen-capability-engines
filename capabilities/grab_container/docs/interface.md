@@ -85,6 +85,19 @@ the run starts with the first two steps below and finds the container itself.
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
        planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), its force stop at 20 N (the
        held container's weight and the chair's shake read 11-13 N). A stop holds the grip where it stopped.
+1. **A can (`grab_can`, a tapped drink cup):** the same grab with `target: "can"`, always on the `hybrid`
+   route, for a soda can's side:
+   - **No wrist detection.** The grasp point is the can's tracked box centre from the orchestrator's
+     selection (a can with no fresh detection is refused), moved `can_depth_m` along the approach and
+     `can_lateral_m` to its left. odom3d's box is of the side the scene camera sees, so its centre is near
+     the can's front; both values are gen_1_5's from attended runs.
+   - **The fingers rolled 90 degrees** to close side to side. The view keeps the brim's roll (the wrist
+     camera upright on the can), so J7 turns ~90 degrees on the way to the pre-grasp, and isn't counted in
+     its 100-degree limit.
+   - **A gentle close:** fully open (the brim's 0.35 is ~55 mm, a can is 66 mm), then closed slowly
+     (0.2 of the speed) at `can_grip_force` and no further than `can_grip_close`, so the squeeze is bounded
+     whatever the force does (0.4 crushed a can). It logs where the fingers stopped; reaching the limit means
+     no can between them. After the raise it logs the tool's force change, a rough check of the can's weight.
 1. **Return:** once the container is raised, back to the driver's `home` preset
    (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
    lifted the container at, so the container stays as level as it was on the
@@ -229,10 +242,10 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `/grab_container/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/grab_container/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action | Params                                                                                                                                                                                                                                | Result payload                                                                                                                                                                                                                                                                                                    |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"`, `"planned"` or `"hybrid"`, default the node's `default_route`); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream`; `hybrid` those too, and `backed_off`, `carried_to` after a refused return |
-| `park` | `execute` (bool, default `false`)                                                                                                                                                                                                     | `{"executed", "note"}`                                                                                                                                                                                                                                                                                            |
+| Action | Params                                                                                                                                                                                                                                                                                                                  | Result payload                                                                                                                                                                                                                                                                                                    |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"`, `"planned"` or `"hybrid"`, default the node's `default_route`); `target` (`"brim"` or `"can"`, default `"brim"`; a can takes the `hybrid` route); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream`; `hybrid` those too, and `backed_off`, `carried_to` after a refused return |
+| `park` | `execute` (bool, default `false`)                                                                                                                                                                                                                                                                                       | `{"executed", "note"}`                                                                                                                                                                                                                                                                                            |
 
 `grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
@@ -258,9 +271,10 @@ elsewhere (`place_container`, `microwave_place`). It runs `grab` with fixed
 params under `capability_ui.RunUI` (`shared/capability_ui`); the panels'
 words are in `grab_container/ui_text.py`.
 
-| Action id      | Button                    | Offered on a tap of                                 | Runs                       |
-| -------------- | ------------------------- | --------------------------------------------------- | -------------------------- |
-| `grab_by_brim` | "Grab Tupperware by Brim" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}` |
+| Action id      | Button                    | Offered on a tap of                                 | Runs                                        |
+| -------------- | ------------------------- | --------------------------------------------------- | ------------------------------------------- |
+| `grab_by_brim` | "Grab Tupperware by Brim" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}`                  |
+| `grab_can`     | "Grab can"                | a soda can: `drink cup` / `drink_cup`               | `grab` `{"execute": true, "target": "can"}` |
 
 `grab` and `park` stay callable directly (dry runs, `impedance`, CLI) but are
 not offered to the UI. On the demo the tupperware's "Grab Tupperware" button is
@@ -336,6 +350,10 @@ passes them as a params file.
 | `grasp_around_deg`             | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially              |
 | `check_streamed_route`         | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                            |
 | `default_route`                | `"streamed"`                           | The route a goal without `route` takes (the UI's tap sends none): `streamed`, `planned` or `hybrid`                                                   |
+| `can_depth_m`                  | `0.061`                                | `grab_can`: the grasp point this far past the can's tracked centre along the approach (m)                                                             |
+| `can_lateral_m`                | `-0.021`                               | ... and this far to the approach's left (m; negative: right)                                                                                          |
+| `can_grip_force`               | `0.0`                                  | The can's closing force ceiling, 0..1 (the 2F-85's 20-235 N if linear)                                                                                |
+| `can_grip_close`               | `0.3`                                  | The fingers close no further on a can (0 open .. 1 closed): the squeeze's bound                                                                       |
 | `approach_free_space`          | `false`                                | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
 | `approach_sweep_deg`           | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                               |
 | `approach_step_deg`            | `15.0`                                 | Their step                                                                                                                                            |

@@ -113,6 +113,20 @@ HYBRID_STANDOFFS_M = (HYBRID_STANDOFF_M, 0.06, 0.04)
 # the chair's shake read 11-13 N on earlier streamed raises, so the raise alone stops at HYBRID_RAISE_STOP_FORCE_N.
 HYBRID_RAISE_M = 0.15
 HYBRID_RAISE_STOP_FORCE_N = 20.0
+# What the grab grips (grab's `target`): "brim", the tupperware's brim, the fingers above and below it; "can", a soda
+# can's side on the hybrid route: the fingers rolled 90 deg to close side to side, no wrist detection (the grasp point
+# from the can's tracked box, the scene camera's), the gripper fully open (a 66 mm can; GRIP_OPEN's 0.35 is ~55 mm)
+# and closed slowly at the least force, no further than CAN_GRIP_CLOSE (0.4 force crushed a can, gen_1_5 2026-12-07).
+TARGETS = ("brim", "can")
+CAN_FINGER_ROLL_DEG = FINGER_ROLL_DEG - 90.0
+CAN_GRIP_OPEN = 0.0
+CAN_GRIP_FORCE = 0.0  # the force ceiling, 0..1 (the 2F-85's 20..235 N if linear)
+CAN_GRIP_CLOSE = 0.30  # the fingers close no further (0 open .. 1 closed; ~60 mm if linear over its 85 mm)
+CAN_GRIP_SPEED = 0.2  # a fraction of the closing speed: the pads meet the can gently
+# the grasp point off the can's tracked centre: CAN_DEPTH_M along the approach (odom3d's box is of the side the scene
+# camera sees: its centre is near the can's front) and CAN_LATERAL_M across it (+ = left, seen along the approach)
+CAN_DEPTH_M = 0.061
+CAN_LATERAL_M = -0.021
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
 GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
@@ -280,11 +294,11 @@ def approach_yaw(c, around_deg=None):
     return float(np.degrees(np.arctan2(c[1], c[0]))) + (GRASP_AROUND_DEG if around_deg is None else around_deg)
 
 
-def grasp_orientation(yaw_deg):
+def grasp_orientation(yaw_deg, roll_deg=FINGER_ROLL_DEG):
     """Build the grasp rotation for a SIDE pinch of the flat brim, reaching along `yaw_deg`.
     Tool axes: z = approach (into object), y = finger separation, x = the third.
-    yaw/tilt aim the approach; roll spins the fingers about it."""
-    yaw, tilt, roll = np.radians([yaw_deg, APPROACH_TILT_DEG, FINGER_ROLL_DEG])
+    yaw/tilt aim the approach; roll spins the fingers about it (CAN_FINGER_ROLL_DEG for a can)."""
+    yaw, tilt, roll = np.radians([yaw_deg, APPROACH_TILT_DEG, roll_deg])
     a = np.array(
         [np.sin(tilt) * np.cos(yaw), np.sin(tilt) * np.sin(yaw), -np.cos(tilt)]
     )  # approach: tilt=0 -> straight down, 90 -> horizontal
@@ -298,6 +312,16 @@ def grasp_orientation(yaw_deg):
     s /= np.linalg.norm(s)
     t = np.cross(s, a)
     return np.column_stack([t, s, a])  # columns = world dirs of tool x, y(sep), z(approach)
+
+
+def can_targets(centre, yaw_deg):
+    """(pre-grasp, grasp, raise) tool positions and the grasp rotation for a can at its tracked `centre`: the fingers
+    rolled to CAN_FINGER_ROLL_DEG, the grasp point CAN_DEPTH_M along the approach and CAN_LATERAL_M to its left."""
+    R = grasp_orientation(yaw_deg, CAN_FINGER_ROLL_DEG)
+    a_h = np.array([R[0, 2], R[1, 2], 0.0]) / np.linalg.norm(R[:2, 2])
+    left = np.array([-a_h[1], a_h[0], 0.0])  # the approach turned 90 deg counter-clockwise, seen from above
+    p = np.asarray(centre, dtype=float) + CAN_DEPTH_M * R[:, 2] + CAN_LATERAL_M * left
+    return p - STANDOFF_M * R[:, 2], p, p + np.array([0.0, 0.0, RAISE_M]), R
 
 
 def grasp_targets(p_detected, yaw_deg):
@@ -365,6 +389,7 @@ def grab(
     get_model=None,
     gpd_threads=gpd.THREADS,
     checkpoint=lambda: None,
+    target=TARGETS[0],
     **motion,
 ):
     """Detect the ring from the view (the arm at tool position `view`), open to GRIP_OPEN, go into the
@@ -390,6 +415,8 @@ def grab(
     leaves it written; a no-op by default, so a real (non-mock) call, or a dry run, need not pass one."""
     if route not in ROUTES:
         raise Abort(f"route {route!r}: not one of {ROUTES}")
+    if target not in TARGETS or (target == "can" and route != "hybrid"):
+        raise Abort(f"target {target!r} / route {route!r}: target is one of {TARGETS}; a can takes the hybrid route")
     if grasp_source not in GRASP_SOURCES:
         raise Abort(f"grasp_source {grasp_source!r}: not one of {GRASP_SOURCES}")
     why = arm.not_ready()
@@ -398,13 +425,23 @@ def grab(
     progress("detect", 0.0)
     if mock_outcome is not None and mock_outcome.step == "detect":
         raise Abort(mock_outcome.message)
-    if mock:
-        edge, source, gpd_ev, ring = MOCK_EDGE_M, "mock", None, MOCK_RING
-    else:
-        edge, source, gpd_ev, ring = locate_edge(
-            camera, model, yaw_deg, container, view, grasp_source, log, get_model, gpd_threads, checkpoint
+    if target == "can":  # no wrist detection: the can's tracked centre, as the node located it
+        if container is None:
+            raise Abort("can: no position for it")
+        pre, p_grasp, p_raise, R = can_targets(container, yaw_deg)
+        source, gpd_ev, ring = "scene", None, None
+        log(
+            f"can: grasp {CAN_DEPTH_M * 100:.1f} cm past and {CAN_LATERAL_M * 100:+.1f} cm left of its tracked centre "
+            f"{np.round(np.asarray(container), 3)}, fingers rolled to {CAN_FINGER_ROLL_DEG:.0f} deg"
         )
-    pre, p_grasp, p_raise, R = grasp_targets(edge, yaw_deg)
+    else:
+        if mock:
+            edge, source, gpd_ev, ring = MOCK_EDGE_M, "mock", None, MOCK_RING
+        else:
+            edge, source, gpd_ev, ring = locate_edge(
+                camera, model, yaw_deg, container, view, grasp_source, log, get_model, gpd_threads, checkpoint
+            )
+        pre, p_grasp, p_raise, R = grasp_targets(edge, yaw_deg)
     quat = Rotation.from_matrix(R).as_quat()
     log(f"grab point base xyz {np.round(p_grasp, 3)}  approach {np.round(R[:, 2], 2)}  route {route}")
     result = {
@@ -412,6 +449,7 @@ def grab(
         "route": route,
         "grasp_point": p_grasp.tolist(),
         "approach": R[:, 2].tolist(),
+        "target": target,
         "grasp_source": source,
         "gpd": gpd_ev,
         "ring": ring,
@@ -440,7 +478,9 @@ def grab(
             checked,
         )
     if route == "hybrid":
-        return _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion)
+        return _grab_hybrid(
+            arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion, target
+        )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
     through = [
@@ -603,7 +643,7 @@ def _ik(model, p, R, seed, lo, hi):
     return fit.x
 
 
-def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6):
+def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6, free_j7=False):
     """(joints, largest change rad from `q_ref`) of the IK solution for (p, quat) nearest `q_ref`, inside
     PRE_LIMIT_DEG and with J2 at most `j2_max_deg`; None when none is found. Seeds: `q_ref`, then normal round it
     (`spread` rad), then uniform over the joints (a far start)."""
@@ -626,7 +666,8 @@ def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, s
         q = _ik(model, p, R, seed, lo, hi)
         if q is None:
             continue
-        change = float(np.max(np.abs(_wrap(q - q_ref))))
+        dq = np.abs(_wrap(q - q_ref))
+        change = float(np.max(dq[:6] if free_j7 else dq))  # free_j7: J7's roll is not counted
         if best is None or change < best[1]:
             best = (q, change)
     if best is None:
@@ -634,11 +675,11 @@ def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, s
     return [float(x) for x in q_ref + _wrap(best[0] - q_ref)], best[1]  # the short way round on the free joints
 
 
-def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
+def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None, free_j7=False):
     """(joints, largest change rad) of the pre-grasp IK solution nearest the arm's joints `q_now`, in the grabbing
     shape (J2 <= PRE_J2_MAX_DEG). Abort when none is within PRE_MAX_CHANGE_DEG. cuRobo's own pose goal took a solution
     177 deg away (J5; J7 146) at the view of gen_1_5 2026-12-07 plswork, and the wrist spun in place before the push."""
-    found = ik_near(model, pre, quat, q_now, seeds, rng, j2_max_deg=PRE_J2_MAX_DEG)
+    found = ik_near(model, pre, quat, q_now, seeds, rng, j2_max_deg=PRE_J2_MAX_DEG, free_j7=free_j7)
     if found is None or found[1] > np.radians(PRE_MAX_CHANGE_DEG):
         got = "none solved" if found is None else f"the nearest {np.degrees(found[1]):.0f} deg away"
         raise Abort(
@@ -647,7 +688,9 @@ def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
     return found
 
 
-def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion):
+def _grab_hybrid(
+    arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion, target="brim"
+):
     """grab's hybrid route: cuRobo to the pre-grasp (a joint goal, nearest_pre at the longest of HYBRID_STANDOFFS_M
     that has one), a streamed straight push into the grasp, close, and a streamed raise HYBRID_RAISE_M straight up with
     the tool as it gripped. A refused plan or a stop on the push holds where the arm is; a stop on the raise holds the
@@ -662,7 +705,9 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         for standoff in HYBRID_STANDOFFS_M:
             try:
                 pre = p_grasp - standoff * R[:, 2]
-                q_pre, change = nearest_pre(model, pre, quat, arm.raw_joints())
+                # a can's grasp is rolled 90 deg from the view (the view keeps the brim's roll, the camera upright
+                # on the can): J7 turns that far on the way, and is not counted
+                q_pre, change = nearest_pre(model, pre, quat, arm.raw_joints(), free_j7=target == "can")
                 break
             except Abort as e:
                 why = e
@@ -691,7 +736,8 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         )
         return result
     progress("grasp", 10.0, "opening")
-    arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    can = target == "can"
+    arm.gripper(CAN_GRIP_OPEN if can else GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
     pace()
     progress("approach", 25.0, "view -> pre-grasp, planned")
     if mock_outcome is not None and mock_outcome.step == "approach":
@@ -716,7 +762,25 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         raise Abort(str(e)) from e
     pace()
     progress("grasp", 70.0, "closing")
-    arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    f_before = None
+    if can:
+        f_before = None if mock else np.asarray(arm.ee_state().force, dtype=float)
+        arm.gripper(CAN_GRIP_CLOSE, timeout_s=GRIP_SETTLE_S + 2.0, force=CAN_GRIP_FORCE, speed=CAN_GRIP_SPEED)
+        if not mock:
+            g = float(arm.gripper_state().position)
+            result["gripper_closed_at"] = g
+            if g >= CAN_GRIP_CLOSE - 0.01:
+                log(
+                    f"can: the fingers reached their limit {CAN_GRIP_CLOSE:.2f}: no can between them, or a narrower "
+                    "one -- check by eye"
+                )
+            else:
+                log(
+                    f"can: the fingers stopped on it at {g:.3f} "
+                    f"(limit {CAN_GRIP_CLOSE:.2f}, force {CAN_GRIP_FORCE:.2f})"
+                )
+    else:
+        arm.gripper(GRIP_CLOSE, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
     held()
     pace()
     progress("raise", 85.0, f"{HYBRID_RAISE_M * 100:.0f} cm straight up, streamed", pausable=False)
@@ -731,6 +795,14 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         )
         result["raised"] = True
         log("raised + holding")
+        if f_before is not None:  # the can's weight on the tool after the lift (the driver's force estimate: rough)
+            df = np.asarray(arm.ee_state().force, dtype=float) - f_before
+            result["can_force_change_n"] = df.tolist()
+            log(
+                f"can: force change after the lift [{df[0]:+.1f} {df[1]:+.1f} {df[2]:+.1f}] N "
+                "(a full can ~3.7 N down); "
+                f"fingers {float(arm.gripper_state().position):.3f}"
+            )
     except stream.Abort as e:
         result["raised"] = False
         log(f"raise stopped ({e}) -- holding in place")
