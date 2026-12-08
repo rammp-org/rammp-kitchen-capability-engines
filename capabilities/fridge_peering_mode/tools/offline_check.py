@@ -846,7 +846,7 @@ class FakeArm:
         return Obj(error_code=0, error_string="", final_error=np.zeros(7))
 
     def go_to_preset(self, name, speed_scale=None, **kw):
-        self.events.append(("preset", name, time.monotonic()))
+        self.events.append(("preset", name, time.monotonic(), kw.get("orientation_hold", 0)))
         self._move(HOME_G, HOME_Q)
         return True
 
@@ -934,13 +934,14 @@ class FakeChair:
     def __init__(self, world):
         self.w, self.lock = world, threading.Lock()
         self.x = self.y = self.h = self.v = 0.0
-        self.cmd, self.cmd_at, self.since = 0.0, -1e9, None
+        self.cmd, self.cmd_at, self.since, self.wz = 0.0, -1e9, None, 0.0
         self.twists, self.last_t = [], time.monotonic()
 
     def command(self, msg):
         with self.lock:
             self.cmd, self.cmd_at = float(msg.twist.linear.x), time.monotonic()
-            self.twists.append((self.cmd_at, self.cmd, list(msg.token)))
+            self.wz = float(msg.twist.angular.z)
+            self.twists.append((self.cmd_at, self.cmd, list(msg.token), self.wz))
 
     def tick(self):
         now = time.monotonic()
@@ -956,6 +957,7 @@ class FakeChair:
             self.x += self.v * math.cos(self.h) * dt
             self.y += self.v * math.sin(self.h) * dt
             self.h += 0.01 * self.v * dt / 0.1  # a slow drift while it drives
+            self.h += (self.wz if now - self.cmd_at < 0.3 else 0.0) * dt
             x, y, h = self.x, self.y, self.h
         m = Odometry(header=Header(stamp=Clock().now().to_msg(), frame_id="odom"))
         m.pose.pose.position.x, m.pose.pose.position.y = x, y
@@ -2040,6 +2042,7 @@ APPROACH = {
 def fake_grab_selected(item, *, front, cfg, arm, ctx, log, world, execute, above, base_ok):
     """shelf_grab.grab_selected's stand-in: records what it was given, lifts the tool 3 cm."""
     W.grabbed = (item, front)
+    W.trajs_at_grab, W.events_at_grab = len(arm.trajs), len(arm.events)
     G = arm.tool_at().copy()
     G[2, 3] += 0.03
     arm._move(G, arm.raw_joints())
@@ -2117,6 +2120,20 @@ def c12(how):
         s = w.screen()
         return s is not None and "drive up" in (s.title or "")
 
+    def titled(text):
+        s = w.screen()
+        return s is not None and text in (s.title or "")
+
+    def back_on_the_stick(until, what):
+        """The chair backs only on the stick: still while it is centred, then pulled back."""
+        w.wait(lambda: titled("backing out"), "the back-out on the stick", timeout=30.0)
+        w.pilot.set(0.0, 0.0)
+        x0 = w.chair.x
+        time.sleep(0.6)
+        seen["still"] = abs(w.chair.x - x0)
+        w.pilot.set(0.0, -0.9)
+        w.wait(until, what, timeout=30.0)
+
     def script(w):
         w.choosing(what="the first row")
         seen["look"] = w.chair.room(w.arm.tool_at()[:3, 3])
@@ -2135,19 +2152,25 @@ def c12(how):
             seen["chair_in"] = w.chair.x
             w.ctx.button("grab")
             if how == "refine":
-                w.wait(lambda: phase() == "choosing", "choosing again", timeout=30.0)
+                back_on_the_stick(lambda: phase() == "choosing", "choosing again")
+                w.pilot.set(0.0, 0.0)
                 seen["chair_back"] = w.chair.x
                 time.sleep(0.3)
                 w.ctx.button("exit")
                 return
-            # the retreat runs by itself (the checked joints), then home
-            w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
+            # wheels first on the stick, then the carry: driving with a turn, then let go
+            back_on_the_stick(lambda: titled("carrying"), "the carry")
+            seen["carry_x"] = w.chair.x
+            w.pilot.set(0.5, 0.5)  # forward and right, as in ENABLED
+            time.sleep(0.8)
+            w.pilot.set(0.0, 0.0)
+            w.wait(lambda: phase() in ("exiting", "let_go"), "the hand-back", timeout=30.0)
             return
         w.wait(lambda: w.chair.x > 0.02, "the chair to drive", timeout=20.0)
         seen["chair_in"] = w.chair.x
         if how == "exit":  # ("planned": pulled back, as "back")
             w.pilot.set(0.9, 0.0)  # held sideways
-            w.wait(lambda: phase() in ("retreating", "exiting", "let_go"), "the back-out", 6.0)
+            back_on_the_stick(lambda: phase() in ("exiting", "let_go"), "the exit")
             w.pilot.set(0.0, 0.0)
         else:
             w.pilot.set(0.0, -0.9)
@@ -2201,7 +2224,7 @@ def c12(how):
     )
     # 2 the chair phase: the stick drives the chair at once; the gripper still in the room
     tw = w.chair.twists
-    first = next((t for t, v, _ in tw if t > seen["push"] and v > 0.0), None)
+    first = next((t[0] for t in tw if t[0] > seen["push"] and t[1] > 0.0), None)
     lag = None if first is None else first - seen["push"]
     check(
         f"{L}: the stick drives the chair in under 0.5 s (R1)",
@@ -2247,16 +2270,36 @@ def c12(how):
             f"{heldf[0]:.3f}, refined {w.refined is not None}",
         )
         r = out["grab"].get("retreat", {})
+        moved_after = [e for e in w.arm.events[W.events_at_grab :] if e[0] in ("execute", "stream")]
         check(
-            f"{L}: brought out by the checked joints, the chair home; then home and driving "
-            f"handed back",
-            abs(w.chair.x) < 0.02
-            and abs(r.get("chair_end_m", 1)) < 0.02
-            and bool(w.arm.presets())
-            and bool(w.mib.enables())
-            and out["ended"] == "grab",
-            f"chair {w.chair.x * 100:.1f} cm, retreat {r}, presets {len(w.arm.presets())}, "
-            f"ENABLEs {len(w.mib.enables())}",
+            f"{L}: wheels first: the arm held still (no trajectory, no stream), the chair still "
+            f"while the stick was centred, backed on it until the can was out",
+            not moved_after
+            and seen.get("still", 1.0) < 0.003
+            and r.get("wheels_m", 0.0) > 0.05
+            and seen["chair_in"] - seen["carry_x"] > 0.05,
+            f"{len(moved_after)} arm moves, {seen.get('still', 1) * 1000:.1f} mm while centred, "
+            f"retreat {r}",
+        )
+        carry = [t for t in w.chair.twists if len(t) > 3 and abs(t[3]) > 0.1]
+        lin, ang = (carry[-1][1], carry[-1][3]) if carry else (0.0, 0.0)
+        presets = w.arm.presets()
+        dropped = [e for e in w.arm.events[W.events_at_grab :] if e[0] == "obstacles" and not e[1]]
+        check(
+            f"{L}: the carry: the stick drives as in ENABLED (LOW: 0.35 m/s, 1 rad/s at full), the "
+            f"fridge's boxes dropped, the arm home holding its tilt (HOLD_LEVEL), no other home",
+            abs(lin - 0.5 * 0.35) < 1e-6
+            and abs(ang + 0.5 * 1.0) < 1e-6
+            and bool(dropped)
+            and len(presets) == 1
+            and presets[0][3] != 0
+            and out["grab"].get("carried") is True,
+            f"twist {lin:.3f} m/s {ang:.2f} rad/s, {len(dropped)} drops, presets {presets}",
+        )
+        check(
+            f"{L}: driving handed back once let go; the chair ends commanded still",
+            bool(w.mib.enables()) and out["ended"] == "grab" and w.chair.twists[-1][1] == 0.0,
+            f"ENABLEs {len(w.mib.enables())}, last twist {w.chair.twists[-1][1]}",
         )
     else:
         if how == "refine":
@@ -2278,6 +2321,11 @@ def c12(how):
             and max(depth) <= -(P_APPROACH_START_OUT - 0.01),
             f"{len(rets)} replays, end {np.linalg.norm(w.chair.room(end) - seen['look']) * 1000:.1f} "
             f"mm from the look-at, deepest {max(depth) * 100:.1f} cm (front), {out_s} streams moved",
+        )
+        check(
+            f"{L}: the chair backed only on the stick (still while it was centred)",
+            seen.get("still", 0.0) < 0.003 or how == "back",
+            f"{seen.get('still', 0.0) * 1000:.1f} mm while centred",
         )
         check(
             f"{L}: the chair back where it started, then home and driving handed back",

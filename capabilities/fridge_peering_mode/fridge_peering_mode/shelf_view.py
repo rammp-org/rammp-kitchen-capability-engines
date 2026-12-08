@@ -242,7 +242,8 @@ class ShelfView:
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
         if pose.get("home_after"):  # approach: grabbed and backed out; home, then hand back
-            out = self._exit("grabbed", f"Got the {item.cls}")
+            # carried: the retreat's carry already took the arm home, the item level
+            out = self._exit("grabbed", f"Got the {item.cls}", home=not pose.get("carried"))
             out.update(ended="grab", why="grab", selected_item=item.to_dict(), grab=pose)
             return out
         if pose.get("executed") is False:  # grab_execute false: planned only, the arm stays
@@ -254,13 +255,14 @@ class ShelfView:
             self._progress(GRABBING, 100.0, f"in front of {item.item_id}", force=True)
         return self._result("grab", "grab", selected_item=item.to_dict(), grab=pose)
 
-    def _exit(self, why: str, message: str = "") -> dict:
+    def _exit(self, why: str, message: str = "", home: bool = True) -> dict:
         io = self.io
-        io.info(f"shelf view: exit ({why}): the arm goes home")
-        panel = (f"{message}. " if message else "") + "Going home: the arm is moving."
-        self._show(EXITING, message=message or "Going home", panel=panel)
-        self._progress(EXITING, 0.0, f"exit ({why}): home", force=True)
-        self.views.home()
+        io.info(f"shelf view: exit ({why}): " + ("the arm goes home" if home else "the arm is home"))
+        if home:
+            panel = (f"{message}. " if message else "") + "Going home: the arm is moving."
+            self._show(EXITING, message=message or "Going home", panel=panel)
+            self._progress(EXITING, 0.0, f"exit ({why}): home", force=True)
+            self.views.home()
         # R5: the MIB drives at once on ENABLE, whatever the stick says
         centred = Centred(self.s.gestures)
         self._progress(LET_GO, 0.0, "waiting for the stick to be centred", force=True)
