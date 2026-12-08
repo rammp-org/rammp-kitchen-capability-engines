@@ -14,7 +14,8 @@ CAP = Path(__file__).resolve().parents[1]
 def params():
     tree = ast.parse((CAP / "fridge_peering_mode" / "node.py").read_text())
     node = next(
-        n for n in tree.body
+        n
+        for n in tree.body
         if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "PARAMS"
     )
     return ast.literal_eval(node.value)
