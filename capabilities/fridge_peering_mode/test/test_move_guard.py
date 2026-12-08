@@ -1,7 +1,7 @@
 """move_guard and the approach's moves after the chair run of 12-08 (run a5edf33: an aim planned by
 cuRobo's own IK from a folded arm came "really close to Chris's space"): every move body-checked
-(10 cm from the person's boxes) and logged, cuRobo's free IK never sent. No sim: the body check's
-distances are stand-ins (test_body_layers runs the real one in the arm image)."""
+(10 cm from the person's boxes) and logged, cuRobo's IK only a goal whose path is checked. No sim:
+the body check's distances are stand-ins (test_body_layers runs the real one in the arm image)."""
 
 import math
 import types
@@ -137,18 +137,29 @@ def guarded(fake_body):
     return raw, mg.GuardedArm(raw, mg.MoveGuard(log, fake_body), speed_scale=0.5), log
 
 
-def test_moves_the_driver_plans_unseen_and_free_ik_are_refused(fake_body):
+def test_moves_the_driver_plans_unseen_are_refused_and_curobos_ik_runs_only_checked(fake_body):
     raw, arm, log = guarded(fake_body)
     assert arm.go_to_ee_pose((0.5, 0, 0.3), (0, 0, 0, 1), "approach: view -> pre-grasp") is False
     assert arm.go_to_preset("home") is False and arm.go_to_ee_poses([]) is False
     assert "refused" in arm.last_error
-    # a plan_to_pose plan (cuRobo's own IK) may be made, never sent
+    # a plan_to_pose plan (its goal from cuRobo's IK): checked whole, as sent, and marked so
+    plan = arm.plan_to_pose((0.5, 0, 0.3), (0, 0, 0, 1), raw.q)
+    with arm.labelled("plan", "look-at"):
+        res = arm.execute_joint_trajectory(
+            [], [(t, q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)]
+        )
+    assert res.error_code == 0 and len(raw.sent) == 1
+    assert any(f"move [plan] look-at {mg.CUROBO_IK}: 5 points" in m for _, m in log.lines)
+    # ... and refused like any other when it comes too near
+    raw.plan_to_pose = lambda pos, quat, start: types.SimpleNamespace(
+        success=True, message="", t=np.linspace(0, 2, 5), q=path(0.25), qd=np.zeros((5, 7))
+    )
     plan = arm.plan_to_pose((0.5, 0, 0.3), (0, 0, 0, 1), raw.q)
     res = arm.execute_joint_trajectory(
         [], [(t, q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)]
     )
-    assert res.error_code == mg.REFUSED_CODE and "free-IK" in res.error_string
-    assert raw.sent == []
+    assert res.error_code == mg.REFUSED_CODE and "needs 10 cm" in res.error_string
+    assert len(raw.sent) == 1
 
 
 def test_go_to_joint_config_sends_the_checked_plan(fake_body):
@@ -214,21 +225,38 @@ def test_pick_pre_passes_over_a_plan_too_near_the_person(fake_body):
         sg.pick_pre(arm, found, [None], raw.q, lambda m: None)
 
 
-# ------------------------------------------------------------------ never cuRobo's free IK
+# ------------------------------------------------------------------ cuRobo's IK: a goal, checked
 
 
 class NoGoal:
     def goal(self, T_S_cam, q_seed):
         return None, "J4 at -142 deg, near its limit"
 
+    def level(self, plan, boxes=(), speed_scale=1.0):
+        return lvl.Levelled(plan, (0.0, 0.0), (0.0, 0.0), "a stand-in")
 
-def test_the_approach_look_at_never_falls_back_to_curobos_ik():
-    arm = FakeArm()
-    arm.plan_to_pose = lambda *a, **k: pytest.fail("cuRobo's own IK in the approach")
-    log = Log()
-    got = lvl.plan_lookat(arm, NoGoal(), np.eye(4), np.eye(4), arm.q, (), 0.5, log, free_ik=False)
-    assert not got.success and "no cuRobo free IK" in got.message
-    got = lvl.plan_lookat(arm, None, np.eye(4), np.eye(4), arm.q, (), 0.5, log, free_ik=False)
+    def blocked(self, qs, boxes):
+        return ""
+
+
+def test_the_approach_look_at_takes_curobos_ik_only_as_a_checked_goal(fake_body):
+    raw, arm, log = guarded(fake_body)
+    got = lvl.plan_lookat(arm, NoGoal(), np.eye(4), np.eye(4), raw.q, (), 0.5, log, free_ik=False)
+    assert got.success and np.allclose(got.q[-1], 0.05) and raw.sent == []
+    assert any(f"move [preview] look-at: by {lvl.CUROBO_IK}" in m for _, m in log.lines)
+    # its path too near the user: refused, nothing sent
+    raw.plan_to_pose = lambda pos, quat, start: types.SimpleNamespace(
+        success=True, message="", t=np.linspace(0, 2, 5), q=path(0.25), qd=np.zeros((5, 7))
+    )
+    got = lvl.plan_lookat(arm, NoGoal(), np.eye(4), np.eye(4), raw.q, (), 0.5, log, free_ik=False)
+    assert not got.success and "needs 10 cm" in got.message and raw.sent == []
+    # no guard to check it with: never asked for
+    bare = FakeArm()
+    bare.plan_to_pose = lambda *a, **k: pytest.fail("cuRobo's IK with nothing to check it")
+    got = lvl.plan_lookat(bare, NoGoal(), np.eye(4), np.eye(4), bare.q, (), 0.5, log,
+                          free_ik=False)  # fmt: skip
+    assert not got.success and "no local IK goal" in got.message
+    got = lvl.plan_lookat(arm, None, np.eye(4), np.eye(4), raw.q, (), 0.5, log, free_ik=False)
     assert not got.success
 
 
@@ -276,7 +304,8 @@ class BigTurn:
 def test_the_aim_is_one_small_local_ik_joint_move_or_none():
     a, item, executed = aim_session(SmallTurn())
     plan = a._aim(item)
-    assert plan is not None and len(executed) == 1 and executed[0][1] == "approach: the aim"
+    assert plan is not None and len(executed) == 1
+    assert executed[0][1] == "approach: the aim (the local IK)"
     assert np.allclose(plan.q[-1], np.radians([4, 0, 0, 0, 0, 0, 2]))
     a, item, executed = aim_session(BigTurn())  # a joint turned 40 deg: no aim
     assert a._aim(item) is None and executed == []
@@ -389,7 +418,7 @@ def test_the_corridors_ik_and_joint_paths_go_the_short_way():
         MAX_STEP_JUMP_DEG=180.0,
     )
     c.scene = c.rb = None
-    c.seed, c.start = TWIN_Q0.copy(), TWIN_Q0.copy()
+    c.seed, c.start, c.lv = TWIN_Q0.copy(), TWIN_Q0.copy(), None
     q = c.ik((0.5, 0.0, 0.4), (0, 0, 0, 1))
     assert q[2] == pytest.approx(J3_END, abs=1e-4)  # the IK's +3.0149, on the seed's turn
     for _, p in bf.joint_paths(TWIN_Q0, TWIN_Q1):
@@ -469,11 +498,12 @@ def test_the_guarded_look_at_takes_a_checked_joint_path_when_curobo_has_no_plan(
     raw.plan_to_joints = lambda *a, **k: types.SimpleNamespace(
         success=False, message="GRAPH_FAIL: start in collision (armrest)"
     )
-    raw.plan_to_pose = lambda *a, **k: pytest.fail("cuRobo's own IK in the approach")
+    raw.plan_to_pose = lambda *a, **k: types.SimpleNamespace(success=False, message="IK_FAIL")
     got = lvl.plan_lookat(arm, LocalGoal(0.05), np.eye(4), np.eye(4), raw.q, (), 0.5, log,
                           free_ik=False)  # fmt: skip
     assert got.success and np.allclose(got.q[-1], np.r_[0.0, 0.05, 0, 0, 0, 0, 0])
-    assert any("move [preview] look-at: by a joint line" in m for _, m in log.lines)
+    assert any("move [preview] look-at: to the local IK goal by a joint line" in m
+               for _, m in log.lines)  # fmt: skip
     # every way to it within 10 cm of the person: refused, nothing sent
     got = lvl.plan_lookat(arm, LocalGoal(0.25), np.eye(4), np.eye(4), raw.q, (), 0.5, log,
                           free_ik=False)  # fmt: skip

@@ -238,12 +238,18 @@ hooks in `node.py` and `shelf_view._grab`.
   prediction passed), the back-outs and the carry are all checked. Every move is logged with its
   kind (stream, plan, aim, back-out, relief, line), start and end joints and least distance to the
   user, so a run can be replayed. `go_to_ee_pose(s)`, `go_to_preset` and other moves the driver
-  plans unseen are refused, and a plan from cuRobo's own IK (`plan_to_pose`) is never sent.
+  plans unseen are refused. A plan from cuRobo's own IK (`plan_to_pose`) is checked like any
+  other, whole, as it is sent, and logged "(cuRobo IK goal, checked)": nothing moves unchecked.
   The guard covers the whole session from the look-at on (`ApproachViews` wraps the views' arm
-  when it is made): the look-at goes to its local IK goal by cuRobo's `plan_to_joints`, else by a
-  joint path clear of the fridge's boxes, the first that passes the body check (never cuRobo's
-  own IK: twin c904d3b fell back to it after a GRAPH_FAIL at the armrest); the pan twitches are
-  checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
+  when it is made). The look-at's goals stay on the start's elbow branch (`Level.goals`): the
+  local IK with J1 held where the arm has it (weight 1000, a null-space pull 0.1), from the start,
+  from `home_joints_rad` and from `lookat_seed_joints_rad` (the c904d3b look-at, 80 mm from the
+  armrest bracket), then the plain local IK; a goal too near the user is dropped before it is
+  planned. Twin 64df8af: the plain local IK swung J1 from 27 to about 10 deg for all 13 candidates,
+  half_arm_2 39.5 mm inside the armrest bracket, all refused; J1 held, 11 of the 13 pass, 47 to 91
+  mm from the bracket (gen_1_5, `test_body_layers.py`). The first path that passes the body check
+  is run, exactly as checked: cuRobo's `plan_to_joints` to each goal, then cuRobo's own IK's plan,
+  then a joint path to each goal clear of the fridge's boxes. The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
   driver's preset; the back-off is to a local IK goal. Every path is checked with its
   free-spinning joints stepping the short way from point to point, as the driver turns them, and a
   step near half a turn (over 170 deg) is refused (twin c904d3b: the sim's IK gave the line's end

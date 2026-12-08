@@ -189,6 +189,58 @@ def test_plan_lookat_falls_back_to_curobos_ik_and_without_a_model(lv):
     assert arm.calls == ["pose"]
 
 
+# twin 12-08, 20-chair-64df8af: the look-at's 13 candidates from home toward a front 0.97 m ahead
+TWIN_TARGET = np.array([0.97, 0.0, 0.27])
+# the look-at twin c904d3b ran (a5edf33's), 80 mm from the armrest bracket: node.py's
+# lookat_seed_joints_rad
+A5_LOOKAT = np.radians([30.2, -112.1, 187.0, -125.0, -4.9, -70.4, 85.6])
+
+
+def twin_candidates(lv):
+    p0 = lv.cameras(HOME)[0][:3, 3]
+    out = []
+    for p in poses.lookat_candidates(p0, TWIN_TARGET, UP, 0.10):
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = poses.look_at(p, TWIN_TARGET, UP), p
+        out.append(T)
+    return out
+
+
+def test_the_look_at_goal_holds_j1_where_the_plain_ik_swings_it(lv):
+    cands = twin_candidates(lv)
+    assert len(cands) == 13
+    swing, held_n = [], 0
+    for T in cands:
+        q, _ = lv.goal(T, HOME)  # the twin's goals: J1 mostly 10-11 deg (home 27)
+        if q is not None:
+            swing.append(np.degrees(HOME[0] - q[0]))
+        held, why = lv.held_goal(T, HOME)
+        if held is None:
+            continue
+        held_n += 1
+        assert abs(np.degrees(held[0] - HOME[0])) < 1.0, why
+        got = lv.cameras(held)[0]
+        assert np.allclose(got[:3, 3], T[:3, 3], atol=1e-3)
+        assert np.allclose(got[:3, :3], T[:3, :3], atol=5e-3)
+    assert np.median(swing) > 15.0 and held_n >= 12
+
+
+def test_goals_in_order_the_branch_first_each_the_short_way(lv):
+    T = twin_candidates(lv)[0]
+    start = HOME.copy()
+    start[2] -= 2 * np.pi  # J3 read the other way round: each goal still near it
+    got = lv.goals(T, start, (("home", HOME), ("the known look-at", A5_LOOKAT), ("none", None)))
+    names = [n for n, _ in got]
+    assert names[0] == "J1 held" and names[-1] == "the local IK"
+    assert set(names) <= {"J1 held", "J1 held from home", "J1 held from the known look-at",
+                          "the local IK"}  # fmt: skip
+    for _, q in got:
+        assert np.degrees(np.max(np.abs(q - start))) < 120.0
+        assert np.allclose(lv.cameras(q)[0][:3, 3], T[:3, 3], atol=1e-3)
+    for i, (_, a) in enumerate(got):  # near-repeats dropped
+        assert all(np.max(np.abs(a - b)) > np.radians(1.0) for _, b in got[i + 1 :])
+
+
 def test_camera_in_ee_inverts_arm_views_T_cam_G():
     T_cam_G = np.linalg.inv(T_EE_CAM) @ np.array(
         [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.134], [0, 0, 0, 1.0]]

@@ -496,9 +496,11 @@ class SimCorridor:
     the chair's seat (padded, as cuRobo keeps it) and its user (as written; both move with the arm):
     a link body_layers.SEAT_CLEAR_M from the seat, PERSON_CLEAR_M from the person or
     body_layers.forearm_need from the user's forearm (`forearm`, forearm_boxes; its need from the
-    seed's distance) counts as `min_clear` from the fridge (the corridor's one number)."""
+    seed's distance) counts as `min_clear` from the fridge (the corridor's one number). `lv` a
+    level.Level: the line's IK is its chain's (Level.line_ik: the elbow held toward the seed's
+    branch) instead of the sim's."""
 
-    def __init__(self, front, cfg, u, seed, min_clear=0.0, forearm=()):
+    def __init__(self, front, cfg, u, seed, min_clear=0.0, forearm=(), lv=None):
         import pybullet as pb
 
         from capability_engine import sim
@@ -508,6 +510,13 @@ class SimCorridor:
         self.u = np.asarray(u, dtype=float)
         self.seed = np.asarray(seed, dtype=float)
         self.start = self.seed.copy()
+        self.lv = lv if hasattr(lv, "line_ik") else None
+        if self.lv is not None:  # the sim's tool frame on the chain's tip, as the sim has it
+            pos, quat = sim.tool_pose(self.scene, self.rb, self.seed)
+            T = np.eye(4)
+            T[:3, :3] = Rotation.from_quat(quat).as_matrix()
+            T[:3, 3] = pos
+            self.T_ee_tool = np.linalg.inv(self.lv.chain.fk(self.seed)[0]) @ T
         self.bodies, self.poses = [], []
         cid, base = self.rb.physics_client_id, self.scene.robot_base_pose
         for b in fridge_boxes(front, cfg):
@@ -531,10 +540,19 @@ class SimCorridor:
     def ik(self, pos, quat):
         """Joints for the tool at (pos, quat), continued from the last (the seed): the free-spinning
         joints the short way from it, as the driver turns them (the sim's IK wraps them to
-        (-pi, pi]: twin 12-08, c904d3b, J3 at +3.0149 for -3.2683)."""
-        q, err = self.sim.solve_ik(self.scene, self.rb, pos, quat, self.seed)
-        if err > 0.005:
-            return None
+        (-pi, pi]: twin 12-08, c904d3b, J3 at +3.0149 for -3.2683). With a Level, its chain's IK
+        with the elbow pulled toward the line's start (Level.line_ik)."""
+        if self.lv is not None:
+            T = np.eye(4)
+            T[:3, :3] = Rotation.from_quat(quat).as_matrix()
+            T[:3, 3] = pos
+            q, _ = self.lv.line_ik(T, self.seed, self.T_ee_tool, self.start)
+            if q is None:
+                return None
+        else:
+            q, err = self.sim.solve_ik(self.scene, self.rb, pos, quat, self.seed)
+            if err > 0.005:
+                return None
         q = self.seed + self.sim.short_delta(self.seed, q)
         step = np.abs(q - self.seed)
         if np.degrees(step.max()) > self.sim.MAX_STEP_JUMP_DEG:
@@ -684,7 +702,15 @@ class ApproachViews:
         # chair (its joints held at the line's end) as the chair drives in to b_max
         q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at: where back returns
         b_ride = b_max + cf.MARGIN_COLLISION_M  # past where it stops: a chair's overrun checked too
-        check = SimCorridor(v._front, self._cfg, fwd, q_back, self.min_clear, self.forearm)
+        check = SimCorridor(
+            v._front,
+            self._cfg,
+            fwd,
+            q_back,
+            self.min_clear,
+            self.forearm,
+            getattr(v, "_level", None),
+        )
         ride = None
         try:
             t0 = time.monotonic()
@@ -859,9 +885,10 @@ class ApproachViews:
 
     def _aim(self, item):
         """The camera turned from where it is toward the item's centre for the last look: ONLY a
-        small turn by the arm chain's local IK (level.Level.goal: the same branch, the smallest
-        change), at most AIM_MAX_DEG of camera and AIM_MAX_JOINT_DEG of any joint, sent as one
-        short min-jerk joint move (body-checked by the guard). Never a cuRobo plan or its own IK
+        small turn by the arm chain's local IK (level.Level.goals: J1 held first, then the plain
+        local IK; the first that turns no joint too far and passes the guard), at most
+        AIM_MAX_DEG of camera and AIM_MAX_JOINT_DEG of any joint, sent as one short min-jerk
+        joint move (body-checked by the guard). Never a cuRobo plan or its own IK
         (chair 12-08: the aim from a folded arm, "no local IK goal (J4 at -142 deg)", planned by
         cuRobo's IK, came close to the user). None: already within AIM_TOL_DEG, too far, no local
         goal or refused (logged; the last look runs from here)."""
@@ -896,32 +923,35 @@ class ApproachViews:
             log.info("approach: no aim: no arm chain for a local IK; the last look from here")
             return None
         q_now = np.asarray(arm.raw_joints(), dtype=float)
-        q_goal, why = lv.goal(geo.make_transform(R_cam, T_S_cam[:3, 3]), q_now)
-        if q_goal is None:
-            log.info(f"approach: no aim: no local IK goal ({why}); the last look from here")
-            return None
-        change = float(np.degrees(np.max(np.abs(np.asarray(q_goal) - q_now))))
-        if change > AIM_MAX_JOINT_DEG:
-            log.info(
-                f"approach: no aim: its local IK turns a joint {change:.0f} deg (at most "
-                f"{AIM_MAX_JOINT_DEG:g}); the last look from here"
-            )
-            return None
-        dur = max(AIM_MIN_S, math.radians(change) / AIM_JOINT_SPEED_RAD_S)
-        pts = tw.min_jerk(q_now, q_goal, dur)
-        plan = JointPath(
-            True,
-            "",
-            np.array([p[0] for p in pts]),
-            np.array([p[1] for p in pts]),
-            np.array([p[2] for p in pts]),
-        )
-        try:
-            self._run(plan, "approach: the aim", "aim")
-        except EngineError as exc:
-            if "refused:" not in str(exc):
-                raise
-            log.warning(f"approach: no aim ({exc}); the last look from here")
+        T_aim = geo.make_transform(R_cam, T_S_cam[:3, 3])
+        goals = lv.goals(T_aim, q_now) if hasattr(lv, "goals") else []
+        if not goals:  # (a Level without goals(): its one goal)
+            q_goal, why = lv.goal(T_aim, q_now)
+            if q_goal is None:
+                log.info(f"approach: no aim: no local IK goal ({why}); the last look from here")
+                return None
+            goals = [("the local IK", np.asarray(q_goal, dtype=float))]
+        whys = []
+        for name, q_goal in goals:  # J1 held first: the arm's branch (level.Level.goals)
+            change = float(np.degrees(np.max(np.abs(np.asarray(q_goal) - q_now))))
+            if change > AIM_MAX_JOINT_DEG:
+                whys.append(
+                    f"{name} turns a joint {change:.0f} deg (at most {AIM_MAX_JOINT_DEG:g})"
+                )
+                continue
+            dur = max(AIM_MIN_S, math.radians(change) / AIM_JOINT_SPEED_RAD_S)
+            pts = tw.min_jerk(q_now, q_goal, dur)
+            plan = JointPath(True, "", *(np.array([p[k] for p in pts]) for k in range(3)))
+            try:
+                self._run(plan, f"approach: the aim ({name})", "aim")
+            except EngineError as exc:
+                if "refused:" not in str(exc):
+                    raise
+                whys.append(f"{name}: {exc}")
+                continue
+            break
+        else:
+            log.warning(f"approach: no aim ({'; '.join(whys)}); the last look from here")
             return None
         log.info(
             f"approach: the camera turned {turn:.1f} deg to look at {item.item_id} (local IK, "

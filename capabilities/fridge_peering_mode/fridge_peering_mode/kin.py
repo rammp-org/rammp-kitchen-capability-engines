@@ -128,12 +128,27 @@ class Chain:
             J[3:, k] += z
         return J
 
-    def ik(self, T_goal, q_seed, T_tip_pt=None, iters=IK_ITERS):
+    def ik(
+        self,
+        T_goal,
+        q_seed,
+        T_tip_pt=None,
+        iters=IK_ITERS,
+        weights=None,
+        q_rest=None,
+        rest_gain=0.0,
+    ):
         """Joints putting frame T_tip_pt (on the tip; default the tip) at T_goal, continued from
         `q_seed` (a nearby configuration: its branch kept, the smallest change). (q, '') or
-        (None, why)."""
+        (None, why). `weights` (7,): each joint's cost of moving (a weighted damped least squares:
+        a heavy joint moves only as much as the goal needs); `q_rest`, `rest_gain` (one, or one per
+        joint): the arm's one spare motion (the elbow's swivel) pulled toward q_rest, in the
+        Jacobian's null space."""
         q = np.asarray(q_seed, dtype=float).copy()
         X = np.eye(4) if T_tip_pt is None else np.asarray(T_tip_pt, dtype=float)
+        W_inv = np.diag(1.0 / np.asarray(weights, dtype=float)) if weights is not None else None
+        gain = np.broadcast_to(np.asarray(rest_gain, dtype=float), q.shape)
+        rest = None if q_rest is None or not np.any(gain > 0.0) else np.asarray(q_rest, dtype=float)
         for it in range(iters + 1):
             T = self.fk(q)[0] @ X
             e = np.r_[T_goal[:3, 3] - T[:3, 3], rotvec(T_goal[:3, :3] @ T[:3, :3].T)]
@@ -145,7 +160,17 @@ class Chain:
                     f"{np.degrees(np.linalg.norm(e[3:])):.1f} deg off)"
                 )
             J = self.jacobian(q, X)
-            step = J.T @ np.linalg.solve(J @ J.T + IK_DAMP**2 * np.eye(6), e)
+            if W_inv is None and rest is None:
+                step = J.T @ np.linalg.solve(J @ J.T + IK_DAMP**2 * np.eye(6), e)
+            else:
+                Wi = np.eye(len(q)) if W_inv is None else W_inv
+                A = J @ Wi @ J.T
+                step = Wi @ J.T @ np.linalg.solve(A + IK_DAMP**2 * np.eye(6), e)
+                if (
+                    rest is not None
+                ):  # the exact null space (undamped): the pull never moves the tip
+                    N = np.eye(len(q)) - Wi @ J.T @ np.linalg.pinv(A, rcond=1e-6) @ J
+                    step = step + N @ (gain * (rest - q))
             q = q + np.clip(step, -IK_MAX_STEP_RAD, IK_MAX_STEP_RAD)
         near = (q < self.lower + LIMIT_MARGIN_RAD) | (q > self.upper - LIMIT_MARGIN_RAD)
         if near.any():

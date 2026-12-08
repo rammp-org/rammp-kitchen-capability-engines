@@ -538,6 +538,8 @@ class _ArmMoves:
         self.lookat_backoff = float(c.get("lookat_backoff_m", 0.10))
         home = [float(v) for v in c.get("home_joints_rad", [])]
         self.home_joints = np.asarray(home) if len(home) == len(rammp_arm.JOINTS) else None
+        seed = [float(v) for v in c.get("lookat_seed_joints_rad", [])]
+        self.lookat_seed = np.asarray(seed) if len(seed) == len(rammp_arm.JOINTS) else None
         self.home_tol = math.radians(float(c.get("home_tol_deg", 2.0)))
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
@@ -788,6 +790,7 @@ class _ArmMoves:
                 self._lookat_speed_scale(),
                 self._log,
                 free_ik=not self.guarded,
+                seeds=(("home", self.home_joints), ("the known look-at", self.lookat_seed)),
             )
             dt = time.monotonic() - t0
             shift = float(np.linalg.norm(np.asarray(p) - np.asarray(cands[0])))

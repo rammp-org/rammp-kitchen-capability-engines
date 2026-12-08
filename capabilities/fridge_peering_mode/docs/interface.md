@@ -233,26 +233,27 @@ The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera a
 | `scan_height_offsets_m`     | `[0.0, 0.1, -0.1]`       |
 | `scan_settle_s`             | `0.3`                    |
 
-A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image instead, the boxes and the crop reprojected on it every frame (the camera's pose at the frame's stamp), the scan image when the newest frame TF has a pose for is over feed_live_max_age_s (s) old or a box leaves it (back to live after 2 fresh frames in a row). pan_twitch (scan_mode "lookat"): on each selection the arm turns the camera toward the item (30% of the way, at most pan_twitch_max_deg, level) at pan_twitch_speed (deg/s) and holds it there while the feed pans; each item's goal is precomputed after the scan and checked once by cuRobo, a newer selection cancels the move in flight, and home and grab first return the arm to the look-at's end (twitch.py). row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset; with approach_enabled, cuRobo's plan_to_joints to home_joints_rad, body-checked, instead of the preset, which the driver plans unseen: docs/shelf_view.md). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
+A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image instead, the boxes and the crop reprojected on it every frame (the camera's pose at the frame's stamp), the scan image when the newest frame TF has a pose for is over feed_live_max_age_s (s) old or a box leaves it (back to live after 2 fresh frames in a row). pan_twitch (scan_mode "lookat"): on each selection the arm turns the camera toward the item (30% of the way, at most pan_twitch_max_deg, level) at pan_twitch_speed (deg/s) and holds it there while the feed pans; each item's goal is precomputed after the scan and checked once by cuRobo, a newer selection cancels the move in flight, and home and grab first return the arm to the look-at's end (twitch.py). row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset; with approach_enabled, cuRobo's plan_to_joints to home_joints_rad, body-checked, instead of the preset, which the driver plans unseen: docs/shelf_view.md). lookat_seed_joints_rad: with approach_enabled, the look-at's local IK also starts from these joints and from home_joints_rad, J1 held, so its goal stays on the arm's branch, clear of the armrest (a look-at that cleared the bracket by 80 mm; empty: none). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
-| Name                  | Default                                                       |
-| --------------------- | ------------------------------------------------------------- |
-| `row_views`           | `"pan"`                                                       |
-| `pan_max_zoom`        | `2.0`                                                         |
-| `pan_margin`          | `0.05`                                                        |
-| `pan_live`            | `true`                                                        |
-| `feed_live_max_age_s` | `1.0`                                                         |
-| `pan_twitch`          | `true`                                                        |
-| `pan_twitch_max_deg`  | `4.0`                                                         |
-| `pan_twitch_speed`    | `15.0`                                                        |
-| `view_standoffs_m`    | `[0.2, 0.45]`                                                 |
-| `view_margin_m`       | `0.03`                                                        |
-| `grab_standoff_m`     | `0.3`                                                         |
-| `home_preset`         | `"home"`                                                      |
-| `home_joints_rad`     | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
-| `home_tol_deg`        | `2.0`                                                         |
-| `redetect`            | `true`                                                        |
-| `redetect_match_m`    | `0.06`                                                        |
+| Name                     | Default                                                       |
+| ------------------------ | ------------------------------------------------------------- |
+| `row_views`              | `"pan"`                                                       |
+| `pan_max_zoom`           | `2.0`                                                         |
+| `pan_margin`             | `0.05`                                                        |
+| `pan_live`               | `true`                                                        |
+| `feed_live_max_age_s`    | `1.0`                                                         |
+| `pan_twitch`             | `true`                                                        |
+| `pan_twitch_max_deg`     | `4.0`                                                         |
+| `pan_twitch_speed`       | `15.0`                                                        |
+| `view_standoffs_m`       | `[0.2, 0.45]`                                                 |
+| `view_margin_m`          | `0.03`                                                        |
+| `grab_standoff_m`        | `0.3`                                                         |
+| `home_preset`            | `"home"`                                                      |
+| `home_joints_rad`        | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
+| `home_tol_deg`           | `2.0`                                                         |
+| `lookat_seed_joints_rad` | `[0.5271, -1.9565, 3.2638, -2.1817, -0.0855, -1.2287, 1.494]` |
+| `redetect`               | `true`                                                        |
+| `redetect_match_m`       | `0.06`                                                        |
 
 The joystick (gestures.py): rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), x (+ = right) and y (+ = up); a sample older than joystick_timeout_s (s) is none. A step fires when the dominant axis crosses flick_fire and re-arms under flick_rearm; held exit_hold_s (s) toward a side with no next item, it exits; driving is handed back once the stick has been within centred_max of centre for centred_s (s).
 

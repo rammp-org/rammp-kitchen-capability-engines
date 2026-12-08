@@ -217,6 +217,11 @@ PARAMS = {
     # (shelf view may start away from home); empty: always on to the preset
     "home_joints_rad": [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785],
     "home_tol_deg": 2.0,
+    # with approach_enabled, the look-at's local IK also starts from these joints (rad,
+    # arm_joint_1..7) and from home_joints_rad, J1 held (level.Level.goals): a look-at that
+    # cleared the armrest bracket by 80 mm (twin c904d3b, from home toward a front 0.97 m
+    # ahead); empty: none
+    "lookat_seed_joints_rad": [0.5271, -1.9565, 3.2638, -2.1817, -0.0855, -1.2287, 1.494],
     "redetect": True,
     "redetect_match_m": 0.06,
     # the joystick (gestures.py): rammp_peripheral_interfaces/XYTwist on joystick_topic (best
@@ -508,6 +513,8 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_max_joint_deg must be in (0, 180], got {cfg['lookat_max_joint_deg']}")
     if len(list(cfg["home_joints_rad"])) not in (0, 7):
         out.append("home_joints_rad needs 7 joints (arm_joint_1..7), or none")
+    if len(list(cfg["lookat_seed_joints_rad"])) not in (0, 7):
+        out.append("lookat_seed_joints_rad needs 7 joints (arm_joint_1..7), or none")
     if not 0.0 < cfg["home_tol_deg"] <= 10.0:
         out.append(f"home_tol_deg must be in (0, 10], got {cfg['home_tol_deg']}")
     if cfg["lookat_target"] not in LOOKAT_TARGETS:

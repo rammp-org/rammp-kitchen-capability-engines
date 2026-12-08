@@ -19,9 +19,11 @@ planned by cuRobo's own IK from a folded arm came "really close to Chris's space
                 go_to_joint_config runs the plan cuRobo made for that goal (shelf_grab.pick_pre's,
                 else a new plan_to_joints), checked, by execute_joint_trajectory; go_to_ee_pose(s),
                 go_to_joint_configs, go_to_preset and move_joints refused (the driver plans those
-                unseen, and a pose goal is cuRobo's free IK); a plan_to_pose plan (cuRobo's free
-                IK) may be made (a dry run's) but never sent; stream() only with a permit.
-                Everything else is the arm's.
+                unseen, and a pose goal is cuRobo's free IK); a plan_to_pose plan (its goal from
+                cuRobo's IK) is checked like any other trajectory, whole, as it is sent, and
+                logged "(cuRobo IK goal, checked)": nothing moves unchecked (twin 64df8af: every
+                local-IK look-at goal swung J1 toward the armrest; c904d3b's, from cuRobo's IK,
+                cleared it by 80 mm); stream() only with a permit. Everything else is the arm's.
 
 `measure(q_path) -> body_layers.PathCheck` is the check (body_layers.check_path on the process's
 sim by default; a stand-in in tests).
@@ -40,6 +42,7 @@ from . import body_layers
 
 REFUSED_CODE = -100  # execute_joint_trajectory's error_code for a move the guard refused
 START_TOL_RAD = 0.03  # a cached plan is used only from within this of its start
+CUROBO_IK = "(cuRobo IK goal, checked)"  # the log's mark on a plan_to_pose plan sent
 
 
 class MoveRefused(Exception):
@@ -73,6 +76,13 @@ class MoveGuard:
         return body_layers.check_path(
             q, self._sim, self.person_m, self.seat_m, forearm=self.forearm
         )
+
+    def measure(self, q_path):
+        """The check's numbers for `q_path` (body_layers.PathCheck), not logged, nothing refused:
+        to choose among goals before any is planned."""
+        q = np.atleast_2d(np.asarray(q_path, dtype=float))
+        with self._lock:
+            return self._check(q)
 
     def check(self, q_path, label: str, kind: str, seconds: float | None = None):
         """Check the whole path; MoveRefused when it comes too close. Logged either way. A "stream"
@@ -124,7 +134,7 @@ class GuardedArm:
         self._plans = {}  # goal key -> (start, plan): plan_to_joints' plans, for go_to_joint_config
         self._label = ("trajectory", "")
         self._error = ""
-        self._free_ik = []  # plan_to_pose's plans' end joints: never sent
+        self._free_ik = []  # plan_to_pose's plans' end joints: labelled when sent
 
     def __getattr__(self, name):
         if name in GuardedArm._REFUSED:
@@ -161,6 +171,9 @@ class GuardedArm:
     def check_path(self, q_path, label: str, kind: str = "stream"):
         return self.guard.check(q_path, label, kind)
 
+    def clearance(self, q_path):
+        return self.guard.measure(q_path)
+
     @staticmethod
     def _key(q):
         return tuple(round(float(v), 4) for v in q)
@@ -182,15 +195,11 @@ class GuardedArm:
         q = [p[1] for p in points]
         scale = float(kw.get("speed_scale", 1.0) or 1.0)
         end = np.asarray(q[-1], dtype=float)
+        label = label or "a joint trajectory"
         if any(np.allclose(end, f, atol=1e-6) for f in self._free_ik):
-            self._error = f"{label or 'a joint trajectory'}: a cuRobo free-IK plan (plan_to_pose)"
-            self.guard.last_refused = self._error
-            self.guard._log.warning(f"move [{kind}] {self._error} -- REFUSED, nothing sent")
-            return SimpleNamespace(error_code=REFUSED_CODE, error_string=f"refused: {self._error}")
+            label += f" {CUROBO_IK}"
         try:
-            self.guard.check(
-                q, label or "a joint trajectory", kind, float(points[-1][0]) / max(scale, 1e-3)
-            )
+            self.guard.check(q, label, kind, float(points[-1][0]) / max(scale, 1e-3))
         except MoveRefused as e:
             self._error = str(e)
             return SimpleNamespace(error_code=REFUSED_CODE, error_string=f"refused: {e}")

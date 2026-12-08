@@ -184,3 +184,104 @@ def test_a_wrapped_line_end_is_checked_the_short_way(arm):
     long_way[:, 2] = np.linspace(C904_LOOKAT[2], C904_LINE_END[2], 4)  # 110 deg steps, upward
     bad = bl.check_path(long_way, arm, forearm=fa)
     assert not bad.ok and bad.person_m < 0.0
+
+
+# ------------------------------------------------------------------ the look-at on the arm's branch
+
+
+class _Log:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, m):
+        self.lines.append(m)
+
+    warning = error = info
+
+
+class _NoCuRobo:
+    """An arm cuRobo can't plan for (twin 64df8af: GRAPH_FAIL at the armrest): the look-at is then
+    a joint path to a local IK goal, checked."""
+
+    def plan_to_joints(self, *a, **k):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(success=False, message="GRAPH_FAIL")
+
+    plan_to_pose = plan_to_joints
+
+
+def test_the_twins_look_at_has_a_goal_clear_of_the_armrest_bracket(arm):
+    """Twin 12-08, 20-chair-64df8af: all 13 look-at candidates refused, every local IK goal with
+    J1 about 10 deg (home 27), half_arm_2 39.5 mm into the armrest bracket. With J1 held (and the
+    home and a5edf33 seeds) a goal clears it; the one chosen by at least 2 cm."""
+    import test_level as tl
+    from fridge_peering_mode import level as lvl
+    from fridge_peering_mode import move_guard as mg
+
+    lv = lvl.Level(tl.URDF, tl.T_EE_CAM)
+    fa = bl.forearm_boxes(FOREARM)
+    (bracket,) = (b for b in bl.load_boxes(layers=("seat",), padded=False)
+                  if b.name == "seat/armrest_bracket")  # fmt: skip
+
+    def to_bracket(q):
+        return bl.clear_of_body([q], arm, 0.0, [bracket])[1]
+
+    assert to_bracket(tl.A5_LOOKAT) == pytest.approx(0.080, abs=0.005)  # the reference
+    log = _Log()
+    garm = mg.GuardedArm(
+        _NoCuRobo(), mg.MoveGuard(log, lambda q: bl.check_path(q, arm, forearm=fa))
+    )
+    cands = tl.twin_candidates(lv)
+    plain = [lv.goal(T, tl.HOME)[0] for T in cands]
+    assert not any(q is not None and bl.check_path([q], arm, forearm=fa).ok for q in plain)
+    seeds = (("home", tl.HOME), ("the known look-at", tl.A5_LOOKAT))
+    chosen = None
+    passed = 0
+    for T in cands:
+        plan = lvl.plan_lookat(garm, lv, T, T, tl.HOME, (), 0.5, log, free_ik=False, seeds=seeds)
+        if plan.success:
+            passed += 1
+            chosen = chosen if chosen is not None else np.asarray(plan.q[-1])
+            assert bl.check_path(plan.q, arm, forearm=fa).ok
+    assert passed >= 1 and chosen is not None
+    assert to_bracket(chosen) >= 0.02
+    assert abs(chosen[0] - tl.HOME[0]) < np.radians(1.0)
+
+
+def test_the_lines_ik_keeps_the_look_ats_branch(arm):
+    """Twin c904d3b's straight line out of the look-at (38.7 cm), the tool's orientation held:
+    the sim's IK ends it J5 -52, J7 135 deg; the arm chain's, the elbow pulled toward the look-at
+    (SimCorridor with a Level), J5 -26, J7 108, as the chair run drove it. Both clear the user."""
+    import test_approach as ta
+    import test_level as tl
+    from fridge_peering_mode import base_follow as bf
+    from fridge_peering_mode import level as lvl
+
+    from capability_engine import sim
+
+    lv = lvl.Level(tl.URDF, tl.T_EE_CAM)
+    fa = bl.forearm_boxes(FOREARM)
+    scene, rb = arm
+    p0, o0 = sim.tool_pose(scene, rb, C904_LOOKAT)
+    p1 = sim.tool_pose(scene, rb, C904_LINE_END)[0]
+    far = ta.front(origin=(3.0, 0.0, 0.27))  # the fridge out of the way
+    ends = {}
+    for name, level in (("sim", None), ("chain", lv)):
+        c = bf.SimCorridor(far, ta.CFG, (1.0, 0.0, 0.0), C904_LOOKAT, forearm=fa, lv=level)
+        try:
+            knots = [(0.0, C904_LOOKAT.copy())]
+            for k in range(1, 21):
+                q = c.ik(p0 + (p1 - p0) * k / 20, o0)
+                assert q is not None, (name, k)
+                knots.append((np.linalg.norm(p1 - p0) * k / 20, np.array(q)))
+            if level is not None:  # the chain's tool is the sim's
+                assert np.allclose(sim.tool_pose(scene, rb, knots[-1][1])[0], p1, atol=2e-3)
+        finally:
+            c.close()
+        path = bf.line_joint_path(knots, C904_LOOKAT, 0.10)
+        assert bl.check_path(path.q, arm, forearm=fa).ok, name
+        ends[name] = np.degrees(knots[-1][1])
+    assert ends["sim"][4] == pytest.approx(-52.0, abs=4.0)
+    assert ends["chain"][4] == pytest.approx(-26.0, abs=4.0)
+    assert ends["chain"][6] == pytest.approx(108.0, abs=4.0)
