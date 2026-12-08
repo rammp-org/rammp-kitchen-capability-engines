@@ -1,6 +1,7 @@
 """Fine-tune a YOLO pose model on the rendered button-block dataset.
 
     uv run python train.py DATA_YAML --runs RUNS_DIR --name NAME [--weights yolo11s-pose.pt]
+        [--device cpu --threads 24]
 
 No flips (the five buttons are named by where they are) and no mosaic (the block is found by
 its surroundings: the labels, the knob, the panel's edge). Rotation, scale and shift stay on;
@@ -11,6 +12,7 @@ import argparse
 from pathlib import Path
 
 from ultralytics import YOLO
+from ultralytics.utils import torch_utils
 
 
 def main():
@@ -22,7 +24,10 @@ def main():
     cli.add_argument("--device", default="0")
     cli.add_argument("--epochs", type=int, default=30)
     cli.add_argument("--batch", type=int, default=32)
+    cli.add_argument("--threads", type=int, help="CPU training: ultralytics stops at 8 threads otherwise")
     args = cli.parse_args()
+    if args.threads:
+        torch_utils.NUM_THREADS = args.threads
     YOLO(args.weights).train(
         data=str(args.data.resolve()),
         project=str(args.runs.resolve()),
