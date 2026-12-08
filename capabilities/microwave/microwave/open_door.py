@@ -18,8 +18,9 @@ On the bench (rammp_arm.RammpArm, no node):
 
 0. View pose (plan_view, _view_step): the scene camera's door face (or boxer's box) gives a pose in front of it,
    off to the side away from the user (VIEW_SIDES); its joints are asked of cuRobo (plan_to_joints) and refused if
-   it can't plan them or would end elsewhere. The door it saw is kept (SCENE_DOOR) only from a look the arm didn't
-   block, and reused while the arm is at the view pose. `view_only` stops there.
+   it can't plan them or would end elsewhere. The move there may start under the floor (FREE_MOVE_MIN_Z) and leave
+   it: home with a container held level is 1 mm under it on the chair. The door it saw is kept (SCENE_DOOR) only
+   from a look the arm didn't block, and reused while the arm is at the view pose. `view_only` stops there.
 1. Detect (`perception.HandleDetector`, depth only -- no YOLO, no SAM 3): the door from the scene camera, depth ->
    door plane, the vertical cluster sticking out of it = handle, the door edge farthest from it = hinge. Looks
    until two agree within 3 cm (handle and hinge).
@@ -45,6 +46,9 @@ On the bench (rammp_arm.RammpArm, no node):
    run refuses. cuRobo is trusted with its moves (11-02) -- not sim-gated, and its world has no door: it is
    asked for each (plan_to_pose, nothing moves) from the planned swing's end before the grasp, and again from the
    real one before letting go.
+5. Home (return_home), after the push-open: from the view pose it ends at to the driver's `home` preset
+   (go_to_preset), the open door and the microwave's body in cuRobo's world for that move. Not reached, the open is
+   still done: the result says so (returned_home) and the arm holds.
 
 `--release` (separate run, after the swing; instead of the push-open): open the gripper, then ONE blended cuRobo
 motion: back straight off the handle, toward the base to clear the door's free edge, on to `PARK_JOINTS`
@@ -795,7 +799,8 @@ def _view_step(view_only, mock, ai, scene, rb, execute):
         VIEW_STOP = "dry run, not at the view pose"
         return True
     moved = (
-        dc.checked_curobo_move(ai, q_view, "to view pose", keep_shape=False)  # from wherever the arm was left
+        # from wherever the arm was left, a start under the floor too
+        dc.checked_curobo_move(ai, q_view, "to view pose", keep_shape=False, from_under_floor=True)
         if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
         else ai.go_to_joint_config(q_view, "to view pose")
     )
@@ -810,11 +815,11 @@ def _view_step(view_only, mock, ai, scene, rb, execute):
 
 
 def close_view_step(ai, execute):
-    """Before the close: to the view pose (VIEW_JOINTS_DEG), so the close always plans from the same place -- where
-    the open now ends (PUSH_END_AT_VIEW). Already there (VIEW_AT_TOL_M and every joint within VIEW_AT_JOINTS_DEG):
-    nothing moves. Elsewhere, a dry run stops (it can't plan from where the arm isn't): returns why; a real run
-    moves there through a checked cuRobo move (cuRobo's world has no door: someone on the e-stop). Returns "" to go
-    on with the close, else why it stops here (nothing commanded). Raises Refused."""
+    """Before the close: to the view pose (VIEW_JOINTS_DEG), so the close always plans from the same place -- the
+    open passes it (PUSH_END_AT_VIEW) on its way home. Already there (VIEW_AT_TOL_M and every joint within
+    VIEW_AT_JOINTS_DEG): nothing moves. Elsewhere, a dry run stops (it can't plan from where the arm isn't): returns
+    why; a real run moves there through a checked cuRobo move (cuRobo's world has no door: someone on the e-stop).
+    Returns "" to go on with the close, else why it stops here (nothing commanded). Raises Refused."""
     if VIEW_JOINTS_DEG is None:
         return ""
     q_view = np.radians(VIEW_JOINTS_DEG)
@@ -839,7 +844,7 @@ def close_view_step(ai, execute):
         return why
     say(f"close: to the view pose first ({off * 100:.0f} cm away) ...")
     moved = (
-        dc.checked_curobo_move(ai, q_view, "close: to view pose", keep_shape=False)
+        dc.checked_curobo_move(ai, q_view, "close: to view pose", keep_shape=False, from_under_floor=True)
         if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
         else ai.go_to_joint_config(q_view, "close: to view pose")
     )
@@ -897,7 +902,10 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
 # others -- backing off the handle and off the door (the pull-backs) and "up and back" -- run exactly as checked.
 PUSH_BLENDED = (("over the door", "down inside the door", "push open"), ("back up", "back over the door"))
 PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
-PUSH_END_AT_VIEW = True  # after the push-open, on to the view pose in the same blended motion (11-12: the user)
+PUSH_END_AT_VIEW = True  # after the push-open, on to the view pose in the same blended motion (11-12: the user):
+# clear of the open door, where the return home starts
+HOME_PRESET = "home"  # ... and from there to this preset of the driver's (return_home), where the other tasks end
+RETURNED_HOME = None  # whether the last open ended at HOME_PRESET, or None: it didn't get as far as going there
 
 
 def _settled_off(ai, q):
@@ -1099,6 +1107,24 @@ def push_open(ai, execute, on_release=None):
     return True
 
 
+def return_home(ai):
+    """After the push-open: to the driver's HOME_PRESET, cuRobo's plan run by the driver (go_to_preset), from the view
+    pose the push-open ends at. The driver runs that plan unseen, so the open door and the microwave's body (the door
+    file's, as the push left it) are in cuRobo's world for it (dc.door_in_curobo); without them the arm stays where
+    it is. Its world has no table. The door is open either way: a return that is refused or stops short is said and
+    kept in RETURNED_HOME, and the arm holds where it stopped. Returns whether it got there."""
+    global RETURNED_HOME
+    door = json.loads(dc.DOOR_FILE.read_text())
+    at = DoorFrame(door, float(door.get("open_sign", 1.0))).bodies_point(float(door["door_open_deg"]))
+    say(f"\nto the '{HOME_PRESET}' preset ...")
+    with dc.door_in_curobo(ai, dc.door_model_boxes(door, at)[0], f"to '{HOME_PRESET}'") as inside:
+        RETURNED_HOME = bool(inside and ai.go_to_preset(HOME_PRESET))
+    if not RETURNED_HOME:
+        why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
+        say(f"  did not reach '{HOME_PRESET}' ({why}) -- the door is open, the arm holds")
+    return RETURNED_HOME
+
+
 def run(
     ai,
     execute,
@@ -1110,18 +1136,23 @@ def run(
     on_hold=None,
     mock=False,
     before_grasp=None,
+    on_opened=None,
 ):
     """The open task as the node runs it (was door_task.py `open`): to the view pose, grasp + swing, then
-    (`push`) let go and push the door further open, all logged to RUNS_DIR/<time>_open (RunLog), with what the
+    (`push`) let go, push the door further open and return home (return_home; RETURNED_HOME says whether it got
+    there), all logged to RUNS_DIR/<time>_open (RunLog), with what the
     node logs in its console.log and (recording.BAG) a rosbag in its bag/. `speed` (0..1] scales every arm motion
     for this run only. `view_only`: stop at the view pose. `before_grasp()` before the gripper closes on the
     handle (the open's first contact with the door); `on_hold(True)` once the gripper
-    closes on the handle, `on_hold(False)` once the push-open has let go of it. `mock`: the wrist/scene cameras'
-    detections swapped for MOCK_* geometry -- the view pose, grasp, swing and push-open all still plan and run
-    (ai.*, make_sim()) exactly as a real run would. Returns True when it finished
+    closes on the handle, `on_hold(False)` once the push-open has let go of it; `on_opened()` once the push-open
+    has finished, before the return home (a stop on the way home leaves the door open all the same). `mock`: the
+    wrist/scene cameras' detections swapped for MOCK_* geometry -- the view pose, grasp, swing and push-open all
+    still plan and run (ai.*, make_sim()) exactly as a real run would. Returns True when it finished
     (or the dry run passed); raises Refused."""
     import rammp_arm
 
+    global RETURNED_HOME
+    RETURNED_HOME = None
     saved = (rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE)
     rammp_arm.CART_SPEED *= speed
     rammp_arm.JOINT_SPEED *= speed
@@ -1155,7 +1186,11 @@ def run(
             say("swing did not finish -- stopping (still holding the handle).")
         elif push and not view_only:
             ok = push_open(ai, execute, on_release=partial(on_hold, False) if on_hold else None)
-        log.event("open", ok=ok)
+            if ok and execute:
+                if on_opened is not None:
+                    on_opened()
+                return_home(ai)
+        log.event("open", ok=ok, returned_home=RETURNED_HOME)
         if ok and not execute and not view_only:
             _save_plan(ai, log.dir, push)
         say(f"\nOPEN {'OK' if ok else 'STOPPED'}{'' if execute else ' (dry run)'}")
