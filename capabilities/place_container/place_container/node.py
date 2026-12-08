@@ -75,8 +75,9 @@ PARAMS = {
     "tip_past_tool": plan.TIP_PAST_TOOL,
     # the hand points this many deg down while placing, so the container touches first
     "pitch_deg": plan.PLACE_PITCH_DEG,
-    # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
-    "vz_stop": -0.01,
+    # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot. -0.5 x
+    # lower_speed: -0.01 at the 0.02 the contact test was tuned at, scaled with it (as plan.check_lowering says)
+    "vz_stop": -0.0125,
     # the hold after contact, this far (m) below the contact point, while the gripper opens
     "hold_press": 0.003,
     # after the gripper opens, the hand goes this far (m) straight down before the retreat, which then
@@ -109,9 +110,10 @@ PARAMS = {
     # the carrying motion takes the hand straight down to there first (position mode, fast). 0.0 = the
     # whole way down from the carrying height slow, as before (~14 s at the flatbot's spot, 2026-11-10)
     "lower_from": 0.06,
-    # speeds. The lowering stays at the 2 cm/s its contact test was tuned at; the rest is 2x RAMMP-table's
-    # (2026-10-29): the hand's speed where the table should be (m/s)
-    "lower_speed": 0.02,
+    # speeds. The hand's speed where the table should be (m/s): 1.25x the 2 cm/s the contact test was tuned at
+    # (RAMMP-table's steady 2 cm/s), the 12 cm lowering 9 s instead of 11; every speed threshold of the contact test
+    # scales with it (the gate, VzContact's "moving", vz_stop). The rest is 2x RAMMP-table's (2026-10-29)
+    "lower_speed": 0.025,
     # speed_scale of the carrying moves (go_to_ee_pose; was 0.2)
     "go_to_speed_scale": 0.8,  # 80% (flatbot 2026-11-12, the level place; was 0.6, 0.4 on 2026-11-10)
     # speed_scale of the squaring turn with blend false (move_joints; was 0.5)
@@ -1786,7 +1788,7 @@ class Capability(CapabilityEngine):
             )
         zs = descent[0]
         log(
-            f"lower      one move (~{self.cfg['lower_speed'] * 100:.0f} cm/s at the table) from z={zs[0]:.3f} "
+            f"lower      one move (~{self.cfg['lower_speed'] * 100:g} cm/s at the table) from z={zs[0]:.3f} "
             f"down to at most {zs[-1]:.3f} "
             f"({(zs[0] - zs[-1]) * 100:.0f} cm), stopping when it feels the table"
         )

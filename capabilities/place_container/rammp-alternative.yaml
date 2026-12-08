@@ -35,8 +35,9 @@ params:
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.
   pitch_deg: 5.0
-  # Contact: the hand's z velocity (m/s, + up) back up to this after moving down.
-  vz_stop: -0.01
+  # Contact: the hand's z velocity (m/s, + up) back up to this after moving down. -0.5 x lower_speed
+  # (-0.01 at the 0.02 the contact test was tuned at).
+  vz_stop: -0.0125
   # The hold after contact, this far (m) below the contact point, while the gripper opens.
   hold_press: 0.003
   # Held in impedance at the start this long (s) before going down; must end still. 0 = no pause.
@@ -55,8 +56,9 @@ params:
   impedance_kq: [80.0, 80.0, 80.0, 80.0, 30.0, 30.0, 30.0]
   impedance_zeta: 0.5
   impedance_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
-  # Speeds. The hand's speed where the table should be (m/s): what the contact test was tuned at.
-  lower_speed: 0.02
+  # Speeds. The hand's speed where the table should be (m/s): 1.25x the 0.02 the contact test was tuned
+  # at, its thresholds scaled with it (vz_stop above; the rest follow lower_speed).
+  lower_speed: 0.025
   # The rest is 2x RAMMP-table's: speed_scale of the carrying moves (go_to_ee_poses; and reset's),
   go_to_speed_scale: 0.6
   # of the squaring turn and of reset's joint moves (move_joints),
