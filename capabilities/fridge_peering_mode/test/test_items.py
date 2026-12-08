@@ -144,6 +144,24 @@ def test_merge_keeps_the_higher_score():
     assert [o.cls for o in out] == ["can", "cup"] and out[1].lateral == pytest.approx(0.2)
 
 
+def test_cut_by_edge():
+    assert not it.cut_by_edge((10, 10, 300, 170), 320, 180)
+    assert it.cut_by_edge((116, 163, 158, 180), 320, 180)  # a cup's top over the image's bottom
+    assert it.cut_by_edge((0, 50, 40, 90), 320, 180)
+    assert it.cut_by_edge((280, 50, 319, 90), 320, 180)
+
+
+def test_part_of():
+    # the offline check's cup: 13 cm tall, its top seen from above the shelf placed 6 cm up and 1 cm
+    # out (more than item_merge_m): part of the cup seen whole, not of its neighbour 14 cm across
+    cup = make(q=(0.16, 0.0, -0.135), size=(0.08, 0.08, 0.13))
+    top = make(q=(0.17, 0.0, -0.075), size=(0.08, 0.08, 0.01))
+    beside = make(q=(0.16, 0.14, -0.135), size=(0.08, 0.08, 0.13))
+    assert np.linalg.norm(np.subtract(top.center, cup.center)) > 0.05
+    assert it.part_of(top, cup) and not it.part_of(top, beside)
+    assert not it.part_of(make(q=(0.16, 0.0, 0.1)), cup)  # the shelf above
+
+
 def test_assign_ids():
     out = it.assign_ids(
         [make("food container"), make("cup"), make("food container")], taken={"cup_1"}

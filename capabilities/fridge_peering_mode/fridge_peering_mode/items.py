@@ -14,7 +14,10 @@ the points span along n and its width (cans, cups and most containers are about 
 
 Items outside the fridge body -- in front of the front plane (the door's bins), or past its sides,
 top or bottom -- are not items (in_fridge). Two detections closer than merge_m are one item (the
-same thing found by two prompts, or from two scan views): the higher score is kept.
+same thing found by two prompts, or from two scan views): the higher score is kept. A mask that
+reaches the image's edge (cut_by_edge) may be only part of its item, placed off its centre by more
+than merge_m (a lower shelf's cup seen over the shelf's front edge: only its top): one whose centre
+lies in the box of an item seen whole is that item (part_of).
 
 Pure (numpy only): the ROS side hands in arrays and plain tuples.
 """
@@ -29,6 +32,8 @@ MAX_POINTS = 4000  # mask points used per item (subsampled)
 MIN_POINTS = 20
 FRONT_PCT = 10.0  # the item's face: this percentile of its points along n
 EXTENT_PCT = (5.0, 95.0)  # its extents: between these percentiles
+EDGE_PX = 2  # a mask's box within this of the image's edge: the item may run on past it
+PART_MARGIN_M = 0.03  # a cut item's centre within this of a whole item's box: part of it
 
 
 @dataclass(frozen=True)
@@ -222,6 +227,24 @@ def in_fridge(item: Item, front, min_depth: float, margin: float) -> str:
     if abs(item.height) > float(front["height"]) / 2.0 + margin:
         return f"{item.cls} {item.height * 100:+.0f} cm up: above or below the fridge"
     return ""
+
+
+def cut_by_edge(box, width: int, height: int, px: int = EDGE_PX) -> bool:
+    """Whether a mask's box (x0, y0, x1, y1) on a width x height image reaches the image's edge:
+    the item may run on past it, only part of it seen."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+    return x0 <= px or y0 <= px or x1 >= width - px or y1 >= height - px
+
+
+def part_of(part: Item, whole: Item, margin: float = PART_MARGIN_M) -> bool:
+    """Whether `part` (seen cut by the image's edge) has its centre inside `whole`'s box grown by
+    margin (m) on every side: it is that item, seen only in part."""
+
+    def centre(i):
+        return np.array([i.depth + i.size[0] / 2.0, i.lateral, i.height])
+
+    gap = np.abs(centre(part) - centre(whole))
+    return bool(np.all(gap <= np.asarray(whole.size, dtype=float) / 2.0 + margin))
 
 
 def merge(items, merge_m: float) -> list:

@@ -9,7 +9,9 @@ times the rigid camera -> tool transform (TF driver_ee_frame -> camera_frame, pl
     scan      for each scan height: the first (height offset, standoff) candidate that plans
               (poses.scan_candidates), executed; scan_settle_s, then one SAM 3 detect. A start
               inside cuRobo's joint-limit margin is first turned out of it (unwind_limits: a slow
-              direct joint move, not collision-checked, at most unwind_max_rad).
+              direct joint move, not collision-checked, at most unwind_max_rad). An item cut by
+              the image's edge in one view that lies in an item seen whole in another is that
+              item, not a second one (items.part_of).
     prepare   every row's view planned now, so a flick only executes (R1): the first row from
               where the scan ended, then outward row by row from its neighbour, and back
               (plan_to_joints to the neighbour's planned joints). A row whose plan fails is
@@ -193,17 +195,25 @@ class Scanner:
     def detect(self):
         """(items in S inside the fridge, merged, no ids yet; '') from one detect, or (None,
         why)."""
+        whole, cut, why = self.detect_parts()
+        if whole is None:
+            return None, why
+        return itm.merge(whole + cut, self.merge_m), ""
+
+    def detect_parts(self):
+        """detect()'s items split: (seen whole, cut by the image's edge, '') or (None, None,
+        why)."""
         from tf2_ros import TransformException
 
         dets, why = self._call()
         if dets is None:
-            return None, why
+            return None, None, why
         li = dets.label_image
         objs = [o for o in dets.objects if o.mask_id > 0]
         if not objs:
-            return [], ""
+            return [], [], ""
         if not (li.width and li.height):
-            return None, "SAM 3 sent no mask"
+            return None, None, "SAM 3 sent no mask"
         t = itm_stamp_ns(dets.header.stamp)
         with self._lock:
             info = self._info
@@ -211,10 +221,11 @@ class Scanner:
                 self._depths, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t), default=None
             )
         if info is None or depth_msg is None:
-            return None, f"no wrist depth / camera_info on {', '.join(self.topics)}"
+            return None, None, f"no wrist depth / camera_info on {', '.join(self.topics)}"
         dt = abs(itm_stamp_ns(depth_msg.header.stamp) - t) * 1e-9
         if dt > SYNC_S:
-            return None, f"no wrist depth frame within {SYNC_S}s of SAM 3's image ({dt:.2f}s)"
+            why = f"no wrist depth frame within {SYNC_S}s of SAM 3's image ({dt:.2f}s)"
+            return None, None, why
         depth = itm.depth_metres(depth_msg)
         K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
         K[0, :] *= depth.shape[1] / float(info.width)
@@ -222,35 +233,45 @@ class Scanner:
         try:
             T_S_cam = self._pose_at(dets.header.frame_id, dets.header.stamp)
         except TransformException as exc:
-            return None, f"no TF {rammp_arm.FRAME} -> {dets.header.frame_id} ({exc})"
-        found, notes = itm.items_from_masks(
-            itm.image_array(li),
-            [
+            return None, None, f"no TF {rammp_arm.FRAME} -> {dets.header.frame_id} ({exc})"
+        labels = itm.image_array(li)
+        out = []
+        for cut in (False, True):  # boxes are on the source (colour) image
+            group = [
                 (o.mask_id, o.perception_class, float(o.score), tuple(float(v) for v in o.box))
                 for o in objs
-            ],
-            depth,
-            K,
-            T_S_cam,
-            self._front,
-            erode_px=self.erode,
-            z_range=self.z_range,
-            stamp_ns=t,
-        )
-        for note in notes:
-            self._log.info(f"scan: {note}")
-        kept = []
-        for item in found:
-            out = itm.in_fridge(item, self._front, self.min_depth, self.margin)
-            if out:
-                self._log.info(f"scan: not an item: {out}")
-            else:
-                kept.append(item)
-        return itm.merge(kept, self.merge_m), ""
+                if itm.cut_by_edge(o.box, int(info.width), int(info.height)) == cut
+            ]
+            found, notes = itm.items_from_masks(
+                labels,
+                group,
+                depth,
+                K,
+                T_S_cam,
+                self._front,
+                erode_px=self.erode,
+                z_range=self.z_range,
+                stamp_ns=t,
+            )
+            for note in notes:
+                self._log.info(f"scan: {note}")
+            kept = []
+            for item in found:
+                why_not = itm.in_fridge(item, self._front, self.min_depth, self.margin)
+                if why_not:
+                    self._log.info(f"scan: not an item: {why_not}")
+                else:
+                    kept.append(item)
+            out.append(itm.merge(kept, self.merge_m))
+        return out[0], out[1], ""
 
 
 def itm_stamp_ns(stamp) -> int:
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def _place(i) -> str:
+    return f"{i.cls} {i.score:.2f} ({i.depth:+.2f}, {i.lateral:+.2f}, {i.height:+.2f})"
 
 
 # ------------------------------------------------------------------ the views
@@ -386,7 +407,7 @@ class ArmViews:
     def scan(self) -> list:
         self.setup()
         self._push_world("scan")
-        found, ctx = [], self._ctx
+        found, cut, ctx = [], [], self._ctx
         for k, down in enumerate(self.scan_heights):
             ctx.checkpoint()
             cands = poses.scan_candidates(
@@ -411,19 +432,32 @@ class ArmViews:
                 10.0 + 40.0 * (k + 0.5) / len(self.scan_heights),
                 f"detecting in scan view {k + 1}",
             )
-            got, why = self._scanner.detect()
+            got, parts, why = self._scanner.detect_parts()
             if got is None:
                 self._log.warning(f"scan view {k + 1}: {why}")
                 continue
             self._log.info(
                 f"scan view {k + 1}: {len(got)} item(s): "
-                + ", ".join(
-                    f"{i.cls} {i.score:.2f} ({i.depth:+.2f}, {i.lateral:+.2f}, " f"{i.height:+.2f})"
-                    for i in got
+                + ", ".join(_place(i) for i in got)
+                + (
+                    f"; cut by the image's edge: {', '.join(_place(i) for i in parts)}"
+                    if parts
+                    else ""
                 )
             )
             found = itm.merge(found + got, self._scanner.merge_m)
-        return itm.assign_ids(found)
+            cut += parts
+        # an item cut by the image's edge in one view and seen whole in another is that one
+        kept = []
+        for part in cut:
+            whole = next((i for i in found if itm.part_of(part, i)), None)
+            if whole is None:
+                kept.append(part)
+            else:
+                self._log.info(
+                    f"scan: {_place(part)}, cut by the image's edge, is the {_place(whole)}"
+                )
+        return itm.assign_ids(itm.merge(found + kept, self._scanner.merge_m))
 
     def _first_plan(self, cands):
         """(the plan to the first of `cands` (front coordinates) cuRobo can plan to from the
