@@ -6,6 +6,9 @@ real recorded door file (10-24).
 """
 
 import json
+import os
+import signal
+import time
 
 import numpy as np
 import pytest
@@ -74,6 +77,66 @@ def test_microwave_open_plans(door_sim):
     assert why is None
     assert plan["swing"] == 50
     assert plan["after"] == "push-open: not checked (no cuRobo)"
+
+
+def test_microwave_open_plans_the_same_in_parallel(door_sim, monkeypatch):
+    scene, rb = door_sim
+    door = _detection(MICROWAVE_DOOR)
+    args = (scene, rb, door, KINOVA_HOME, 50, 45, microwave_open.PushOpen(None))
+    serial, _ = open_door.plan_open(*args)
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    parallel, why = open_door.plan_open(*args)
+    assert why is None
+    for k in ("pitch", "side", "swing", "standoff", "margin"):
+        assert parallel[k] == serial[k]
+    for k in ("q_pre", "leg", "arc"):
+        np.testing.assert_array_equal(np.asarray(parallel[k]), np.asarray(serial[k]))
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _open_args(door_sim):
+    return (
+        *door_sim,
+        _detection(MICROWAVE_DOOR),
+        KINOVA_HOME,
+        50,
+        45,
+        microwave_open.PushOpen(None),
+    )
+
+
+def test_a_cancel_stops_the_parallel_search_though_its_workers_are_stuck(door_sim, monkeypatch):
+    t0 = time.monotonic()
+
+    def cancelled_after_a_moment():
+        if time.monotonic() - t0 > 0.5:  # the workers have their tilts by now
+            raise _Cancelled
+
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    monkeypatch.setattr(open_door, "_tilt_candidates", lambda **kw: time.sleep(30))
+    monkeypatch.setattr(open_door, "CHECKPOINT", cancelled_after_a_moment)
+    # as in the node: the workers are forked with a SIGTERM handler that doesn't exit
+    # (engine.main's node.stop)
+    node_handler = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        with pytest.raises(_Cancelled):
+            open_door.plan_open(*_open_args(door_sim))
+    finally:
+        signal.signal(signal.SIGTERM, node_handler)
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_a_parallel_search_that_loses_its_workers_is_refused(door_sim, monkeypatch):
+    monkeypatch.setattr(open_door, "PLAN_WORKERS", 4)
+    monkeypatch.setattr(open_door, "PLAN_RESULT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(open_door, "_tilt_candidates", lambda **kw: os._exit(1))
+    t0 = time.monotonic()
+    with pytest.raises(dc.Refused, match="stopped answering"):
+        open_door.plan_open(*_open_args(door_sim))
+    assert time.monotonic() - t0 < 10.0
 
 
 def test_chair_boxes_are_the_planners_with_its_padding():
@@ -202,3 +265,36 @@ def test_a_missing_capability_value_fails_rather_than_borrowing_the_microwaves()
     assert dc.PARK_JOINTS is None
     with pytest.raises(dc.Refused, match="PARK_JOINTS"):
         dc.load_park()
+
+
+class _Refusing:
+    """plan_to_pose answering each ask with the next of `messages` (the last repeats)."""
+
+    def __init__(self, *messages):
+        self.messages, self.asks = list(messages), 0
+
+    def plan_to_pose(self, pos, quat, start, hold=0):
+        self.asks += 1
+        return Plan(False, self.messages[min(self.asks, len(self.messages)) - 1])
+
+
+OVER = (
+    "LIBRARY_VALIDATION_FAILED: plan rejected by post-validation: "
+    "arm_joint_1 acceleration {} > limit 25.000 rad/s^2"
+)
+IK_FAIL = "MotionGenStatus.IK_FAIL: no collision-free joint solution AT the goal"
+
+
+@pytest.mark.parametrize(
+    ("messages", "asks"),
+    [
+        ([IK_FAIL], 1),  # not re-asked
+        ([OVER.format("28.463")], 2),  # the same over-limit refusal twice: no more asks
+        ([OVER.format(f"{26 + k / 10:.3f}") for k in range(6)], 6),  # plans that vary: every ask
+    ],
+)
+def test_pose_plan_problem_stops_re_asking_what_wont_change(messages, asks):
+    ai = _Refusing(*messages)
+    pl, why = dc.pose_plan_problem(ai, np.zeros(7), [0.5, 0.0, 0.4], [0, 0, 0, 1], tries=2)
+    assert not pl.success and why.startswith("cuRobo can't plan it")
+    assert ai.asks == asks
