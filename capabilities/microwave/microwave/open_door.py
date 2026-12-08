@@ -126,6 +126,16 @@ VIEW_SIDES = (0.08, 0.04, 0.12, 0.0)  # ... and this far sideways along the face
 # ones folded J4 to within 7-11 deg, and the scene camera reads the door 13 cm short. For the microwave where it
 # stood then (door face ~0.69 m out, handle ~26 cm to the user's side)
 VIEW_JOINTS_DEG = (21.4, -43.8, -92.2, -110.6, -58.8, -93.8, -165.7)  # 11-11: teleoped to the view the user chose
+# 12-03: the fixed view moved with the door. The chair moved and the microwave stood 4 cm further out and 7 cm toward
+# the user: from VIEW_JOINTS_DEG the hinge edge read 2.6-3.8 cm off (0.4-0.6 cm where the view was placed). With this
+# on, VIEW_JOINTS_DEG's hand pose is shifted by how far the scene camera's door face is from VIEW_REF_FACE (where it
+# was when that view saw the door well: 12-03 runs 22:02 and 23:12), the hand turned as there, and its joints IK'd
+# from VIEW_JOINTS_DEG, so the arm keeps that shape. Position only: the scene camera's door normal is too noisy to
+# turn the view by (23:13 read it 56 deg off). Falls back to VIEW_JOINTS_DEG if the moved view doesn't pass.
+VIEW_FOLLOW_DOOR = True
+VIEW_REF_FACE = np.array([0.723, -0.067, 0.300])  # the scene camera's door face (arm_mount) VIEW_JOINTS_DEG saw well
+VIEW_FOLLOW_MAX_SHIFT_M = 0.20  # a larger shift is more likely a bad scene detection than a moved microwave
+VIEW_FOLLOW_MAX_JOINT_DEG = 45.0  # every joint within this of VIEW_JOINTS_DEG: the same shape, not another branch
 VIEW_SEED_DEG = (0.0, 15.0, 180.0, -130.0, 0.0, 55.0, 90.0)  # IK seed: Kinova's Home, the elbow the usual way
 # (a start with J1 ~180 / J4 > 0 used to carry its flipped elbow into every plan, 10-29)
 # ... and these when IK from it misses, lands past a guard or in the keep-out: PyBullet's IK ignores joint limits and
@@ -146,15 +156,16 @@ VIEW_AT_JOINTS_DEG = 20.0  # ... with every joint this close to the view pose's 
 # --- push-open (after the swing): let go, up and back, over to the inside of the door, down, push it further open ---
 PUSH_OPEN_SWING_DEG = 50  # the swing before the push-open
 PUSH_CLEAR_TRY_M = (
+    0.08,
+    0.065,
     0.05,
-    0.0375,
-    0.025,
 )  # after letting go, cuRobo lifts the hand to cross the door with its fingertips
-#   (pointing down) this far over the door top, the first that plans: half of 11-02's 10 cm (it went higher than
-#   needed); the door top is a depth-fit estimate ...
+#   (pointing down) this far over the door top, the first that plans (12-03: was 5 / 3.75 / 2.5 cm, half of 11-02's
+#   10 cm; the hand hit the door's top edge dropping in behind it); the door top is a depth-fit estimate ...
 PUSH_BACK_M = 0.08  # first, before going up, straight back this far from the handle, level, along the open door's
 #   outward normal (toward where the swing came from), the hand held: the open fingers come off the handle bar
-PUSH_BEHIND_DOOR_M = 0.05  # (~2 in) then the tool goes down this far behind the door's inner face, at the handle
+PUSH_BEHIND_DOOR_M = 0.08  # then the tool goes down this far behind the door's inner face, at the handle (12-03: was
+#   0.05, the hand hit the door's top edge)
 PUSH_TOOL_ABOVE_TOP_M = 0.0  # ... to this height above the door top, pointing down: the fingertips reach
 #   FINGERTIP_PAST_TOOL (6 cm) below the top edge
 # then push straight left (toward the hinge: further open), the hand's x and height kept, until it is level with the
@@ -207,7 +218,7 @@ MOCK_DOOR_NORMAL = np.array([-1.0, 0.0, 0.0])
 FREE_MOVE_MIN_Z = 0.24
 # cuRobo's moves (go-to, and those run exactly as checked) at this fraction of their planned speed: rammp_arm's
 # GO_TO_SPEED_SCALE, 0.3 by default, was slow (11-10). Its full-speed J2 acceleration (~26 rad/s^2) is ~5 here
-CUROBO_SPEED = 0.45
+CUROBO_SPEED = 0.6  # 12-03: 0.45 -> 0.75 (faster, asked), then 0.6 (0.75 too fast)
 
 
 def configure(data_dir):
@@ -297,6 +308,8 @@ def _back_legs(P):
 
 PUSH_PLAN_TRIES = 2  # each push-open move is asked of cuRobo this many times for a plan that passes its checks
 PUSH_AT_START_DEG = 3.0  # a previewed move runs as planned only if the arm is this close (every joint) to its start
+PUSH_SETTLE_DEG = 1.0  # ... waited for (up to PUSH_SETTLE_S) after the previous move, the arm catching up
+PUSH_SETTLE_S = 2.0
 
 
 def _push_moves(P):
@@ -339,6 +352,7 @@ def _plan_push_open(ai, door, ee, q, loud=False):
     Returns (P, [(label, Plan)], None) or (None, None, why)."""
     global PUSH_LAST_VARIANT
     whys = []
+    asked = {}  # a move asked once per call: "back off the handle" is the same for every variant (11-19: 6 asks)
     variants = [(t, c) for t in PUSH_TILT_TRY_DEG for c in PUSH_CLEAR_TRY_M]
     if PUSH_LAST_VARIANT in variants:
         variants.remove(PUSH_LAST_VARIANT)
@@ -349,9 +363,12 @@ def _plan_push_open(ai, door, ee, q, loud=False):
             return None, None, "push-open: the hinge's y is on the door's closing side of the hand -- refusing"
         start, plans = np.asarray(q, dtype=float), []
         for label, pos, quat, hold, keep_shape in _push_moves(P):
-            pl, why = dc.pose_plan_problem(
-                ai, start, pos, quat, hold, keep_shape, PUSH_PLAN_TRIES, PUSH_MAX_JOINT_DEG if keep_shape else None
-            )
+            key = (label, hold, keep_shape, *np.round(np.concatenate([start, pos, quat]), 6))
+            if key not in asked:
+                asked[key] = dc.pose_plan_problem(
+                    ai, start, pos, quat, hold, keep_shape, PUSH_PLAN_TRIES, PUSH_MAX_JOINT_DEG if keep_shape else None
+                )
+            pl, why = asked[key]
             if why:
                 whys.append(f"{P.how}: '{label}': {why}")
                 if loud:
@@ -572,12 +589,19 @@ def plan_view(ai, scene, rb, mock=False):
     cam = None if mock else dc.camera()  # mock: no camera is set (the node skips it) -- never touched below
     boxer = bool(getattr(cam, "box_topic", "")) if cam is not None else False
     hand = np.asarray(ai.get_state()["ee_pos"][:3], dtype=float)
+    # the fixed view's hand: the open ends there (PUSH_END_AT_VIEW) also when it looked from a view moved with the
+    # door, and the arm is in the scene camera's way at either
+    fixed = [] if VIEW_JOINTS_DEG is None else [sim.tool_pose(scene, rb, np.radians(VIEW_JOINTS_DEG))[0]]
+
+    def off_view(p_view):
+        return min(float(np.linalg.norm(hand - np.asarray(p, dtype=float))) for p in [p_view, *fixed])
+
     reuse = (
         not mock
         and not boxer
         and SCENE_DOOR is not None
         and time.time() - SCENE_DOOR["t"] <= SCENE_DOOR_REUSE_S
-        and float(np.linalg.norm(hand - SCENE_DOOR["p_view"])) <= VIEW_AT_TOL_M
+        and off_view(SCENE_DOOR["p_view"]) <= VIEW_AT_TOL_M
     )
     if mock:
         say("mock: using MOCK_DOOR_FACE/MOCK_DOOR_NORMAL in place of the scene camera's door detection")
@@ -592,7 +616,13 @@ def plan_view(ai, scene, rb, mock=False):
     else:
         face, n = _box_face(cam) if boxer else _detected_face()
     if VIEW_JOINTS_DEG is not None:
-        return _fixed_view(ai, scene, rb, face, n, hand, remember=not boxer and not reuse and not mock)
+        remember = not boxer and not reuse and not mock
+        followed = _following_view(ai, scene, rb, face) if VIEW_FOLLOW_DOOR and not mock else None
+        if followed is None:
+            return _fixed_view(ai, scene, rb, face, n, hand, remember)
+        if remember and off_view(followed[1]) > SCENE_DOOR_CLEAR_M:
+            SCENE_DOOR = dict(t=time.time(), face=face, n=n, box=cam.fixed_box, p_view=followed[1])
+        return followed
     if mock:
         raise Refused("mock: VIEW_JOINTS_DEG must be set for a mock run (no hand-off for the dynamic view search).")
     f = cam.grab()
@@ -668,6 +698,43 @@ def plan_view(ai, scene, rb, mock=False):
         "the checks -- "
         "move the microwave or the robot."
     )
+
+
+def _following_view(ai, scene, rb, face):
+    """VIEW_JOINTS_DEG's view moved with the door (VIEW_FOLLOW_DOOR): its hand pose shifted by `face` - VIEW_REF_FACE,
+    the joints IK'd from VIEW_JOINTS_DEG (within VIEW_FOLLOW_MAX_JOINT_DEG of them), checked like any cuRobo goal and
+    asked of cuRobo (plan_to_joints, nothing moves). Returns (joints, the hand's position there), or None (says
+    why): the fixed view then."""
+    q_ref = np.radians(VIEW_JOINTS_DEG)
+    pos_ref, quat = sim.tool_pose(scene, rb, q_ref)
+    shift = np.asarray(face, dtype=float) - VIEW_REF_FACE
+    moved = f"moved {np.round(shift * 100, 1)} cm with the door"
+    if float(np.linalg.norm(shift)) > VIEW_FOLLOW_MAX_SHIFT_M:
+        say(f"  view pose {moved}: more than {VIEW_FOLLOW_MAX_SHIFT_M * 100:.0f} cm, a bad door? -- the fixed view")
+        return None
+    pos = np.asarray(pos_ref, dtype=float) + shift
+    q = check_curobo_goal(scene, rb, f"view pose {moved}", pos=pos, quat=np.asarray(quat, dtype=float), seed=q_ref)
+    if q is None:
+        say("  -- the fixed view")
+        return None
+    turn = float(np.degrees(np.max(np.abs(short_delta(q, q_ref)))))
+    if turn > VIEW_FOLLOW_MAX_JOINT_DEG:
+        say(
+            f"  view pose {moved}: a joint {turn:.0f} deg from the fixed view's (max {VIEW_FOLLOW_MAX_JOINT_DEG:g}) "
+            "-- the fixed view"
+        )
+        return None
+    if hasattr(ai, "plan_to_joints"):
+        start = ai.raw_joints() if hasattr(ai, "raw_joints") else ai.get_state()["position"]
+        pl = ai.plan_to_joints(q, start)
+        if not pl.success:
+            say(f"  view pose {moved}: cuRobo can't plan it ({pl.message}) -- the fixed view")
+            return None
+    say(
+        f"view pose ({moved}): hand {np.round(pos, 3)}, joints {np.round(np.degrees(q), 1)} (at most {turn:.0f} deg "
+        f"from the fixed view's); the scene camera's door face {np.round(face, 3)}"
+    )
+    return q, pos
 
 
 def _fixed_view(ai, scene, rb, face, n, hand, remember):
@@ -829,13 +896,26 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
 # The push-open's moves run blended (one cuRobo motion through the checked plans' joints) in these groups; the
 # others -- backing off the handle and off the door (the pull-backs) and "up and back" -- run exactly as checked.
 PUSH_BLENDED = (("over the door", "down inside the door", "push open"), ("back up", "back over the door"))
+PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
 PUSH_END_AT_VIEW = True  # after the push-open, on to the view pose in the same blended motion (11-12: the user)
+
+
+def _settled_off(ai, q):
+    """How far (deg, the worst joint) the arm is from joints `q` once it has settled there: waits up to PUSH_SETTLE_S
+    for it to come within PUSH_SETTLE_DEG. 12-03: a checked move ends when its trajectory's time is up, and under the
+    push's compliant gains at 0.75x the arm was still catching up (31 deg/s, 4.4 deg short) when the next one began."""
+    t0 = time.time()
+    while True:
+        off = float(np.degrees(np.max(np.abs(short_delta(ai.raw_joints(), q)))))
+        if off <= PUSH_SETTLE_DEG or time.time() - t0 >= PUSH_SETTLE_S:
+            return off
+        time.sleep(0.02)
 
 
 def _run_push_exact(ai, P, label, pl, speed, held):
     """One push-open move EXACTLY as _plan_push_open checked it (dc.run_checked_plan); planned and checked afresh from
     where the arm is (dc.checked_pose_move) if it isn't at the checked start (PUSH_AT_START_DEG). Raises Refused."""
-    off = float(np.degrees(np.max(np.abs(short_delta(ai.raw_joints(), np.asarray(pl.q, dtype=float)[0])))))
+    off = _settled_off(ai, np.asarray(pl.q, dtype=float)[0])
     say(f"push-open: {label} ...")
     if off <= PUSH_AT_START_DEG:
         ok = dc.run_checked_plan(ai, pl, f"push-open: {label}", speed, held)
@@ -849,38 +929,55 @@ def _run_push_exact(ai, P, label, pl, speed, held):
 
 
 def _run_push_blended(ai, P, plans, labels, speeds, held, end=None, end_label=""):
-    """The checked plans `labels` (in order) as ONE blended cuRobo motion: every dc.CUROBO_SEND_EVERY-th joints of
-    each plan and its end a target, passed within dc.CUROBO_BLEND_M except each plan's end before the push (the push
-    starts where it should); `speeds` {label: speed_scale}; `end` (joints) one more target after them (the view
-    pose). Each leg asked of cuRobo first (dc.curobo_path_problem). If it can't be (says why) or the driver plans
-    nothing, the plans run exactly one by one (and `end` through a checked cuRobo move). Raises Refused."""
+    """The checked plans `labels` (in order) as ONE motion: self.arm.blend joins them (one planner call), each leg at
+    its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned with, passing each junction
+    within PUSH_BLEND_M except the one before the push (the push starts where it should); `end` (joints) one more
+    checked leg after them (the view pose). The blend's corners are collision-checked by the planner; the result runs
+    exactly. If it can't be blended (PUSH_BLEND off, the arm not at the first plan's start, no blend, a blend under
+    the floor), the plans run one by one, and `end` through a checked cuRobo move -- as it does whenever the blend
+    that ran didn't hold it. 12-03: blending through every 4th checked waypoint had the driver plan 27 legs, each
+    at cuRobo's minimum duration (over, down and push 39 s). Raises Refused."""
     by = dict(plans)
-    knots, sp, bl = [], [], []
-    for lb in labels:
-        qs = np.asarray(by[lb].q, dtype=float)
-        idx = sorted(set(range(dc.CUROBO_SEND_EVERY - 1, len(qs), dc.CUROBO_SEND_EVERY)) | {len(qs) - 1})
-        for i in idx:
-            knots.append(qs[i])
-            sp.append(speeds.get(lb))
-            stop = i == len(qs) - 1 and lb != labels[-1] and labels[labels.index(lb) + 1] == "push open"
-            bl.append(0.0 if stop else dc.CUROBO_BLEND_M)
-    if end is not None:
-        knots.append(np.asarray(end, dtype=float))
-        sp.append(None)
-        bl.append(dc.CUROBO_BLEND_M)
+    moves = {lb: (quat, hold) for lb, _, quat, hold, _ in _push_moves(P)}
+    legs = [by[lb] for lb in labels]
+    sp = [speeds.get(lb) or rammp_arm.GO_TO_SPEED_SCALE for lb in labels]
+    holds = [moves[lb][1] for lb in labels]
+    quats = [moves[lb][0] for lb in labels]
+    radius = [0.0 if labels[k + 1] == "push open" else PUSH_BLEND_M for k in range(len(labels) - 1)]
+    end_in_blend, end_left = False, end is not None
     name = ", ".join(labels) + (f", {end_label}" if end is not None else "")
-    why = dc.curobo_path_problem(ai, ai.raw_joints(), knots, f"push-open: {name}", knots=knots)
+    why = "PUSH_BLEND off" if not PUSH_BLEND else "" if hasattr(ai, "blend") else "no blend in this arm interface"
+    if not why and end is not None:
+        pl_end, end_why = dc.free_move_problem(ai, np.asarray(legs[-1].q, dtype=float)[-1], end, keep_shape=False)
+        if not end_why:
+            legs.append(pl_end)
+            sp.append(rammp_arm.GO_TO_SPEED_SCALE)
+            holds.append(HOLD_NONE)
+            quats.append(None)
+            radius.append(PUSH_BLEND_M)
+            end_in_blend = True
+        else:
+            say(f"push-open: {end_label}: {end_why} -- not in the blend, a checked move after it")
     if not why:
-        say(f"push-open: {name} -- cuRobo through {len(knots)} of their checked joints, one blended motion ...")
-        if dc.through_curobo_knots(ai, knots, f"push-open: {name}", gains=held, speeds=sp, blends=bl):
-            return
-        why = getattr(ai, "last_error", "")
-        if "PLANNING_FAILED" not in why:
-            raise Refused(f"push-open: {name} stopped ({why}) -- the arm holds where it is.")
-    say(f"push-open: {name} not blended ({why}) -- one checked move at a time")
-    for lb in labels:
-        _run_push_exact(ai, P, lb, by[lb], speeds.get(lb), held)
-    if end is not None and not dc.checked_curobo_move(ai, end, f"push-open: {end_label}", keep_shape=False):
+        off = _settled_off(ai, np.asarray(legs[0].q, dtype=float)[0])
+        why = f"the arm is {off:.1f} deg from the first plan's start" if off > PUSH_AT_START_DEG else ""
+    if not why:
+        bl = ai.blend(legs, radius, speed_scale=sp, hold=holds, hold_orientation=quats)
+        why = "" if bl.success else f"no blend: {bl.message}"
+    if not why:  # the corners are the blend's own samples: the floor, as each plan it joins was checked
+        low = dc.path_below_floor(np.asarray(bl.q, dtype=float))
+        why = f"the blend takes the {low}" if low else ""
+    if not why:
+        corners = ", ".join(f"{c * 100:.1f}" for c in np.asarray(bl.corner_m, dtype=float))
+        say(f"push-open: {name} -- one blended motion through {len(legs)} checked plans (corners {corners} cm)")
+        if not dc.run_checked_plan(ai, bl, f"push-open: {name}", 1.0, held):
+            raise Refused(f"push-open: {name} stopped ({getattr(ai, 'last_error', '')}) -- the arm holds where it is.")
+        end_left = end_left and not end_in_blend
+    else:
+        say(f"push-open: {name} not blended ({why}) -- one checked move at a time")
+        for lb in labels:
+            _run_push_exact(ai, P, lb, by[lb], speeds.get(lb), held)
+    if end_left and not dc.checked_curobo_move(ai, end, f"push-open: {end_label}", keep_shape=False):
         raise Refused(f"push-open: {end_label} stopped ({getattr(ai, 'last_error', '')}) -- the arm holds where it is.")
 
 
