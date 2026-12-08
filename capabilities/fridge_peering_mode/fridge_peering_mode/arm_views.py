@@ -58,6 +58,7 @@ from capability_engine import EngineError
 
 from . import geometry as geo
 from . import items as itm
+from . import level as lvl
 from . import pan, poses
 from .obstacles import fridge_boxes
 
@@ -388,6 +389,8 @@ class _ArmMoves:
         self.home_tol = math.radians(float(c.get("home_tol_deg", 2.0)))
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
+        self.lookat_level = bool(c.get("lookat_level", False))  # level.py: no camera roll
+        self._level = None
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
         self.static_tf_timeout_s = float(c["static_tf_timeout_s"])
         self.overview_standoffs = [float(v) for v in c["scan_overview_standoffs_m"]]
@@ -440,6 +443,8 @@ class _ArmMoves:
         self._arm.get_state()
         T_W_G = geo.make_transform(np.eye(3), (0.0, 0.0, rammp_arm.TOOL_Z))
         self._T_cam_G = geo.invert_transform(T_W_cam) @ T_W_G
+        if self.scan_mode == "lookat" and self.lookat_level:
+            self._level = self._level or lvl.make(self._arm, self._T_cam_G, T_W_G[2, 3], self._log)
         self._log.info(
             f"shelf view: the tool frame is {np.linalg.norm(self._T_cam_G[:3, 3]):.3f} m from "
             f"{self.camera_frame}"
@@ -590,7 +595,17 @@ class _ArmMoves:
                 continue
             T = geo.make_transform(R, p) @ self._T_cam_G
             t0 = time.monotonic()
-            plan = self._arm.plan_to_pose(T[:3, 3], geo.matrix_to_quat(T[:3, :3]), start)
+            lv = self._level if self.lookat_level else None
+            plan = lvl.plan_lookat(
+                self._arm,
+                lv,
+                geo.make_transform(R, p),
+                T,
+                start,
+                fridge_boxes(self._front, self._cfg) if lv is not None else (),
+                self._lookat_speed_scale(),
+                self._log,
+            )
             dt = time.monotonic() - t0
             shift = float(np.linalg.norm(np.asarray(p) - np.asarray(cands[0])))
             if not plan.success:

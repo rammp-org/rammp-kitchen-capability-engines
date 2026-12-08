@@ -123,6 +123,7 @@ params:
   lookat_max_joint_deg: 90.0
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
+  lookat_level: true
   grab_execute: false
   scan_overview_standoffs_m: [0.45, 0.5, 0.55, 0.6]
   scan_overview_span_m: 0.5

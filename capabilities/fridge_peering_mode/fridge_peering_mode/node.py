@@ -168,6 +168,9 @@ PARAMS = {
     "lookat_max_joint_deg": 90.0,
     "lookat_home_tol_deg": 3.0,
     "lookat_backoff_m": 0.10,
+    # lookat_level: the wrist camera's horizon kept level through the look-at and its reverse
+    # (level.py: the goal by a local IK, then J7 turned to cancel the roll; logged per run)
+    "lookat_level": True,
     "grab_execute": False,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
