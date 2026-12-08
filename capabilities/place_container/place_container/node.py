@@ -1404,8 +1404,10 @@ class Capability(CapabilityEngine):
         back_out_back_m along the hand's horizontal heading, then straight up back_out_up_m, orientation kept, each
         leg searched like the carry, the two timed as one trajectory (retreat_speed peak) and every sample checked
         against the chair and user boxes and the driver's joint limits (the hand is empty: no container).
-        ((t, q, qd), summary)."""
+        ((t, q, qd), summary). The chair's container check is put back as it was (a level plan's next hand direction
+        is checked with the container)."""
         chair = self._chair(model)
+        held = chair.up_tool
         chair.set_container(None)
         try:
             T = model.fk(q)
@@ -1436,7 +1438,7 @@ class Capability(CapabilityEngine):
                 model, chair, samples, level_path.up_in_tool(T[:3, :3]), table_z, "back-out", scale, min_bottom=None
             )
         finally:
-            chair.set_container(None)
+            chair.set_container(held)
         return samples, summary
 
     def _chair(self, model):
