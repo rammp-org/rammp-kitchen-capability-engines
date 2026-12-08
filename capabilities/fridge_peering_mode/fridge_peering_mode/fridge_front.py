@@ -141,6 +141,10 @@ class FrontTracker:
         self.min_score = float(cfg["front_min_score"])
         self.mode = cfg["front_normal"]
         self.offset = float(cfg["front_offset_m"])
+        self.lateral = float(cfg.get("front_lateral_offset_m", 0.0))  # + = robot's left
+        self.fixed = bool(cfg.get("front_fixed", False))
+        self.fixed_origin = np.asarray(cfg.get("front_fixed_origin_m", [0.0] * 3), dtype=float)
+        self.fixed_size = [float(v) for v in cfg.get("front_fixed_size_m", [0.0, 0.0])]
         self.frame = cfg["front_frame"]
         self.max_age_s = float(cfg["front_max_age_s"])
         self.base_frame, self.up_frame = cfg["base_frame"], cfg["up_frame"]
@@ -214,6 +218,7 @@ class FrontTracker:
         except ValueError as exc:
             self._warn_once("geom", f"fridge front: {exc}")
             return
+        self._correct(front)
         if float(n @ (front["origin"])) <= 0.0:
             self._warn_once("behind", "fridge front: the fridge is not ahead of the arm; ignored")
             return
@@ -227,6 +232,18 @@ class FrontTracker:
                 f"{front['width']:.2f} x {front['height']:.2f} m, normal "
                 f"({n[0]:+.2f}, {n[1]:+.2f}, {n[2]:+.2f}) ({self.mode}); TF {self.frame}"
             )
+
+    def _correct(self, front) -> None:
+        """Hot-patch 12-08: front_fixed (measured origin and size) or front_lateral_offset_m."""
+        if self.fixed:
+            front["origin"] = self.fixed_origin.copy()
+            if self.fixed_size[0] > 0.0:
+                front["width"] = self.fixed_size[0]
+            if self.fixed_size[1] > 0.0:
+                front["height"] = self.fixed_size[1]
+            return
+        # the plane's x axis is the robot's right (geometry.detector_rotation): left is -x
+        front["origin"] = front["origin"] - self.lateral * front["R"][:, 0]
 
     # ---------------------------------------------------------------- output
 

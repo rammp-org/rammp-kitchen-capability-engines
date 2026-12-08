@@ -94,6 +94,16 @@ PARAMS = {
     "front_min_score": 0.3,
     "front_normal": "robot_forward",
     "front_offset_m": 0.0,
+    # hot-patch 12-08: front_lateral_offset_m moves the front's centre along its lateral axis
+    # (m, + = to the robot's LEFT, i.e. -x of fridge_front_frame), after front_offset_m. odom3d's
+    # front sits toward the hinge with the door open. front_fixed: use front_fixed_origin_m
+    # (x, y, z in arm.frame) as the front's centre instead of odom3d's (normal still front_normal;
+    # front_offset_m and front_lateral_offset_m not applied) and, where > 0,
+    # front_fixed_size_m (width, height) as its size; odom3d must still see a fridge.
+    "front_lateral_offset_m": 0.0,
+    "front_fixed": False,
+    "front_fixed_origin_m": [0.0, 0.0, 0.0],
+    "front_fixed_size_m": [0.0, 0.0],
     "front_frame": "fridge_front_frame",
     "front_tf_hz": 10.0,
     "front_max_age_s": 5.0,
@@ -266,6 +276,8 @@ def _problems(cfg) -> list[str]:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
     if not 0.0 < cfg["progress_period_s"] <= 60.0:
         out.append("progress_period_s must be in (0, 60]: the orchestrator cancels at 120 s")
+    if len(cfg["front_fixed_origin_m"]) != 3 or len(cfg["front_fixed_size_m"]) != 2:
+        out.append("front_fixed_origin_m wants 3 numbers, front_fixed_size_m 2")
     if cfg["front_hold_frames"] < 1:
         out.append("front_hold_frames must be >= 1")
     if cfg["base_profile"] not in (0, 1, 2):

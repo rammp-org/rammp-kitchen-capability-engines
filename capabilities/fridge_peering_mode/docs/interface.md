@@ -152,7 +152,7 @@ Frames: /ee_state reports driver_ee_frame (the flange); camera_frame (the wrist 
 | `up_axis`             | `"+z"`                               |
 | `scene_forward_axis`  | `"+x"`                               |
 
-The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the best front_class object (has_pose, score >= front_min_score) on front_detections_topic, its front plane: level normal front_normal ("robot_forward": scene_forward_axis of base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s (s) old. A run averages up to front_hold_frames estimates seen within front_hold_wait_s (s) and holds that for the whole run.
+The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the best front_class object (has_pose, score >= front_min_score) on front_detections_topic, its front plane: level normal front_normal ("robot_forward": scene_forward_axis of base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near extent along it, moved front_offset_m (m, + = into the fridge), then front_lateral_offset_m (m, + = to the robot's left). front_fixed: the front's centre is front_fixed_origin_m (x, y, z in arm.frame) instead (neither offset applied) and, where > 0, its size front_fixed_size_m (width, height); odom3d must still see a fridge. Published as TF front_frame (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s (s) old. A run averages up to front_hold_frames estimates seen within front_hold_wait_s (s) and holds that for the whole run.
 
 | Name                     | Default                           |
 | ------------------------ | --------------------------------- |
@@ -161,6 +161,10 @@ The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3
 | `front_min_score`        | `0.3`                             |
 | `front_normal`           | `"robot_forward"`                 |
 | `front_offset_m`         | `0.0`                             |
+| `front_lateral_offset_m` | `0.0`                             |
+| `front_fixed`            | `false`                           |
+| `front_fixed_origin_m`   | `[0.0, 0.0, 0.0]`                 |
+| `front_fixed_size_m`     | `[0.0, 0.0]`                      |
 | `front_frame`            | `"fridge_front_frame"`            |
 | `front_tf_hz`            | `10.0`                            |
 | `front_max_age_s`        | `5.0`                             |

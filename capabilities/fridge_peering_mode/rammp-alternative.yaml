@@ -90,6 +90,10 @@ params:
   front_min_score: 0.3
   front_normal: "robot_forward"
   front_offset_m: 0.0
+  front_lateral_offset_m: 0.0
+  front_fixed: false
+  front_fixed_origin_m: [0.0, 0.0, 0.0]
+  front_fixed_size_m: [0.0, 0.0]
   front_frame: "fridge_front_frame"
   front_tf_hz: 10.0
   front_max_age_s: 5.0
