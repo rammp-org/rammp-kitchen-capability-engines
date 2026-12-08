@@ -175,41 +175,46 @@ def forward_in(R_S_base) -> np.ndarray:
     return f / n
 
 
-def make_line(item, front, R_tool, forward, p: ApproachParams):
-    """(Line, '') through `item`'s grasp point along `forward` (the chair's), the tool held at
-    R_tool (3x3, arm_mount), or (None, why not)."""
+def chair_yaw_ok(front, forward, p: ApproachParams) -> str:
+    """'' when the chair's forward axis is within max_yaw_deg of the front's normal, else why."""
     n, _, _ = front_axes(front)
-    u = np.asarray(forward, dtype=float)
-    dn = float(u @ n)
+    dn = float(np.asarray(forward, dtype=float) @ n)
     yaw = math.degrees(math.acos(max(-1.0, min(1.0, dn))))
     if yaw > p.max_yaw_deg:
-        return None, (
+        return (
             f"the chair is turned {yaw:.0f} deg from the fridge's front (at most "
             f"{p.max_yaw_deg:g}): line it up square to the fridge"
         )
-    # the grasp point: the item's centre (lateral, height), at its face's depth
-    grasp = itm.from_front(front, (float(item.depth), float(item.lateral), float(item.height)))
-    grasp = np.asarray(grasp, dtype=float) + np.array([0.0, 0.0, p.height_offset])
-    depth_at = lambda q: float(itm.to_front(front, q)[0])  # noqa: E731
-    d_grasp = depth_at(grasp)
-    # s measured from the grasp point backwards first: depth(t) = d_grasp + t * dn along u
-    t_end = (float(item.depth) - p.pregrasp - d_grasp) / dn
-    t_out = (-p.start_out - d_grasp) / dn
-    # no further out than the hand-off reach (the arm alone takes the tool to the start)
-    t_reach = _t_at_reach(grasp, u, p.reach_handoff - 0.02, t_out, t_end)
-    if t_reach is None:
-        return None, "the line's start is out of the arm's reach"
-    t0 = min(t_out, t_reach)
-    if t_end - t0 < 0.02:
-        return None, f"the item's pre-grasp is {(t_end - t0) * 100:.0f} cm from the line's start"
-    p0 = grasp + t0 * u
+    return ""
+
+
+def intermediate_line(p_tool, R_tool, target, front, p: ApproachParams):
+    """(Line, '') from the tool where it is (the look-at) straight toward `target` (the grasp
+    point), its orientation held, ending with the tool approach_start_out_m in front of the front
+    and no further than approach_reach_handoff_m from the arm's base axis (room for the chair to
+    close in), or (None, why not)."""
+    p_tool = np.asarray(p_tool, dtype=float)
+    d = np.asarray(target, dtype=float) - p_tool
+    if np.linalg.norm(d) < 1e-6:
+        return None, "the tool is at the item"
+    u = d / np.linalg.norm(d)
+    n, _, _ = front_axes(front)
+    dn = float(u @ n)
+    depth0 = float(itm.to_front(front, p_tool)[0])
+    if dn <= 0.05:
+        return None, "the item is not ahead of the gripper"
+    t_out = (-p.start_out - depth0) / dn
+    t_reach = _t_at_reach(p_tool, u, p.reach_handoff, 0.0, max(t_out, 0.0))
+    t_end = min(t_out, t_reach if t_reach is not None else 0.0, float(np.linalg.norm(d)))
+    if t_end < 0.0:
+        t_end = 0.0  # already there: the chair does the rest
     line = Line(
-        p0=p0,
+        p0=p_tool,
         u=u,
         quat=Rotation.from_matrix(np.asarray(R_tool, dtype=float)).as_quat(),
-        s_end=float(t_end - t0),
-        s_clear=float(max(0.0, (-p.clear - depth_at(p0)) / dn)),
-        depth0=depth_at(p0),
+        s_end=float(t_end),
+        s_clear=0.0,  # the whole line is outside the front: the chair may always reverse
+        depth0=depth0,
         dn=dn,
     )
     return line, ""
@@ -236,9 +241,9 @@ def back_line(p_tool, R_tool, front, forward, p: ApproachParams) -> Line:
 
 
 def _t_at_reach(origin, u, r_max, t_lo, t_hi):
-    """The largest t in [t_lo - 1, t_hi] with reach(origin + t u) <= r_max (reach grows with t on
+    """The largest t in [t_lo, t_hi] with reach(origin + t u) <= r_max (reach grows with t on
     the way into the fridge), or None."""
-    lo, hi = t_lo - 1.0, t_hi
+    lo, hi = t_lo, t_hi
     if reach(origin + lo * u) > r_max:
         return None
     if reach(origin + hi * u) <= r_max:
@@ -434,23 +439,18 @@ def corridor_back(
     return Corridor(ok, why, a_now, b_now, line0.s_end, best, where, k)
 
 
-def chair_trim(ok_at, room: float, p: ApproachParams, step: float = 0.01):
-    """(b_need, b_max, why) for the grab's reach window. `ok_at(b) -> (ok, why)` says whether the
-    grab can reach the item with the chair b forward (shelf_grab.can_reach with its arm point
-    moved). Already reachable: (0, 0): the chair stays. Else the chair drives the least b that
-    brings it in, plus approach_trim_margin_m, never past the last b that keeps it in (the near
-    side: the grab needs room to fold) nor its room / approach_base_max_m. None for b_need when no
-    b does."""
-    ok, why = ok_at(0.0)
-    if ok:
-        return 0.0, 0.0, ""
+def chair_window(ok_at, room: float, p: ApproachParams, step: float = 0.01):
+    """(b_need, b_max, why): the grab's reach window along the chair's travel. `ok_at(b) -> (ok,
+    why)` says whether the grab reaches the item with the chair b forward (shelf_grab.can_reach,
+    its arm point moved). b_need: the least b in it (0: already in reach); b_max: the chair may
+    drive no further than the last b in it (the near side: the grab needs room to fold), its room
+    or approach_base_max_m. b_need None when no b up to there is in it (why: can_reach's)."""
     cap = min(room, p.base_max) if p.base_enabled else 0.0
-    b, lo, hi = step, None, None
+    b, lo, hi, why = 0.0, None, None, ""
     while b <= cap + 1e-9:
         ok, w = ok_at(b)
-        if ok and lo is None:
-            lo = b
         if ok:
+            lo = b if lo is None else lo
             hi = b
         elif lo is not None:
             break
@@ -459,7 +459,41 @@ def chair_trim(ok_at, room: float, p: ApproachParams, step: float = 0.01):
         b += step
     if lo is None:
         return None, 0.0, why if p.base_enabled else f"{why} (the chair may not follow)"
-    return lo, min(lo + p.trim_margin, hi), ""
+    return lo, hi, ""
+
+
+def fold_check(
+    p_end, quat, forward, b_max: float, ik, clearance, min_clear: float, step: float = 0.02
+) -> Corridor:
+    """The chair phase's check: the tool held in the room at p_end (arm_mount, the chair where it
+    starts) while the chair closes in up to b_max, so the arm folds back along -forward. IK (seeded
+    at the intermediate's joints) every step of b, each against the fridge's boxes moved b toward
+    the arm."""
+    fwd = np.asarray(forward, dtype=float)
+    best, where, k, b = math.inf, "", 0, 0.0
+    while True:
+        q = ik(np.asarray(p_end, dtype=float) - b * fwd, quat)
+        if q is None:
+            return Corridor(
+                False,
+                f"the arm can't fold back with the chair {b * 100:.0f} cm in",
+                0.0,
+                b,
+                0.0,
+                best,
+                where,
+                k,
+            )
+        k += 1
+        c, what = clearance(q, b)
+        if c < best:
+            best, where = c, f"{what} with the chair {b * 100:.0f} cm in"
+        if b >= b_max - 1e-9:
+            break
+        b = min(b + step, b_max)
+    ok = best >= min_clear
+    why = "" if ok else f"{best * 100:.1f} cm from {where} (needs {min_clear * 100:.0f} cm)"
+    return Corridor(ok, why, 0.0, b_max, 0.0, best, where, k)
 
 
 # ------------------------------------------------------------------ the stick
@@ -574,6 +608,7 @@ class Follower:
     b0: float = 0.0  # the chair's progress at odom0 (the retreat: since the approach started)
     b_need: float = 0.0  # the grab reaches the item only with the chair this far forward
     offer_grab: bool = True  # False: the retreat (Grab is never offered)
+    chair_only: bool = False  # the chair phase: the stick drives the chair, the tool holds still
     v: float = 0.0
     vb_cmd: float = 0.0
     trace: list = field(default_factory=list)
@@ -626,6 +661,12 @@ class Follower:
 
         # the allocation
         v_t, vb_t, chair = 0.0, 0.0, ""
+        if self.chair_only:  # the stick drives the chair (forward / back only), the tool holds
+            vb_t = v_user / p.speed * p.base_speed
+            if not p.base_enabled or (vb_t > 0.0 and b >= self.b_max) or (vb_t < 0.0 and b <= 0.0):
+                vb_t = 0.0
+            chair = "forward" if vb_t > 0 else ("back" if vb_t < 0 else "")
+            v_user = 0.0
         room_fwd = p.base_enabled and b < self.b_max - 1e-3
         if v_user > 0.0:
             v_t = v_user
@@ -708,7 +749,11 @@ class Follower:
             and abs(vb) < STILL_MPS
             and not why
         )
-        out = s_meas <= 0.01 and abs(b) <= p.base_home_tol + 0.01 and abs(vb) < STILL_MPS
+        out = (
+            (self.chair_only or s_meas <= 0.01)
+            and abs(b) <= p.base_home_tol + 0.01
+            and abs(vb) < STILL_MPS
+        )
         t = Tick(lin, ang, self.vb_cmd, s_meas, self.s_cmd, b, a_cmd, chair, ready, out, why)
         self.trace.append(
             (s_meas, self.s_cmd, b, vb, self.vb_cmd, v_user, float(np.linalg.norm(err)))

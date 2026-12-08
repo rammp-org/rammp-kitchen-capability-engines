@@ -5,18 +5,26 @@ the corridor check on the shared sim. The allocation and the line are approach.p
     ApproachViews  wraps a shelf view's Views (approach_enabled): grab(item) runs one approach
                    session instead of the planned move in front of the item. Everything else is
                    the wrapped Views'.
-    session        1 the line (approach.make_line) along the chair's forward axis (TF base_frame ->
-                     arm.frame) through the item; the chair's room (approach.chair_room)
-                   2 a cuRobo plan to the line's start (the fridge boxes in its world), NOT run yet
-                   3 the corridor (approach.corridor) on the sim, seeded at that plan's end: every
-                     arm / chair split of the line against the fridge's boxes. Refused: nothing
-                     moved, "Can't reach the cup", the user chooses again
-                   4 the plan run (_execute: the 180-degree guard); the line fixed in odom
-                   5 the loop (follow): the stick moves the gripper; Grab once ready ends the run
-                     there, holding (the grab routine takes over); pulled all the way back ("out"),
-                     the arm returns to the look-at's end by a planned move and the user chooses
-                     again; held sideways or Exit: the automatic retreat (exit_speed), back to the
-                     look-at's end, then shelf view's exit (home, hand-back)
+    session        1 the intermediate (approach.intermediate_line): from the look-at straight toward
+                     the grasp point (shelf_grab's), the look-at's orientation held, ending
+                     approach_start_out_m in front of the fridge's front
+                   2 the chair's window (approach.chair_window): where shelf_grab.can_reach holds
+                     with the arm's base moved b along the chair's forward axis, within its room
+                     (approach.chair_room: the cabinet and the door)
+                   3 checked on the sim (SimCorridor) before anything moves: the line
+                     (approach.corridor), then the arm folding back as the chair closes in to the
+                     window's far end (approach.fold_check). Refused: nothing moved, the user
+                     chooses again
+                   4 follow(auto=+1): the arm streams to the intermediate by itself (Exit or held
+                     sideways stops it and backs out)
+                   5 follow (the chair phase, Follower.chair_only): the stick drives the chair
+                     forward / back (its turn ignored) while the gripper is held in the room (the
+                     arm folds back); "Drive forward" until can_reach, "Grab ready" there. Grab:
+                     the item and the front moved -b, the wrapped Views' refine_item (the last
+                     look), then its grab from here, then the retreat (as the approach's, holding
+                     the item) and shelf view's exit. Refused, Exit or held sideways: the chair
+                     backs home by itself, then the arm back along the line to the look-at
+                     (choosing again, or shelf view's exit)
     follow         one ee_twist stream session (the driver closes it 0.2 s after the last
                    setpoint and holds), a tick every 10 ms: /ee_state (the flange; the tool point
                    arm.tool_z along its z), odometry, the stick -> Follower.tick -> the flange's
@@ -55,6 +63,7 @@ ODOM_STALE_S = 0.25
 ODOM_WAIT_S = 2.0
 STILL_S = 0.3  # the arm still this long at the line's start before the line is fixed
 STOP_REPEATS = 5  # zero twists to the chair on every way out
+ARRIVED_M = 0.005  # the tool this close to the intermediate's end: arrived
 CONTROLLER = "ee_twist"
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
@@ -253,117 +262,190 @@ class ApproachViews:
         arm = v._arm
         T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
         fwd = ap.forward_in(T_base_S[:3, :3].T)
-        R_tool = Rotation.from_quat(v.tool_goal((0.0, 0.0, 0.0))[1]).as_matrix()
-        line, why = ap.make_line(item, v._front, R_tool, fwd, self.p)
+        ee = arm.ee_state()
+        R_tool = Rotation.from_quat(ee.orientation).as_matrix()
+        p_tool = np.asarray(ee.position) + R_tool @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+        # 1 the intermediate: straight from the look-at toward the grasp point, the look-at's
+        # orientation held, ending in front of the fridge's front
+        target, above = self._target(item)
+        line, why = ap.intermediate_line(p_tool, R_tool, target, v._front, self.p)
         if line is None:
             log.warning(f"approach: no line to {item.item_id}: {why}")
             return None
+        # 2 the chair's window: where the grab reaches the item (can_reach), within its room
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
+        yaw_why = ap.chair_yaw_ok(v._front, fwd, self.p)
         if not self.p.base_enabled:
             room, room_why = 0.0, "approach_base_follow off"
-        b_need, b_max, why = self._trim(item, fwd, room)
+        elif yaw_why:
+            room, room_why = 0.0, yaw_why
+        b_need, b_max, why = self._window(item, fwd, room, above)
         if b_need is None:
-            log.warning(f"approach: the grab can't reach {item.item_id}: {why}")
+            log.warning(f"approach: the grab can't reach {item.item_id}: {why}; {room_why}")
             return None
-        v._push_world("approach: to the line's start")
-        q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at's end: where back returns
-        plan = arm.plan_to_pose(line.at(0.0), line.quat, q_back)
-        if not plan.success:
-            log.warning(f"approach: no plan to the line's start: {plan.message}")
-            return None
-        check = SimCorridor(v._front, self._cfg, line.u, plan.q[-1])
+        # 3 checked on the sim before anything moves: the line, then the arm folding back as the
+        # chair closes in to b_max (the tool held in the room)
+        q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at: where back returns
+        check = SimCorridor(v._front, self._cfg, fwd, q_back)
         try:
             t0 = time.monotonic()
-            c = ap.corridor(
-                line, room, self.p, check.ik, check.clearance, self.min_clear, b_max=b_max
-            )
+            c = ap.corridor(line, 0.0, self.p, check.ik, check.clearance, self.min_clear, b_max=0.0)
+            fold = None
+            if c.ok and c.s_max >= line.s_end - 0.005:
+                fold = ap.fold_check(
+                    line.at(line.s_end),
+                    line.quat,
+                    fwd,
+                    b_max,
+                    check.ik,
+                    check.clearance,
+                    self.min_clear,
+                )
         finally:
             check.close()
         log.info(
-            f"approach: line {line.s_end * 100:.0f} cm along the chair's forward axis to "
-            f"{item.item_id}'s pre-grasp; chair room {room * 100:.0f} cm ({room_why}), the grab "
-            f"needs it {b_need * 100:.0f} cm closer, at most {b_max * 100:.0f}; corridor "
-            f"{'clear' if c.ok else 'REFUSED'}: arm {c.a_max * 100:.0f} cm, chair "
-            f"{c.b_max * 100:.0f} cm, min clearance {c.min_clear * 100:.1f} cm ({c.where}), "
-            f"{c.checked} checks in {time.monotonic() - t0:.2f} s"
+            f"approach: intermediate {line.s_end * 100:.0f} cm toward {item.item_id}; chair room "
+            f"{room * 100:.0f} cm ({room_why}), the grab reaches with it {b_need * 100:.0f}-"
+            f"{b_max * 100:.0f} cm in; line {'clear' if c.ok else 'REFUSED'} to "
+            f"{c.s_max * 100:.0f} cm, min clearance {c.min_clear * 100:.1f} cm ({c.where}); fold "
+            f"{'-' if fold is None else ('clear' if fold.ok else 'REFUSED: ' + fold.why)}; "
+            f"{time.monotonic() - t0:.2f} s"
         )
-        if not c.ok:
-            log.warning(f"approach: refused: {c.why}")
+        if not c.ok or c.s_max < line.s_end - 0.005:
+            log.warning(f"approach: refused: {c.why or 'the line is cut short'}")
             return None
-        v._execute(plan, "approach: to the line's start")
-        self._settle()
-        odom0 = self._odom_now() if self.p.base_enabled else ((0.0, 0.0, 0.0), 0.0)
-        f = ap.Follower(
-            line, T_base_S, odom0[0], self.p, s_max=c.s_max, b_max=c.b_max, b_need=b_need
+        if not fold.ok:
+            log.warning(f"approach: refused: {fold.why}")
+            return None
+        # 4 to the intermediate, by itself (Exit stops it and backs out)
+        v._push_world("approach: the intermediate")
+        odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
+        f1 = ap.Follower(
+            line, T_base_S, odom, self.p, s_max=line.s_end, b_max=0.0, offer_grab=False
         )
-        out = self.follow(f, item)
-        b = f.chair_progress()
-        self.last = {
-            "line_m": round(line.s_end, 3),
-            "chair_m": round(b, 3),
-            "ended": out,
-            "corridor_min_clear_m": round(c.min_clear, 3),
-        }
-        if out == GRAB:
-            got = self._grab_here(item, line, b)
-            if got is not None:
-                got = dict(got)
-                got.update(approach=self.last, chair_moved_m=round(b, 3))
-                if got.get("executed") is not False:
-                    self.retreat(item, T_base_S, line, b, got)
-                    got["home_after"] = True  # shelf_view: home, then driving handed back
-                return got
-            io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
-            out = EXIT_BACK
-        if out in (EXIT, EXIT_BACK):  # back out by itself, then the exit or choosing again
-            io.info("approach: backing out along the line")
-            f.p = replace(f.p, speed=f.p.exit_speed)
-            self.follow(f, item, auto=-1.0)
-        self._back_to(q_back, f, line)
+        out = self.follow(f1, item, auto=1.0)
+        if out == "arrived":
+            # 5 the chair: the stick drives it forward / back, the gripper held in the room
+            odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
+            f2 = ap.Follower(
+                line,
+                T_base_S,
+                odom,
+                self.p,
+                s_max=line.s_end,
+                b_max=b_max,
+                s_start=line.s_end,
+                b_need=b_need,
+                chair_only=True,
+            )
+            out = self.follow(f2, item)
+            b = f2.chair_progress()
+            self.last = {
+                "line_m": round(line.s_end, 3),
+                "chair_m": round(b, 3),
+                "ended": out,
+                "line_min_clear_m": round(c.min_clear, 3),
+                "fold_min_clear_m": round(fold.min_clear, 3),
+            }
+            if out == GRAB:
+                got = self._grab_here(item, fwd, b)
+                if got is not None:
+                    got = dict(got)
+                    got.update(approach=self.last, chair_moved_m=round(b, 3))
+                    if got.get("executed") is not False:
+                        self.retreat(item, T_base_S, fwd, b, got)
+                        got["home_after"] = True  # shelf_view: home, then driving handed back
+                    return got
+                io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
+                v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
+                out = EXIT_BACK
+            if out in (EXIT, EXIT_BACK) and abs(f2.chair_progress()) > self.p.base_home_tol:
+                io.info("approach: the chair backing out")
+                self.follow(f2, item, auto=-1.0)
+            b = f2.chair_progress()
+            if abs(b) > 0.005:
+                self._log.info(f"approach: the chair ended {b * 100:.1f} cm from its start")
+        # back to the look-at along the line (the arm alone), then the exit or choosing again
+        io.info("approach: back to the look-at")
+        ee = arm.ee_state()
+        R = Rotation.from_quat(ee.orientation).as_matrix()
+        p_now = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+        s_now = float((p_now - line.p0) @ line.u)
+        odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
+        back = replace(self.p, speed=self.p.exit_speed)
+        f3 = ap.Follower(
+            line,
+            T_base_S,
+            odom,
+            back,
+            s_max=line.s_end,
+            b_max=0.0,
+            s_start=max(0.0, min(s_now, line.s_end)),
+            offer_grab=False,
+        )
+        self.follow(f3, item, auto=-1.0)
         # shelf_view: "exit" goes on to its exit (home, hand-back); "back" to choosing again
         return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
 
-    def _trim(self, item, fwd, room):
-        """approach.chair_trim on shelf_grab.can_reach (grab_mode "grasp"), the arm's base moved
-        b along the chair's forward axis; else the chair as far as the line needs."""
+    def _target(self, item):
+        """(the grasp point, the shelf above): shelf_grab's (grab_mode "grasp"), else the item's
+        centre."""
         if self._cfg.get("grab_mode") != "grasp":
-            return 0.0, None, ""
+            return np.asarray(item.center, dtype=float), None
         from . import shelf_grab
 
         above = shelf_grab.shelf_above(
             item, getattr(self._v, "_rows", []), float(self._cfg["row_gap_m"])
         )
+        g = shelf_grab.grasp_point(item, self._v._front, self._cfg)
+        return (np.asarray(item.center, dtype=float) if g is None else g), above
+
+    def _window(self, item, fwd, room, above):
+        """approach.chair_window on shelf_grab.can_reach (grab_mode "grasp"), the arm's base moved
+        b along the chair's forward axis; else anywhere in the chair's room."""
+        if self._cfg.get("grab_mode") != "grasp":
+            return 0.0, min(room, self.p.base_max) if self.p.base_enabled else 0.0, ""
+        from . import shelf_grab
 
         def ok_at(b):
             return shelf_grab.can_reach(
                 item, self._v._front, self._cfg, above, arm_point=tuple(b * np.asarray(fwd))
             )
 
-        return ap.chair_trim(ok_at, room, self.p)
+        return ap.chair_window(ok_at, room, self.p)
 
-    def _grab_here(self, item, line, b):
-        """The wrapped Views' grab (shelf_grab with grab_mode "grasp") with the chair b forward:
-        the held front and the item moved -b along the line, as the arm sees them now. The front
-        stays moved (cuRobo's boxes, the retreat)."""
+    def _grab_here(self, item, fwd, b):
+        """The last look (the wrapped Views' refine_item, when it has one), then its grab
+        (shelf_grab with grab_mode "grasp") from where the arm is, the chair b forward: the held
+        front and the item moved -b along the chair's forward axis, as the arm sees them now. The
+        front stays moved (cuRobo's boxes, the retreat)."""
         v = self._v
         if abs(b) > 0.001:
-            d = -b * line.u
+            d = -b * np.asarray(fwd, dtype=float)
             v._front = ap.shifted_front(v._front, d)
             item = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
+        refine = getattr(v, "refine_item", None)
+        if refine is None:
+            self._log.warning("approach: no refine_item: grabbing on the moved estimate")
+        else:
+            item = refine(item)
+            if item is None:
+                return None
         return v.grab(item)
 
-    def retreat(self, item, T_base_S, line, b_now, got):
+    def retreat(self, item, T_base_S, fwd, b_now, got):
         """After the grab's lift, holding the item: the stick backs it out along the chair's
         forward axis from where the hand is, the chair reversing home once the tool is out of the
         front (the approach's allocation). Checked first as the approach is (corridor_back)."""
         v, log, arm = self._v, self._log, self._v._arm
+        fwd = np.asarray(fwd, dtype=float)
         ee = arm.ee_state()
         R = Rotation.from_quat(ee.orientation).as_matrix()
         p_tool = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
-        front0 = ap.shifted_front(v._front, b_now * line.u)  # the front with the chair at 0
-        line0 = ap.back_line(p_tool + b_now * line.u, R, front0, line.u, self.p)
+        front0 = ap.shifted_front(v._front, b_now * fwd)  # the front with the chair at 0
+        line0 = ap.back_line(p_tool + b_now * fwd, R, front0, fwd, self.p)
         a_now = line0.s_end - b_now
-        check = SimCorridor(front0, self._cfg, line.u, arm.raw_joints())
+        check = SimCorridor(front0, self._cfg, fwd, arm.raw_joints())
         try:
             c = ap.corridor_back(
                 line0, b_now, a_now, self.p, check.ik, check.clearance, self.min_clear
@@ -379,7 +461,7 @@ class ApproachViews:
             raise stopped(f"no checked way back out with the {item.cls}: {c.why}")
         odom = self._odom_now() if self.p.base_enabled else ((0.0, 0.0, 0.0), 0.0)
         # the line where the arm sees it now (the chair b_now forward), the follower's b from 0
-        line_now = replace(line0, p0=line0.p0 - b_now * line.u)
+        line_now = replace(line0, p0=line0.p0 - b_now * fwd)
         f = ap.Follower(
             line_now,
             T_base_S,
@@ -397,7 +479,7 @@ class ApproachViews:
             self.follow(f, item, auto=-1.0, retreat=True)
         b = f.chair_progress()
         if abs(b) > 0.005:
-            v._front = ap.shifted_front(front0, -b * line.u)
+            v._front = ap.shifted_front(front0, -b * fwd)
         else:
             v._front = front0
         got["retreat"] = {
@@ -428,23 +510,6 @@ class ApproachViews:
             raise stopped(f"the chair's odometry is {got[1]:.2f} s old")
         return got
 
-    def _back_to(self, q_back, f, line):
-        """The planned move back to the look-at's end; the fridge's boxes where the chair now has
-        them (it is back within base_home_tol of its start, or the run stopped before)."""
-        v = self._v
-        b = f.chair_progress()
-        if abs(b) > 0.005:
-            v._front = ap.shifted_front(v._front, -b * line.u)
-            self._log.info(
-                f"approach: the chair ended {b * 100:.1f} cm from its start: the fridge's "
-                f"boxes moved to match"
-            )
-        v._push_world("approach: back to the look-at")
-        plan = v._arm.plan_to_joints(q_back, v._arm.raw_joints())
-        if not plan.success:
-            raise stopped(f"no plan back from the line's start: {plan.message}")
-        v._execute(plan, "approach: back to the look-at")
-
     # -------------------------------------------------------------- the loop
 
     def follow(self, f: ap.Follower, item, auto: float | None = None, retreat=False) -> str:
@@ -457,7 +522,7 @@ class ApproachViews:
         q_prev = np.asarray(arm.raw_joints(), dtype=float)
         turned = np.zeros(len(q_prev))
         k, last = 0, time.monotonic()
-        phase = ap.RETREATING if (auto is not None or retreat) else ap.APPROACHING
+        phase = ap.RETREATING if ((auto is not None and auto < 0) or retreat) else ap.APPROACHING
         io.progress(phase, 0.0, f"{phase} {item.item_id}: the stick moves the gripper")
         try:
             with arm.stream(CONTROLLER, timeout_s=STREAM_TIMEOUT_S) as s:
@@ -487,7 +552,7 @@ class ApproachViews:
                         odom, age = got
                     else:
                         odom, age = f.odom0, 0.0
-                    sample = None if auto is not None else io.stick()
+                    sample = io.stick() if auto is None or auto > 0 else None
                     y = auto if auto is not None else (None if sample is None else sample[1])
                     x = 0.0 if auto is not None else (None if sample is None else sample[0])
                     tk = f.tick(
@@ -509,16 +574,19 @@ class ApproachViews:
                             raise stopped(why)
                         if base is not None and self.p.base_enabled:
                             base.drive(tk.base)
-                    if auto is None:
+                    if auto is None or auto > 0:  # Exit (or held sideways) also stops the move in
                         button = io.button()
-                        if button == GRAB and tk.ready:
+                        if button == GRAB and tk.ready and auto is None:
                             return GRAB
                         if button == EXIT or hold.update(sample, now):
                             return EXIT
-                    if tk.out and (auto is not None or y is None or y < 0):
+                    if auto is not None and auto > 0:
+                        if tk.s_cmd >= f.s_max - 1e-6 and tk.s >= f.s_max - ARRIVED_M:
+                            return "arrived"
+                    elif tk.out and (auto is not None or (y is not None and y < -self.p.deadzone)):
                         return "out"
                     if k % SHOW_EVERY == 0:
-                        io.show(self._screen(item, f, tk, hold, now, auto is not None, retreat))
+                        io.show(self._screen(item, f, tk, hold, now, auto, retreat))
                     k += 1
                     time.sleep(max(0.0, dt - (time.monotonic() - now)))
         finally:
@@ -528,47 +596,42 @@ class ApproachViews:
     def _screen(self, item, f, tk, hold, now, auto, retreat=False):
         from .shelf_view import Screen
 
-        if retreat:
-            title = f"{item.cls.capitalize()}: {max(0.0, tk.s) * 100:.0f} cm to bring out"
-        else:
-            title = f"{item.cls.capitalize()}: {max(0.0, f.line.s_end - tk.s) * 100:.0f} cm to go"
-        if auto:
-            msg = "Backing out"
-        elif tk.ready:
-            msg = "Grab ready"
-        elif tk.chair == "forward":
-            msg = "Chair moving forward"
-        elif tk.chair == "back":
-            msg = "Chair backing up"
-        elif not retreat and tk.s >= f.s_max - 0.01 and tk.b < f.b_need - 0.005:
-            msg = f"Can't get closer to the {item.cls}"
-        else:
-            msg = ""
-        hints = (
-            ()
-            if auto
-            else (
-                ("v bring it out", "hold < or > to exit")
-                if retreat
-                else ("^ closer", "v back", "hold < or > to exit")
-            )
-        )
-        buttons = () if auto else ((GRAB, EXIT) if tk.ready else (EXIT,))
-        if auto:
-            panel = "Backing out."
+        name = item.cls.capitalize()
+        exit_hint = "hold < or > to exit"
+        if auto is not None and auto > 0:
+            title = f"{name}: moving to it"
+            msg, hints, panel = "", (exit_hint,), f"Moving the gripper toward the {item.cls}."
+        elif auto is not None:
+            title, msg, hints, panel = f"{name}: backing out", "Backing out", (), "Backing out."
         elif retreat:
+            title = f"{name}: {max(0.0, tk.s) * 100:.0f} cm to bring out"
+            msg = "Chair backing up" if tk.chair == "back" else ""
+            hints = ("v bring it out", exit_hint)
             panel = f"Pull the joystick to bring the {item.cls} out."
-        elif tk.ready:
-            panel = f"Grab ready: press Grab to pick up the {item.cls}."
-        else:
-            panel = f"Push the joystick to move to the {item.cls}, pull it to back out."
-        phase = ap.RETREATING if auto or retreat or tk.s_cmd < tk.s - 0.002 else ap.APPROACHING
+        else:  # the chair phase
+            title = f"{name}: drive up to it"
+            hints = ("^ drive forward", "v back", exit_hint)
+            if tk.ready:
+                msg, panel = "Grab ready", f"Grab ready: press Grab to pick up the {item.cls}."
+            elif tk.b < f.b_need - 0.005:
+                msg = "Drive forward"
+                panel = f"Push the joystick to drive closer to the {item.cls}."
+            elif tk.b >= f.b_max - 0.005:
+                msg, panel = f"Can't get closer to the {item.cls}", "Stop here."
+            else:
+                msg, panel = "", "Hold still."
+        buttons = (
+            (GRAB, EXIT)
+            if tk.ready and auto is None and not retreat
+            else (() if auto is not None and auto < 0 else (EXIT,))
+        )
+        phase = ap.RETREATING if (auto is not None and auto < 0) or retreat else ap.APPROACHING
         return Screen(
             phase,
             title=title,
             hints=hints,
             message=msg,
-            countdown=None if auto else hold.countdown(now),
+            countdown=None if auto is not None and auto < 0 else hold.countdown(now),
             buttons=buttons,
             panel=panel,
         )

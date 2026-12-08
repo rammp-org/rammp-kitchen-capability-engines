@@ -248,23 +248,24 @@ PARAMS = {
     "door_pin_behind_face_m": 0.019,
     # approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and
     # retreat"). approach_enabled: Grab starts an approach instead of the planned move in front of
-    # the item: a line along the chair's forward axis (TF approach_base_frame -> arm.frame) through
-    # the item, from the tool approach_start_out_m in front of the front to approach_pregrasp_m in
-    # front of the item's face, approach_height_offset_m above its centre; the stick's y moves the
-    # gripper on it at up to approach_speed_mps (approach_accel_mps2, dead zone approach_deadzone).
-    # With approach_base_follow the chair drives (approach_base_speed_mps, approach_base_accel_mps2,
-    # at most approach_base_max_m and, with grab_mode "grasp", only as far as shelf_grab.can_reach
-    # needs plus approach_trim_margin_m, never past where it still reaches; its footprint
-    # approach_chair_boxes_m, 6 numbers per box in
-    # arm.frame, kept approach_chair_margin_m off the cabinet and the open door) once the tool is
-    # approach_blend_m short of approach_reach_handoff_m from the arm's base axis; the arm never
-    # past approach_reach_max_m. Before anything moves, every arm / chair split of the line is
-    # checked on the sim against the fridge's boxes: at least approach_corridor_clear_m. Grab is
-    # offered within approach_grab_ready_m of the pre-grasp; pulled back, the chair reverses once
-    # the tool is approach_clear_m out of the front. Stops: the tool approach_track_stop_m off the
-    # line, approach_force_stop_n, a joint turned approach_max_joint_turn_deg, the chair turned
-    # more than approach_max_yaw_deg from the front. Exit while approaching backs out at
-    # approach_exit_speed_mps first. Odometry: approach_odom_topic
+    # the item. 1 the intermediate: the tool streamed by itself (approach_speed_mps,
+    # approach_accel_mps2) straight from the look pose toward shelf_grab's grasp point, its
+    # orientation held, to approach_start_out_m in front of the front (or approach_reach_handoff_m
+    # from the arm's base axis). 2 with approach_base_follow, the stick's y (dead zone
+    # approach_deadzone) drives the chair forward / back (approach_base_speed_mps,
+    # approach_base_accel_mps2) while the gripper holds still in the room (odometry:
+    # approach_odom_topic, approach_base_frame), within the window where shelf_grab.can_reach holds,
+    # at most approach_base_max_m, its footprint approach_chair_boxes_m (6 numbers per box in
+    # arm.frame) kept approach_chair_margin_m off the cabinet and the open door, and only with the
+    # chair within approach_max_yaw_deg of square. Before anything moves, the line and the arm's
+    # fold as the chair closes in are checked on the sim: at least approach_corridor_clear_m from
+    # the fridge's boxes. Grab is offered with the chair in the window and still; the views'
+    # refine_item, then its grab. 5 the retreat with the item: the stick backs it out (the chair
+    # reverses once the tool is approach_clear_m out). Stops: the tool approach_track_stop_m off
+    # its reference, approach_force_stop_n, a joint turned approach_max_joint_turn_deg. Exits back
+    # out by themselves at approach_exit_speed_mps. approach_pregrasp_m, approach_grab_ready_m,
+    # approach_reach_max_m, approach_blend_m, approach_trim_margin_m and approach_height_offset_m
+    # shape the stick-driven allocation the retreat uses
     "approach_enabled": False,
     "approach_base_follow": True,
     "approach_speed_mps": 0.10,

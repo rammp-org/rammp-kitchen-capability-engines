@@ -41,13 +41,14 @@ driving. The user exits by holding the joystick past the last item in any direct
 
 ## Approach
 
-Moving the gripper toward the selected item along one straight line, with the wheelchair joystick:
-forward goes closer, back goes away. When the arm runs out of reach the wheelchair drives forward
-and the gripper stays on the line. Grab becomes available once the gripper is close enough.
+Getting the gripper to the selected item after Grab. The gripper first moves by itself in a
+straight line from where it is looking toward the item, stopping in front of the storage space.
+Then the wheelchair joystick drives the wheelchair forward or back while the gripper stays still in
+the room. Grab becomes available once the item is within the grab's reach.
 _Avoid_: teleop, reach, drive in
 
 ## Retreat
 
-The approach in reverse: the gripper backs out of the storage space along the same line, and the
-wheelchair backs up with it once the gripper is out, back to where it started.
+Bringing the grabbed item out: the wheelchair joystick backs the gripper out of the storage space
+in a straight line, and the wheelchair backs up once the gripper is out, back to where it started.
 _Avoid_: back off, pull out

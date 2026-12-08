@@ -59,24 +59,61 @@ def item(depth=0.2, lateral=0.0, height=-0.1):
 P = ap.ApproachParams()
 
 
-def test_line_runs_along_the_chair_to_the_pre_grasp():
-    line, why = ap.make_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+def along_line(it, fr, R_tool, forward, p=P):
+    """A line along the chair's forward axis through the item to its pre-grasp (the allocation's
+    test line: the retreat's shape, approach.back_line, run forward)."""
+    u = np.asarray(forward, dtype=float)
+    grasp = np.asarray(
+        ap.itm.from_front(fr, (float(it.depth), float(it.lateral), float(it.height))), dtype=float
+    )
+    n = ap.front_axes(fr)[0]
+    dn = float(u @ n)
+    d_grasp = float(ap.itm.to_front(fr, grasp)[0])
+    t_end = (float(it.depth) - p.pregrasp - d_grasp) / dn
+    t_out = (-p.start_out - d_grasp) / dn
+    t_reach = ap._t_at_reach(grasp, u, p.reach_handoff - 0.02, t_out - 1.0, t_end)
+    t0 = min(t_out, t_reach)
+    p0 = grasp + t0 * u
+    depth0 = float(ap.itm.to_front(fr, p0)[0])
+    line = ap.Line(
+        p0=p0,
+        u=u,
+        quat=Rotation.from_matrix(R_tool).as_quat(),
+        s_end=float(t_end - t0),
+        s_clear=float(max(0.0, (-p.clear - depth0) / dn)),
+        depth0=depth0,
+        dn=dn,
+    )
+    return line, ""
+
+
+def test_intermediate_runs_from_the_look_at_toward_the_grasp_point():
+    fr = front()
+    look = np.array([0.30, 0.05, 0.45])  # the look-at: high and back, looking in
+    grasp = np.array([0.835 + 0.2, 0.05, 0.17])
+    line, why = ap.intermediate_line(look, R_TOOL, grasp, fr, P)
     assert why == ""
-    np.testing.assert_allclose(line.u, (1, 0, 0))
+    np.testing.assert_allclose(line.p0, look)
+    np.testing.assert_allclose(line.u, (grasp - look) / np.linalg.norm(grasp - look))
     end = line.at(line.s_end)
-    assert end[0] == pytest.approx(0.835 + 0.2 - P.pregrasp)
-    assert end[1] == pytest.approx(0.05) and end[2] == pytest.approx(0.17)
-    # it starts no further than the hand-off reach (and no closer than start_out to the front)
-    assert ap.reach(line.at(0.0)) <= P.reach_handoff
-    assert line.depth0 <= -P.start_out + 1e-9
-    assert 0.0 < line.s_clear < line.s_end
-    assert line.depth0 + line.s_clear * line.dn == pytest.approx(-P.clear)
+    # it stops start_out in front of the front (or at the hand-off reach, the nearer)
+    depth_end = float(ap.itm.to_front(fr, end)[0])
+    assert depth_end == pytest.approx(-P.start_out, abs=1e-6) or ap.reach(end) == pytest.approx(
+        P.reach_handoff, abs=1e-3
+    )
+    assert depth_end <= -P.start_out + 1e-6 and ap.reach(end) <= P.reach_handoff + 1e-6
+    np.testing.assert_allclose(line.quat, Rotation.from_matrix(R_TOOL).as_quat())
+    # already out at the front: nothing for the arm to do (the chair does the rest)
+    there, _ = ap.intermediate_line(end, R_TOOL, grasp, fr, P)
+    assert there.s_end == pytest.approx(0.0, abs=1e-6)
+    # an item behind the gripper: no line
+    assert ap.intermediate_line(look, R_TOOL, look - [0.2, 0, 0], fr, P)[0] is None
 
 
-def test_line_refused_when_the_chair_is_turned():
+def test_chair_turned_from_the_front():
     yaw = math.radians(25)
-    line, why = ap.make_line(item(), front(), R_TOOL, (math.cos(yaw), math.sin(yaw), 0.0), P)
-    assert line is None and "turned 25 deg" in why
+    assert "turned 25 deg" in ap.chair_yaw_ok(front(), (math.cos(yaw), math.sin(yaw), 0.0), P)
+    assert ap.chair_yaw_ok(front(), (1.0, 0.0, 0.0), P) == ""
 
 
 def test_chair_room_at_the_measured_fridge():
@@ -101,7 +138,7 @@ def test_chair_room_zero_when_already_too_close():
 
 
 def test_corridor_checks_every_arm_and_chair_split():
-    line, _ = ap.make_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     seen = []
 
     def ik(pt, quat):
@@ -124,7 +161,7 @@ def test_corridor_checks_every_arm_and_chair_split():
 
 
 def test_corridor_reports_how_far_the_tool_gets():
-    line, _ = ap.make_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     ik = lambda pt, q: None if ap.reach(pt) > 0.66 else np.zeros(7)  # noqa: E731
     c = ap.corridor(line, 0.4, P, ik, lambda q, b: (1.0, ""), 0.03, b_max=0.05)
     assert c.ok and c.b_max == 0.05  # the grab's trim, not the line's need
@@ -217,7 +254,7 @@ def off_line(line, rig):
 
 
 def test_full_stick_reaches_the_pre_grasp_with_the_chair():
-    line, _ = ap.make_line(item(depth=0.25), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.25), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     f, rig = follower(line), Rig(line)
     worst = 0.0
     ticks = []
@@ -238,7 +275,7 @@ def test_full_stick_reaches_the_pre_grasp_with_the_chair():
 
 
 def test_letting_go_stops_and_back_retreats_with_the_chair_home():
-    line, _ = ap.make_line(item(depth=0.25), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.25), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     f, rig = follower(line), Rig(line)
     run(f, rig, 1.0, 40.0, until=lambda t: t.ready)
     b_in = rig.x
@@ -255,7 +292,7 @@ def test_letting_go_stops_and_back_retreats_with_the_chair_home():
 
 
 def test_the_chair_stops_at_its_room():
-    line, _ = ap.make_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     f, rig = follower(line, b_max=0.1), Rig(line)
     f.s_max = min(line.s_end, 0.1 + 0.2)
     ticks = run(f, rig, 1.0, 30.0)
@@ -265,7 +302,7 @@ def test_the_chair_stops_at_its_room():
 
 
 def test_tracking_error_and_force_stop():
-    line, _ = ap.make_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     f, rig = follower(line), Rig(line)
     t = f.tick(0.01, 0.0, (0, 0, 0), 0.0, rig.p + [0, 0.05, 0], rig.R, (0, 0, 0))
     assert "off the line" in t.why and t.base == 0.0
@@ -291,27 +328,83 @@ def test_params_problems():
 # ------------------------------------------------------------------ the grab's reach window
 
 
-def test_chair_trim_drives_only_when_the_grab_is_too_far():
+def test_chair_window_from_the_grabs_reach():
     # the grab reaches the item with the chair between 6 and 14 cm forward
     def window(b):
         return 0.06 - 1e-9 <= b <= 0.14 + 1e-9, "too far" if b < 0.06 else "too near"
 
-    need, most, why = ap.chair_trim(window, 0.4, P)
-    assert need == pytest.approx(0.06) and most == pytest.approx(0.06 + P.trim_margin)
-    # already in reach: the chair stays
-    assert ap.chair_trim(lambda b: (True, ""), 0.4, P)[:2] == (0.0, 0.0)
-    # a narrow window: never past where it still reaches
-    need, most, _ = ap.chair_trim(lambda b: (0.05 <= b <= 0.06 + 1e-9, ""), 0.4, P)
-    assert most == pytest.approx(0.06)
+    need, most, why = ap.chair_window(window, 0.4, P)
+    assert need == pytest.approx(0.06) and most == pytest.approx(min(0.14, P.base_max))
+    # already in reach: no need to drive, but the chair may within the window
+    need, most, _ = ap.chair_window(lambda b: (b <= 0.05 + 1e-9, ""), 0.4, P)
+    assert need == 0.0 and most == pytest.approx(0.05)
+    # never past the chair's room
+    assert ap.chair_window(lambda b: (True, ""), 0.03, P)[1] == pytest.approx(0.03)
     # out of reach within the chair's room (or approach_base_max_m): refused, with the reason
-    need, most, why = ap.chair_trim(lambda b: (b >= 0.3, "1.30 m from the arm"), 0.4, P)
+    need, most, why = ap.chair_window(lambda b: (b >= 0.3, "1.30 m from the arm"), 0.4, P)
     assert need is None and "1.30 m" in why
-    need, _, why = ap.chair_trim(window, 0.4, ap.ApproachParams(base_enabled=False))
+    need, _, why = ap.chair_window(window, 0.4, ap.ApproachParams(base_enabled=False))
     assert need is None and "may not follow" in why
 
 
+def test_fold_check_holds_the_tool_in_the_room_as_the_chair_closes_in():
+    seen = []
+
+    def ik(pt, quat):
+        seen.append(pt.copy())
+        return None if pt[0] < 0.30 else np.zeros(7) + pt[0]
+
+    p_end = np.array([0.60, 0.05, 0.3])
+    c = ap.fold_check(
+        p_end, (0, 0, 0, 1), (1.0, 0.0, 0.0), 0.15, ik, lambda q, b: (0.05, "w"), 0.02
+    )
+    assert c.ok and c.checked == len(seen) >= 8
+    np.testing.assert_allclose(seen[-1], p_end - [0.15, 0, 0])  # folded back the chair's travel
+    bad = ap.fold_check(
+        p_end, (0, 0, 0, 1), (1.0, 0.0, 0.0), 0.4, ik, lambda q, b: (0.05, ""), 0.02
+    )
+    assert not bad.ok and "fold" in bad.why
+    near = ap.fold_check(
+        p_end, (0, 0, 0, 1), (1.0, 0.0, 0.0), 0.1, ik, lambda q, b: (0.05 - b, "door"), 0.02
+    )
+    assert not near.ok and "door" in near.why
+
+
+def test_chair_phase_stick_drives_the_chair_and_the_gripper_holds_in_the_room():
+    look = np.array([0.30, 0.05, 0.45])
+    line, _ = ap.intermediate_line(look, R_TOOL, np.array([1.035, 0.05, 0.17]), front(), P)
+    f = ap.Follower(
+        line,
+        T_BASE_S,
+        (0.0, 0.0, 0.0),
+        P,
+        s_max=line.s_end,
+        b_max=0.12,
+        s_start=line.s_end,
+        b_need=0.06,
+        chair_only=True,
+    )
+    rig = Rig(line, s0=line.s_end)
+    held = rig.tool_in_room().copy()
+    first = f.tick(rig.dt, P.speed, (0, 0, 0), 0.02, rig.p, rig.R, (0, 0, 0))
+    assert first.base > 0.0 and not first.ready and first.chair == "forward"
+    rig.step(first)
+    ticks = run(f, rig, 1.0, 30.0, until=lambda t: t.ready)
+    assert ticks[-1].ready and rig.x >= 0.055
+    assert np.linalg.norm(rig.tool_in_room() - held) < 0.01  # the gripper stayed in the room
+    # held on: the chair stops at the window's end, the arm folded back by the chair's travel
+    run(f, rig, 1.0, 10.0)
+    assert rig.x <= 0.12 + 0.005
+    assert np.linalg.norm(rig.tool_in_room() - held) < 0.01
+    # let go: still; back all the way: the chair home and "out"
+    run(f, rig, 0.0, 2.0)
+    back = run(f, rig, -1.0, 30.0, until=lambda t: t.out)
+    assert back[-1].out and abs(rig.x) < 0.02
+    assert np.linalg.norm(rig.tool_in_room() - held) < 0.01
+
+
 def test_at_the_lines_end_the_chair_closes_in_with_the_tool_still_in_the_room():
-    line, _ = ap.make_line(item(depth=0.15), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.15), front(), R_TOOL, (1.0, 0.0, 0.0), P)
     s_max = 0.08  # the corridor's: the arm alone gets the tool this far
     f = ap.Follower(line, T_BASE_S, (0.0, 0.0, 0.0), P, s_max=s_max, b_max=0.1, b_need=0.06)
     rig = Rig(line)
@@ -325,7 +418,7 @@ def test_at_the_lines_end_the_chair_closes_in_with_the_tool_still_in_the_room():
 
 def test_retreat_after_the_grab_backs_out_then_the_chair_goes_home():
     f0 = front()
-    line, _ = ap.make_line(item(depth=0.2), f0, R_TOOL, (1.0, 0.0, 0.0), P)
+    line, _ = along_line(item(depth=0.2), f0, R_TOOL, (1.0, 0.0, 0.0), P)
     b_now = 0.08
     # the hand after the lift, the chair b_now forward: in arm_mount, 3 cm up from the line's end
     p_tool = line.at(line.s_end) - b_now * line.u + [0.0, 0.0, 0.03]

@@ -2007,42 +2007,62 @@ def fake_grab_selected(item, *, front, cfg, arm, ctx, log, world, execute, above
     return {"route": "can", "executed": True, "lifted_m": 0.03}
 
 
+def fake_refine(views, item):
+    """arm_views' refine_item stand-in (the grab agent's last look): records the item it got."""
+    W.refined = item
+    return None if W.refuse_refine else item
+
+
 def c12(how):
-    """Approach (approach_enabled): Grab lines the gripper up on the item's line; the stick drives
-    it in, the chair following past the hand-off reach; then Grab when ready ("grab"), held
-    sideways ("exit": it backs out by itself, the chair home, then shelf view's exit), or pulled
-    all the way back ("back": choosing again, then Exit)."""
-    from fridge_peering_mode import shelf_grab
+    """Approach (approach_enabled): Grab streams the gripper by itself straight from the look-at
+    toward the item, to the intermediate in front of the fridge; then the stick drives the chair
+    (forward / back) while the gripper holds still in the room. Then Grab when ready ("grab": the
+    last look, the grab, the retreat), the last look refusing ("refine": the chair home, the arm
+    back, choosing again), held sideways ("exit": the chair home by itself, the arm back, shelf
+    view's exit), or pulled all the way back ("back": choosing again, then Exit)."""
+    from fridge_peering_mode import arm_views, shelf_grab
 
     shelf_grab.grab_selected = fake_grab_selected
+    arm_views._ArmMoves.refine_item = fake_refine
     w = World(APPROACH)
-    w.grabbed = None
+    w.grabbed = w.refined = None
+    w.refuse_refine = how == "refine"
     seen = {}
 
     def phase():
         s = w.screen()
         return s.phase if s is not None else ""
 
+    def chair_phase():
+        s = w.screen()
+        return s is not None and "drive up" in (s.title or "")
+
     def script(w):
         w.choosing(what="the first row")
         w.ctx.button("grab")
-        w.wait(lambda: phase() == "approaching", "the approach", timeout=8.0)
+        w.wait(chair_phase, "the chair phase", timeout=15.0)
         time.sleep(0.3)
         seen["push"] = time.monotonic()
         w.pilot.set(0.0, 0.9)
-        if how == "grab":
+        if how in ("grab", "refine"):
             w.wait(lambda: shown(w, "Grab ready"), "Grab ready", timeout=20.0)
             w.pilot.set(0.0, 0.0)
-            time.sleep(0.3)
+            time.sleep(0.4)
             seen["chair_in"] = w.chair.x
             w.ctx.button("grab")
+            if how == "refine":
+                w.wait(lambda: phase() == "choosing", "choosing again", timeout=30.0)
+                seen["chair_back"] = w.chair.x
+                time.sleep(0.3)
+                w.ctx.button("exit")
+                return
             w.wait(lambda: "bring" in (w.screen().panel or ""), "the retreat", timeout=10.0)
             time.sleep(0.3)
             w.pilot.set(0.0, -0.9)
             w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
             w.pilot.set(0.0, 0.0)
             return
-        w.wait(lambda: w.chair.x > 0.02, "the chair to follow", timeout=20.0)
+        w.wait(lambda: w.chair.x > 0.02, "the chair to drive", timeout=20.0)
         seen["chair_in"] = w.chair.x
         if how == "exit":
             w.pilot.set(0.9, 0.0)  # held sideways
@@ -2052,6 +2072,7 @@ def c12(how):
             w.pilot.set(0.0, -0.9)
             w.wait(lambda: phase() == "choosing", "choosing again", timeout=30.0)
             w.pilot.set(0.0, 0.0)
+            seen["chair_back"] = w.chair.x
             time.sleep(0.3)
             w.ctx.button("exit")
 
@@ -2059,27 +2080,32 @@ def c12(how):
     L = f"12 approach, {how}"
     if not common(w, L, out, exc, sx, "grab" if how == "grab" else "exit"):
         return
-    sent = [x for st in w.streams for x in st.sent]
-    first = next(
-        (t for t, tw, _ in sent if t > seen["push"] and np.linalg.norm(tw[:3]) > 1e-3), None
+    # 1 the intermediate: one straight line in the room, toward the item
+    pts = np.array([r for _, _, r in w.streams[0].sent])
+    d = pts - pts[0]
+    u = d[-1] / np.linalg.norm(d[-1])
+    across = np.linalg.norm(d - np.outer(d @ u, u), axis=1)
+    check(
+        f"{L}: the gripper went by itself straight from the look-at toward the item",
+        np.linalg.norm(d[-1]) > 0.02 and across.max() < 0.005 and u[0] > 0.3,
+        f"{np.linalg.norm(d[-1]) * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off, u {u}",
     )
+    # 2 the chair phase: the stick drives the chair at once; the gripper still in the room
+    tw = w.chair.twists
+    first = next((t for t, v, _ in tw if t > seen["push"] and v > 0.0), None)
     lag = None if first is None else first - seen["push"]
     check(
-        f"{L}: the stick moves the gripper in under 0.5 s (R1)",
+        f"{L}: the stick drives the chair in under 0.5 s (R1)",
         lag is not None and lag < 0.5,
         f"{lag if lag is None else round(lag * 1000)} ms",
     )
-    # the gripper on its room-fixed line while it streamed (the line: the first sample, along the
-    # chair's forward axis when it started)
-    pts = np.array([r for st in w.streams[:1] for _, _, r in st.sent])
-    d = pts - pts[0]
-    across = np.linalg.norm(d - np.outer(d @ [1.0, 0, 0], [1.0, 0, 0]), axis=1)
+    held = np.array([r for _, _, r in w.streams[1].sent])
+    drift = np.linalg.norm(held - held[0], axis=1).max()
     check(
-        f"{L}: the chair followed and the gripper stayed on its line in the room",
-        seen["chair_in"] > 0.01 and across.max() < 0.01,
-        f"chair {seen['chair_in'] * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off the line",
+        f"{L}: the chair drove and the gripper held still in the room (the arm folded back)",
+        seen["chair_in"] > 0.01 and drift < 0.01,
+        f"chair {seen['chair_in'] * 100:.1f} cm, the gripper moved {drift * 1000:.1f} mm",
     )
-    tw = w.chair.twists
     check(
         f"{L}: every chair twist carries SharedBase's token; the chair ends commanded still",
         tw
@@ -2097,14 +2123,19 @@ def c12(how):
         ap = out["grab"].get("approach", {})
         item, front = w.grabbed or (None, None)
         moved = out["grab"].get("chair_moved_m", 0.0)
-        held = np.asarray(out["front"]["origin"], float)
-        shifted = front is not None and abs(held[0] - moved - front["origin"][0]) < 0.002
+        heldf = np.asarray(out["front"]["origin"], float)
+        shifted = front is not None and abs(heldf[0] - moved - front["origin"][0]) < 0.002
         check(
-            f"{L}: the grab ran with the chair's trim, the fridge and the item where the arm "
-            f"sees them",
-            ap.get("ended") == "grab" and 0.01 < moved <= 0.15 and shifted,
+            f"{L}: the last look, then the grab, with the fridge and the item where the arm sees "
+            f"them",
+            ap.get("ended") == "grab"
+            and 0.01 < moved <= 0.15
+            and shifted
+            and w.refined is not None
+            and item is not None
+            and item.center == w.refined.center,
             f"chair {moved * 100:.1f} cm, front x {front and front['origin'][0]:.3f} vs held "
-            f"{held[0]:.3f}",
+            f"{heldf[0]:.3f}, refined {w.refined is not None}",
         )
         r = out["grab"].get("retreat", {})
         check(
@@ -2118,11 +2149,19 @@ def c12(how):
             f"ENABLEs {len(w.mib.enables())}",
         )
     else:
+        if how == "refine":
+            check(f"{L}: the last look refused: no grab", w.refined is not None and not w.grabbed)
+        back = np.array([r for _, _, r in w.streams[-1].sent])
         check(
-            f"{L}: the chair back where it started, then home and driving handed back",
-            abs(w.chair.x) < 0.02 and bool(w.arm.presets()) and bool(w.mib.enables()),
-            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
-            f"ENABLEs {len(w.mib.enables())}",
+            f"{L}: the chair back where it started, the arm back at the look-at, then home and "
+            f"driving handed back",
+            abs(w.chair.x) < 0.02
+            and abs(seen.get("chair_back", 0.0)) < 0.02
+            and np.linalg.norm(back[-1] - pts[0]) < 0.02
+            and bool(w.arm.presets())
+            and bool(w.mib.enables()),
+            f"chair {w.chair.x * 100:.1f} cm, arm {np.linalg.norm(back[-1] - pts[0]) * 100:.1f} cm "
+            f"from the look-at, presets {len(w.arm.presets())}, ENABLEs {len(w.mib.enables())}",
         )
 
 
@@ -2137,7 +2176,7 @@ if __name__ == "__main__":
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
-    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "exit", "back")]
+    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "refine", "exit", "back")]
     for n, fn in runs:
         if not only or n in only:
             fn()
