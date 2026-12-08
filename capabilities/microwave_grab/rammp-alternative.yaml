@@ -26,7 +26,7 @@ container:
   # bag, run.json, inputs, saved files), kept across restarts.
   volumes:
     - ./config/robots/current:/config/robot:ro
-    - /tmp/microwave_data:/microwave_data:ro
+    - /home/snorlax/daily/data/microwave:/microwave_data:ro
     - /config/microwave_grab:/config/microwave_grab
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file

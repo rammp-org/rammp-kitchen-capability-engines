@@ -25,7 +25,7 @@ container:
   # The door geometry and grasp the open saves (the close reads them back) and every run's log:
   # kept on the host, across container restarts.
   volumes:
-    - /tmp/fridge_hook_data:/fridge_data
+    - /home/snorlax/daily/data/fridge_hook:/fridge_data
     # Same robot config and chair layer files as the planner, for door-sweep preflight.
     - ./config/robots/current:/config/robot:ro
 # Defaults for every value a deployment may change per robot or from the sheppy

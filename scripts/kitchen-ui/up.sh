@@ -12,6 +12,7 @@
 #   ALLOW_EXECUTE=true      false: physical actions are refused; UI_TEST_MODE permits only its no-motion place test
 #   UI_TEST_MODE=true       microwave placement UI route test; requires ALLOW_EXECUTE=false, never moves the arm
 #   MOCK=false              true: every capability runs its mock (nothing detected or moved)
+#   RECORD_BAG=true         false: no capability writes a rosbag of its runs
 #   ROS_WS=~/ros2_ws        rammp-UI-bridge and rammp-orchestrator built natively (and their interfaces)
 #   ORCH_WS=~/orch_hotfix_ws  rammp-orchestrator hotfix/execute-timeout-param (no 120 s limit, action labels),
 #                           overlaid on ROS_WS; empty: ROS_WS's orchestrator
@@ -30,6 +31,7 @@ if [ "$UI_TEST_MODE" = true ] && [ "$ALLOW_EXECUTE" != false ]; then
   echo "kitchenui: UI_TEST_MODE=true requires ALLOW_EXECUTE=false"; exit 2
 fi
 export KUI_TAG=${KUI_TAG:-$(git -C "$ROOT" rev-parse --short HEAD)} ALLOW_EXECUTE MOCK=${MOCK:-false} GRASP UI_TEST_MODE
+RECORD_BAG=${RECORD_BAG:-true}
 ROS_WS=${ROS_WS:-$HOME/ros2_ws}
 ORCH_WS=${ORCH_WS-$HOME/orch_hotfix_ws}
 KCE=ghcr.io/rammp-org/rammp-kitchen-capability-engines
@@ -75,7 +77,7 @@ for obj in "${OBJECTS[@]}"; do
   sleep 1
 done
 for c in $CAPS; do
-  win "$c" "KUI_TAG=$KUI_TAG ALLOW_EXECUTE=$ALLOW_EXECUTE UI_TEST_MODE=$UI_TEST_MODE MOCK=$MOCK $HERE/node.sh $c"
+  win "$c" "KUI_TAG=$KUI_TAG ALLOW_EXECUTE=$ALLOW_EXECUTE UI_TEST_MODE=$UI_TEST_MODE MOCK=$MOCK RECORD_BAG=$RECORD_BAG $HERE/node.sh $c"
 done
 for c in $CAPS; do wait_for "$c" "registered" 120 && echo "kitchenui: $c registered"; done
 echo "kitchenui: up: $CAPS (fridge grasp $GRASP, images $KUI_TAG, allow_execute $ALLOW_EXECUTE, mock $MOCK)."
