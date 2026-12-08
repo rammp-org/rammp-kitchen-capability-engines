@@ -1,6 +1,9 @@
 """CPU tests for the plane geometry and coordinated close controller."""
 
+import contextlib
+import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -38,6 +41,38 @@ def test_door_thickness_extends_from_back_skin_towards_front(door):
     depth = (pts - door["hinge"]) @ door["n"][:2]
     assert depth.min() == pytest.approx(-0.01, abs=0.001)
     assert depth.max() == pytest.approx(0.08, abs=0.001)
+
+
+def _in_box(box, pts, margin=0.0):
+    """Which of the 2D points are inside the box's footprint grown by `margin`."""
+    yaw = np.radians(box["rpy_deg"][2])
+    axes = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+    local = (pts - box["position"][:2]) @ axes.T
+    return np.all(np.abs(local) <= np.array(box["dims"][:2]) / 2 + margin, axis=1)
+
+
+def test_door_box_is_the_slab_the_chair_check_uses(door):
+    box = bc.door_box(door)
+    assert box["dims"] == pytest.approx([0.04, bc.DOOR_WIDTH_M, 0.7], abs=0.02)  # the height: the look's 1-99 %
+    assert box["position"][2] == pytest.approx(0.35, abs=0.01)
+    # door_points is the same slab with 1 cm more on each skin and 2 cm past the free edge; the box stops BOX_BACK_M
+    # short of the back skin, the side the points' first row is on
+    pts = bc.door_points(door, abs(door["open_deg"]))
+    assert _in_box(box, pts, margin=0.01 + bc.BOX_BACK_M + 0.001).all()
+    assert not _in_box(box, pts[:24], margin=bc.BOX_BACK_M).any()
+    assert _in_box(box, pts[-24:-2], margin=0.011).all()
+
+
+def test_door_box_blocks_the_way_through_the_open_door_but_not_the_reach_round(door):
+    box = bc.door_box(door)
+    through = np.array([[0.8, -0.05], [0.8, 0.01], [0.8, 0.035], [0.8, 0.06], [0.8, 0.12]])
+    assert _in_box(box, through).tolist() == [False, True, True, False, False]  # the back skin is at y 0.07
+    # the pre-push pose and the reach-round's waypoint, as plan_prepush places them: further than PRE_M from the box
+    # with the planner's 2 cm on it
+    pre = (door["F"] @ bc.CONTACT_IN_DOOR)[:2, 3] + door["F"][:2, 1] * bc.PRE_M
+    along = (door["H"] - door["E"]) / bc.DOOR_WIDTH_M
+    waypoint = pre - along * ((pre - door["E"]) @ along + bc.WAYPOINT_PAST_M)
+    assert not _in_box(box, np.array([pre, waypoint]), margin=0.02 + bc.PRE_M).any()
 
 
 @pytest.mark.parametrize("distance", [0.0, 0.025, 0.25, 0.35])
@@ -121,6 +156,91 @@ def test_base_cruises_past_its_distance_until_the_hand_shuts_the_door():
     assert close.why == "contact 9.0 N"
     assert 0.05 < x_before < 0.40  # it drove on past base_m to the contact
     assert close.base_done
+
+
+class _Arm:
+    """Records what the planner's world held around each planned move."""
+
+    def __init__(self, reach_ok=True):
+        self.events, self.reach_ok = [], reach_ok
+
+    def joint_states(self):
+        return types.SimpleNamespace(position=np.zeros(7))
+
+    def set_obstacles(self, boxes, **kwargs):
+        self.events.append(("world", [b["name"] for b in boxes]))
+        return True, ""
+
+    def go_to_ee_poses(self, targets):
+        self.events.append("reach")
+        return self.reach_ok
+
+    def go_to_ee_pose(self, *args, **kwargs):
+        self.events.append("back-off")
+        return True
+
+    def go_to_preset(self, *args, **kwargs):
+        self.events.append("home")
+        return True
+
+
+def _run(monkeypatch, tmp_path, door, arm):
+    """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld."""
+    from fridge_hook import base_drive, motion
+    from fridge_hook._door import common as dc
+    from fridge_hook.world import PlannerWorld
+
+    pre = np.eye(4)
+    pre[:3, 3] = [0.6, 0.2, 0.6]
+    quat = np.array([0.0, 0.0, 0.0, 1.0])
+
+    def push(arm_, base, close, paused):
+        arm.events.append("push")
+        close.trace.append((0.0,) * 22)
+        return "line end"
+
+    monkeypatch.setattr(dc, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(base_drive, "check", lambda base, arm_: None)
+    monkeypatch.setattr(motion, "_start_bag", lambda run_dir: None)
+    monkeypatch.setattr(motion, "_stop_bag", lambda bag: None)
+    monkeypatch.setattr(bc, "cloud", lambda frame: (np.zeros((1, 3)), np.zeros((1, 2))))
+    monkeypatch.setattr(bc, "fit_planes", lambda points, cam: [])
+    monkeypatch.setattr(bc, "find_door", lambda planes: door)
+    monkeypatch.setattr(bc, "door_cut_off", lambda *args: [])
+    monkeypatch.setattr(
+        bc, "plan_prepush", lambda *args: {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat}
+    )
+    monkeypatch.setattr(bc, "chair_clear", lambda *args: True)
+    monkeypatch.setattr(bc, "base_distance", lambda *args: 0.1)
+    monkeypatch.setattr(bc, "reach", lambda *args: 1.0)
+    monkeypatch.setattr(bc, "odom_pose", lambda msg: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(bc, "stream_close", push)
+    node = types.SimpleNamespace(
+        arm=arm,
+        base=Mock(),
+        cfg=dict(base_drive.PARAMS),
+        _planner_world=lambda: PlannerWorld(arm),
+        _contact_expected=lambda execute, action_id: contextlib.nullcontext(),
+    )
+    fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
+    camera = types.SimpleNamespace(grab=lambda: {"base_T_cam": np.eye(4), "depth_mm": np.zeros((4, 4))})
+    return bc.run(node, Mock(), fk, camera, True, **bc.SETTINGS)
+
+
+def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    _run(monkeypatch, tmp_path, door, arm)
+    door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
+    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "home", no_boxes]
+
+
+def test_a_refused_reach_round_takes_the_door_out_of_the_planner(monkeypatch, tmp_path, door):
+    from fridge_hook._door import common as dc
+
+    arm = _Arm(reach_ok=False)
+    with pytest.raises(dc.Refused, match="reach around the door"):
+        _run(monkeypatch, tmp_path, door, arm)
+    assert arm.events == [("world", ["fridge_hook_door"]), "reach", ("world", [])]
 
 
 def test_close_base_refuses_with_the_nodes_refused():
