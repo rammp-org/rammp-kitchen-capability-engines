@@ -184,7 +184,8 @@ params:
   approach_blend_m: 0.05
   approach_base_speed_mps: 0.08
   approach_base_accel_mps2: 0.08
-  approach_base_max_m: 0.4
+  approach_base_max_m: 0.15
+  approach_trim_margin_m: 0.03
   approach_chair_margin_m: 0.08
   approach_chair_boxes_m: [-0.97, 0.09, -0.64, 0.06, -0.51, 1.1, 0.09, 0.27, -0.64, -0.04, -0.51, -0.33, 0.09, 0.27, -0.64, -0.17, -0.52, 0.41]
   approach_max_yaw_deg: 15.0

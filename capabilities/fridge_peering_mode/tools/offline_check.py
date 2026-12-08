@@ -530,8 +530,13 @@ class FakeSim:
         return 0.05, "the fake fridge"
 
 
-mod("capability_engine.sim", **{k: getattr(FakeSim, k) for k in (
-    "MAX_STEP_JUMP_DEG", "make_sim", "solve_ik", "short_delta", "clearance")})
+mod(
+    "capability_engine.sim",
+    **{
+        k: getattr(FakeSim, k)
+        for k in ("MAX_STEP_JUMP_DEG", "make_sim", "solve_ik", "short_delta", "clearance")
+    },
+)
 mod(
     "pybullet",
     GEOM_BOX=3,
@@ -573,7 +578,8 @@ FAST = {
     "front_hold_wait_s": 2.0,
 }
 # checks 1-10 are of the multi-view scan and an executed grab; check 11 is the look-at default
-VIEWS_SCAN = {"scan_mode": "views", "grab_execute": True}
+# grab_mode "view": checks 1-10 grab by the camera stop (shelf_grab's routines are not here)
+VIEWS_SCAN = {"scan_mode": "views", "grab_execute": True, "grab_mode": "view"}
 BASE = {"allow_execute": True, **FAST, **VIEWS_SCAN}
 MOVE_S = 0.12  # every arm move takes this long
 CAMERA_HZ, MIB_HZ = 30, 2  # the RealSense's rate; MibStatus every 500 ms
@@ -800,9 +806,9 @@ class FakeArm:
         assert list(names) == JOINTS, names
         points = list(points)
         start = np.asarray(points[0][1], float)
-        assert np.max(np.abs(start - self.raw_joints())) < 0.03, (
-            "a trajectory not from the arm's joints"
-        )
+        assert (
+            np.max(np.abs(start - self.raw_joints())) < 0.03
+        ), "a trajectory not from the arm's joints"
         self.events.append(("execute", len(points), speed_scale, feedback is not None))
         if feedback is not None:
             feedback(Obj(fraction_complete=0.0, actual=self.raw_joints()))
@@ -819,8 +825,15 @@ class FakeArm:
     def ee_state(self):
         F = self.tool_at() @ geo.invert_transform(T_W_G)
         z = np.zeros(3)
-        return Obj(position=F[:3, 3].copy(), orientation=geo.matrix_to_quat(F[:3, :3]),
-                   linear=z, angular=z, force=z, torque=z, age_s=0.0)
+        return Obj(
+            position=F[:3, 3].copy(),
+            orientation=geo.matrix_to_quat(F[:3, :3]),
+            linear=z,
+            angular=z,
+            force=z,
+            torque=z,
+            age_s=0.0,
+        )
 
     def stream(self, controller, gains=None, timeout_s=None):
         import contextlib
@@ -1219,9 +1232,10 @@ class World:
             cb(msg)
 
     def publisher(self, topic, qos):
-        sink = {"/rammp/drive_command": self.mib.drive, "/base/setpoint/twist": self.chair.command}.get(
-            topic
-        )
+        sink = {
+            "/rammp/drive_command": self.mib.drive,
+            "/base/setpoint/twist": self.chair.command,
+        }.get(topic)
         self.pubs[topic] = Pub(topic, qos, sink)
         return self.pubs[topic]
 
@@ -1916,7 +1930,7 @@ def c10():  # (a) only: a pan re-detects nothing (the arm has not moved since th
 # 11 --------------------------------------------------------------------------------------------
 
 
-LOOKAT = {"scan_mode": "lookat", "grab_execute": False}
+LOOKAT = {"scan_mode": "lookat", "grab_execute": False, "grab_mode": "view"}
 
 
 def c11(button):
@@ -1974,7 +1988,23 @@ def c11(button):
         )
 
 
-APPROACH = {**LOOKAT, "grab_execute": True, "approach_enabled": True}
+# the grab (shelf_grab: #142 / #146 as libraries, not here) reaches 0.80 m: the cup needs a trim
+APPROACH = {
+    **LOOKAT,
+    "grab_execute": True,
+    "approach_enabled": True,
+    "grab_mode": "grasp",
+    "grab_reach_max_m": 0.80,
+}
+
+
+def fake_grab_selected(item, *, front, cfg, arm, ctx, log, world, execute, above, base_ok):
+    """shelf_grab.grab_selected's stand-in: records what it was given, lifts the tool 3 cm."""
+    W.grabbed = (item, front)
+    G = arm.tool_at().copy()
+    G[2, 3] += 0.03
+    arm._move(G, arm.raw_joints())
+    return {"route": "can", "executed": True, "lifted_m": 0.03}
 
 
 def c12(how):
@@ -1982,7 +2012,11 @@ def c12(how):
     it in, the chair following past the hand-off reach; then Grab when ready ("grab"), held
     sideways ("exit": it backs out by itself, the chair home, then shelf view's exit), or pulled
     all the way back ("back": choosing again, then Exit)."""
+    from fridge_peering_mode import shelf_grab
+
+    shelf_grab.grab_selected = fake_grab_selected
     w = World(APPROACH)
+    w.grabbed = None
     seen = {}
 
     def phase():
@@ -2002,6 +2036,11 @@ def c12(how):
             time.sleep(0.3)
             seen["chair_in"] = w.chair.x
             w.ctx.button("grab")
+            w.wait(lambda: "bring" in (w.screen().panel or ""), "the retreat", timeout=10.0)
+            time.sleep(0.3)
+            w.pilot.set(0.0, -0.9)
+            w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
+            w.pilot.set(0.0, 0.0)
             return
         w.wait(lambda: w.chair.x > 0.02, "the chair to follow", timeout=20.0)
         seen["chair_in"] = w.chair.x
@@ -2021,34 +2060,70 @@ def c12(how):
     if not common(w, L, out, exc, sx, "grab" if how == "grab" else "exit"):
         return
     sent = [x for st in w.streams for x in st.sent]
-    first = next((t for t, tw, _ in sent if t > seen["push"] and np.linalg.norm(tw[:3]) > 1e-3), None)
+    first = next(
+        (t for t, tw, _ in sent if t > seen["push"] and np.linalg.norm(tw[:3]) > 1e-3), None
+    )
     lag = None if first is None else first - seen["push"]
-    check(f"{L}: the stick moves the gripper in under 0.5 s (R1)", lag is not None and lag < 0.5,
-          f"{lag if lag is None else round(lag * 1000)} ms")
+    check(
+        f"{L}: the stick moves the gripper in under 0.5 s (R1)",
+        lag is not None and lag < 0.5,
+        f"{lag if lag is None else round(lag * 1000)} ms",
+    )
     # the gripper on its room-fixed line while it streamed (the line: the first sample, along the
     # chair's forward axis when it started)
     pts = np.array([r for st in w.streams[:1] for _, _, r in st.sent])
     d = pts - pts[0]
     across = np.linalg.norm(d - np.outer(d @ [1.0, 0, 0], [1.0, 0, 0]), axis=1)
-    check(f"{L}: the chair followed and the gripper stayed on its line in the room",
-          seen["chair_in"] > 0.01 and across.max() < 0.01,
-          f"chair {seen['chair_in'] * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off the line")
+    check(
+        f"{L}: the chair followed and the gripper stayed on its line in the room",
+        seen["chair_in"] > 0.01 and across.max() < 0.01,
+        f"chair {seen['chair_in'] * 100:.1f} cm, worst {across.max() * 1000:.1f} mm off the line",
+    )
     tw = w.chair.twists
-    check(f"{L}: every chair twist carries SharedBase's token; the chair ends commanded still",
-          tw and all(t[2][:4] == [1, 2, 3, 4] for t in tw) and tw[-1][1] == 0.0
-          and abs(w.chair.v) < 0.005, f"{len(tw)} twists, last {tw[-1][1] if tw else None}")
+    check(
+        f"{L}: every chair twist carries SharedBase's token; the chair ends commanded still",
+        tw
+        and all(t[2][:4] == [1, 2, 3, 4] for t in tw)
+        and tw[-1][1] == 0.0
+        and abs(w.chair.v) < 0.005,
+        f"{len(tw)} twists, last {tw[-1][1] if tw else None}",
+    )
     closed = [e for e in w.arm.events if e[0] == "stream_closed"]
-    check(f"{L}: every stream closed", len(closed) == len([e for e in w.arm.events if e[0] == "stream"]))
+    check(
+        f"{L}: every stream closed",
+        len(closed) == len([e for e in w.arm.events if e[0] == "stream"]),
+    )
     if how == "grab":
         ap = out["grab"].get("approach", {})
-        check(f"{L}: ended at the pre-grasp holding, the chair's move in the result",
-              out["grab"]["executed"] and ap.get("ended") == "grab"
-              and out["grab"]["chair_moved_m"] > 0.01, f"{ap}")
+        item, front = w.grabbed or (None, None)
+        moved = out["grab"].get("chair_moved_m", 0.0)
+        held = np.asarray(out["front"]["origin"], float)
+        shifted = front is not None and abs(held[0] - moved - front["origin"][0]) < 0.002
+        check(
+            f"{L}: the grab ran with the chair's trim, the fridge and the item where the arm "
+            f"sees them",
+            ap.get("ended") == "grab" and 0.01 < moved <= 0.15 and shifted,
+            f"chair {moved * 100:.1f} cm, front x {front and front['origin'][0]:.3f} vs held "
+            f"{held[0]:.3f}",
+        )
+        r = out["grab"].get("retreat", {})
+        check(
+            f"{L}: backed out with the stick, the chair home; then home and driving handed back",
+            abs(w.chair.x) < 0.02
+            and abs(r.get("chair_end_m", 1)) < 0.02
+            and bool(w.arm.presets())
+            and bool(w.mib.enables())
+            and out["ended"] == "grab",
+            f"chair {w.chair.x * 100:.1f} cm, retreat {r}, presets {len(w.arm.presets())}, "
+            f"ENABLEs {len(w.mib.enables())}",
+        )
     else:
-        check(f"{L}: the chair back where it started, then home and driving handed back",
-              abs(w.chair.x) < 0.02 and bool(w.arm.presets()) and bool(w.mib.enables()),
-              f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
-              f"ENABLEs {len(w.mib.enables())}")
+        check(
+            f"{L}: the chair back where it started, then home and driving handed back",
+            abs(w.chair.x) < 0.02 and bool(w.arm.presets()) and bool(w.mib.enables()),
+            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
+            f"ENABLEs {len(w.mib.enables())}",
+        )
 
 
 if __name__ == "__main__":

@@ -151,12 +151,10 @@ is in `approach.py` (pure), `base_follow.py` (the loop and the views wrapper) an
   every 2 cm along the line, checking for continuity and the 180-deg guard, up to
   `approach_reach_max_m`. For each of those configurations, the clearance to the fridge's boxes
   (`obstacles.fridge_boxes`) is checked with the boxes moved `b` toward the arm, for every chair
-  travel `b` in 2 cm steps up to the chair's room.
+  travel `b` in 2 cm steps up to the chair's trim (the grab's reach window, below).
 - **Every split is covered:** any arm/chair split of a point on the line is a checked pair, so
   approaching, retreating and any allocation in between stay inside the checked corridor. It
-  needs at least `approach_corridor_clear_m` (0.02 m; cuRobo's padding is not in the sim). It also
-  refuses a line the arm and the chair together can't take to within `approach_grab_ready_m` of
-  the pre-grasp.
+  needs at least `approach_corridor_clear_m` (0.02 m; cuRobo's padding is not in the sim).
 - **If the check fails,** nothing has moved, the pilot sees "Can't reach the cup" and chooses
   again. If it passes, the planned move runs (`_execute`, with the 180-deg path guard).
 - **At run time:** the stream stops (the arm holds, the chair gets zero twists) when the tool is
@@ -165,72 +163,101 @@ is in `approach.py` (pure), `base_follow.py` (the loop and the views wrapper) an
 - **Not modelled:** the shelves inside the fridge. The line runs at the item's centre height, and
   `approach_height_offset_m` lifts it.
 
-### The hand-off to the chair
+### The hand-off to the chair: a trim
 
-- **The trigger:** "near max range" is the tool's level distance from the arm's base axis.
+- **The window:** the grab routines (`shelf_grab.py`: #142's `grab_can`, #146's take-out) plan
+  their own way to their pre-grasp. They reach an item whose grasp point is 0.70-1.15 m from the
+  arm (`grab_reach_min_m`, `grab_reach_max_m`; nearer than 0.70 m the elbow can't fold for a level
+  grasp).
+
+- **What IK found** (12-08, 27 spots in the measured fridge): from the scan's park, most items are
+  in reach. The back row needs the chair 5-10 cm closer. The low and middle shelves fall out of
+  reach on the near side once the chair is 5-25 cm closer.
+
+- **So the chair only trims** (`approach.chair_trim` on `shelf_grab.can_reach`, with the arm's
+  base moved `b` along the chair's forward axis):
+
+  - Already in reach: the chair never moves.
+  - Too far: it drives the least `b` that brings the item in, plus `approach_trim_margin_m`
+    (0.03). It never goes past the last `b` that keeps it in, past its room, or past
+    `approach_base_max_m` (0.15).
+  - No `b` works: refused before anything moves, with `can_reach`'s reason.
+
+- **When the chair moves:** the tool's level distance from the arm's base axis is "near max
+  range".
+
   - In the last `approach_blend_m` (0.05) before `approach_reach_handoff_m` (0.60 m), the chair
     starts, scaled up with the distance.
-  - From 0.60 m, the tool goes only as fast as the chair carries it: the arm holds in
-    `arm_mount`, and the chair's start-up lag stalls the gripper rather than overextending the
-    arm.
-  - The arm never reaches past `approach_reach_max_m` (0.68 m; #142 found about 0.70 m).
+  - From there the tool goes only as fast as the chair carries it. The arm holds in `arm_mount`,
+    so the chair's start-up lag stalls the gripper instead of overextending the arm.
+  - Once the chair has its trim, the arm alone again, up to `approach_reach_max_m` (0.68 m).
+  - At the corridor's end with the trim still short, pushing on drives the chair the rest while
+    the tool holds still in the room (the arm draws back).
+
 - **Chair speed:** up to `approach_base_speed_mps` (0.08 m/s; `base_close` ran at 0.10), ramped at
   0.08 m/s². The twist is sent at 20 Hz with SharedBase's token. The chair brakes in time: its
   speed is capped by the distance it has left and by its lag.
-- **What stops the chair:** its footprint, `approach_chair_boxes_m` (gen_1_5's boxes from
+
+- **What else stops the chair:** its footprint, `approach_chair_boxes_m` (gen_1_5's boxes from
   `base_close`; the footrest reaches x 0.27 in `arm_mount`, the chair spans y -0.64 to 0.06), is
   kept `approach_chair_margin_m` (0.08) off two footprints, both built from the obstacle
   parameters:
+
   - the cabinet: its face frame `obstacle_cabinet_front_m` in front of the body;
   - the open door: its hinge is on the left as seen from the robot and it is open 95 deg, so its
     free edge stands out toward the robot on the left. At the measured fridge it covers y 0.19 to
     0.33 and x 0.36 to 0.81.
 
-  The chair clears the door's side, so the cabinet limits it to 0.43 m, capped at
-  `approach_base_max_m` (0.40). That leaves 1.08 m of reach, enough for items up to 0.30 m inside
-  the front: their pre-grasp is at 1.04 m. With the hinge on the right, the door stands on the
-  chair's side and the room drops to nothing (unit test).
+  The chair clears the door's side, and the cabinet leaves it 0.43 m, far more than any trim.
+  With the hinge on the right, the door stands on the chair's side and the room drops to nothing
+  (unit test).
+
+- **The door and the forearm:** #146's take-out passes the forearm 3-5 mm from the door box in the
+  fake-planner check. The corridor check's 2 cm (`approach_corridor_clear_m`) covers the whole arm
+  against the door box on every arm/chair split of the line. It refuses a line that passes closer
+  before anything moves.
 
 ### Grab
 
-- **When it's offered:** Grab is on the panel and "Grab ready" is on the feed once the tool is
-  within `approach_grab_ready_m` (0.03) of the pre-grasp and the chair is still.
-- **What it does:** shelf view ends there with the arm holding at the pre-grasp. The result's
-  `grab` carries `approach` (the line, how far the chair moved, the corridor's clearance) and
-  `chair_moved_m`. The grab routine (#142's `grab_can` or #146's take-out, dispatched by the
-  `feature/11-shelf-view-grab` branch) starts from there, with the item about all that is in the
-  frame.
-- **The cuRobo world:** after the chair has moved, the fridge is nearer the arm by
-  `chair_moved_m`. Any planned move after a chair move must use the held front shifted by it
-  (`approach.shifted_front`; the back-out already does).
+- **When it's offered:** Grab is on the panel and "Grab ready" is on the feed once all three hold:
+  - the tool is within `approach_grab_ready_m` (0.03) of the corridor's end (the pre-grasp, or as
+    far as the arm and the trim take it);
+  - the chair has its trim;
+  - the chair is still.
+- **What it does:** the wrapped views' Grab (`shelf_grab.grab_selected`, the other branch's) runs
+  with the held front and the item moved by the chair's trim, as the arm now sees them.
+  - The front stays moved for cuRobo's boxes until the chair is home.
+  - The grab ends holding the item, lifted, in the fridge (neither routine goes home).
+  - A refusal (nothing moved) backs the gripper out by itself, and the pilot chooses again.
 
 ### Retreat after the grab
 
-- **The grab routines end by going home** (#140/#142: raise, then home; #146: the carry to near
-  home). After an approach, home is a long planned move from inside the fridge with the chair
-  moved. Needed: a goal parameter on both, for example `end_after: "lift"`, that ends the routine
-  holding the item just lifted off the shelf. Shelf view then runs the retreat in the same action.
-- **The retreat is the same loop:** the item has been lifted 1-2 cm, so the line is the
-  approach's line moved up by the lift, rechecked by the same corridor check with the gripper
-  closed.
+- **Built.** After the lift, the retreat line runs from where the hand is, back along the chair's
+  forward axis, to `approach_start_out_m` in front of the front, the hand's orientation held
+  (`approach.back_line`).
+- **It is checked first** like the approach (`approach.corridor_back`): IK from the arm's joints
+  back to the line's start, every arm/chair split with the chair between its trim and home. The
+  sim checks the hand; the item is not modelled.
 - **Pulling back:** the arm alone backs the item out until the tool is `approach_clear_m` (0.08)
   out of the front. Then the chair reverses at up to 0.08 m/s with the arm holding, until it is
-  back where it started (`base_home_tol`, 1 cm). Then the arm alone again, to the line's start.
-- **The end:** the arm goes home (the look-at reversed, else the home preset), and driving is
-  handed back once the stick has been centred for 0.5 s (R5).
-- **Not built yet:** the post-grab retreat, because it needs the hook in the grab routines.
-  Pulling back without grabbing, and the back-out after an exit, are built.
+  back where it started (1 cm). Then the arm alone again, to the line's start.
+- **Exit:** held sideways 1.5 s, it backs out by itself at 0.05 m/s.
+- **The end:** shelf view goes home with the item (a planned move, the fridge's boxes where the
+  chair now has them) and hands driving back once the stick has been centred for 0.5 s (R5). The
+  run ends `grab`, with `grab.approach`, `grab.chair_moved_m` and `grab.retreat` in the result.
 
 ### Exit, cancel and stop, at every stage
 
-| Stage | Exit (held sideways 1.5 s, or the Exit button) | Stop, cancel, e-stop, lost SHARED, any stop above |
-| --- | --- | --- |
-| Line check (nothing moved) | the pilot is back to choosing | the arm holds where it is |
-| Move to the line's start (planned) | as for any planned move: Exit waits for it | the driver cancels the move; the arm holds |
-| Approaching, the arm alone | backs out by itself at 0.05 m/s along the line, back to the look-at, then home and hand-back | the stream closes (the driver holds the measured pose); no hand-back |
-| Approaching, the chair moving | as above: the chair reverses to where it started first | zero twists at once (5x), and the MIB stops the chair 300 ms after the last twist; then the release to IDLE |
-| Pulled all the way back | back to the look-at; choosing again | as above |
-| At the pre-grasp, Grab offered | as above | as above |
+| Stage                              | Exit (held sideways 1.5 s, or the Exit button)                                               | Stop, cancel, e-stop, lost SHARED, any stop above                                                           |
+| ---------------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Line check (nothing moved)         | the pilot is back to choosing                                                                | the arm holds where it is                                                                                   |
+| Move to the line's start (planned) | as for any planned move: Exit waits for it                                                   | the driver cancels the move; the arm holds                                                                  |
+| Approaching, the arm alone         | backs out by itself at 0.05 m/s along the line, back to the look-at, then home and hand-back | the stream closes (the driver holds the measured pose); no hand-back                                        |
+| Approaching, the chair moving      | as above: the chair reverses to where it started first                                       | zero twists at once (5x), and the MIB stops the chair 300 ms after the last twist; then the release to IDLE |
+| Pulled all the way back            | back to the look-at; choosing again                                                          | as above                                                                                                    |
+| At the pre-grasp, Grab offered     | as above                                                                                     | as above                                                                                                    |
+| The grab (#142 / #146)             | as for the grab routine                                                                      | its own contract: the arm holds, the gripper as it was                                                      |
+| Retreat with the item              | backs out by itself, the chair home, then home and hand-back                                 | as above                                                                                                    |
 
 Every way out of the loop zeroes the chair before anything else (`finally`). The stream's exit
 then holds the arm. Driving is handed back only after an exit, with the arm home and the stick
@@ -238,14 +265,15 @@ centred.
 
 ### What the UI shows
 
-- **The feed:** the title "Cup: 18 cm to go".
+- **The feed:** the title "Cup: 18 cm to go"; on the way out, "Cup: 12 cm to bring out".
 - **Banners:** "Chair moving forward", "Chair backing up", "Can't get closer to the cup" and
   "Grab ready".
-- **Hints:** "^ closer", "v back", "hold < or > to exit"; the exit countdown is in the band.
+- **Hints:** "^ closer", "v back", "hold \< or > to exit"; the exit countdown is in the band.
 - **No item boxes while approaching:** the boxes are placed in `arm_mount`, and the chair moving
   would put them off.
 - **The panel:** "Push the joystick to move to the cup, pull it to back out", with Exit (and
-  Stop). Once ready it says "Grab ready: press Grab to pick up the cup", with Grab and Exit.
+  Stop). Once ready it says "Grab ready: press Grab to pick up the cup", with Grab and Exit. After
+  the grab: "Pull the joystick to bring the cup out", with Exit.
 
 ### Open decisions
 
@@ -255,9 +283,11 @@ centred.
      (REVIEW_RULES A2).
    - The second changes what the orchestrator grants for every shelf-view run and sends an
      all-zero token. Its effect on the hand-back is unverified.
-2. **The panel's first button.** "Grab" now starts the approach, and Grab again (when ready)
+1. **The panel's first button.** "Grab" now starts the approach, and Grab again (when ready)
    grabs. Should the first one be called "Approach"?
-3. **The post-grab hook** in #142/#146 (`end_after: "lift"`), and whether the grab runs inside
-   shelf view's action (needed for the retreat to follow it in the same run).
-4. **The chair's footprint** on the demo chair: gen_1_5's boxes, including the pilot's feet,
+1. **The retreat's corridor checks the hand, not the item in it.** A tall container lifted 2-3 cm
+   could catch the shelf over it on the way out. Recommendation: the retreat line at the lift's
+   height is enough for the demo items; model the item as a box on the hand if a tall one is
+   chosen.
+1. **The chair's footprint** on the demo chair: gen_1_5's boxes, including the pilot's feet,
    until measured.

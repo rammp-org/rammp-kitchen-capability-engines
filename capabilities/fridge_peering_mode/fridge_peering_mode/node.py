@@ -253,7 +253,9 @@ PARAMS = {
     # front of the item's face, approach_height_offset_m above its centre; the stick's y moves the
     # gripper on it at up to approach_speed_mps (approach_accel_mps2, dead zone approach_deadzone).
     # With approach_base_follow the chair drives (approach_base_speed_mps, approach_base_accel_mps2,
-    # at most approach_base_max_m, its footprint approach_chair_boxes_m, 6 numbers per box in
+    # at most approach_base_max_m and, with grab_mode "grasp", only as far as shelf_grab.can_reach
+    # needs plus approach_trim_margin_m, never past where it still reaches; its footprint
+    # approach_chair_boxes_m, 6 numbers per box in
     # arm.frame, kept approach_chair_margin_m off the cabinet and the open door) once the tool is
     # approach_blend_m short of approach_reach_handoff_m from the arm's base axis; the arm never
     # past approach_reach_max_m. Before anything moves, every arm / chair split of the line is
@@ -278,13 +280,29 @@ PARAMS = {
     "approach_blend_m": 0.05,
     "approach_base_speed_mps": 0.08,
     "approach_base_accel_mps2": 0.08,
-    "approach_base_max_m": 0.40,
+    "approach_base_max_m": 0.15,
+    "approach_trim_margin_m": 0.03,
     "approach_chair_margin_m": 0.08,
     # gen_1_5's chair (approach.CHAIR_BOXES_GEN_1_5, from fridge's base_close.py)
     "approach_chair_boxes_m": [
-        -0.97, 0.09, -0.64, 0.06, -0.51, 1.10,
-        0.09, 0.27, -0.64, -0.04, -0.51, -0.33,
-        0.09, 0.27, -0.64, -0.17, -0.52, 0.41,
+        -0.97,
+        0.09,
+        -0.64,
+        0.06,
+        -0.51,
+        1.10,
+        0.09,
+        0.27,
+        -0.64,
+        -0.04,
+        -0.51,
+        -0.33,
+        0.09,
+        0.27,
+        -0.64,
+        -0.17,
+        -0.52,
+        0.41,
     ],
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,

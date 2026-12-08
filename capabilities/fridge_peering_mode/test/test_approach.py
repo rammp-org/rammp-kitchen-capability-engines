@@ -9,10 +9,9 @@ import math
 
 import numpy as np
 import pytest
-from scipy.spatial.transform import Rotation
-
 from fridge_peering_mode import approach as ap
 from fridge_peering_mode.items import Item
+from scipy.spatial.transform import Rotation
 
 CFG = {
     "obstacle_body_depth_m": 0.3683,
@@ -42,8 +41,19 @@ def front(normal=(1.0, 0.0, 0.0), origin=ORIGIN, width=0.45, height=0.84):
 
 
 def item(depth=0.2, lateral=0.0, height=-0.1):
-    return Item("can_1", "can", 0.9, (0, 0, 0), (0.07, 0.07, 0.12), depth, lateral, height,
-                height - 0.06, (0, 0, 1, 1), 0)
+    return Item(
+        "can_1",
+        "can",
+        0.9,
+        (0, 0, 0),
+        (0.07, 0.07, 0.12),
+        depth,
+        lateral,
+        height,
+        height - 0.06,
+        (0, 0, 1, 1),
+        0,
+    )
 
 
 P = ap.ApproachParams()
@@ -103,8 +113,9 @@ def test_corridor_checks_every_arm_and_chair_split():
 
     c = ap.corridor(line, 0.4, P, ik, clearance, 0.03)
     assert c.ok and c.a_max <= line.s_end
-    a_hand = max(a for a in np.arange(0, line.s_end + 1e-9, 0.02)
-                 if ap.reach(line.at(a)) <= P.reach_handoff)
+    a_hand = max(
+        a for a in np.arange(0, line.s_end + 1e-9, 0.02) if ap.reach(line.at(a)) <= P.reach_handoff
+    )
     assert c.b_max == pytest.approx(min(0.4, line.s_end - a_hand), abs=0.021)
     assert c.s_max == pytest.approx(line.s_end)
     assert c.checked == len(seen) > 10
@@ -112,11 +123,12 @@ def test_corridor_checks_every_arm_and_chair_split():
     assert not bad.ok and "door" in bad.why
 
 
-def test_corridor_short_of_the_pre_grasp_is_refused():
+def test_corridor_reports_how_far_the_tool_gets():
     line, _ = ap.make_line(item(depth=0.3), front(), R_TOOL, (1.0, 0.0, 0.0), P)
-    c = ap.corridor(line, 0.05, P, lambda pt, q: np.zeros(7), lambda q, b: (1.0, ""), 0.03)
-    assert not c.ok or c.why  # the chair's 5 cm can't close the gap
-    assert "short of the pre-grasp" in c.why
+    ik = lambda pt, q: None if ap.reach(pt) > 0.66 else np.zeros(7)  # noqa: E731
+    c = ap.corridor(line, 0.4, P, ik, lambda q, b: (1.0, ""), 0.03, b_max=0.05)
+    assert c.ok and c.b_max == 0.05  # the grab's trim, not the line's need
+    assert c.s_max == pytest.approx(c.a_max + 0.05) and c.s_max < line.s_end  # the grab: the rest
 
 
 def test_stick_speed_and_side_hold():
@@ -156,7 +168,11 @@ class Rig:
             self.cmd_since = self.t if self.cmd_since is None else self.cmd_since
         else:
             self.cmd_since = None
-        want = tick.base if self.cmd_since is not None and self.t - self.cmd_since >= self.delay else 0.0
+        want = (
+            tick.base
+            if self.cmd_since is not None and self.t - self.cmd_since >= self.delay
+            else 0.0
+        )
         self.v += (want - self.v) * self.dt / 0.25
         self.x += self.v * math.cos(self.h) * self.dt
         self.y += self.v * math.sin(self.h) * self.dt
@@ -172,8 +188,15 @@ def run(f, rig, stick, seconds, until=None):
     ticks = []
     for _ in range(int(seconds / rig.dt)):
         y = stick(rig.t) if callable(stick) else stick
-        t = f.tick(rig.dt, ap.stick_speed(0.0, y, P), (rig.x, rig.y, rig.h), 0.02, rig.p, rig.R,
-                   (0.0, 0.0, 0.0))
+        t = f.tick(
+            rig.dt,
+            ap.stick_speed(0.0, y, P),
+            (rig.x, rig.y, rig.h),
+            0.02,
+            rig.p,
+            rig.R,
+            (0.0, 0.0, 0.0),
+        )
         assert not t.why, t.why
         rig.step(t)
         ticks.append(t)
@@ -263,3 +286,87 @@ def test_params_problems():
     assert P.problems() == []
     assert ap.ApproachParams(speed=0.3).problems()
     assert ap.ApproachParams(reach_handoff=0.7, reach_max=0.68).problems()
+
+
+# ------------------------------------------------------------------ the grab's reach window
+
+
+def test_chair_trim_drives_only_when_the_grab_is_too_far():
+    # the grab reaches the item with the chair between 6 and 14 cm forward
+    def window(b):
+        return 0.06 - 1e-9 <= b <= 0.14 + 1e-9, "too far" if b < 0.06 else "too near"
+
+    need, most, why = ap.chair_trim(window, 0.4, P)
+    assert need == pytest.approx(0.06) and most == pytest.approx(0.06 + P.trim_margin)
+    # already in reach: the chair stays
+    assert ap.chair_trim(lambda b: (True, ""), 0.4, P)[:2] == (0.0, 0.0)
+    # a narrow window: never past where it still reaches
+    need, most, _ = ap.chair_trim(lambda b: (0.05 <= b <= 0.06 + 1e-9, ""), 0.4, P)
+    assert most == pytest.approx(0.06)
+    # out of reach within the chair's room (or approach_base_max_m): refused, with the reason
+    need, most, why = ap.chair_trim(lambda b: (b >= 0.3, "1.30 m from the arm"), 0.4, P)
+    assert need is None and "1.30 m" in why
+    need, _, why = ap.chair_trim(window, 0.4, ap.ApproachParams(base_enabled=False))
+    assert need is None and "may not follow" in why
+
+
+def test_at_the_lines_end_the_chair_closes_in_with_the_tool_still_in_the_room():
+    line, _ = ap.make_line(item(depth=0.15), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    s_max = 0.08  # the corridor's: the arm alone gets the tool this far
+    f = ap.Follower(line, T_BASE_S, (0.0, 0.0, 0.0), P, s_max=s_max, b_max=0.1, b_need=0.06)
+    rig = Rig(line)
+    ticks = run(f, rig, 1.0, 30.0, until=lambda t: t.ready)
+    assert ticks[-1].ready and 0.055 <= rig.x <= 0.1 + 0.005
+    assert off_line(line, rig) < 0.01
+    # the tool never went past the corridor's end in the room
+    P0 = T_BASE_S[:3, :3] @ line.p0 + T_BASE_S[:3, 3]
+    assert (rig.tool_in_room() - P0) @ line.u <= s_max + 0.005
+
+
+def test_retreat_after_the_grab_backs_out_then_the_chair_goes_home():
+    f0 = front()
+    line, _ = ap.make_line(item(depth=0.2), f0, R_TOOL, (1.0, 0.0, 0.0), P)
+    b_now = 0.08
+    # the hand after the lift, the chair b_now forward: in arm_mount, 3 cm up from the line's end
+    p_tool = line.at(line.s_end) - b_now * line.u + [0.0, 0.0, 0.03]
+    line0 = ap.back_line(p_tool + b_now * line.u, R_TOOL, f0, line.u, P)
+    assert line0.depth0 == pytest.approx(-P.start_out)
+    a_now = line0.s_end - b_now
+    np.testing.assert_allclose(line0.at(a_now), p_tool)
+    seen = []
+    c = ap.corridor_back(
+        line0,
+        b_now,
+        a_now,
+        P,
+        lambda pt, q: np.zeros(7) + pt[0],
+        lambda q, b: (seen.append((float(q[0]), b)) or 0.05, "wall"),
+        0.02,
+    )
+    assert c.ok and max(q for q, _ in seen) == pytest.approx(p_tool[0])  # never past the hand
+    line_now = ap.Line(
+        line0.p0 - b_now * line.u,
+        line0.u,
+        line0.quat,
+        line0.s_end,
+        line0.s_clear,
+        line0.depth0,
+        line0.dn,
+    )
+    f = ap.Follower(
+        line_now,
+        T_BASE_S,
+        (0.0, 0.0, 0.0),
+        P,
+        s_max=line0.s_end,
+        b_max=b_now,
+        s_start=line0.s_end,
+        b0=b_now,
+        offer_grab=False,
+    )
+    rig = Rig(line_now, s0=line0.s_end)
+    ticks = run(f, rig, -1.0, 60.0, until=lambda t: t.out)
+    assert ticks[-1].out and not any(t.ready for t in ticks)
+    assert rig.x == pytest.approx(-b_now, abs=0.015)  # the chair backed up to where it started
+    first_back = next(t for t in ticks if t.base < 0.0)
+    assert first_back.s_cmd <= line0.s_clear + 1e-3

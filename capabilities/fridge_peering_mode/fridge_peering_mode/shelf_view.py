@@ -240,6 +240,10 @@ class ShelfView:
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
+        if pose.get("home_after"):  # approach: grabbed and backed out; home, then hand back
+            out = self._exit("grabbed", f"Got the {item.cls}")
+            out.update(ended="grab", why="grab", selected_item=item.to_dict(), grab=pose)
+            return out
         if pose.get("executed") is False:  # grab_execute false: planned only, the arm stays
             self._show(GRABBING, message=GRAB_PLANNED, panel=GRAB_PLANNED)
             self._progress(
