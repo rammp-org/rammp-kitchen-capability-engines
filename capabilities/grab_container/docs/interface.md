@@ -43,13 +43,15 @@ the run starts with the first two steps below and finds the container itself.
    (see [Grasp point](#grasp-point)).
    Ring detector: YOLO segments the brim, and a circle fit of the mask's outline on
    the brim's plane gives its outer edge. 5 new frames must each fit the brim's
-   radius (8.43 cm, within 3 mm) and agree on the edge to 5 mm. The grasp point
+   radius (8.43 cm, within 5 mm; the outline within 6 mm rms of its circle) and agree on the edge to 12 mm (the
+   chair shakes with a person in it). The grasp point
    is `grasp_around_deg` round the brim from the point nearest the arm's base
    (off it, the elbow stays clear of joint 4's limit), 5 mm short of the edge;
    the gripper reaches radially, tilted 10 degrees down. The view and the grasp
    use the same approach yaw, from the container's coarse position. It opens
    the gripper part way (0.35: fully open, the lower finger would reach below the
-   counter), goes into the grasp by the goal's `route`, closes, and raises 6 cm:
+   counter), goes into the grasp by the goal's `route` (the node's `default_route` when the goal has none, as
+   the UI's tap does), closes, and raises:
    - `streamed` (default): one move from the view into the grasp. With the route check
      enabled, the stream follows the accepted joint trajectory on `joint_velocity` using
      feed-forward velocity and proportional joint tracking.
@@ -69,13 +71,32 @@ the run starts with the first two steps below and finds the container itself.
      the gripper's orientation held (`HOLD_FIXED`), then a cuRobo raise turning the
      gripper level with the world. It needs a world without the counter: with it,
      cuRobo refuses the grasp (the fingers are inside its padding).
+   - `hybrid`: cuRobo to the pre-grasp, then streamed in and up, so the moves near the table are straight lines:
+     - **View joints.** When cuRobo's view (`view_joints`) has the shoulder forward (J2 above -15 degrees), the
+       view is solved again in the grabbing shape, the shoulder back, nearest where the arm is.
+     - **Pre-grasp.** 8 cm back along the approach, its joints the IK solution nearest the view's
+       (`nearest_pre`: seeds round the arm's joints, inside cuRobo's limits less its 0.1 rad margin, J2 at most -40
+       degrees), at most 100 degrees on any joint from the view; cuRobo plans the move to them as a joint goal. A
+       pose goal let cuRobo take another IK solution, and the wrist swung J5 and J7 ~180 degrees right before the
+       push. With no such pre-grasp at 8 cm it tries 6 and 4 cm; with none at any, it refuses (the container too
+       close to reach: about 0.70 m out is needed with the gripper this level).
+     - **Push.** A streamed straight line into the grasp (`ee_twist`), no turn, the 12 N force stop on: the one leg
+       that can touch what cuRobo's world lacks (the container, the counter, a fork holder).
+     - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
+       planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), its force stop at 20 N (the
+       held container's weight and the chair's shake read 11-13 N). A stop holds the grip where it stopped.
 1. **Return:** once the container is raised, back to the driver's `home` preset
    (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
    lifted the container at, so the container stays as level as it was on the
    table, and the arm ends near the preset's joints (joints 1-4 within the
    planner's 20 degrees), not on them. cuRobo doesn't model the held container.
-   Not raised: no return. Refused by the planner or the driver: the arm holds
-   where it lifted it, and `returned` is `false`.
+   Not raised: no return. Refused by the driver mid-move: the arm holds where it
+   is, and `returned` is `false`. Refused by the planner (`PLANNING_FAILED`, e.g.
+   `PRESET_SHAPE` with the container held level): 8 cm straight back along the
+   approach on the stream (`backed_off`), then cuRobo to the first of
+   `CARRY_POSES` it plans (`carried_to`): off the counter's edge beside the user's
+   knee, ~13 cm above the lap, held level. None planned: it holds where the
+   back-off ended.
 
 ![The wrist camera's frames with the old point (red X, on the inner edge) and the
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
@@ -208,10 +229,10 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `/grab_container/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/grab_container/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action | Params                                                                                                                                                                                                      | Result payload                                                                                                                                                                                                                         |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"` or `"planned"`, default `"streamed"`); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream` |
-| `park` | `execute` (bool, default `false`)                                                                                                                                                                           | `{"executed", "note"}`                                                                                                                                                                                                                 |
+| Action | Params                                                                                                                                                                                                                                | Result payload                                                                                                                                                                                                                                                                                                    |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"`, `"planned"` or `"hybrid"`, default the node's `default_route`); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream`; `hybrid` those too, and `backed_off`, `carried_to` after a refused return |
+| `park` | `execute` (bool, default `false`)                                                                                                                                                                                                     | `{"executed", "note"}`                                                                                                                                                                                                                                                                                            |
 
 `grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
@@ -314,6 +335,7 @@ passes them as a params file.
 | `grasp_offset_m`               | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                       |
 | `grasp_around_deg`             | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially              |
 | `check_streamed_route`         | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                            |
+| `default_route`                | `"streamed"`                           | The route a goal without `route` takes (the UI's tap sends none): `streamed`, `planned` or `hybrid`                                                   |
 | `approach_free_space`          | `false`                                | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
 | `approach_sweep_deg`           | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                               |
 | `approach_step_deg`            | `15.0`                                 | Their step                                                                                                                                            |
