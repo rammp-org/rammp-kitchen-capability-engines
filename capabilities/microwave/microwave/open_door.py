@@ -76,7 +76,7 @@ import numpy as np
 import rammp_arm
 from capability_engine import sim
 from capability_engine.arm import IMPEDANCE as IMPEDANCE_MODE
-from capability_engine.arm_messages import HOLD_FIXED, HOLD_NONE, PoseTarget
+from capability_engine.arm_messages import HOLD_FIXED, HOLD_NONE, Plan, PoseTarget
 from door_common import common as dc
 from door_common import open_door as shared
 from door_common.common import (
@@ -310,10 +310,40 @@ def _back_legs(P):
     )
 
 
+PUSH_RETRACES = {
+    "back off the door": "push open",
+    "back up": "down inside the door",
+    "back over the door": "over the door",
+}
+# _back_legs' moves end where these began: each is that checked plan run backwards, not asked of cuRobo again (12-08:
+# three of the eight plans the arm waits for before the grasp). {}: every move asked
+
+
+def _retraced(pl):
+    """cuRobo's plan `pl` run backwards: its joints in reverse order, each velocity reversed, in the same time."""
+    t = np.asarray(pl.t, dtype=float)
+    return Plan(
+        True,
+        "",
+        t=t[-1] - t[::-1],
+        q=np.asarray(pl.q, dtype=float)[::-1].copy(),
+        qd=-np.asarray(pl.qd, dtype=float)[::-1],
+    )
+
+
+def _swings_past(qs):
+    """Whether a joint on path `qs` goes FREE_MOVE_MAX_SWING_RAD past its straight start -> end range: of a plan's
+    checks (dc.pose_plan_problem) the one that depends on which way the path is run."""
+    off = np.abs(np.array([short_delta(qs[0], q) for q in qs]))
+    return float((off.max(axis=0) - np.abs(short_delta(qs[0], qs[-1]))).max()) > dc.FREE_MOVE_MAX_SWING_RAD
+
+
 PUSH_PLAN_TRIES = 2  # each push-open move is asked of cuRobo this many times for a plan that passes its checks
 PUSH_AT_START_DEG = 3.0  # a previewed move runs as planned only if the arm is this close (every joint) to its start
 PUSH_SETTLE_DEG = 1.0  # ... waited for (up to PUSH_SETTLE_S) after the previous move, the arm catching up
 PUSH_SETTLE_S = 2.0
+PUSH_STILL_DEG, PUSH_STILL_S = 0.15, 0.3  # ... but no longer once no joint has moved this far in this long: at rest
+#   elsewhere (12-07/08: 1.2-1.5 deg off after letting go of the handle, the full 2 s waited in 2 of 5 opens)
 
 
 def _push_moves(P):
@@ -367,6 +397,13 @@ def _plan_push_open(ai, door, ee, q, loud=False):
             return None, None, "push-open: the hinge's y is on the door's closing side of the hand -- refusing"
         start, plans = np.asarray(q, dtype=float), []
         for label, pos, quat, hold, keep_shape in _push_moves(P):
+            back = _retraced(dict(plans)[PUSH_RETRACES[label]]) if label in PUSH_RETRACES else None
+            # back the way it came, on the joints it came by -- from those joints (the move before may have been asked
+            # of cuRobo instead, and end elsewhere), and where the way back passes the check that depends on the way
+            if back is not None and np.allclose(back.q[0], start, atol=1e-6) and not _swings_past(back.q):
+                plans.append((label, back))
+                start = back.q[-1]
+                continue
             key = (label, hold, keep_shape, *np.round(np.concatenate([start, pos, quat]), 6))
             if key not in asked:
                 asked[key] = dc.pose_plan_problem(
@@ -387,6 +424,75 @@ def _plan_push_open(ai, door, ee, q, loud=False):
 
 
 PUSH_LAST_VARIANT = None  # (tilt deg, clearance m) of the push-open variant that last passed _plan_push_open
+PUSH_REUSE_PLANS = True  # after the swing, the push-open's plans made before the grasp run again where they still fit
+PUSH_REUSE_HAND_M = 0.025  # ... the swing left the hand this close to where they start (12-07/08: 0.1 to 2.0 cm),
+PUSH_REUSE_SHORT_M = 0.01  # ... and no more than this further out from the door than that (the kept moves turn the hand
+#   down PUSH_BACK_M back from the planned handle: this much less back from the real one),
+PUSH_REUSE_DOOR_DEG = 3.0  # the door this close to the opening they were planned for,
+PUSH_REUSE_JOINT_DEG = 8.0  # and every joint this close to their first joints (the same arm shape)
+PUSH_REUSE_TURN_DEG = 4.0  # the new first move may turn the hand this far from how it grips, off the handle,
+PUSH_REUSE_SIDE_M = 0.015  # and go this far sideways of straight back while the open fingers are still round the bar
+PUSH_REUSE_ROUND_BAR_M = 0.05  # ... its first 5 cm back (the 2F-85's fingers; open, ~3 cm free either side of it)
+PUSH_REUSE_END_DEG = 0.5  # it must end this close to the joints the kept plans go on from (a free move allows 2 deg)
+
+
+def _push_plans_after_swing(ai, door, ee, q, cand):
+    """The push-open's plans from where the swing really ended: the hand pose `ee`, joints `q`, the door file `door`.
+    PushOpen.check planned every move for the chosen candidate `cand` before the grasp, from the planned swing's end.
+    When the swing left the arm and the door close to that (PUSH_REUSE_*), only the first move is asked again -- back
+    off the handle, from the real joints to the joints the planned one ends on, checked as a free move, the hand
+    staying as it grips, never going further into the door, and going straight back while the fingers are round the
+    bar -- and the rest run as they were checked, starting where it ends (PUSH_REUSE_END_DEG). 12-08: asking all
+    eight again held the handle 7 s. Otherwise, and whenever that first move doesn't pass, every move is asked again
+    (_plan_push_open). Returns as _plan_push_open."""
+    kept = (cand or {}).get("push_open") if PUSH_REUSE_PLANS else None
+    if kept is None or not hasattr(ai, "plan_to_joints"):
+        return _plan_push_open(ai, door, ee, q)
+    P, plans = kept["P"], kept["plans"]
+    first = np.asarray(plans[0][1].q, dtype=float)
+    off = np.asarray(ee[:3], dtype=float) - P.back + P.out * PUSH_BACK_M  # the hand from where the plans took it to be
+    hand, short = float(np.linalg.norm(off)), float(off @ P.out / np.linalg.norm(P.out))
+    opened = abs(float(door["door_open_deg"]) - P.deg)
+    joints = float(np.degrees(np.max(np.abs(short_delta(q, first[0])))))
+    why = ""
+    if hand > PUSH_REUSE_HAND_M or opened > PUSH_REUSE_DOOR_DEG or joints > PUSH_REUSE_JOINT_DEG:
+        why = (
+            f"the hand {hand * 100:.1f} cm, the door {opened:.1f} deg, the joints {joints:.1f} deg off the plans' start"
+        )
+    elif short > PUSH_REUSE_SHORT_M:
+        why = f"the hand is {short * 100:.1f} cm further out than planned: the kept moves would start that much nearer"
+    elif float(door.get("open_sign", 1.0)) != P.sign:
+        why = "the door opened the other way"
+    if not why:
+        pl, why = dc.free_move_problem(ai, q, first[-1])
+    if not why:
+        end = float(np.degrees(np.max(np.abs(short_delta(np.asarray(pl.q, dtype=float)[-1], first[-1])))))
+        why = f"it ends {end:.1f} deg off the kept plans' start" if end > PUSH_REUSE_END_DEG else ""
+    if not why:
+        scene, rb = sim.make_sim()
+        grip, out = np.asarray(ee[3:7], dtype=float), P.out / np.linalg.norm(P.out)
+        for k, qk in enumerate(np.asarray(pl.q, dtype=float)):
+            pos, quat = sim.tool_pose(scene, rb, qk)
+            turn = float(np.degrees(2 * np.arccos(min(1.0, abs(float(np.dot(quat, grip)))))))
+            moved = pos - np.asarray(ee[:3], dtype=float)
+            back = float(moved @ out)
+            side = float(np.linalg.norm(moved - back * out))
+            if turn > PUSH_REUSE_TURN_DEG:
+                why = f"sample {k}: the hand turns {turn:.1f} deg from its grip"
+            elif back < -0.003:
+                why = f"sample {k}: the hand goes {-back * 100:.1f} cm further into the door"
+            elif back < PUSH_REUSE_ROUND_BAR_M and side > PUSH_REUSE_SIDE_M:
+                why = f"sample {k}: the hand goes {side * 100:.1f} cm sideways, {back * 100:.1f} cm off the handle"
+            if why:
+                break
+    if why:
+        say(f"push-open: asked again in full ({why})")
+        return _plan_push_open(ai, door, ee, q)
+    say(
+        f"push-open: the swing ended {hand * 100:.1f} cm and {opened:.1f} deg from where the moves were planned: "
+        "back off the handle planned from the real joints, the rest as checked before the grasp"
+    )
+    return P, [(plans[0][0], pl), *plans[1:]], None
 
 
 def _door_after_swing(geom, cand):
@@ -471,7 +577,9 @@ class PushOpen(shared.AfterSwing):
         door = _door_after_swing(geom, cand)
         if door is None:
             return False, "push-open: no door height detected (door_z) to place it"
-        P, _, why = _plan_push_open(self.ai, door, list(cand["wps"][-1]), cand["arc"][-1], loud=explain)
+        P, plans, why = _plan_push_open(self.ai, door, list(cand["wps"][-1]), cand["arc"][-1], loud=explain)
+        # kept for after the swing (_push_plans_after_swing): the plans start at the planned swing's end
+        cand["push_open"] = None if why else dict(door=door, P=P, plans=plans)
         return why is None, why or f"push-open OK ({P.how})"
 
 
@@ -899,8 +1007,11 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
 
 
 # The push-open's moves run blended (one cuRobo motion through the checked plans' joints) in these groups; the
-# others -- backing off the handle and off the door (the pull-backs) and "up and back" -- run exactly as checked.
-PUSH_BLENDED = (("over the door", "down inside the door", "push open"), ("back up", "back over the door"))
+# others -- backing off the handle and off the door (the pull-backs), "up and back" and the push -- run exactly as
+# checked. The push is not in the first group: it starts from rest where it should, and the planner (rammp-curobo
+# 2.1.0) refuses a blend that stops at a junction when the leg before it is the shorter of the blended two
+# ("no blend: ", 3 of 4 opens 12-07/08: the three then ran one by one)
+PUSH_BLENDED = (("over the door", "down inside the door"), ("back up", "back over the door"))
 PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
 PUSH_END_AT_VIEW = True  # after the push-open, on to the view pose in the same blended motion (11-12: the user):
 # clear of the open door, where the return home starts
@@ -910,12 +1021,17 @@ RETURNED_HOME = None  # whether the last open ended at HOME_PRESET, or None: it 
 
 def _settled_off(ai, q):
     """How far (deg, the worst joint) the arm is from joints `q` once it has settled there: waits up to PUSH_SETTLE_S
-    for it to come within PUSH_SETTLE_DEG. 12-03: a checked move ends when its trajectory's time is up, and under the
-    push's compliant gains at 0.75x the arm was still catching up (31 deg/s, 4.4 deg short) when the next one began."""
+    for it to come within PUSH_SETTLE_DEG, or to stop where it is (PUSH_STILL_DEG, PUSH_STILL_S). 12-03: a checked
+    move ends when its trajectory's time is up, and under the push's compliant gains at 0.75x the arm was still
+    catching up (31 deg/s, 4.4 deg short) when the next one began."""
     t0 = time.time()
+    was, since = np.asarray(ai.raw_joints(), dtype=float), t0
     while True:
-        off = float(np.degrees(np.max(np.abs(short_delta(ai.raw_joints(), q)))))
-        if off <= PUSH_SETTLE_DEG or time.time() - t0 >= PUSH_SETTLE_S:
+        now, at = time.time(), np.asarray(ai.raw_joints(), dtype=float)
+        off = float(np.degrees(np.max(np.abs(short_delta(at, q)))))
+        if np.degrees(np.max(np.abs(at - was))) > PUSH_STILL_DEG:
+            was, since = at, now
+        if off <= PUSH_SETTLE_DEG or now - t0 >= PUSH_SETTLE_S or now - since >= PUSH_STILL_S:
             return off
         time.sleep(0.02)
 
@@ -939,19 +1055,19 @@ def _run_push_exact(ai, P, label, pl, speed, held):
 def _run_push_blended(ai, P, plans, labels, speeds, held, end=None, end_label=""):
     """The checked plans `labels` (in order) as ONE motion: self.arm.blend joins them (one planner call), each leg at
     its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned with, passing each junction
-    within PUSH_BLEND_M except the one before the push (the push starts where it should); `end` (joints) one more
-    checked leg after them (the view pose). The blend's corners are collision-checked by the planner; the result runs
-    exactly. If it can't be blended (PUSH_BLEND off, the arm not at the first plan's start, no blend, a blend under
-    the floor), the plans run one by one, and `end` through a checked cuRobo move -- as it does whenever the blend
-    that ran didn't hold it. 12-03: blending through every 4th checked waypoint had the driver plan 27 legs, each
-    at cuRobo's minimum duration (over, down and push 39 s). Raises Refused."""
+    within PUSH_BLEND_M; `end` (joints) one more checked leg after them (the view pose). The blend's corners are
+    collision-checked by the planner; the result runs exactly. If it can't be blended (PUSH_BLEND off, the arm not at
+    the first plan's start, no blend, a blend under the floor), the plans run one by one, and `end` through a checked
+    cuRobo move -- as it does whenever the blend that ran didn't hold it. 12-03: blending through every 4th checked
+    waypoint had the driver plan 27 legs, each at cuRobo's minimum duration (over, down and push 39 s). Raises
+    Refused."""
     by = dict(plans)
     moves = {lb: (quat, hold) for lb, _, quat, hold, _ in _push_moves(P)}
     legs = [by[lb] for lb in labels]
     sp = [speeds.get(lb) or rammp_arm.GO_TO_SPEED_SCALE for lb in labels]
     holds = [moves[lb][1] for lb in labels]
     quats = [moves[lb][0] for lb in labels]
-    radius = [0.0 if labels[k + 1] == "push open" else PUSH_BLEND_M for k in range(len(labels) - 1)]
+    radius = [PUSH_BLEND_M] * (len(labels) - 1)
     end_in_blend, end_left = False, end is not None
     name = ", ".join(labels) + (f", {end_label}" if end is not None else "")
     why = "PUSH_BLEND off" if not PUSH_BLEND else "" if hasattr(ai, "blend") else "no blend in this arm interface"
@@ -991,15 +1107,17 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, end=None, end_label=""
 
 def _run_push_plans(ai, P, plans, gains, on_release):
     """The push-open's moves as _plan_push_open checked them, in order: open the gripper, back off the handle
-    (exact), up and back (exact, the gripper closing meanwhile: a narrower hand round the door), then over, down and
-    the push (at its own speed) blended, back off the door (exact), back up and over the door blended -- with
+    (exact), up and back (exact, the gripper closing meanwhile: a narrower hand round the door), then over and down
+    blended, the push (exact, at its own speed), back off the door (exact), back up and over the door blended -- with
     PUSH_END_AT_VIEW on to the view pose in the same motion. Saves the door's new opening; returns True."""
     by = dict(plans)
     held = shared.GRASPED_GAINS if gains is not None else None
     push_speed = rammp_arm.GO_TO_SPEED_SCALE * PUSH_OPEN_SPEED_SCALE
     say("opening the gripper ...")
-    ai.gripper(0.0)
-    time.sleep(0.5)
+    ai.gripper(0.0)  # returns once the fingers have stopped: no fixed wait after it, unless they aren't open yet
+    t0 = time.time()
+    while float(ai.get_state()["gripper_pos"]) > 0.2 and time.time() - t0 < 0.5:
+        time.sleep(0.02)
     if on_release is not None:
         on_release()
     _run_push_exact(ai, P, "back off the handle", by["back off the handle"], None, held)
@@ -1013,7 +1131,8 @@ def _run_push_plans(ai, P, plans, gains, on_release):
             pass
         raise
     gripper_done()  # closed before the hand goes over the door
-    _run_push_blended(ai, P, plans, PUSH_BLENDED[0], {"push open": push_speed}, held)
+    _run_push_blended(ai, P, plans, PUSH_BLENDED[0], {}, held)
+    _run_push_exact(ai, P, "push open", by["push open"], push_speed, held)
     _run_push_exact(ai, P, "back off the door", by["back off the door"], None, held)
     save_door_geometry(door_open_deg=PUSH_OPEN_DOOR_DEG)
     say(f"door file: open {PUSH_OPEN_DOOR_DEG:.0f} deg after the push (taken, not measured)")
@@ -1034,10 +1153,11 @@ def push_open(ai, execute, on_release=None):
     door = json.loads(dc.DOOR_FILE.read_text())
     st = ai.get_state()
     start = ai.raw_joints() if hasattr(ai, "raw_joints") else st["position"]
-    P, plans, why = _plan_push_open(ai, door, list(st["ee_pos"]), start)
+    cand = (shared.LAST_PLAN or {}).get("plan")
+    P, plans, why = _push_plans_after_swing(ai, door, list(st["ee_pos"]), start, cand)
     if why:
         raise Refused(f"{why} from where the swing ended -- still holding the handle.")
-    say(f"push-open: {P.how}; every move checked from the real joints before letting go")
+    say(f"push-open: {P.how}; every move checked before letting go")
     gains = shared.grasped_impedance()
     if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints"):
         return _run_push_plans(ai, P, plans, gains, on_release)

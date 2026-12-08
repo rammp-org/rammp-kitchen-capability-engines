@@ -387,3 +387,273 @@ def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
     monkeypatch.setattr(dc, "FREE_MOVE_MIN_Z", 10.0)  # every sample is under it
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
     assert _push_blend_run(monkeypatch, blended) == ["over", "down", "view"]
+
+
+def test_the_push_runs_from_rest_after_the_blend_over_the_door(door_sim, monkeypatch):
+    """The planner refuses a blend that stops before the push when 'down' is the shorter leg: the
+    push isn't in it."""
+    ran = []
+
+    class Arm:
+        def gripper(self, position, **kw):
+            pass
+
+        def get_state(self):
+            return {"gripper_pos": 0.0}
+
+    monkeypatch.setattr(
+        microwave_open,
+        "_run_push_exact",
+        lambda ai, P, lb, pl, speed, held: ran.append((lb, speed)),
+    )
+    monkeypatch.setattr(
+        microwave_open,
+        "_run_push_blended",
+        lambda ai, P, plans, labels, *a, **kw: ran.append(labels),
+    )
+    monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
+    monkeypatch.setattr(dc, "gripper_on_the_move", lambda *a, **kw: lambda: None)
+    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group]
+    labels += ["back off the handle", "up and back", "push open", "back off the door"]
+    microwave_open._run_push_plans(Arm(), None, [(lb, None) for lb in labels], None, None)
+    push_speed = microwave_open.rammp_arm.GO_TO_SPEED_SCALE * microwave_open.PUSH_OPEN_SPEED_SCALE
+    assert ran == [
+        ("back off the handle", None),
+        ("up and back", None),
+        ("over the door", "down inside the door"),
+        ("push open", push_speed),
+        ("back off the door", None),
+        ("back up", "back over the door"),
+    ]
+
+
+class _Clock:
+    """microwave_open's time: sleep() moves it on, nothing waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+class _Drifting:
+    """An arm `off_deg` from zero on its first joint, closing on it at `deg_s` by `clock`."""
+
+    def __init__(self, clock, off_deg, deg_s):
+        self.clock, self.off_deg, self.deg_s = clock, off_deg, deg_s
+
+    def raw_joints(self):
+        q = np.zeros(7)
+        q[0] = np.radians(max(self.off_deg - self.deg_s * self.clock.now, 0.0))
+        return q
+
+
+def test_an_arm_at_rest_off_the_start_isnt_waited_for(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(microwave_open, "time", clock)
+    off = microwave_open._settled_off(_Drifting(clock, 1.5, 0.0), np.zeros(7))
+    assert off == pytest.approx(1.5)
+    assert clock.now == pytest.approx(microwave_open.PUSH_STILL_S, abs=0.05)
+
+
+def test_an_arm_still_catching_up_is_waited_for(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(microwave_open, "time", clock)
+    off = microwave_open._settled_off(_Drifting(clock, 4.0, 5.0), np.zeros(7))
+    assert off <= microwave_open.PUSH_SETTLE_DEG
+    assert clock.now == pytest.approx(0.6, abs=0.05)  # 3 deg at 5 deg/s
+
+
+class _Asked(open_door.AfterSwing):
+    """What follows the swing refused for every candidate, each one asked noted; `ai`: an arm
+    whose free moves cuRobo plans (so a line-up that changes the arm's shape is one it refuses)."""
+
+    def __init__(self, ai=None):
+        self.asked = []
+        if ai is not None:
+            self.ai = ai
+
+    def check(self, scene, rb, geom, cand, explain):
+        self.asked.append(cand)
+        return False, "refused"
+
+
+class _FreeMoves:
+    raw_joints = plan_to_joints = None
+
+
+def test_the_line_ups_the_arm_reaches_in_its_shape_are_asked_first(door_sim, monkeypatch):
+    monkeypatch.setattr(open_door, "SEARCH_AFTER_SWING_MAX", 1000)  # ask every candidate
+    after = _Asked(_FreeMoves())
+    open_door.plan_open(*_open_args(door_sim)[:-1], after)
+    straight = [c for c in after.asked if c["side"] == 0 and c["swing"] == 50]
+    reshapes = [bool(dc.reconfiguration(KINOVA_HOME, c["q_pre"])) for c in straight]
+    assert straight == after.asked[: len(straight)]  # the largest swing, the least turn: as before
+    assert False in reshapes and True in reshapes
+    assert reshapes == sorted(reshapes)  # those that keep the shape, then the others
+    keeps = [c["margin"] for c, r in zip(straight, reshapes, strict=True) if not r]
+    assert keeps == sorted(keeps, reverse=True)  # each by its margin
+    # without cuRobo's free move nothing refuses a change of shape: by margin alone, as before
+    plain = _Asked()
+    open_door.plan_open(*_open_args(door_sim)[:-1], plain)
+    margins = [c["margin"] for c in plain.asked if c["side"] == 0 and c["swing"] == 50]
+    assert len(margins) == len(straight) and margins == sorted(margins, reverse=True)
+
+
+def test_the_angled_grasps_are_searched_only_when_no_straight_one_passes(door_sim, monkeypatch):
+    searched, search = [], open_door._search_tilts
+    monkeypatch.setattr(
+        open_door,
+        "_search_tilts",
+        lambda tilts, *a: searched.append({side for side, _ in tilts}) or search(tilts, *a),
+    )
+    plan, why = open_door.plan_open(*_open_args(door_sim))
+    assert why is None and searched == [{0}]
+    monkeypatch.setattr(open_door, "SEARCH_AFTER_SWING_MAX", 1000)  # ask every candidate
+    searched.clear()
+    after = _Asked()
+    open_door.plan_open(*_open_args(door_sim)[:-1], after)
+    assert searched == [{0}, {15, 30}]
+    assert len(after.asked) == len({id(c) for c in after.asked})  # each asked once
+    assert {c["side"] for c in after.asked} == {0, 15, 30}
+
+
+def test_curobos_line_up_is_asked_once_for_a_grasp_and_swing(door_sim):
+    scene, rb = door_sim
+    cand, _ = open_door.plan_open(*_open_args(door_sim))
+    cand = {**cand, "standoff": min(open_door.PREGRASP_STANDOFFS), "q0": KINOVA_HOME}
+    ai = _Refusing(IK_FAIL)
+    first = open_door._CuroboFirst(ai, open_door.AfterSwing())
+    assert first._other_approach(scene, rb, cand, "refused") is None
+    assert ai.asks == len(
+        open_door.PREGRASP_STANDOFFS
+    )  # no joints there (IK_FAIL): not asked again
+    assert first._other_approach(scene, rb, dict(cand), "refused") is None  # the same grasp
+    assert ai.asks == len(open_door.PREGRASP_STANDOFFS)
+    ai = _Refusing("PLANNING_FAILED")  # a refusal that may vary: every try, at every standoff
+    assert open_door._CuroboFirst(ai, None)._other_approach(scene, rb, cand, "refused") is None
+    assert ai.asks == len(open_door.PREGRASP_STANDOFFS) * open_door.CUROBO_LINE_UP_TRIES
+
+
+def _ramp(start, k):
+    """A plan of three samples from joints `start`, each joint `k` hundredths of a radian on."""
+    q = np.linspace(start, np.asarray(start) + 0.01 * k, 3)
+    return Plan(True, "ok", t=np.array([0.0, 0.5, 1.5]), q=q, qd=np.gradient(q, axis=0))
+
+
+def test_the_push_open_goes_back_on_the_joints_it_came_by(door_sim, monkeypatch):
+    scene, rb = door_sim
+    asked = []
+    monkeypatch.setattr(
+        dc,
+        "pose_plan_problem",
+        lambda ai, start, *a: (asked.append(1) or _ramp(start, len(asked)), ""),
+    )
+    q = KINOVA_HOME
+    door = {**MICROWAVE_DOOR, "door_open_deg": 50.0}
+    ee = np.concatenate(sim.tool_pose(scene, rb, q))
+    P, plans, why = microwave_open._plan_push_open(None, door, ee, q)
+    by = dict(plans)
+    assert why is None and len(asked) == 5 and len(plans) == 8  # the three back moves aren't asked
+    for back, there in microwave_open.PUSH_RETRACES.items():
+        np.testing.assert_array_equal(by[back].q, by[there].q[::-1])
+        np.testing.assert_array_equal(by[back].qd, -by[there].qd[::-1])
+        np.testing.assert_allclose(by[back].t, [0.0, 1.0, 1.5])
+    for (_, a), (_, b) in zip(
+        plans[:-1], plans[1:], strict=True
+    ):  # each starts where the last ends
+        np.testing.assert_array_equal(a.q[-1], b.q[0])
+
+
+def _after_swing(door_sim, monkeypatch, hand_off_m=0.01, side_m=0.0, end_off_deg=0.0, out_m=0.0):
+    """_push_plans_after_swing's (plans, the kept ones, the moves asked afresh) for plans made
+    before the grasp with the hand `hand_off_m` from where the swing really ended, when cuRobo's
+    new move off the handle goes `side_m` sideways on its way and ends `end_off_deg` off them;
+    `out_m`: how much further out from the door the hand really is than planned."""
+    scene, rb = door_sim
+    q = KINOVA_HOME
+    pos, quat = sim.tool_pose(scene, rb, q)
+    out = np.array([-1.0, 0.0, 0.0])
+    planned = pos + np.array([0.0, hand_off_m, 0.0]) - out * out_m
+    P = microwave_open.SimpleNamespace(
+        back=planned + out * microwave_open.PUSH_BACK_M, out=out, deg=50.0, sign=-1.0, how="x"
+    )
+    off = _ramp(q, 1)
+    kept = [("back off the handle", off), ("up and back", _ramp(off.q[-1], 2))]
+    afresh = []
+    path = np.linspace(q, kept[0][1].q[-1] + np.radians(end_off_deg), 5)
+    back = np.linspace(0.0, microwave_open.PUSH_BACK_M, 5)
+    side = np.array([0.0, side_m, side_m, 0.0, 0.0])  # 2 and 4 cm back: the fingers round the bar
+    hand = [pos + out * b + np.array([0.0, sd, 0.0]) for b, sd in zip(back, side, strict=True)]
+    monkeypatch.setattr(
+        dc, "free_move_problem", lambda ai, start, goal: (Plan(True, "ok", q=path), "")
+    )
+    monkeypatch.setattr(  # the hand on the new move: straight back off the handle, but for `side_m`
+        microwave_open.sim,
+        "tool_pose",
+        lambda scene, rb, qk: (hand[int(np.argmin(np.abs(path - qk).sum(axis=1)))], quat),
+    )
+    monkeypatch.setattr(
+        microwave_open, "_plan_push_open", lambda *a: afresh.append(1) or (P, kept, None)
+    )
+    door = {"door_open_deg": 51.0, "open_sign": -1.0}
+    cand = {"push_open": dict(door=door, P=P, plans=kept)}
+    _, plans, why = microwave_open._push_plans_after_swing(
+        _FreeMoves(), door, [*pos, *quat], q, cand
+    )
+    assert why is None
+    return plans, kept, afresh
+
+
+def test_after_the_swing_only_the_move_off_the_handle_is_planned_again(door_sim, monkeypatch):
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch)
+    assert not afresh and plans[0][1] is not kept[0][1] and plans[1:] == kept[1:]
+    np.testing.assert_array_equal(plans[0][1].q[-1], kept[1][1].q[0])  # the kept ones go on from it
+
+
+def test_a_swing_that_ended_elsewhere_has_the_whole_push_open_asked_again(door_sim, monkeypatch):
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, hand_off_m=0.05)
+    assert afresh and plans == kept
+
+
+def test_a_move_off_the_handle_that_goes_sideways_round_the_bar_isnt_kept(door_sim, monkeypatch):
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, side_m=0.02)
+    assert afresh and plans == kept
+
+
+def test_plans_made_for_a_handle_further_in_arent_kept(door_sim, monkeypatch):
+    """They turn the hand down 8 cm back from the planned handle: 6 cm from one 2 cm further out."""
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, hand_off_m=0.0, out_m=0.02)
+    assert afresh and plans == kept
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, hand_off_m=0.0, out_m=-0.02)
+    assert not afresh  # further in: the kept moves start further back from it
+
+
+def test_a_move_off_the_handle_that_ends_off_the_kept_plans_isnt_kept(door_sim, monkeypatch):
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, end_off_deg=1.0)
+    assert afresh and plans == kept
+
+
+def test_a_way_back_that_swings_a_joint_wide_is_asked_of_curobo(door_sim, monkeypatch):
+    """There, 0 -> -30 -> +20 deg is 10 past a straight move; back, it is 30: its own plan is
+    asked."""
+    scene, rb = door_sim
+    asked = []
+
+    def plan(ai, start, *a):
+        asked.append(1)
+        pl = _ramp(start, len(asked))
+        if len(asked) == 3:  # 'over the door'
+            pl.q[:, 0] = start[0] + np.radians([0.0, -30.0, 20.0])
+        return pl, ""
+
+    monkeypatch.setattr(dc, "pose_plan_problem", plan)
+    q = KINOVA_HOME
+    door = {**MICROWAVE_DOOR, "door_open_deg": 50.0}
+    ee = np.concatenate(sim.tool_pose(scene, rb, q))
+    _, plans, why = microwave_open._plan_push_open(None, door, ee, q)
+    assert why is None and len(plans) == 8 and len(asked) == 6  # 'back over the door' asked afresh
