@@ -25,6 +25,19 @@ PICK = "Tap where to put the container, then press Place here."
 TAP_FIRST = "Tap a spot on the table first. "
 MOVING = "Placing the container: the arm is moving. Press Stop to stop it."
 PLACED = "The container is on the table and the arm is back at its start."
+
+
+def placed_message(not_back=None):
+    """place_here's Done notice; `not_back`: why the arm didn't go back to its start after the place (it stayed by
+    the container, the hand open)."""
+    if not not_back:
+        return PLACED
+    return (
+        f"The container is on the table, but the arm stayed by it. {reason(not_back)[0]} "
+        "Move it away from the container before the next step."
+    )
+
+
 REFUSED_OFF = (
     "Placing is switched off on this robot (allow_execute is false). Start place_container with "
     "allow_execute:=true, with someone at the e-stop."

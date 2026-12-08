@@ -634,3 +634,11 @@ def test_the_picture_picker_doesnt_ask_sam3_when_the_camera_is_down(make):
     with pytest.raises(Cancelled):
         node._place_here({}, ctx)  # the default Sam3 stand-in raises if it is made
     assert grabbed.grab.call_count == 1
+
+
+def test_placed_but_not_back_at_the_start_is_said_not_retried():
+    from place_container import ui as pui
+
+    said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
+    assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
+    assert pui.placed_message(None) == pui.PLACED

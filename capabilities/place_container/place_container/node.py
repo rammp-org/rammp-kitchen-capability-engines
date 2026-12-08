@@ -535,7 +535,7 @@ class Capability(CapabilityEngine):
                 if not run_ui.user_stopped:
                     run_ui.error(ui.bug_message("place_here"))
                 raise
-        run_ui.done(ui.PLACED, mock=self.mock)
+        run_ui.done(ui.placed_message(result.get("not_back")), mock=self.mock)
         return result
 
     def _place_here_run(self, pctx, choice):
@@ -1039,7 +1039,11 @@ class Capability(CapabilityEngine):
                 result = self._place(model, params, True, ctx, log)
                 if self.cfg["return_mode"] != "blended":  # legacy: the separate reset brings it back
                     ctx.progress("reset", 0.0)
-                    self._reset(model, {"execute": True, "empty": True}, True, log)
+                    try:
+                        self._reset(model, {"execute": True, "empty": True}, True, log)
+                    except plan.Refused as e:  # the container is down: say so, don't go back to the picker
+                        self.get_logger().warning(f"place_here: placed, but not back at the start: {e}")
+                        result = {**result, "not_back": str(e)}
                 return result
             if action_id == "place":
                 return {**self._place(model, params, execute, ctx, log), "note": note}
