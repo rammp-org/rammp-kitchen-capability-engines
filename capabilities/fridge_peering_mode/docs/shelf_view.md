@@ -36,6 +36,9 @@ scan, row, selected item, grab, exit); use them in code, logs and UI text. Demo:
 - **R5 safe handback:** driving is re-enabled only after the arm is home and the stick has been centred 0.5 s (the
   MIB does not check the stick on a node's ENABLE: a held stick would drive the chair at once).
 - **R6 no orchestrator timeout:** progress at least every 10 s (the orchestrator cancels a run silent for 120 s).
+  Every loop that waits on the stick (choosing, the let-go wait, the approach's drive-in, the retreat's wheels-back
+  and carry) sends its own progress at least every 5 s, saying where it is (`test_stick_progress.py`); the node's
+  heartbeat re-sends the last progress during a blocking move.
 
 ## Decisions
 

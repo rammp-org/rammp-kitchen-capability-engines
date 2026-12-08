@@ -74,6 +74,7 @@ RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their 
 GRAB_LIFT_M = 0.015  # the way back keeps the can this far over where it was grasped (grab_raise_m)
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
+PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 BODY_MARGIN_M = 0.01  # the arm this far from the chair's seat and user (cuRobo's padded boxes)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
@@ -101,6 +102,21 @@ class _PhaseCtx:
         except Exception:  # noqa: BLE001, S110 -- the panel's text must not stop the grab
             pass
         return self._ctx.progress(phase, pct, message, *args, **kw)
+
+
+class _Beat:
+    """Progress from a loop that waits on the stick: on the first call, when `key` changes and then
+    at least every PROGRESS_S. R6: the orchestrator cancels a run that is silent for 120 s, and the
+    user may hold the stick far longer than that (driving the chair to the table with the can)."""
+
+    def __init__(self, io, every: float = PROGRESS_S):
+        self._io, self._every, self._at, self._key = io, every, None, None
+
+    def __call__(self, phase, pct, message, key=None) -> None:
+        now = time.monotonic()
+        if self._at is None or key != self._key or now - self._at >= self._every:
+            self._at, self._key = now, key
+            self._io.progress(phase, pct, message)
 
 
 @dataclass
@@ -773,6 +789,7 @@ class ApproachViews:
         fwd0 = np.array([math.cos(h0), math.sin(h0)])
         dt, v_cmd, b_start = 1.0 / BACK_RATE_HZ, 0.0, None
         name = item.cls.capitalize()
+        beat = _Beat(io)
         try:
             while True:
                 v._ctx.checkpoint()
@@ -784,6 +801,11 @@ class ApproachViews:
                 b_start = b if b_start is None else b_start
                 if done(b, b_start - b):
                     return b
+                beat(
+                    ap.RETREATING,
+                    0.0,
+                    f"{item.item_id}: backing out, {(b_start - b) * 100:.0f} cm backed",
+                )
                 why = self._lost()
                 if why:
                     raise stopped(why)
@@ -886,6 +908,7 @@ class ApproachViews:
         dt, centred_since = 1.0 / BACK_RATE_HZ, None
         centred_max = float(self._cfg["centred_max"])
         name = item.cls.capitalize()
+        beat = _Beat(io)
         try:
             while True:
                 v._ctx.checkpoint()
@@ -905,6 +928,17 @@ class ApproachViews:
                 arm_done = not th.is_alive()
                 if arm_done and centred_since is not None and now - centred_since >= CARRY_CENTRED_S:
                     break
+                beat(
+                    ap.RETREATING,
+                    100.0 if arm_done else 50.0,
+                    f"{item.item_id}: carrying, "
+                    + (
+                        "the arm home, waiting for the stick to be centred"
+                        if arm_done
+                        else "the arm moving to its carry pose"
+                    ),
+                    key=arm_done,
+                )
                 msg = "Driving" if not arm_done else "Let go of the joystick"
                 io.show(
                     self._plain(
@@ -1138,7 +1172,8 @@ class ApproachViews:
         rec = self.last_rec = [(time.monotonic(), q0.copy())]  # unwrapped: q0 + summed steps
         relief = False
         phase = ap.RETREATING if ((auto is not None and auto < 0) or retreat) else ap.APPROACHING
-        io.progress(phase, 0.0, f"{phase} {item.item_id}: the stick moves the gripper")
+        beat = _Beat(io)
+        beat(phase, 0.0, f"{phase} {item.item_id}: the stick moves the gripper")
         try:
             with arm.stream(CONTROLLER, timeout_s=STREAM_TIMEOUT_S) as s:
                 while True:
@@ -1202,6 +1237,7 @@ class ApproachViews:
                             return "arrived"
                     elif tk.out and (auto is not None or (y is not None and y < -self.p.deadzone)):
                         return "out"
+                    beat(phase, 0.0, self._progress_text(phase, item, tk, hold, now))
                     if k % SHOW_EVERY == 0:
                         io.show(self._screen(item, f, tk, hold, now, auto, retreat))
                     k += 1
@@ -1213,6 +1249,17 @@ class ApproachViews:
         finally:
             if base is not None:
                 base.stop()
+
+    @staticmethod
+    def _progress_text(phase, item, tk, hold, now) -> str:
+        text = f"{phase} {item.item_id}: the gripper {max(0.0, tk.s) * 100:.0f} cm along"
+        if tk.b:
+            text += f", the chair {tk.b * 100:.0f} cm in"
+        if tk.ready:
+            text += ", grab ready"
+        if hold.countdown(now) is not None:
+            text += ", exit countdown"
+        return text
 
     def _relieve(self, rec):
         """After a force or stall stop (the stream closed, the arm holding where it met
