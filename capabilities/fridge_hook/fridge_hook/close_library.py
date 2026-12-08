@@ -113,7 +113,11 @@ class CloseLibrary:
             if diff:
                 warn(f"close plan library {path}: not used, built with other {', '.join(diff)}")
                 return None
-        lib = cls(data.get("entries") or [], meta)
+        try:
+            lib = cls(data.get("entries") or [], meta)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            warn(f"close plan library {path}: not used, a malformed entry ({error!r})")
+            return None
         log(f"close plan library {path}: {len(lib.entries)} planned doors, {lib.ok_count()} planned a close")
         return lib
 

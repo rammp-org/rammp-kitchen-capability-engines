@@ -756,6 +756,8 @@ class Capability(CapabilityEngine):
             return bool(said)
         try:
             position = float(self.arm.gripper_state().position)
+        except Cancelled:  # the read waits for the gripper's state: a cancel meanwhile ends the goal cancelled
+            raise
         except Exception as e:
             raise EngineError(
                 "gripper_state_unavailable",

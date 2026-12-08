@@ -74,8 +74,9 @@ The log lists each wheelchair move tried and its time.
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
 hand is only turned about vertical, smallest turn first. Turns where the hand
 meets the door before the container are tried first; otherwise the container
-pushes, as the flick lets it. With the container pushing, the line ends earlier
-by the container's lead, so the door still seats at the slow seat speed. The
+pushes, as the flick lets it. The line ends where the door shuts as the hand
+or the container swings it, so the door seats at the slow seat speed and inside
+the contact window (`HOLD_CONTACT_WITHIN_M`). The
 push height is raised so the container passes over the handle bar. A turn is
 used only if, over the whole push, the arm's links stay clear of the door and
 the container stays clear of the cabinet front beside the door, and of the

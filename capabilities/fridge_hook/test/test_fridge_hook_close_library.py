@@ -110,3 +110,11 @@ def test_the_packaged_library_matches_the_fragment_and_the_search():
     expected = json.loads(json.dumps({k: frag.get(k) for k in close_library.SETTINGS_KEYS}))
     assert {k: built.get(k) for k in close_library.SETTINGS_KEYS} == expected
     assert built["close_search_sha256"] == close_library.search_digest()
+
+
+def test_a_library_with_a_malformed_entry_is_not_used(tmp_path):
+    path = tmp_path / "close_library.jsonl"
+    path.write_text(close_library.dumps(dict(meta=dict(settings={}), entries=[dict(h=[1.0, 0.2], deg=94.0)])))
+    info, warn = [], []
+    assert CloseLibrary.load(path, None, log=info.append, warn=warn.append) is None
+    assert "malformed entry" in warn[-1] and not info

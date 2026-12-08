@@ -411,9 +411,11 @@ def reach(fk, q0, start, goal, quat, base_m, ext=EXT_M):
 # close_door.run reads it) the hand keeps its tilt all the way, so the container stays upright. The pre-push is the hand
 # as it is, turned only about vertical (HOLD_YAWS_DEG, the smallest turn first), placed PRE_M off the back skin with
 # whatever of it is nearest the door HOLD_CONTACT_IN_M in from the free edge. Turns whose hand box meets the door before
-# the container are tried first; then those where the container pushes (as the close lets it: CLOSE_YAWS_DEG' note), its
-# line shortened by how far the container leads the hand so the door still seats at V_SEAT. The push is raised so the
-# container passes over the handle bar (HOLD_BAR_TOP_M). A turn is kept only if, over the whole push (the door swung by
+# the container are tried first; then those where the container pushes (as the close lets it: CLOSE_YAWS_DEG' note).
+# The line ends where the door shuts as whatever of the hand or the container meets it swings it (holding_line), so the
+# seat comes at V_SEAT and inside the contact window (HOLD_CONTACT_WITHIN_M): with the container leading, that is well
+# before the fridge front (19 cm with the unit test's door). The push is raised so the container passes over the handle
+# bar (HOLD_BAR_TOP_M). A turn is kept only if, over the whole push (the door swung by
 # whatever of the hand or the container it meets: body_angle_deg), the container (close_door's sphere, which cuRobo
 # doesn't see) stays CONTAINER_CLEARANCE_M clear of the cabinet front (and of the door, when the hand pushes) and the
 # arm's links (the hand left out) stay clear of the door. The reach-round is two level legs (plan_to_pose, HOLD_LEVEL)
@@ -550,13 +552,18 @@ def holding_prepushes(door, fk, q0, quat0, z=CONTACT_Z_M, skipped=None):
         yield {"pre": pre, "pre_q": q, "waypoint": wp, "quat": quat, "yaw": float(yaw), "push_by": by}
 
 
-def container_lead(quat, u):
-    """How far (m) the container reaches past the hand's box along `u` with the tool at `quat` (0 if it doesn't)."""
+def holding_line(door, start, quat):
+    """The holding push's line from `start` (the tool, at `quat`): plan_line's, ending where the door is shut by
+    whatever of the hand or the container meets it first (body_angle_deg, every HOLD_STEP_M, as push_clearance sweeps
+    it). plan_line's end when the door isn't shut by then. Returns (goal, length)."""
     from . import close_door as cd
 
-    offsets = cd.body_points(np.zeros(3), quat, True)
-    n_hand = len(cd.body_points(np.zeros(3), quat, False))
-    return max(0.0, float((offsets[n_hand:] @ u).max() - (offsets[:n_hand] @ u).max()))
+    goal, length = plan_line(door, start)
+    u = (goal - start) / length
+    for s in np.arange(0.0, length + 1e-9, HOLD_STEP_M):
+        if body_angle_deg(door, cd.body_points(start + u * s, quat, True)) <= 0.5:
+            return start + u * s, float(s)
+    return goal, length
 
 
 def push_clearance(fk, door, q_pre, start, goal, quat, base_m, ext=EXT_M, with_door=True):
@@ -917,9 +924,7 @@ def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, ar
         ctx.checkpoint()
         yaw = pre["yaw"]
         start = fk.pose(pre["pre_q"])[0]
-        goal, length = plan_line(door, start)
-        lead = container_lead(pre["quat"], (goal - start) / length) if pre["push_by"] == "container" else 0.0
-        goal, length = goal - (goal - start) / length * lead, length - lead  # the container seats the door first
+        goal, length = holding_line(door, start, pre["quat"])  # ends where the door shuts: the seat
         if length <= SEAT_M:
             why[yaw] = f"the line is only {100 * length:.1f} cm"
             continue
@@ -955,7 +960,7 @@ def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, ar
             hand_yaw_deg=yaw,
             push_by=pre["push_by"],
             push_z_m=float(start[2]),
-            container_lead_m=lead,
+            line_short_m=plan_line(door, start)[1] - length,
             push_container_gap_m=gaps[0],
             push_arm_gap_m=gaps[1],
             route_container_gap_m=gap,

@@ -184,6 +184,26 @@ def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
     assert close.s_cmd > 0.22
 
 
+def test_holding_the_line_ends_where_the_door_shuts_so_the_seat_is_inside_the_contact_window(door):
+    """With the container leading, the door shuts well before the fridge front (19 cm here): the line ends there, so
+    the hand slows to V_SEAT for it and its contact counts (HOLD_CONTACT_WITHIN_M back from the line's end)."""
+    from fridge_hook import close_door as cd
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    pre = next(p for p in bc.holding_prepushes(door, fk, q0, fk.pose(q0)[1]) if p["push_by"] == "container")
+    start = fk.pose(pre["pre_q"])[0]
+    front, front_length = bc.plan_line(door, start)
+    goal, length = bc.holding_line(door, start, pre["quat"])
+    assert length < front_length - bc.HOLD_CONTACT_WITHIN_M  # plan_line's end would leave the seat outside the window
+    u = (goal - start) / length
+    assert bc.body_angle_deg(door, cd.body_points(goal, pre["quat"], True)) <= 0.5  # shut at the line's end
+    before = start + u * (length - bc.HOLD_STEP_M)
+    assert bc.body_angle_deg(door, cd.body_points(before, pre["quat"], True)) > 0.5  # and not a step before
+    close = bc.Close(fk, start, goal, pre["quat"], (0.0, 0.0, 0.0), 0.0, 0.05, 12.0, contact_within=0.15)
+    assert close._near_seat(length) and close._near_seat(length - 0.10) and not close._near_seat(0.07)
+
+
 class _Arm:
     """Records what the planner's world held around each planned move."""
 

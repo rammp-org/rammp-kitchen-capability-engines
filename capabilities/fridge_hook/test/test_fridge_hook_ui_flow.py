@@ -833,6 +833,20 @@ def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves(butto
     assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
 
 
+@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
+def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled(button):
+    f = Flow()
+    f.node._close_base = Mock()
+
+    def cancelled_while_waiting():  # self.arm's state read raises the engine's Cancelled once the goal is cancelled
+        raise Cancelled()
+
+    f.node.arm = types.SimpleNamespace(gripper_state=cancelled_while_waiting)
+    with pytest.raises(Cancelled):
+        f.press(button)
+    assert f.calls == [] and not f.node._close_base.called
+
+
 def test_an_open_never_reads_the_gripper():
     f = Flow(OK, OK)
     f.gripper = None

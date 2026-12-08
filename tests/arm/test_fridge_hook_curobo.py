@@ -1372,6 +1372,37 @@ def test_a_library_push_start_that_isnt_one_here_leaves_the_search_as_it_was(fri
     assert close_door.LAST_INFO["radius"] == pytest.approx(took["radius"])
 
 
+def test_the_route_rounds_waypoint_unreachable_still_tries_the_straight_route(fridge, monkeypatch):
+    """The library prefers the route round the free edge; its waypoint can't be reached: the same
+    push start is still planned by the straight route (the search isn't needed)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    took = dict(close_door.LAST_INFO)
+    assert not took["via"]  # the straight route planned here
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", _library_of(took, close_door.PUSH, via=True))
+    motion = planner.motion
+
+    def waypoint_unreachable(goals, *a, **k):
+        if goals and goals[0].label == "back in front of the free edge":
+            return None, (
+                f"{goals[0].label}: cuRobo found no plan (MotionGenStatus.IK_FAIL: no "
+                "collision-free joint solution AT the goal)"
+            )
+        return motion(goals, *a, **k)
+
+    monkeypatch.setattr(planner, "motion", waypoint_unreachable)
+    searched = []
+    search = close_door.search_starts
+    monkeypatch.setattr(
+        close_door, "search_starts", lambda *a, **k: searched.append(1) or search(*a, **k)
+    )
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert searched == []
+    assert not close_door.LAST_INFO["via"]
+    assert close_door.LAST_INFO["radius"] == pytest.approx(took["radius"])
+
+
 def test_a_move_whose_start_fails_the_stationary_check_is_out_before_any_search(
     fridge, monkeypatch
 ):

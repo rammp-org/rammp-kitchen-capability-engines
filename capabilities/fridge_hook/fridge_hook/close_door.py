@@ -858,7 +858,9 @@ def _plan_start(
                 # turn and route starts from there and plans in that same world -- this move is out
                 return None, f"with this move, the arm's start pose is blocked: {why}"
             why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: {why}"
-            if pl.goal_unreachable(why):  # a pose of it can't be reached at all: the route round won't help
+            # a pose of the straight route can't be reached at all: the route round won't help (but the route round's
+            # own waypoint unreachable, when the preference tried it first, leaves the straight route to try)
+            if pl.goal_unreachable(why) and not via:
                 break
             continue
         if container:  # cuRobo doesn't see the container: its route there, checked here
