@@ -5,7 +5,11 @@ create_action_tf_buffer: the engine destroys them when the action ends). Read-on
 `grab()` returns a spots.Scene in the arm's frame. With the segmenter's detections it waits for a frame that has the
 table's mask and uses the depth frame that mask was computed on (same stamp): the segmenter answers ~0.2 s after
 the image, so the newest depth would not be the mask's, and a fresh subscription has depth before any mask. The
-conversions (`depth_metres`, `label_array`, `matrix`) and `paired` are plain functions, tested without ROS.
+conversions (`depth_metres`, `label_array`, `matrix`), `paired` and `masks` are plain functions, tested without ROS.
+
+The table's masks come from one of three places (`grab`'s `clear` and `sam3`): odom3d's `/perception/table_clear`
+(per table it tracks, the clear part of its top and the rest of it, with the stamp of the frame they were computed
+on; published only while subscribed), the scene segmenter's own `table` mask, or SAM3 on request.
 """
 
 import collections
@@ -19,6 +23,11 @@ from . import spots, table_view
 DEPTH_KEEP = 30  # depth frames kept (~2 s at 15 Hz) to find the one a mask was computed on
 PAIR_TOL_S = 0.005  # a mask and its depth frame: the same image stamp (the segmenter copies the image's header)
 DEPTH_SCALE = {"16UC1": 0.001, "mono16": 0.001, "32FC1": 1.0}  # encoding -> metres per unit
+# a source's perception classes -> the Scene's classes for the table (the other classes stay as they are)
+SEGMENTER_CLASSES = {spots.TABLE_CLASS: spots.TABLE_CLASS}
+# odom3d's table_clear (rammp-perception docs/interface.md): `table clear` is the clear part of a table's top,
+# `table` the rest of the top (within 2 cm of something on it)
+CLEAR_CLASSES = {"table clear": spots.TABLE_CLASS, "table": spots.TAKEN_CLASS}
 
 
 def depth_metres(msg):
@@ -61,15 +70,24 @@ def stamp_s(header):
     return header.stamp.sec + header.stamp.nanosec * 1e-9
 
 
-def paired(depths, dets, table_class=spots.TABLE_CLASS):
-    """The depth frame in `depths` that `dets` (ObjectDetections) was computed on, if `dets` has the table's mask;
-    else None."""
+def paired(depths, dets, classes=SEGMENTER_CLASSES):
+    """The depth frame in `depths` that `dets` (ObjectDetections) was computed on, if `dets` has a mask of the table
+    (one of `classes`); else None."""
     if dets is None or not any(
-        o.perception_class == table_class and o.mask_id and o.state == o.STATE_VISIBLE for o in dets.objects
+        o.perception_class in classes and o.mask_id and o.state == o.STATE_VISIBLE for o in dets.objects
     ):
         return None
     t = stamp_s(dets.header)
     return next((d for d in reversed(depths) if abs(stamp_s(d.header) - t) <= PAIR_TOL_S), None)
+
+
+def masks(dets, classes):
+    """spots.Scene's `objects` of `dets`: [(class, mask_id)] of its visible objects, the table's named by `classes`."""
+    return [
+        (classes.get(o.perception_class, o.perception_class), int(o.mask_id))
+        for o in dets.objects
+        if o.state == o.STATE_VISIBLE
+    ]
 
 
 class NoTableMask(RuntimeError):
@@ -105,17 +123,17 @@ class Sam3:
 class SceneCamera:
     """Subscribes for the running action: make it inside execute()."""
 
-    def __init__(self, node, base_frame, depth_topic, info_topic, detections_topic="", color_topic=""):
+    def __init__(self, node, base_frame, depth_topic, info_topic, detections_topic="", color_topic="", clear_topic=""):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
 
         self.node, self.base_frame = node, base_frame
         self.topics = (depth_topic, info_topic, detections_topic)
-        self.color_topic = color_topic
+        self.color_topic, self.clear_topic = color_topic, clear_topic
         self._lock = threading.Lock()
         self._depths = collections.deque(maxlen=DEPTH_KEEP)
         self._colors = collections.deque(maxlen=DEPTH_KEEP) if color_topic else None
-        self._info = self._detections = None
+        self._info = self._detections = self._clear = None
         self.tf = node.create_action_tf_buffer()
         qos = qos_profile_sensor_data
         node.create_action_subscription(Image, depth_topic, self._add_depth, qos)
@@ -123,14 +141,17 @@ class SceneCamera:
         if color_topic:  # the picker's picture: the colour frame of the same stamp as the depth
             node.create_action_subscription(Image, color_topic, self._add_color, qos)
         self.detections = False
-        if detections_topic:
+        if detections_topic or clear_topic:
             try:
                 from rammp_perception_interfaces.msg import ObjectDetections
             except ImportError:  # the image without the perception interfaces: the depth plane only
                 node.get_logger().warning("rammp_perception_interfaces missing: no table masks, the depth plane only")
             else:
-                node.create_action_subscription(ObjectDetections, detections_topic, self._set("_detections"), qos)
-                self.detections = True
+                if detections_topic:
+                    node.create_action_subscription(ObjectDetections, detections_topic, self._set("_detections"), qos)
+                    self.detections = True
+                if clear_topic:  # odom3d works it out only while this subscription is there
+                    node.create_action_subscription(ObjectDetections, clear_topic, self._set("_clear"), qos)
 
     def _add_depth(self, msg):
         with self._lock:
@@ -147,12 +168,13 @@ class SceneCamera:
 
         return store
 
-    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None, sam3=None):
+    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None, sam3=None, clear=False):
         """The newest frame as a spots.Scene, waiting up to `timeout_s` for depth, camera_info, tf and (with the
         segmenter's detections) a frame with the table's mask, (with a colour topic) its colour frame as
         `scene.rgb`, and (`newer_than`, a stamp in s) a frame after that one. With `sam3` (a Sam3) the table's
-        mask is SAM3's, asked for each try, instead of the segmenter's. Raises RuntimeError (why) when
-        something is missing: NoTableMask when only the mask is."""
+        mask is SAM3's, asked for each try, instead of the segmenter's; with `clear` it is odom3d's table_clear
+        (the clear part of the top as the table, the rest of it as spots.TAKEN_CLASS). Raises RuntimeError (why)
+        when something is missing: NoTableMask when only the mask is."""
         from rclpy.time import Time
 
         deadline = time.monotonic() + timeout_s
@@ -165,11 +187,13 @@ class SceneCamera:
                 dets = sam3.detect(deadline) if have_depth else None
             with self._lock:
                 depths, info = list(self._depths), self._info
-                dets = self._detections if sam3 is None else dets
+                dets = self._clear if clear else self._detections if sam3 is None else dets
                 colors = list(self._colors) if self._colors is not None else None
-            table_class = spots.TABLE_CLASS if sam3 is None else sam3.prompt
-            masked = self.detections or sam3 is not None
-            depth = (paired(depths, dets, table_class) if masked else depths[-1]) if depths else None
+            classes = (
+                CLEAR_CLASSES if clear else SEGMENTER_CLASSES if sam3 is None else {sam3.prompt: spots.TABLE_CLASS}
+            )
+            masked = clear or self.detections or sam3 is not None
+            depth = (paired(depths, dets, classes) if masked else depths[-1]) if depths else None
             no_mask = bool(depths) and info is not None and depth is None
             color = None
             if depth is not None and colors is not None:
@@ -187,6 +211,12 @@ class SceneCamera:
                     if sam3 is None
                     else f"SAM3 didn't see the table in {timeout_s:.0f} s (prompt {sam3.prompt!r})"
                 )
+                if clear:
+                    why = (
+                        f"odom3d didn't see the table in {timeout_s:.0f} s ({self.clear_topic}: "
+                        + ("no message" if dets is None else "no table's top in view")
+                        + ")"
+                    )
             elif depth is None or info is None:
                 why = f"no depth or camera_info from the scene camera ({self.topics[0]}, {self.topics[1]})"
             else:
@@ -209,11 +239,7 @@ class SceneCamera:
         labels, objects = None, ()
         if masked:  # paired with this depth frame above; SAM3's prompt is the table
             labels = label_array(dets.label_image)
-            objects = [
-                (spots.TABLE_CLASS if o.perception_class == table_class else o.perception_class, int(o.mask_id))
-                for o in dets.objects
-                if o.state == o.STATE_VISIBLE
-            ]
+            objects = masks(dets, classes)
         scene = spots.Scene(
             d, np.asarray(info.k).reshape(3, 3), matrix(tf.transform), labels, objects, stamp_s(depth.header), "camera"
         )

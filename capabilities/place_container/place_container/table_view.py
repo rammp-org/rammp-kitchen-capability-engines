@@ -2,10 +2,12 @@
 with where the container fits shaded green and its outline where it will go. Pure numpy/scipy: tested on recorded
 frames without ROS.
 
-`fuse(scenes, ...)` takes a few scene-camera frames (spots.Scene, each with the segmenter's labels and `rgb`):
-1. the table's plane: a plane fitted to the points under the segmenter's table masks of all the frames;
+`fuse(scenes, ...)` takes a few scene-camera frames (spots.Scene, each with the table's masks and `rgb`):
+1. the table's plane: a plane fitted to the points under the table's masks of all the frames (spots.TABLE_CLASS,
+   and spots.TAKEN_CLASS: the part of the top odom3d's table_clear calls not clear);
 2. a top-view grid (`cell`) of where the table is seen and where something stands on it (1.5 cm to 1.5 m above
-   the plane: the microwave, the wall, a cup), the hand that holds the container left out;
+   the plane: the microwave, the wall, a cup; and the taken part of the top), the hand that holds the container
+   left out;
 3. the free cells: where the container's centre can go -- its footprint plus `edge_margin` on seen table, plus
    `clearance` from anything on it, within the arm's reach;
 4. the spot: the free cell farthest from the table's edges and anything on it (`view.spot`, {x, y, z});
@@ -85,18 +87,19 @@ def fuse(
     table_pts, frames = [], []
     for sc in scenes:
         pts, idx = spots.cloud(sc.depth_m, sc.K, sc.T)
-        ids = [m for c, m in sc.objects if c == spots.TABLE_CLASS and m]
-        on_table = np.zeros(len(pts), bool)
+        ids = [m for c, m in sc.objects if c in (spots.TABLE_CLASS, spots.TAKEN_CLASS) and m]
+        on_table = taken = np.zeros(len(pts), bool)
         if sc.labels is not None and ids:
             on_table = np.isin(sc.labels.ravel()[idx], ids)
+            taken = np.isin(sc.labels.ravel()[idx], [m for c, m in sc.objects if c == spots.TAKEN_CLASS and m])
         rgb = getattr(sc, "rgb", None)
         colour = rgb.reshape(-1, 3)[idx].astype(float) if rgb is not None else np.full((len(pts), 3), 150.0)
         table_pts.append(pts[on_table])
-        frames.append((pts, colour, on_table))
+        frames.append((pts, colour, on_table, taken))
     view = SimpleNamespace(problem="", plane=None, tilt_deg=None, inliers=np.zeros((0, 3)), spot=None, image=None)
     table_pts = np.vstack(table_pts) if table_pts else np.zeros((0, 3))
     if len(table_pts) < min_table_points:
-        view.problem = "the segmenter's table mask covers too little of the scene camera's depth"
+        view.problem = "the table's mask covers too little of the scene camera's depth"
         return view
     plane = spots.fit_plane(table_pts, 20.0, inlier_tol)
     if plane is None:
@@ -119,12 +122,12 @@ def fuse(
     shape = tuple(int(n) for n in np.ceil((hi - lo) / cell).astype(int) + 1)
     seen, blocked = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
     cloud_p, cloud_c = [], []
-    for pts, colour, on_table in frames:
+    for pts, colour, on_table, taken in frames:
         h = pts[:, 2] - spots.plane_z(plane, pts[:, 0], pts[:, 1])
         ij = np.floor((pts[:, :2] - lo) / cell).astype(int)
         inside = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1])
         tbl = inside & on_table & (np.abs(h) < inlier_tol)
-        obst = inside & (h > obstacle_h[0]) & (h < obstacle_h[1])
+        obst = inside & (((h > obstacle_h[0]) & (h < obstacle_h[1])) | taken)
         for x, y, r in exclude:
             obst &= np.hypot(pts[:, 0] - x, pts[:, 1] - y) > r
         np.add.at(seen, (ij[tbl, 0], ij[tbl, 1]), 1)

@@ -1766,8 +1766,9 @@ def hook_firm_pull(ai, planner, plan, watch, rest):
     return light, relatched, position
 
 
-def execute_open(ai, planner, plan, *, fast=False):
-    """Approach, confirm closure, swing under impedance, then release at rest."""
+def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
+    """Approach, confirm closure, swing under impedance, then release at rest. `on_contact(True)`: called with the
+    hand at the handle, before the gripper closes on it."""
     cand, model = plan["cand"], plan["model"]
     confirm = getattr(planner, "confirm_phase", None)
     if confirm is not None:
@@ -1792,6 +1793,8 @@ def execute_open(ai, planner, plan, *, fast=False):
     say(f"grasp: tracking {e * 100:.1f} cm")
     if e > GRASP_TRACK_ABORT_M:
         raise Refused(f"Tracking {e * 100:.1f} cm at the grasp -- ABORT, gripper untouched.")
+    if on_contact is not None:
+        on_contact(True)
     # The door file before the fingers close: a stop from here on can leave the hand on the handle, and release_only
     # backs off against this door (WS11-MON4: a cancel during the close left no door file, so it refused).
     dc.DOOR_FILE.unlink(missing_ok=True)
@@ -2422,8 +2425,12 @@ def run(
     predictive=False,
     hook=False,
     hook_fallback=True,
+    on_contact=None,
 ):
     """The open as the node runs it, logged to RUNS_DIR/<time>_open. `planner`: this action's planning.Planner.
+    `on_contact(True)` when an executed open's contact with the door starts (the hand at the handle before the
+    gripper closes; a release_only's or a chair_moved push's first step), `on_contact(False)` when it is over (what
+    follows the pull has run; a grasp retry retreats). An open that stops in between leaves it to the caller.
     Pull to `swing_deg` when specified, or SWING_DEG without `push`. The automatic push-open searches front then side
     grasps. `grasp_offset`:
     grasp this far (m) above the middle of the bar (set_grasp_offset). `release_only`: let go and back off the handle,
@@ -2452,12 +2459,16 @@ def run(
     def task():
         global LAST_PLAN
         if release_only:
+            if execute and on_contact is not None:
+                on_contact(True)  # the hand is on the handle
             return release_back_off(ai, planner, execute)
         if chair_moved:
             if not BASE_MOVES:
                 raise Refused("chair_moved is the push after a wheelchair move, and base_moves false plans none.")
             if not push:
                 raise Refused("chair_moved is for the push-open's push, after the open asked for a wheelchair move.")
+            if execute and on_contact is not None:
+                on_contact(True)  # the push
             return push_after_chair_move(ai, planner, execute, chair_back_dir)
         set_grasp_offset(grasp_offset)
         swing = swing_deg or (F.PUSH_OPEN_PULL_DEG if push else F.SWING_DEG)
@@ -2557,11 +2568,13 @@ def run(
                 save_planned_door(plan, push and not plan["cand"].get("hook"), after)
             return True
         try:
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast)
+            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
         except GraspUnconfirmed as first:
             if plan["cand"].get("hook") and not hook_fallback:  # the retry below plans the push-open
                 raise Refused(f"{first} The goal set hook_fallback false: no other open tried.") from first
             say(f"  {first} Taking one new wrist look before trying again.")
+            if on_contact is not None:
+                on_contact(False)  # the retreat, the new look and the way back in are free moves
             retry_grasp_view(ai, planner, plan)
             try:
                 geom, q0 = detect(ai) if detect_retry is None else detect_retry()
@@ -2580,7 +2593,7 @@ def run(
                 raise Refused(f"{first} Could not plan a new grasp after retreating: {error}") from error
             plan.update(after=after, hinge_fields=geom["hinge_fields"], door_mid=geom["door_mid"], looked_at=looked_at)
             LAST_PLAN = dict(plan, geom=geom, q0=q0)
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast)
+            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
         if not swung:
             if plan["cand"].get("hook"):
                 say("Hook stopped in place. Check the door and the grip; release_only lets go and backs off.")
@@ -2602,6 +2615,8 @@ def run(
         if confirm is not None:
             confirm("withdraw")
         ok = timing.timed("post_pull")(after.execute)(ai, planner, drive_chair)
+        if on_contact is not None:
+            on_contact(False)
         if plan["cand"].get("hook"):
             if ok:
                 P.FINAL_ANGLE_DEG = float(load_door()["door_open_deg"])

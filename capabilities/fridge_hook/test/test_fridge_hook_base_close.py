@@ -220,7 +220,7 @@ def _run(monkeypatch, tmp_path, door, arm):
         base=Mock(),
         cfg=dict(base_drive.PARAMS),
         _planner_world=lambda: PlannerWorld(arm),
-        _contact_expected=contextlib.nullcontext,
+        _contact_expected=lambda execute, action_id: contextlib.nullcontext(),
     )
     fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
     camera = types.SimpleNamespace(grab=lambda: {"base_T_cam": np.eye(4), "depth_mm": np.zeros((4, 4))})

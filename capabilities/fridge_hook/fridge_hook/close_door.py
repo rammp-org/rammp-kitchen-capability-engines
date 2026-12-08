@@ -28,6 +28,7 @@ the close is planned again against the door shifted by the move the base really 
 """
 
 import collections
+import contextlib
 import itertools
 
 import numpy as np
@@ -699,9 +700,11 @@ def run(
     speed=1.0,
     log_args=None,
     drive_chair=None,
+    pushing=contextlib.nullcontext,
     **settings,
 ):
     """The close as the node runs it, logged to RUNS_DIR/<time>_close. `planner`: this action's planning.Planner.
+    `pushing()`: a context entered for the close's arm motion (its contact with the door).
     `settings`: GOAL_SETTINGS' (door_deg, push_z, ...). `chair_back` None: the smallest move that plans, saved in the
     door file; an execute goal with chair_moved uses the saved one. `drive_chair` (the goal's drive_base): an execute
     goal drives the chair itself instead of needing `chair_moved`. Returns True when it finished (or the dry run
@@ -847,7 +850,8 @@ def run(
             say(f"hand tilt over the whole close: at most {tilt:.1f} deg (limit {F.CLOSE_MAX_TILT_DEG:.0f})")
             if tilt > F.CLOSE_MAX_TILT_DEG:
                 raise Refused("the hand would tilt -- refusing, arm untouched.")
-        ok = planner.run(motion, "close")
+        with pushing():
+            ok = planner.run(motion, "close")
         if ok:
             save_door_geometry(door_open_deg=float(close_to_deg))
             say(
