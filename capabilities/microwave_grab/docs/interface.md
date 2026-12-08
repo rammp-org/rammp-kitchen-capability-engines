@@ -260,6 +260,64 @@ configuration if the arm is more than 1° per joint from it. The move uses
 the arm already at the selected view. The `allow_execute` and goal `execute`
 gates apply to this move.
 
+## Validated Gen 1.5 test settings
+
+The real and mock alternative fragments override the node defaults with the attended
+2026-12-08 test configuration. These values are setup-specific and need validation on
+another robot or microwave installation.
+
+| Parameter                                            | Fragment value                | Purpose                                                    |
+| ---------------------------------------------------- | ----------------------------- | ---------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Packaged YOLO brim segmentation, accelerated with TensorRT |
+| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                       |
+| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                       |
+| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                       |
+| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                 |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                      |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                        |
+| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                   |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front            |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                       |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                 |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                   |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter     |
+
+The fixed viewing pose is reached only after the live cavity and door obstacles are
+loaded into the planner. A dry run requires the arm already at that view. The real
+fragment keeps execution disabled by default, and normal orchestrator wiring remains
+unchanged. Temporary robot-specific test launchers and recordings are not shipped.
+
+### Hardware evidence and limits
+
+Attended Gen 1.5 tests on 2026-12-08 completed viewing, detection, insertion, gripper
+closure, lift, withdrawal and level carry near home with position-only insertion and
+a 60 mm grasp height. Initial tests used `cavity_grasp_depth: -0.015`; the final tested
+setting was `-0.025`. The latest full run is recorded as
+`take_out_20261208T233852_700213Z_544a3cc3` and returned `returned: true`, with gripper
+closure 0.935. That run does not independently verify grasp success; visual operator
+confirmation is still required. An earlier full retrieval was visually confirmed.
+
+The approach now attaches its gripper target to the accepted arm trajectory rather
+than returning on an opening threshold that a fully open gripper already satisfies.
+The requested pre-insertion aperture of 0.50 was reached on the arm. Its measured
+aperture and the local collision gates still run before insertion.
+
+The session also exposed failures that remain relevant:
+
+- Dock-boundary refusals, including 5.017 degrees of yaw against a 5-degree limit.
+- A -0.035 m grasp trial withdrew successfully but left joint 6 at its position limit;
+  the carry and subsequent viewing move were refused until the arm was moved clear.
+- A lift was halted by ownership revocation. The recording shows the owner changing
+  from `arm_panel` to none without an active e-stop flag; the caller is unknown.
+- One level carry was refused at 2.23 degrees of planned tilt against the 2-degree
+  limit. The shared tolerance was not relaxed.
+
+A refused final carry currently leaves the arm at the withdrawal endpoint and returns
+`returned: false`, while the action still reports success. A successful result alone
+therefore does not prove the carry completed. The held container volume is not included
+in the local collision checks. The door angle is assumed to be 90 degrees, not freshly
+measured on each run. No claim of demo-ready status follows from these tests.
+
 ## Per-run recording
 
 `record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
@@ -403,9 +461,8 @@ with 0.1/99.9 percentiles to retain the narrow surround. Disconnected mask regio
 at similar depth no longer enlarge the body or shift the door hinge. Any surrounding wall thinner than 5 mm refuses the
 model rather than accepting a nearly missing wall or shrinking the cavity.
 
-`take_home_joints` now records the measured arm configuration at the open task's
-final viewing pose, captured on 2026-11-18. Both real and mock fragments carry the
-same joints as the node default. This is a saved per-setup pose, not the robot's
+`take_home_joints` in the real and mock fragments uses the fixed Gen 1.5 viewing
+pose tested on 2026-12-08, overriding the historical node default. This is a saved per-setup pose, not the robot's
 current joints captured anew on every grab. Repositioning the robot still needs
 model reinspection and a suitable viewing configuration.
 
@@ -428,12 +485,11 @@ is unchanged.
 
 ### Detection-verified retrieval HOME
 
-The latest `take_home_joints` supersedes the open task's final viewing pose.
-It was measured on 2026-11-18 after successful wrist-camera container detection:
-three agreeing masks, minimum IoU 0.9848, six attempts. Observed joint motion
-was below 0.0001 degrees during acquisition. The node default and both fragments
-contain the same seven measured angles in arm_joint_1..7 order. Detection success
-does not establish that a retrieval path from this pose is collision-free.
+The real and mock fragments use the Gen 1.5 viewing configuration tested on
+2026-12-08, superseding the earlier 2026-11-18 detection pose. The node's own default
+remains historical; supply the fragment parameters when launching natively. A fixed
+view avoids requesting a new arm pose for small cavity-fit changes. A successful
+detection alone does not establish that a retrieval path is collision-free.
 
 ### Door inner edge at the cavity boundary
 

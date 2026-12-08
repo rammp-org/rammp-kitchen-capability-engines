@@ -22,6 +22,25 @@ make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": false}'
 
 The copied implementation and configuration are documented below.
 
+## Gen 1.5 retrieval configuration (2026-12-08)
+
+The real and mock fragments now carry the settings used in attended retrieval tests:
+YOLO brim segmentation through TensorRT, a 60 mm grasp height over the fitted glass,
+a -21 mm cavity-height correction, and position-only insertion. The grasp target is
+25 mm short of the detected brim front (`cavity_grasp_depth: -0.025`), 10 mm shallower
+than the earlier -15 mm setting.
+
+The wrist viewing pose is fixed to the tested Gen 1.5 configuration; `take_home_dock_m`
+is unset. Cavity detection and the grasp plan remain live on each run. Docking is a
+one-shot check with the opening 0.85-0.95 m ahead, 0.05-0.30 m right, and within 5 degrees
+of square. The cavity-fit timeout is 45 s. See [interface.md](docs/interface.md#validated-gen-15-test-settings)
+for the settings and hardware results.
+
+These are capability-fragment defaults, not an update to `rammp-deployments`. The real
+fragment keeps `allow_execute: false`; attended tests must explicitly enable it and
+send an executing goal. The hardware tests ran standalone. A native launch without
+these fragment parameters still uses the node's own defaults.
+
 ## Docking for microwave take-out
 
 With the cavity model and dock check enabled, take-out checks the scene-camera
@@ -43,7 +62,7 @@ Stop after each instruction so the guide can use a fresh fit. Set
 
 A standalone goal logs the same instructions and proceeds automatically after
 the dock is inside and steady, followed by a fresh fit. The
-default line-up budget is 120 seconds. Set `dock_line_up_s` to `0.0` for a
+node default line-up budget is 120 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
 recoverable one-shot refusal, or set `dock_check` to `false` to record the
 pose and advice and continue. The deployment fragments supply the three bounds.
 Set them as double arrays for a standalone real run.
