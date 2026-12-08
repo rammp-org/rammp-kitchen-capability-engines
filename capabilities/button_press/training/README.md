@@ -15,15 +15,15 @@ model is not wired into the node. The scripts are kept as they ran on
 
 ## Files
 
-| Step        | Files                                                                                                                            |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Real frames | `extract-bags.py` (wrist RGB-D and camera pose from the run bags), `label-real.py` with `real-seeds.json` (the hand-checked labels) |
-| Object      | `mesh.py` (domes, knob, display bezel, handle), `textures.py` (the printed face, reflected rooms, tiles, wood), both into `assets/` |
-| Render      | `render.py` (staged as `job.py`), `editor-jobs.py` (staged as `render.py`), `launch-render.sh`, `sheet.py`                        |
-| Dataset     | `prepare.py` (labels, visibility, the camera's look), `dataset-sheet.py`                                                           |
-| Train       | `train.py`                                                                                                                         |
-| Evaluate    | `evaluate.py` (the model, `dome_pattern.detect`, and the model with the rim shift, on the real frames)                            |
-| Environment | `pyproject.toml`, `uv.lock` (run with `uv`)                                                                                        |
+| Step        | Files                                                                                                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real frames | `extract-bags.py` (wrist RGB-D and camera pose from the run bags), `label-real.py` with `real-seeds.json` (the hand-checked labels)                                                            |
+| Object      | `mesh.py` (domes, knob, display bezel, handle), `textures.py` (the printed face, reflected rooms, tiles, wood), both into `assets/`                                                            |
+| Render      | `render.py` (staged as `job.py`), `editor-jobs.py` (staged as `render.py`), `launch-render.sh`, `sheet.py`                                                                                     |
+| Dataset     | `prepare.py` (labels, visibility, the camera's look), `dataset-sheet.py`                                                                                                                       |
+| Train       | `train.py`                                                                                                                                                                                     |
+| Evaluate    | `evaluate.py` (the model, `dome_pattern.detect`, and the model with the rim shift, on the real frames), `evaluate-synth.py` (the model on the rendered validation frames, by camera elevation) |
+| Environment | `pyproject.toml`, `uv.lock` (run with `uv`)                                                                                                                                                    |
 
 ## How the pieces fit
 
@@ -45,7 +45,7 @@ model is not wired into the node. The scripts are kept as they ran on
   capture's own pinhole; a button is visible when enough of its dome shows in
   the class pass. `prepare.py` prints the audit: the class pass's dome centroid
   against the projected centre.
-- **The real test set.** Every wrist frame of four robot runs, labelled from
+- **The real test set.** Every wrist frame of six robot runs, labelled from
   still-arm clusters (circle fits of the dark gap on the temporal mean) and a
   metric template for the other frames. It is never trained on.
 
@@ -54,10 +54,11 @@ model is not wired into the node. The scripts are kept as they ran on
 - **RAMMS**: a built editor project (Unreal 5.8.4, offscreen Vulkan, editor
   Python) with the Dojo appliances, as for the brim detector
   (`../../grab_container/training/README.md`).
-- **A GPU** to render. Training ran on CPU here because the render machine's
-  card was in use; `train.py --device 0` is the same run in minutes.
+- **A GPU** to render and to train (`train.py`, about a minute an epoch for
+  the nano model on the render machine's card; `--device cpu --threads N`
+  works and is some twenty times slower).
 - **The run bags** for the real test set (`press_20261207_222636`, `_222711`,
-  `press_20261208_063239`, `_063913`).
+  `press_20261208_063239`, `_063913`, `_072748`, `_073107`).
 
 ## What is not in git
 

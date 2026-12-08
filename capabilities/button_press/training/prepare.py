@@ -137,6 +137,9 @@ def one(job):
         keys=keys,
         errors=errors,
         range_cm=row["range_cm"],
+        elevation=row["elevation"],
+        azimuth=row["azimuth"],
+        roll=row["roll"],
         contrast=contrast,
     )
 

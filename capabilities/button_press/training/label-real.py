@@ -130,10 +130,10 @@ def rigid_fit(template, xyz, n, use=None):
     return xyz[1] + moved[:, :1] * e1 + moved[:, 1:] * e2
 
 
-def pattern_search(gray, points, pitch, reach):
+def pattern_search(gray, points, pitch, reach, use):
     """Shift and small rotation of the five points that puts them on five dark discs: the
     darkest sixth of the panel ring round each point minus the mean of the disc at it, averaged
-    over the points in the frame."""
+    over the points in the frame (`use`: which of the five count)."""
     r_in, r_out = 0.33 * pitch, (0.46 * pitch, 0.62 * pitch)
     size = int(np.ceil(r_out[1])) * 2 + 1
     yy, xx = np.mgrid[:size, :size] - size // 2
@@ -153,7 +153,7 @@ def pattern_search(gray, points, pitch, reach):
         return (points - centre) @ np.array([[c, s_], [-s_, c]]) + centre
 
     def value(q):
-        ok = (q[:, 0] > 2) & (q[:, 0] < w - 3) & (q[:, 1] > 2) & (q[:, 1] < h - 3)
+        ok = (q[:, 0] > 2) & (q[:, 0] < w - 3) & (q[:, 1] > 2) & (q[:, 1] < h - 3) & use
         if ok.sum() < 3:
             return -1e9
         at = cv2.remap(score, q[ok, 0].astype(np.float32)[None], q[ok, 1].astype(np.float32)[None], cv2.INTER_LINEAR)
@@ -164,7 +164,7 @@ def pattern_search(gray, points, pitch, reach):
     best = (-1e9, 0.0, np.zeros(2))
     for angle in np.radians(np.arange(-8, 8.1, 1.0)):  # whole-pixel shifts, every angle
         total, count = np.zeros((2 * reach + 1, 2 * reach + 1), np.float32), np.zeros((2 * reach + 1,) * 2, np.float32)
-        for u, v in np.round(turn(angle)).astype(int):
+        for u, v in np.round(turn(angle)).astype(int)[use]:
             if 0 <= u < w and 0 <= v < h:
                 total += pad[v : v + 2 * reach + 1, u : u + 2 * reach + 1]
                 count += seen[v : v + 2 * reach + 1, u : u + 2 * reach + 1]
@@ -183,17 +183,20 @@ def pattern_search(gray, points, pitch, reach):
     return (points, 0.0) if fine[1] is None else (fine[1], fine[0])
 
 
-def search_label(gray, seed, cam, k, template, reach=2.6):
+def search_label(gray, seed, cam, k, template, reach=2.6, only=None):
     """Label one frame (or a cluster's mean) starting from the /tf projection `seed` of the
     reference centres, whose camera-frame points `cam` give the panel plane. `reach` is the
-    search radius in button pitches."""
+    search radius in button pitches; `only` names the buttons to go by when the fingertips hide
+    the others."""
     pitch = float(np.linalg.norm(seed[2] - seed[0]) / 2)
-    points, score = pattern_search(gray, seed, pitch, reach=int(min(max(4, reach * pitch), 28)))
+    counted = np.isin(np.arange(5), range(5) if only is None else only)
+    points, score = pattern_search(gray, seed, pitch, int(min(max(4, reach * pitch), 28)), counted)
     n = np.linalg.svd(cam - cam.mean(0))[2][2]
     n = n if n[2] > 0 else -n
     d = float(n @ cam.mean(0))
     h, w = gray.shape
     inside = (points[:, 0] > pitch) & (points[:, 0] < w - pitch) & (points[:, 1] > pitch) & (points[:, 1] < h - pitch)
+    inside &= counted
     fits = [circle_fit(gray, q, pitch) if ok else None for q, ok in zip(points, inside, strict=True)]
     use = np.array([f is not None for f in fits])
     if use.sum() >= 3:
@@ -299,6 +302,8 @@ def main():
             hand = spec.get("frames", {})
             for i, row in enumerate(rows):
                 entry = hand.get(str(i), {})
+                if entry.get("skip"):  # neither a labelled block nor a frame without one: left out
+                    continue
                 if i in done and not entry:
                     lab = done[i]
                 elif entry.get("drop") or world is None:
@@ -312,7 +317,7 @@ def main():
                         if "at" in entry:  # by eye: where the top-middle button is, +-3 px
                             points = points + (np.array(entry["at"]) - points[1])
                         points, score, n_fit = search_label(
-                            gray, points, cam, row["k"], template, reach=0.6 if "at" in entry else 2.6
+                            gray, points, cam, row["k"], template, 0.6 if "at" in entry else 2.6, entry.get("only")
                         )
                     if "points" in entry:
                         points = np.array(entry["points"], float)

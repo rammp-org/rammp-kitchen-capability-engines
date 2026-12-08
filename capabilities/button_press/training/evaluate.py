@@ -10,8 +10,9 @@ Three detectors on the same frames, CPU only:
   model+rim  the same keypoints moved by dome_pattern's rim shift (its stage 3) on the depth plane
 
 A frame's answer is right when every labelled button is within TOLERANCE of the top-row pitch
-(5 mm) of its label; otherwise it is a wrong fit, and "handle" when it sits on the door handle.
-An answer on a frame with no block in it is a false positive. Errors are over the right answers,
+(5 mm) of its label, near when within NEAR (10 mm: the right buttons, coarsely); otherwise it is
+a wrong fit, and "handle" when it sits on the door handle.
+An answer on a frame with no block in it is a false positive. Errors are over the right and near answers,
 in pixels and in mm on the panel (pixels x depth / fx).
 """
 
@@ -28,8 +29,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from button_press import dome_pattern as dp  # noqa: E402
 
 TOLERANCE = 0.25  # x the top-row pitch (20 mm)
+NEAR = 0.5  # the right buttons, not to pressing accuracy (2 px at the 92 cm home view is 5 mm)
 HANDLE = -3.88  # the handle's axis, in pitches along the top row from DEFROST
-BINS = ["24", "27", "32.5", "35", "65", "far", "moving", "negative"]
+BINS = ["24", "27", "32.5", "34", "35", "approach", "65", "far", "moving", "negative"]
+CLOSE = ["24", "27", "32.5", "34", "35"]  # the still looks the press is planned from
 COLOURS = {"stock": (255, 128, 0), "model": (0, 0, 255), "model+rim": (255, 0, 255)}
 
 
@@ -72,6 +75,8 @@ def judge(row, points):
     error = np.where(seen, np.linalg.norm(points - truth[:, :2], axis=1), np.nan)
     if np.nanmax(error) <= TOLERANCE * row["pitch_px"]:
         return "right", error
+    if np.nanmax(error) <= NEAR * row["pitch_px"]:
+        return "near", error
     step = (truth[2, :2] - truth[0, :2]) / 2
     along = float((points.mean(0) - truth[1, :2]) @ step) / float(step @ step)
     return ("handle" if abs(along - HANDLE) < 1.5 else "wrong"), error
@@ -81,25 +86,29 @@ def table(rows, method):
     lines = [
         f"### {method}",
         "",
-        "| bin | frames | right | wrong | on handle | missed | false positive "
+        "| bin | frames | right | near | wrong | on handle | missed | false positive "
         "| median px | max px | median mm | max mm |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for name in BINS:
         chosen = [r for r in rows if r["bin"] == name]
+        if not chosen:
+            continue
         count = {
             v: sum(r[method]["verdict"] == v for r in chosen)
-            for v in ("right", "wrong", "handle", "missed", "false positive")
+            for v in ("right", "near", "wrong", "handle", "missed", "false positive")
         }
-        px = np.array([e for r in chosen if r[method]["verdict"] == "right" for e in r[method]["px"] if e is not None])
-        mm = np.array([e for r in chosen if r[method]["verdict"] == "right" for e in r[method]["mm"] if e is not None])
+        good = [r[method] for r in chosen if r[method]["verdict"] in ("right", "near")]
+        px = np.array([e for answer in good for e in answer["px"] if e is not None])
+        mm = np.array([e for answer in good for e in answer["mm"] if e is not None])
         spread = [f"{f(a):.2f}" if a.size else "-" for a in (px, mm) for f in (np.median, np.max)]
         lines.append(
-            f"| {name} | {len(chosen)} | {count['right']} | {count['wrong']} | {count['handle']} | {count['missed']} | "
+            f"| {name} | {len(chosen)} | {count['right']} | {count['near']} | {count['wrong']} | {count['handle']} "
+            f"| {count['missed']} | "
             f"{count['false positive']} | " + " | ".join(spread) + " |"
         )
-    close = [r for r in rows if r["bin"] in BINS[:4] and r[method]["verdict"] == "right"]
-    lines += ["", "Per button, the 24 to 35 cm looks (median px / median mm / max mm):", ""]
+    close = [r for r in rows if r["bin"] in CLOSE and r[method]["verdict"] == "right"]
+    lines += ["", "Per button, the still looks at 24 to 35 cm (median px / median mm / max mm):", ""]
     for i, name in enumerate(dp.NAMES):
         px = np.array([r[method]["px"][i] for r in close if r[method]["px"][i] is not None])
         mm = np.array([r[method]["mm"][i] for r in close if r[method]["mm"][i] is not None])
@@ -114,10 +123,13 @@ def main():
     cli.add_argument("out", type=Path)
     cli.add_argument("--weights")
     cli.add_argument("--conf", type=float, default=0.5)
+    cli.add_argument("--runs", nargs="*", help="only the runs whose name ends with one of these")
     args = cli.parse_args()
     (args.out / "overlays").mkdir(parents=True, exist_ok=True)
     labels = [json.loads(line) for line in (args.real / "labels/labels.jsonl").read_text().splitlines()]
     labels = [row for row in labels if row["bin"] in BINS]
+    if args.runs:
+        labels = [row for row in labels if row["run"].endswith(tuple(args.runs))]
     model = None
     if args.weights:
         from ultralytics import YOLO
@@ -158,7 +170,8 @@ def main():
             verdict, error = judge(row, answers[method])
             px = None if error is None else [None if np.isnan(e) else float(e) for e in error]
             mm = None if px is None else [None if e is None else e * row["z"] / fx * 1000.0 for e in px]
-            entry[method] = dict(verdict=verdict, px=px, mm=mm)
+            points = None if answers[method] is None else np.round(answers[method], 2).tolist()
+            entry[method] = dict(verdict=verdict, px=px, mm=mm, points=points)
             for point in [] if answers[method] is None else answers[method]:
                 cv2.drawMarker(picture, (round(point[0]), round(point[1])), COLOURS[method], cv2.MARKER_CROSS, 7, 1)
         note = " ".join(f"{m}:{entry[m]['verdict']}" for m in methods)
