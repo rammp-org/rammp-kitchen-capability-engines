@@ -53,6 +53,7 @@ is and the gripper as it was (their code's own contract); a cancel stops the mot
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from contextlib import contextmanager
 
 import numpy as np
@@ -68,8 +69,8 @@ CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave t
 # the can's push is guarded (grab_stream): over grab_palm_contact_n within GUARD_LAST_M of its end
 # is the palm on the can, arrived (stop, close); #142's 12 N stop is a failure only before that
 GUARD_LAST_M = 0.03
-# the streamed push and raise checked against the gripper's true size (pre_grasp.SPHERES without
-# cuRobo's buffer) with this margin; PRE_CLEAR_M is for the cuRobo-planned move only
+# the streamed push and raise checked against the gripper's true size (pre_grasp.TRUE_SIZE: its
+# meshes' hulls) with this margin; PRE_CLEAR_M is for the cuRobo-planned move only
 PATH_CLEAR_M = 0.01
 CAN_HEIGHT_FRAC_MAX = 0.7  # height_fracs
 CAN_HEIGHT_FRAC_STEP = 0.05
@@ -205,46 +206,70 @@ def headroom(item, front, cfg, above=None) -> float:
 BACK_WALL_MARGIN_M = 0.005  # an item's far side this close to the back wall's inner face: move it
 BACK_WALL_GAP_M = 0.01  # the moved back wall's inner face this far behind the item's far side
 BACK_WALL_MOVE_MAX_M = 0.08  # further than this: the item reads into the wall, refused
-# the gripper's true-size spheres (pre_grasp.SPHERES, no buffer) reach this far past the tool
-# point along the approach (gen_1_5: arm_robotiq_85_base_link's front ring, 43 mm)
-GRIPPER_AHEAD_M = 0.043
+# how far the gripper at true size (pre_grasp.TRUE_SIZE: its meshes' hulls) reaches past the tool
+# point along the fridge's normal at the can's push end, when it can't be measured (gripper_ahead:
+# no robot model); gen_1_5 measured: 30.4 mm (the open fingertips, the approach tilted 10 deg)
+GRIPPER_AHEAD_M = 0.031
 
 
-def back_wall_fit(item, front, cfg):
-    """(cfg, note): with the back wall measured at the scan (cfg "back_wall_measured_m", set by
-    the views: arm_views.apply_back_wall), cfg as it is: the measurement, not a guess. Else cfg with
-    obstacle_body_depth_m deepened so the back wall's inner face is at least BACK_WALL_GAP_M
-    behind the item's far side (its depth plus its box's depth along n; chair 12-08: can_1 2.5 cm
-    into the modelled wall) and, for a can, GRIPPER_AHEAD_M + PATH_CLEAR_M behind the push's end
-    (the gripper at true size past the tool point; chair 12-08: its spheres 11 mm into the wall
-    moved for the can alone); note '' when it is not moved. GrabRefused when the move would be
-    more than BACK_WALL_MOVE_MAX_M."""
+def gripper_ahead(grasp, arm, item, front, cfg) -> tuple:
+    """(m, how): how far the gripper (pre_grasp.Gripper: its meshes' hulls, open) reaches past
+    the tool point along the fridge's normal, the tool turned as #142 grasps this can; or
+    GRIPPER_AHEAD_M and why not, when there is no robot model or #142 to ask."""
+    try:
+        n = heading(front)
+        yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
+        _, _, _, R = grasp.can_targets(can_centre(item, front, cfg), yaw)
+        return _gripper(arm.robot_description()).ahead(R, n), "measured at the push's end"
+    except Exception as exc:  # noqa: BLE001 -- the constant stands in
+        return GRIPPER_AHEAD_M, f"GRIPPER_AHEAD_M ({exc!r})"
+
+
+@lru_cache(maxsize=2)
+def _gripper(urdf: str):
+    from grab_container import route_check
+
+    from .pre_grasp import Gripper
+
+    return Gripper(urdf, route_check.ToolModel(urdf).fk)
+
+
+def back_wall_fit(item, front, cfg, ahead=GRIPPER_AHEAD_M):
+    """(cfg, note): the back wall in use (the model's, or the one measured at the scan:
+    arm_views.apply_back_wall) can't be in front of the item: the item is there. When its inner
+    face is in front of the item's back + BACK_WALL_GAP_M (its depth plus its box's depth along
+    n; chair 12-08: can_1 3.3 cm past the model's wall) or, for a can, in front of the gripper's
+    reach at the push's end + PATH_CLEAR_M (`ahead`: gripper_ahead), obstacle_body_depth_m is
+    moved back to the further of the two. note '' when it is not moved. GrabRefused when that
+    puts it more than BACK_WALL_MOVE_MAX_M behind the model's wall (back_wall_model_depth_m when
+    the measured one is in use)."""
     from .items import to_front
 
-    if cfg.get("back_wall_measured_m") is not None:
-        return cfg, ""
     depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
+    model = float(cfg.get("back_wall_model_depth_m", depth))
     inner = depth - wall
     centre_depth = float(to_front(front, np.asarray(item.center, dtype=float))[0])
     far = max(float(item.depth) + float(item.size[0]), centre_depth + 0.5 * float(item.size[0]))
-    need = far + BACK_WALL_GAP_M
+    need, reach = far + BACK_WALL_GAP_M, None
     if route_of(item) == CAN:
-        end = float(to_front(front, can_point(item, front, cfg))[0])
-        need = max(need, end + GRIPPER_AHEAD_M + PATH_CLEAR_M)
-    if need <= inner and far <= inner - BACK_WALL_MARGIN_M:
+        reach = float(to_front(front, can_point(item, front, cfg))[0]) + float(ahead)
+        need = max(need, reach + PATH_CLEAR_M)
+    if need <= inner:
         return cfg, ""
-    move = need - inner
-    if move > BACK_WALL_MOVE_MAX_M:
+    if need + wall - model > BACK_WALL_MOVE_MAX_M:
         raise GrabRefused(
             f"the {item.cls} reads {(far - inner) * 100:.1f} cm into the back wall (its far side "
-            f"{far:.3f} m in, the wall's face {inner:.3f} m)"
+            f"{far:.3f} m in, the wall's face {inner:.3f} m, the model's "
+            f"{model - wall:.3f} m)"
         )
+    which = "measured" if cfg.get("back_wall_measured_m") is not None else "model's"
     note = (
-        f"the back wall moved {move * 100:.1f} cm back for {item.item_id} (not measured: its far "
-        f"side {far:.3f} m in, the gripper's front at the push's end {need - PATH_CLEAR_M:.3f} m"
-        f" for a can, the wall's face was {inner:.3f} m)"
+        f"the back wall moved {(need - inner) * 100:.1f} cm back for {item.item_id}: the "
+        f"{which} face {inner:.3f} m in was in front of the {item.cls}'s back {far:.3f} m"
+        + ("" if reach is None else f" or the gripper's reach at the push's end {reach:.3f} m")
+        + f"; now {need:.3f} m ({(need + wall - model) * 100:+.1f} cm from the model's)"
     )
-    return {**cfg, "obstacle_body_depth_m": depth + move}, note
+    return {**cfg, "obstacle_body_depth_m": need + wall}, note
 
 
 def above_note(item, front, cfg, above) -> str:
@@ -276,7 +301,7 @@ def can_centre(item, front, cfg) -> np.ndarray:
 
 
 def gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log) -> list:
-    """`fracs` from the lowest whose push and raise keep the gripper (its true-size spheres, fixed
+    """`fracs` from the lowest whose push and raise keep the gripper (its meshes' hulls, fixed
     on the tool: no IK) PATH_CLEAR_M off the true boxes: the pre-grasp search at a height where
     the gripper can't pass is seconds spent for nothing (twin cp4 at 60 %: 1.3 s). All of them
     when none does (the search says why)."""
@@ -312,9 +337,10 @@ def gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log) -> l
 
 def height_fracs(frac: float) -> list:
     """The heights up the can tried for its grasp, lowest first: grab_can_height_frac, then in
-    CAN_HEIGHT_FRAC_STEP steps up to CAN_HEIGHT_FRAC_MAX (the twin's proven 70 %). 60 % with the
-    pads 1.5 cm past the axis puts the gripper's lower edge 3-5 mm off the shelf under the can at
-    true size, under PATH_CLEAR_M (gen_1_5's model, the twin's cp4 can and the chair's)."""
+    CAN_HEIGHT_FRAC_STEP steps up to CAN_HEIGHT_FRAC_MAX (the twin's proven 70 %). At true size
+    (pre_grasp.TRUE_SIZE) 60 % with the pads 1.5 cm past the axis keeps the gripper 45 mm off the
+    shelf under twin cp4's can; cuRobo's goal check on the pre-grasp (its spheres) may still pass
+    it over for a higher one."""
     out = [frac]
     while out[-1] + CAN_HEIGHT_FRAC_STEP <= CAN_HEIGHT_FRAC_MAX + 1e-9:
         out.append(round(out[-1] + CAN_HEIGHT_FRAC_STEP, 3))
@@ -557,12 +583,17 @@ def grab_selected(
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
-    cfg, moved = back_wall_fit(item, front, cfg)
-    if moved:
-        log(f"grab: {moved}")
     if libs is None and presolve is None:
         presolve = presolve_pres
     grasp, take_out, place_motion, collision_world = libs or _libs()
+    ahead = GRIPPER_AHEAD_M
+    if route_of(item) == CAN:
+        ahead, how = gripper_ahead(grasp, arm, item, front, cfg)
+        log(f"grab: the gripper reaches {ahead * 1000:.0f} mm past the tool point into the fridge "
+            f"({how})")  # fmt: skip
+    cfg, moved = back_wall_fit(item, front, cfg, ahead)
+    if moved:
+        log(f"grab: {moved}")
     route = route_of(item)
     clear = float(cfg["grab_curobo_shelf_clear_m"])
     if world is not None and not world.push(

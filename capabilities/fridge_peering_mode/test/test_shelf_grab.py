@@ -757,32 +757,48 @@ def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_p
     assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame
 
 
-def test_the_back_wall_moves_behind_a_can_and_the_gripper_past_it_up_to_8_cm_unless_measured():
-    """Chair 12-08: can_1 re-measured with its far side 2.5 cm past the modelled back wall's face,
-    and the gripper's spheres 11 mm into the wall moved 1 cm behind it. Not measured: the wall
-    moves behind the can's far side and the gripper's front at the push's end (the tool point
-    +1.5 cm past the axis, GRIPPER_AHEAD_M past that) with PATH_CLEAR_M; past 8 cm, refused.
-    Measured at the scan: as it is."""
+def test_the_back_wall_moves_behind_the_can_and_the_gripper_past_it_up_to_8_cm():
+    """The wall in use (the model's or the measured one) can't be in front of the can: it moves
+    back behind the can's back + 1 cm and the gripper's reach at the push's end (the tool point
+    +1.5 cm past the axis, `ahead` past that along the normal) + PATH_CLEAR_M; more than 8 cm
+    behind the model's, refused."""
     inner = CFG["obstacle_body_depth_m"] - CFG["obstacle_wall_m"]
-    clear = item("can", depth=inner - 0.066 - 0.06)  # 6 cm off the wall: as it is
+    clear = item("can", depth=inner - 0.066 - 0.07)  # 7 cm off the wall: as it is
     assert sg.back_wall_fit(clear, FRONT, CFG) == (CFG, "")
     end = 0.033 + 0.015 * math.sin(math.radians(sg.CAN_TILT_DEG))  # the push's end past the face
     near_wall = item("can", depth=inner - 0.066 - 0.02)
-    cfg, _ = sg.back_wall_fit(near_wall, FRONT, CFG)
-    move = (inner - 0.086 + end + sg.GRIPPER_AHEAD_M + sg.PATH_CLEAR_M) - inner
-    assert cfg["obstacle_body_depth_m"] == pytest.approx(CFG["obstacle_body_depth_m"] + move)
-    deep = item("can", depth=inner - 0.066 + 0.025, iid="can_1")
-    cfg, note = sg.back_wall_fit(deep, FRONT, CFG)
-    assert cfg["obstacle_body_depth_m"] == pytest.approx(
-        CFG["obstacle_body_depth_m"] + move + 0.045
-    )
-    assert (
-        "back wall moved 6.0 cm back for can_1" in note and CFG["obstacle_body_depth_m"] == 0.3683
-    )
+    cfg, _ = sg.back_wall_fit(near_wall, FRONT, CFG, ahead=0.051)
+    reach = inner - 0.086 + end + 0.051
+    assert cfg["obstacle_body_depth_m"] - CFG["obstacle_wall_m"] == pytest.approx(reach + 0.01)
     with pytest.raises(sg.GrabRefused, match="into the back wall"):
         sg.back_wall_fit(item("can", depth=inner + 0.02), FRONT, CFG)
-    measured = {**CFG, "back_wall_measured_m": inner}
-    assert sg.back_wall_fit(deep, FRONT, measured) == (measured, "")
+    # a measured wall moves too, its cap from the model's
+    measured = {**CFG, "back_wall_measured_m": inner + 0.05, "back_wall_model_depth_m": 0.3683,
+                "obstacle_body_depth_m": 0.3683 + 0.05}  # fmt: skip
+    deep = item("can", depth=inner - 0.03)  # the gripper's reach 7.9 cm past the model's face
+    cfg, note = sg.back_wall_fit(deep, FRONT, measured, ahead=0.051)
+    assert "measured face" in note and cfg["obstacle_body_depth_m"] - 0.3683 <= 0.08
+    with pytest.raises(sg.GrabRefused):
+        sg.back_wall_fit(item("can", depth=inner + 0.05), FRONT, measured, ahead=0.051)
+
+
+def test_the_chairs_can_3_3_cm_past_the_models_wall_moves_it_back():
+    """Chair 12-08, can_1's last look: its face 0.2949 m in, its back (66 mm) 0.361 m; the model's
+    wall face 0.328 m: 3.3 cm in front of the can. The wall goes behind the can's back and the
+    gripper's reach at the push's end, + 1 cm, and the note says so."""
+    front = {**FRONT, "origin": np.array([0.630, 0.19, 0.27])}
+    can = item("can", depth=0.2949, front=front, iid="can_1")
+    cfg0 = {**CFG, "obstacle_wall_m": 0.0403}  # the model's face at 0.328
+    inner = cfg0["obstacle_body_depth_m"] - cfg0["obstacle_wall_m"]
+    back = 0.2949 + 0.066
+    assert back - inner == pytest.approx(0.033, abs=0.001)
+    cfg, note = sg.back_wall_fit(can, front, cfg0, ahead=sg.GRIPPER_AHEAD_M)
+    end = 0.2949 + 0.033 + 0.015 * math.sin(math.radians(sg.CAN_TILT_DEG))
+    reach = end + sg.GRIPPER_AHEAD_M
+    new = cfg["obstacle_body_depth_m"] - cfg0["obstacle_wall_m"]
+    assert new == pytest.approx(max(back, reach) + 0.01)
+    assert "model's face 0.328 m in was in front of the can's back 0.361 m" in note, note
+    assert "can_1" in note
 
 
 class _Stream:

@@ -252,7 +252,12 @@ def apply_back_wall(cfg, measured, log) -> dict:
             else f"using {use:.3f}" + (" (capped at 8 cm)" if abs(diff) > BACK_WALL_CAP_M else "")
         )
     )
-    return {**cfg, "obstacle_body_depth_m": use + wall, "back_wall_measured_m": face}
+    return {
+        **cfg,
+        "obstacle_body_depth_m": use + wall,
+        "back_wall_measured_m": face,
+        "back_wall_model_depth_m": depth,
+    }
 
 
 class Scanner:

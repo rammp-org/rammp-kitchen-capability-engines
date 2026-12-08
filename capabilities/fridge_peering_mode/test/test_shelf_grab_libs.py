@@ -316,9 +316,9 @@ def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, m
     assert [label for label, c in CHECKED if c is not None] == ["push", "raise"], w
     # the raise is 1.5 cm (grab_raise_m): J4 stays bent, nothing cut
     assert not any(m.startswith("grab: the raise cut") for m in logs), logs
-    # 60 % up with the pads 1.5 cm past the axis is 3-5 mm off the shelf at true size: 65 % or 70 %
-    assert any(m.startswith("grab: the can grasped 65% up") or m.startswith(
-        "grab: the can grasped 70% up") for m in logs), logs  # fmt: skip
+    # 60 % up, the pads 1.5 cm past the axis: the gripper at true size (its meshes' hulls) clears
+    # the shelf (cuRobo's spheres had it 3-5 mm off: twin ip1 measured them 47 mm low)
+    assert not any("had no clear pre-grasp" in m for m in logs), logs
 
 
 # ------------------------------------------------------------------ the twin, 12-08 (gengar)
@@ -417,3 +417,23 @@ def test_a_refused_curobo_plan_moves_to_the_next_candidate(model, monkeypatch):
     )
     assert isinstance(out, dict), out
     assert len(arm.planned) == 2 and not np.allclose(arm.planned[0], arm.planned[1])
+
+
+def test_the_true_size_gripper_matches_the_twin_at_ip1s_push_end():
+    """Twin ip1 (59059b8, cp4's can at 70 %, depth -0.01): at the push's end the Robotiq base's
+    mesh was 68.0 mm over the glass shelf (MuJoCo, the twin's meshes). cuRobo's spheres say 21 mm
+    (the base link's ring 45 mm out across the jaw); the meshes' hulls (TRUE_SIZE) agree."""
+    from fridge_peering_mode import pre_grasp as pg
+
+    q = [0.225659, 0.006158, 2.516513, -1.354885, -1.168002, 0.404625, 2.854404]
+    lo, hi = np.array([0.7937, -0.0229, 0.3816]), np.array([1.0856, 0.3427, 0.3876])
+    shelf = {"name": "shelf", "position": ((lo + hi) / 2).tolist(), "rpy_deg": [0, 0, 0],
+             "dims": (hi - lo).tolist()}  # fmt: skip
+    urdf = open(URDF).read()
+    p, R, _, _ = route_check.ToolModel(urdf).fk(np.asarray(q))
+    assert p == pytest.approx([0.9236, 0.11979, 0.47695], abs=5e-4)
+    true = pg.clearance(pg.Spheres(urdf, pg.TRUE_SIZE, buffer=0.0), q, [shelf])
+    assert true[0] == pytest.approx(0.068, abs=0.002) and "robotiq_85_base_link" in true[1]
+    assert pg.clearance(pg.Spheres(urdf, buffer=0.0), q, [shelf])[0] < 0.025
+    g = pg.Gripper(urdf, route_check.ToolModel(urdf).fk)
+    assert g.clearance(p, R.as_matrix(), [shelf])[0] == pytest.approx(true[0], abs=1e-4)
