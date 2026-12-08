@@ -88,6 +88,9 @@ FRIDGE_DOOR_GAP = (
     "not checked at all. Set fridge_accept_unmodeled_door:=true only for an attended run with a clear path"
 )
 
+GRIPPER_FULL_RAD = 0.8  # the 2F-85 knuckle's travel (the URDF's limit) = gripper position 1.0 (closed)
+CAVITY_OBSTACLES_FILE = "last_cavity_obstacles.json"  # in state_dir: the boxes _cavity_world sends the planner
+
 # ROS parameter -> default.
 PARAMS = {
     "allow_execute": False,
@@ -99,9 +102,33 @@ PARAMS = {
     "microwave_wall_m": 0.02,
     "microwave_panel_width_m": 0.127,
     "microwave_border_m": 0.0254,
+    # take_out with the whole cavity in cuRobo's world (collision_world, "the whole cavity"): the floor, glass,
+    # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
+    "cavity_model": True,
+    # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
+    # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
+    # holder's brim; 20 deg leaves 7.6 mm in the PyBullet check, twin run 2026-12-04)
+    "cavity_pitch_deg": 20.0,
+    # ... the tool this far (m) along the line in from the brim's front edge (negative: short of it): the holder's
+    # wall is 23.5 mm inside the brim's edge, and the fingertips reach ~35 mm past the tool (twin: 0 put the lower
+    # pad on the wall; -0.015 left 7.9 mm)
+    "cavity_grasp_depth": -0.015,
+    # ... the gripper closed to this (0 open .. 1 closed) before the reach in: 0.5 = knuckle 0.4 rad, fingertips
+    # ~43 mm apart round the 3.8 mm brim
+    "cavity_grip_open": 0.5,
+    # ... the raise after the close (m): 2 cm brings the closed hand within ~4 mm of the ceiling
+    "cavity_lift": 0.01,
+    # ... the hull at least this far (m) off the glass and the ceiling at the chosen tool height
+    "cavity_margin": 0.005,
+    # ... the detected container point at most this far (m) from the brim height the microwave model gives
+    "cavity_brim_tol": 0.04,
+    # ... the line in along the oven's axis ("oven") or the hand's heading at take_home_joints ("home")
+    "cavity_heading": "oven",
     "record_bag": True,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
+    # a run's bag stops taking camera sets and overlays at this size (MB); state, TF and logs still go in
+    "bag_max_mb": 500.0,
     # flange face to the closed fingertips (m)
     "flange_to_tip": place_motion.FLANGE_TO_TIP,
     # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
@@ -391,11 +418,9 @@ class Capability(CapabilityEngine):
         except ImportError as exc:
             raise EngineError("recording", f"rosbag dependencies unavailable: {exc}", recoverable=True) from exc
         c = self.cfg
-        camera = (
-            (c["wrist_topics"][0], c["wrist_topics"][2], c["wrist_topics"][1])
-            if action_id == "take_out"
-            else (microwave_detection.SAM3_IMAGE_TOPIC, c["camera_info_topic"], c["depth_topic"])
-        )
+        take = action_id == "take_out"
+        scene = (microwave_detection.SAM3_IMAGE_TOPIC, c["camera_info_topic"], c["depth_topic"])
+        camera = (c["wrist_topics"][0], c["wrist_topics"][2], c["wrist_topics"][1]) if take else scene
         try:
             recorder = RunBag(
                 self,
@@ -406,14 +431,31 @@ class Capability(CapabilityEngine):
                 camera,
                 frame_hz=c["bag_frame_hz"],
                 state_hz=c["bag_state_hz"],
+                # take_out: the scene camera too (the cavity fit), and every wrist frame SAM3 segmented (its overlay)
+                cameras=[scene] if take else [],
+                sam3_overlay=rim_detection.OVERLAY_TOPIC if take else None,
+                max_mb=c["bag_max_mb"],
             )
         except RecordingError as exc:
             raise EngineError("recording", str(exc), recoverable=True) from exc
-        with recorder:
-            self.get_logger().info(f"run bag: {recorder.path}")
-            result = self._execute_behavior(action_id, params, ctx)
-            recorder.result = json.loads(json.dumps(result, default=_json_default))
-        return {**result, "bag_path": str(recorder.path), "recording_errors": list(recorder.errors)}
+        self._run = recorder
+        try:
+            with recorder:
+                self.get_logger().info(f"run bag: {recorder.path}")
+                if take:
+                    recorder.copy_file(c["door_geometry_file"], "inputs/door.json")
+                recorder.copy_dir(Path(c["planner_config"]).parent, "inputs/curobo")
+                result = self._execute_behavior(action_id, params, ctx)
+                recorder.result = json.loads(json.dumps(result, default=_json_default))
+        finally:
+            self._run = None
+        return {**result, "bag_path": str(recorder.path), "recording_errors": recorder.recording_errors}
+
+    def _run_save(self, name, data):
+        """Recording hook: `data` (a detection, the cavity grasp, ...) into the running action's record, if any."""
+        run = getattr(self, "_run", None)
+        if run is not None:
+            run.save(name, data)
 
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
@@ -511,6 +553,9 @@ class Capability(CapabilityEngine):
                                 )
                                 self.get_logger().info(log_message)
 
+                            # the finger states every in-cavity path is checked with (the cavity model sets the
+                            # reach in's opening and the closed hand)
+                            scene.setdefault("fingers", (False, True))
                             scene["check_path"] = lambda phase, qs: collision_world.check_local_path(
                                 checker,
                                 qs,
@@ -520,6 +565,7 @@ class Capability(CapabilityEngine):
                                 ctx.checkpoint,
                                 phase,
                                 report_clearance,
+                                fingers=scene["fingers"],
                             )
                             return {
                                 **self._take_out(
@@ -647,8 +693,19 @@ class Capability(CapabilityEngine):
         self._save("camera_alignment/comparison.json", result)
         return result
 
-    def _diagnose_grasp(self, model, ctx, log):
+    def _staged_plan(self):
+        """The last take_out stop_after_first_insertion record. Refused if it was planned with the cavity model: the
+        staged actions rebuild a level, open-handed grasp and check it with padded boxes (cavity_model:=false only)."""
         saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        if saved["summary"].get("cavity_model"):
+            raise place_motion.Refused(
+                "the saved first insertion was planned with the cavity model (pitched hand, gripper part-closed): the "
+                "staged grasp actions support only cavity_model:=false -- nothing moved"
+            )
+        return saved
+
+    def _diagnose_grasp(self, model, ctx, log):
+        saved = self._staged_plan()
         summary, c = saved["summary"], self.cfg
         q = np.asarray(self.arm.raw_joints(), dtype=float)
         T = model.fk(q)
@@ -713,7 +770,7 @@ class Capability(CapabilityEngine):
         """Continue the staged grasp without homing or repeating insertion."""
         import yaml
 
-        saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        saved = self._staged_plan()
         summary, c = saved["summary"], dict(self.cfg)
         q = np.asarray(self.arm.raw_joints(), dtype=float)
         start = model.fk(q)[:3, 3]
@@ -807,7 +864,7 @@ class Capability(CapabilityEngine):
 
     def _move_to_grasp(self, model, execute, ctx, log):
         """Continue only the last saved first insertion to its grasp; never close."""
-        saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        saved = self._staged_plan()
         summary, c = saved["summary"], self.cfg
         cand = take_out.grasp_pose(
             model,
@@ -1008,13 +1065,18 @@ class Capability(CapabilityEngine):
             log,
             ctx.checkpoint,
         )
+        self._run_save("container", rim)
         height_offset_m = float(height_offset_m)
         if not np.isfinite(height_offset_m):
             raise place_motion.Refused("height_offset_m must be finite")
-        log(f"grasp height: {c['grasp_up']:.3f} m + {height_offset_m:.3f} m offset")
-        cand = take_out.grasp_pose(
-            model, q0, rim["point"], c["reach_in"], c["grasp_depth"], c["grasp_up"] + height_offset_m
-        )
+        cavity_info = None
+        if scene and "cavity" in scene:
+            cand, c, cavity_info = self._cavity_grasp(model, q0, rim, scene, c, log)
+        else:
+            log(f"grasp height: {c['grasp_up']:.3f} m + {height_offset_m:.3f} m offset")
+            cand = take_out.grasp_pose(
+                model, q0, rim["point"], c["reach_in"], c["grasp_depth"], c["grasp_up"] + height_offset_m
+            )
         ctx.progress("plan", 0.0)
         ctx.checkpoint()
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
@@ -1030,6 +1092,8 @@ class Capability(CapabilityEngine):
                 first_insertion_target=(
                     np.asarray(cand["target"]) - c["impedance_in"] * np.asarray(cand["heading"])
                 ).tolist(),
+                # the staged actions (diagnose_grasp, move_to_grasp, finish_grasp) refuse a cavity-model plan
+                cavity_model=cavity_info,
             )
             self._save(
                 "plans/first_insertion_latest.json",
@@ -1046,6 +1110,7 @@ class Capability(CapabilityEngine):
             home_joints=list(c["take_home_joints"]),
             obstacle_update=scene["message"] if scene else None,
             microwave_collision_model=scene["metadata"] if scene else None,
+            cavity_model=cavity_info,
             approach_collision_checked=True,
             insertion_collision_checked=scene is not None,
             lift_collision_checked=scene is not None,
@@ -1120,6 +1185,7 @@ class Capability(CapabilityEngine):
                 log,
                 checkpoint=ctx.checkpoint,
             )
+            self._run_save("cavity_locate", loc)  # the fit and its frame: depth, SAM3 mask, K, camera pose
             ctx.checkpoint()
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(
@@ -1128,26 +1194,44 @@ class Capability(CapabilityEngine):
                 c["microwave_border_m"],
                 c["microwave_wall_m"],
             )
-            boxes = collision_world.shell_boxes(
-                oven,
-                outer,
-                microwave_detection.OPENING,
-                microwave_detection.DEPTH,
-                microwave_detection.RECESS,
-                c["microwave_wall_m"],
-            )
-            boxes.append(
-                collision_world.door_box(
+            cavity = bool(c["cavity_model"])
+            if cavity:
+                if c["cavity_heading"] not in ("oven", "home"):
+                    raise ValueError(f"cavity_heading must be 'oven' or 'home', not {c['cavity_heading']!r}")
+                # the planner's padding and gripper spheres (_cavity_grasp, _cavity_world), read before anything moves
+                padding, robot_yaml, no_pad = collision_world.planner_settings(c["planner_config"])
+                planner = dict(padding=padding, no_pad=no_pad, spheres=collision_world.robot_spheres(robot_yaml))
+                # true size: what the PyBullet check measures against, and (padded as usual) cuRobo's world until
+                # the take-out knows its hand pose and pushes the compensated one (_cavity_world)
+                boxes = collision_world.cavity_boxes(
                     oven,
-                    door,
-                    c["door_open_angle_deg"],
-                    c["door_alignment_m"],
-                    c["door_alignment_deg"],
                     microwave_detection.OPENING,
-                    outer,
+                    microwave_detection.DEPTH,
                     microwave_detection.RECESS,
+                    microwave_detection.FLOOR,
+                    outer,
+                    c["microwave_wall_m"],
                 )
+            else:
+                boxes = collision_world.shell_boxes(
+                    oven,
+                    outer,
+                    microwave_detection.OPENING,
+                    microwave_detection.DEPTH,
+                    microwave_detection.RECESS,
+                    c["microwave_wall_m"],
+                )
+            door_box = collision_world.door_box(
+                oven,
+                door,
+                c["door_open_angle_deg"],
+                c["door_alignment_m"],
+                c["door_alignment_deg"],
+                microwave_detection.OPENING,
+                outer,
+                microwave_detection.RECESS,
             )
+            boxes.append(door_box)
             metadata = dict(
                 outer_bounds=outer,
                 opening_corners=loc["fit"]["opening_corners"],
@@ -1164,10 +1248,137 @@ class Capability(CapabilityEngine):
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise collision_world.InvalidGeometry(f"microwave collision model unavailable: {error}") from error
         self._save("last_microwave_scene.json", metadata)
-        log("microwave collision model: shell, control panel, left door")
+        log(
+            "microwave collision model: "
+            + ("the whole cavity, true size, padded" if cavity else "shell, control panel, left door")
+        )
         ctx.checkpoint()
         with collision_world.loaded_obstacles(self.arm, boxes, log) as message:
-            yield dict(message=message, metadata=metadata)
+            scene = dict(message=message, metadata=metadata)
+            if cavity:
+                scene["cavity"] = dict(oven=oven, outer=outer, door_box=door_box, **planner)
+            yield scene
+
+    def _cavity_world(self, scene, comp_down, comp_up, log):
+        """Make cuRobo's boxes the cavity with its floor lowered by comp_down and ceiling raised by comp_up, pre-shrunk
+        by the planner's padding (so cuRobo sees it unpadded), the door padded as usual: they replace the true-size
+        ones (set_obstacles; the scene's loaded_obstacles still clears them at its end). Returns its message."""
+        c, cav = self.cfg, scene["cavity"]
+        padding = cav["padding"]
+        boxes = collision_world.cavity_boxes(
+            cav["oven"],
+            microwave_detection.OPENING,
+            microwave_detection.DEPTH,
+            microwave_detection.RECESS,
+            microwave_detection.FLOOR,
+            cav["outer"],
+            c["microwave_wall_m"],
+            comp_down,
+            comp_up,
+        )
+        # under the names the planner holds them by: its no_pad_names are matched on those
+        pushed = collision_world.pre_shrink(
+            collision_world.planner_boxes(boxes), padding, cav["no_pad"]
+        ) + collision_world.planner_boxes([cav["door_box"]])
+        self._save(  # before it is sent: a refusal keeps what was asked
+            CAVITY_OBSTACLES_FILE,
+            dict(obstacles=pushed, sphere_compensation_m=[comp_down, comp_up], planner_padding_m=padding),
+        )
+        ok, message = self.arm.set_obstacles(pushed)
+        if not ok:
+            raise collision_world.InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
+        log(
+            f"cavity for cuRobo: floor -{comp_down * 100:.1f} cm, ceiling +{comp_up * 100:.1f} cm, unpadded via "
+            f"-{padding * 100:.0f} cm per side ({message})"
+        )
+        return message
+
+    def _cavity_grasp(self, model, q0, rim, scene, c, log):
+        """The take-out's grasp with the whole cavity modelled: (cand, cfg, info).
+
+        The tool goes to the brim's mid-plane, BRIM_ABOVE_GLASS over the model's glass (the detection only checks that
+        height and gives the brim's front: wrist-camera depth on the black brim is too thin to trust for height), the
+        hand pitched cavity_pitch_deg nose-down with the gripper closed to cavity_grip_open, the line in along the
+        oven's axis. The hull of that hand must fit between the glass and the ceiling there with cavity_margin, and the
+        brim between the fingertips with 1 cm to spare; otherwise refused. Then cuRobo's world becomes the cavity
+        compensated for its spheres at this hand pose (_cavity_world), and every in-cavity path is checked at this
+        finger opening and closed."""
+        oven = scene["cavity"]["oven"]
+        glass_z = float(oven.floor_z)
+        ceiling_z = float(oven.b0[2] + microwave_detection.OPENING[1])
+        brim_z = glass_z + collision_world.BRIM_ABOVE_GLASS
+        point = np.asarray(rim["point"], dtype=float)
+        off = float(point[2] - brim_z)
+        if abs(off) > c["cavity_brim_tol"]:
+            raise place_motion.Refused(
+                f"the container's detected point is {off * 100:+.1f} cm off the brim height the microwave model gives "
+                f"(glass + {collision_world.BRIM_ABOVE_GLASS * 100:.1f} cm): not standing on the glass, or a wrong "
+                "microwave fit -- not reaching in"
+            )
+        heading = oven.n if c["cavity_heading"] == "oven" else None
+        cand = take_out.grasp_pose(
+            model,
+            q0,
+            np.r_[point[:2], brim_z],
+            c["reach_in"],
+            c["cavity_grasp_depth"],
+            0.0,
+            c["cavity_pitch_deg"],
+            heading,
+        )
+        knuckle = float(c["cavity_grip_open"]) * GRIPPER_FULL_RAD
+        q_g = model.ik(cand["target"], cand["quat"], q0)
+        if q_g is None:
+            raise place_motion.Refused("no arm configuration reaches the grasp pose -- not reaching in")
+        extent = collision_world.hand_extent(model, q_g, knuckle, scene["cavity"]["spheres"])
+        lo, hi = collision_world.tool_band(glass_z, ceiling_z, extent, c["cavity_margin"])
+        z = float(cand["target"][2])
+        gap = collision_world.finger_gap(model, q_g, knuckle)
+        info = dict(
+            glass_z=round(glass_z, 4),
+            ceiling_z=round(ceiling_z, 4),
+            brim_z=round(brim_z, 4),
+            detected_point_minus_brim_m=round(off, 4),
+            pitch_deg=float(c["cavity_pitch_deg"]),
+            grip_open=float(c["cavity_grip_open"]),
+            fingertip_gap_m=round(gap, 4),
+            hull_down_up_m=[round(extent[0], 4), round(extent[1], 4)],
+            spheres_down_up_m=[round(extent[2], 4), round(extent[3], 4)],
+            tool_band_m=[round(lo, 4), round(hi, 4)],
+            tool_z=round(z, 4),
+        )
+        log(f"cavity grasp: {json.dumps(info)}")
+        self._run_save("cavity_grasp", info)
+        if not lo <= z <= hi:
+            raise place_motion.Refused(
+                f"the hand does not fit the cavity at the brim: the tool would be at {(z - glass_z) * 100:.1f} cm "
+                f"over the glass, the hand needs {(lo - glass_z) * 100:.1f}..{(hi - glass_z) * 100:.1f} cm -- not "
+                "reaching in"
+            )
+        if gap / 2 - collision_world.BRIM_THICKNESS / 2 < 0.01:
+            raise place_motion.Refused(
+                f"the fingertips are {gap * 1000:.0f} mm apart at cavity_grip_open {c['cavity_grip_open']:.2f}: too "
+                "close round the brim -- not reaching in"
+            )
+        comp = collision_world.sphere_compensation(extent)
+        info["sphere_compensation_m"] = [round(comp[0], 4), round(comp[1], 4)]
+        scene["message"] = self._cavity_world(scene, comp[0], comp[1], log)
+        # in state_dir: the plan's microwave_collision_model is the true-size one
+        info["planner_obstacles"] = CAVITY_OBSTACLES_FILE
+        scene["fingers"] = (knuckle, True)
+
+        def grip_measured(position):
+            # the gripper may stop more open than asked (take_out.set_gripper accepts OPEN_EXTRA more): from here on
+            # the in-cavity paths are checked at the opening it reports (run_take_out re-checks the planned ones)
+            scene["fingers"] = (float(position) * GRIPPER_FULL_RAD, True)
+
+        c = {
+            **c,
+            "grip_open": float(c["cavity_grip_open"]),
+            "take_lift": float(c["cavity_lift"]),
+            "grip_measured": grip_measured,
+        }
+        return cand, c, info
 
     def _oven_obstacles(self, ctx, log):
         """Locate the oven and build its local and planner obstacle boxes."""
@@ -1221,9 +1432,12 @@ class Capability(CapabilityEngine):
         try:
             path = self.state_dir / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(record, indent=1, default=_json_default))
+            text = json.dumps(record, indent=1, default=_json_default)
+            path.write_text(text)
         except OSError as e:
             raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
+        if getattr(self, "_run", None) is not None:  # recording hook: every save of the run, in order
+            self._run.save_text(name, text)
 
 
 def main():

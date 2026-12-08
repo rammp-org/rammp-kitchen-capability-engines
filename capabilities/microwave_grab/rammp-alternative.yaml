@@ -22,7 +22,8 @@ container:
   # executable itself: never `ros2 launch`, which rejects them, nor `ros2 run`,
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/microwave_grab/lib/microwave_grab/microwave_grab_node"]
-  # state_dir: the plans, the start position and the descent recordings, kept across restarts.
+  # state_dir: the plans, the start position, the descent recordings and each action's run record (runs/:
+  # bag, run.json, inputs, saved files), kept across restarts.
   volumes:
     - ./config/robots/current:/config/robot:ro
     - /tmp/microwave_data:/microwave_data:ro
@@ -40,10 +41,24 @@ params:
   microwave_wall_m: 0.02
   microwave_panel_width_m: 0.127  # 5 inches, to the right of the cavity
   microwave_border_m: 0.0254  # 1 inch, above and below the cavity
+  # take_out with the whole cavity in cuRobo's world, compensated for its gripper spheres (collision_world.py, "the
+  # whole cavity"); false: the shell without floor and back. Reads the planner config and its robot.yaml (the
+  # /config/robot mount above)
+  cavity_model: true
+  cavity_pitch_deg: 20.0  # the hand nose-down for the reach in
+  cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
+  cavity_grasp_depth: -0.015  # the tool short of the brim's front edge
+  cavity_lift: 0.01  # the raise after the close
+  cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
+  cavity_brim_tol: 0.04  # detected container point vs the model's brim height
+  cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
   ui_bridge_node_name: ui_bridge_node
   record_bag: true
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
+  # the run bag stops taking camera sets and SAM3 overlays at this size (MB; ~2.6 MB/s with both cameras at 1 Hz);
+  # state, TF and logs still go in
+  bag_max_mb: 500.0
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
@@ -206,3 +221,13 @@ subscribes:
   - /rosout
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
+  # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
+  # driver's motion goals, this engine's status
+  - /scene_camera/color/image_raw
+  - /setpoint/gripper
+  - /control_status
+  - /stream_status
+  - /execute_joint_trajectory/_action/status
+  - /go_to_joint_config/_action/status
+  - /go_to_joint_configs/_action/status
+  - /microwave_grab/status

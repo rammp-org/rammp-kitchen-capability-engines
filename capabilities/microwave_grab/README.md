@@ -318,7 +318,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                         |
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`          | joint impedance for the lowering, the gripper opening and the release tilt                                   |
 | `flange_to_tip`                                            | 0.17955                                     | flange face to the closed fingertips (m)                                                                     |
-| `state_dir`                                                | /config/microwave_grab                      | plans and the descent recordings                                                                             |
+| `state_dir`                                                | /config/microwave_grab                      | plans, the descent recordings and each action's run record (`runs/`, Per-run recording)                      |
 | `take_approach_speed_scale`                                | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                           |
 | `wrist_topics`                                             | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                     |
 | `container_prompt`, `rim_prompt`                           | the container with its blue sleeve; its rim | take_out: SAM3's prompts                                                                                     |
@@ -363,36 +363,63 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 ## Per-run recording
 
 `record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
-accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
-(sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
-these across container restarts. A successful result includes `bag_path` and
+accepted action (each press of the UI's Grab Tupperware too) creates
+`state_dir/runs/<action>_<UTC timestamp>_<unique id>/`. The existing `state_dir` volume
+keeps it across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Path       | Contents                                                                                                                                                               |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bag/`     | sqlite3 ROS 2 bag (below)                                                                                                                                              |
+| `run.json` | params, the node's config, status (succeeded, failed, cancelled), result or error and traceback, message counts, bag size, SAM3 frames caught, files, recording errors |
+| `inputs/`  | copied at the start: `door.json` (take-out) and the planner config's directory (`planner.yaml`, `robot.yaml`, layers, `world.yaml`)                                    |
+| `files/`   | numbered in save order: every state file the run saved (plans, `last_clearance*.json`, ...) and its detections, JSON with large arrays in a sibling `.npz`             |
 
-Take-out records its configured wrist color image, color calibration and aligned
-depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.
-Place records the scene color, calibration and depth it uses. Images retain their
-original header timestamps and encodings, including raw depth units. These are
-sampled observations, not every exact frame consumed by SAM3.
+`files/` holds, for a take-out: `cavity_locate` (the scene camera's cavity fit and the
+frame it used: depth in metres, SAM3's mask, K, camera pose), `last_microwave_scene`
+(the true-size boxes sent to the planner), `container` (the wrist
+detection: point, per-frame points and depths, mask IoU, rejections), `cavity_grasp`
+(the grasp-height record also logged as "cavity grasp: ..."), `last_cavity_obstacles`
+(the compensated cavity that replaces them in the planner), then the plan and
+clearance records as `_save` writes them. A refusal keeps everything saved up to it.
 
-The bag also subscribes to `/joint_states`, `/ee_state`, `/gripper_state`, `/tf`
-(up to 10 Hz per transform group), `/tf_static`, `/arm/robot_description`,
-`/diagnostics` (1 Hz; errors unthrottled), and `/rosout` (this node's logs and all
-nodes' warnings/errors, unthrottled). Missing publishers produce empty topics,
-without blocking the run. Static-topic QoS is stored for replay. Recorder
-subscriptions belong to the action and do not remain active while idle.
+| Parameter      | Default | Meaning                                                                  |
+| -------------- | ------- | ------------------------------------------------------------------------ |
+| `record_bag`   | `true`  | Record each action; startup failure refuses before motion                |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second, per camera                  |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool, gripper and gripper-command messages per second     |
+| `bag_max_mb`   | `500.0` | Camera sets and overlays stop at this bag size; state, TF and logs don't |
 
-The bag-only `/microwave_grab/run_event` topic stores start settings and the final
-result or exception. `run.json` also stores message counts and any recording I/O
-errors. Failures include a synchronous error log and traceback; cancellation and
-exceptions close the bag just like success. Startup recording errors refuse the
-action; later recording errors are reported without interrupting arm cleanup.
-SIGKILL, power loss, or disk failure can still prevent a clean final bag.
+Take-out records the wrist camera (color, calibration, aligned depth, timestamps within
+50 ms) and the scene camera (SAM3's color topic, calibration, depth: the cavity fit's
+input) at `bag_frame_hz` each, every SAM3 overlay, and for each overlay the wrist set
+SAM3 segmented (the overlay carries its frame's stamp; kept in a ~2 s buffer). Place
+records the scene camera. Images keep their original header timestamps and encodings,
+raw depth units included. SAM3 itself is a service, so its requests and responses are
+not in the bag: the cavity's mask is in `files/`, the container's as the overlay.
+
+The bag also subscribes to `/joint_states`, `/ee_state`, `/gripper_state`,
+`/setpoint/gripper` (all at `bag_state_hz`), `/tf` (up to 10 Hz per transform group),
+`/tf_static`, `/arm/robot_description`, `/control_status`, `/stream_status`, the goal
+status of `/execute_joint_trajectory`, `/go_to_joint_config` and `/go_to_joint_configs`,
+`/microwave_grab/status` (the run's phases), `/diagnostics` (1 Hz; errors unthrottled),
+and `/rosout` (this node's logs and all nodes' warnings/errors, unthrottled). Missing
+publishers produce empty topics, without blocking the run. Static-topic QoS is stored
+for replay. Recorder subscriptions belong to the action and do not remain active while
+idle.
+
+Size: 640x400 color plus depth is ~1.3 MB a set, so ~2.6 MB/s with both cameras at
+1 Hz; a 60-90 s take-out comes to ~160-250 MB (measured 5.4 MB/s in a live DDS test
+with an overlay every 0.7 s, far more than a real detection makes), capped by
+`bag_max_mb`. Side files are a few MB (the cavity frame's `.npz` is the largest).
+
+The bag-only `/microwave_grab/run_event` topic stores start settings, every saved
+file, the cap if reached, and the final result or exception. Failures include a
+synchronous error log and traceback; cancellation and exceptions close the bag just
+like success. Startup recording errors refuse the action; later
+recording errors (bag or side files) are reported in `run.json` without interrupting
+the run or arm cleanup. SIGKILL, power loss, or disk failure can still prevent a clean
+final bag.
 
 Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 
