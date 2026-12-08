@@ -35,6 +35,11 @@ RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wi
 
 COPY capability_engine/ src/capability_engine/
 COPY shared/capability_ui/ src/capability_ui/
+# Grab runs grab_container's grab_can and microwave_grab's take-out as libraries (shelf_grab.py): their packages
+# are built here too. Neither needs the GPU for this: the can's grasp point and the container's rim come from shelf
+# view's own scan (no YOLO, no TensorRT, no GPD), so the image stays on rammp-base.
+COPY capabilities/grab_container/ src/grab_container/
+COPY capabilities/microwave_grab/ src/microwave_grab/
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

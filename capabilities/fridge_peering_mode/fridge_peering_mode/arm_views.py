@@ -58,7 +58,7 @@ from capability_engine import EngineError
 
 from . import geometry as geo
 from . import items as itm
-from . import pan, poses
+from . import pan, poses, shelf_grab
 from .obstacles import fridge_boxes
 
 SAM3_WAIT_S = 2.0  # for the service to be there
@@ -407,6 +407,7 @@ class _ArmMoves:
         self._T_cam_G = None
         self._at = None  # the row shown (None: the scan's end)
         self._looked = 0  # scan views detected in
+        self._rows = []  # the rows prepared (grab_mode "grasp": the shelf over the item)
         self.stills = []  # pan.Still of every scan view detected in, in order
 
     # ------------------------------------------------------------------ frames
@@ -741,6 +742,8 @@ class _ArmMoves:
         return None
 
     def grab(self, item) -> dict:
+        if self._cfg.get("grab_mode", "view") == "grasp":
+            return self._grasp(item)
         q = poses.grab_view(item, self.grab_standoff)
         self._push_world("grab")
         t0 = time.monotonic()
@@ -780,6 +783,34 @@ class _ArmMoves:
             )
             out["wrist_box"] = None if box is None else [round(v, 1) for v in box]
         return out
+
+    def _grasp(self, item):
+        """grab_mode "grasp": the item grabbed by #142's / #146's code (shelf_grab.py). None when
+        nothing moved (the user may choose again); a failure after the arm moved refuses the run,
+        the arm holding."""
+        above = shelf_grab.shelf_above(item, self._rows, float(self._cfg["row_gap_m"]))
+        try:
+            return shelf_grab.grab_selected(
+                item,
+                front=self._front,
+                cfg=self._cfg,
+                arm=self._arm,
+                ctx=self._ctx,
+                log=self._log.info,
+                world=self._world,
+                execute=self.grab_execute,
+                above=above,
+                base_ok=self._base_ok,
+            )
+        except shelf_grab.GrabRefused as exc:
+            self._log.warning(f"grab: {item.item_id} refused, nothing moved: {exc}")
+            return None
+        except shelf_grab.GrabFailed as exc:
+            raise EngineError(
+                "grab_failed",
+                f"grabbing the {item.cls}: {exc} -- the arm holds where it is",
+                recoverable=True,
+            ) from exc
 
     def home(self) -> None:
         self._push_world("home")
@@ -970,6 +1001,7 @@ class PanViews(_ArmMoves):
         self._still_of = {}  # row_id -> index into self.stills
 
     def prepare(self, rows, order) -> dict:
+        self._rows = list(rows)
         why = {}
         for r in rows:
             k = pan.best(self.stills, r.items, self._front)
@@ -1020,6 +1052,7 @@ class ArmViews(_ArmMoves):
         self._lock = threading.Lock()
 
     def prepare(self, rows, order) -> dict:
+        self._rows = list(rows)
         hfov, vfov = self._fov()
         self._push_world("row views")
         for r in rows:
