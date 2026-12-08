@@ -65,7 +65,8 @@ MOVED_M = 0.005  # the chair has started once odometry shows this since its comm
 # s: BaseEstimate's pull onto odometry and the chair's lag (base_close's, but its heading is pulled
 # 5x faster: a heading 1.5 s late puts the gripper ~3 cm off the line 1.2 m ahead of base_link)
 TAU_POS, TAU_YAW, TAU_PLANT = 0.25, 0.3, 0.25
-STILL_MPS = 0.005  # the chair counts as still under this (estimated)
+STILL_MPS = 0.005
+STALL_S = 0.2  # the reference held at its lead limit this long, the tool not following: blocked
 
 
 @dataclass(frozen=True)
@@ -343,6 +344,7 @@ class Corridor:
     min_clear: float = math.inf  # the smallest clearance found (m)
     where: str = ""  # where it was
     checked: int = 0  # (a, b) pairs checked
+    joints: list = field(default_factory=list)  # corridor_back: (a, joints) in the order walked
 
 
 def corridor(
@@ -436,7 +438,7 @@ def corridor_back(
     best, where, k = _pairs(line0, joints, b_now, clearance, step)
     ok = best >= min_clear
     why = "" if ok else f"{best * 100:.1f} cm from {where} (needs {min_clear * 100:.0f} cm)"
-    return Corridor(ok, why, a_now, b_now, line0.s_end, best, where, k)
+    return Corridor(ok, why, a_now, b_now, line0.s_end, best, where, k, joints)
 
 
 def chair_window(ok_at, room: float, p: ApproachParams, step: float = 0.01):
@@ -627,6 +629,7 @@ class Follower:
         self.wz = 0.0  # the chair's turn rate (rad/s), from the estimate
         self._started = None  # (when, odom) the chair's command went non-zero, until it moves
         self.moving = False
+        self.stalled_s = 0.0  # how long the reference has sat at its lead limit
 
     def mount(self):
         """(R, p): arm_mount in odom now, from the estimate."""
@@ -718,8 +721,16 @@ class Follower:
         why = ""
         target = line_S(self.s_cmd)
         err = target - p_tool
+        # blocked: the reference held LEAD_M ahead of the tool in the way it is sent, the tool
+        # not following (the arm against something; the 3 cm tracking stop never sees it, the
+        # reference being held at the tool)
+        lead = (self.s_cmd - s_meas) * (1.0 if self.v >= 0.0 else -1.0)
+        pushing = abs(self.v) > 0.005 or abs(v_t) > 0.005
+        self.stalled_s = self.stalled_s + dt if pushing and lead > 0.8 * LEAD_M else 0.0
         if np.linalg.norm(err) > p.track_stop:
             why = f"the gripper is {np.linalg.norm(err) * 100:.1f} cm off the line"
+        elif self.stalled_s >= STALL_S:
+            why = f"the gripper is blocked ({lead * 100:.1f} cm behind its reference)"
         elif np.linalg.norm(f - self.f0) > p.force_stop:
             why = f"a force of {np.linalg.norm(f - self.f0):.0f} N on the gripper"
         if why:
@@ -778,3 +789,73 @@ def shifted_front(front, delta_S) -> dict:
     out = dict(front)
     out["origin"] = np.asarray(front["origin"], dtype=float) + np.asarray(delta_S, dtype=float)
     return out
+
+
+# ------------------------------------------------------------------ the way back after the grab
+
+GRAB_STILL_RAD_S = math.radians(1.0)  # the arm counts as still under this joint speed
+GRAB_CLOSE_S = 0.3  # a still stretch at least this long before the raise: the gripper closing
+
+
+def grab_return(t, q, p_tool, front, lift_m: float):
+    """The grab's way back, arm only (approach_chair off), from its recording: `t` (N,), `q` (N x 7,
+    unwrapped joints) and `p_tool` (N x 3, arm_mount) sampled while the grab ran (#142's planned
+    move to the pre-grasp, its push, the close, its raise). The raise is the motion after the last
+    still stretch of GRAB_CLOSE_S (the close). The way back, as a recording to reverse
+    (base_follow.reversed_path): the raise down to `lift_m` over where the can was grasped (it
+    stays off the shelf, held), then the push and the planned move as they went, every joint
+    offset by what that lift is in joints (the tool about `lift_m` higher where it went), the
+    offset fading to none between the fridge's front and where the grab started (the
+    intermediate, outside), so it ends on the grab's first joints exactly.
+
+    Returns ([(t, q)] in the order the arm went: reversed it runs from the arm's joints now back
+    to the intermediate, info dict), or (None, why)."""
+    t = np.asarray(t, dtype=float)
+    q = np.asarray(q, dtype=float)
+    p_tool = np.asarray(p_tool, dtype=float)
+    if len(t) < 3:
+        return None, "the grab was not recorded"
+    dt = np.maximum(np.diff(t), 1e-3)
+    moving = np.max(np.abs(np.diff(q, axis=0)), axis=1) / dt > GRAB_STILL_RAD_S
+    if not moving.any():
+        return None, "the grab did not move the arm"
+    i_first = int(np.argmax(moving))  # the sample the first move starts from
+    i_last = int(len(moving) - 1 - np.argmax(moving[::-1])) + 1  # the sample after the last move
+    # the close: the last still stretch of GRAB_CLOSE_S before the last move
+    k_g, run_end = None, None
+    for j in range(i_last - 1, i_first - 1, -1):
+        if moving[j]:
+            if run_end is not None and t[run_end + 1] - t[j + 1] >= GRAB_CLOSE_S:
+                k_g = run_end + 1
+                break
+            run_end = None
+        elif run_end is None:
+            run_end = j
+    fq = itm.to_front(front, p_tool)
+    depth, height = fq[:, 0], fq[:, 2]
+    close_found = k_g is not None
+    if k_g is None:  # no pause seen: the raise starts at the lowest point after the first move
+        k_g = i_first + int(np.argmin(height[i_first : i_last + 1]))
+    raised = height[k_g : i_last + 1] - height[k_g]
+    up = np.nonzero(raised >= lift_m)[0]
+    k_l = k_g + int(up[0]) if len(up) else i_last
+    delta = q[k_l] - q[k_g]
+    d0 = depth[i_first]
+    span = max(-d0, 0.05)
+    out = []
+    for i in range(i_first, k_g):
+        w = min(max((depth[i] - d0) / span, 0.0), 1.0)
+        out.append((float(t[i]), q[i] + w * delta))
+    gap = float(t[k_l] - t[k_g])
+    out += [(float(t[i] - gap), q[i].copy()) for i in range(k_l, i_last + 1)]
+    info = {
+        "raise_m": round(float(height[i_last] - height[k_g]), 3),
+        "kept_m": round(float(height[k_l] - height[k_g]), 3),
+        "offset_deg": round(float(np.degrees(np.max(np.abs(delta)))), 2),
+        "close_found": close_found,
+        "points": len(out),
+        "s": round(float(out[-1][0] - out[0][0]), 2) if out else 0.0,
+    }
+    if len(out) < 2:
+        return None, "the grab's recording has no way back"
+    return out, info

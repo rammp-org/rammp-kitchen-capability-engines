@@ -297,7 +297,7 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | Name                          | Default        | Meaning                                                                                                                               |
 | ----------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `approach_enabled`            | `false`        | Grab starts an approach (docs/shelf_view.md, "Approach and retreat") instead of the planned move in front of the item                 |
-| `approach_base_follow`        | `true`         | the stick drives the chair (forward / back) with the gripper held in the room (needs the base held in SHARED); false: the arm alone   |
+| `approach_chair`              | `false`        | the chair phase: the stick drives the chair (forward / back) with the gripper held in the room (needs the base held in SHARED). False: no chair motion at all; the grab runs straight from the intermediate (it must reach from there) and the arm comes back by the grab's own joints reversed, then the line's |
 | `approach_speed_mps`          | `0.1`          | the gripper's speed to the intermediate (by itself), and the retreat's at full stick (m/s, at most 0.15)                              |
 | `approach_accel_mps2`         | `0.3`          | its acceleration (m/s²)                                                                                                               |
 | `approach_deadzone`           | `0.15`         | stick y under this: no motion (the chair, or the retreat)                                                                             |
@@ -350,7 +350,8 @@ same process follows #142's push and raise from it as joint paths (its `route_ch
 those joints on `joint_velocity` (#142's checked mode) instead, if J5 and J7 swing at most `grab_wrist_swing_max_deg`
 (deg) along them; otherwise the grab is refused before anything moves. The raise is cut to the highest (1 cm steps)
 that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the arm stretched: the elbow singularity),
-and refused under `grab_min_raise_m`.
+and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.7) of its height above its bottom (the
+shelf); the shelf boxes are built from the lower of the scan's and the last look's bottom.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
 nearest of its class within `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved.
 
@@ -379,6 +380,7 @@ nearest of its class within `grab_refine_tol_m` (m) of where it was expected, el
 | `grab_min_wrist_deg`         | `10.0`   |
 | `grab_wrist_swing_max_deg`   | `30.0`   |
 | `grab_min_elbow_deg`         | `20.0`   |
+| `grab_can_height_frac`       | `0.7`    |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

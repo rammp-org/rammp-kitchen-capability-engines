@@ -96,6 +96,7 @@ PARAMS = {
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_min_elbow_deg": 20.0,
+    "grab_can_height_frac": 0.7,
 }
 GRAB_MODES = ("grasp", "view")
 
@@ -127,6 +128,8 @@ def problems(cfg) -> list:
         out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
     if not 0.0 <= cfg["grab_min_wrist_deg"] < 90.0 or not cfg["grab_wrist_swing_max_deg"] > 0.0:
         out.append("grab_min_wrist_deg must be in [0, 90) and grab_wrist_swing_max_deg > 0")
+    if not 0.3 <= cfg["grab_can_height_frac"] <= 0.9:
+        out.append("grab_can_height_frac must be in [0.3, 0.9]")
     if not 0.0 <= cfg["grab_min_elbow_deg"] < 90.0:
         out.append("grab_min_elbow_deg must be in [0, 90)")
     if not cfg["grab_ik_timeout_s"] > 0.0 or not cfg["grab_refine_tol_m"] > 0.0:
@@ -171,15 +174,25 @@ def headroom(item, front, cfg, above=None) -> float:
     return float(front["height"]) / 2.0 - float(cfg["obstacle_wall_m"]) - top
 
 
+def can_centre(item, front, cfg) -> np.ndarray:
+    """The centre #142's grab is given for a can: the item's centre moved up to
+    grab_can_height_frac of its height above its bottom (the shelf; Alex, 12-08: cans flex there
+    but aren't too bendy). Grasping at mid-height put the open, nose-down gripper's lower edge
+    into the shelf box (twin cp4: 1 cm, the grasp point 6 cm over the shelf)."""
+    _, _, up = front_axes(front)
+    rise = float(item.bottom) + float(cfg["grab_can_height_frac"]) * float(item.size[2])
+    return np.asarray(item.center, dtype=float) + (rise - float(item.height)) * up
+
+
 def can_point(item, front, cfg) -> np.ndarray:
-    """Where #142's grab puts the tool for a can: our centre plus grab_can_depth_m along its
+    """Where #142's grab puts the tool for a can: can_centre plus grab_can_depth_m along its
     approach (CAN_TILT_DEG from vertical along the fridge's normal) and grab_can_lateral_m to its
     left."""
     n, a, up = front_axes(front)
     tilt = math.radians(CAN_TILT_DEG)
     approach = math.sin(tilt) * n - math.cos(tilt) * up
     return (
-        np.asarray(item.center, dtype=float)
+        can_centre(item, front, cfg)
         + float(cfg["grab_can_depth_m"]) * approach
         + float(cfg["grab_can_lateral_m"]) * a
     )
@@ -423,7 +436,12 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         f"{np.round(item.center, 3).tolist()}, "
         f"yaw {yaw:.0f} deg, raise {lift * 100:.0f} cm" + ("" if execute else " -- planned only")
     )
-    centre = np.asarray(item.center, dtype=float)
+    centre = can_centre(item, front, cfg)
+    log(
+        f"grab: the can grasped {cfg['grab_can_height_frac']:.0%} up its "
+        f"{item.size[2] * 100:.1f} cm (centre z {centre[2]:.3f}, its bottom "
+        f"{item.center[2] - (item.height - item.bottom):.3f})"
+    )
     with constants(
         grasp,
         CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),

@@ -260,7 +260,8 @@ PARAMS = {
     # the item. 1 the intermediate: the tool streamed by itself (approach_speed_mps,
     # approach_accel_mps2) straight from the look pose toward shelf_grab's grasp point, its
     # orientation held, to approach_start_out_m in front of the front (or approach_reach_handoff_m
-    # from the arm's base axis). 2 with approach_base_follow, the stick's y (dead zone
+    # from the arm's base axis). approach_chair off (the default): no chair motion at all, the grab
+    # straight from there, then back by the joints it went by. 2 with approach_chair, the stick's y (dead zone
     # approach_deadzone) drives the chair forward / back (approach_base_speed_mps,
     # approach_base_accel_mps2) while the gripper holds still in the room (odometry:
     # approach_odom_topic, approach_base_frame), within the window where shelf_grab.can_reach holds,
@@ -276,7 +277,7 @@ PARAMS = {
     # approach_reach_max_m, approach_blend_m, approach_trim_margin_m and approach_height_offset_m
     # shape the stick-driven allocation the retreat uses
     "approach_enabled": False,
-    "approach_base_follow": True,
+    "approach_chair": False,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,
@@ -364,6 +365,8 @@ PARAMS = {
     # grab_wrist_swing_max_deg (deg); else refused, nothing moved. The raise is cut to the
     # highest that keeps J4 grab_min_elbow_deg (deg) from straight (the arm stretched)
     "grab_min_elbow_deg": 20.0,
+    # a can grasped this fraction of its height above its bottom (the shelf)
+    "grab_can_height_frac": 0.7,
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
@@ -749,9 +752,9 @@ class Capability(CapabilityEngine):
 
         cfg = self.fpm_cfg
         base = None
-        if cfg["approach_base_follow"] and self._fpm_base_held:
+        if cfg["approach_chair"] and self._fpm_base_held:
             base = BaseLink(self, self.fpm_base, cfg["approach_odom_topic"])
-        elif cfg["approach_base_follow"]:
+        elif cfg["approach_chair"]:
             self.get_logger().warning("approach: the base is not held in SHARED: the arm alone")
         return ApproachViews(views, io, cfg, base, self.fpm_base_lost, self.get_logger())
 

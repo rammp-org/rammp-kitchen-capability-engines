@@ -32,6 +32,7 @@ FRONT = dict(
     height=0.84,
 )
 CFG = {
+    "grab_can_height_frac": 0.7,
     **sg.PARAMS,
     "obstacle_wall_m": 0.04,
     "obstacle_body_depth_m": 0.3683,
@@ -92,11 +93,15 @@ def test_routes_by_class():
     assert sg.can_reach(item("mug"), FRONT, CFG) == (False, "no grab for a mug")
 
 
-def test_can_grasp_point_is_our_centre_plus_the_chosen_depth_along_80_deg():
+def test_can_grasp_point_is_70pc_up_the_can_plus_the_chosen_depth_along_80_deg():
     p = sg.can_point(CAN, FRONT, CFG)
     q = to_front(FRONT, p) - to_front(FRONT, CAN.center)
     tilt = math.radians(sg.CAN_TILT_DEG)
-    assert q == pytest.approx([0.04 * math.sin(tilt), 0.0, -0.04 * math.cos(tilt)])
+    up = (0.7 - 0.5) * CAN.size[2]  # the centre is half way up; Alex: 70 % up
+    assert q == pytest.approx([0.04 * math.sin(tilt), 0.0, -0.04 * math.cos(tilt) + up])
+    # the twin's cp4 can: 12.2 cm tall on the shelf at 0.388: grasped at 0.388 + 0.0854
+    c = sg.can_centre(CAN, FRONT, CFG)
+    assert c[2] - (CAN.center[2] - CAN.size[2] / 2) == pytest.approx(0.7 * CAN.size[2])
 
 
 def test_container_point_is_its_face_at_brim_height_over_its_shelf():
@@ -318,7 +323,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     (_, execute, kw, consts) = arm.events[0]
     assert out["route"] == sg.CAN and execute is True and out["raised"]
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
-    assert np.allclose(kw["container"], item(cls).center)
+    assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
     assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
@@ -488,7 +493,7 @@ def test_the_cans_pre_grasp_is_presolved_with_our_j2_cap_and_answered_from_it():
         presolve=presolve,
     )
     ((urdf, targets, q_now, consts, timeout_s),) = asked
-    p_grasp = np.asarray(CAN.center) + [0.04, 0, 0]
+    p_grasp = sg.can_centre(CAN, near(0.1), CFG) + [0.04, 0, 0]
     for (p, _), s_ in zip(targets, (0.08, 0.06, 0.04), strict=True):  # back along R's z
         assert p == pytest.approx(p_grasp - [0, 0, s_])
     assert consts["PRE_J2_MAX_DEG"] == 20.0 and consts["PRE_MAX_CHANGE_DEG"] == 100.0

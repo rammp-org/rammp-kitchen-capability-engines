@@ -174,7 +174,7 @@ params:
   door_slab_m: 0.0445
   door_pin_behind_face_m: 0.019
   approach_enabled: false
-  approach_base_follow: true
+  approach_chair: false
   approach_speed_mps: 0.1
   approach_accel_mps2: 0.3
   approach_deadzone: 0.15
@@ -222,6 +222,7 @@ params:
   grab_min_wrist_deg: 10.0
   grab_wrist_swing_max_deg: 30.0
   grab_min_elbow_deg: 20.0
+  grab_can_height_frac: 0.7
   grab_refine_tol_m: 0.05
 publishes:
   - /base/setpoint/twist

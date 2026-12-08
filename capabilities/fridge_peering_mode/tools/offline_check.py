@@ -718,6 +718,8 @@ class FakeArm:
         self.q, self.hist = HOME_Q.copy(), [(0, HOME_G)]
         self.poses, self.k = {}, 0
         self.events, self.last_error = [], ""
+        self.trajs = []  # each executed trajectory's points as tool poses (None: unknown)
+        self.chain = None  # (joints, tool pose) the first stream started from: see pose_of
 
     @staticmethod
     def key(q):
@@ -807,6 +809,18 @@ class FakeArm:
             self.hist.append((time.monotonic_ns(), T))
             self.q = np.asarray(q, float).copy()
 
+    def pose_of(self, q):
+        """A registered pose, else the fake chain's (J2 / J4 / J6 the tool's x / y / z offset from
+        where the first stream started, the other joints as there), else None."""
+        q = np.asarray(q, float)
+        T = self.poses.get(self.key(q))
+        if T is None and self.chain is not None:
+            q0, G0 = self.chain
+            if np.allclose(q[[0, 2, 4, 6]], q0[[0, 2, 4, 6]], atol=1e-6):
+                T = G0.copy()
+                T[:3, 3] += (q - q0)[[1, 3, 5]]
+        return T
+
     def execute_joint_trajectory(self, names, points, *, speed_scale=1.0, feedback=None, **kw):
         assert list(names) == JOINTS, names
         points = list(points)
@@ -815,10 +829,12 @@ class FakeArm:
             np.max(np.abs(start - self.raw_joints())) < 0.03
         ), "a trajectory not from the arm's joints"
         self.events.append(("execute", len(points), speed_scale, feedback is not None))
+        self.trajs.append([self.pose_of(p[1]) for p in points])  # None: not a pose
         if feedback is not None:
             feedback(Obj(fraction_complete=0.0, actual=self.raw_joints()))
         q = np.asarray(points[-1][1], float)
-        self._move(self.poses.get(self.key(q), self.tool_at()), q)
+        T = self.pose_of(q)
+        self._move(self.tool_at() if T is None else T, q)
         return Obj(error_code=0, error_string="", final_error=np.zeros(7))
 
     def go_to_preset(self, name, speed_scale=None, **kw):
@@ -846,6 +862,9 @@ class FakeArm:
         @contextlib.contextmanager
         def session():
             self.events.append(("stream", controller, timeout_s))
+            self.stream_q0, self.stream_G0 = self.raw_joints(), self.tool_at().copy()
+            if self.chain is None:
+                self.chain = (self.stream_q0.copy(), self.stream_G0.copy())
             st = FakeStream(self)
             try:
                 yield st
@@ -885,8 +904,14 @@ class FakeStream:
         F[:3, 3] += tw[:3] * dt
         F[:3, :3] = Rotation.from_rotvec(tw[3:] * dt).as_matrix() @ F[:3, :3]
         G = F @ T_W_G
+        # the joints: the stream's start's, J2 / J4 / J6 moved by the tool's offset (a fake chain
+        # that a recorded path replays through: every streamed pose is registered)
+        q = self.arm.stream_q0.copy()
+        q[[1, 3, 5]] += G[:3, 3] - self.arm.stream_G0[:3, 3]
         with self.arm.lock:
             self.arm.hist.append((time.monotonic_ns(), G))
+            self.arm.q = q
+        self.arm.poses[self.arm.key(q)] = G
         self.sent.append((now, tw, self.arm.w.chair.room(G[:3, 3])))
         self.arm.w.streams.append(self) if self not in self.arm.w.streams else None
 
@@ -1998,6 +2023,7 @@ APPROACH = {
     **LOOKAT,
     "grab_execute": True,
     "approach_enabled": True,
+    "approach_chair": True,
     "grab_mode": "grasp",
     "grab_reach_max_m": 0.80,
 }
@@ -2010,6 +2036,44 @@ def fake_grab_selected(item, *, front, cfg, arm, ctx, log, world, execute, above
     G[2, 3] += 0.03
     arm._move(G, arm.raw_joints())
     return {"route": "can", "executed": True, "lifted_m": 0.03}
+
+
+P_APPROACH_START_OUT = 0.15  # approach_start_out_m's default
+GRAB_IN, GRAB_PUSH, GRAB_RAISE = 0.12, 0.06, 0.03  # fake_grab_steps' legs (m)
+
+
+def fake_grab_steps(item, *, front, cfg, arm, ctx, log, world, execute, above, base_ok):
+    """shelf_grab.grab_selected's stand-in with #142's shape, in steps a 50 Hz recorder sees: the
+    move to the pre-grasp (GRAB_IN along +x, into the fridge), the push (GRAB_PUSH), the close
+    (0.5 s still), the raise (GRAB_RAISE up). The joints on the fake chain (FakeStream's)."""
+    W.grabbed = (item, front)
+    W.grab_poses = []
+    W.trajs_at_grab = len(arm.trajs)
+
+    def go(dx, dz, n):
+        for _ in range(n):
+            if W.ctx.cancel.is_set():
+                raise Cancelled()
+            G = arm.tool_at().copy()
+            G[0, 3] += dx / n
+            G[2, 3] += dz / n
+            q = arm.raw_joints()
+            q[[1, 5]] += [dx / n, dz / n]
+            with arm.lock:
+                arm.hist.append((time.monotonic_ns(), G))
+                arm.q = q
+            arm.poses[arm.key(q)] = G
+            W.grab_poses.append(G[:3, 3].copy())
+            time.sleep(0.03)
+
+    time.sleep(0.1)  # the gripper opening
+    go(GRAB_IN, 0.0, 8)
+    time.sleep(0.1)
+    go(GRAB_PUSH, 0.0, 4)
+    time.sleep(0.5)  # the close
+    go(0.0, GRAB_RAISE, 6)
+    time.sleep(0.1)
+    return {"route": "can", "executed": True, "lifted_m": GRAB_RAISE}
 
 
 def fake_refine(views, item):
@@ -2027,10 +2091,11 @@ def c12(how):
     view's exit), or pulled all the way back ("back": choosing again, then Exit)."""
     from fridge_peering_mode import arm_views, shelf_grab
 
-    shelf_grab.grab_selected = fake_grab_selected
+    shelf_grab.grab_selected = fake_grab_steps if how == "arm" else fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
     FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
-    w = World(APPROACH)
+    arm_only = {"approach_chair": False, "grab_reach_max_m": 0.90} if how == "arm" else {}
+    w = World({**APPROACH, **arm_only})
     w.grabbed = w.refined = None
     w.refuse_refine = how == "refine"
     seen = {}
@@ -2045,7 +2110,11 @@ def c12(how):
 
     def script(w):
         w.choosing(what="the first row")
+        seen["look"] = w.chair.room(w.arm.tool_at()[:3, 3])
         w.ctx.button("grab")
+        if how == "arm":  # no chair: the line, the grab, the way back, then home
+            w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
+            return
         w.wait(chair_phase, "the chair phase", timeout=15.0)
         time.sleep(0.3)
         seen["push"] = time.monotonic()
@@ -2062,11 +2131,8 @@ def c12(how):
                 time.sleep(0.3)
                 w.ctx.button("exit")
                 return
-            w.wait(lambda: "bring" in (w.screen().panel or ""), "the retreat", timeout=10.0)
-            time.sleep(0.3)
-            w.pilot.set(0.0, -0.9)
+            # the retreat runs by itself (the checked joints), then home
             w.wait(lambda: phase() in ("exiting", "let_go"), "home", timeout=30.0)
-            w.pilot.set(0.0, 0.0)
             return
         w.wait(lambda: w.chair.x > 0.02, "the chair to drive", timeout=20.0)
         seen["chair_in"] = w.chair.x
@@ -2085,7 +2151,10 @@ def c12(how):
     out, exc, sx = session(w, script, timeout=60.0)
     FakeSim.fail_first = False
     L = f"12 approach, {how}"
-    if not common(w, L, out, exc, sx, "grab" if how == "grab" else "exit"):
+    if not common(w, L, out, exc, sx, "grab" if how in ("grab", "arm") else "exit"):
+        return
+    if how == "arm":
+        c12_arm(w, L, out, seen)
         return
     if how == "planned":
         msgs = [m for _, _, m in w.log.lines]
@@ -2100,10 +2169,12 @@ def c12(how):
             and drift < 0.01,
             f"chair {seen['chair_in'] * 100:.1f} cm, gripper moved {drift * 1000:.1f} mm",
         )
+        last = w.arm.trajs[-1][-1] if w.arm.trajs and w.arm.trajs[-1] else None
         check(
-            f"{L}: the chair home, then a planned move back to the look-at, then home",
+            f"{L}: the chair home, the planned move reversed to the look-at, then home",
             abs(w.chair.x) < 0.02
-            and any(e[0] == "plan_joints" for e in w.arm.events)
+            and last is not None
+            and np.linalg.norm(w.chair.room(last[:3, 3]) - seen["look"]) < 0.01
             and bool(w.arm.presets())
             and bool(w.mib.enables()),
             f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}",
@@ -2168,7 +2239,8 @@ def c12(how):
         )
         r = out["grab"].get("retreat", {})
         check(
-            f"{L}: backed out with the stick, the chair home; then home and driving handed back",
+            f"{L}: brought out by the checked joints, the chair home; then home and driving "
+            f"handed back",
             abs(w.chair.x) < 0.02
             and abs(r.get("chair_end_m", 1)) < 0.02
             and bool(w.arm.presets())
@@ -2180,18 +2252,79 @@ def c12(how):
     else:
         if how == "refine":
             check(f"{L}: the last look refused: no grab", w.refined is not None and not w.grabbed)
-        back = np.array([r for _, _, r in w.streams[-1].sent])
+        # the way back: joint trajectories through poses the arm streamed on the way in, never a
+        # Cartesian stream back (twin cp3); the last ends at the look-at; the tool stays at least
+        # approach_start_out_m - 1 cm out of the front all along it
+        out_s = len([st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)])
+        line_pts = np.array([r for _, _, r in w.streams[0].sent])
+        rets = [tr for tr in w.arm.trajs if tr and all(g is not None for g in tr)]
+        back = [g[:3, 3] for tr in rets[-2:] for g in tr]  # the fold reversed, the line reversed
+        front = np.asarray(w.front_origin if hasattr(w, "front_origin") else out["front"]["origin"])
+        depth = [float(g[0] - front[0]) for g in back]  # the front's normal is +x in arm_mount
+        end = rets[-1][-1][:3, 3] if rets else None
         check(
-            f"{L}: the chair back where it started, the arm back at the look-at, then home and "
-            f"driving handed back",
+            f"{L}: back by reversed joint paths through the poses it went by, to the look-at",
+            bool(rets)
+            and np.linalg.norm(w.chair.room(end) - seen["look"]) < 0.01
+            and max(depth) <= -(P_APPROACH_START_OUT - 0.01),
+            f"{len(rets)} replays, end {np.linalg.norm(w.chair.room(end) - seen['look']) * 1000:.1f} "
+            f"mm from the look-at, deepest {max(depth) * 100:.1f} cm (front), {out_s} streams moved",
+        )
+        check(
+            f"{L}: the chair back where it started, then home and driving handed back",
             abs(w.chair.x) < 0.02
             and abs(seen.get("chair_back", 0.0)) < 0.02
-            and np.linalg.norm(back[-1] - pts[0]) < 0.02
             and bool(w.arm.presets())
             and bool(w.mib.enables()),
-            f"chair {w.chair.x * 100:.1f} cm, arm {np.linalg.norm(back[-1] - pts[0]) * 100:.1f} cm "
-            f"from the look-at, presets {len(w.arm.presets())}, ENABLEs {len(w.mib.enables())}",
+            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}, "
+            f"ENABLEs {len(w.mib.enables())}",
         )
+
+
+def c12_arm(w, L, out, seen):
+    """approach_chair off: the line, the grab straight from its end (no chair phase), then back by
+    joint trajectories only: the grab's own path reversed with the can kept 2 cm up inside the
+    fridge, the line reversed to the look-at, home."""
+    check(
+        f"{L}: no chair twist at all; the grab straight from the intermediate after the last look",
+        not w.chair.twists and abs(w.chair.x) < 1e-6 and w.refined is not None and bool(w.grabbed),
+        f"{len(w.chair.twists)} twists, refined {w.refined is not None}",
+    )
+    moved_streams = [
+        st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)
+    ]
+    check(f"{L}: one stream only (the line in); nothing streamed back", len(moved_streams) == 1)
+    r = out["grab"].get("retreat", {})
+    rets = [tr for tr in w.arm.trajs[W.trajs_at_grab :] if tr][:2]  # the grab's, the line's
+    known = all(g is not None for tr in rets for g in tr)
+    gp = np.array(W.grab_poses)
+    grasp = gp[len(gp) - 7]  # the push's end: where the can was gripped
+    front_x = float(np.asarray(out["front"]["origin"], float)[0])
+    back = np.array([g[:3, 3] for g in rets[-2]]) if len(rets) >= 2 and known else np.zeros((0, 3))
+    inside = back[back[:, 0] > front_x] if len(back) else back
+    low = float((inside[:, 2] - grasp[2]).min()) if len(inside) else float("nan")
+    end = rets[-1][-1][:3, 3] if rets and known else None
+    look_off = np.linalg.norm(w.chair.room(end) - seen["look"]) if end is not None else float("nan")
+    check(
+        f"{L}: the grab reversed (the can never under 2 cm over its grasp inside the fridge), "
+        f"then the line reversed to the look-at",
+        known
+        and len(rets) >= 2
+        and np.linalg.norm(back[0] - gp[-1]) < 0.002
+        and low >= 0.02 - 0.002
+        and np.linalg.norm(back[-1] - gp[0] + [GRAB_IN / 8, 0, 0]) < 0.002
+        and look_off < 0.01
+        and abs(r.get("kept_m", 0) - 0.02) < 0.006
+        and abs(r.get("raise_m", 0) - GRAB_RAISE) < 0.002
+        and r.get("close_found"),
+        f"{len(rets)} trajectories, all poses known {known}, lowest {low * 100:.1f} cm over the "
+        f"grasp inside, end {look_off * 1000:.1f} mm from the look-at, retreat {r}",
+    )
+    check(
+        f"{L}: then home and driving handed back",
+        bool(w.arm.presets()) and bool(w.mib.enables()) and out["ended"] == "grab",
+        f"presets {len(w.arm.presets())}, ENABLEs {len(w.mib.enables())}",
+    )
 
 
 if __name__ == "__main__":
@@ -2205,7 +2338,9 @@ if __name__ == "__main__":
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
-    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "refine", "exit", "back", "planned")]
+    runs += [
+        ("12", lambda h=h: c12(h)) for h in ("arm", "grab", "refine", "exit", "back", "planned")
+    ]
     for n, fn in runs:
         if not only or n in only:
             fn()

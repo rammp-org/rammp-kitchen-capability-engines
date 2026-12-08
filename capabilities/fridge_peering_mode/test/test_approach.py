@@ -309,7 +309,29 @@ def test_tracking_error_and_force_stop():
     f = follower(line)
     f.tick(0.01, 0.0, (0, 0, 0), 0.0, rig.p, rig.R, (0, 0, 0))
     t = f.tick(0.01, 0.0, (0, 0, 0), 0.0, rig.p, rig.R, (0, 0, 20.0))
-    assert "force" in t.why
+    assert "force" in t.why  # on the tick it is read
+    assert t.base == 0.0  # follow() raises on it: nothing more is sent
+
+
+def test_a_blocked_gripper_stops_within_a_fifth_of_a_second():
+    """Twin cp2 / cp3: the arm met the shelf and held there, the tool no longer following its
+    reference, no force over the stop and the tracking stop never firing (the reference is held
+    within LEAD_M of the tool). The stall stop: within ~0.2 s of the reference sitting at its lead
+    limit while the stick pushes."""
+    line, _ = along_line(item(), front(), R_TOOL, (1.0, 0.0, 0.0), P)
+    f, rig = follower(line, b_max=0.0), Rig(line)  # the arm alone (the chair would move the room)
+    run(f, rig, 1.0, 0.3)  # moving (well short of reach_max)
+    p_stuck, t, why_at = rig.p.copy(), 0.0, None
+    for _ in range(200):  # the tool stuck where it is, the stick still pushing
+        tk = f.tick(0.01, P.speed, (rig.x, rig.y, rig.h), 0.02, p_stuck, rig.R, (0, 0, 0))
+        t += 0.01
+        if tk.why:
+            why_at = t
+            break
+    assert why_at is not None and "blocked" in tk.why
+    # LEAD_M at the line's speed to reach the lead limit, then STALL_S
+    assert why_at <= ap.LEAD_M * 0.8 / (0.5 * P.speed) + ap.STALL_S + 0.05
+    assert tk.base == 0.0
 
 
 def test_flange_twist_moves_the_tool_point():

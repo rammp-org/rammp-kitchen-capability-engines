@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 import rammp_arm
@@ -52,6 +52,7 @@ from scipy.spatial.transform import Rotation
 from capability_engine import EngineError
 
 from . import approach as ap
+from . import arm_views as av
 from .obstacles import fridge_boxes
 
 RATE_HZ = 100.0
@@ -65,9 +66,138 @@ STILL_S = 0.3  # the arm still this long at the line's start before the line is 
 STOP_REPEATS = 5  # zero twists to the chair on every way out
 ARRIVED_M = 0.005  # the tool this close to the intermediate's end: arrived
 CONTROLLER = "ee_twist"
+REPLAY_TOL_RAD = math.radians(5.0)  # the arm this close to where a recording ends to replay it
+REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
+RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
+RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their reverse)
+GRAB_LIFT_M = 0.02  # the way back keeps the can this far over where it was grasped
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
+
+
+@dataclass
+class JointPath:
+    """A joint trajectory as arm.plan_* returns one (what _execute, same_turn and reverse_plan
+    read)."""
+
+    success: bool
+    message: str
+    t: np.ndarray
+    q: np.ndarray
+    qd: np.ndarray
+
+
+def reversed_path(rec, slow: float = 1.0, last_s: float | None = None):
+    """`rec` ((t, joints) ticks as the arm went) reversed as a JointPath: every REPLAY_EVERY-th
+    tick (and the ends), timed `slow` x as long as it took, still at both ends; `last_s`: only the
+    last that many seconds of it. None when it has fewer than 2 points."""
+    if len(rec) < 2:
+        return None
+    t = np.array([r[0] for r in rec], dtype=float)
+    q = np.array([r[1] for r in rec], dtype=float)
+    if last_s is not None:
+        keep = t >= t[-1] - last_s
+        t, q = t[keep], q[keep]
+    idx = sorted(set(range(0, len(t), REPLAY_EVERY)) | {len(t) - 1})
+    t, q = t[idx], q[idx]
+    if len(t) < 2:
+        return None
+    tr = (t[-1] - t[::-1]) * max(slow, 1e-3)
+    qr = q[::-1].copy()
+    # strictly increasing times (a held stretch adds nothing): at least 10 ms apart
+    tr = np.maximum.accumulate(tr + np.arange(len(tr)) * 1e-3)
+    qd = np.gradient(qr, tr, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", tr, qr, qd)
+
+
+def joint_line(qs, dt_step: float):
+    """Joints `qs` (every ~2 cm of a line, in order) as a JointPath, dt_step s apart, the first
+    and the last step twice as long (gentle ends), still at both ends."""
+    if len(qs) < 2:
+        return None
+    q = np.asarray(qs, dtype=float)
+    steps = np.full(len(q) - 1, float(dt_step))
+    steps[0] *= 2.0
+    steps[-1] *= 2.0
+    t = np.concatenate([[0.0], np.cumsum(steps)])
+    qd = np.gradient(q, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", t, q, qd)
+
+
+def _moved(rec, tol=math.radians(0.5)) -> bool:
+    if len(rec) < 2:
+        return False
+    q = np.array([r[1] for r in rec], dtype=float)
+    return float(np.max(np.abs(q - q[0]))) > tol
+
+
+def relief_path(path, q_now, last_s: float = RELIEF_S):
+    """After `path` stopped part way (the arm at q_now): the last_s s of it before the point
+    nearest q_now, reversed, starting at q_now. None when it had not gone anywhere."""
+    q = np.asarray(path.q, dtype=float)
+    t = np.asarray(path.t, dtype=float)
+    k = int(np.argmin(np.max(np.abs(q - q_now), axis=1)))
+    if k == 0:
+        return None
+    j = int(np.searchsorted(t, t[k] - last_s))
+    j = min(j, k - 1)
+    qs = np.vstack([q_now, q[j:k][::-1]])
+    ts = np.concatenate([[0.0], t[k] - t[j:k][::-1]])
+    ts = np.maximum.accumulate(ts + np.arange(len(ts)) * 1e-3)
+    qd = np.gradient(qs, ts, axis=0) if len(ts) > 1 else np.zeros_like(qs)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", ts, qs, qd)
+
+
+class JointRecorder:
+    """The arm's joints (unwrapped from the first: summed wrapped steps) and the tool point, every
+    1 / RECORD_HZ s in a thread while its `with` block runs (the grab, which #142's code moves).
+    `rec`: [(monotonic, joints, tool point)]; `error`: why sampling stopped, '' if it did not."""
+
+    def __init__(self, arm, log, hz: float = RECORD_HZ):
+        self._arm, self._log, self._dt = arm, log, 1.0 / hz
+        self.rec, self.error = [], ""
+        self._stop = None
+        self._thread = None
+
+    def _sample(self, q0, turned, q_prev):
+        q = np.asarray(self._arm.raw_joints(), dtype=float)
+        step = q - q_prev
+        step[rammp_arm.CONTINUOUS] = (step[rammp_arm.CONTINUOUS] + math.pi) % (2 * math.pi) - math.pi
+        turned += step
+        ee = self._arm.ee_state()
+        R = Rotation.from_quat(ee.orientation).as_matrix()
+        p = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+        self.rec.append((time.monotonic(), q0 + turned, p))
+        return q
+
+    def _run(self):
+        try:
+            q0 = np.asarray(self._arm.raw_joints(), dtype=float)
+            turned, q_prev = np.zeros(len(q0)), q0.copy()
+            while True:
+                q_prev = self._sample(q0, turned, q_prev)
+                if self._stop.wait(self._dt):
+                    q_prev = self._sample(q0, turned, q_prev)  # where it ended
+                    return
+        except Exception as exc:  # noqa: BLE001 -- reported through .error
+            self.error = repr(exc)
+
+    def __enter__(self):
+        import threading
+
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="grab_record", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        return False
 
 
 def params_from(cfg) -> ap.ApproachParams:
@@ -83,7 +213,7 @@ def params_from(cfg) -> ap.ApproachParams:
         reach_handoff=float(cfg["approach_reach_handoff_m"]),
         reach_max=float(cfg["approach_reach_max_m"]),
         blend=float(cfg["approach_blend_m"]),
-        base_enabled=bool(cfg["approach_base_follow"]),
+        base_enabled=bool(cfg["approach_chair"]),
         base_speed=float(cfg["approach_base_speed_mps"]),
         base_accel=float(cfg["approach_base_accel_mps2"]),
         base_max=float(cfg["approach_base_max_m"]),
@@ -251,6 +381,7 @@ class ApproachViews:
         self.min_clear = float(cfg["approach_corridor_clear_m"])
         self.base_frame = cfg["approach_base_frame"]
         self.last = None  # the last session's numbers (the result's "approach")
+        self.last_rec = []  # the last follow's (t, joints) ticks
 
     def __getattr__(self, name):
         return getattr(self._v, name)
@@ -279,7 +410,7 @@ class ApproachViews:
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
         yaw_why = ap.chair_yaw_ok(v._front, fwd, self.p)
         if not self.p.base_enabled:
-            room, room_why = 0.0, "approach_base_follow off"
+            room, room_why = 0.0, "approach_chair off"
         elif yaw_why:
             room, room_why = 0.0, yaw_why
         b_need, b_max, why = self._window(item, fwd, room, above)
@@ -361,22 +492,28 @@ class ApproachViews:
                 line, T_base_S, odom, self.p, s_max=line.s_end, b_max=0.0, offer_grab=False
             )
             out = self.follow(f1, item, auto=1.0)
+        rec1 = self.last_rec  # the line's joints as the arm went: the way back is their reverse
+        rec2, f2 = [], None
         if out == "arrived":
-            # 5 the chair: the stick drives it forward / back, the gripper held in the room
-            odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
-            f2 = ap.Follower(
-                line,
-                T_base_S,
-                odom,
-                self.p,
-                s_max=line.s_end,
-                b_max=b_max,
-                s_start=line.s_end,
-                b_need=b_need,
-                chair_only=True,
-            )
-            out = self.follow(f2, item)
-            b = f2.chair_progress()
+            if self.p.base_enabled:
+                # 5 the chair: the stick drives it forward / back, the gripper held in the room
+                odom = self._odom_now()[0]
+                f2 = ap.Follower(
+                    line,
+                    T_base_S,
+                    odom,
+                    self.p,
+                    s_max=line.s_end,
+                    b_max=b_max,
+                    s_start=line.s_end,
+                    b_need=b_need,
+                    chair_only=True,
+                )
+                out = self.follow(f2, item)
+                rec2 = self.last_rec  # the fold as the chair closed in
+                b = f2.chair_progress()
+            else:  # approach_chair off: the grab reaches from here (_window): straight to it
+                out, b = GRAB, 0.0
             self.last = {
                 "line_m": round(line.s_end, 3),
                 "chair_m": round(b, 3),
@@ -385,47 +522,145 @@ class ApproachViews:
                 "fold_min_clear_m": round(fold.min_clear, 3),
             }
             if out == GRAB:
-                got = self._grab_here(item, fwd, b)
+                grec = JointRecorder(arm, self._log)
+                with grec:  # the grab's joints as it goes: its way back is their reverse
+                    got = self._grab_here(item, fwd, b)
                 if got is not None:
                     got = dict(got)
                     got.update(approach=self.last, chair_moved_m=round(b, 3))
                     if got.get("executed") is not False:
-                        self.retreat(item, T_base_S, fwd, b, got)
+                        if f2 is not None:
+                            self.retreat(item, T_base_S, fwd, b, got, f2)
+                        else:
+                            self._retreat_arm(item, got, grec, rec1, planned)
                         got["home_after"] = True  # shelf_view: home, then driving handed back
                     return got
                 io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
                 v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
                 out = EXIT_BACK
-            if out in (EXIT, EXIT_BACK) and abs(f2.chair_progress()) > self.p.base_home_tol:
-                io.info("approach: the chair backing out")
-                self.follow(f2, item, auto=-1.0)
-            b = f2.chair_progress()
-            if abs(b) > 0.005:
-                self._log.info(f"approach: the chair ended {b * 100:.1f} cm from its start")
-        # back to the look-at (the arm alone), then the exit or choosing again
+        # the way back, every leg a joint path the arm has just been on, reversed (a Cartesian
+        # stream back lets the 7-DoF arm drift in its null space: twin cp3, the upper arm on the
+        # seat): the chair home with the arm held still, the fold reversed, the line reversed
+        if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
+            io.info("approach: the chair backing out")
+            self._chair_home(f2)
+        if f2 is not None and _moved(rec2):
+            io.info("approach: the arm unfolding as it folded")
+            self._replay(rec2, "approach: the fold, reversed")
         io.info("approach: back to the look-at")
-        if planned is not None:
-            self._plan_back(q_back)
-            return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
-        ee = arm.ee_state()
-        R = Rotation.from_quat(ee.orientation).as_matrix()
-        p_now = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
-        s_now = float((p_now - line.p0) @ line.u)
-        odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
-        back = replace(self.p, speed=self.p.exit_speed)
-        f3 = ap.Follower(
-            line,
-            T_base_S,
-            odom,
-            back,
-            s_max=line.s_end,
-            b_max=0.0,
-            s_start=max(0.0, min(s_now, line.s_end)),
-            offer_grab=False,
-        )
-        self.follow(f3, item, auto=-1.0)
+        self._back_to_look(rec1, planned)
         # shelf_view: "exit" goes on to its exit (home, hand-back); "back" to choosing again
         return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
+
+    def _back_to_look(self, rec1, planned):
+        """From the intermediate back to the look-at: the planned move or the line, reversed."""
+        if planned is not None:
+            q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+            self._run(
+                av.same_turn(av.reverse_plan(planned), q_now), "approach: the planned move, reversed"
+            )
+        else:
+            self._replay(rec1, "approach: the line, reversed")
+
+    def _retreat_arm(self, item, got, grec, rec1, planned):
+        """After the grab's lift, the arm alone (approach_chair off), every leg a joint trajectory
+        through joints the arm has just been on (no Cartesian stream: twin cp3): the grab's own
+        recording reversed (approach.grab_return: the raise down to GRAB_LIFT_M over the grasp,
+        holding the item, then the push and the planned move to the pre-grasp reversed with that
+        lift kept inside the fridge), then the intermediate back to the look-at (the line or the
+        planned move, reversed). Shelf view's exit then goes home (the look-at reversed). A stop
+        on any leg: its relief, then the arm holds (EngineError)."""
+        v, log = self._v, self._log
+        if grec.error:
+            raise stopped(f"retreat: the grab's joints were not recorded ({grec.error})")
+        rec, info = ap.grab_return(
+            [r[0] for r in grec.rec],
+            [r[1] for r in grec.rec],
+            [r[2] for r in grec.rec],
+            v._front,
+            GRAB_LIFT_M,
+        )
+        if rec is None:
+            raise stopped(f"retreat: no way back with the {item.cls}: {info}")
+        log.info(
+            f"retreat: the grab's own path reversed: its raise of {info['raise_m'] * 100:.1f} cm "
+            f"down to {info['kept_m'] * 100:.1f} cm, then the push and the move to the pre-grasp "
+            f"with that lift ({info['offset_deg']:.1f} deg of joints, fading out past the front); "
+            f"close seen: {info['close_found']}"
+        )
+        self._io.info(f"approach: bringing the {item.cls} out")
+        self._replay(rec, "retreat: the grab, reversed")
+        self._back_to_look(rec1, planned)
+        got["retreat"] = info
+
+    def _run(self, path, label):
+        """_execute (the 180-degree guard) at the path's own pace. A stop part way (the driver
+        aborts, the arm holding where it stopped): RELIEF_S of the path back the way it came, then
+        the stop goes up."""
+        try:
+            self._v._execute(path, label, speed_scale=1.0)
+        except EngineError:
+            back = relief_path(path, np.asarray(self._v._arm.raw_joints(), dtype=float))
+            if back is not None:
+                try:
+                    self._log.warning(f"{label}: stopped; backing {RELIEF_S:g} s the way it came")
+                    self._v._execute(back, f"{label}: relief", speed_scale=1.0)
+                except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
+                    self._log.error(f"{label}: no relief move ({exc!r}): the arm holds")
+            raise
+
+    def _replay(self, rec, label):
+        """Send `rec` ((t, joints) as the arm went, joints unwrapped) reversed as one joint
+        trajectory at approach_exit_speed_mps / approach_speed_mps of its own pace, shifted by
+        whole turns to the driver's wrapped joints (same_turn), through _execute (the
+        180-degree guard). Refused (raises, nothing sent) when the arm is more than REPLAY_TOL_RAD
+        from where the recording ends."""
+        path = reversed_path(rec, self.p.speed / max(self.p.exit_speed, 1e-3))
+        if path is None:
+            return
+        q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+        path = av.same_turn(path, q_now)
+        off = float(np.max(np.abs(np.asarray(path.q[0]) - q_now)))
+        if off > REPLAY_TOL_RAD:
+            raise stopped(
+                f"{label}: the arm is {math.degrees(off):.1f} deg from where it went -- not moving"
+            )
+        self._log.info(
+            f"{label}: {len(path.t)} points over {path.t[-1]:.1f} s, the joints it went by"
+        )
+        self._run(path, label)
+
+    def _chair_home(self, f):
+        """The chair back to where its phase started (f's odometry anchor), the arm held still (no
+        stream: the driver holds the joints), braking in time; the twist with SharedBase's token."""
+        base, p = self._base, self.p
+        if base is None or not p.base_enabled:
+            return
+        x0, y0, h0 = f.odom0
+        fwd0 = np.array([math.cos(h0), math.sin(h0)])
+        dt, v_cmd = 1.0 / 20.0, 0.0
+        t_end = time.monotonic() + abs(f.chair_progress()) / max(p.base_speed, 1e-3) * 3.0 + 5.0
+        try:
+            while True:
+                got = base.odometry()
+                if got is None or got[1] > ODOM_STALE_S:
+                    raise stopped("the chair's odometry stopped")
+                (x, y, _), _ = got
+                b = f.b0 + float(np.array([x - x0, y - y0]) @ fwd0)
+                if b <= p.base_home_tol:
+                    return
+                if time.monotonic() > t_end:
+                    raise stopped(f"the chair is still {b * 100:.0f} cm out after its time")
+                why = self._lost()
+                if why:
+                    raise stopped(why)
+                want = -min(p.base_speed, math.sqrt(2.0 * p.base_accel * max(b, 0.0)))
+                v_cmd = max(want, v_cmd - p.base_accel * dt)
+                base.drive(v_cmd)
+                self._v._ctx.checkpoint()
+                time.sleep(dt)
+        finally:
+            base.stop()
 
     def _plan_intermediate(self, line, q_now):
         """(plan, '') to the line's end pose, the tool as at the look-at, or (None, why): the level
@@ -449,24 +684,6 @@ class ApproachViews:
         if not plan.success:
             return None, str(plan.message).strip() or "no plan"
         return plan, ""
-
-    def _plan_back(self, q_back):
-        """The planned move back to the look-at's joints (after a planned intermediate), levelled
-        as the look-at is; the 180-degree guard."""
-        from . import level as lvl
-        from .obstacles import fridge_boxes
-
-        v = self._v
-        v._push_world("approach: back to the look-at")
-        plan = v._arm.plan_to_joints(q_back, v._arm.raw_joints())
-        if not plan.success:
-            raise stopped(f"no plan back to the look-at: {plan.message}")
-        lv = getattr(v, "_level", None) if getattr(v, "lookat_level", False) else None
-        if lv is not None:
-            out = lv.level(plan, fridge_boxes(v._front, self._cfg), rammp_arm.GO_TO_SPEED_SCALE)
-            self._log.info(f"approach back: {lvl.describe(out)}")
-            plan = out.plan
-        v._execute(plan, "approach: back to the look-at")
 
     def _target(self, item):
         """(the grasp point, the shelf above): shelf_grab's (grab_mode "grasp"), else the item's
@@ -509,15 +726,20 @@ class ApproachViews:
         if refine is None:
             self._log.warning("approach: no refine_item: grabbing on the moved estimate")
         else:
-            item = refine(item)
-            if item is None:
+            got = refine(item)
+            if got is None:
                 return None
+            # the shelf boxes from the lower bottom of the two (twin cp3: the last look read the
+            # can 2.5 cm high, and a shelf box built from it sat 3.7 cm over the real shelf)
+            item = replace(got, bottom=min(float(got.bottom), float(item.bottom)))
         return v.grab(item)
 
-    def retreat(self, item, T_base_S, fwd, b_now, got):
-        """After the grab's lift, holding the item: the stick backs it out along the chair's
-        forward axis from where the hand is, the chair reversing home once the tool is out of the
-        front (the approach's allocation). Checked first as the approach is (corridor_back)."""
+    def retreat(self, item, T_base_S, fwd, b_now, got, f2=None):
+        """After the grab's lift, holding the item: back out along the chair's forward axis from
+        where the hand is to approach_start_out_m in front of the front, by itself at
+        approach_exit_speed_mps, as ONE joint trajectory: the joints corridor_back solved and
+        checked every 2 cm (no Cartesian stream: twin cp3). Then the chair home (f2's anchor),
+        the arm held still."""
         v, log, arm = self._v, self._log, self._v._arm
         fwd = np.asarray(fwd, dtype=float)
         ee = arm.ee_state()
@@ -526,7 +748,8 @@ class ApproachViews:
         front0 = ap.shifted_front(v._front, b_now * fwd)  # the front with the chair at 0
         line0 = ap.back_line(p_tool + b_now * fwd, R, front0, fwd, self.p)
         a_now = line0.s_end - b_now
-        check = SimCorridor(front0, self._cfg, fwd, arm.raw_joints())
+        q_now = np.asarray(arm.raw_joints(), dtype=float)
+        check = SimCorridor(front0, self._cfg, fwd, q_now)
         try:
             c = ap.corridor_back(
                 line0, b_now, a_now, self.p, check.ik, check.clearance, self.min_clear
@@ -534,35 +757,24 @@ class ApproachViews:
         finally:
             check.close()
         log.info(
-            f"retreat: {line0.s_end * 100:.0f} cm back out, the chair {b_now * 100:.0f} cm "
-            f"home; corridor {'clear' if c.ok else 'REFUSED'}, min clearance "
+            f"retreat: {a_now * 100:.0f} cm back out by the arm, then the chair "
+            f"{b_now * 100:.0f} cm home; corridor {'clear' if c.ok else 'REFUSED'}, min clearance "
             f"{c.min_clear * 100:.1f} cm ({c.where})"
         )
         if not c.ok:
             raise stopped(f"no checked way back out with the {item.cls}: {c.why}")
-        odom = self._odom_now() if self.p.base_enabled else ((0.0, 0.0, 0.0), 0.0)
-        # the line where the arm sees it now (the chair b_now forward), the follower's b from 0
-        line_now = replace(line0, p0=line0.p0 - b_now * fwd)
-        f = ap.Follower(
-            line_now,
-            T_base_S,
-            odom[0],
-            self.p,
-            s_max=line0.s_end,
-            b_max=b_now,
-            s_start=line0.s_end,
-            b0=b_now,
-            offer_grab=False,
-        )
-        out = self.follow(f, item, retreat=True)
-        if out == EXIT:
-            f.p = replace(f.p, speed=f.p.exit_speed)
-            self.follow(f, item, auto=-1.0, retreat=True)
-        b = f.chair_progress()
-        if abs(b) > 0.005:
-            v._front = ap.shifted_front(front0, -b * fwd)
-        else:
-            v._front = front0
+        path = joint_line([q for _, q in c.joints], 0.02 / max(self.p.exit_speed, 1e-3))
+        if path is not None:
+            path = av.same_turn(path, np.asarray(arm.raw_joints(), dtype=float))
+            off = float(np.max(np.abs(np.asarray(path.q[0]) - arm.raw_joints())))
+            if off > REPLAY_TOL_RAD:
+                raise stopped(f"retreat: the checked path starts {math.degrees(off):.1f} deg off")
+            self._io.info(f"approach: bringing the {item.cls} out")
+            v._execute(path, "retreat: out of the fridge (checked joints)", speed_scale=1.0)
+        if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
+            self._chair_home(f2)
+        b = f2.chair_progress() if f2 is not None else 0.0
+        v._front = ap.shifted_front(front0, -b * fwd) if abs(b) > 0.005 else front0
         got["retreat"] = {
             "line_m": round(line0.s_end, 3),
             "chair_end_m": round(b, 3),
@@ -603,6 +815,9 @@ class ApproachViews:
         q_prev = np.asarray(arm.raw_joints(), dtype=float)
         turned = np.zeros(len(q_prev))
         k, last = 0, time.monotonic()
+        q0 = q_prev.copy()
+        rec = self.last_rec = [(time.monotonic(), q0.copy())]  # unwrapped: q0 + summed steps
+        relief = False
         phase = ap.RETREATING if ((auto is not None and auto < 0) or retreat) else ap.APPROACHING
         io.progress(phase, 0.0, f"{phase} {item.item_id}: the stick moves the gripper")
         try:
@@ -621,6 +836,7 @@ class ApproachViews:
                     ) - math.pi
                     turned += step
                     q_prev = q
+                    rec.append((now, q0 + turned))
                     if float(np.max(np.abs(turned))) > self.max_turn:
                         raise stopped(
                             f"a joint turned {math.degrees(np.max(np.abs(turned))):.0f}"
@@ -647,6 +863,7 @@ class ApproachViews:
                     )
                     last = now
                     if tk.why:
+                        relief = "force" in tk.why or "blocked" in tk.why
                         raise stopped(tk.why)
                     s.send(ap.flange_twist(tk.lin, tk.ang, R, rammp_arm.TOOL_Z))
                     if k % BASE_EVERY == 0:
@@ -670,9 +887,29 @@ class ApproachViews:
                         io.show(self._screen(item, f, tk, hold, now, auto, retreat))
                     k += 1
                     time.sleep(max(0.0, dt - (time.monotonic() - now)))
+        except EngineError:
+            if relief:  # not left pressing on what it met: back the way it just came
+                self._relieve(rec)
+            raise
         finally:
             if base is not None:
                 base.stop()
+
+    def _relieve(self, rec):
+        """After a force or stall stop (the stream closed, the arm holding where it met
+        something): RELIEF_S of the joints it just came by, reversed, at their own pace. Logged;
+        a failure here leaves it holding."""
+        path = reversed_path(rec, 1.0, RELIEF_S)
+        if path is None or not _moved([(t, q) for t, q in zip(path.t, path.q, strict=True)]):
+            return
+        try:
+            path = av.same_turn(path, np.asarray(self._v._arm.raw_joints(), dtype=float))
+            self._log.warning(
+                f"approach: backing {RELIEF_S:g} s along the joints it came by, off what it met"
+            )
+            self._v._execute(path, "approach: relief", speed_scale=1.0)
+        except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
+            self._log.error(f"approach: no relief move ({exc!r}): the arm holds")
 
     def _screen(self, item, f, tk, hold, now, auto, retreat=False):
         from .shelf_view import Screen
