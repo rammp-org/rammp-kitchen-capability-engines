@@ -53,7 +53,8 @@ def test_the_client_sends_the_planner_nothing(monkeypatch):
     client = SimpleNamespace(world_held=None)  # no _send_boxes: a service call would raise
     ok, msg = PlannerClient.set_world(client, PLANNER_WORLD)
     assert ok and client.world_held == PLANNER_WORLD and "sends the planner nothing" in msg
-    PlannerClient.planner_own_world(client)  # nor as a run ends
+    PlannerClient.planner_own_world(client)  # nor after a way HOME is planned
+    PlannerClient.planner_own_world(client, 1.0)  # nor as a run ends
 
 
 def test_the_measured_table_is_the_missions_and_overrides_the_bench_files():
@@ -203,13 +204,13 @@ def _client(answer=lambda boxes: (True, "ok")):
 
     sent = []
 
-    def send(boxes, timeout_s=10.0):
+    def send(boxes, exit_s=None):
         sent.append(list(boxes))
         return answer(boxes)
 
     c = SimpleNamespace(world_held=None, _send_boxes=send, sent=sent)
-    c.set_world = lambda w: PlannerClient.set_world(c, w)
-    c.planner_own_world = lambda: PlannerClient.planner_own_world(c)
+    c.set_world = lambda w, exit_s=None: PlannerClient.set_world(c, w, exit_s)
+    c.planner_own_world = lambda exit_s=None: PlannerClient.planner_own_world(c, exit_s)
     return c
 
 
@@ -270,13 +271,49 @@ def test_a_clear_that_fails_is_asked_again_before_the_next_plan(table_on):
     assert c.set_world(PLANNER_WORLD)[0] and c.sent[-1] == [] and c.world_held == PLANNER_WORLD
 
 
-class _Scene:
-    """The planner's update_scene service, as a PlannerClient holds it: every request kept, answered at once."""
+def test_a_table_box_whose_wait_raises_after_it_was_sent_is_still_cleared_as_the_run_ends(table_on):
+    """A Ctrl+C while the request's answer is waited for: the box may be in the planner, so it counts as held
+    from before it is sent, and the clear at exit goes out."""
+    world = _table_world()
 
-    def __init__(self, up=True, answers=True):
-        self.up, self.answers, self.requests = up, answers, []
+    def interrupted(boxes):
+        if boxes:
+            raise KeyboardInterrupt
+        return True, "ok"
+
+    c = _client(interrupted)
+    assert c.set_world(PLANNER_WORLD)[0] and c.world_held == PLANNER_WORLD
+    with pytest.raises(KeyboardInterrupt):
+        c.set_world(world)
+    assert c.world_held == world
+    c.planner_own_world()
+    assert c.sent[-1] == [] and c.world_held == PLANNER_WORLD
+
+
+def test_the_exit_clear_is_bounded_and_a_runs_own_clears_keep_their_timeouts(table_on):
+    world = _table_world()
+    waits = []
+    c = _client()
+    send = c._send_boxes
+    c._send_boxes = lambda boxes, exit_s=None: (waits.append(exit_s), send(boxes))[1]
+    c.set_world(world)
+    c.planner_own_world()  # a run's own clear, after its plans
+    c.set_world(world)
+    c.planner_own_world(1.0)  # the exit's
+    assert waits == [None, None, None, 1.0] and c.world_held == PLANNER_WORLD
+
+
+class _Scene:
+    """The planner's update_scene service, as a PlannerClient holds it: every request kept, answered at once
+    (`answers` False: never). `up` False: the service is not there, and waiting for it takes `clock` its time."""
+
+    def __init__(self, up=True, answers=True, clock=None):
+        self.up, self.answers, self.clock, self.requests, self.waited = up, answers, clock, [], []
 
     def wait_for_service(self, timeout_sec=None):
+        self.waited.append(timeout_sec)
+        if not self.up and self.clock is not None:
+            self.clock[0] += timeout_sec
         return self.up
 
     def call_async(self, request):
@@ -286,17 +323,44 @@ class _Scene:
         return SimpleNamespace(done=lambda: done, result=lambda: result)
 
 
-def test_the_request_is_update_scene_replace_in_the_planning_frame_with_no_path_or_world_name(table_on, monkeypatch):
+@pytest.fixture
+def clock(monkeypatch):
+    """[now]: the client module's clock, which only a wait moves (a spin by its timeout; _Scene's service wait)."""
+    from box_opening.runtime import client
+
+    now = [0.0]
+
+    def spin_once(node, timeout_sec=0.0):
+        now[0] += timeout_sec
+
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(client.rclpy, "spin_once", spin_once)
+    return now
+
+
+def _real(scene, aborted=False):
+    """A PlannerClient's own set_world, _send_boxes and planner_own_world on a stand-in whose update_scene
+    service is `scene` (_Scene); `aborted`: a Ctrl+C has been asked for (the CLI's abort flag)."""
+    from box_opening.runtime.client import PlannerClient
+
+    c = SimpleNamespace(world_held=None, _update_scene=scene, _base_frame="arm_mount", node=None)
+    c._abort = SimpleNamespace(requested=aborted)
+    c._send_boxes = lambda boxes, exit_s=None: PlannerClient._send_boxes(c, boxes, exit_s)
+    c.set_world = lambda w, exit_s=None: PlannerClient.set_world(c, w, exit_s)
+    c.planner_own_world = lambda exit_s=None: PlannerClient.planner_own_world(c, exit_s)
+    return c
+
+
+def test_the_request_is_update_scene_replace_in_the_planning_frame_with_no_path_or_world_name(table_on, clock):
     pytest.importorskip("rammp_curobo_interfaces")
     from box_opening import worlds
     from box_opening.runtime import client
-    from box_opening.runtime.client import PlannerClient
 
     assert not hasattr(client, "SetWorld")  # box opening holds no set_world client
-    c = SimpleNamespace(_update_scene=_Scene(), _base_frame="arm_mount", node=None)
+    c = _real(_Scene())
     box = worlds.table_box(_table_world())
-    assert PlannerClient._send_boxes(c, [box]) == (True, "world_empty.yaml + 1 added")
-    assert PlannerClient._send_boxes(c, []) == (True, "world_empty.yaml + 1 added")
+    assert c._send_boxes([box]) == (True, "world_empty.yaml + 1 added")
+    assert c._send_boxes([]) == (True, "world_empty.yaml + 1 added")
     table, clear = c._update_scene.requests
     assert type(table).__name__ == "UpdateScene_Request"
     assert table.frame_id == "arm_mount" and table.replace is True and list(table.remove) == []
@@ -306,10 +370,67 @@ def test_the_request_is_update_scene_replace_in_the_planning_frame_with_no_path_
     assert [p.x, p.y, p.z] == pytest.approx(box["position"]) and [d.x, d.y, d.z] == pytest.approx(box["dims"])
     assert (q.x, q.y, q.z, q.w) == (0.0, 0.0, 0.0, 1.0)  # upright
     assert clear.frame_id == "arm_mount" and clear.replace is True and list(clear.boxes) == []  # the clear
-    # no service: nothing was sent (False, a refusal); no answer in time: it may still land (None)
-    c._update_scene = _Scene(up=False)
-    assert PlannerClient._send_boxes(c, [box])[0] is False and not c._update_scene.requests
-    c._update_scene = _Scene(answers=False)
-    monkeypatch.setattr(client.rclpy, "spin_once", lambda node, timeout_sec=None: None)
-    ok, msg = PlannerClient._send_boxes(c, [box], timeout_s=0.0)
-    assert ok is None and "did not answer" in msg and len(c._update_scene.requests) == 1
+    assert clock[0] == 0.0  # a service that is there and answers: nothing is waited for
+
+
+def test_a_runs_scene_call_gives_up_after_2_s_for_the_service_and_10_s_for_the_answer_the_exits_after_1_s_each(
+    table_on, clock
+):
+    """The real waits, on the client's clock: no service, nothing was sent (False, as a refusal); no answer in
+    time, the request may still land (None)."""
+    pytest.importorskip("rammp_curobo_interfaces")
+    from box_opening import worlds
+
+    box = worlds.table_box(_table_world())
+    for exit_s, service_s, answer_s in ((None, 2.0, 10.0), (1.0, 1.0, 1.0)):
+        clock[0] = 0.0
+        c = _real(_Scene(up=False, clock=clock))
+        assert c._send_boxes([box], exit_s)[0] is False and not c._update_scene.requests
+        assert clock[0] == pytest.approx(service_s)
+        clock[0] = 0.0
+        c = _real(_Scene(answers=False, clock=clock))
+        ok, msg = c._send_boxes([box], exit_s)
+        assert ok is None and "did not answer" in msg and len(c._update_scene.requests) == 1
+        assert answer_s <= clock[0] <= answer_s + 0.11
+
+
+def test_once_a_ctrl_c_is_asked_for_a_runs_scene_calls_wait_for_nothing_and_the_exit_clear_waits_its_bound(
+    table_on, clock
+):
+    """A lookahead's plans run while a motion flies, and that motion's cancel is sent only when they return
+    (PlannerClient.execute): with a planner that never answers, a scene call must not hold the cancel up. The
+    request still goes out, unanswered it may still land, and the box stays held for the clear at exit, which
+    runs after the Ctrl+C and waits its own second whatever the flag."""
+    pytest.importorskip("rammp_curobo_interfaces")
+    world = _table_world()
+    scene = _Scene(answers=False, clock=clock)
+    c = _real(scene, aborted=True)
+    assert c.set_world(world)[0] and c.world_held == world  # sent, its answer not waited for: it counts as held
+    c.planner_own_world()  # the clear after the plans: sent, not waited for either
+    assert clock[0] == 0.0 and [len(r.boxes) for r in scene.requests] == [1, 0]
+    assert c.world_held == world  # no answer: the exit clear's to reconcile
+    c.planner_own_world(1.0)
+    assert [len(r.boxes) for r in scene.requests] == [1, 0, 0] and 1.0 <= clock[0] <= 1.11
+
+
+def test_once_a_ctrl_c_is_asked_for_a_missing_service_is_not_waited_for_either(table_on, clock):
+    pytest.importorskip("rammp_curobo_interfaces")
+    world = _table_world()
+    scene = _Scene(up=False, clock=clock)
+    c = _real(scene, aborted=True)
+    c.world_held = world  # a box sent before the Ctrl+C
+    c.planner_own_world()
+    assert clock[0] == 0.0 and not scene.requests and c.world_held == world
+    c.planner_own_world(1.0)  # the exit clear: its second for the service, no longer
+    assert clock[0] == pytest.approx(1.0) and not scene.requests and c.world_held == world
+
+    class AbortedWhileWaiting(_Scene):
+        def wait_for_service(self, timeout_sec=None):
+            c._abort.requested = True  # the Ctrl+C lands during the first wait
+            return super().wait_for_service(timeout_sec)
+
+    clock[0] = 0.0
+    c = _real(AbortedWhileWaiting(up=False, clock=clock))
+    c.world_held = world
+    c.planner_own_world()
+    assert clock[0] == pytest.approx(0.25)  # the wait under way ends, and no other is begun

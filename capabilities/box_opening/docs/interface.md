@@ -1598,13 +1598,27 @@ planning frame through `/rammp_curobo/update_scene`, replacing the boxes added t
 the planner's world (its own world stays). No file is written and no path or
 world name is sent. The box is the measured table less the planner's
 `world_padding` (read from `body_layers`' planner config), so that padded by the
-planner it is the extent the scene camera saw, a block 1 m deep, its top 20 mm
-under the measured top so that a hand resting near the table is still a start the
-planner accepts. It is sent before a home is planned and cleared by an empty
-`update_scene` as soon as the plans are made, as the run ends however it ends
-(a cancel included; a service call of at most 12 s that sends the arm nothing),
-and by the first plan of the next run, should a run be killed in between. Every
-planned home is still judged against the measured top afterwards. With no table
+planner it is the extent the scene camera saw, its top 20 mm under the measured
+top so that a hand resting near the table is still a start the planner accepts.
+The box sent is 1 m deep; that is before the planner's padding (20 mm a side on
+the deployed robots, so 1.04 m as the planner holds it). It is sent before a home
+is planned or re-planned and cleared by an empty `update_scene` as soon as that
+planning ends: a plan made, a goal refused, or an exception. Once a Ctrl+C is
+asked for, a run's scene calls wait for neither the service nor its answer, so a
+planner that does not answer cannot hold up the cancel of a motion in flight; the
+request is still sent, and the box counts as held. A clear that fails is logged
+and never replaces how the planning ended. A box the run may
+still hold when its process exits (a cancel included) is cleared then too, by one
+service call that sends the arm nothing and gives up after about 2 s of its own
+(1 s for the service, 1 s for its answer, a 0.1 s spin step over at most). That
+last clear is best effort. It runs after the run's own stop and teardown, and the
+node kills a run 3 s after its Ctrl+C, a time the stop alone can use up
+(confirming a motion's cancel may take up to 15 s). So the clear is reached
+before the kill only where the stop was quick; a run killed first, or a
+planner slower to answer, leaves the box to the first plan of the next run, which
+clears it while `planner_table_box` is on (with it off nothing is sent, and a box
+left behind stays until the planner's world is reset). Every planned home is
+still judged against the measured top afterwards. With no table
 measured, `body_layers` off, a goal that would itself stand in the block, or a
 planner that refuses the box or does not answer, HOME is planned as without it
 and nothing else changes.

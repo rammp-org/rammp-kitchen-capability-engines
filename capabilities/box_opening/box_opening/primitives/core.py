@@ -1252,7 +1252,10 @@ def _with_the_table(home):
         finally:
             back = getattr(getattr(ctx, "client", None), "planner_own_world", None)
             if back is not None:
-                back()
+                try:
+                    back()
+                except Exception as e:  # never in place of how the planning ended; the box stays held
+                    say("%s the table box was not cleared (%s)" % (who, e))
 
     return planned_with_it
 

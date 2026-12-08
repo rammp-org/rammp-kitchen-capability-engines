@@ -646,8 +646,8 @@ def test_the_planner_is_sent_the_table_box_before_the_plans_and_an_empty_scene_a
     _table_box_on(monkeypatch)
     client, sent = ctx.client, []
     client.world_held = None
-    client._send_boxes = lambda boxes, timeout_s=10.0: (sent.append([b["name"] for b in boxes]), (True, "ok"))[1]
-    client.set_world = lambda world: PlannerClient.set_world(client, world)
+    client._send_boxes = lambda boxes, exit_s=None: (sent.append([b["name"] for b in boxes]), (True, "ok"))[1]
+    client.set_world = lambda world, exit_s=None: PlannerClient.set_world(client, world, exit_s)
     client.planner_own_world = lambda: PlannerClient.planner_own_world(client)
 
     class AsPlanLeg(Planner):
@@ -658,6 +658,31 @@ def test_the_planner_is_sent_the_table_box_before_the_plans_and_an_empty_scene_a
 
     core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, AsPlanLeg(), say=lambda s: None)
     assert sent == [["box_opening_table"], []]
+
+
+def test_a_clear_that_fails_does_not_replace_how_the_home_planning_ended(monkeypatch, tmp_path):
+    """The clear after the plans (core._with_the_table's finally) raising: said, and the plans made, or the
+    planning's own refusal, are what the caller gets. A second Ctrl+C in it is not caught."""
+    ctx, chain, q, low = _over_a_table(monkeypatch, tmp_path)
+    _table_box_on(monkeypatch)
+
+    def broken():
+        raise RuntimeError("the context is gone")
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    ctx.client.planner_own_world = broken
+    legs = core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, Planner(), say=lambda s: None)
+    assert [leg.name for leg in legs] == ["home"]
+    plan = Planner(home_fails=99, from_start_only=False, waypoints_fail=True)
+    monkeypatch.setattr(core, "START", list(q), raising=False)
+    with pytest.raises(RuntimeError) as refused:
+        core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, plan, say=lambda s: None)
+    assert "the context is gone" not in str(refused.value)
+    ctx.client.planner_own_world = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        core.home_any(ctx, core.PlanState(joints=list(q), chain=0), HOME, Planner(), say=lambda s: None)
 
 
 def test_the_table_box_is_cleared_where_no_home_plans(monkeypatch, tmp_path):

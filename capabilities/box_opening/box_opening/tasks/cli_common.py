@@ -117,6 +117,15 @@ def refuse_unmeasured(model, execute, measuring=False):
         )
 
 
+# The exit clear's wait for the planner's update_scene service, and again for its answer (s): about 2 s of its
+# own, a spin step (0.1 s) over at most. That is less than the 3 s the node gives a run between its Ctrl+C and
+# its kill (node.SHUTDOWN_WAIT_S), but those 3 s also cover the run's own stop, which comes first and can take
+# longer (PlannerClient._cancel_confirm: up to 5 s + 10 s), and the rest of its teardown. A run's own clears, after its
+# plans, keep the client's 2 s and 10 s, and wait for neither once a Ctrl+C is asked for; the exit clear, which
+# runs after one, waits its own (PlannerClient._send_boxes)
+EXIT_CLEAR_S = 1.0
+
+
 def init_runtime(execute):
     """rclpy + SIGINT ownership + node + client, shared by every CLI.
 
@@ -137,9 +146,12 @@ def init_runtime(execute):
     # not "box_opening": that is the engine node, which runs this command line as its child
     node = rclpy.create_node("box_opening_run")
     client = PlannerClient(node, abort=abort, motion_enabled=bool(execute))
-    # however the run ends (done, refused, failed, a Ctrl+C): a table box it may have left in the planner is
-    # cleared, a service call of at most 12 s that sends the arm nothing (PlannerClient.planner_own_world)
-    atexit.register(client.planner_own_world)
+    # however the run ends (done, refused, failed, a Ctrl+C): a table box it may still hold in the planner is
+    # cleared, a service call that sends the arm nothing and is over in about 2 * EXIT_CLEAR_S
+    # (PlannerClient.planner_own_world). Best effort: it runs after the run's stop and teardown, so it is
+    # reached before the node's kill only where those leave it the time; a kill first, or an answer that takes
+    # longer, leaves the box to the next run's first plan
+    atexit.register(client.planner_own_world, EXIT_CLEAR_S)
     return node, client
 
 
