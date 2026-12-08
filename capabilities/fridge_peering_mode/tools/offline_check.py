@@ -508,9 +508,12 @@ class FakeSim:
     MAX_STEP_JUMP_DEG = 20.0
     REACH_IK = 0.75
     calls = []
+    sims = 0  # make_sim calls (one per corridor check)
+    fail_first = False  # the session's first check's IK fails everywhere (a low item's line)
 
-    @staticmethod
-    def make_sim():
+    @classmethod
+    def make_sim(cls):
+        cls.sims += 1
         return Obj(robot_base_pose=Obj(position=(0, 0, 0), orientation=(0, 0, 0, 1))), Obj(
             physics_client_id=0
         )
@@ -518,6 +521,8 @@ class FakeSim:
     @classmethod
     def solve_ik(cls, scene, rb, pos, quat, seed):
         q = np.asarray(seed, float) + 0.001  # near the seed: a continuous path
+        if cls.fail_first and cls.sims == 1:
+            return q, 1.0
         return q, (0.0 if math.hypot(pos[0], pos[1]) <= cls.REACH_IK else 1.0)
 
     @staticmethod
@@ -2024,6 +2029,7 @@ def c12(how):
 
     shelf_grab.grab_selected = fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
+    FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
     w = World(APPROACH)
     w.grabbed = w.refined = None
     w.refuse_refine = how == "refine"
@@ -2064,7 +2070,7 @@ def c12(how):
             return
         w.wait(lambda: w.chair.x > 0.02, "the chair to drive", timeout=20.0)
         seen["chair_in"] = w.chair.x
-        if how == "exit":
+        if how == "exit":  # ("planned": pulled back, as "back")
             w.pilot.set(0.9, 0.0)  # held sideways
             w.wait(lambda: phase() in ("retreating", "exiting", "let_go"), "the back-out", 6.0)
             w.pilot.set(0.0, 0.0)
@@ -2077,8 +2083,31 @@ def c12(how):
             w.ctx.button("exit")
 
     out, exc, sx = session(w, script, timeout=60.0)
+    FakeSim.fail_first = False
     L = f"12 approach, {how}"
     if not common(w, L, out, exc, sx, "grab" if how == "grab" else "exit"):
+        return
+    if how == "planned":
+        msgs = [m for _, _, m in w.log.lines]
+        held = np.array([r for _, _, r in w.streams[0].sent])
+        drift = np.linalg.norm(held - held[0], axis=1).max()
+        check(
+            f"{L}: the line refused on the sim, ONE planned move to the intermediate (logged), "
+            f"then the chair phase with the gripper held in the room",
+            any("ONE PLANNED MOVE" in m for m in msgs)
+            and any("can't be followed" in m for m in msgs)
+            and seen["chair_in"] > 0.01
+            and drift < 0.01,
+            f"chair {seen['chair_in'] * 100:.1f} cm, gripper moved {drift * 1000:.1f} mm",
+        )
+        check(
+            f"{L}: the chair home, then a planned move back to the look-at, then home",
+            abs(w.chair.x) < 0.02
+            and any(e[0] == "plan_joints" for e in w.arm.events)
+            and bool(w.arm.presets())
+            and bool(w.mib.enables()),
+            f"chair {w.chair.x * 100:.1f} cm, presets {len(w.arm.presets())}",
+        )
         return
     # 1 the intermediate: one straight line in the room, toward the item
     pts = np.array([r for _, _, r in w.streams[0].sent])
@@ -2176,7 +2205,7 @@ if __name__ == "__main__":
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
-    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "refine", "exit", "back")]
+    runs += [("12", lambda h=h: c12(h)) for h in ("grab", "refine", "exit", "back", "planned")]
     for n, fn in runs:
         if not only or n in only:
             fn()

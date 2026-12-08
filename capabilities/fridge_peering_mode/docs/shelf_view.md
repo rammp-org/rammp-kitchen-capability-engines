@@ -123,12 +123,28 @@ hooks in `node.py` and `shelf_view._grab`.
 - **The line** (`approach.intermediate_line`): from where the tool is at the look pose, straight
   toward the grasp point (`shelf_grab.grasp_point`; the item's centre for other grab modes). The
   look pose's orientation is held, so there is no IK re-posture.
+
 - **It ends** with the tool `approach_start_out_m` (0.15 m) in front of the held front, or at
   `approach_reach_handoff_m` (0.60 m) from the arm's base axis if that comes first. If the tool is
   already there, the line is empty and the chair does the rest.
+
 - **The move:** one `ee_twist` stream runs it by itself at `approach_speed_mps` (0.10 m/s, 0.3
   m/s²), the tool point under a P term on `/ee_state`. Exit, or the stick held sideways, stops it
   and backs out.
+
+- **When the line can't be followed** (the sim's IK loses it, a low item: the elbow folds to its
+  limit): ONE planned move to the same intermediate pose instead, the level look-at's pattern
+  (`level.plan_lookat`: a local IK goal from the arm's joints, `plan_to_joints`, J7 turned per
+  waypoint so the camera doesn't roll; cuRobo's own IK only without a local goal; not HOLD_LEVEL,
+  which refuses the pitched start). The 180-degree guard, the fold check seeded at its joints,
+  and the way back is a planned move to the look-at's joints. The log says which path was used.
+
+- **Replayed on gen_1_5 (12-08 chair, the levelled look-at end from home):** the can's 40 cm line
+  is followable; its intermediate is 70 deg from the look-at end (J6 -73 to -3) and #142's
+  pre-grasp 65 deg from there. The low cup's line breaks at 27%, and there is no IK at all for
+  its intermediate (0.60, 0.06, 0.20 m, the tool pitched 24 deg down) with or without the J2
+  cap: refused, nothing moved. With the grasp's own orientation an intermediate exists 125 deg
+  away, but #142's pre-grasp from it is 148-157 deg: the low shelf needs another look pose.
 
 ### 2. The chair
 

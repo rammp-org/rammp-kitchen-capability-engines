@@ -293,8 +293,9 @@ class ApproachViews:
         try:
             t0 = time.monotonic()
             c = ap.corridor(line, 0.0, self.p, check.ik, check.clearance, self.min_clear, b_max=0.0)
+            line_ok = c.ok and c.s_max >= line.s_end - 0.005
             fold = None
-            if c.ok and c.s_max >= line.s_end - 0.005:
+            if line_ok:
                 fold = ap.fold_check(
                     line.at(line.s_end),
                     line.quat,
@@ -309,24 +310,57 @@ class ApproachViews:
         log.info(
             f"approach: intermediate {line.s_end * 100:.0f} cm toward {item.item_id}; chair room "
             f"{room * 100:.0f} cm ({room_why}), the grab reaches with it {b_need * 100:.0f}-"
-            f"{b_max * 100:.0f} cm in; line {'clear' if c.ok else 'REFUSED'} to "
-            f"{c.s_max * 100:.0f} cm, min clearance {c.min_clear * 100:.1f} cm ({c.where}); fold "
-            f"{'-' if fold is None else ('clear' if fold.ok else 'REFUSED: ' + fold.why)}; "
+            f"{b_max * 100:.0f} cm in; line {'clear' if line_ok else 'NOT FOLLOWABLE'} to "
+            f"{c.s_max * 100:.0f} cm, min clearance {c.min_clear * 100:.1f} cm ({c.where}); "
             f"{time.monotonic() - t0:.2f} s"
         )
-        if not c.ok or c.s_max < line.s_end - 0.005:
-            log.warning(f"approach: refused: {c.why or 'the line is cut short'}")
-            return None
+        planned = None
+        if not line_ok:
+            # a low item: the straight tool line out of the look-at folds the elbow to its limit.
+            # ONE planned move to the same intermediate pose instead (level.py's pattern: local
+            # IK goal, plan_to_joints, J7 turned per waypoint against the camera's roll)
+            log.info(
+                f"approach: the straight line to the intermediate can't be followed "
+                f"({c.why or 'IK lost along it'}): one planned move to it instead"
+            )
+            planned, why = self._plan_intermediate(line, q_back)
+            if planned is None:
+                log.warning(f"approach: refused: no planned move to the intermediate: {why}")
+                return None
+            check = SimCorridor(v._front, self._cfg, fwd, planned.q[-1])
+            try:
+                fold = ap.fold_check(
+                    line.at(line.s_end),
+                    line.quat,
+                    fwd,
+                    b_max,
+                    check.ik,
+                    check.clearance,
+                    self.min_clear,
+                )
+            finally:
+                check.close()
+        path = "ONE PLANNED MOVE" if planned is not None else "the straight line"
+        log.info(
+            f"approach: to the intermediate by {path}; fold "
+            f"{'clear' if fold.ok else 'REFUSED: ' + fold.why} (min clearance "
+            f"{fold.min_clear * 100:.1f} cm)"
+        )
         if not fold.ok:
             log.warning(f"approach: refused: {fold.why}")
             return None
         # 4 to the intermediate, by itself (Exit stops it and backs out)
-        v._push_world("approach: the intermediate")
-        odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
-        f1 = ap.Follower(
-            line, T_base_S, odom, self.p, s_max=line.s_end, b_max=0.0, offer_grab=False
-        )
-        out = self.follow(f1, item, auto=1.0)
+        if planned is not None:
+            v._execute(planned, "approach: to the intermediate (planned)")  # the 180-deg guard
+            self._settle()
+            out = "arrived"
+        else:
+            v._push_world("approach: the intermediate")
+            odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
+            f1 = ap.Follower(
+                line, T_base_S, odom, self.p, s_max=line.s_end, b_max=0.0, offer_grab=False
+            )
+            out = self.follow(f1, item, auto=1.0)
         if out == "arrived":
             # 5 the chair: the stick drives it forward / back, the gripper held in the room
             odom = self._odom_now()[0] if self.p.base_enabled else (0.0, 0.0, 0.0)
@@ -368,8 +402,11 @@ class ApproachViews:
             b = f2.chair_progress()
             if abs(b) > 0.005:
                 self._log.info(f"approach: the chair ended {b * 100:.1f} cm from its start")
-        # back to the look-at along the line (the arm alone), then the exit or choosing again
+        # back to the look-at (the arm alone), then the exit or choosing again
         io.info("approach: back to the look-at")
+        if planned is not None:
+            self._plan_back(q_back)
+            return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
         ee = arm.ee_state()
         R = Rotation.from_quat(ee.orientation).as_matrix()
         p_now = np.asarray(ee.position) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
@@ -389,6 +426,47 @@ class ApproachViews:
         self.follow(f3, item, auto=-1.0)
         # shelf_view: "exit" goes on to its exit (home, hand-back); "back" to choosing again
         return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
+
+    def _plan_intermediate(self, line, q_now):
+        """(plan, '') to the line's end pose, the tool as at the look-at, or (None, why): the level
+        look-at's pattern (level.plan_lookat: a local IK goal from q_now, plan_to_joints, J7 turned
+        per waypoint against the camera's roll; cuRobo's own IK only without a local goal). Not
+        run; cuRobo has the fridge's boxes."""
+        from . import geometry as geo
+        from . import level as lvl
+        from .obstacles import fridge_boxes
+
+        v = self._v
+        R = Rotation.from_quat(line.quat).as_matrix()
+        T_S_G = geo.make_transform(R, line.at(line.s_end))
+        T_S_cam = T_S_G @ geo.invert_transform(v._T_cam_G)
+        v._push_world("approach: the intermediate (planned)")
+        lv = getattr(v, "_level", None) if getattr(v, "lookat_level", False) else None
+        boxes = fridge_boxes(v._front, self._cfg) if lv is not None else ()
+        plan = lvl.plan_lookat(
+            v._arm, lv, T_S_cam, T_S_G, q_now, boxes, rammp_arm.GO_TO_SPEED_SCALE, self._log
+        )
+        if not plan.success:
+            return None, str(plan.message).strip() or "no plan"
+        return plan, ""
+
+    def _plan_back(self, q_back):
+        """The planned move back to the look-at's joints (after a planned intermediate), levelled
+        as the look-at is; the 180-degree guard."""
+        from . import level as lvl
+        from .obstacles import fridge_boxes
+
+        v = self._v
+        v._push_world("approach: back to the look-at")
+        plan = v._arm.plan_to_joints(q_back, v._arm.raw_joints())
+        if not plan.success:
+            raise stopped(f"no plan back to the look-at: {plan.message}")
+        lv = getattr(v, "_level", None) if getattr(v, "lookat_level", False) else None
+        if lv is not None:
+            out = lv.level(plan, fridge_boxes(v._front, self._cfg), rammp_arm.GO_TO_SPEED_SCALE)
+            self._log.info(f"approach back: {lvl.describe(out)}")
+            plan = out.plan
+        v._execute(plan, "approach: back to the look-at")
 
     def _target(self, item):
         """(the grasp point, the shelf above): shelf_grab's (grab_mode "grasp"), else the item's
