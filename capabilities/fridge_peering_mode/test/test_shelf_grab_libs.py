@@ -51,6 +51,7 @@ class Arm:
 
     def __init__(self, model, q):
         self.model, self.q, self.g, self.moves = model, np.asarray(q, float), 0.0, []
+        self.planned = []  # plan_to_joints' goals
         self.last_error = ""
 
     def robot_description(self):
@@ -75,6 +76,10 @@ class Arm:
         qs = np.linspace(np.asarray(start, float), goal, 20)
         t = np.linspace(0.0, 2.0, 20)
         return Plan(True, "", t, qs, np.gradient(qs, t, axis=0))
+
+    def plan_to_joints(self, q, start):
+        self.planned.append(np.asarray(q, float))
+        return self._plan(start, np.asarray(q, float))
 
     def plan_to_pose(self, pos, quat, start, hold=None):
         return self._plan(start, self.model.ik(pos, quat, np.asarray(start, float)))
@@ -114,11 +119,13 @@ def _seated(model, p, quat):
     return found[0]
 
 
-def test_a_can_on_the_bottom_shelf_by_grab_can_from_the_approach(model, monkeypatch):
+@pytest.mark.parametrize("bottom", [-0.37, -0.34])
+def test_a_can_on_the_bottom_shelf_by_grab_can_from_the_approach(model, monkeypatch, bottom):
+    """A can low in the fridge (~ -0.10 m in arm_mount). 1 cm over the fridge's floor (-0.38) the
+    open gripper's spheres are under cuRobo's 3 cm off the floor at every pre-grasp: refused,
+    nothing moved. 4 cm over it, grabbed."""
     front = near(0.10)  # the chair driven 10 cm in from the scan park
-    can = item(
-        "can", depth=0.05, bottom=-0.37, front=front
-    )  # ~ -0.10 m in arm_mount: the bottom shelf
+    can = item("can", depth=0.05, bottom=bottom, front=front)
     pushed = []
     monkeypatch.setattr(
         grasp.stream,
@@ -132,9 +139,18 @@ def test_a_can_on_the_bottom_shelf_by_grab_can_from_the_approach(model, monkeypa
     )
     arm = Arm(model, q0)
     world = World()
-    out = sg.grab_selected(
-        can, front=front, cfg=CFG, arm=arm, ctx=Ctx(), log=print, world=world, execute=True
-    )
+    # the door folded flat (180 deg): open 95 deg, every pre-grasp near this seat puts the forearm
+    # 10 cm into it in cuRobo's spheres
+    kw = dict(front=front, arm=arm, ctx=Ctx(), log=print, world=world, execute=True)
+    cfg = {**CFG, "door_open_deg": 180.0}
+    if bottom < -0.35:
+        with pytest.raises(
+            sg.GrabRefused, match="arm_robotiq_85_base_link vs fridge_peering_bottom"
+        ):
+            sg.grab_selected(can, cfg=cfg, **kw)
+        assert np.allclose(arm.q, q0) and not arm.moves
+        return
+    out = sg.grab_selected(can, cfg=cfg, **kw)
     assert out["route"] == sg.CAN and out["motion_route"] == "hybrid" and out["raised"]
     assert arm.moves == [
         "approach: view -> pre-grasp"
@@ -200,6 +216,10 @@ CHAIR_FRONT = {**FRONT, "origin": np.array([0.765, 0.160, 0.270])}
 # the look-at's joints, rebuilt from that log: the tool where the camera was, looking at the front
 LOOK = np.radians([12.0, -106.0, 196.0, -99.0, -18.0, -94.0, 77.0])
 CHAIR_ITEMS = {"can": [1.07, -0.021, 0.414], "cup": [0.985, 0.047, -0.029]}
+# the logged front puts the can 0.4 cm off the right wall's inside (wall_room refuses it) and its
+# far side 1 cm into the back wall: for the arm's reach alone, the fridge round it, the can
+# mid-depth and centred
+CENTRED = {**CHAIR_FRONT, "origin": np.array([0.89, -0.021, 0.270])}
 
 
 def chair_item(cls, front=CHAIR_FRONT, size=(0.066, 0.066, 0.122)):
@@ -233,7 +253,7 @@ def _intermediate(tool_model, q0, p1, R1, n=40):
 CHECKED = []  # (label, the joint path stream_move was given or None)
 
 
-def _grab_from(model, q0, it, monkeypatch, execute=True):
+def _grab_from(model, q0, it, monkeypatch, execute=True, front=None, cfg=None):
     CHECKED.clear()
     logs, pushed = [], []
     monkeypatch.setattr(
@@ -247,8 +267,8 @@ def _grab_from(model, q0, it, monkeypatch, execute=True):
     t0 = __import__("time").monotonic()
     try:
         out = sg.grab_selected(
-            it, front=CHAIR_FRONT, cfg=CFG, arm=arm, ctx=Ctx(), log=logs.append, world=World(),
-            execute=execute,
+            it, front=front or CHAIR_FRONT, cfg=cfg or CFG, arm=arm, ctx=Ctx(), log=logs.append,
+            world=World(), execute=execute,
         )  # fmt: skip
     except sg.GrabRefused as e:
         out = e
@@ -257,11 +277,17 @@ def _grab_from(model, q0, it, monkeypatch, execute=True):
 
 @pytest.mark.parametrize("cls", ["can", "cup"])
 def test_the_chairs_look_at_is_refused_in_seconds_nothing_moved(model, monkeypatch, cls):
-    out, arm, logs, pushed, dt = _grab_from(model, LOOK, chair_item(cls), monkeypatch)
+    it = chair_item(cls, CENTRED)
+    out, arm, logs, pushed, dt = _grab_from(model, LOOK, it, monkeypatch, front=CENTRED)
     assert isinstance(out, sg.GrabRefused), out
     assert "no pre-grasp within 100 deg" in str(out) and np.allclose(arm.q, LOOK)
     assert not arm.moves and not pushed and dt < 5.0
     assert any("its own process" in m for m in logs)
+
+
+def test_the_chairs_can_on_the_logged_front_is_too_near_its_wall():
+    ok, why = sg.can_reach(chair_item("can"), CHAIR_FRONT, CFG)
+    assert not ok and why.startswith("the can is 0.4 cm from the fridge's right wall"), why
 
 
 def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, monkeypatch):
@@ -270,12 +296,12 @@ def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, m
     most grab_pre_j2_max_deg; #142's -40 costs 115 deg here) and the grab runs: one planned joint
     goal, the streamed push and raise."""
     tool_model = route_check.ToolModel(open(URDF).read())
-    can = chair_item("can")
+    can = chair_item("can", CENTRED)
     with sg.constants(grasp, CAN_DEPTH_M=CFG["grab_can_depth_m"], CAN_LATERAL_M=0.0):
-        _, p_grasp, _, R = grasp.can_targets(np.asarray(can.center), 0.0)
+        _, p_grasp, _, R = grasp.can_targets(sg.can_centre(can, CENTRED, CFG), 0.0)
     q_mid = _intermediate(tool_model, LOOK, p_grasp - 0.30 * R[:, 2], R)
     assert q_mid is not None and np.degrees(q_mid[1]) > -40.0  # the shoulder up, as it reached
-    out, arm, logs, pushed, dt = _grab_from(model, q_mid, can, monkeypatch)
+    out, arm, logs, pushed, dt = _grab_from(model, q_mid, can, monkeypatch, front=CENTRED)
     assert isinstance(out, dict), out
     (pre,) = (m for m in logs if m.startswith("pre-grasp "))
     change = int(pre.split("at most ")[1].split(" deg")[0])
@@ -289,3 +315,101 @@ def test_the_can_from_the_approachs_line_has_a_near_pre_grasp_and_plans(model, m
     assert lo < 0.0 < hi, w
     assert [label for label, c in CHECKED if c is not None] == ["push", "raise"], w
     (cut,) = (m for m in logs if m.startswith("grab: the raise cut"))  # 14.5 cm stretches J4
+
+
+# ------------------------------------------------------------------ the twin, 12-08 (gengar)
+# runs/cp2-can_pick .. cp4: cuRobo refused #142's pre-grasp as a goal, "goal collides with ..."
+# cp2 right_wall 65 mm, shelf_under 35 mm; cp3 right_wall 41, shelf_under 35; cp4 shelf_under 10.
+# The front fixed at (0.765, 0.160, 0.2845), 0.45 x 0.84 m, the door hinged left, open 95 deg.
+
+TWIN_FRONT = {**FRONT, "origin": np.array([0.765, 0.160, 0.2845])}
+TWIN_CFG = {**CFG, "door_hinge_side": "left", "door_open_deg": 95.0}
+
+
+def twin_can(centre, size=(0.066, 0.066, 0.122), bottom=None):
+    from fridge_peering_mode.items import Item, to_front
+
+    c = np.asarray(centre, dtype=float)
+    q = to_front(TWIN_FRONT, c)
+    b = q[2] - size[2] / 2 if bottom is None else bottom - TWIN_FRONT["origin"][2]
+    return Item(
+        "can_1", "can", 0.9, tuple(c), size, float(q[0] - size[0] / 2), float(q[1]),
+        float(b + size[2] / 2), float(b), (0, 0, 1, 1), 0,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "run, centre, room_cm", [("cp2", [1.04, 0.017, 0.476], 4.2), ("cp3", [1.04, 0.041, 0.476], 6.6)]
+)
+def test_twin_cans_by_the_right_wall_are_refused_at_grab_ready(run, centre, room_cm):
+    """The open fingers span 2 x 8.7 cm in cuRobo's spheres across the fridge (#142's can roll):
+    a can whose axis is nearer a wall than that plus cuRobo's 3 cm can't be grasped. Refused by
+    can_reach (geometry, no IK), before the approach moves anything."""
+    t0 = __import__("time").monotonic()
+    ok, why = sg.can_reach(twin_can(centre), TWIN_FRONT, TWIN_CFG)
+    assert not ok and why.startswith(f"the can is {room_cm} cm from the fridge's right wall"), why
+    assert __import__("time").monotonic() - t0 < 0.05
+
+
+def _sphere_clearance(q, boxes):
+    from fridge_peering_mode import pre_grasp as pg
+
+    return pg.clearance(pg.Spheres(open(URDF).read()), q, boxes)
+
+
+def test_twin_cp4_can_gets_a_pre_grasp_cuRobo_takes(model, monkeypatch):
+    """cp4's demo can mid-shelf, (0.94, 0.12, 0.449), 12.2 cm tall on the shelf at 0.388. #142's
+    blind nearest pre-grasp at mid-height (what the twin sent) is in cuRobo's spheres under its 3 cm
+    off the lowered shelf_under; the search grasps 70 % up and keeps only pre-grasps whose spheres
+    are 3 cm clear of cuRobo's boxes, the push and raise clear of the true ones."""
+    from fridge_peering_mode import pre_grasp as pg
+    from scipy.spatial.transform import Rotation
+
+    can = twin_can([0.94, 0.12, 0.449], bottom=0.388)
+    tool_model = route_check.ToolModel(open(URDF).read())
+    scene = sg.pre_scene(can, TWIN_FRONT, TWIN_CFG, None)
+    with sg.constants(grasp, CAN_DEPTH_M=CFG["grab_can_depth_m"], CAN_LATERAL_M=0.0):
+        _, p_mid, _, R = grasp.can_targets(np.asarray(can.center), 0.0)  # mid-height, as cp4
+        _, p70, _, _ = grasp.can_targets(sg.can_centre(can, TWIN_FRONT, TWIN_CFG), 0.0)
+    q0 = _intermediate(tool_model, LOOK, p70 - 0.30 * R[:, 2], R)
+    assert q0 is not None
+    quat = Rotation.from_matrix(R).as_quat()
+    with sg.constants(grasp, PRE_J2_MAX_DEG=CFG["grab_pre_j2_max_deg"]):
+        blind, _ = grasp.nearest_pre(tool_model, p_mid - 0.08 * R[:, 2], quat, q0, free_j7=True)
+    c_blind = _sphere_clearance(blind, scene["goal_boxes"])
+    assert c_blind[0] < sg.PRE_CLEAR_M, c_blind  # cuRobo: "goal collides"
+    out, arm, logs, pushed, dt = _grab_from(
+        model, q0, can, monkeypatch, front=TWIN_FRONT, cfg=TWIN_CFG
+    )
+    assert isinstance(out, dict), out
+    q_pre = np.asarray(arm.planned[0])
+    c = _sphere_clearance(q_pre, scene["goal_boxes"])
+    assert c[0] >= sg.PRE_CLEAR_M, c
+    assert any(m.startswith("grab: pre-grasp ") and "clear" in m for m in logs), logs
+    assert arm.moves == ["approach: view -> pre-grasp"] and pushed == ["push", "raise"]
+    assert dt < 5.0
+    assert pg.SPHERE_BUFFER_M == 0.005
+
+
+def test_a_refused_curobo_plan_moves_to_the_next_candidate(model, monkeypatch):
+    """pick_pre: a candidate cuRobo won't plan to is passed over for the next."""
+    can = twin_can([0.94, 0.12, 0.449], bottom=0.388)
+    tool_model = route_check.ToolModel(open(URDF).read())
+    with sg.constants(grasp, CAN_DEPTH_M=CFG["grab_can_depth_m"], CAN_LATERAL_M=0.0):
+        _, p70, _, R = grasp.can_targets(sg.can_centre(can, TWIN_FRONT, TWIN_CFG), 0.0)
+    q0 = _intermediate(tool_model, LOOK, p70 - 0.30 * R[:, 2], R)
+    refuse = [True]
+
+    def first_refused(arm, q, start):
+        arm.planned.append(np.asarray(q, float))
+        if refuse:
+            refuse.pop()
+            return Plan(False, "GRAPH_FAIL (test)", np.zeros(0), np.zeros((0, 7)), np.zeros((0, 7)))
+        return arm._plan(start, np.asarray(q))
+
+    monkeypatch.setattr(Arm, "plan_to_joints", lambda self, q, s: first_refused(self, q, s))
+    out, arm, logs, pushed, dt = _grab_from(
+        model, q0, can, monkeypatch, front=TWIN_FRONT, cfg=TWIN_CFG
+    )
+    assert isinstance(out, dict), out
+    assert len(arm.planned) == 2 and not np.allclose(arm.planned[0], arm.planned[1])

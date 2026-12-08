@@ -633,3 +633,78 @@ def test_node_params_repeat_shelf_grabs():
 
     node = params()
     assert {k: node[k] for k in sg.PARAMS} == sg.PARAMS
+
+
+# ------------------------------------------------------------------ the pre-grasp cuRobo takes
+
+
+def test_a_can_too_near_a_side_wall_for_the_open_fingers_is_refused_at_grab_ready():
+    inside = FRONT["width"] / 2 - CFG["obstacle_wall_m"]  # 0.185
+    need = sg.CAN_OPEN_REACH_M + sg.PRE_CLEAR_M  # 0.117
+    ok, why = sg.can_reach(item("can", lateral=-(inside - need) - 0.01), near(0.1), CFG, 0.2)
+    assert not ok and why == (
+        "the can is 10.7 cm from the fridge's right wall; the open fingers need 11.7 cm"
+    )
+    ok, why = sg.can_reach(item("can", lateral=inside - need + 0.02), near(0.1), CFG, 0.2)
+    assert not ok and why.startswith("the can is 9.7 cm from the fridge's left wall")
+    assert sg.can_reach(item("can", lateral=inside - need - 0.001), near(0.1), CFG, 0.2)[0]
+    assert sg.wall_room(CAN, FRONT, CFG) == ""
+
+
+def test_pre_scene_gives_curobo_its_lowered_shelf_and_the_push_the_true_one():
+    scene = sg.pre_scene(CAN, FRONT, CFG, 0.2)
+    goal = {b["name"]: b for b in scene["goal_boxes"]}
+    path = {b["name"]: b for b in scene["path_boxes"]}
+    lowered = goal["fridge_peering_shelf_under"]["position"][2]
+    assert path["fridge_peering_shelf_under"]["position"][2] - lowered == pytest.approx(0.02)
+    assert "fridge_peering_door" in goal and "fridge_peering_shelf_over" in path
+    assert scene["clear_m"] == sg.PRE_CLEAR_M and scene["keep"] == sg.PRE_KEEP
+
+
+class PlanArm:
+    def __init__(self, ok):
+        self.ok, self.goals = list(ok), []
+
+    def plan_to_joints(self, q, start):
+        self.goals.append(q)
+        return types.SimpleNamespace(success=self.ok.pop(0), message="GRAPH_FAIL")
+
+
+def _cand(v, change=0.5):
+    return ([v] * 7, change, {"j6": [20, 30]}, (0.04, "x vs y"))
+
+
+def test_pick_pre_takes_the_first_candidate_curobo_plans_to():
+    targets = [(np.zeros(3), None)] * 3
+    arm, lines = PlanArm([False, True]), []
+    found = ["no pre-grasp of 4 clear", [_cand(0.1), _cand(0.2)], [_cand(0.3)]]
+    got = sg.pick_pre(arm, found, targets, np.zeros(7), lines.append)
+    assert got[0] == "no pre-grasp of 4 clear" and got[1][0] == [0.2] * 7 and got[2] == "not needed"
+    assert arm.goals == [[0.1] * 7, [0.2] * 7] and "cuRobo plans to it" in lines[0]
+
+
+def test_pick_pre_refuses_when_curobo_takes_none_within_its_plans():
+    targets = [(np.zeros(3), None)] * 2
+    arm = PlanArm([False] * 5)
+    found = [[_cand(0.1), _cand(0.2)], [_cand(0.3), _cand(0.4)]]
+    with pytest.raises(sg.GrabRefused, match="no usable pre-grasp: cuRobo: GRAPH_FAIL"):
+        sg.pick_pre(arm, found, targets, np.zeros(7), print)
+    assert len(arm.goals) == sg.PRE_PLANS
+
+
+def test_spheres_and_box_distance_on_a_two_link_arm():
+    from fridge_peering_mode import pre_grasp as pg
+
+    urdf = """<robot name="t">
+      <link name="arm_mount"/><link name="a"/><link name="arm_tool_frame"/>
+      <joint name="arm_joint_1" type="continuous"><parent link="arm_mount"/><child link="a"/>
+        <origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
+      <joint name="tool" type="fixed"><parent link="a"/><child link="arm_tool_frame"/>
+        <origin xyz="0.5 0 0"/></joint></robot>"""
+    sp = pg.Spheres(urdf, {"arm_tool_frame": ((0.0, 0.0, 0.0, 0.05),)}, buffer=0.0)
+    q = np.zeros(7)
+    q[0] = np.pi / 2
+    assert sp.centres(q)[0] == pytest.approx([0.0, 0.5, 0.1])
+    box = {"name": "wall", "position": [0.0, 0.7, 0.1], "rpy_deg": [0, 0, 0], "dims": [1, 0.2, 1]}
+    assert pg.clearance(sp, q, [box]) == (pytest.approx(0.05), "arm_tool_frame vs wall")
+    assert pg.box_distance(box, [[0.0, 0.7, 0.1]])[0] == pytest.approx(-0.1)  # inside: negative
