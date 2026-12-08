@@ -906,7 +906,7 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
     assert execute is allow_execute
     assert settings["hook"] and settings["speed"] == 0.5
     assert not settings["hook_fallback"] and not settings["base_moves"]
-    assert settings["grasp_offset"] == 0.02
+    assert settings["grasp_offset"] == 0.10
     assert settings["drive_chair"] is None
 
 
