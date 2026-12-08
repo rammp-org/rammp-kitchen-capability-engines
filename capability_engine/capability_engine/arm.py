@@ -79,6 +79,7 @@ from capability_engine.arm_messages import (  # re-exports: the arm's dataclasse
     EeState,
     GoalFeedback,  # noqa: F401
     GripperState,
+    GripperTarget,
     JointStates,
     JointTarget,  # noqa: F401
     Plan,
@@ -142,6 +143,7 @@ GRIPPER_PERIOD_S = 0.02  # gripper() streams /setpoint/gripper at 50 Hz
 GRIPPER_MOVED = 0.002  # gripper(): a position change (0..1) above this means the fingers move
 GRIPPER_JUDGE_AFTER_S = 0.5  # gripper(): the fingers are judged still only after this long
 GRIPPER_STILL_S = 0.3  # gripper(): still this long -> settled, the stream stops
+GRIPPER_TIMEOUT_S = 4.0  # gripper(), and a move's `gripper`: the fingers get this long to stop
 PLAN_TIMEOUT_S = 30.0  # how long a plan_to_* call waits for cuRobo's plan
 SERVICE_WAIT_S = 5.0  # how long a service call waits for its server to come up
 SERVICE_CALL_S = 10.0  # how long a service call waits for its answer (set_world reloads cuRobo)
@@ -243,6 +245,101 @@ def _remaining(timeout_s, deadline):
 def _result_within(fut, timeout_s):
     """`fut`'s result, or None if it is not done within `timeout_s` (no cancel: settling)."""
     return fut.result() if wait_until(fut.done, timeout_s) else None
+
+
+def _gripper_target(gripper):
+    """A move's `gripper` as a GripperTarget: one, or a bare position."""
+    return gripper if isinstance(gripper, GripperTarget) else GripperTarget(float(gripper))
+
+
+class _Fingers:
+    """One gripper command as it is sent: the setpoint on /setpoint/gripper (best-effort and
+    latest-wins, so resent every GRIPPER_PERIOD_S) and whether the fingers have stopped moving.
+    gripper() drives it itself; a move with `gripper=` calls tick() from its wait loop and
+    finish() once the arm has succeeded."""
+
+    def __init__(self, arm, target):
+        self._arm, self._ctx = arm, arm._ctx
+        # First, so a target that is no number raises before anything is made or sent.
+        m = GripperSetpoint()
+        m.position = float(target.position)
+        m.speed = float(rammp_arm.GRIPPER_SPEED if target.speed is None else target.speed)
+        # a current ceiling: lower = looser hold
+        m.force = float(rammp_arm.GRIPPER_FORCE if target.force is None else target.force)
+        self._msg = m
+        # Made before the waits that follow, so discovery has that long (_wait_matched).
+        self.pub = arm._get(
+            "/setpoint/gripper",
+            lambda scope: scope.create_publisher(
+                GripperSetpoint, "/setpoint/gripper", SETPOINT_QOS
+            ),
+        )
+        self.go = threading.Event()  # a move's: set once the arm executes, tick() sends from then
+        self.t0 = None  # when the first setpoint went
+        self.settled = False
+
+    def begin(self):
+        """Before the first setpoint: it takes the token, and the fingers are judged from where
+        they are now."""
+        arm = self._arm
+        token = arm._driver.token
+        if token is not None:
+            self._msg.token = list(token)
+        self.t0 = time.monotonic()
+        self._last, self._still_since = arm._read("/gripper_state").position, None
+
+    def send(self):
+        with self._arm._alive():
+            self.pub.publish(self._msg)
+        self._sent = time.monotonic()
+
+    def still(self, g):
+        """Whether the fingers, now at `g`, have stopped: no change above GRIPPER_MOVED for
+        GRIPPER_STILL_S, judged only GRIPPER_JUDGE_AFTER_S after the first setpoint."""
+        now = time.monotonic()
+        if abs(g - self._last) > GRIPPER_MOVED:
+            self._last, self._still_since = g, None
+        elif now - self.t0 > GRIPPER_JUDGE_AFTER_S:
+            self._still_since = self._still_since or now
+            self.settled = now - self._still_since > GRIPPER_STILL_S
+        return self.settled
+
+    def done(self):
+        """The fingers have stopped, or had GRIPPER_TIMEOUT_S since the first setpoint."""
+        return self.settled or (
+            self.t0 is not None and time.monotonic() - self.t0 >= GRIPPER_TIMEOUT_S
+        )
+
+    def tick(self):
+        """From a move's wait loop, every POLL_S: once the arm executes, send until done().
+        Nothing while the arm must not be commanded (e-stopped, or taken): the driver would
+        refuse it, and the move's goal is about to end HALTED."""
+        if self.done() or not self.go.is_set():
+            return
+        if self._arm._driver.not_ready(rammp_arm.SENDER_ID) is not None:
+            return
+        if self.t0 is None:
+            self.begin()
+        elif time.monotonic() - self._sent < GRIPPER_PERIOD_S:
+            return
+        self.send()
+        self.still(self._arm._read("/gripper_state").position)
+
+    def finish(self, label):
+        """After the arm's move succeeded: send on until done(), as gripper() does. Cancelled
+        once the action is cancelled; ControlTaken when another sender has taken the arm, and
+        Refused (`label` first) when it must not be commanded otherwise (an e-stop)."""
+        arm = self._arm
+        self.go.set()  # no "executing" feedback came (a move over at once): the fingers go now
+        while not self.done():
+            if self._ctx.cancelled():
+                self._ctx.checkpoint()  # raises the engine's Cancelled
+            arm._check_command()  # raises ControlTaken, as before any command
+            why = arm._driver.not_ready(rammp_arm.SENDER_ID)
+            if why is not None:
+                arm._fail(Refused, f"{label}: gripper: {why}")
+            self.tick()
+            time.sleep(POLL_S)
 
 
 class Stream:
@@ -585,6 +682,11 @@ class ArmInterface:
         self._node.get_logger().info(f"  {label}: {MOCK_NOT_SENT}")
         return True
 
+    def _mock_grip(self, gripper):
+        """Mock mode: a move's `gripper` becomes the gripper state, as gripper()'s position does."""
+        if gripper is not None:
+            self._mock_gripper = float(_gripper_target(gripper).position)
+
     def _mock_sim(self):
         """Mock mode: the process's sim copy (built from MOCK_URDF, through the model provider,
         if none exists yet), or None when there is none and no MOCK_URDF to build it from."""
@@ -843,16 +945,24 @@ class ArmInterface:
         control_mode=POSITION,
         gains=None,
         feedback=None,
+        gripper=None,
     ):
         """Tool (tool_frame = ee_pos) to (pos, quat xyzw) in FRAME: cuRobo plans from the measured
         joints and the driver executes. Blocking; True if the driver succeeded and the tool ended
         within GO_TO_TRACK_M. `orientation_hold` (HOLD_*), `control_mode` (POSITION or IMPEDANCE)
         and `gains` (see _impedance_gains()) are the driver's goal fields. `feedback`: called with
-        each GoalFeedback, on the executor (it must not block). In mock mode with a sim, the
-        joints become the sim's IK solution for the pose when it is within MAX_IK_ERR (seeded
-        from the mock joints); otherwise they stay."""
+        each GoalFeedback, on the executor (it must not block). `gripper` (a GripperTarget, or a
+        position 0 open .. 1 closed): the fingers go there while the arm moves. They start when
+        the arm starts to execute, not while it plans, so a plan that fails never moves them,
+        and the call returns once the arm has arrived and the fingers have stopped, as gripper()
+        judges it (not whether they reached the position: a grasp stalls short of it). When the
+        move fails or is cancelled the call does not wait for them, and fingers already
+        commanded finish their stroke. In mock mode with a sim, the joints become the sim's IK
+        solution for the pose when it is within MAX_IK_ERR (seeded from the mock joints);
+        otherwise they stay."""
         if self._mock:
             self._checkpoint()
+            self._mock_grip(gripper)
             model, q = self._mock_sim(), None
             if model is not None:
                 solution, err = sim.solve_ik(*model, pos[:3], quat, self._mock_q)
@@ -868,7 +978,7 @@ class ArmInterface:
         o.x, o.y, o.z, o.w = map(float, quat)
         g.orientation_hold = orientation_hold
         g.speed_scale = _speed_scale(speed_scale)
-        self._go_to("go_to_ee_pose", g, label, control_mode, gains, feedback)
+        self._go_to("go_to_ee_pose", g, label, control_mode, gains, feedback, gripper=gripper)
         return self._tool_reached(label, pos)
 
     @_rammp
@@ -881,17 +991,19 @@ class ArmInterface:
         control_mode=POSITION,
         gains=None,
         feedback=None,
+        gripper=None,
     ):
         """Joints to `q` (rad, J1..J7): cuRobo plans in joint space and the driver executes.
         Blocking; True if the driver succeeded and every joint ended within GO_TO_TRACK_DEG (free
         joints compared the short way). Keyword arguments as in go_to_ee_pose."""
         if self._mock:
             self._checkpoint()
+            self._mock_grip(gripper)
             return self._mock_sent(label, q)
         g = GoToJointConfig.Goal()
         g.target_joints = [float(x) for x in q]
         g.speed_scale = _speed_scale(speed_scale)
-        self._go_to("go_to_joint_config", g, label, control_mode, gains, feedback)
+        self._go_to("go_to_joint_config", g, label, control_mode, gains, feedback, gripper=gripper)
         return self._joints_reached(label, q)
 
     @_rammp
@@ -904,6 +1016,7 @@ class ArmInterface:
         control_mode=POSITION,
         gains=None,
         feedback=None,
+        gripper=None,
     ):
         """The driver's named preset pose (its registry), planned by cuRobo and executed by the
         driver, like go_to_joint_config. Blocking; True if the driver succeeded. Keyword
@@ -917,24 +1030,32 @@ class ArmInterface:
         label = f"go_to_preset {name}"
         if self._mock:  # the presets are the driver's, unknown here: the joints stay
             self._checkpoint()
+            self._mock_grip(gripper)
             return self._mock_sent(label)
         g = GoToPreset.Goal()
         g.preset_name = name
         g.orientation_hold = orientation_hold
         g.speed_scale = _speed_scale(speed_scale)
-        self._go_to("go_to_preset", g, label, control_mode, gains, feedback)
+        self._go_to("go_to_preset", g, label, control_mode, gains, feedback, gripper=gripper)
         return True
 
     @_rammp
     def go_to_ee_poses(
-        self, targets, label="go_to_ee_poses", *, control_mode=POSITION, gains=None, feedback=None
+        self,
+        targets,
+        label="go_to_ee_poses",
+        *,
+        control_mode=POSITION,
+        gains=None,
+        feedback=None,
+        gripper=None,
     ):
         """go_to_ee_pose through `targets` (PoseTarget) in ONE motion: the driver plans every leg
         (cuRobo), blends them so the arm passes the poses between still moving where each
         target's blend_radius allows, and executes once (/go_to_ee_poses). Blocking; True if the
         driver succeeded and the tool ended within GO_TO_TRACK_M of the last target. Keyword
-        arguments as in go_to_ee_pose, one for the whole motion. In mock mode it is go_to_ee_pose
-        to the last target."""
+        arguments as in go_to_ee_pose, one for the whole motion (`gripper` too: the fingers start
+        with the first leg). In mock mode it is go_to_ee_pose to the last target."""
         self._checkpoint()  # NotInAction / Cancelled first, as for every other call
         targets = list(targets)
         if not targets:
@@ -950,7 +1071,7 @@ class ArmInterface:
             quats.append(q / n)
         last = targets[-1]
         if self._mock:
-            return self.go_to_ee_pose(last.pos, quats[-1], label)
+            return self.go_to_ee_pose(last.pos, quats[-1], label, gripper=gripper)
         g = GoToEEPoses.Goal()
         stamp = self._node.get_clock().now().to_msg()
         for t, q in zip(targets, quats, strict=True):
@@ -961,7 +1082,16 @@ class ArmInterface:
             p.x, p.y, p.z = map(float, t.pos[:3])
             o.x, o.y, o.z, o.w = map(float, q)
             g.targets.append(m)
-        self._go_to("go_to_ee_poses", g, label, control_mode, gains, feedback, legs=len(targets))
+        self._go_to(
+            "go_to_ee_poses",
+            g,
+            label,
+            control_mode,
+            gains,
+            feedback,
+            legs=len(targets),
+            gripper=gripper,
+        )
         return self._tool_reached(label, last.pos)
 
     @_rammp
@@ -973,6 +1103,7 @@ class ArmInterface:
         control_mode=POSITION,
         gains=None,
         feedback=None,
+        gripper=None,
     ):
         """go_to_joint_config through `targets` (JointTarget) in ONE motion (/go_to_joint_configs),
         as go_to_ee_poses. Blocking; True if the driver succeeded and every joint ended within
@@ -984,7 +1115,7 @@ class ArmInterface:
             self._fail(ArmError, f"{label}: no targets")
         last = targets[-1]
         if self._mock:
-            return self.go_to_joint_config(last.joints, label)
+            return self.go_to_joint_config(last.joints, label, gripper=gripper)
         g = GoToJointConfigs.Goal()
         for t in targets:
             g.targets.append(
@@ -995,7 +1126,14 @@ class ArmInterface:
                 )
             )
         self._go_to(
-            "go_to_joint_configs", g, label, control_mode, gains, feedback, legs=len(targets)
+            "go_to_joint_configs",
+            g,
+            label,
+            control_mode,
+            gains,
+            feedback,
+            legs=len(targets),
+            gripper=gripper,
         )
         return self._joints_reached(label, last.joints)
 
@@ -1022,10 +1160,10 @@ class ArmInterface:
         self._node.get_logger().info(message)
         return True
 
-    def _go_to(self, name, g, label, control_mode, gains, feedback, legs=None):
+    def _go_to(self, name, g, label, control_mode, gains, feedback, legs=None, gripper=None):
         """Run go_to goal `g` on action `name`. `legs`: the number of targets of a
         GoToEEPoses / GoToJointConfigs goal, each with its own speed; None for a one-target goal,
-        whose speed_scale the caller has set."""
+        whose speed_scale the caller has set. `gripper`: see _run_goal()."""
         g.gains = _impedance_gains(gains)  # a bad `gains` raises before anything is sent
         self._checkpoint()
         self._check_ready(f"  RammpArm: {label}: ")
@@ -1042,7 +1180,9 @@ class ArmInterface:
         g.control_mode = control_mode
         self._node.get_logger().info(f"  {label}: cuRobo plans the path (not previewed), {how} ...")
         timeout_s = rammp_arm.GO_TO_TIMEOUT_S * legs  # planning + execution, per leg
-        res = self._run_goal(name, g, timeout_s, f"  RammpArm: {label}", feedback=feedback)
+        res = self._run_goal(
+            name, g, timeout_s, f"  RammpArm: {label}", feedback=feedback, gripper=gripper
+        )
         code = res.error_code
         if code != 0:
             self._fail(
@@ -1096,30 +1236,59 @@ class ArmInterface:
             Refused, f"  RammpArm: trajectory ended {ERRORS.get(code, code)} {res.error_string}"
         )
 
-    def _run_goal(self, name, g, timeout_s, label, *, monitor=None, feedback=None, path=False):
+    def _run_goal(
+        self, name, g, timeout_s, label, *, monitor=None, feedback=None, path=False, gripper=None
+    ):
         """Send the driver's goal `g` on action `name` with SENDER_ID and the token, and wait for
         its result as _goal_result() does; a goal HALTED under the token then raises ControlTaken
         (unless the arm e-stopped). `feedback`: called with each GoalFeedback, on the executor (it
-        must not block)."""
+        must not block). `gripper` (a GripperTarget or a position): the fingers go there with the
+        move. They are commanded once the arm executes (a go_to goal's first "executing"
+        feedback; a goal that does not plan, once it is accepted), so never by a goal refused or
+        one whose plan fails; after a goal that succeeded this waits for them to stop, as
+        gripper() does (Cancelled, ControlTaken, or Refused on an e-stop, meanwhile). After one
+        that did not, it does not wait, and the fingers finish what they were sent; once a
+        `monitor` has stopped the move they are sent nothing more."""
         if path:
             self._read_tool_z()  # the /ee_state callback records the tool path with it
         g.sender_id = rammp_arm.SENDER_ID
         token = self._driver.token
         if token is not None:
             g.token = list(token)
+        fingers = None
+        if gripper is not None:
+            fingers = _Fingers(self, _gripper_target(gripper))
+            # its first setpoints are not lost while the driver discovers it
+            self._wait_matched(fingers.pub)
+            if "phase" not in ACTIONS[name][0].Feedback.get_fields_and_field_types():
+                fingers.go.set()  # this goal does not plan: it executes once accepted
 
         def on_feedback(m):
             # On the executor: an exception here would escape its spin(), so it is only logged.
             try:
-                feedback(_goal_feedback(m.feedback))
+                if feedback is not None:
+                    feedback(_goal_feedback(m.feedback))
             except Exception as e:  # noqa: BLE001 -- the caller's callback, any error
                 self._node.get_logger().error(f"{name}: the feedback callback raised {e!r}")
+            if fingers is not None and getattr(m.feedback, "phase", "") == "executing":
+                fingers.go.set()
 
         client = self._action(name)
         self._recorded(lambda: self._driver.begin_goal(name))
         try:
-            send = self._send_goal(client, g, None if feedback is None else on_feedback)
-            res = self._goal_result(send, timeout_s, label, monitor, path)
+            send = self._send_goal(
+                client, g, None if feedback is None and fingers is None else on_feedback
+            )
+            res = self._goal_result(
+                send,
+                timeout_s,
+                label,
+                monitor,
+                path,
+                tick=None if fingers is None else fingers.tick,
+            )
+            # Read before end_goal() lets the next trajectory in: it resets the flag.
+            stopped = monitor is not None and self.monitor_stopped
         finally:
             self._driver.end_goal()
         # HALTED under our token: control taken, unless the driver e-stopped (an e-stop drops
@@ -1131,6 +1300,9 @@ class ArmInterface:
         ):
             self._driver.on_goal_halted()
             self._check_command()  # raises ControlTaken: another sender took the arm from us
+        # Not after a monitor stopped the move, even when the driver had just finished it.
+        if fingers is not None and res.error_code == SUCCESSFUL and not stopped:
+            fingers.finish(label)
         return res
 
     def _send_goal(self, client, g, feedback_callback=None):
@@ -1142,14 +1314,24 @@ class ArmInterface:
         return send
 
     def _goal_result(
-        self, send, timeout_s, label, monitor=None, path=False, moves=True, *, deadline=None
+        self,
+        send,
+        timeout_s,
+        label,
+        monitor=None,
+        path=False,
+        moves=True,
+        *,
+        deadline=None,
+        tick=None,
     ):
         """Wait for goal `send`'s acceptance, then up to `timeout_s` for its result: the action's
         Result. A cancel of the action cancels the goal and raises Cancelled. Refused (`label`
         first) when the goal is refused or unanswered, or has no result in time (it is then
         cancelled); NotInAction ("action ended") when its action ends. `monitor`: polled while
         the goal runs; True cancels the goal and sets monitor_stopped. `path`: record last_path.
-        `moves`: a goal that moves the arm (not a plan), so a refusal says nothing moved."""
+        `moves`: a goal that moves the arm (not a plan), so a refusal says nothing moved.
+        `tick`: called every poll while the accepted goal runs."""
         ctx = self._ctx
         poll_s = POLL_S if moves else PLANNER_POLL_S or POLL_S
         wait_until(
@@ -1191,6 +1373,9 @@ class ArmInterface:
                 if monitor is not None and not self.monitor_stopped and monitor():
                     self.monitor_stopped = True
                     self._cancel(gh)  # the driver stops the arm, then settles PREEMPTED
+                    tick = None  # a move being stopped sends the fingers nothing more
+                if tick is not None:
+                    tick()
                 time.sleep(poll_s)
             if rf.done():
                 res = rf.result()
@@ -1238,7 +1423,9 @@ class ArmInterface:
         rf.add_done_callback(lambda _: self._forget(send))
 
     @_rammp
-    def gripper(self, position, timeout_s=4.0, force=None, *, speed=None, open_threshold=None):
+    def gripper(
+        self, position, timeout_s=GRIPPER_TIMEOUT_S, force=None, *, speed=None, open_threshold=None
+    ):
         """Stream /setpoint/gripper at 50 Hz until the fingers stop moving (or `timeout_s`). The
         2F-85 latches the last command, so it holds after the stream stops. `speed`: a fraction
         of the closing speed (default GRIPPER_SPEED). A cancel of the action stops the stream and
@@ -1255,32 +1442,19 @@ class ArmInterface:
             self._mock_gripper = float(position)
             return self._mock_sent("gripper")
         ctx = self._ctx
-        # Made before the state wait, so discovery has that long (_wait_matched below).
-        pub = self._get(
-            "/setpoint/gripper",
-            lambda scope: scope.create_publisher(
-                GripperSetpoint, "/setpoint/gripper", SETPOINT_QOS
-            ),
-        )
+        fingers = _Fingers(self, GripperTarget(position, force, speed))
         self._check_ready("  RammpArm: gripper: ")
-        m = GripperSetpoint()
-        m.position = float(position)
-        m.speed = float(rammp_arm.GRIPPER_SPEED if speed is None else speed)
-        # a current ceiling: lower = looser hold
-        m.force = float(rammp_arm.GRIPPER_FORCE if force is None else force)
-        token = self._driver.token
-        if token is not None:
-            m.token = list(token)
-        self._wait_matched(pub)  # its first setpoints are not lost while the driver discovers it
-        t0, last, still_since = time.monotonic(), self._read("/gripper_state").position, None
+        # its first setpoints are not lost while the driver discovers it
+        self._wait_matched(fingers.pub)
+        fingers.begin()
+        t0 = fingers.t0
         while time.monotonic() - t0 < timeout_s:
             if ctx.cancelled():
                 ctx.checkpoint()  # raises the engine's Cancelled
             why = self._driver.not_ready(rammp_arm.SENDER_ID)  # e.g. e-stopped mid-stream
             if why is not None:
                 self._fail(Refused, f"  RammpArm: gripper: {why}")
-            with self._alive():
-                pub.publish(m)
+            fingers.send()
             time.sleep(GRIPPER_PERIOD_S)
             if open_threshold is not None:
                 state = self.gripper_state()
@@ -1293,13 +1467,8 @@ class ArmInterface:
                 g = state.position
             else:
                 g = self._read("/gripper_state").position
-            now = time.monotonic()
-            if abs(g - last) > GRIPPER_MOVED:
-                last, still_since = g, None
-            elif now - t0 > GRIPPER_JUDGE_AFTER_S:
-                still_since = still_since or now
-                if now - still_since > GRIPPER_STILL_S:
-                    break
+            if fingers.still(g):
+                break
         return open_threshold is None
 
     # -- the driver's goals ----------------------------------------------------------------------
@@ -1318,13 +1487,16 @@ class ArmInterface:
         speed_scale=1.0,
         feedback=None,
         monitor=None,
+        gripper=None,
     ) -> TrajectoryResult:
         """The driver's /execute_joint_trajectory, every field: joints `names` through `points`,
         [(t from start s, positions, velocities), ...] sent as given (no timing or interpolation
         added). Tolerances: position (rad), one for all joints or one per joint; None leaves the
         driver's default. `gains`: see _impedance_gains(). `feedback`: called with each
         GoalFeedback on the executor (it must not block). A motion monitor returning true
-        or raising cancels the driver goal. Blocking; a cancel of the action
+        or raising cancels the driver goal. `gripper`: as go_to_ee_pose's, the fingers starting
+        once the driver accepts the goal; a result other than SUCCESSFUL is not held up by
+        them. Blocking; a cancel of the action
         cancels the goal and raises Cancelled, its end raises NotInAction. Raises Refused when
         the arm must not be commanded (EStopped when e-stopped), the goal is refused or no result
         comes in time."""
@@ -1345,6 +1517,7 @@ class ArmInterface:
                         f"{len(names)} joints",
                     )
                 q = None if idx is None else last[idx]
+            self._mock_grip(gripper)
             self._mock_sent("execute_joint_trajectory", q)
             return TrajectoryResult(SUCCESSFUL, "", np.zeros(len(names)))
         self._check_ready("execute_joint_trajectory: ")
@@ -1369,7 +1542,9 @@ class ArmInterface:
         if not self._wait_for_server(self._action(name), self._ctx, STATE_WAIT_S):
             self._fail(StateTimeout, "no /execute_joint_trajectory action server")
         timeout_s = duration + goal_time_tolerance + RESULT_MARGIN_S
-        res = self._run_goal(name, g, timeout_s, name, feedback=feedback, monitor=monitor)
+        res = self._run_goal(
+            name, g, timeout_s, name, feedback=feedback, monitor=monitor, gripper=gripper
+        )
         return TrajectoryResult(
             res.error_code, res.error_string, np.array(res.final_error.positions)
         )

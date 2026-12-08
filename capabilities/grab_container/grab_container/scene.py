@@ -41,12 +41,14 @@ class SceneDetections:
         with self.lock:
             self.latest = (time.monotonic(), m)
 
-    def wait(self, timeout):
+    def wait(self, timeout, after=None):
+        """The latest message, received within FRESH_S of now (and after `after`, a time.monotonic(), if given), or
+        None after `timeout` s."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
                 item = self.latest
-            if item is not None and time.monotonic() - item[0] <= FRESH_S:
+            if item is not None and time.monotonic() - item[0] <= FRESH_S and (after is None or item[0] > after):
                 return item[1]
             time.sleep(0.05)
         return None
