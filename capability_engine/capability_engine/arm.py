@@ -240,11 +240,11 @@ def wait_until(ready, timeout_s, ctx=None, *, poll_s=None):
 
 def _go_to_timing(timing):
     """A go_to goal's times for the log, from _run_goal's `timing`: planning (sent to its first
-    "executing" feedback) and moving (from there to its result), or the whole time when it never
-    executed."""
+    "executing" feedback) and moving (from there to its result), or the whole time when no
+    "executing" feedback came (a refused plan, or a move over at once)."""
     sent, executing, ended = timing["sent"], timing.get("executing"), timing["ended"]
     if executing is None:
-        return f"ended after {ended - sent:.2f} s without executing"
+        return f'ended after {ended - sent:.2f} s, no "executing" feedback'
     return f"planned in {executing - sent:.2f} s, moved in {ended - executing:.2f} s"
 
 

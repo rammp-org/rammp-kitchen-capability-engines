@@ -45,16 +45,15 @@ def test_a_go_to_logs_its_planning_and_its_moving(arm_env, monkeypatch):
     assert moved == pytest.approx(MOVE_S, abs=0.4)
 
 
-def test_a_go_to_whose_plan_fails_logs_it_never_executed(arm_env, monkeypatch):
+def test_a_go_to_whose_plan_fails_logs_no_executing_feedback(arm_env, monkeypatch):
     arm, node, fake = arm_env
     fake.plan_for(PLAN_S)
     fake.set_result("go_to_joint_config", PLANNING_FAILED)
     lines = capture_info(monkeypatch, node)
     arm.begin_action(FakeCtx(), None)
     assert arm.go_to_joint_config(Q, "view") is False
-    assert any(
-        line.startswith("  view: ended after") and "without executing" in line for line in lines
-    )
+    no_feedback = 'no "executing" feedback'
+    assert any(line.startswith("  view: ended after") and no_feedback in line for line in lines)
 
 
 def test_with_the_gripper_the_times_leave_out_its_waits(arm_env, monkeypatch):
@@ -79,7 +78,7 @@ def test_go_to_timing_text():
         "planned in 0.75 s, moved in 1.25 s"
     )
     assert arm_module._go_to_timing({"sent": 10.0, "ended": 10.5}) == (
-        "ended after 0.50 s without executing"
+        'ended after 0.50 s, no "executing" feedback'
     )
 
 
