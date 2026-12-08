@@ -344,3 +344,19 @@ def test_redetect_off():
     views = FakeViews(redetects=[[]])
     out, views, _ = run(views=views, io=FakeIo(buttons=[(1.0, sv.GRAB)]), redetect=False)
     assert out["selected_item"]["item_id"] == "cup_1"
+
+
+def test_no_row_in_progress_until_the_first_row_is_shown():
+    # the twin harness takes the first progress naming a "row", and the first panel offering
+    # Grab, as the first row shown (R2)
+    io, views, log = FakeIo(buttons=[(1.0, sv.GRAB)]), FakeViews(), []
+    io.progress = lambda phase, pct, message: log.append(("progress", phase, message))
+    io.show = lambda screen: log.append(("screen", screen.phase, screen.buttons))
+    show_row = views.show_row
+    views.show_row = lambda rid: (log.append(("show_row", rid, None)), show_row(rid))[1]
+    sv.ShelfView(views, io, sv.Settings()).run()
+    shown = next(k for k, e in enumerate(log) if e[0] == "show_row")
+    first_row = next(k for k, e in enumerate(log) if e[0] == "progress" and "row" in e[2])
+    first_grab = next(k for k, e in enumerate(log) if e[0] == "screen" and sv.GRAB in e[2])
+    assert first_row > shown and first_grab > shown
+    assert log[first_row][1] == sv.CHOOSING and "row 2 of 2" in log[first_row][2]

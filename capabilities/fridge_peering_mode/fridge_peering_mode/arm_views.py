@@ -460,7 +460,7 @@ class ArmViews:
         start, first = self._arm.raw_joints(), None
         for rid in order:  # the first row: the first that plans from where the scan ended
             self._ctx.checkpoint()
-            self._ctx.progress("scanning", 60.0, f"planning row {rid}'s view")
+            self._ctx.progress("scanning", 60.0, "planning the first view")
             plan = self._plan_pose(self._targets[rid], start)
             if plan.success:
                 first = rid
@@ -476,7 +476,7 @@ class ArmViews:
             for k in range(k0 + step, len(ids) if step > 0 else -1, step):
                 rid = ids[k]
                 self._ctx.checkpoint()
-                self._ctx.progress("scanning", 75.0, f"planning row {rid}'s view")
+                self._ctx.progress("scanning", 75.0, "planning the other views")
                 plan = self._plan_pose(self._targets[rid], self._joints[prev])
                 if not plan.success:
                     why[rid] = str(plan.message).strip() or "no plan"

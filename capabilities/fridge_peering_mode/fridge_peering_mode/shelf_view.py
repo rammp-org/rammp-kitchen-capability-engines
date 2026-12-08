@@ -122,7 +122,7 @@ class ShelfView:
             return self._exit("nothing_found", NOTHING)
         rows = rw.group_rows(found, self.s.row_gap_m)
         order = sorted(range(len(rows)), key=lambda k: _dist(rows[k].centroid(), self.s.arm_point))
-        self._progress(SCANNING, 50.0, f"{len(found)} item(s) in {len(rows)} row(s): planning")
+        self._progress(SCANNING, 50.0, f"{len(found)} item(s) found: planning the views")
         why_not = self.views.prepare(rows, [rows[k].row_id for k in order])
         reachable = [r for r in rows if not why_not.get(r.row_id)]
         for k, r in enumerate(rows):
@@ -139,6 +139,8 @@ class ShelfView:
         self.shelf = rw.Shelf(reachable, first)
         self._go_row(None)
         self.metrics["first_row_s"] = round(io.now() - self._t0, 2)
+        self._show(CHOOSING)
+        self._progress(CHOOSING, 100.0, self._where(), force=True)
         io.info(f"shelf view: first row shown {self.metrics['first_row_s']} s after the start")
         return self._navigate()
 
@@ -149,7 +151,7 @@ class ShelfView:
             io.checkpoint()
             self._check_base()
             now = io.now()
-            self._progress(CHOOSING, 100.0, f"{self.shelf.selected.item_id} selected")
+            self._progress(CHOOSING, 100.0, self._where())
             got = self.views.take_redetect() if s.redetect else None
             if got is not None and self._redetected(*got):
                 return self._exit("nothing_left", NOTHING)
@@ -181,7 +183,7 @@ class ShelfView:
         """Show the selected row: the view changes (the arm moves, in (a))."""
         row = self.shelf.current
         self._show(MOVING, panel="Moving the camera to the next row.")
-        self._progress(MOVING, 0.0, f"to row {row.row_id}", force=True)
+        self._progress(MOVING, 0.0, "moving the camera", force=True)
         called = self.io.now()
         started = self.views.show_row(row.row_id)
         if flicked_at is not None and started is not None:
@@ -240,6 +242,11 @@ class ShelfView:
         return self._result("exit", why, driving="enabled" if not driving else driving)
 
     # ------------------------------------------------------------------ helpers
+
+    def _where(self) -> str:
+        """The progress message while choosing: the row shown and the selected item."""
+        sh = self.shelf
+        return f"row {sh.row + 1} of {len(sh.rows)} shown, {sh.selected.item_id} selected"
 
     def _check_base(self) -> None:
         why = self.io.base_lost()
