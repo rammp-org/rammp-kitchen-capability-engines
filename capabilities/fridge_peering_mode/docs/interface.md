@@ -200,7 +200,7 @@ Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's 
 | `item_merge_m`          | `0.05`                                    |
 | `row_gap_m`             | `0.08`                                    |
 
-The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move.
+The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move. lookat_level: the wrist camera's horizon kept level through the look-at and its reverse (level.py: the goal joints by a local IK from where the arm is, planned by cuRobo, then J7 turned at each waypoint to cancel the camera's roll; the roll before and after logged); cuRobo's HOLD_LEVEL can't do it (it pins the tool's whole tilt, and the look-at pitches the camera).
 
 | Name                   | Default    |
 | ---------------------- | ---------- |
@@ -211,6 +211,7 @@ The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wr
 | `lookat_target`        | `"auto"`   |
 | `lookat_home_tol_deg`  | `3.0`      |
 | `lookat_backoff_m`     | `0.1`      |
+| `lookat_level`         | `true`     |
 | `grab_execute`         | `false`    |
 
 The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera at scan_across (a fraction across from the left as seen from the robot) and scan_overview_down (a fraction down from the top), at the first of scan_overview_standoffs_m (m in front of the held front) from which it sees the front's width and scan_overview_span_m (m) of its height (the shelves) at scan_overview_inset_m (m) behind it. No overview that plans: one view per scan_heights (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still before each SAM 3 detect (and each re-detect).
@@ -227,22 +228,25 @@ The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera a
 | `scan_height_offsets_m`     | `[0.0, 0.1, -0.1]`       |
 | `scan_settle_s`             | `0.3`                    |
 
-A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
+A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. pan_twitch (scan_mode "lookat"): on each selection the arm turns the camera toward the item (30% of the way, at most pan_twitch_max_deg, level) at pan_twitch_speed (deg/s) and holds it there while the feed pans the scan photo; each item's goal is precomputed after the scan and checked once by cuRobo, a newer selection cancels the move in flight, and home and grab first return the arm to the look-at's end (twitch.py). row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
-| Name               | Default                                                       |
-| ------------------ | ------------------------------------------------------------- |
-| `row_views`        | `"pan"`                                                       |
-| `pan_max_zoom`     | `2.0`                                                         |
-| `pan_margin`       | `0.05`                                                        |
-| `pan_live`         | `true`                                                        |
-| `view_standoffs_m` | `[0.2, 0.45]`                                                 |
-| `view_margin_m`    | `0.03`                                                        |
-| `grab_standoff_m`  | `0.3`                                                         |
-| `home_preset`      | `"home"`                                                      |
-| `home_joints_rad`  | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
-| `home_tol_deg`     | `2.0`                                                         |
-| `redetect`         | `true`                                                        |
-| `redetect_match_m` | `0.06`                                                        |
+| Name                 | Default                                                       |
+| -------------------- | ------------------------------------------------------------- |
+| `row_views`          | `"pan"`                                                       |
+| `pan_max_zoom`       | `2.0`                                                         |
+| `pan_margin`         | `0.05`                                                        |
+| `pan_live`           | `true`                                                        |
+| `pan_twitch`         | `false`                                                       |
+| `pan_twitch_max_deg` | `4.0`                                                         |
+| `pan_twitch_speed`   | `15.0`                                                        |
+| `view_standoffs_m`   | `[0.2, 0.45]`                                                 |
+| `view_margin_m`      | `0.03`                                                        |
+| `grab_standoff_m`    | `0.3`                                                         |
+| `home_preset`        | `"home"`                                                      |
+| `home_joints_rad`    | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
+| `home_tol_deg`       | `2.0`                                                         |
+| `redetect`           | `true`                                                        |
+| `redetect_match_m`   | `0.06`                                                        |
 
 The joystick (gestures.py): rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), x (+ = right) and y (+ = up); a sample older than joystick_timeout_s (s) is none. A step fires when the dominant axis crosses flick_fire and re-arms under flick_rearm; held exit_hold_s (s) toward a side with no next item, it exits; driving is handed back once the stick has been within centred_max of centre for centred_s (s).
 

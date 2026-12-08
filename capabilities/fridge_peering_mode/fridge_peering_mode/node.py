@@ -168,6 +168,9 @@ PARAMS = {
     "lookat_max_joint_deg": 90.0,
     "lookat_home_tol_deg": 3.0,
     "lookat_backoff_m": 0.10,
+    # lookat_level: the wrist camera's horizon kept level through the look-at and its reverse
+    # (level.py: the goal by a local IK, then J7 turned to cancel the roll; logged per run)
+    "lookat_level": True,
     "grab_execute": False,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
@@ -192,6 +195,12 @@ PARAMS = {
     "pan_max_zoom": 2.0,
     "pan_margin": 0.05,
     "pan_live": True,
+    # pan_twitch (row_views "pan", scan_mode "lookat"): on each selection the arm turns the camera
+    # toward the item, at most pan_twitch_max_deg (deg), at pan_twitch_speed (deg/s), and holds
+    # there; precomputed and checked by cuRobo after the scan (twitch.py)
+    "pan_twitch": False,
+    "pan_twitch_max_deg": 4.0,
+    "pan_twitch_speed": 15.0,
     "view_standoffs_m": [0.2, 0.45],
     "view_margin_m": 0.03,
     "grab_standoff_m": 0.30,
@@ -476,6 +485,10 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_home_tol_deg must be in (0, 10], got {cfg['lookat_home_tol_deg']}")
     if not 0.0 <= cfg["lookat_backoff_m"] <= 0.3:
         out.append(f"lookat_backoff_m must be in [0, 0.3], got {cfg['lookat_backoff_m']}")
+    if not 0.0 < cfg["pan_twitch_max_deg"] <= 8.0:
+        out.append(f"pan_twitch_max_deg must be in (0, 8], got {cfg['pan_twitch_max_deg']}")
+    if not 1.0 <= cfg["pan_twitch_speed"] <= 60.0:
+        out.append(f"pan_twitch_speed must be in [1, 60], got {cfg['pan_twitch_speed']}")
     if not cfg["pan_max_zoom"] >= 1.0:
         out.append(f"pan_max_zoom must be >= 1, got {cfg['pan_max_zoom']}")
     if not all(float(v) > 0 for v in cfg["scan_overview_standoffs_m"]):
@@ -702,7 +715,10 @@ class Capability(CapabilityEngine):
             )
             if cfg["approach_enabled"]:  # Grab becomes an approach (base_follow.py)
                 views = self._fpm_approach_views(views, io)
-            out = ShelfView(views, io, settings(cfg)).run()
+            try:
+                out = ShelfView(views, io, settings(cfg)).run()
+            finally:
+                views.close()  # no twitch after the run, however it ends
         except SessionError as e:
             raise EngineError(e.code, str(e), recoverable=True) from e
         except ArmError as e:  # Cancelled is not one: it propagates, as the engine expects

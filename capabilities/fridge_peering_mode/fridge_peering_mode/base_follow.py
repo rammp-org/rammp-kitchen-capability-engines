@@ -260,6 +260,9 @@ class ApproachViews:
     def grab(self, item):
         v, io, log = self._v, self._io, self._log
         arm = v._arm
+        centre = getattr(v, "_twitch_centre", None)
+        if centre is not None:  # a pan twitch held at the selection: back to the look-at's end
+            centre()
         T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
         fwd = ap.forward_in(T_base_S[:3, :3].T)
         ee = arm.ee_state()
