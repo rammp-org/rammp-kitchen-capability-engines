@@ -56,7 +56,7 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
-from . import level_path, lower, plan, spots, table_view, ui
+from . import forked, level_path, lower, plan, spots, table_view, ui
 from .scene import NoTableMask, Sam3, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
@@ -144,6 +144,10 @@ PARAMS = {
     # out sideways, not toward the base (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195 spots on the table
     # 0.50-0.92 m out, 10 cm right to 50 cm left of the arm). [] = only straight out, as before
     "hand_angles_deg": [-30.0, -15.0, -45.0, 0.0, -60.0, -75.0, -90.0, 15.0],
+    # the level place searches its hand directions in this many forked processes at once (forked.py; each a copy of
+    # the model, none with ROS callbacks to compete with) and asks cuRobo about each in the listed order: the hand
+    # picked is the one a search one direction after another picks. 0 = in the node's own process, one after another
+    "plan_workers": 4,
     "back_out_back_m": 0.03,
     "back_out_up_m": 0.05,
     "retreat_speed": 0.128,  # 80% of arm.cart_speed (flatbot 2026-11-12; was 0.10, 0.06 on 2026-11-10)
@@ -1467,18 +1471,30 @@ class Capability(CapabilityEngine):
         # place plans. Coming in from the arm's side, angled toward its right, backs out sideways instead of
         # toward the base, which folds the elbow far less (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195
         # spots on the table 0.50-0.92 m out, 10 cm right to 50 cm left of the arm).
+        # The hand directions are searched in plan_workers forked processes at once (forked.py), cuRobo's check of
+        # each in this one, in the listed order: the same hand as one after another, without the ROS callbacks of
+        # this process slowing the search.
+        headings = self._hand_headings(spot)
+
+        def sim_plan(i):
+            return self._plan_level_sim(model, chair, q0, up, spot, table_z, headings[i][1], speed)
+
         tried = []
-        for name, heading in self._hand_headings(spot):
-            ctx.checkpoint()
-            try:
-                p = self._plan_level_at(model, chair, q0, up, spot, table_z, heading, speed, log)
-            except plan.Refused as e:
-                tried.append(f"{name}: {e}")
-                log(f"hand {name}: refused ({e})")
-                continue
-            break
-        else:
-            raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
+        workers = int(self.cfg["plan_workers"])
+        with forked.in_order(sim_plan, len(headings), workers, ctx.checkpoint, plan.Refused) as results:
+            for (name, _), (ok, got) in zip(headings, results, strict=True):
+                try:
+                    if not ok:
+                        raise got
+                    p = got
+                    self._check_level_contact_zone(model, p, log)
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+                    continue
+                break
+            else:
+                raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
         log(f"hand {name}: plans" + (f" (after {len(tried)} other angle(s) refused)" if tried else ""))
         height, knots, (t, q, qd), s_carry = p.height, p.knots, p.carry, p.s_carry
         table_tool, floor_z, line, approach, descent = p.table_tool, p.floor_z, p.line, p.approach, p.descent
@@ -1570,10 +1586,17 @@ class Capability(CapabilityEngine):
             out.append((f"{radial_deg:+.0f} deg (straight out from the base)", radial))
         return out
 
-    def _plan_level_at(self, model, chair, q0, up, spot, table_z, heading, speed, log):
-        """The level place's whole plan with the hand pointing `heading` over the spot: the carry, the line down,
-        the approach, the back-out, every sample checked, and cuRobo's check of the contact zone. Refused with the
-        reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
+    def _check_level_contact_zone(self, model, p, log):
+        """cuRobo's check of a level plan's contact zone (_check_contact_zone), in this process: only it asks the
+        planner."""
+        self._check_contact_zone(
+            model, p.descent, p.table_tool, log, q_approach=p.knots[-1] if p.approach else None, q_retreat=p.back[1][-1]
+        )
+
+    def _plan_level_sim(self, model, chair, q0, up, spot, table_z, heading, speed):
+        """The level place's plan with the hand pointing `heading` over the spot, on the model alone (it runs in a
+        forked worker too: no ROS): the carry, the line down, the approach, the back-out, every sample checked.
+        Refused with the reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
         height, knots = level_path.carry(model, chair, q0, spot, table_z, heading)
         carry = level_path.timed(q0, knots, model, speed)[0]
         s_carry = level_path.check_samples(model, chair, carry, up, table_z, "carry", speed)
@@ -1600,9 +1623,6 @@ class Capability(CapabilityEngine):
         q_meet = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH)
         q_meet = np.asarray(descent[1][-1] if q_meet is None else q_meet, dtype=float)
         back, s_back = self._plan_back_out(model, q_meet, table_z)
-        self._check_contact_zone(
-            model, descent, table_tool, log, q_approach=knots[-1] if approach else None, q_retreat=back[1][-1]
-        )
         return SimpleNamespace(
             height=height,
             knots=knots,

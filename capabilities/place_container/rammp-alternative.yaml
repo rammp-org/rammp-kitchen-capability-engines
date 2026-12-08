@@ -71,6 +71,9 @@ params:
   # The level place's hand directions over the spot, tried in order (deg about vertical: 0 = straight forward,
   # - = toward the arm's right), then straight out from the arm's base; the first whose whole place plans.
   hand_angles_deg: [-30.0, -15.0, -45.0, 0.0, -60.0, -75.0, -90.0, 15.0]
+  # Those hand directions are searched in this many forked processes at once (copies of the model, no ROS
+  # callbacks), cuRobo asked about each in order: the same hand as one at a time. 0 = in the node's process.
+  plan_workers: 4
   back_out_up_m: 0.05
   # reset: curobo = one go_to_joint_configs motion (up, then the start) around the chair's collision
   # volumes, at go_to_speed_scale; legacy = the impedance move_joints moves (no chair check).

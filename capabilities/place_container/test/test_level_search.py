@@ -1,22 +1,26 @@
-"""The level place's back-out planning (node._plan_back_out) puts the chair's container check back as it was, so a
-hand direction searched after another's refused back-out is still checked with the container. node.py's methods are
-loaded through `ast` (it imports ROS at module level); the model and the path search are fakes.
+"""The level place's search over the hand directions (node._place_level): the same hand and the same log whether the
+directions are searched here or in forked workers, cuRobo's check in this process and in the listed order; and the
+back-out's planning puts the chair's container check back as it was. node.py's methods are loaded through `ast` (it
+imports ROS at module level); the model, the path search and cuRobo are fakes.
 
 python3 -m pytest -q capabilities/place_container/test/test_level_search.py
 """
 
 import ast
+import os
+import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from place_container import plan
+from place_container import forked, plan
 
 ROOT = Path(__file__).resolve().parents[3]
 NODE = ROOT / "capabilities/place_container/place_container/node.py"
-METHODS = {"_plan_back_out"}
+METHODS = {"_place_level", "_hand_headings", "_check_level_contact_zone", "_plan_back_out"}
 
 
 def load(**scope):
@@ -44,8 +48,112 @@ class Model:
         return T
 
 
+LEVEL_PATH = SimpleNamespace(up_in_tool=lambda R: R.T @ np.array([0.0, 0.0, 1.0]))
+
+
+def angle(heading):
+    return round(float(np.degrees(np.arctan2(heading[1], heading[0]))))
+
+
+def fake_plan(a):
+    t, q = np.linspace(0.0, 2.0, 5), np.zeros((5, 7))
+    s = dict(tilt_deg=0.0, clear_m=0.05, clear_link="arm_forearm_link", clear_box="person/lap", bottom_m=0.1)
+    return SimpleNamespace(
+        height=0.19,
+        knots=[np.full(7, 0.1)],
+        carry=(t, q, q),
+        s_carry=s,
+        table_tool=0.3,
+        floor_z=0.2,
+        line=(np.array([0.40, 0.36, 0.24]), None),
+        approach=[("approach", np.zeros(7))],
+        descent=(np.array([0.36, 0.24]), np.zeros((2, 7))),
+        appr=(t, q, q),
+        s_appr=s,
+        s_line=s,
+        back=(t, q, q),
+        s_back=s,
+        angle=a,
+        pid=os.getpid(),
+    )
+
+
+def place(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.0, 0.0)):
+    """_place_level as a dry run at a spot straight ahead (so no extra radial direction): (result, logs, the chosen
+    plan, the angles cuRobo was asked about, in order)."""
+    Capability = load(np=np, time=time, plan=plan, level_path=LEVEL_PATH, forked=forked)
+    node = Capability.__new__(Capability)
+    node.cfg = dict(
+        go_to_speed_scale=0.6,
+        plan_workers=workers,
+        hand_angles_deg=list(angles),
+        back_out_back_m=0.03,
+        back_out_up_m=0.05,
+    )
+    node.arm = SimpleNamespace(raw_joints=lambda: np.zeros(7))
+    chair = Chair()
+    node._chair = lambda model: chair
+    chosen, asked = [], []
+
+    def plan_sim(model, chair_, q0, up, spot, table_z, heading, speed):
+        a = angle(heading)
+        assert chair_.up_tool is not None  # every direction is checked with the container
+        if a in sim_refuses:
+            raise plan.Refused(f"line down at {a}: past a joint limit")
+        return fake_plan(a)
+
+    def curobo(model, descent, table_tool, log, q_approach=None, q_retreat=None):
+        a = chosen[-1].angle
+        asked.append(a)
+        if a in curobo_refuses:
+            raise plan.Refused(f"cuRobo check of lower: start state in collision at {a}")
+
+    def check(model, p, log):
+        chosen.append(p)
+        return Capability._check_level_contact_zone(node, model, p, log)
+
+    node._plan_level_sim = plan_sim
+    node._check_contact_zone = curobo
+    node.__dict__["_check_level_contact_zone"] = check
+    logs = []
+    ctx = SimpleNamespace(checkpoint=lambda: None)
+    try:
+        result = Capability._place_level(node, Model(), np.array([0.8, 0.0]), 0.2, np.zeros(7), False, ctx, logs.append)
+    except plan.Refused as e:
+        result = f"REFUSED: {e}"
+    logs = [re.sub(r"Planned in \d+ s\. ", "", line) for line in logs]
+    return result, logs, (chosen[-1] if chosen else None), asked
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_workers_pick_the_hand_and_log_what_one_at_a_time_does(workers):
+    cases = [dict(), dict(sim_refuses={-30}), dict(sim_refuses={-30}, curobo_refuses={-15}), dict(curobo_refuses={-30})]
+    for case in cases:
+        here = place(0, **case)
+        forked_ = place(workers, **case)
+        assert forked_[0] == here[0] and forked_[1] == here[1] and forked_[3] == here[3]
+        assert forked_[2].angle == here[2].angle
+        assert forked_[2].pid != os.getpid() and here[2].pid == os.getpid()
+
+
+def test_a_curobo_refusal_moves_on_to_the_next_direction_in_order():
+    result, logs, p, asked = place(4, sim_refuses={-30}, curobo_refuses={-15})
+    assert result["hand"] == "-45 deg" and p.angle == -45
+    assert asked == [-15, -45]  # cuRobo is asked only about the directions that planned, in the listed order
+    assert logs[0] == "hand -30 deg: refused (line down at -30: past a joint limit)"
+    assert logs[1] == "hand -15 deg: refused (cuRobo check of lower: start state in collision at -15)"
+    assert logs[2] == "hand -45 deg: plans (after 2 other angle(s) refused)"
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_no_direction_plans_is_refused_with_every_reason(workers):
+    result, logs, _, _ = place(workers, sim_refuses={-30, -15, -45, 0})
+    assert result.startswith("REFUSED: no hand angle plans -- -30 deg: line down at -30")
+    assert result.count("past a joint limit") == 4
+
+
 def test_the_back_out_puts_the_container_check_back():
-    Capability = load(np=np, plan=plan, rammp_arm=SimpleNamespace(CART_SPEED=0.16))
+    Capability = load(np=np, time=time, plan=plan, forked=forked, rammp_arm=SimpleNamespace(CART_SPEED=0.16))
     node = Capability.__new__(Capability)
     node.cfg = dict(back_out_back_m=0.03, back_out_up_m=0.05, retreat_speed=0.1)
     chair = Chair()
