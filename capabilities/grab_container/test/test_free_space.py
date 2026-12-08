@@ -400,7 +400,7 @@ def placement_maps():
     doc = json.loads(PLACEMENTS.read_text())
     for p in doc["placements"]:
         boxes = [(np.array(b["centre"]), np.array(b["axes"]), np.array(b["half"])) for b in p["boxes"]]
-        cells = lambda key: {tuple(int(v) for v in k.split(",")) for k in p[key].split()}  # noqa: E731
+        cells = lambda key, p=p: {tuple(int(v) for v in k.split(",")) for k in p[key].split()}  # noqa: E731
         fm = free_space.FreeMap(cells("clear"), cells("blocked"), p["tables"], boxes)
         yield p["name"], fm, np.array(p["container"])
 
