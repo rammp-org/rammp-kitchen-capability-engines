@@ -238,6 +238,11 @@ PARAMS = {
     "reach_filter_greedy": True,
     "reach_filter_greedy_s": 60.0,  # greedy: at most this long a look; no spot planned by then: none offered
     "reach_filter_budget_s": 25.0,  # spread: at most this long a look; free spots not checked in time are not green
+    # greedy: [x, y] (m, arm_mount) where the container should ideally go -- checked first if it is free, else the
+    # free cell nearest it, then the free spots nearest it. [0.0, 0.0] (the arm's base, never on the table) = none:
+    # the spots nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the
+    # chair parks where it was when the spot was taken
+    "preferred_spot": [0.0, 0.0],
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
@@ -842,6 +847,10 @@ class Capability(CapabilityEngine):
         )
         return out
 
+    def _preferred_spot(self):
+        p = [float(v) for v in (self.cfg.get("preferred_spot") or [])]
+        return (p[0], p[1]) if len(p) == 2 and (p[0], p[1]) != (0.0, 0.0) else None
+
     def _fuse(self, scenes):
         feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
         greedy = bool(self.cfg.get("reach_filter_greedy"))
@@ -849,6 +858,7 @@ class Capability(CapabilityEngine):
             scenes,
             feasible=feasible,
             feasible_greedy=greedy,
+            feasible_prefer=self._preferred_spot(),
             feasible_radius=0.015 if greedy else 0.08,
             footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
             edge_margin=float(self.cfg["spot_edge_margin"]),

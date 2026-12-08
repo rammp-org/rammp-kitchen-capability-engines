@@ -162,6 +162,9 @@ params:
   reach_filter_greedy: true
   reach_filter_greedy_s: 60.0
   reach_filter_budget_s: 25.0
+  # greedy: [x, y] (m, arm_mount) where the container should ideally go, checked first; [0.0, 0.0] = none (the
+  # spots nearest the arm first). Only the same place on the table if the chair parks where it did when it was taken.
+  preferred_spot: [0.0, 0.0]
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
   # No spot from odom3d's or the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from

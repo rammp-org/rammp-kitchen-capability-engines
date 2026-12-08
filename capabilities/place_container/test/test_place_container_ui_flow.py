@@ -38,6 +38,7 @@ METHODS = {
     "_look_with",
     "_fuse",
     "_hand_exclusion",
+    "_preferred_spot",
     "_table_z",
     "_marked_spot",
 }

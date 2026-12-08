@@ -103,6 +103,7 @@ def fuse(
     feasible_max=30,
     feasible_radius=0.08,
     feasible_greedy=False,
+    feasible_prefer=None,
 ):
     """The picker's view of `scenes` (see the module's docstring). `problem` says why there is nothing to tap."""
     table_pts, frames = [], []
@@ -184,7 +185,15 @@ def fuse(
                 break
             step *= 1.25
         sx, sy = gx[ii[first], jj[first]], gy[ii[first], jj[first]]
-        if feasible_greedy:  # nearest the arm's base first: the filter stops at the first spot that plans
+        if feasible_greedy and feasible_prefer is not None:  # nearest the preferred spot first: it exactly if free,
+            px, py = float(feasible_prefer[0]), float(feasible_prefer[1])  # else the free cell nearest it
+            pi, pj = int(np.floor((px - lo[0]) / cell)), int(np.floor((py - lo[1]) / cell))
+            if not (0 <= pi < free.shape[0] and 0 <= pj < free.shape[1] and free[pi, pj]):
+                k = int(np.argmin(np.hypot(gx[ii, jj] - px, gy[ii, jj] - py)))
+                px, py = float(gx[ii[k], jj[k]]), float(gy[ii[k], jj[k]])
+            sx, sy = np.r_[px, sx], np.r_[py, sy]
+            order = list(np.argsort(np.hypot(sx - px, sy - py), kind="stable"))
+        elif feasible_greedy:  # nearest the arm's base first: the filter stops at the first spot that plans
             order = list(np.argsort(np.hypot(sx, sy)))
         else:  # spread out: the roomiest first, then each next one the farthest from those already in the order
             room = ndimage.distance_transform_edt(free)[ii[first], jj[first]]

@@ -250,6 +250,30 @@ def test_the_greedy_reach_filter_offers_the_nearest_spot_that_plans_and_places_e
     assert spot is None and "green spot" in why
 
 
+def test_a_free_preferred_spot_is_checked_first_and_offered_exactly():
+    v0 = view()
+    ii, jj = np.nonzero(v0.free)
+    k = len(ii) // 3  # a free cell, not the one nearest the arm
+    px, py = v0.lo[0] + (ii[k] + 0.3) * v0.cell, v0.lo[1] + (jj[k] + 0.6) * v0.cell
+    v = view(
+        feasible=_feasible_beyond(0.0, True), feasible_greedy=True, feasible_radius=0.015, feasible_prefer=(px, py)
+    )
+    assert v.checked[0][:3] == (pytest.approx(px), pytest.approx(py), True)
+    assert (v.spot["x"], v.spot["y"]) == pytest.approx((px, py), abs=1e-3)
+
+
+def test_a_preferred_spot_that_is_not_free_starts_the_search_nearest_it():
+    v0 = view()
+    far = (0.95, -0.30)  # off the green: the free spots nearest it are checked first
+    v = view(feasible=_feasible_beyond(0.0, True), feasible_greedy=True, feasible_radius=0.015, feasible_prefer=far)
+    x, y = v.ok_spots[0]
+    ii, jj = np.nonzero(v0.free)
+    d = np.hypot(v0.lo[0] + (ii + 0.5) * v0.cell - far[0], v0.lo[1] + (jj + 0.5) * v0.cell - far[1])
+    assert np.hypot(x - far[0], y - far[1]) == pytest.approx(d.min(), abs=1e-6)  # the free cell nearest it, first
+    near_arm = view(feasible=_feasible_beyond(0.0, True), feasible_greedy=True, feasible_radius=0.015).ok_spots[0]
+    assert np.hypot(x - far[0], y - far[1]) < np.hypot(near_arm[0] - far[0], near_arm[1] - far[1])
+
+
 def test_the_spread_reach_filter_keeps_only_the_green_near_checks_that_plan():
     v0 = view()
     v = view(feasible=_feasible_beyond(0.85, False), feasible_radius=0.08)
