@@ -7,6 +7,7 @@ python3 -m pytest -q capabilities/place_container/test/test_level_search.py
 """
 
 import ast
+import contextlib
 import os
 import re
 import time
@@ -28,7 +29,13 @@ def load(**scope):
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
     cls.bases = []
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(NODE), "exec"), scope)
+    memo = [
+        n
+        for n in tree.body
+        if (isinstance(n, ast.ClassDef) and n.name == "_LevelMemo")
+        or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "MEMO_REUSE_DEG" for t in n.targets))
+    ]
+    exec(compile(ast.Module(body=[*memo, cls], type_ignores=[]), str(NODE), "exec"), scope)
     return scope["Capability"]
 
 
@@ -78,10 +85,11 @@ def fake_plan(a):
     )
 
 
-def place(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.0, 0.0)):
-    """_place_level as a dry run at a spot straight ahead (so no extra radial direction): (result, logs, the chosen
-    plan, the angles cuRobo was asked about, in order)."""
-    Capability = load(np=np, time=time, plan=plan, level_path=LEVEL_PATH, forked=forked)
+def make(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.0, 0.0)):
+    """A node whose _place_level runs on fakes: (node, state, run). run(spot, table_z) is _place_level as a dry run
+    (result, logs, the chosen plan, the angles cuRobo was asked about, in order). `state`: the arm's joints `q`,
+    the refusals (changeable between runs), and the directions planned in this process (`planned`; workers 0)."""
+    Capability = load(np=np, time=time, plan=plan, level_path=LEVEL_PATH, forked=forked, contextlib=contextlib)
     node = Capability.__new__(Capability)
     node.cfg = dict(
         go_to_speed_scale=0.6,
@@ -90,39 +98,52 @@ def place(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.
         back_out_back_m=0.03,
         back_out_up_m=0.05,
     )
-    node.arm = SimpleNamespace(raw_joints=lambda: np.zeros(7))
+    state = SimpleNamespace(q=np.zeros(7), sim_refuses=set(sim_refuses), curobo_refuses=set(curobo_refuses))
+    state.planned = []
+    node.arm = SimpleNamespace(raw_joints=lambda: state.q)
     chair = Chair()
     node._chair = lambda model: chair
-    chosen, asked = [], []
 
     def plan_sim(model, chair_, q0, up, spot, table_z, heading, speed):
         a = angle(heading)
+        state.planned.append(a)
         assert chair_.up_tool is not None  # every direction is checked with the container
-        if a in sim_refuses:
+        if a in state.sim_refuses:
             raise plan.Refused(f"line down at {a}: past a joint limit")
         return fake_plan(a)
 
-    def curobo(model, descent, table_tool, log, q_approach=None, q_retreat=None):
-        a = chosen[-1].angle
-        asked.append(a)
-        if a in curobo_refuses:
-            raise plan.Refused(f"cuRobo check of lower: start state in collision at {a}")
+    def run(spot=(0.8, 0.0), table_z=0.2):
+        chosen, asked, logs = [], [], []
 
-    def check(model, p, log):
-        chosen.append(p)
-        return Capability._check_level_contact_zone(node, model, p, log)
+        def curobo(model, descent, table_tool, log, q_approach=None, q_retreat=None):
+            a = chosen[-1].angle
+            asked.append(a)
+            if a in state.curobo_refuses:
+                raise plan.Refused(f"cuRobo check of lower: start state in collision at {a}")
 
-    node._plan_level_sim = plan_sim
-    node._check_contact_zone = curobo
-    node.__dict__["_check_level_contact_zone"] = check
-    logs = []
-    ctx = SimpleNamespace(checkpoint=lambda: None)
-    try:
-        result = Capability._place_level(node, Model(), np.array([0.8, 0.0]), 0.2, np.zeros(7), False, ctx, logs.append)
-    except plan.Refused as e:
-        result = f"REFUSED: {e}"
-    logs = [re.sub(r"Planned in \d+ s\. ", "", line) for line in logs]
-    return result, logs, (chosen[-1] if chosen else None), asked
+        def check(model, p, log):
+            chosen.append(p)
+            return Capability._check_level_contact_zone(node, model, p, log)
+
+        node._plan_level_sim = plan_sim
+        node._check_contact_zone = curobo
+        node.__dict__["_check_level_contact_zone"] = check
+        ctx = SimpleNamespace(checkpoint=lambda: None)
+        try:
+            result = Capability._place_level(
+                node, Model(), np.array(spot), table_z, np.zeros(7), False, ctx, logs.append
+            )
+        except plan.Refused as e:
+            result = f"REFUSED: {e}"
+        logs = [re.sub(r"Planned in \d+ s\. ", "", line) for line in logs]
+        return result, logs, (chosen[-1] if chosen else None), asked
+
+    return node, state, run
+
+
+def place(workers, **kwargs):
+    """_place_level once, on a fresh node, at a spot straight ahead (so no extra radial direction)."""
+    return make(workers, **kwargs)[2]()
 
 
 @pytest.mark.parametrize("workers", [1, 4])
@@ -171,3 +192,43 @@ def test_the_back_out_puts_the_container_check_back():
         Capability._plan_back_out(node, Model(), np.zeros(7), 0.2)
     assert seen == [None]  # the empty hand: no container while the back-out is searched
     assert np.array_equal(chair.up_tool, [0.0, 0.0, 1.0])  # ... and the held container's check back after
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_a_second_search_of_the_spot_from_here_takes_the_first_ones_plans(workers):
+    """The reach filter's dry run plans the spot the picture offers; the place there plans nothing again."""
+    node, state, run = make(workers, sim_refuses={-30})
+    first = run()
+    state.planned.clear()
+    second = run()
+    assert second[1][0] == "hand search: 2 direction(s) already planned for this spot from here"
+    assert (second[0], second[1][1:], second[3]) == (first[0], first[1], first[3])
+    assert state.planned == []  # in this process: nothing planned again (with workers, nothing forked either)
+
+
+def test_a_direction_cuRobo_refuses_now_moves_on_to_the_next_planned_from_there():
+    node, state, run = make(0)
+    run()  # the reach filter: cuRobo off (here: nothing refused), -30 plans
+    state.planned.clear()
+    state.curobo_refuses = {-30}
+    result, logs, p, asked = run()
+    assert state.planned == [-15]  # only the direction after the one planned before
+    assert asked == [-30, -15] and result["hand"] == "-15 deg"
+    assert logs[1] == "hand -30 deg: refused (cuRobo check of lower: start state in collision at -30)"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(spot=(0.7, 0.0)),  # another spot
+        dict(table_z=0.25),  # another table height
+        dict(q=np.full(7, np.radians(0.2))),  # the arm 0.2 deg from where the plans started
+    ],
+)
+def test_another_spot_or_arm_position_is_planned_afresh(change):
+    node, state, run = make(0)
+    run()
+    state.planned.clear()
+    state.q = change.pop("q", state.q)
+    result, logs, _, _ = run(**change)
+    assert state.planned == [-30] and not logs[0].startswith("hand search:")

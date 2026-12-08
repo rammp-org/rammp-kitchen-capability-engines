@@ -149,7 +149,7 @@ PARAMS = {
     # the level place searches its hand directions in this many forked processes at once (forked.py; each a copy of
     # the model, none with ROS callbacks to compete with) and asks cuRobo about each in the listed order: the hand
     # picked is the one a search one direction after another picks. 0 = in the node's own process, one after another
-    "plan_workers": 4,
+    "plan_workers": 2,
     "back_out_back_m": 0.03,
     "back_out_up_m": 0.05,
     "retreat_speed": 0.128,  # 80% of arm.cart_speed (flatbot 2026-11-12; was 0.10, 0.06 on 2026-11-10)
@@ -408,6 +408,46 @@ class _Overlay:
         self._ui.hide_overlay()
 
 
+# A place_here plans again from the directions it already planned for a spot if the arm is within this of where they
+# started (the joints the driver reports drift a few thousandths of a degree while it holds still)
+MEMO_REUSE_DEG = 0.1
+
+
+class _LevelMemo:
+    """The level place's hand search for one spot from one arm position, as far as it got: `results`, forked.in_order's
+    (ok, plan or Refused) for the first len(results) of `headings`, in order. A later search of the same spot, table
+    height, directions and speed from the same joints (within MEMO_REUSE_DEG) takes them, and plans only the rest."""
+
+    def __init__(self, spot, table_z, q0, up, headings, speed):
+        self.spot, self.table_z = np.asarray(spot, dtype=float), float(table_z)
+        self.q0, self.up = np.asarray(q0, dtype=float), up
+        self.names, self.speed = [name for name, _ in headings], speed
+        self.results = []
+
+    def matches(self, spot, table_z, q, headings, speed):
+        moved = float(np.degrees(np.max(np.abs(plan.wrap(np.asarray(q, dtype=float) - self.q0)))))
+        return (
+            np.allclose(self.spot, np.asarray(spot, dtype=float), rtol=0.0, atol=1e-9)
+            and abs(self.table_z - float(table_z)) <= 1e-9
+            and [name for name, _ in headings] == self.names
+            and speed == self.speed
+            and moved <= MEMO_REUSE_DEG
+        )
+
+    def results_then(self, sim_plan, workers, checkpoint):
+        """The results so far, then the rest of the directions planned (forked.in_order), each kept as it comes.
+        Only a plan or a refusal is kept: any other error ends the search where it is. Close it to end the workers."""
+        yield from list(self.results)
+        start, n = len(self.results), len(self.names)
+        if start >= n:
+            return
+        with forked.in_order(lambda i: sim_plan(start + i), n - start, workers, checkpoint, plan.Refused) as rest:
+            for ok, got in rest:
+                if ok or isinstance(got, plan.Refused):
+                    self.results.append((ok, got))
+                yield ok, got
+
+
 class _PanelContext:
     """The action's ctx, with every progress() also put on the user's UI panel in words
     (ui.progress_panel). Everything else is ctx's own. `panel` False (standalone: no orchestrator,
@@ -473,6 +513,7 @@ class Capability(CapabilityEngine):
         (with an OK button, waited for up to ui_error_wait_s) before the action ends with it.
         Standalone (no orchestrator, no session token) every panel call is a logged no-op.
         place_here is the UI's tap-to-place (_place_here)."""
+        self._level_memo = None  # the level place's plans are kept within one action only (_place_level)
         if action_id == "place_here":
             return self._place_here(params, ctx)
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
@@ -1462,12 +1503,21 @@ class Capability(CapabilityEngine):
         Every timed sample of the carry, the approach and the line down is checked before anything moves,
         and exactly those trajectories run."""
         chair = self._chair(model)
-        q0 = np.asarray(self.arm.raw_joints(), dtype=float)  # as the driver reports them: the plan starts here
-        T0 = model.fk(q0)
-        up = level_path.up_in_tool(T0[:3, :3])
-        chair.set_container(up)  # the held container is checked against the chair and user too
         speed = self.cfg["go_to_speed_scale"]
         t_plan = time.monotonic()
+        headings = self._hand_headings(spot)
+        q_raw = np.asarray(self.arm.raw_joints(), dtype=float)  # as the driver reports them: the plan starts here
+        # The directions this place_here already planned for this spot from here (the reach filter's dry run plans
+        # the spot the picture offers): taken in order, the rest planned now
+        memo = getattr(self, "_level_memo", None)
+        if memo is not None and memo.matches(spot, table_z, q_raw, headings, speed):
+            log(f"hand search: {len(memo.results)} direction(s) already planned for this spot from here")
+        else:
+            T0 = model.fk(q_raw)
+            memo = _LevelMemo(spot, table_z, q_raw, level_path.up_in_tool(T0[:3, :3]), headings, speed)
+        self._level_memo = memo
+        q0, up = memo.q0, memo.up
+        chair.set_container(up)  # the held container is checked against the chair and user too
         # The hand's direction over the spot (about vertical; the container is round, so any works): each of
         # hand_angles_deg in turn, then straight out from the arm's base (as before), the first whose whole
         # place plans. Coming in from the arm's side, angled toward its right, backs out sideways instead of
@@ -1476,14 +1526,13 @@ class Capability(CapabilityEngine):
         # The hand directions are searched in plan_workers forked processes at once (forked.py), cuRobo's check of
         # each in this one, in the listed order: the same hand as one after another, without the ROS callbacks of
         # this process slowing the search.
-        headings = self._hand_headings(spot)
 
         def sim_plan(i):
             return self._plan_level_sim(model, chair, q0, up, spot, table_z, headings[i][1], speed)
 
         tried = []
         workers = int(self.cfg["plan_workers"])
-        with forked.in_order(sim_plan, len(headings), workers, ctx.checkpoint, plan.Refused) as results:
+        with contextlib.closing(memo.results_then(sim_plan, workers, ctx.checkpoint)) as results:
             for (name, _), (ok, got) in zip(headings, results, strict=True):
                 try:
                     if not ok:

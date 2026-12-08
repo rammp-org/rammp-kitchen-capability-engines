@@ -104,6 +104,12 @@ every panel; Stop cancels the engine's own run, as the orchestrator's cancel doe
    camera is or that its calibration is off, and offers Use marked spot; with no marked spot it says to
    press Stop and have the operator `mark` one with the arm, then tap the table again (the engine runs
    one action at a time; `ui.no_spot_message`).
+1. **Plans kept within the action.** The level place's hand search keeps, within one action, the directions it
+   has planned for a spot from the arm's joints (`_LevelMemo`). A later search of the same spot (to 1e-9 m), table
+   height, directions and speed, with the arm within `MEMO_REUSE_DEG` (0.1 deg) of those joints, takes them in
+   order and plans only the rest; cuRobo's checks run as before. With `reach_filter_greedy` the offered spot, and
+   a tap that snaps to it, is exactly the one the reach filter's dry run planned, so Place here there plans
+   nothing again.
 1. **Place.** At the tapped spot's x, y and `table_z` = a plane fitted to the table's depth within
    10 cm of it, plus `table_z_bias` (1 cm). Erring high is safe: the approach ends `lower_from` above
    that height, and the impedance descent goes on to 6 cm below where the container should meet it
@@ -199,7 +205,7 @@ contact arming 2026-11-10).
 | `back_out_back_m`        | `0.03`                                       | The level place's back-out: this far straight back off the lip as the gripper opens (m)                                                                                                                                                                                 |
 | `back_out_up_m`          | `0.05`                                       | ... then this far straight up (m). Longer back folds the elbow: J4's limit closer than ~0.87 m                                                                                                                                                                          |
 | `hand_angles_deg`        | `[-30.0, -15.0, ...]`                        | Hand directions over the spot, tried in order (deg; 0 forward, - toward the arm's right), then straight out; first that plans                                                                                                                                           |
-| `plan_workers`           | `4`                                          | The level place searches its hand directions in this many forked processes at once (copies of the model, no ROS callbacks), cuRobo's check of each in order: the same hand as one at a time. 0 = in the node's own process                                              |
+| `plan_workers`           | `2`                                          | The level place searches its hand directions in this many forked processes at once (copies of the model, no ROS callbacks), cuRobo's check of each in order: the same hand as one at a time. 0 = in the node's own process                                              |
 | `reset_speed_scale`      | `1.0`                                        | speed_scale of reset's joint moves with `reset_mode` legacy (2x)                                                                                                                                                                                                        |
 | `reset_mode`             | `"curobo"`                                   | `curobo`: reset is one cuRobo motion around the chair; `legacy`: the old impedance joint moves                                                                                                                                                                          |
 | `blend_radius_near`      | `0.03`                                       | blend_radius near the table or the container, which cuRobo doesn't know (m)                                                                                                                                                                                             |
