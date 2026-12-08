@@ -38,8 +38,10 @@ fridge:
    bottom row"), and each row reached is detected again (an item not seen again is dropped).
    Holding the stick past the last item in any direction for `exit_hold_s` exits, with a countdown
    on the feed.
-1. **Grab** (panel): the camera moves level and centred on the selected item, `grab_standoff_m` from
-   its face (no plan to it: "Can't reach the cup", nothing moves, choose again). The run ends there,
+1. **Grab** (panel): grab_mode "grasp", the item is grabbed (a can or cup by grab_container's
+   `grab_can`, a food container by microwave_grab's take-out; "Grab" below) and held lifted in the
+   fridge; grab_mode "view", the camera moves level and centred on it, `grab_standoff_m` from its
+   face. Refused before anything moved ("Can't reach the cup"): choose again. The run ends there,
    the arm holding, the base released to `IDLE` (the joystick does not
    drive). The item is in the result and on `~/selected_item` (latched). The action is
    `sticky_followup`: the fridge stays selected for the drinking task's grab.
@@ -227,20 +229,20 @@ The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera a
 
 A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
-| Name               | Default       |
-| ------------------ | ------------- |
-| `row_views`        | `"pan"`       |
-| `pan_max_zoom`     | `2.0`         |
-| `pan_margin`       | `0.05`        |
-| `pan_live`         | `true`        |
-| `view_standoffs_m` | `[0.2, 0.45]` |
-| `view_margin_m`    | `0.03`        |
-| `grab_standoff_m`  | `0.3`         |
-| `home_preset`      | `"home"`      |
+| Name               | Default                                                       |
+| ------------------ | ------------------------------------------------------------- |
+| `row_views`        | `"pan"`                                                       |
+| `pan_max_zoom`     | `2.0`                                                         |
+| `pan_margin`       | `0.05`                                                        |
+| `pan_live`         | `true`                                                        |
+| `view_standoffs_m` | `[0.2, 0.45]`                                                 |
+| `view_margin_m`    | `0.03`                                                        |
+| `grab_standoff_m`  | `0.3`                                                         |
+| `home_preset`      | `"home"`                                                      |
 | `home_joints_rad`  | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
-| `home_tol_deg`     | `2.0`         |
-| `redetect`         | `true`        |
-| `redetect_match_m` | `0.06`        |
+| `home_tol_deg`     | `2.0`                                                         |
+| `redetect`         | `true`                                                        |
+| `redetect_match_m` | `0.06`                                                        |
 
 The joystick (gestures.py): rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), x (+ = right) and y (+ = up); a sample older than joystick_timeout_s (s) is none. A step fires when the dominant axis crosses flick_fire and re-arms under flick_rearm; held exit_hold_s (s) toward a side with no next item, it exits; driving is handed back once the stick has been within centred_max of centre for centred_s (s).
 
@@ -316,6 +318,46 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | `approach_exit_speed_mps` | `0.05` | the automatic back-out after an exit while approaching |
 | `approach_base_frame` | `"base_link"` | the chair's frame (its forward axis is the line's direction) |
 | `approach_odom_topic` | `"/base/odom"` | the chair's odometry |
+
+Grab (`shelf_grab.py`), grab_mode "grasp" (the default): a can or a cup is grabbed by grab_container's `grab_can`
+(PR #142: cuRobo to the pre-grasp as a joint goal, a streamed straight push with a 12 N stop, the fingers rolled for a
+side grip, a gentle bounded close, a streamed raise), a food container by microwave_grab's take-out (PR #146: cuRobo to
+a pre-grasp on the line in, the straight line in with its last 10 cm in joint impedance, the close over and under the
+brim, a short lift), with the shelf standing in for the oven's glass. Both end holding the item lifted in the fridge,
+for the joystick's retreat: neither goes home. grab_mode "view": the camera stops level in front of the item,
+`grab_standoff_m` from its face. `grab_execute` false: the grab is planned and logged, nothing moves.
+
+Grab ready (`shelf_grab.can_reach`): the grasp point within `grab_reach_min_m` .. `grab_reach_max_m` (m, level) of the
+arm's base, and room over the item to lift it. A can: the tool `grab_can_depth_m` (m) along the approach (#142's,
+80 deg from vertical along the fridge's normal) and `grab_can_lateral_m` (m) to its left of the item's centre;
+raised #142's 0.15 m or less so it stays `grab_headroom_margin_m` (m) under the shelf over it, refused under
+`grab_min_raise_m` (m). A food container: the tool `grab_brim_height_m` (m) over its shelf (an item more than
+`grab_brim_tol_m` shorter is refused), `grab_container_depth_m` (m) along the line in from its face, the hand pitched
+`grab_container_pitch_deg` nose-down, the gripper at `grab_container_grip_open`, the pre-grasp
+`grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m); its lines in the fridge kept
+`grab_container_clear_min_m` (m) off the fridge's and the shelves' boxes in PyBullet. The shelf under the item and the
+one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each is moved `grab_curobo_shelf_clear_m`
+(m) away from the item (cuRobo's gripper spheres reach past the hull).
+
+| Name                         | Default  |
+| ---------------------------- | -------- |
+| `grab_mode`                  | `grasp`  |
+| `grab_reach_min_m`           | `0.7`    |
+| `grab_reach_max_m`           | `1.15`   |
+| `grab_can_depth_m`           | `0.04`   |
+| `grab_can_lateral_m`         | `0.0`    |
+| `grab_min_raise_m`           | `0.03`   |
+| `grab_headroom_margin_m`     | `0.03`   |
+| `grab_shelf_thickness_m`     | `0.02`   |
+| `grab_curobo_shelf_clear_m`  | `0.02`   |
+| `grab_brim_height_m`         | `0.059`  |
+| `grab_brim_tol_m`            | `0.04`   |
+| `grab_container_depth_m`     | `-0.015` |
+| `grab_container_pitch_deg`   | `20.0`   |
+| `grab_container_grip_open`   | `0.5`    |
+| `grab_container_reach_in_m`  | `0.3`    |
+| `grab_container_lift_m`      | `0.02`   |
+| `grab_container_clear_min_m` | `0.005`  |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

@@ -26,7 +26,6 @@ e-stop whenever allow_execute is on.
 import time
 
 import numpy as np
-from capability_engine.driver_state import Refused
 from capability_ui import STOPPED_MESSAGE, RunUI, cancel_own_run, sentence
 
 from capability_engine import (
@@ -40,10 +39,11 @@ from capability_engine import (
     StreamClosed,
     run,
 )
+from capability_engine.driver_state import Refused
 
 from . import geometry as geo
 from . import items as itm
-from . import obstacles, poses
+from . import obstacles, poses, shelf_grab
 from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
@@ -294,6 +294,37 @@ PARAMS = {
     "approach_exit_speed_mps": 0.05,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
+    # Grab (shelf_grab.py), grab_mode "grasp": a can or cup by grab_container's grab_can (#142), a
+    # food container by microwave_grab's take-out (#146), ending holding it lifted in the fridge;
+    # "view": the camera stops in front of it (grab_standoff_m). grab_execute false: planned only.
+    # Grab ready: the grasp point within grab_reach_min_m .. grab_reach_max_m (m, level) of the
+    # arm's base, room over it to lift it. A can: the tool grab_can_depth_m (m) along the approach
+    # and grab_can_lateral_m (m) to its left of our centre; raised #142's 0.15 m or less, so it
+    # stays grab_headroom_margin_m (m) under the shelf over it, refused under grab_min_raise_m (m).
+    # A container: the take-out's cavity grasp with the shelf as the glass: the tool
+    # grab_brim_height_m (m) over the shelf (the item at most grab_brim_tol_m shorter),
+    # grab_container_depth_m (m) along the line in from its face, pitched grab_container_pitch_deg
+    # (deg) nose-down, gripper at grab_container_grip_open, pre-grasp grab_container_reach_in_m (m)
+    # back, lifted grab_container_lift_m (m); its in-fridge lines kept grab_container_clear_min_m
+    # (m) off the boxes. Shelves: grab_shelf_thickness_m (m) thick, in cuRobo's world moved
+    # grab_curobo_shelf_clear_m (m) away from the item (its gripper spheres reach past the hull)
+    "grab_mode": "grasp",
+    "grab_reach_min_m": 0.70,
+    "grab_reach_max_m": 1.15,
+    "grab_can_depth_m": 0.04,
+    "grab_can_lateral_m": 0.0,
+    "grab_min_raise_m": 0.03,
+    "grab_headroom_margin_m": 0.03,
+    "grab_shelf_thickness_m": 0.02,
+    "grab_curobo_shelf_clear_m": 0.02,
+    "grab_brim_height_m": 0.059,
+    "grab_brim_tol_m": 0.04,
+    "grab_container_depth_m": -0.015,
+    "grab_container_pitch_deg": 20.0,
+    "grab_container_grip_open": 0.5,
+    "grab_container_reach_in_m": 0.30,
+    "grab_container_lift_m": 0.02,
+    "grab_container_clear_min_m": 0.005,
 }
 
 
@@ -438,6 +469,7 @@ def _problems(cfg) -> list[str]:
         if not cfg["approach_corridor_clear_m"] >= 0.0:
             out.append("approach_corridor_clear_m must be >= 0")
     out += obstacles.problems(cfg)
+    out += shelf_grab.problems(cfg)
     try:
         geo.axis_vector(cfg["up_axis"])
         geo.axis_vector(cfg["scene_forward_axis"])

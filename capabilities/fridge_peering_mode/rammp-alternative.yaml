@@ -195,6 +195,23 @@ params:
   approach_exit_speed_mps: 0.05
   approach_base_frame: "base_link"
   approach_odom_topic: "/base/odom"
+  grab_mode: grasp
+  grab_reach_min_m: 0.7
+  grab_reach_max_m: 1.15
+  grab_can_depth_m: 0.04
+  grab_can_lateral_m: 0.0
+  grab_min_raise_m: 0.03
+  grab_headroom_margin_m: 0.03
+  grab_shelf_thickness_m: 0.02
+  grab_curobo_shelf_clear_m: 0.02
+  grab_brim_height_m: 0.059
+  grab_brim_tol_m: 0.04
+  grab_container_depth_m: -0.015
+  grab_container_pitch_deg: 20.0
+  grab_container_grip_open: 0.5
+  grab_container_reach_in_m: 0.3
+  grab_container_lift_m: 0.02
+  grab_container_clear_min_m: 0.005
 publishes:
   - /base/setpoint/twist
   - /fridge_peering_mode/status
