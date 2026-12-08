@@ -214,3 +214,44 @@ def test_median_depth_over_valid_pixels():
     got = it.median_depth([a, b, c])
     assert np.allclose(got, [[2.0, 4.0, 2.1], [5.0, 0.0, 1.0]])
     assert it.median_depth([a]) is a
+
+
+def test_a_can_is_its_nominal_size_its_axis_a_radius_behind_its_face():
+    """item_can_diameter_m / item_can_min_height_m: a can's mask, eroded and grazed at its edges,
+    reads it narrower and shorter (chair 12-08: 4.8 cm wide, 9.5 cm tall for a 66 mm x 12.2 cm
+    can); it is 66 mm wide and deep and at least 11.5 cm tall above its measured bottom."""
+    depth, mask = flat_patch(300, 200, 340, 280, 0.45)  # 4.5 cm wide, 9 cm tall
+    kw = dict(erode_px=0, z_range=(0.1, 1.2), stamp_ns=7)
+    obj = [(1, "can", 0.9, (300, 200, 340, 280))]
+    (raw,), _ = it.items_from_masks(mask, obj, depth, K, T_S_CAM, FRONT, **kw)
+    (can,), _ = it.items_from_masks(
+        mask, obj, depth, K, T_S_CAM, FRONT, nominal={"can": (0.066, 0.115)}, **kw
+    )
+    assert raw.size[1] < 0.05 and raw.size[2] < 0.10
+    assert can.size == pytest.approx((0.066, 0.066, 0.115))
+    assert can.depth == pytest.approx(raw.depth) and can.bottom == pytest.approx(raw.bottom)
+    assert can.height == pytest.approx(can.bottom + 0.115 / 2)
+    assert it.to_front(FRONT, np.asarray(can.center))[0] == pytest.approx(can.depth + 0.033)
+    # a cup keeps what was measured
+    (cup,), _ = it.items_from_masks(
+        mask, [(1, "cup", 0.9, obj[0][3])], depth, K, T_S_CAM, FRONT,
+        nominal={"can": (0.066, 0.115)}, **kw,
+    )  # fmt: skip
+    assert cup.size == pytest.approx(raw.size)
+
+
+def test_the_back_wall_is_the_deepest_dense_surface_not_the_points_seen_past_it():
+    """The look-at's wrist depth: the back wall 0.33 m in, a can in front of it (its mask left
+    out), a few pixels seen 15 cm past the wall (a gap): the wall's face, on its near side."""
+    depth = np.full((480, 640), 0.30 + 0.33)
+    labels = np.zeros((480, 640), dtype=np.uint16)
+    depth[200:280, 300:340], labels[200:280, 300:340] = 0.45, 1  # the can
+    rng = np.random.default_rng(0)
+    depth += rng.normal(0.0, 0.003, depth.shape)
+    depth[100:104, 100:500] = 0.30 + 0.48  # a gap: 1600 px, under 2 % of what is kept
+    wall, n, why = it.back_wall_depth(depth, labels, K, T_S_CAM, FRONT)
+    assert not why and n > 1000
+    assert 0.32 < wall < 0.33  # the near side of the 3 mm noise
+    # nothing inside the opening: not measured
+    wall, n, why = it.back_wall_depth(np.zeros((480, 640)), None, K, T_S_CAM, FRONT)
+    assert wall is None and why

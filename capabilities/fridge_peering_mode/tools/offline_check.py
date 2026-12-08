@@ -2100,9 +2100,7 @@ def c12(how):
     shelf_grab.grab_selected = fake_grab_steps if how in ("arm", "stop") else fake_grab_selected
     arm_views._ArmMoves.refine_item = fake_refine
     FakeSim.sims, FakeSim.fail_first = 0, how == "planned"
-    arm_only = (
-        {"approach_chair": False, "grab_reach_max_m": 0.90} if how in ("arm", "stop") else {}
-    )
+    arm_only = {"approach_chair": False, "grab_reach_max_m": 0.90} if how in ("arm", "stop") else {}
     w = World({**APPROACH, **arm_only})
     w.grabbed = w.refined = None
     w.refuse_refine = how == "refine"
@@ -2284,7 +2282,9 @@ def c12(how):
         # the way back: joint trajectories through poses the arm streamed on the way in, never a
         # Cartesian stream back (twin cp3); the last ends at the look-at; the tool stays at least
         # approach_start_out_m - 1 cm out of the front all along it
-        out_s = len([st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)])
+        out_s = len(
+            [st for st in w.streams if any(np.linalg.norm(tw[:3]) > 1e-3 for _, tw, _ in st.sent)]
+        )
         line_pts = np.array([r for _, _, r in w.streams[0].sent])
         rets = [tr for tr in w.arm.trajs if tr and all(g is not None for g in tr)]
         back = [g[:3, 3] for tr in rets[-2:] for g in tr]  # the fold reversed, the line reversed
@@ -2338,12 +2338,13 @@ def c12_arm(w, L, out, seen):
     end = rets[-1][-1][:3, 3] if rets and known else None
     look_off = np.linalg.norm(w.chair.room(end) - seen["look"]) if end is not None else float("nan")
     check(
-        f"{L}: the grab reversed (the can never under 2 cm over its grasp inside the fridge), "
+        f"{L}: the grab reversed (the can never under grab_raise_m over its grasp inside the "
+        f"fridge), "
         f"then the line reversed to the look-at",
         known
         and len(rets) >= 2
         and np.linalg.norm(back[0] - gp[-1]) < 0.002
-        and low >= 0.02 - 0.002
+        and low >= 0.015 - 0.002  # grab_raise_m: the way back keeps the raise
         and np.linalg.norm(back[-1] - gp[0] + [GRAB_IN / 8, 0, 0]) < 0.002
         and look_off < 0.01
         and abs(r.get("kept_m", 0) - 0.02) < 0.006
