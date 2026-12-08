@@ -127,6 +127,56 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
     camera.WristCamera.assert_not_called()
 
 
+@pytest.mark.parametrize("reached", [True, False])
+def test_take_out_carries_the_container_level_to_near_home(reached):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    goal = np.arange(7.0) / 10
+    pose = np.eye(4)
+    pose[:3, 3] = [0.3, 0.1, 0.4]
+    take = SimpleNamespace(near_home=Mock(return_value=goal), Rotation=Rotation)
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home"},
+        HOLD_LEVEL="hold level",
+        take_out=take,
+        place_motion=SimpleNamespace(wrap_deg=np.degrees),
+        np=np,
+    )
+    node = cls()
+    node.arm = Mock(last_error="PLANNING_FAILED")
+    node.arm.raw_joints.return_value = [0.0] * 7
+    node.arm.go_to_ee_pose.return_value = reached
+    model, ctx, log = Mock(fk=Mock(return_value=pose)), Mock(), Mock()
+    assert node._return_home(model, [0.5] * 7, 0.3, ctx, log) is reached
+    take.near_home.assert_called_once_with(model, [0.0] * 7, [0.5] * 7)
+    (pos, quat, _, speed), hold = node.arm.go_to_ee_pose.call_args
+    assert pos.tolist() == [0.3, 0.1, 0.4] and quat.tolist() == [0, 0, 0, 1] and speed == 0.3
+    assert hold == {"orientation_hold": "hold level"}
+    ctx.checkpoint.assert_called_once()  # a cancel after the withdrawal does not start the move
+    ctx.progress.assert_called_once_with("return", 0.0)
+    assert ("PLANNING_FAILED" in log.call_args.args[0]) is not reached
+
+
+def test_no_carry_when_no_wrist_turn_gives_the_tilt():
+    import numpy as np
+
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home"},
+        take_out=SimpleNamespace(near_home=Mock(return_value=None)),
+        place_motion=SimpleNamespace(wrap_deg=np.degrees),
+        np=np,
+    )
+    node = cls()
+    node.arm = Mock()
+    assert node._return_home(Mock(), [0.5] * 7, 0.3, Mock(), Mock()) is False
+    node.arm.go_to_ee_pose.assert_not_called()
+
+
 def test_fitted_mouth_selects_home_before_camera_detection():
     refused = type("Refused", (Exception,), {})
     shifted = [0.1] * 7

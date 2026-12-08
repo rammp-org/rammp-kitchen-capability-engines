@@ -4,6 +4,7 @@ import ast
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call
@@ -510,3 +511,39 @@ def test_door_box_does_not_read_the_saved_opening_angle(oven, door):
         assert box() == expected
     del door["door_open_deg"]
     assert box() == expected
+
+
+@pytest.mark.parametrize(
+    ("closed", "angle"), [(True, 0.7), (False, 0.0), (0.4, 0.4)], ids=["closed", "open", "at an angle"]
+)
+def test_a_path_check_asks_only_for_links_near_a_box(monkeypatch, closed, angle):
+    # place_motion imports ROS: its function alone, on a stand-in for PyBullet
+    tree = ast.parse((Path(__file__).parents[1] / "microwave_grab/place_motion.py").read_text())
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "finger_clearance")
+    scope = dict(
+        sim=SimpleNamespace(
+            ARM=list(range(7)),
+            FINGER_JOINTS=[10, 11],
+            FINGER_CLOSE_SIGN={10: 1.0, 11: -1.0},
+            FINGER_CLOSED_RAD=0.7,
+            FINGERTIP_OPEN_RAD=0.0,
+            CLEARANCE_QUERY_M=0.5,
+        )
+    )
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "finger_clearance", "exec"), scope)
+    joints, asked = {}, []
+    fake = SimpleNamespace(
+        resetJointState=lambda _robot, joint, value, physicsClientId: joints.__setitem__(joint, value),
+        getClosestPoints=lambda _robot, body, within, physicsClientId: (
+            asked.append(within) or ([(0,) * 3 + (2,) + (0,) * 4 + (0.012,)] if body == "glass" else [])
+        ),
+        getJointInfo=lambda _robot, link, physicsClientId: (None,) * 12 + (b"finger",),
+    )
+    monkeypatch.setitem(sys.modules, "pybullet", fake)
+    rb = SimpleNamespace(robot_id=0, physics_client_id=0)
+    boxes = [("top", "top"), ("glass", "glass")]
+
+    assert scope["finger_clearance"](rb, [0.1] * 7, boxes, closed, within=0.05) == (0.012, "finger vs glass")
+    assert asked == [0.05, 0.05]
+    assert joints[10] == pytest.approx(angle) and joints[11] == pytest.approx(-angle)
+    assert scope["finger_clearance"](rb, [0.1] * 7, boxes[:1], closed, within=0.05) == (9.0, "")

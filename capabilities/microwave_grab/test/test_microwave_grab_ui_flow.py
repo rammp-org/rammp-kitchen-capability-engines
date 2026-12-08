@@ -41,7 +41,7 @@ GLOBALS = {
     "FRIDGE_TAKE",
     "SITES",
     "FRIDGE_DOOR_GAP",
-    "CONTAINER_CLASSES",
+    "MICROWAVE_CLASSES",
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
@@ -414,9 +414,9 @@ def test_mock_says_nothing_moved(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("food_container", {"retrieve"}),
-        ("food container", {"retrieve"}),  # the scene segmenter's class, with its space
-        ("microwave", set()),
+        ("microwave", {"retrieve"}),
+        ("food_container", set()),  # the grab is offered on the microwave, not on the tupperware
+        ("food container", set()),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
         (None, {"retrieve"}),  # class unknown: every UI action
@@ -429,7 +429,7 @@ def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, o
     assert got == offered
 
 
-def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
+def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(scope):
     cap = scope["Capability"]
     ids = {a.action_id for a in cap.actions}
     assert ids == {
@@ -443,7 +443,7 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
         "retrieve",
     }
     assert set(scope["UI_ACTIONS"]) == {"retrieve"}
-    assert set(cap.perception_classes) == {"food_container", "food container"}
+    assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
     assert labels["retrieve"] == "Grab Tupperware"
     assert "Place Tupperware in Microwave" not in labels.values()

@@ -64,6 +64,23 @@ def test_too_few_valid_points_refused():
     assert "need 50" in why
 
 
+def test_a_streak_uses_the_pose_each_frame_was_taken_with():
+    """A brim frame carries the pose looked up when it was taken: by the end of a slow streak tf2 (10 s) no longer
+    has the first frame's stamp, as on the robot 2026-12-07."""
+    mask = np.ones((20, 20), bool)
+    poses = [np.eye(4) for _ in range(3)]
+    for i, pose in enumerate(poses):
+        pose[2, 3] = i  # each frame's camera 1 m higher
+    shots = iter(dict(container=mask, depth_m=np.full((20, 20), 0.5), depth_msg=None, pose=pose) for pose in poses)
+
+    def tf_gone(msg):
+        raise LookupError("extrapolation into the past")
+
+    camera = SimpleNamespace(shot=lambda *args: (next(shots), None), K=lambda: np.eye(3), _pose=tf_gone)
+    result = detection.detect_container(camera, "container", 0.5, 3, 0.85, 5, lambda msg: None, lambda: None)
+    assert result["point"][2] == pytest.approx(0.5 + 1.0)  # the mean of the three frames' own poses
+
+
 @pytest.mark.parametrize("disagree", [False, True])
 def test_frame_averaging_and_agreement_reset(disagree):
     mask = np.ones((20, 20), bool)
@@ -136,7 +153,8 @@ def test_yolo_agreement_cannot_reuse_the_same_rgb_or_depth(monkeypatch):
     camera._lock = detection.threading.Lock()
     camera._after_color = camera._after_depth = -1
     camera._pose = Mock(return_value=np.eye(4))
-    camera._depth_shot = Mock(return_value=("shot", None))
+    camera._depth_shot = Mock(side_effect=lambda *_: ({"frame": "shot"}, None))
+    taken = ({"frame": "shot", "pose": camera._pose.return_value}, None)  # the frame, with the pose it was taken at
 
     def message(ns):
         return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=ns)))
@@ -145,13 +163,45 @@ def test_yolo_agreement_cannot_reuse_the_same_rgb_or_depth(monkeypatch):
     camera._depths = [message(5)]
     mask = Mock(return_value=(np.ones((2, 3), bool), 0.8))
     monkeypatch.setattr(detection, "brim_mask", mask)
-    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == ("shot", None)
+    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == taken
 
     # A new color alone does not constitute a fresh RGB-D pair.
     camera._colors.append(message(10))
     assert camera.shot("", 0.5, detection.time.monotonic() + 0.02) == (None, None)
     camera._depths.append(message(10))
-    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == ("shot", None)
+    assert camera.shot("", 0.5, detection.time.monotonic() + 1) == taken
     # A fresh pair reuses the already loaded model.
     camera._load_brim_model.assert_called_once()
     assert mask.call_count == 2
+
+
+def test_the_warm_up_at_start_runs_one_image_and_a_take_out_waits_for_it(monkeypatch, tmp_path):
+    import sys
+    import threading
+    from unittest.mock import Mock
+
+    from microwave_grab import brim_engine
+
+    weights = tmp_path / "brim.pt"
+    weights.write_bytes(b"weights")
+    order, predicting = [], threading.Event()
+
+    def predict(image, **_):
+        predicting.set()
+        detection.time.sleep(0.05)  # the take-out below asks for the model meanwhile
+        order.append(f"warm-up image {image.shape}")
+        return [SimpleNamespace(masks=None)]
+
+    model = SimpleNamespace(predict=predict)
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=Mock(return_value=model)))
+    monkeypatch.setattr(brim_engine, "_MODELS", {})
+    log = Mock()
+    warm = threading.Thread(target=detection.warm_brim_model, args=(str(weights), "", log))
+    warm.start()
+    assert predicting.wait(2)
+    assert detection.load_brim_model(str(weights), "", Mock()) is model
+    order.append("the take-out has the model")
+    warm.join()
+    assert order == ["warm-up image (480, 640, 3)", "the take-out has the model"]
+    sys.modules["ultralytics"].YOLO.assert_called_once()  # one model, loaded once
+    assert "one image through it" in log.call_args.args[0]

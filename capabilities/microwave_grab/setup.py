@@ -15,5 +15,10 @@ setup(
     install_requires=["setuptools"],
     zip_safe=True,
     description="Grab the container from the open microwave (CapabilityEngine + self.arm).",
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.{package_name}_node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.{package_name}_node:main",
+            f"build_brim_engine = {package_name}.brim_engine:main",
+        ]
+    },
 )

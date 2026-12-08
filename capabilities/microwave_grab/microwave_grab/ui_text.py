@@ -187,7 +187,7 @@ def reason(raw, where="microwave"):
             lambda m: (
                 "No safe way to put the container in the microwave was found from here (every side shift and "
                 "heading tried failed).",
-                "Move the wheelchair so the microwave is straight ahead and within " "reach, with its door fully open.",
+                "Move the wheelchair so the microwave is straight ahead and within reach, with its door fully open.",
             ),
         ),
         (
@@ -227,7 +227,7 @@ def reason(raw, where="microwave"):
         (
             r"the gripper only closed to ([\d.]+)",
             lambda m: (
-                f"The gripper closed less than expected ({m[1]}): it may not have the container, so it didn't " "lift.",
+                f"The gripper closed less than expected ({m[1]}): it may not have the container, so it didn't lift.",
                 None,
             ),
         ),

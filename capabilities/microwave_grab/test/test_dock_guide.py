@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from test_dock_zone import apply_instruction, dock_node, fit_at, load_node
 from test_microwave_grab_ui_flow import EngineError
@@ -261,6 +262,40 @@ def test_stillness_requires_fresh_odometry():
     assert not odom.still_since(6, 5.01)
     odom.observe(6.1, 0.0, 0.0)
     assert not odom.still_since(6.1, 5.01)
+
+
+def headed(monkeypatch, headings_deg, frames, **kwargs):
+    """locate on scripted fits of these headings, one per detector frame."""
+    detector = Mock()
+    detector.collect.side_effect = [
+        (dict(depth_m=None, K=None, world_T_cam=None, mask=None, stamp=float(i)), None)
+        for i in range(len(headings_deg))
+    ] + [(None, None)]  # then the detector's wait runs out
+    fits = [
+        dict(point=TARGET, insertion_axis=[np.cos(np.radians(h)), np.sin(np.radians(h)), 0.0], floor_z=0.23, deg=h)
+        for h in headings_deg
+    ]
+    monkeypatch.setattr(microwave_detection, "fit_interior", Mock(side_effect=fits))
+    return microwave_detection.locate(None, "arm_mount", (), frames, 3.0, 0.01, 2.0, Mock(), camera=detector, **kwargs)
+
+
+def test_parked_fit_drops_an_outlier_and_acts_on_the_median_heading(monkeypatch):
+    result = headed(monkeypatch, [3.4, 9.0, 2.6, 3.1, 2.9], 5)
+    assert result["frames"] == 4 and result["asked"] == 5
+    assert result["fit"]["deg"] in (2.9, 3.1)  # nearest the median of the four kept (3.0)
+    assert np.degrees(np.arctan2(result["insertion_axis"][1], result["insertion_axis"][0])) == pytest.approx(3.0)
+
+
+def test_parked_fit_waits_until_most_of_the_window_agrees(monkeypatch):
+    result = headed(monkeypatch, [0.0, 4.0, 8.0, 8.5], 3)
+    assert result["asked"] == 4 and result["frames"] == 2 and result["fit"]["deg"] in (8.0, 8.5)
+    with pytest.raises(microwave_detection.NotLocated, match="no 3 consecutive detected frames"):
+        headed(monkeypatch, [0.0, 4.0, 8.0], 3)
+
+
+def test_moving_chair_fit_still_needs_every_frame_to_agree(monkeypatch):
+    with pytest.raises(microwave_detection.NotLocated):
+        headed(monkeypatch, [3.0, 9.0, 3.1, 2.9, 3.0], 5, min_span_s=3.0)
 
 
 @pytest.mark.parametrize("frames", [1, 3])

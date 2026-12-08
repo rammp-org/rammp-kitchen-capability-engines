@@ -153,6 +153,7 @@ def test_inside_planner_refusal_reaches_panel_without_chair_advice():
         wrist_topics=[],
         container_detector="sam3",
         brim_model_path="",
+        brim_engine_dir="",
         container_prompt="container",
         sam3_threshold=0.5,
         rim_frames=3,

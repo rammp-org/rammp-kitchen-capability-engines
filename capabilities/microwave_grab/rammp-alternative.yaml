@@ -42,6 +42,8 @@ params:
   dock_yaw_deg: [-5.0, 5.0]
   container_detector: sam3
   brim_model_path: ""  # empty: packaged weights
+  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
+  cavity_height_offset_m: 0.0  # the scene camera's height calibration error: the fitted oven moved up by this
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   door_geometry_file: /microwave_data/door.json
   planner_config: /config/robot/curobo/planner.yaml
@@ -97,8 +99,8 @@ params:
   depth_topic: /scene_camera/depth/image_rect_raw
   camera_info_topic: /scene_camera/color/camera_info
   detections_topic: /perception/object_detections_3d
-  # detect continuously until `frames` consecutive detected frames lie within agree_m / agree_deg of their
-  # median (at most timeout_s)
+  # detect continuously until most of `frames` consecutive detected frames lie within agree_m / agree_deg of
+  # their median (at most timeout_s); the others are dropped and the median of the rest is used
   frames: 3
   timeout_s: 20.0
   agree_m: 0.01
@@ -122,11 +124,14 @@ params:
   # (side shift + transit + line in, one motion) and the back-out
   insert_speed: 0.16
   # cuRobo approach and exit speeds as fractions of planned speed.
-  take_approach_speed_scale: 0.3
-  take_exit_speed_scale: 0.3
+  take_approach_speed_scale: 0.6
+  take_exit_speed_scale: 0.6
   take_pullback_m: 0.05
   # Wrist detection view for the common positive-lateral microwave dock.
   take_home_joints: [1.1253113028859802, -1.336148308460018, -2.6438645518775488, -1.8371739368463607, -1.164421757319722, -1.836047931608617, 2.2685010097345355]
+  # Where the microwave take-out carries the container to, level: the driver's home preset (gen_1_5), in joints.
+  # The arm ends in its joints 1-4 with the wrist turned to keep the container's tilt.
+  take_return_joints: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]
   # arm_mount mouth centre (depth, lateral) for the reference wrist view.
   take_home_dock_m: [0.85, 0.35]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
@@ -160,7 +165,7 @@ params:
   # and from the gripper's close on
   impedance_in: 0.10
   # take_out's joint impedance (the driver caps kq at 400); torque limits: impedance_torque_limit
-  take_impedance_kq: [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0]
+  take_impedance_kq: [400.0, 400.0, 400.0, 400.0, 400.0, 400.0, 400.0]
   take_impedance_zeta: 0.7
   # the hand's peak speed (m/s) on that impedance part of the line in
   impedance_speed: 0.08

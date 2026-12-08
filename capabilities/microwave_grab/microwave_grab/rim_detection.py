@@ -23,9 +23,10 @@ DEPTH_OUTLIER_MAD_SCALE = 3.0 * 1.4826  # three robust standard deviations
 PAIR_MAX_NS = 100_000_000  # SAM3's frame and the buffered colour and depth: within 100 ms
 KEEP = 180  # colour and depth frames buffered (12 s at 15 Hz)
 SAM3_WAIT_S = 2.0
+TF_WAIT_S = 2.0  # for the wrist TF at a frame's stamp: it arrived 0.6-0.9 s after the image on the robot
+# (2026-12-07), so a 0.5 s wait refused every frame
 BRIM_CONF = 0.5
 BRIM_CLASS = "grabber"
-BRIM_WEIGHTS = "food_container_brim_seg.pt"
 
 
 class NotDetected(Exception):
@@ -141,11 +142,45 @@ def brim_mask(model, bgr, arm_T_camera):
     return np.rot90(mask, -turns), float(result.boxes.conf[best])
 
 
+def load_brim_model(model_path, engine_dir, log):
+    """The brim model from model_path's weights ("": those installed with the package), see brim_engine.load."""
+    from pathlib import Path
+
+    from microwave_grab import brim_engine
+
+    path = Path(model_path) if model_path else brim_engine.packaged_weights()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return brim_engine.load(path, engine_dir, log)
+
+
+def warm_brim_model(model_path, engine_dir, log):
+    """Load the brim model and run one image through it. The node does this when it starts: the first take-out
+    after a start otherwise waits at the view for the imports, the engine and the first prediction (about 40 s on
+    an AGX Orin). A take-out that starts meanwhile waits for this one (brim_engine.LOCK)."""
+    from microwave_grab import brim_engine
+
+    t0 = time.monotonic()
+    with brim_engine.LOCK:
+        model = load_brim_model(model_path, engine_dir, log)
+        brim_mask(model, np.zeros((480, 640, 3), np.uint8), np.eye(4))
+    log(f"brim YOLO: loaded, and one image through it, in {time.monotonic() - t0:.0f} s")
+
+
 class WristCamera:
     """The wrist camera inside a running action of `engine`: buffered colour and depth, camera_info, TF, and the
     selected detector. Subscriptions and the SAM3 client end with the action."""
 
-    def __init__(self, engine, frame, topics, detector="sam3", brim_model_path="", checkpoint=lambda: None):
+    def __init__(
+        self,
+        engine,
+        frame,
+        topics,
+        detector="sam3",
+        brim_model_path="",
+        checkpoint=lambda: None,
+        brim_engine_dir="",
+    ):
         from cv_bridge import CvBridge
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
@@ -183,23 +218,11 @@ class WristCamera:
             if not self._sam3.wait_for_service(timeout_sec=SAM3_WAIT_S):
                 raise NotDetected(f"SAM3 service {SAM3_SERVICE} not available within {SAM3_WAIT_S:.0f} s")
         else:
-            self._brim_model_path = brim_model_path
+            self._brim_model_path, self._brim_engine_dir = brim_model_path, brim_engine_dir
             self._brim_model = None
 
     def _load_brim_model(self):
-        from pathlib import Path
-
-        from ament_index_python.packages import get_package_share_directory
-        from ultralytics import YOLO
-
-        path = (
-            Path(self._brim_model_path)
-            if self._brim_model_path
-            else (Path(get_package_share_directory("microwave_grab")) / "models" / BRIM_WEIGHTS)
-        )
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        return YOLO(str(path))
+        return load_brim_model(self._brim_model_path, self._brim_engine_dir, self._log.info)
 
     def _brim_shot(self, deadline):
         # Count only new RGB-D pairs toward the mask agreement streak.
@@ -233,7 +256,11 @@ class WristCamera:
         if best is None:
             self._publish_overlay(color, status="YOLO found no brim mask")
             return None, f"YOLO found no brim at score >= {BRIM_CONF}"
-        return self._depth_shot(color, depth, best)
+        shot, why = self._depth_shot(color, depth, best)
+        if shot is not None:
+            # kept with the frame: tf2 holds 10 s, less than a slow streak of frames can take
+            shot["pose"] = pose
+        return shot, why
 
     def _call(self, prompt, image_topic, threshold, deadline):
         fut = self._sam3.call_async(
@@ -262,7 +289,7 @@ class WristCamera:
         from rclpy.time import Time
 
         t = self._tf.lookup_transform(
-            self.frame, msg.header.frame_id, Time.from_msg(msg.header.stamp), timeout=Duration(seconds=0.5)
+            self.frame, msg.header.frame_id, Time.from_msg(msg.header.stamp), timeout=Duration(seconds=TF_WAIT_S)
         ).transform
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
@@ -356,7 +383,7 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
         points, infos, why = [], [], None
         for s_ in streak:
             try:
-                T = camera._pose(s_["depth_msg"])
+                T = s_["pose"] if "pose" in s_ else camera._pose(s_["depth_msg"])
             except Exception as e:  # noqa: BLE001 -- tf2's lookup errors: the streak is not used
                 why = f"no TF at a frame ({type(e).__name__})"
                 break

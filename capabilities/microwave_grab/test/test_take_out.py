@@ -280,6 +280,8 @@ def test_failed_approach_stops_before_insertion_and_preserves_samples(motion, mo
     arm.raw_joints.return_value = np.zeros(7)
     arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=1, error_string="tracking failed")
     monkeypatch.setattr(take, "set_gripper", Mock())
+    monkeypatch.setattr(take, "gripper_at", Mock())
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
     tail = Mock()
     monkeypatch.setattr(take, "plan_from_pregrasp", tail)
     legs = {"approach_t": [0.0, 1.0], "approach": [np.zeros(7), np.ones(7)], "approach_qd": [np.zeros(7), np.zeros(7)]}
@@ -501,6 +503,42 @@ def test_execute_exit_uses_actual_start_and_exact_checked_samples(motion):
     arm.move_joints.assert_not_called()
 
 
+class WristModel:
+    """A stand-in arm: joints 1-4 turn the forearm (z, y, y, y), joints 5-7 are a z-y-z wrist."""
+
+    limits = [(1.0, -1.0), (-2.2, 2.2), (1.0, -1.0), (-2.5, 2.5), (1.0, -1.0), (-2.1, 2.1), (1.0, -1.0)]
+
+    def fk(self, q):
+        from scipy.spatial.transform import Rotation
+
+        T = np.eye(4)
+        for axis, angle in zip("zyyyzyz", q, strict=True):
+            T[:3, :3] = T[:3, :3] @ Rotation.from_euler(axis, angle).as_matrix()
+        return T
+
+
+def test_near_home_keeps_the_arm_shape_and_turns_the_wrist_to_the_held_tilt(motion):
+    take, _ = motion
+    model = WristModel()
+    now = np.array([0.9, 0.3, 0.2, -0.4, 0.5, 1.4, 1.2])
+    shape = np.array([0.4, -1.0, 0.3, -0.9, 0.1, -1.0, 0.6])
+    goal = take.near_home(model, now, shape)
+    np.testing.assert_allclose(goal[:4], shape[:4])
+    np.testing.assert_allclose(model.fk(goal)[2, :3], model.fk(now)[2, :3], atol=2e-3)  # the same tilt
+    assert not np.allclose(model.fk(shape)[2, :3], model.fk(now)[2, :3], atol=0.1)  # which the shape's own is not
+    assert abs(goal[5]) <= 2.1 - take.RETURN_LIMIT_MARGIN + 1e-9
+    ahead, asked = model.fk(goal)[:2, 2], model.fk(shape)[:2, 2]  # and the hand points where the shape's does
+    assert ahead @ asked / np.linalg.norm(ahead) / np.linalg.norm(asked) > np.cos(np.radians(1.0))
+
+
+def test_near_home_is_none_when_the_wrist_limit_keeps_the_tilt_out_of_reach(motion):
+    take, _ = motion
+    model = WristModel()
+    model.limits = [*WristModel.limits[:5], (-0.2, 0.2), WristModel.limits[6]]  # a wrist that barely bends
+    now = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0])  # the hand level
+    assert take.near_home(model, now, np.zeros(7)) is None  # the arm straight up: the hand cannot be level
+
+
 def test_exit_planning_failure_after_lift_sends_nothing(motion):
     take, pm = motion
     arm, _, cfg, start, _ = exit_setup()
@@ -623,6 +661,8 @@ def test_partial_run_stops_before_impedance_close_and_retreat(motion, monkeypatc
     arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
     plan = SimpleNamespace(q=[q, q])
     monkeypatch.setattr(take, "set_gripper", Mock())
+    monkeypatch.setattr(take, "gripper_at", Mock())
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
     monkeypatch.setattr(take, "plan_from_pregrasp", Mock(return_value=dict(insertion_plans=[plan])))
     insertion = Mock()
     monkeypatch.setattr(take, "run_insertion_plan", insertion)
@@ -714,26 +754,44 @@ def test_cavity_heading_follows_the_given_axis(motion):
     np.testing.assert_allclose(cand["pre"], cand["target"] - 0.3 * axis, atol=1e-9)
 
 
-def test_cavity_rechecks_the_planned_paths_at_the_reported_opening_before_moving(motion, monkeypatch):
+@pytest.mark.parametrize("approach_clears_at_the_widest", [True, False])
+def test_cavity_rechecks_the_planned_paths_at_the_reported_opening(motion, monkeypatch, approach_clears_at_the_widest):
+    """The gripper opens on the way to the pre-grasp when the approach clears with it at its widest, and is
+    measured there; else it opens first. Either way nothing goes in on a path that fails at the measured opening."""
     take, pm = motion
     q = np.zeros(7)
     arm = Mock()
     arm.raw_joints.return_value = q
-    monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.38))
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)  # closed at the start
+    open_first, at_pregrasp = Mock(return_value=0.38), Mock(return_value=0.38)
+    monkeypatch.setattr(take, "set_gripper", open_first)
+    monkeypatch.setattr(take, "gripper_at", at_pregrasp)
     measured, checked = Mock(), []
 
     def check(phase, qs):
         checked.append(phase)
-        if phase.startswith("line"):
-            raise ValueError("line: 3.2 mm < 5.0 mm (finger vs microwave_glass)")
+        if phase.startswith("line") or (phase == "approach, gripper at 0.35" and not approach_clears_at_the_widest):
+            raise ValueError("3.2 mm < 5.0 mm (finger vs microwave_glass)")
 
     legs = dict(approach_t=[0, 1], approach=[q, q], approach_qd=[q, q], line=[q, q], lift=[q, q], out=[q, q])
     cfg = dict(grip_open=0.5, take_approach_speed_scale=0.3, collision_check=check, grip_measured=measured)
-    with pytest.raises(pm.Refused, match=r"^STOPPED before the approach: the gripper stopped at 0\.38 for 0\.50"):
+    where = "at the pre-grasp" if approach_clears_at_the_widest else "before the approach"
+    with pytest.raises(pm.Refused, match=rf"^STOPPED {where}: the gripper stopped at 0\.38 for 0\.50"):
         take.run_take_out(arm, Mock(), q, {}, legs, cfg, Mock(), Mock())
-    measured.assert_called_once_with(0.38)
-    assert checked == ["approach, gripper at 0.38", "line, gripper at 0.38"]
-    arm.execute_joint_trajectory.assert_not_called()
+    # 0.35: the most the gripper may stop past the 0.50 asked (OPEN_EXTRA)
+    assert [call.args[0] for call in measured.call_args_list] == [0.35, 0.38]
+    if approach_clears_at_the_widest:
+        arm.gripper.assert_called_once_with(0.5, open_threshold=1.0)  # sent, not waited for
+        arm.execute_joint_trajectory.assert_called_once()  # the approach only
+        assert checked == ["approach, gripper at 0.35", "line, gripper at 0.38"]
+        open_first.assert_not_called()
+        assert at_pregrasp.call_args.kwargs == {"where": "at the pre-grasp"}
+    else:
+        arm.gripper.assert_not_called()
+        arm.execute_joint_trajectory.assert_not_called()
+        assert checked == ["approach, gripper at 0.35", "approach, gripper at 0.38", "line, gripper at 0.38"]
+        at_pregrasp.assert_not_called()
 
 
 @pytest.mark.parametrize("checked_lift_refused", [True, False])
@@ -747,6 +805,8 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     line = [q, q, q]
     plans = [SimpleNamespace(q=line[:2]), SimpleNamespace(q=line[1:])]
     monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.49))
+    monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.49))
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
     monkeypatch.setattr(take, "close_on_brim", Mock(return_value=0.95))
     monkeypatch.setattr(
         take, "plan_from_pregrasp", Mock(return_value=dict(line=line, lift=line, insertion_plans=plans))
@@ -765,9 +825,11 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     move_lift = Mock(side_effect=pm.Refused("the lift started then stopped"))
     monkeypatch.setattr(take, "move_timed", move_lift)
 
+    lift_checked_at = []
+
     def check(phase, samples):
         if phase == "measured-start lift":
-            assert measured == [0.49, 0.95]
+            lift_checked_at.append(measured[-1])
             if checked_lift_refused:
                 raise pm.Refused("clearance refused")
 
@@ -790,6 +852,9 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     with pytest.raises(pm.Refused, match=message):
         take.run_take_out(arm, Mock(), q, cand, legs, cfg, Mock(), Mock())
     arm.move_joints.assert_not_called()
+    assert measured == [0.35, 0.49, 0.95]  # the widest on the way, at the pre-grasp, closed
+    # the lift: checked while the fingers close, at the reach in's opening; refused there, again where they stopped
+    assert lift_checked_at == ([0.49, 0.95] if checked_lift_refused else [0.49])
     if checked_lift_refused:
         move_lift.assert_not_called()
         assert len(recovery.call_args_list) == 3
@@ -820,6 +885,8 @@ def test_no_close_when_the_arm_does_not_return_to_position_control(motion, monke
     plans = [SimpleNamespace(q=line[:2]), SimpleNamespace(q=line[1:])]
     close = Mock(return_value=0.95)
     monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.49))
+    monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.49))
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
     monkeypatch.setattr(take, "close_on_brim", close)
     monkeypatch.setattr(
         take, "plan_from_pregrasp", Mock(return_value=dict(line=line, lift=line, insertion_plans=plans))
@@ -856,3 +923,111 @@ def test_set_gripper_returns_the_reported_position(motion, monkeypatch):
     arm = Mock()
     arm.gripper_state.return_value = SimpleNamespace(position=0.47)
     assert take.set_gripper(arm, 0.5, Mock(), "opened") == 0.47
+
+
+@pytest.mark.parametrize("stops_off", [None, "the approach", "the close", "the lift"])
+def test_checked_paths_run_as_planned_unless_the_arm_stopped_somewhere_else(motion, monkeypatch, stops_off):
+    """The line in, the way out planned during the close and the withdrawal are planned once: again only from
+    joints the arm did not stop at."""
+    take, pm = motion
+    view, pre, split, grasp, up, out = (np.full(7, 0.1 * i) for i in range(6))
+    success = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    off = np.full(7, 0.01)  # 0.6 deg
+
+    class Arm:
+        q = view
+
+        def raw_joints(self):
+            return self.q
+
+        def gripper_state(self):
+            return SimpleNamespace(position=1.0)
+
+        def gripper(self, position, open_threshold):
+            return True
+
+        def execute_joint_trajectory(self, _names, points, **_):
+            self.q = np.asarray(list(points)[-1][1]) + (off if stops_off == "the approach" else 0.0)
+            return success
+
+    arm = Arm()
+
+    def move(what):
+        def run(_arm, _model, path, *args, **kwargs):
+            end = np.asarray(getattr(path, "q", path)[-1], dtype=float)
+            arm.q = end + (off if what == stops_off else 0.0)
+
+        return run
+
+    model = SimpleNamespace(fk=lambda q: np.r_[np.c_[np.eye(3), np.asarray(q)[:3]], [[0, 0, 0, 1]]])
+    plans = [SimpleNamespace(q=[pre, split]), SimpleNamespace(q=[split, grasp])]
+    replanned = dict(line=[pre + off, split, grasp], lift=[grasp, up], insertion_plans=plans)
+    plan_again = Mock(return_value=replanned)
+    route = dict(out=[up, out], out_speed_scale=1.0, out_target=out[:3], pullback=dict(out_target=np.zeros(3)))
+    plan_withdrawal = Mock(return_value=route)
+    lift_and_out = Mock(
+        side_effect=lambda a, m, qs, what, *args, **kw: move("the lift" if what == "the raise" else what)(a, m, qs)
+    )
+    monkeypatch.setattr(take, "plan_from_pregrasp", plan_again)
+    monkeypatch.setattr(take, "plan_withdrawal", plan_withdrawal)
+    monkeypatch.setattr(take, "run_insertion_plan", Mock(side_effect=move("a line in")))
+    monkeypatch.setattr(take, "move_timed", lift_and_out)
+    monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.5))
+
+    def close(_arm, _log):
+        arm.q = arm.q + (off if stops_off == "the close" else 0.0)
+        return 0.95
+
+    monkeypatch.setattr(take, "close_on_brim", close)
+    monkeypatch.setattr(pm, "hold_goal", Mock(return_value=success), raising=False)
+    monkeypatch.setattr(pm, "wait_still", Mock(), raising=False)
+    monkeypatch.setattr(pm, "exit_impedance", Mock(return_value=True), raising=False)
+    monkeypatch.setattr(pm, "end_pose_error", Mock(return_value=(0.0, 0.0)), raising=False)
+    plan_lift = Mock(return_value=[grasp, up])
+    monkeypatch.setattr(pm, "plan_line", plan_lift, raising=False)
+    for name in ("SETTLE_WAIT_S", "SETTLE_STILL_S", "STILL_AFTER_S"):
+        monkeypatch.setattr(pm, name, 0.0, raising=False)
+    cfg = dict(
+        grip_open=0.5,
+        take_approach_speed_scale=0.3,
+        insert_speed=0.08,
+        impedance_in=0.1,
+        take_gains={"kq": [400, 400, 400, 400, 200, 200, 200]},
+        settle_s=0.2,
+        impedance_speed=0.08,
+        take_lift=0.01,
+    )
+    legs = dict(
+        approach_t=[0, 1],
+        approach=[view, pre],
+        approach_qd=[view, view],
+        line=[pre, split, grasp],
+        lift=[grasp, up],
+        out=[up, out],
+        insertion_plans=plans,
+    )
+    cand = dict(pre=pre[:3], target=grasp[:3], heading=[1.0, 0.0, 0.0])
+    log = Mock()
+    result = take.run_take_out(arm, model, view, cand, legs, cfg, Mock(checkpoint=Mock()), log)
+    assert result["executed"]
+    from_joints = [call.args[2] for call in plan_withdrawal.call_args_list]
+    if stops_off == "the approach":
+        # the lines in again from where the arm is, and that plan's lift end checked for a way out before going in
+        np.testing.assert_allclose(plan_again.call_args.args[1], pre + off)
+        assert len(from_joints) == 2
+    else:
+        plan_again.assert_not_called()
+        # the lift from where the reach in stopped, while the fingers close; again only if the close moved the arm
+        lifts_from = [call.args[1] for call in plan_lift.call_args_list]
+        assert len(lifts_from) == (2 if stops_off == "the close" else 1)
+        np.testing.assert_allclose(lifts_from[0], grasp)
+        if stops_off == "the close":
+            np.testing.assert_allclose(lifts_from[1], grasp + off)
+        # the way out from the lift's end, before the lift; again after it only if the arm did not stop there
+        assert len(from_joints) == (2 if stops_off in ("the close", "the lift") else 1)
+        if stops_off == "the lift":
+            np.testing.assert_allclose(from_joints[1], up + off)
+    np.testing.assert_allclose(from_joints[-2 if stops_off == "the lift" else -1], up)
+    # the lift, then the withdrawal: the lift without a fixed wait after it
+    assert [call.args[3] for call in lift_and_out.call_args_list] == ["the raise", "local withdrawal"]
+    assert lift_and_out.call_args_list[0].kwargs["settle_s"] == 0.0
