@@ -238,13 +238,14 @@ def wait_until(ready, timeout_s, ctx=None, *, poll_s=None):
         time.sleep(poll_s or POLL_S)
 
 
-def _go_to_timing(timing, ended):
-    """A go_to goal's times for the log: planning (sent to its first "executing" feedback) and
-    moving (from there to its result), or the whole time when it never executed."""
-    executing = timing.get("executing")
+def _go_to_timing(timing):
+    """A go_to goal's times for the log, from _run_goal's `timing`: planning (sent to its first
+    "executing" feedback) and moving (from there to its result), or the whole time when it never
+    executed."""
+    sent, executing, ended = timing["sent"], timing.get("executing"), timing["ended"]
     if executing is None:
-        return f"ended after {ended - timing['sent']:.2f} s without executing"
-    return f"planned in {executing - timing['sent']:.2f} s, moved in {ended - executing:.2f} s"
+        return f"ended after {ended - sent:.2f} s without executing"
+    return f"planned in {executing - sent:.2f} s, moved in {ended - executing:.2f} s"
 
 
 def _remaining(timeout_s, deadline):
@@ -1189,7 +1190,7 @@ class ArmInterface:
         g.control_mode = control_mode
         self._node.get_logger().info(f"  {label}: cuRobo plans the path (not previewed), {how} ...")
         timeout_s = rammp_arm.GO_TO_TIMEOUT_S * legs  # planning + execution, per leg
-        timing = {"sent": time.monotonic()}
+        timing = {}
         res = self._run_goal(
             name,
             g,
@@ -1199,7 +1200,7 @@ class ArmInterface:
             gripper=gripper,
             timing=timing,
         )
-        self._node.get_logger().info(f"  {label}: {_go_to_timing(timing, time.monotonic())}")
+        self._node.get_logger().info(f"  {label}: {_go_to_timing(timing)}")
         code = res.error_code
         if code != 0:
             self._fail(
@@ -1275,8 +1276,9 @@ class ArmInterface:
         one whose plan fails; after a goal that succeeded this waits for them to stop, as
         gripper() does (Cancelled, ControlTaken, or Refused on an e-stop, meanwhile). After one
         that did not, it does not wait, and the fingers finish what they were sent; once a
-        `monitor` has stopped the move they are sent nothing more. `timing` (a dict): gets
-        "executing", the monotonic time of the goal's first "executing" feedback."""
+        `monitor` has stopped the move they are sent nothing more. `timing` (a dict): gets the
+        monotonic times "sent" (as the goal is sent), "executing" (its first "executing"
+        feedback) and "ended" (its result), the gripper's waits outside them."""
         if path:
             self._read_tool_z()  # the /ee_state callback records the tool path with it
         g.sender_id = rammp_arm.SENDER_ID
@@ -1307,6 +1309,8 @@ class ArmInterface:
         client = self._action(name)
         self._recorded(lambda: self._driver.begin_goal(name))
         try:
+            if timing is not None:
+                timing["sent"] = time.monotonic()
             send = self._send_goal(
                 client,
                 g,
@@ -1320,6 +1324,8 @@ class ArmInterface:
                 path,
                 tick=None if fingers is None else fingers.tick,
             )
+            if timing is not None:
+                timing["ended"] = time.monotonic()
             # Read before end_goal() lets the next trajectory in: it resets the flag.
             stopped = monitor is not None and self.monitor_stopped
         finally:

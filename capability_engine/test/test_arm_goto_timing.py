@@ -57,11 +57,30 @@ def test_a_go_to_whose_plan_fails_logs_it_never_executed(arm_env, monkeypatch):
     )
 
 
+def test_with_the_gripper_the_times_leave_out_its_waits(arm_env, monkeypatch):
+    """gripper=: the wait for the gripper's publisher comes before the goal is sent, and the
+    fingers settling after its result: neither is counted as planning or moving."""
+    arm, node, fake = arm_env
+    fake.finish_at("go_to_joint_config", joints=Q)
+    fake.plan_for(PLAN_S)
+    fake.hold_goals(MOVE_S)
+    fake.gripper_stroke(MOVE_S + 1.5)  # the fingers still moving 1.5 s after the arm stops
+    lines = capture_info(monkeypatch, node)
+    arm.begin_action(FakeCtx(), None)
+    assert arm.go_to_joint_config(Q, "view", gripper=0.6) is True
+    timed = [line for line in lines if "planned in" in line]
+    planned, moved = map(float, re.findall(r"in (\d+\.\d+) s", timed[0]))
+    assert planned == pytest.approx(PLAN_S, abs=0.3)
+    assert moved == pytest.approx(MOVE_S, abs=0.4)
+
+
 def test_go_to_timing_text():
-    assert arm_module._go_to_timing({"sent": 10.0, "executing": 10.75}, 12.0) == (
+    assert arm_module._go_to_timing({"sent": 10.0, "executing": 10.75, "ended": 12.0}) == (
         "planned in 0.75 s, moved in 1.25 s"
     )
-    assert arm_module._go_to_timing({"sent": 10.0}, 10.5) == "ended after 0.50 s without executing"
+    assert arm_module._go_to_timing({"sent": 10.0, "ended": 10.5}) == (
+        "ended after 0.50 s without executing"
+    )
 
 
 def test_a_plan_logs_how_long_the_planner_took_to_answer(arm_env, monkeypatch):
