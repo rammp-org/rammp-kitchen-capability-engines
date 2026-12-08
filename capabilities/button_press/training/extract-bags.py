@@ -90,7 +90,13 @@ def extract(run, out):
             cv2.imwrite(str(out / f"{name}_rgb.png"), img)
             cv2.imwrite(str(out / f"{name}_depth.png"), depth)
             row = dict(
-                run=run.name, frame=name, t=t, k=k, pose=pose.tolist(), joint_speed=speed, tf_dt=tf_dt,
+                run=run.name,
+                frame=name,
+                t=t,
+                k=k,
+                pose=pose.tolist(),
+                joint_speed=speed,
+                tf_dt=tf_dt,
                 depth_dt=depth_dt,
             )
             print(json.dumps(row), file=rows)

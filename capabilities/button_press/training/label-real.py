@@ -117,9 +117,10 @@ def in_plane(xyz, n):
     return np.column_stack([(xyz - xyz[1]) @ e1, (xyz - xyz[1]) @ e2]), (e1, e2)
 
 
-def rigid_fit(template, xyz, n, use=slice(None)):
+def rigid_fit(template, xyz, n, use=None):
     """The metric template (from the closest look) laid on the measured points `use` by an
     in-plane rotation and shift only: 3 numbers from up to 10, where single fits are 1-2 px off."""
+    use = slice(None) if use is None else use
     flat, (e1, e2) = in_plane(xyz, n)
     ca, cb = template[use].mean(0), flat[use].mean(0)
     u, _, vt = np.linalg.svd((template[use] - ca).T @ (flat[use] - cb))
@@ -248,12 +249,19 @@ def main():
                 if "seed" not in cluster:  # a later look of the run: search from the /tf projection
                     cam = (np.linalg.inv(np.array(rows[i0]["pose"])) @ world.T).T[:, :3]
                     points, score, n_fit = search_label(gray, project(cam, k), cam, k, template)
-                    print(f"{run} {cluster['bin']:>5} frames {i0}-{i1}: searched, pattern score {score:.1f}, "
-                          f"{n_fit} circle fits, moved {np.linalg.norm(points - project(cam, k), axis=1).mean():.1f} px "
-                          f"from the /tf projection, range {cam[1][2] * 100:.1f} cm")
+                    print(
+                        f"{run} {cluster['bin']:>5} frames {i0}-{i1}: searched, pattern score {score:.1f}, "
+                        f"{n_fit} circle fits, moved {np.linalg.norm(points - project(cam, k), axis=1).mean():.1f} px "
+                        f"from the /tf projection, range {cam[1][2] * 100:.1f} cm"
+                    )
                     for i in range(i0, i1 + 1):
-                        done[i] = dict(points=points, vis=cluster.get("vis", [2] * 5), bin=cluster["bin"],
-                                       source="cluster", z=float(cam[1][2]))
+                        done[i] = dict(
+                            points=points,
+                            vis=cluster.get("vis", [2] * 5),
+                            bin=cluster["bin"],
+                            source="cluster",
+                            z=float(cam[1][2]),
+                        )
                     continue
                 seed = np.array(cluster["seed"], float)
                 pitch = float(np.linalg.norm(seed[2] - seed[0]) / 2)
@@ -273,7 +281,8 @@ def main():
                 if cluster.get("use") == "rigid":
                     xyz = rigid_fit(template, xyz, n)
                     moved = project(xyz, k)
-                    print(f"  rigid template vs circle fits px {np.round(np.linalg.norm(moved - points, axis=1), 2).tolist()}")
+                    off = np.round(np.linalg.norm(moved - points, axis=1), 2).tolist()
+                    print(f"  rigid template vs circle fits px {off}")
                     points = moved
                 mm = np.linalg.norm(xyz[[0, 2, 4]] - xyz[[1, 1, 3]], axis=1) * 1000
                 print(
@@ -302,8 +311,9 @@ def main():
                         gray = cv2.cvtColor(load(run_dir, row)[0], cv2.COLOR_BGR2GRAY).astype(np.float32)
                         if "at" in entry:  # by eye: where the top-middle button is, +-3 px
                             points = points + (np.array(entry["at"]) - points[1])
-                        points, score, n_fit = search_label(gray, points, cam, row["k"], template,
-                                                            reach=0.6 if "at" in entry else 2.6)
+                        points, score, n_fit = search_label(
+                            gray, points, cam, row["k"], template, reach=0.6 if "at" in entry else 2.6
+                        )
                     if "points" in entry:
                         points = np.array(entry["points"], float)
                     inside = (points[:, 0] >= 0) & (points[:, 0] < 640) & (points[:, 1] >= 0) & (points[:, 1] < 400)
@@ -312,16 +322,32 @@ def main():
                         lab = dict(points=None, vis=None, bin="negative", source="projected", z=0.0)
                     else:
                         lab = dict(
-                            points=points, vis=vis, source="hand" if entry else "searched", z=float(cam[1][2]),
-                            score=score, n_fit=n_fit,
+                            points=points,
+                            vis=vis,
+                            source="hand" if entry else "searched",
+                            z=float(cam[1][2]),
+                            score=score,
+                            n_fit=n_fit,
                             bin=entry.get("bin", "moving" if row["joint_speed"] > 0.02 else range_bin(cam[1][2])),
                         )
                 rgb, _ = load(run_dir, row)
-                title = (f"{run[-6:]} #{i} {lab['bin']} {lab['source']} v{row['joint_speed']:.2f} z{lab['z']:.2f} "
-                         f"s{lab.get('score', 0):.0f} c{lab.get('n_fit', 0)}")
+                title = (
+                    f"{run[-6:]} #{i} {lab['bin']} {lab['source']} v{row['joint_speed']:.2f} z{lab['z']:.2f} "
+                    f"s{lab.get('score', 0):.0f} c{lab.get('n_fit', 0)}"
+                )
                 overlay(rgb, lab["points"], lab["vis"], title, out / "overlays" / f"{run}_{i:02d}.jpg")
-                record = dict(run=run, index=i, frame=row["frame"], bin=lab["bin"], source=lab["source"],
-                              still=row["joint_speed"] < 0.02, z=lab["z"], k=row["k"], keypoints=None, box=None)
+                record = dict(
+                    run=run,
+                    index=i,
+                    frame=row["frame"],
+                    bin=lab["bin"],
+                    source=lab["source"],
+                    still=row["joint_speed"] < 0.02,
+                    z=lab["z"],
+                    k=row["k"],
+                    keypoints=None,
+                    box=None,
+                )
                 if lab["points"] is not None:
                     p = lab["points"]
                     pitch = float(np.linalg.norm(p[2] - p[0]) / 2)
