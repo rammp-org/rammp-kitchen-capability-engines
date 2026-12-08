@@ -710,6 +710,77 @@ def test_explicit_straight_insertion_plans_both_segments_locally(motion, monkeyp
     arm.plan_to_pose.assert_not_called()
 
 
+def test_no_impedance_distance_plans_one_line_to_the_grasp(motion, monkeypatch):
+    take, pm = motion
+    q = np.zeros(7)
+    model, arm = Mock(), Mock()
+    model.fk.return_value = np.eye(4)
+    plan = SimpleNamespace(success=True, q=[q, q])
+    planner = Mock(return_value=[q, q])
+    monkeypatch.setattr(pm, "plan_line", planner, raising=False)
+    monkeypatch.setattr(pm, "end_pose_error", Mock(return_value=(0.0, 0.0)), raising=False)
+    monkeypatch.setattr(pm, "check_line", Mock())
+    monkeypatch.setattr(take, "straight_plan", Mock(return_value=plan))
+    checked = []
+    result = take.plan_from_pregrasp(
+        model,
+        q,
+        dict(pre=np.zeros(3), target=[0.1, 0, 0], quat=[0, 0, 0, 1], heading=[1, 0, 0]),
+        dict(
+            impedance_in=0.0,
+            take_lift=0.02,
+            straight_insertion=True,
+            collision_check=lambda phase, qs: checked.append(phase),
+        ),
+        arm,
+    )
+    assert len(result["insertion_plans"]) == 1 and len(result["line"]) == 2
+    np.testing.assert_allclose(planner.call_args_list[0].args[2], [0.1, 0, 0])  # all the way to the grasp
+    assert checked == ["insertion", "lift"]
+
+
+def test_without_an_impedance_segment_the_reach_in_stays_in_position_control(motion, monkeypatch):
+    take, pm = motion
+    q = np.zeros(7)
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
+    line = [q, q]
+    monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.5))
+    monkeypatch.setattr(take, "close_on_brim", Mock(return_value=0.95))
+    route = dict(out=line, out_speed_scale=1.0, out_target=np.zeros(3), pullback=dict(out_target=np.zeros(3)))
+    monkeypatch.setattr(take, "plan_withdrawal", Mock(return_value=route))
+    reach = Mock()
+    monkeypatch.setattr(take, "run_insertion_plan", reach)
+    monkeypatch.setattr(take, "move_timed", Mock())
+    leave_impedance = Mock()
+    monkeypatch.setattr(pm, "exit_impedance", leave_impedance, raising=False)
+    monkeypatch.setattr(pm, "end_pose_error", Mock(return_value=(0.02, 0.0)), raising=False)
+    monkeypatch.setattr(pm, "plan_line", Mock(return_value=line), raising=False)
+    cfg = dict(grip_open=0.5, take_approach_speed_scale=0.3, insert_speed=0.08, impedance_in=0.0, take_lift=0.01)
+    legs = dict(
+        approach_t=[0, 1],
+        approach=line,
+        approach_qd=line,
+        line=line,
+        lift=line,
+        out=line,
+        insertion_plans=[SimpleNamespace(q=line)],
+    )
+    cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
+    model = SimpleNamespace(fk=lambda q: np.eye(4))
+    # 2 cm off the grasp: within what an impedance reach may lag, but not where a position move may end
+    with pytest.raises(pm.Refused, match="2.0 cm off the grasp -- not closing"):
+        take.run_take_out(arm, model, q, cand, legs, cfg, Mock(), Mock())
+    pm.end_pose_error.return_value = (0.001, 0.0)
+    reach.reset_mock()
+    assert take.run_take_out(arm, model, q, cand, legs, cfg, Mock(), Mock())["executed"]
+    reach.assert_called_once()
+    assert "gains" not in reach.call_args.kwargs
+    leave_impedance.assert_not_called()
+
+
 def test_explicit_motion_scale_uses_driver_trajectory_without_legacy_move(motion, monkeypatch):
     take, _ = motion
     arm, model = Mock(), Mock()

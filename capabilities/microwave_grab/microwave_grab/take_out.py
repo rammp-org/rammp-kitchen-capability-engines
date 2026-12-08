@@ -199,6 +199,8 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     split = target - float(cfg["impedance_in"]) * np.asarray(cand["heading"])
     plans = []
     goals = (("position insertion", split), ("impedance insertion", target))
+    if not cfg["impedance_in"]:
+        goals = (("insertion", target),)  # one line, all of it in position control
     if cfg.get("stop_after_first_insertion", False):
         goals = goals[:1]
     for label, goal in goals:
@@ -231,7 +233,7 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
         if np.linalg.norm(endpoint - split) > pm.END_TOL:
             raise pm.Refused("first insertion endpoint misses its target")
         return dict(line=np.asarray(plans[0].q), insertion_plans=plans)
-    line = np.vstack([np.asarray(plans[0].q), np.asarray(plans[1].q)[1:]])
+    line = np.vstack([np.asarray(plans[0].q), *(np.asarray(plan.q)[1:] for plan in plans[1:])])
     end = pm.end_pose_error(model, line[-1], cand["target"], cand["heading"])
     if end[0] > pm.END_TOL or end[1] > pm.END_TOL_DEG:
         raise pm.Refused(f"the line in ends {end[0] * 100:.1f} cm / {end[1]:.1f} deg off the grasp")
@@ -401,8 +403,8 @@ def plan_cavity_take_out(arm, model, q0, cand, cfg, minimum_withdrawal_m, checkp
     """Choose the longest stand-off with a complete checked plan before commanding any motion."""
     configured = float(cfg["reach_in"])
     impedance = float(cfg["impedance_in"])
-    if not np.isfinite([configured, impedance]).all() or not 0.0 < impedance < configured:
-        raise pm.Refused("take-out requires 0 < impedance_in < reach_in")
+    if not np.isfinite([configured, impedance]).all() or not 0.0 <= impedance < configured:
+        raise pm.Refused("take-out requires 0 <= impedance_in < reach_in")
     if not cfg.get("stop_after_first_insertion", False):
         limit = max(configured, CAVITY_WITHDRAWAL_LIMIT)
         if minimum_withdrawal_m > limit:
@@ -648,11 +650,15 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         withdrawal = _withdrawal_goal(model, insertion["lift"][0], cand)
         plan_withdrawal(arm, model, insertion["lift"][-1], withdrawal, c)
     line = [np.asarray(q, dtype=float) for q in insertion["line"]]
-    position_plan, impedance_plan = insertion["insertion_plans"]
+    position_plan, *impedance_plan = insertion["insertion_plans"]  # impedance_in 0: the one line, to the grasp
     if save_back_out is not None:
         save_back_out(line, insertion_aperture)
     ctx.progress("reach", 0.0)
-    log(f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)")
+    log(
+        f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)"
+        if impedance_plan
+        else "-> straight line in to the grasp (position control)"
+    )
     run_insertion_plan(  # no wait after it: the impedance line in starts from the plan's joints, not measured ones
         arm, model, position_plan, c["insert_speed"], c["take_approach_speed_scale"], "position insertion", settle_s=0.0
     )
@@ -667,35 +673,40 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             "joints": np.asarray(arm.raw_joints(), dtype=float).tolist(),
         }
 
-    # 2b. joint impedance for the last `impedance_in` of the line in only (cfg take_gains); it ends before the close.
-    # The goal itself switches the arm into impedance, with no hold first: at the driver's stiffest gains the switch
-    # moved no joint more than 0.24 deg (gen_1_5, 2026-12-07), inside the line's slow first half second
-    ctx.checkpoint()
-    gains = c["take_gains"]
-    try:
-        ctx.progress("reach", 50.0)
-        log(
-            f"-> line in the last {c['impedance_in'] * 100:.0f} cm (impedance, kq "
-            f"{gains['kq'][0]:g}/{gains['kq'][4]:g}, {c['impedance_speed'] * 100:.0f} cm/s peak)"
-        )
-        run_insertion_plan(
-            arm,
-            model,
-            impedance_plan,
-            c["impedance_speed"],
-            c["take_approach_speed_scale"],
-            "impedance insertion",
-            gains=gains,
-            settle_s=0.0,  # exit_impedance waits until the arm is still
-        )
-    finally:
-        in_position = pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
-    if not in_position:
-        raise pm.Refused("STOPPED in the oven, gripper open: the arm did not return to position control -- not closing")
+    if not impedance_plan:
+        stopped_at(arm, line[-1], "close", log)  # waits for the arm at the line's end
+    else:
+        # 2b. joint impedance for the last `impedance_in` of the line in only (cfg take_gains); it ends before the
+        # close. The goal itself switches the arm into impedance, with no hold first: at the driver's stiffest gains
+        # the switch moved no joint more than 0.24 deg (gen_1_5, 2026-12-07), inside the line's slow first half second
+        ctx.checkpoint()
+        gains = c["take_gains"]
+        try:
+            ctx.progress("reach", 50.0)
+            log(
+                f"-> line in the last {c['impedance_in'] * 100:.0f} cm (impedance, kq "
+                f"{gains['kq'][0]:g}/{gains['kq'][4]:g}, {c['impedance_speed'] * 100:.0f} cm/s peak)"
+            )
+            run_insertion_plan(
+                arm,
+                model,
+                impedance_plan[0],
+                c["impedance_speed"],
+                c["take_approach_speed_scale"],
+                "impedance insertion",
+                gains=gains,
+                settle_s=0.0,  # exit_impedance waits until the arm is still
+            )
+        finally:
+            in_position = pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
+        if not in_position:
+            raise pm.Refused(
+                "STOPPED in the oven, gripper open: the arm did not return to position control -- not closing"
+            )
     q_in = np.asarray(arm.raw_joints(), dtype=float)
     d, turn = pm.end_pose_error(model, q_in, cand["target"], cand["heading"])
     log(f"at the grasp: {d * 100:.1f} cm, {turn:.1f} deg from it")
-    if d > IMP_END_TOL:
+    if d > (IMP_END_TOL if impedance_plan else pm.END_TOL):
         raise pm.Refused(f"STOPPED in the oven, gripper open: {d * 100:.1f} cm off the grasp -- not closing")
 
     # 3. close on the brim, 4. raise, 5. the level retract: position control
