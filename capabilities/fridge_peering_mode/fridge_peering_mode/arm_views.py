@@ -380,6 +380,9 @@ class _ArmMoves:
         self.grab_execute = bool(c.get("grab_execute", True))
         self.lookat_home_tol = math.radians(float(c.get("lookat_home_tol_deg", 3.0)))
         self.lookat_backoff = float(c.get("lookat_backoff_m", 0.10))
+        home = [float(v) for v in c.get("home_joints_rad", [])]
+        self.home_joints = np.asarray(home) if len(home) == len(rammp_arm.JOINTS) else None
+        self.home_tol = math.radians(float(c.get("home_tol_deg", 2.0)))
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
@@ -788,7 +791,10 @@ class _ArmMoves:
         end joints (planned; a slow direct joint move if that fails, it is within
         lookat_home_tol_deg), then the look-at trajectory in reverse. Otherwise, or when that
         fails: the home preset; then a planned back-off (the camera lookat_backoff_m back out of
-        the fridge) and the preset again. Each attempt logged; refused when all fail."""
+        the fridge) and the preset again. The reverse returns the arm to where shelf view started,
+        which need not be home: more than home_tol_deg from home_joints_rad on any joint (or no
+        home_joints_rad), it goes on to the preset. Each attempt and the final distance from home
+        logged; refused when all fail."""
         self._base_ok()
         speed = self._lookat_speed_scale()
         rev = reverse_plan(self._lookat_plan)
@@ -804,19 +810,49 @@ class _ArmMoves:
                     self._to_joints(rev.q[0], q_now, speed)
                 self._execute(rev, "home (the look-at in reverse)", speed)
                 self._at = None
-                self._log.info("home: done by the look-at in reverse")
-                return
+                off_home = self._home_off()
+                if off_home is not None and off_home <= self.home_tol:
+                    self._home_done("the look-at in reverse (it started at home)")
+                    return
+                self._log.info(
+                    "home: the look-at in reverse ended where shelf view started, "
+                    + (
+                        f"{math.degrees(off_home):.1f} deg from {self.home_preset}"
+                        if off_home is not None
+                        else "home_joints_rad unset"
+                    )
+                    + f": on to the {self.home_preset} preset"
+                )
             except EngineError as exc:
                 self._log.warning(f"home: the look-at in reverse failed: {exc}")
         if self._try_preset("home: attempt 1, the home preset"):
+            self._home_done("the home preset")
             return
         try:
             self._backoff(speed)
         except EngineError as exc:
             self._log.warning(f"home: the back-off failed: {exc}")
         if self._try_preset("home: attempt 2, the home preset after the back-off"):
+            self._home_done("the home preset after the back-off")
             return
         raise refused(f"going home: every attempt failed ({self._arm.last_error})")
+
+    def _home_off(self):
+        """The largest joint distance (rad, wrapped) from home_joints_rad, or None without it."""
+        if self.home_joints is None:
+            return None
+        return joint_distance(self._arm.raw_joints(), self.home_joints)
+
+    def _home_done(self, how: str) -> None:
+        off = self._home_off()
+        self._log.info(
+            f"home: done by {how}; "
+            + (
+                f"largest joint {math.degrees(off):.2f} deg from {self.home_preset}"
+                if off is not None
+                else "distance from home unknown (home_joints_rad unset)"
+            )
+        )
 
     def _to_joints(self, q_goal, q_now, speed) -> None:
         """The tiny correction onto q_goal: planned, else a slow direct joint move."""
@@ -857,6 +893,12 @@ class _ArmMoves:
         if not plan.success:
             raise refused(f"no plan for the back-off: {plan.message}")
         self._execute(plan, "home (the back-off)", speed)
+
+
+def joint_distance(q_a, q_b) -> float:
+    """The largest joint difference (rad), each wrapped to [-pi, pi] (continuous joints)."""
+    d = np.asarray(q_a, dtype=float) - np.asarray(q_b, dtype=float)
+    return float(np.max(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi)))
 
 
 def home_route(q_now, rev, tol_rad: float):

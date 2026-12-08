@@ -196,6 +196,12 @@ PARAMS = {
     "view_margin_m": 0.03,
     "grab_standoff_m": 0.30,
     "home_preset": "home",
+    # home_preset's joints (rad, arm_joint_1..7): a copy of rammp-deployments
+    # december_2026/config/robots/current/arm_presets.yaml presets.home. After the look-at in
+    # reverse, a joint more than home_tol_deg (deg) from them sends the arm on to the preset
+    # (shelf view may start away from home); empty: always on to the preset
+    "home_joints_rad": [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785],
+    "home_tol_deg": 2.0,
     "redetect": True,
     "redetect_match_m": 0.06,
     # the joystick (gestures.py): rammp_peripheral_interfaces/XYTwist on joystick_topic (best
@@ -348,6 +354,10 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
     if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:
         out.append(f"lookat_max_joint_deg must be in (0, 180], got {cfg['lookat_max_joint_deg']}")
+    if len(list(cfg["home_joints_rad"])) not in (0, 7):
+        out.append("home_joints_rad needs 7 joints (arm_joint_1..7), or none")
+    if not 0.0 < cfg["home_tol_deg"] <= 10.0:
+        out.append(f"home_tol_deg must be in (0, 10], got {cfg['home_tol_deg']}")
     if cfg["lookat_target"] not in LOOKAT_TARGETS:
         out.append(f"lookat_target must be one of {LOOKAT_TARGETS}, got {cfg['lookat_target']!r}")
     if not 0.0 < cfg["lookat_home_tol_deg"] <= 10.0:

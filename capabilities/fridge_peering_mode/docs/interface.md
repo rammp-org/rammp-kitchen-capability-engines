@@ -225,7 +225,7 @@ The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera a
 | `scan_height_offsets_m`     | `[0.0, 0.1, -0.1]`       |
 | `scan_settle_s`             | `0.3`                    |
 
-A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset. redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
+A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image, cropped the same way, while the camera is where that image was taken. row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
 | Name               | Default       |
 | ------------------ | ------------- |
@@ -237,6 +237,8 @@ A row's view, row_views "pan" (the arm stays still, a flick only changes the par
 | `view_margin_m`    | `0.03`        |
 | `grab_standoff_m`  | `0.3`         |
 | `home_preset`      | `"home"`      |
+| `home_joints_rad`  | `[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]` |
+| `home_tol_deg`     | `2.0`         |
 | `redetect`         | `true`        |
 | `redetect_match_m` | `0.06`        |
 

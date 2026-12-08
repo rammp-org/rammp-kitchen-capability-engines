@@ -1780,8 +1780,11 @@ def c11(button):
         )
     else:
         check(
-            f"{L}: home is the look-at in reverse (no preset)",
-            len(after) == 1 and abs(after[0][2] - speed) < 1e-9 and not w.arm.presets(),
+            # the fake arm starts away from presets.home (HOME_Q, unwound): on to the preset
+            f"{L}: home is the look-at in reverse, then the home preset (started away from home)",
+            len(after) == 1
+            and abs(after[0][2] - speed) < 1e-9
+            and [p[1] for p in w.arm.presets()] == [P["home_preset"]],
             f"{len(after)} executes after choosing, presets {w.arm.presets()}",
         )
 

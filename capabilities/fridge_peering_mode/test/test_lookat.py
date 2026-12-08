@@ -104,6 +104,7 @@ class Plan:
 
 
 Q0 = np.array([0.0, 0.3, 0.0, 1.6, 0.0, 0.8, 0.0])
+HOME = np.array([0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785])  # presets.home
 P0 = np.array([0.3, 0.0, 0.5])  # the camera at the start, level, looking along +x
 LEVEL = np.column_stack([[0, -1.0, 0], [0, 0, -1.0], [1.0, 0, 0]])
 
@@ -157,6 +158,7 @@ class FakeArm:
 
     def go_to_preset(self, name):
         self.events.append(("preset", name))
+        self.q, self.T = HOME.copy(), _T(LEVEL, P0)  # the driver's preset: HOME
         return True
 
     def executes(self):
@@ -243,6 +245,8 @@ CFG = dict(
     lookat_speed=0.5,
     lookat_max_joint_deg=90.0,
     grab_execute=False,
+    home_joints_rad=[0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785],
+    home_tol_deg=2.0,
 )
 TARGET = np.array([0.8, 0.0, 0.3])
 
@@ -298,15 +302,43 @@ def test_lookat_grab_planned_moves_the_arm_once():
     assert np.allclose(R[:, 2], (TARGET - P0) / np.linalg.norm(TARGET - P0))
 
 
-def test_lookat_exit_runs_the_look_at_in_reverse():
+def test_lookat_exit_runs_the_look_at_in_reverse_then_on_to_home():
+    # shelf view started at Q0, not home: the reverse goes back there, then the home preset
     arm = FakeArm()
-    _, _, out, calls = run(arm, [(1.0, sv.EXIT)])
+    v, _, out, calls = run(arm, [(1.0, sv.EXIT)])
     assert out["ended"] == "exit" and calls["after_scan"] == 1
     there, back = arm.executes()
     assert np.allclose(back[2], there[3]) and np.allclose(back[3], Q0)  # reversed, to the start
     assert back[1] == pytest.approx(there[1])
     assert "plan_joints" not in [e[0] for e in arm.events]
-    assert not [e for e in arm.events if e[0] == "preset"]
+    assert arm.events[-1] == ("preset", "home") and np.allclose(arm.q, HOME)
+    assert any("largest joint 0.00 deg from home" in m for m in v._log.lines)
+
+
+def test_lookat_exit_from_home_is_the_reverse_alone():
+    arm = FakeArm()
+    arm.q = HOME.copy()  # shelf view started at home
+    v, _, out, _ = run(arm, [(1.0, sv.EXIT)])
+    assert out["ended"] == "exit"
+    assert not [e for e in arm.events if e[0] == "preset"] and len(arm.executes()) == 2
+    assert np.allclose(arm.q, HOME)
+    assert any("it started at home" in m for m in v._log.lines)
+
+
+def test_lookat_exit_without_home_joints_always_ends_at_the_preset():
+    arm = FakeArm()
+    arm.q = HOME.copy()
+    run(arm, [(1.0, sv.EXIT)], home_joints_rad=[])
+    assert arm.events[-1] == ("preset", "home")
+
+
+def test_joint_distance_wraps():
+    a = np.zeros(7)
+    b = np.zeros(7)
+    b[2] = 2 * np.pi - 0.01  # a continuous joint a turn round
+    assert av.joint_distance(a, b) == pytest.approx(0.01)
+    b[4] = 0.05
+    assert av.joint_distance(a, b) == pytest.approx(0.05)
 
 
 def test_lookat_rejects_a_plan_turning_a_joint_too_far():
@@ -335,6 +367,7 @@ def test_home_route_reverses_within_the_tolerance(deg, route):
 
 def test_home_settled_off_the_end_moves_onto_it_then_reverses():
     arm = FakeArm()
+    arm.q = HOME.copy()  # started at home: the reverse is the whole way back
     v = views(arm)
     v.scan()
     end = arm.q.copy()
@@ -342,7 +375,7 @@ def test_home_settled_off_the_end_moves_onto_it_then_reverses():
     v.home()
     kinds = [e[0] for e in arm.events]
     assert kinds[-3:] == ["plan_joints", "execute", "execute"]  # onto the end, then reversed
-    assert np.allclose(arm.executes()[-2][3], end) and np.allclose(arm.executes()[-1][3], Q0)
+    assert np.allclose(arm.executes()[-2][3], end) and np.allclose(arm.executes()[-1][3], HOME)
     assert "preset" not in kinds
 
 
