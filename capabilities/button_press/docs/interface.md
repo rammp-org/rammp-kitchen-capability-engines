@@ -7,7 +7,7 @@
 ## What it does
 
 Presses one button on the microwave's control panel with the Kinova arm. Its action
-`press_button` finds the microwave (scene camera first, then the wrist camera's dome detector),
+`press_button` finds the microwave (scene camera first, then the wrist camera's button model),
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
 driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
@@ -139,24 +139,25 @@ ROS parameters, declared with defaults under `params:` in the real fragment (fla
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy passes them as a
 params file.
 
-| Name                  | Default (fragment)     | Meaning                                                                                                                                            |
-| --------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`    | `true`                 | `false` runs standalone: no registration, drive it by CLI                                                                                          |
-| `mock`                | `false`                | `true` skips hardware (the mock alternative sets it)                                                                                               |
-| `ui_bridge_node_name` | `ui_bridge_node`       | The UI bridge node the panels go to (`/<name>/request_user_input`)                                                                                 |
-| `allow_execute`       | `false`                | `true` lets the action move the arm. Attended runs only                                                                                            |
-| `mount_rpy_deg`       | `[0.0, 30.0, 0.0]`     | The arm base's orientation in `arm_mount` (the robot's `mount.yaml`)                                                                               |
-| `camera_frame`        | `""`                   | Wrist camera optical frame; `""` = the colour image's own `frame_id`                                                                               |
-| `camera_ns`           | `/wrist_camera`        | Wrist camera namespace                                                                                                                             |
-| `depth_topic`         | `depth/image_rect_raw` | Wrist depth under `camera_ns`, aligned to colour                                                                                                   |
-| `far`                 | `scene`                | First look: `scene` (scene camera, falls back to wrist) or `wrist`                                                                                 |
-| `scene_ns`            | `/scene_camera`        | Scene camera namespace                                                                                                                             |
-| `scene_depth_topic`   | `depth/image_rect_raw` | Scene depth under `scene_ns`                                                                                                                       |
-| `detections`          | `true`                 | Narrow the scene search to the segmenter's microwave box                                                                                           |
-| `prepress_aim_mm`     | `[0.0, 0.0]`           | The pre-press spot this far off the button's detected centre, x right / y up (mm): the per-rig sideways correction                                 |
-| `log_dir`             | `/button_press_data`   | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
-| `record_bag`          | `true`                 | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |
-| `bag_frame_hz`        | `1.0`                  | Camera frames a second in the rosbag                                                                                                               |
+| Name                  | Default (fragment)             | Meaning                                                                                                                                            |
+| --------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`    | `true`                         | `false` runs standalone: no registration, drive it by CLI                                                                                          |
+| `mock`                | `false`                        | `true` skips hardware (the mock alternative sets it)                                                                                               |
+| `ui_bridge_node_name` | `ui_bridge_node`               | The UI bridge node the panels go to (`/<name>/request_user_input`)                                                                                 |
+| `allow_execute`       | `false`                        | `true` lets the action move the arm. Attended runs only                                                                                            |
+| `mount_rpy_deg`       | `[0.0, 30.0, 0.0]`             | The arm base's orientation in `arm_mount` (the robot's `mount.yaml`)                                                                               |
+| `camera_frame`        | `""`                           | Wrist camera optical frame; `""` = the colour image's own `frame_id`                                                                               |
+| `camera_ns`           | `/wrist_camera`                | Wrist camera namespace                                                                                                                             |
+| `depth_topic`         | `depth/image_rect_raw`         | Wrist depth under `camera_ns`, aligned to colour                                                                                                   |
+| `far`                 | `scene`                        | First look: `scene` (scene camera, falls back to wrist) or `wrist`                                                                                 |
+| `scene_ns`            | `/scene_camera`                | Scene camera namespace                                                                                                                             |
+| `scene_depth_topic`   | `depth/image_rect_raw`         | Scene depth under `scene_ns`                                                                                                                       |
+| `detections`          | `true`                         | Narrow the scene search to the segmenter's microwave box                                                                                           |
+| `prepress_aim_mm`     | `[0.0, 0.0]`                   | The pre-press spot this far off the button's detected centre, x right / y up (mm): the per-rig sideways correction                                 |
+| `log_dir`             | `/button_press_data`           | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
+| `button_engine_dir`   | `/config/button_press/engines` | The button model's TensorRT engine is built into and read from here (`build_button_engine`); none there or `""` = the weights on torch             |
+| `record_bag`          | `true`                         | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |
+| `bag_frame_hz`        | `1.0`                          | Camera frames a second in the rosbag                                                                                                               |
 
 **Collision checking** (`collision.py`): every panel estimate (the first look, the re-detect at
 staging) models the microwave and its counter as boxes. Execute runs load them into cuRobo's world

@@ -17,13 +17,15 @@ whenever allow_execute is on.
     make action CAP=button_press ACTION=press_button PARAMS='{"target": "start_30s"}'
 """
 
+import threading
+
 from capability_engine import Action, ArmError, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import SetParametersResult
 
 import button_press
-from button_press import Abort, MotionFailed, dome_pattern
+from button_press import Abort, MotionFailed, button_model, dome_pattern
 from button_press.kinematics import Kinematics
 from button_press.press_button import Args, Run, press_button
 from button_press.ui_panel import TEXT, Panel
@@ -61,6 +63,7 @@ PARAMS = {
     "scene_depth_topic": DEFAULTS.scene_depth_topic,
     "detections": DEFAULTS.detections,
     "log_dir": DEFAULTS.log_dir,
+    "button_engine_dir": DEFAULTS.button_engine_dir,
     "prepress_aim_mm": list(DEFAULTS.prepress_aim_mm),
     "record_bag": DEFAULTS.record_bag,
     "bag_frame_hz": DEFAULTS.bag_frame_hz,
@@ -117,6 +120,10 @@ class Capability(CapabilityEngine):
         button_press.set_output(_LogLines(self.get_logger()))
         moves = "the arm WILL move" if self.settings["allow_execute"] and not self.mock else "nothing moves"
         self.get_logger().info(f"button_press: {moves}")
+        if not self.mock:  # load the button model now, not in the first press's wrist look
+            threading.Thread(
+                target=button_model.load, args=(self.settings["button_engine_dir"], self.get_logger().info), daemon=True
+            ).start()
 
     @staticmethod
     def _refuse_setting_changes(params):
@@ -145,6 +152,7 @@ class Capability(CapabilityEngine):
             no_return=no_return,
             execute=bool(s["allow_execute"]),
             log_dir=s["log_dir"],
+            button_engine_dir=s["button_engine_dir"],
             prepress_aim_mm=tuple(float(v) for v in s["prepress_aim_mm"]),
             record_bag=bool(s["record_bag"]),
             bag_frame_hz=float(s["bag_frame_hz"]),

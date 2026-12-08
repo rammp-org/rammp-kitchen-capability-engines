@@ -3,13 +3,13 @@
 A YOLO pose model that finds the Comfee microwave's five buttons in the wrist
 picture: one object, `button_block`, with five keypoints in
 `dome_pattern.NAMES` order (`power_level`, `wgt_time_defrost`, `timer_clock`,
-`stop_eco`, `start_30s`). It is meant to replace the finding part of
-`../button_press/dome_pattern.py` (ring search and layout fit); the rim shift
-and the depth plane fit stay on top of it. It is trained on renders only and
-tested on real wrist frames.
+`stop_eco`, `start_30s`). It replaces the ring search of
+`../button_press/dome_pattern.py`; the layout fit and the depth plane fit stay
+on top of it (`../button_press/button_model.py`). It is trained on renders only
+and tested on real wrist frames. The weights the node uses are in
+[`../models/`](../models/README.md).
 
-None of this runs on the robot or ships in the image (`.dockerignore`), and the
-model is not wired into the node. The scripts are kept as they ran on
+None of this runs on the robot or ships in the image (`.dockerignore`). The scripts are kept as they ran on
 2026-12-08, so some paths name the machines they ran on. The numbers are in
 `REPORT.md` beside the data (see "What is not in git").
 

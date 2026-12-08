@@ -86,6 +86,28 @@ as before.
   wrong size, no window, grey, two of them, hidden, floating, facing away) and runs the recorded
   scene frames in `tools/frames/scene/` (`record_scene_frames.py LABEL`; `neg_*` = must find nothing).
 
+## Wrist look: the button model
+
+At the staging pose (and for a first look from the wrist camera) the five domes come from a learned
+model, `button_model.py`: a YOLO pose model with one object, the button block, and five keypoints, the
+dome centres. Its keypoints are the candidates of `dome_pattern.fit_layout` (3-over-2 layout, pitch,
+one depth), which refuses a wrong answer and gives the fit the panel plane and the press are built
+from. It replaces `dome_pattern.detect`'s ring search, which on gen_1_5 (2026-12-08) found the buttons
+in 2 of 46 still looks and fitted the door handle in 16. Weights, training data and results:
+[`models/`](models/README.md) and [`training/`](training/README.md).
+
+The model runs on the GPU (`runtime: nvidia` in the fragment). It runs a TensorRT FP16 engine when one
+is in `button_engine_dir`, and the weights on torch when there is none (the log says which). An engine
+is specific to the machine's GPU and the TensorRT version, so it is not in the image: build it once per
+robot, into the mounted directory (about 6 minutes on an AGX Orin):
+
+```bash
+docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run button_press build_button_engine'
+```
+
+The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or
+a new image the node runs on torch until the engine is rebuilt. The node loads the model when it starts.
+
 ## What changed from `button-task`
 
 | Old (`ArmInterfaceClient`)                       | Now (`PressArm` on `self.arm`, `press_arm.py`)                                                                                                      |
@@ -101,7 +123,7 @@ as before.
 | `feeding_deployment.ros2.calibration_tf`         | the deployment's camera mounts in tf (rammp-deployments `static_tf`)                                                                                |
 
 Unchanged: `dome_pattern.py`, `panel_frame.py`, `geometry.py` are copies (only the import path
-differs). The detection, panel
+differs). The detection (but for the wrist look's dome finder, above), panel
 frame, staging and planning in `press_button.py`, and every existing gate: IK error ≤ 5 mm,
 orientation ≤ 1°, joint step ≤ 10°, reach ≤ 1.2 m, tool height 0–1.2 m above the arm base (a table guard; widened 2026-10-13), wrist turn ≤ 45° (the 40 cm move cap was removed 2026-10-12),
 press ≤ 3 cm, final position within 1 cm (approach and press; staging, bail and back-to-start within 5 cm since 2026-10-12).

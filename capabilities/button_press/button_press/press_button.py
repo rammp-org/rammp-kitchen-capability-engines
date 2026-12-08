@@ -46,7 +46,7 @@ import rammp_arm
 from geometry_msgs.msg import PoseStamped
 from scipy.spatial.transform import Rotation
 
-from button_press import Abort, MotionFailed, dome_pattern, say, scene_finder, set_tee
+from button_press import Abort, MotionFailed, button_model, dome_pattern, say, scene_finder, set_tee
 from button_press.collision import Clearance, PlannerWorld, microwave_boxes
 from button_press.collision import describe as describe_boxes
 from button_press.geometry import PlaneFitError, max_joint_delta_deg
@@ -75,7 +75,6 @@ from button_press.perception import (
     microwave_box,
     scene_frame_from_msgs,
     to_bgr_depth,
-    why_no_fit,
 )
 from button_press.press_arm import (
     CART_SPEED,
@@ -201,6 +200,8 @@ class Args:
     presses: int = 1  # 0 = go to the spot and come back without pressing
     no_return: bool = False  # stay at the pre-press spot at the end
     log_dir: str = ""  # a folder per action in this directory (run.jsonl, console.log, bag/); "" = none
+    # the button model runs the TensorRT engine built into this directory, else its weights on torch; "" = torch
+    button_engine_dir: str = button_model.ENGINE_DIR
     record_bag: bool = True  # with log_dir: a rosbag of the run in its folder (bag.py)
     bag_frame_hz: float = 1.0  # camera frames a second in the rosbag (the cameras run at 15)
     mount_rpy_deg: tuple = (0.0, 0.0, 0.0)  # the arm base's orientation in rammp_arm.FRAME (mount.yaml)
@@ -582,7 +583,7 @@ def stamp_ns(msg) -> int:
 def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     """Precise panel frame from the dome detector: the measurement the press is planned from.
 
-    Runs dome_pattern.detect on DOME_FRAMES frames, drops odd ones, and needs DOME_MIN_FITS to
+    Runs button_model.detect on DOME_FRAMES frames, drops odd ones, and needs DOME_MIN_FITS to
     agree on the target pixel; then fits the panel plane and moves it into the arm base frame.
     `after` (ns, ROS clock): ignore frames captured before it -- pass the moment the arm stopped.
     Returns (origin = button xyz, R = panel axes), arm base frame. Raises Abort with a hint
@@ -592,7 +593,7 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     if target not in dome_pattern.NAMES:
         raise Abort(f"dome detector knows {dome_pattern.NAMES}, not {target!r}")
     fx, fy, cx, cy = per.intrinsics()
-    fits, seen, last, t0, reasons, prev = [], 0, None, time.monotonic(), [], None
+    fits, seen, last, t0, reasons = [], 0, None, time.monotonic(), []
     while seen < DOME_FRAMES and time.monotonic() - t0 < 6.0:
         run.checkpoint()
         color, depth = per.get("color", FRESH_S), per.get("depth", FRESH_S)
@@ -607,12 +608,9 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
         last = color
         seen += 1
         bgr, d = to_bgr_depth(per.bridge, color, depth)
-        fit = dome_pattern.detect(bgr, d, fx, hint=prev)
-        if fit is None and prev is not None:
-            fit = dome_pattern.detect(bgr, d, fx)  # the hint lost it: search the whole frame
-        prev = fit or prev
+        fit, why = button_model.detect(bgr, d, fx, run.args.button_engine_dir)
         if fit is None:
-            reasons.append(why_no_fit(bgr, d, fx))
+            reasons.append(why)
             continue
         try:
             n, dd, _, _ = dome_pattern.panel_plane(bgr, d, fit, (fx, fy, cx, cy))

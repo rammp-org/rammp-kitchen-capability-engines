@@ -1,0 +1,154 @@
+"""The five button domes in a wrist frame, from a learned model.
+
+The model is a YOLO pose model (yolo11n-pose): one object, the button block, with five keypoints, the dome centres
+in dome_pattern.NAMES order. It is trained on rendered frames only (training/). Its keypoints are the candidates of
+dome_pattern's layout fit (3-over-2 layout, pitch, one depth): the fit refuses a wrong answer and gives the DomeFit
+the plane fit and the press are built from. The model replaces the ring search, which on gen_1_5 (2026-12-08) found
+the buttons in 2 of 46 still looks and fitted the door handle in 16.
+
+It runs as a TensorRT FP16 engine when one was built on this robot into engine_dir, else the weights on torch (the
+GPU when the container has it). An engine is specific to the machine's GPU and the TensorRT version, so it is not in
+the image: it is built once per robot into a mounted directory (about 6 minutes on an AGX Orin) and reused after.
+Its file name carries the weights' hash, the input size and the TensorRT and Ultralytics versions: new weights or a
+new image never load a stale engine. As microwave_grab's brim engine (brim_engine.py). Build it in the container:
+    ros2 run button_press build_button_engine
+"""
+
+import hashlib
+import os
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+
+import numpy as np
+
+from button_press import dome_pattern as dp
+
+IMGSZ = (416, 640)  # (h, w): the 640x400 wrist image padded to the model's stride
+ENGINE_DIR = "/config/button_press/engines"
+WEIGHTS = "button_block_pose.pt"  # in the package share directory, models/
+CONF = 0.5
+DOME_R_M = 0.006  # the size every keypoint gets in the layout fit: the model gives centres, not sizes
+DEPTH_HALF_PX = 12  # depth around a keypoint: the panel beside the chrome dome
+MAX_NAME_MISS = 0.3  # of the dome spacing: the layout fit and the model must name the same domes
+
+_MODELS = {}  # loaded models by engine_dir, kept for the node's life
+LOCK = threading.Lock()  # held while a model loads: the node's load at start, or the first look
+
+
+def packaged_weights():
+    from ament_index_python.packages import get_package_share_directory
+
+    return Path(get_package_share_directory("button_press")) / "models" / WEIGHTS
+
+
+def engine_path(engine_dir, weights):
+    """Where the engine built from `weights` by this image's TensorRT lives. ImportError without TensorRT."""
+    import tensorrt
+    import ultralytics
+
+    size = f"{IMGSZ[1]}x{IMGSZ[0]}"
+    sha = hashlib.sha256(Path(weights).read_bytes()).hexdigest()
+    key = f"{sha} {size} {tensorrt.__version__} {ultralytics.__version__}"
+    digest = hashlib.sha1(key.encode()).hexdigest()[:10]
+    return Path(engine_dir) / f"{Path(weights).stem}-gpu-{size}-fp16-{digest}.engine"
+
+
+def build(weights, engine_dir, log=print):
+    """Export `weights` to a TensorRT FP16 engine for this machine's GPU. Returns the engine's path."""
+    from ultralytics import YOLO
+
+    out = engine_path(engine_dir, weights)
+    os.makedirs(engine_dir, exist_ok=True)
+    # Ultralytics writes its exports next to the weights: work on a link to them in a scratch directory
+    work = Path(tempfile.mkdtemp(prefix="build-", dir=engine_dir))
+    try:
+        link = work / Path(weights).name
+        link.symlink_to(Path(weights).resolve())
+        log(f"building {out.name}: takes a few minutes")
+        exported = YOLO(str(link), task="pose").export(format="engine", imgsz=list(IMGSZ), half=True, device=0)
+        os.replace(exported, out)  # in one step: a node never loads a half-written engine
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    log(f"built {out}")
+    return out
+
+
+def load(engine_dir, log=print):
+    """The model, loaded once: its engine from engine_dir when one was built for these weights and this image, else
+    the weights on torch. engine_dir "": torch."""
+    with LOCK:
+        if engine_dir not in _MODELS:
+            from ultralytics import YOLO
+
+            path = packaged_weights()
+            if engine_dir:
+                try:
+                    engine = engine_path(engine_dir, path)
+                except ImportError:
+                    log("button model: no TensorRT in this image, running the weights on torch")
+                else:
+                    if engine.is_file():
+                        path = engine
+                    else:
+                        log(f"button model: no engine {engine}, running the weights on torch (build_button_engine)")
+            model = YOLO(str(path), task="pose")  # an engine file does not say what its task is
+            model.predict(np.zeros((400, 640, 3), np.uint8), imgsz=list(IMGSZ), verbose=False)  # the slow first call
+            log(f"button model: {path.name} ready")
+            _MODELS[engine_dir] = model
+        return _MODELS[engine_dir]
+
+
+def keypoints(bgr, engine_dir):
+    """(the five dome pixels in dome_pattern.NAMES order, score) of the model's best button block, or None."""
+    res = load(engine_dir).predict(bgr, imgsz=list(IMGSZ), conf=CONF, verbose=False)[0]
+    if res.keypoints is None or len(res.boxes) == 0:
+        return None
+    best = int(res.boxes.conf.argmax())
+    return res.keypoints.xy[best].cpu().numpy().astype(float), float(res.boxes.conf[best])
+
+
+def detect(bgr, depth_m, fx, engine_dir=ENGINE_DIR):
+    """(DomeFit, "") for this frame, or (None, why)."""
+    found = keypoints(bgr, engine_dir)
+    if found is None:
+        return None, "button model: no button block in the image"
+    kp, score = found
+    h_img, w_img = depth_m.shape[:2]
+    cx, cy = (w_img - 1) / 2.0, (h_img - 1) / 2.0  # as dome_pattern.candidates
+    cands = []
+    for u, v in kp:
+        if not (0 <= u < w_img and 0 <= v < h_img):
+            return None, "button model: a button is outside the image"
+        h = DEPTH_HALF_PX
+        patch = depth_m[max(0, int(v) - h) : int(v) + h + 1, max(0, int(u) - h) : int(u) + h + 1]
+        patch = patch[(patch > dp.MIN_CAND_RANGE_M) & (patch < 2.0)]
+        if patch.size < 5:
+            return None, "button model: no depth at a button"
+        z = float(np.median(patch))
+        plane = dp._local_plane(depth_m, int(u), int(v), z, fx, cx, cy)
+        cands.append((float(u), float(v), z, fx * DOME_R_M / z, score, *plane, cx, cy))
+    fit = dp.fit_layout(cands, fx)
+    if fit is None:
+        return None, "button model: its five keypoints are not the button layout"
+    miss = max(float(np.hypot(*np.subtract(fit.px[name], kp[i]))) for i, name in enumerate(dp.NAMES))
+    if miss > MAX_NAME_MISS * fit.s_px:
+        return None, "button model: the layout fit and the model name the domes differently"
+    if not dp.MIN_RANGE_M <= fit.z <= dp.MAX_RANGE_M:
+        return None, f"{'TOO CLOSE' if fit.z < dp.MIN_RANGE_M else 'TOO FAR'}: domes at {fit.z * 100:.1f} cm"
+    return fit, ""
+
+
+def main():
+    """Build the engine the node would use, unless it is there already."""
+    import argparse
+
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("--engine-dir", default=ENGINE_DIR)
+    a = ap.parse_args()
+    path = engine_path(a.engine_dir, packaged_weights())
+    if path.is_file():
+        print(f"already built: {path}")  # noqa: T201 (a command-line tool)
+        return
+    build(packaged_weights(), a.engine_dir)
