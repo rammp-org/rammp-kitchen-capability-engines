@@ -116,6 +116,16 @@ def test_left_door_opens_outward_and_uses_handle_width(oven, door):
     assert not inside(box, [0.2, 0.15, 0.1])  # never swing the slab into the oven
 
 
+def test_the_door_reaches_door_past_handle_beyond_its_handle(oven, door):
+    # the node passes door_past_handle_m as door.json's door_past_handle: 0.02 (the hand-guided place of 2026-12-08)
+    # instead of door_box's own 0.06 makes the open door 4 cm shorter, its hinge end where it was
+    long = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    short = world.door_box(oven, {**door, "door_past_handle": 0.02}, 90, OPENING, OUTER, RECESS)
+    assert long["dims"][1] - short["dims"][1] == pytest.approx(0.04)
+    hinge_end = lambda b: (np.array(b["position"]) - oven.b0) @ oven.n + b["dims"][1] / 2  # noqa: E731
+    assert hinge_end(short) == pytest.approx(hinge_end(long))
+
+
 def test_open_door_right_surface_is_cavity_left_edge(oven, door):
     box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
     yaw = np.radians(box["rpy_deg"][2])
@@ -323,6 +333,7 @@ def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_pl
         microwave_border_m=0.0254,
         microwave_wall_m=WALL,
         door_open_deg=90.0,
+        door_past_handle_m=0.06,
         door_sweep_m=0.14,
     )
     node = SimpleNamespace(cfg=cfg)
@@ -343,6 +354,8 @@ def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_pl
         "microwave_open_door_swept_2",
     ]
     assert info["door_width_cm"] == pytest.approx(40.0) and info["door_open_deg"] == 90.0
+    cfg["door_past_handle_m"] = 0.02  # the default: the door 4 cm shorter
+    assert scope["_cavity_obstacles"](node, oven)[2]["door_width_cm"] == pytest.approx(36.0)
     record.write_text("{}")
     with pytest.raises(Refused, match="can't build the microwave's collision model"):
         scope["_cavity_obstacles"](node, oven)

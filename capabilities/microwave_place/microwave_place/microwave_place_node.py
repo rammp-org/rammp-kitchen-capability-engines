@@ -145,6 +145,10 @@ PARAMS = {
     "cavity_model": True,
     # ... the door's opening angle (deg): assumed, not observed
     "door_open_deg": 90.0,
+    # the open door's free edge this far (m) past its handle (door.json's handle-to-hinge span + this = the door's
+    # width). 0.06 (door_box's own default) made the door 4 cm longer than the real one: a hand-guided place on
+    # gen_1_5 (2026-12-08) passed the forearm where that longer door would have been; with 0.02 it clears it
+    "door_past_handle_m": 0.02,
     # ... the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls
     "microwave_panel_width_m": 0.127,
     "microwave_border_m": 0.0254,
@@ -185,13 +189,14 @@ PARAMS = {
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
     "closer": 0.02,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
-    "heading_offsets_deg": [0.0],
+    # (0 and to the right: a hand-guided place on gen_1_5, 2026-12-08, came in from the right at -35 to -12 deg)
+    "heading_offsets_deg": [0.0, -15.0, -30.0],
     # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
     # (each with every heading); the first that passes wins
     "side_shifts_cm": [3.0, -3.0, 6.0, -6.0, 9.0, -9.0],
     # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already in
     # the mouth), tried in this order, each with every side shift and heading; the first that passes wins
-    "insert_out_m": [0.03],
+    "insert_out_m": [0.03, -0.03],
     # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
     "clear_min": 0.01,
     # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
@@ -1083,7 +1088,10 @@ class Capability(CapabilityEngine):
             )
             door = collision_world.door_box(
                 oven,
-                collision_world.read_door(door_common.DOOR_FILE),
+                {
+                    **collision_world.read_door(door_common.DOOR_FILE),
+                    "door_past_handle": float(c["door_past_handle_m"]),
+                },
                 c["door_open_deg"],
                 det.OPENING,
                 outer,
