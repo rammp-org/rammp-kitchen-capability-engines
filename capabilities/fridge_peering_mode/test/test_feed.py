@@ -71,6 +71,7 @@ def _feed(now_ns, tf):
     cfg = {
         "ui_overlay_hz": 15.0,
         "pan_live": True,
+        "feed_live_max_age_s": 1.0,
         "pan_max_zoom": 2.0,
         "pan_margin": 0.05,
         "wrist_color_topic": "c",
@@ -108,7 +109,7 @@ def test_the_newest_frame_tf_has_reached_is_shown():
 @pytest.mark.parametrize(
     "frames, tf, why",
     [
-        ([10 * S - S // 2], "all", "0.50 s old"),  # a stale frame: the photo
+        ([10 * S - 3 * S // 2], "all", "1.50 s old"),  # a stale frame: the photo
         ([10 * S - S // 10], {}, "no TF"),  # TF has no pose at its stamp: the photo
         ([], "all", "no live frame"),
     ],
@@ -135,3 +136,43 @@ def test_pan_live_off_shows_the_photo():
     f._live = False
     f._on_image(_frame(10 * S))
     assert f.source(None, INFO, SCREEN)[0] == "the photo"
+
+
+def test_a_live_frame_is_held_through_a_stream_gap():
+    # the twin's 10 Hz stream: 158 ms old at draw (median), gaps of 400-500 ms; held up to 1 s
+    f = _feed(10 * S, {10 * S - S // 2: tp.OVERVIEW.T_cam_S})
+    f._on_image(_frame(10 * S - S // 2))
+    image, *_ = f.source(None, INFO, SCREEN)
+    assert image != "the photo" and not f._log.lines
+
+
+def test_back_to_live_only_after_two_fresh_frames_in_a_row():
+    T = tp.OVERVIEW.T_cam_S
+    tf = {}
+    f = _feed(10 * S, tf)
+    f._on_image(_frame(8 * S))  # 2 s old: the photo
+    assert f.source(None, INFO, SCREEN)[0] == "the photo"
+    for k, (t, want_live) in enumerate(
+        [(10 * S, False), (10 * S, False), (10 * S + S // 10, True), (10 * S + S // 5, True)]
+    ):
+        f._engine.now_ns = t + S // 50
+        tf[t] = T
+        f._on_image(_frame(t))
+        got = f.source(None, INFO, SCREEN)[0]
+        assert (got != "the photo") == want_live, k  # the same frame twice counts once
+    assert sum("live again" in m for m in f._log.lines) == 1
+    # a frame that fails breaks the run: two more fresh ones are needed
+    f._engine.now_ns = 12 * S  # the stream stops: the photo
+    assert f.source(None, INFO, SCREEN)[0] == "the photo"
+    for k, (t, T_t, want_live) in enumerate(
+        [
+            (12 * S, T, False),  # 1 fresh
+            (12 * S + S // 10, tp.turned(tp.OVERVIEW, -30.0), False),  # a box leaves: run broken
+            (12 * S + S // 5, T, False),  # 1 fresh again
+            (12 * S + 3 * S // 10, T, True),  # 2 in a row: live
+        ]
+    ):
+        f._engine.now_ns = t + S // 50
+        tf[t] = T_t
+        f._on_image(_frame(t))
+        assert (f.source(None, INFO, SCREEN)[0] != "the photo") == want_live, k

@@ -12,8 +12,9 @@
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
              still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
              instead, the row's boxes and the crop made on it every frame (pan.live_view), so the
-             pan's twitches show; the still when the live frame or its TF is over LIVE_MAX_AGE_S
-             old or a box the still shows whole leaves it -- on the UI's camera feed at
+             pan's twitches show; the still when the live frame or its TF is over
+             feed_live_max_age_s old or a box the still shows whole leaves it, live again after
+             LIVE_RESUME_FRAMES fresh frames in a row -- on the UI's camera feed at
              ui_overlay_hz from its own thread. Items are boxed by projecting their 3D boxes with
              the camera's pose at the frame's stamp (TF; a still's own), so the boxes stay on
              them while the arm moves, with no detection per frame.
@@ -43,7 +44,7 @@ BUTTONS = {
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
-LIVE_MAX_AGE_S = 0.3  # pan_live: a live frame (and so its TF) older than this: the still instead
+LIVE_RESUME_FRAMES = 2  # pan_live: after the still, this many fresh live frames in a row: live
 LIVE_FRAMES = 4  # pan_live: the newest frames kept; the newest TF has reached is shown
 LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (projection noise)
 STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
@@ -244,7 +245,11 @@ class ShelfFeed:
         self._live = bool(cfg["pan_live"])
         self._max_zoom, self._margin = float(cfg["pan_max_zoom"]), float(cfg["pan_margin"])
         self._frames = deque(maxlen=LIVE_FRAMES)  # the newest colour frames (pan_live)
+        # an old live frame drawn with its own pose is self-consistent; the still jumps by the
+        # twitch angle: hold the live frame up to this old (the 10 Hz stream has 0.5 s gaps)
+        self._max_age = float(cfg.get("feed_live_max_age_s", 1.0))
         self._live_on = None  # whether the last still screen was drawn on the live frame
+        self._resume = []  # after falling back: the fresh frames seen since, in a row
         # the frame's shape and size (RammpUI shows the feed in a square panel, cropping the rest)
         self._aspect = float(cfg.get("ui_overlay_aspect", 1.0)) or None
         self._height = int(cfg.get("ui_overlay_height_px", 720)) or None
@@ -390,19 +395,28 @@ class ShelfFeed:
             return image, None, None, None
         if self._live:
             got, why = self.live(info, screen)
+            if got is None:
+                self._resume = []
+            elif self._live_on is False:  # on the still: live again after fresh frames in a row
+                stamp = stamp_ns(got[0])
+                if stamp not in self._resume:
+                    self._resume.append(stamp)
+                if len(self._resume) < LIVE_RESUME_FRAMES:
+                    got, why = None, "waiting for fresh live frames"
             if (got is not None) != self._live_on:  # logged on a change only (it may flap)
                 if got is None:
                     self._log.warning(f"shelf view's feed: the scan photo, not live: {why}")
                 elif self._live_on is not None:
                     self._log.info("shelf view's feed: live again")
                 self._live_on = got is not None
+                self._resume = []
             if got is not None:
                 return got
         return still.image, still.T_cam_S, still.K, None
 
     def live(self, info, screen):
         """((frame, T_cam_S, K, pan.LiveView), '') on the newest frame whose stamp TF has a pose
-        for, at most LIVE_MAX_AGE_S old, or (None, why)."""
+        for, at most feed_live_max_age_s old, or (None, why)."""
         still = screen.still
         with self._lock:
             frames = list(self._frames)
@@ -411,7 +425,7 @@ class ShelfFeed:
         now = self._now_ns()
         for image in reversed(frames):
             age = (now - stamp_ns(image)) * 1e-9
-            if age > LIVE_MAX_AGE_S:
+            if age > self._max_age:
                 return None, f"the newest live frame TF has reached is {age:.2f} s old"
             T = self._T_at(image)
             if T is None:

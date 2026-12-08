@@ -34,7 +34,8 @@ fridge:
    centred on the selected item (at most `pan_max_zoom`), and each flick only changes the crop.
    With `pan_live` (the default) it is the live wrist frame instead, the row's boxes and the crop
    reprojected on it every frame from the camera's pose at the frame's stamp, so a twitch shows; the
-   scan image when the frame or its TF is over 0.3 s old or a box leaves the frame. With `row_views: "move"` every row's view
+   scan image when the frame or its TF is over `feed_live_max_age_s` (1 s) old or a box leaves the
+   frame. With `row_views: "move"` every row's view
    (camera level, centred on its items, far enough back to fit them) is planned right after the
    scan and a row change executes it; a row that can't be planned is skipped ("Can't reach the
    bottom row"), and each row reached is detected again (an item not seen again is dropped).
@@ -232,7 +233,7 @@ The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera a
 | `scan_height_offsets_m`     | `[0.0, 0.1, -0.1]`       |
 | `scan_settle_s`             | `0.3`                    |
 
-A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image instead, the boxes and the crop reprojected on it every frame (the camera's pose at the frame's stamp), the scan image when the frame is stale or a box leaves it. pan_twitch (scan_mode "lookat"): on each selection the arm turns the camera toward the item (30% of the way, at most pan_twitch_max_deg, level) at pan_twitch_speed (deg/s) and holds it there while the feed pans; each item's goal is precomputed after the scan and checked once by cuRobo, a newer selection cancels the move in flight, and home and grab first return the arm to the look-at's end (twitch.py). row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
+A row's view, row_views "pan" (the arm stays still, a flick only changes the part of the scan image shown): the scan image that shows the row best, cropped to the image's aspect round the row's items with pan_margin (a fraction of the image's width) round them, at most pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image instead, the boxes and the crop reprojected on it every frame (the camera's pose at the frame's stamp), the scan image when the newest frame TF has a pose for is over feed_live_max_age_s (s) old or a box leaves it (back to live after 2 fresh frames in a row). pan_twitch (scan_mode "lookat"): on each selection the arm turns the camera toward the item (30% of the way, at most pan_twitch_max_deg, level) at pan_twitch_speed (deg/s) and holds it there while the feed pans; each item's goal is precomputed after the scan and checked once by cuRobo, a newer selection cancels the move in flight, and home and grab first return the arm to the look-at's end (twitch.py). row_views "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its face. Exit: the driver's preset home_preset (scan_mode "lookat": the look-at in reverse first, then the preset unless every joint is within home_tol_deg of home_joints_rad, a copy of rammp-deployments' arm_presets.yaml presets.home; empty: always the preset). redetect ("move" only): each row reached is detected again; a known item with no detection within redetect_match_m (m) is dropped.
 
 | Name                 | Default                                                       |
 | -------------------- | ------------------------------------------------------------- |
@@ -240,6 +241,7 @@ A row's view, row_views "pan" (the arm stays still, a flick only changes the par
 | `pan_max_zoom`       | `2.0`                                                         |
 | `pan_margin`         | `0.05`                                                        |
 | `pan_live`           | `true`                                                        |
+| `feed_live_max_age_s` | `1.0` |
 | `pan_twitch`         | `true`                                                        |
 | `pan_twitch_max_deg` | `4.0`                                                         |
 | `pan_twitch_speed`   | `15.0`                                                        |

@@ -189,7 +189,8 @@ PARAMS = {
     # row's items with pan_margin (a fraction of the image's width) round them, at most
     # pan_max_zoom times zoomed in, centred on the selected item; pan_live: the live wrist image
     # instead, the boxes and the crop reprojected on it every frame (the camera's pose at the
-    # frame's stamp), the scan image when the frame is stale or a box leaves it. row_views
+    # frame's stamp), the scan image when the newest frame TF has a pose for is over
+    # feed_live_max_age_s (s) old or a box leaves it (live again after 2 fresh frames). row_views
     # "move" (the arm moves for each row): level, centred on its items, between view_standoffs_m
     # (m) from the nearest item's face, far enough to fit them all with view_margin_m (m) round
     # them. Grab: the camera level and centred on the selected item, grab_standoff_m (m) from its
@@ -199,6 +200,7 @@ PARAMS = {
     "pan_max_zoom": 2.0,
     "pan_margin": 0.05,
     "pan_live": True,
+    "feed_live_max_age_s": 1.0,
     # pan_twitch (row_views "pan", scan_mode "lookat"): on each selection the arm turns the camera
     # toward the item, at most pan_twitch_max_deg (deg), at pan_twitch_speed (deg/s), and holds
     # there; precomputed and checked by cuRobo after the scan (twitch.py). On for the demo (12-08)
@@ -447,6 +449,7 @@ def _problems(cfg) -> list[str]:
         "joystick_timeout_s",
         "progress_period_s",
         "unwind_max_rad",
+        "feed_live_max_age_s",
     ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")

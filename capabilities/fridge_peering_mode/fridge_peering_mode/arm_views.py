@@ -66,6 +66,9 @@ from .obstacles import fridge_boxes
 SAM3_WAIT_S = 2.0  # for the service to be there
 SAM3_TIMEOUT_S = 10.0  # one detect (~0.4-0.9 s on the Orin, plus the next frame)
 SYNC_S = 0.1  # a depth frame within this of the mask's stamp is its depth
+# the scan image: SAM 3's own frame (its masks' stamp: it copies the frame's header), else the
+# nearest colour frame within this (logged; 10 Hz frames come with 0.4-0.5 s gaps in the twin)
+COLOR_SYNC_S = 0.25
 START_TOL_RAD = 0.03  # a planned move whose start is further than this from the joints: replanned
 # cuRobo's refusal to plan from a start inside its joint-limit margin, one match per joint
 LIMIT_MARGIN = re.compile(
@@ -368,10 +371,10 @@ class Scanner:
             return None, why
         return itm.merge(whole + cut, self.merge_m), ""
 
-    def _nearest(self, frames, t, n):
-        """The n frames of `frames` nearest stamp t (ns) within SYNC_S, nearest first."""
+    def _nearest(self, frames, t, n, tol=SYNC_S):
+        """The n frames of `frames` nearest stamp t (ns) within `tol` s, nearest first."""
         near = sorted(frames, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - t))[:n]
-        return [m for m in near if abs(itm_stamp_ns(m.header.stamp) - t) * 1e-9 <= SYNC_S]
+        return [m for m in near if abs(itm_stamp_ns(m.header.stamp) - t) * 1e-9 <= tol]
 
     def detect_parts(self):
         """detect()'s items split, and the image they were seen on: (seen whole, cut by the
@@ -391,7 +394,9 @@ class Scanner:
             depths = self._nearest(
                 {id(m): m for m in [*self._depths, *self._capture]}.values(), t, self.depth_frames
             )
-            colors = self._nearest([*self._colors, *self._capture_colors], t, 1)
+            all_colors = {id(m): m for m in [*self._colors, *self._capture_colors]}.values()
+            colors = self._nearest(all_colors, t, 1, COLOR_SYNC_S)
+            n_colors = len(all_colors)
         if info is None:
             return None, None, f"no wrist camera_info on {self.topics[1]}", None
         try:
@@ -402,10 +407,26 @@ class Scanner:
         still = None
         if colors:
             c = colors[0]
+            tc = itm_stamp_ns(c.header.stamp)
+            T_S_c = T_S_cam
+            if tc != t:  # not SAM 3's own frame: the nearest, at its own pose
+                self._log.warning(
+                    f"scan: SAM 3's frame not among the {n_colors} colour frames kept: the scan "
+                    f"image is the nearest, {(tc - t) * 1e-6:+.0f} ms from it"
+                )
+                try:
+                    T_S_c = self._pose_at(c.header.frame_id, c.header.stamp)
+                except TransformException:
+                    pass  # SAM 3's (the arm is still at a scan view)
             Kc = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
             Kc[0, :] *= c.width / float(info.width or c.width)
             Kc[1, :] *= c.height / float(info.height or c.height)
-            still = pan.Still(c, geo.invert_transform(T_S_cam), Kc, int(c.width), int(c.height), t)
+            still = pan.Still(c, geo.invert_transform(T_S_c), Kc, int(c.width), int(c.height), tc)
+        else:
+            self._log.warning(
+                f"scan: no colour frame within {COLOR_SYNC_S:g} s of SAM 3's frame among the "
+                f"{n_colors} kept on {self.color_topic}: no scan image"
+            )
         li = dets.label_image
         objs = [o for o in dets.objects if o.mask_id > 0]
         if not objs:
@@ -415,6 +436,11 @@ class Scanner:
         if not depths:
             why = f"no wrist depth frame within {SYNC_S}s of SAM 3's image on {self.topics[0]}"
             return None, None, why, None
+        gaps = [(itm_stamp_ns(m.header.stamp) - t) * 1e-6 for m in depths]
+        self._log.info(
+            f"scan: {len(depths)} depth frame(s) paired with SAM 3's, {min(gaps):+.0f} to "
+            f"{max(gaps):+.0f} ms from it (within {SYNC_S * 1000:.0f} ms)"
+        )
         self.times["capture"] = time.monotonic() - t0
         t0 = time.monotonic()
         depth = itm.median_depth([itm.depth_metres(m) for m in depths])

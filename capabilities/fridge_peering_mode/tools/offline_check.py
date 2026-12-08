@@ -1042,6 +1042,7 @@ class Camera:
     def __init__(self, world):
         self.w, self.cond, self.seq, self.latest = world, threading.Condition(), 0, None
         self.raw = deque(maxlen=300)  # (stamp ns, (rgb bytes, item labels))
+        self.drop_color = 0  # this many next colour frames not published (a stream gap)
 
     def tick(self):
         t_ns, T = self.w.arm.camera_now()
@@ -1054,7 +1055,10 @@ class Camera:
         self.raw.append((t_ns, (color.data, labels.astype(np.uint8))))
         self.w.publish(P["wrist_camera_info_topic"], info)
         self.w.publish(P["wrist_depth_topic"], image_msg(depth, "16UC1", stamp))
-        self.w.publish(P["wrist_color_topic"], color)
+        if self.drop_color > 0:
+            self.drop_color -= 1
+        else:
+            self.w.publish(P["wrist_color_topic"], color)
         with self.cond:
             self.latest, self.seq = (stamp, labels), self.seq + 1
             self.cond.notify_all()
@@ -1069,10 +1073,14 @@ class Camera:
 class FakeSam:
     def __init__(self, world, empty):
         self.w, self.empty, self.calls = world, empty, 0
+        self.delay, self.color_gap = 0.05, False
 
     def detect(self, req):
+        if self.color_gap:  # the twin's: SAM 3's frame and one either side never reach the node
+            self.w.camera.drop_color = 3
+            self.w.camera.next_frame()
         stamp, labels = self.w.camera.next_frame()
-        time.sleep(0.05)
+        time.sleep(self.delay)
         self.calls += 1
         out, objs = np.zeros_like(labels, dtype=np.uint16), []
         for k, (_, cls, _, _) in enumerate(ITEMS, start=1):
@@ -1978,6 +1986,33 @@ def c9():
     )
 
 
+# 13 --------------------------------------------------------------------------------------------
+
+
+def c13():
+    """The twin's first cancel session (12-08): SAM 3 answered late and no colour frame within
+    0.1 s of its frame reached the node: both rows had no scan image and the run ended
+    "unreachable". Here SAM 3 takes 0.2 s and its frame and one either side are not received."""
+    w = World(LOOKAT)
+    w.sam.delay, w.sam.color_gap = 0.2, True
+
+    def script(w):
+        w.choosing(what="the first row")
+        time.sleep(0.3)
+        w.ctx.button("exit")
+
+    out, exc, sx = session(w, script)
+    L = "13 SAM 3 0.2 s late, its colour frame not received"
+    if not common(w, L, out, exc, sx, "exit"):
+        return
+    check(
+        f"{L}: every row shown in the nearest colour frame, the gap logged",
+        not w.log.has("no scan image") and w.log.has(r"the scan image is the nearest, [+-]\d+ ms"),
+        "; ".join(m[2] for m in w.log.lines if "scan image" in m[2])[:300],
+    )
+    check(f"{L}: the depth pairing logged", w.log.has(r"depth frame\(s\) paired with SAM 3's"))
+
+
 # 10 (extra, the spec's edge case) ----------------------------------------------------------------
 
 
@@ -2487,6 +2522,7 @@ if __name__ == "__main__":
     ]
     runs += [("4", c4), ("5", c5), ("6", c6), ("7", c7), ("8", c8), ("9", c9), ("10", c10)]
     runs += [("11", lambda b=b: c11(b)) for b in ("grab", "exit")]
+    runs += [("13", c13)]
     runs += [
         ("12", lambda h=h: c12(h))
         for h in ("arm", "stop", "grab", "refine", "exit", "back", "planned")
