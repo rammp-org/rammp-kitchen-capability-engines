@@ -6,6 +6,8 @@ setup(
     name=package_name,
     version="0.1.0",
     packages=[package_name],
+    # the feed's font (annotate.py): Quicksand Bold, SIL Open Font License (fonts/OFL.txt)
+    package_data={package_name: ["fonts/Quicksand-Bold.ttf", "fonts/OFL.txt"]},
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),

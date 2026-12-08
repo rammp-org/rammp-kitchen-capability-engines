@@ -712,9 +712,9 @@ class FakeArm:
         assert list(names) == JOINTS, names
         points = list(points)
         start = np.asarray(points[0][1], float)
-        assert (
-            np.max(np.abs(start - self.raw_joints())) < 0.03
-        ), "a trajectory not from the arm's joints"
+        assert np.max(np.abs(start - self.raw_joints())) < 0.03, (
+            "a trajectory not from the arm's joints"
+        )
         self.events.append(("execute", len(points), speed_scale, feedback is not None))
         if feedback is not None:
             feedback(Obj(fraction_complete=0.0, actual=self.raw_joints()))
@@ -1131,9 +1131,9 @@ shelf_io.ShelfFeed.set = _recording_set
 _orig_render = shelf_io.annotate.render
 
 
-def _recording_render(image, overlay, *, bgr):  # what the feed drew, by the frame's stamp
+def _recording_render(image, overlay, *, bgr, **kw):  # what the feed drew, by the frame's stamp
     W.drawn.append(overlay)
-    return _orig_render(image, overlay, bgr=bgr)
+    return _orig_render(image, overlay, bgr=bgr, **kw)
 
 
 shelf_io.annotate.render = _recording_render
@@ -1418,10 +1418,13 @@ def c2(mode, live=True):
         for m in imgs
         if raw.get(Time.from_msg(m.header.stamp).nanoseconds, (m.data,))[0] != m.data
     )
+    fh, fw = shelf_io.annotate.frame_size(
+        CH, CW, P["ui_overlay_aspect"], P["ui_overlay_height_px"]
+    )  # RammpUI's square panel
     check(
-        f"{L}: annotated feed frames (rgb8, {CW}x{CH})",
+        f"{L}: annotated feed frames (rgb8, {fw}x{fh}, from {CW}x{CH})",
         imgs
-        and all(m.encoding == "rgb8" and (m.width, m.height) == (CW, CH) for m in imgs)
+        and all(m.encoding == "rgb8" and (m.width, m.height) == (fw, fh) for m in imgs)
         and annotated > 5
         and w.ctx.visible[:1] == [True]
         and w.ctx.visible[-1] is False,
@@ -1511,7 +1514,7 @@ def c3(edge):
     for m in w.ctx.overlays:
         a = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, 3).astype(int)
         band = a[m.height - max(2, int(m.height * 0.06)) :]  # inside the info band only
-        fill = 0.85 * np.array((224, 58, 47)) + 0.15 * np.array((20, 21, 22))  # red on the band
+        fill = np.array((0xF4, 0xB2, 0x31))  # RammpUI's yellow
         reds.append(int(np.sum(np.all(np.abs(band - fill) < 3, axis=-1))))
     lit = [r for r in reds if r > 0]
     check(

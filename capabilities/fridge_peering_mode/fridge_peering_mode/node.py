@@ -115,12 +115,16 @@ PARAMS = {
     "front_hold_frames": 5,
     "front_hold_wait_s": 3.0,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the
-    # wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none)
+    # wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none), as
+    # frames ui_overlay_height_px tall (0: the camera's) of aspect ui_overlay_aspect (width /
+    # height; RammpUI shows the feed in a square panel and crops the rest; 0: the camera's)
     "sam3_service": "/perception/sam3/detect",
     "wrist_color_topic": "/wrist_camera/color/image_raw",
     "wrist_depth_topic": "/wrist_camera/aligned_depth_to_color/image_raw",
     "wrist_camera_info_topic": "/wrist_camera/color/camera_info",
     "ui_overlay_hz": 24.0,
+    "ui_overlay_aspect": 1.0,
+    "ui_overlay_height_px": 720,
     # items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections
     # of the item class at the same place in item_prompt_classes (shown on the feed and in the
     # result); each mask eroded item_mask_erode_px, its depth (the median of the
@@ -302,6 +306,8 @@ def _problems(cfg) -> list[str]:
             out.append(f"{name} must be > 0, got {cfg[name]}")
     for name in (
         "ui_overlay_hz",
+        "ui_overlay_aspect",
+        "ui_overlay_height_px",
         "item_mask_erode_px",
         "item_outside_margin_m",
         "scan_settle_s",

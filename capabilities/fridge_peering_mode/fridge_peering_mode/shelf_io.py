@@ -226,6 +226,9 @@ class ShelfFeed:
         self._log = engine.get_logger()
         self._hz = float(cfg["ui_overlay_hz"])
         self._live = bool(cfg["pan_live"])
+        # the frame's shape and size (RammpUI shows the feed in a square panel, cropping the rest)
+        self._aspect = float(cfg.get("ui_overlay_aspect", 1.0)) or None
+        self._height = int(cfg.get("ui_overlay_height_px", 720)) or None
         self._topics = (cfg["wrist_color_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
         self._image = self._info = self._screen = None
@@ -251,7 +254,11 @@ class ShelfFeed:
         self._ctx.set_overlay_visible(True)
         self._thread = threading.Thread(target=self._run, name="shelf_feed", daemon=True)
         self._thread.start()
-        self._log.info(f"shelf view's feed on the UI: {self._topics[0]} at {self._hz:g} Hz")
+        self._log.info(
+            f"shelf view's feed on the UI: {self._topics[0]} at {self._hz:g} Hz, frames "
+            f"{self._height or 'source'} px tall, aspect {self._aspect or 'source'}, text in "
+            f"{annotate.font_name()}"
+        )
 
     def stop(self) -> None:
         if self._thread is None:
@@ -366,7 +373,7 @@ class ShelfFeed:
             key = (id(getattr(screen, "still", None)), arr.shape[:2])
             full = (0, 0, arr.shape[1], arr.shape[0])
             ov = replace(ov, crop=self._tween.at(screen.crop, full, key, time.monotonic()))
-        out = annotate.render(arr, ov, bgr=bgr)
+        out = annotate.render(arr, ov, bgr=bgr, aspect=self._aspect, height=self._height)
         from sensor_msgs.msg import Image
 
         msg = Image()

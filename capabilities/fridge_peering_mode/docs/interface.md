@@ -171,7 +171,7 @@ The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3
 | `front_hold_frames`      | `5`                               |
 | `front_hold_wait_s`      | `3.0`                             |
 
-The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none).
+The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none), as frames ui_overlay_height_px tall (0: the camera's) of aspect ui_overlay_aspect (width / height; RammpUI shows the feed in a square panel and crops the rest; 0: the camera's). Styled after RammpUI: slate bands, blue item boxes, the selected item yellow, text in the bundled Quicksand Bold (OFL; DejaVu Sans Bold without it).
 
 | Name                      | Default                                            |
 | ------------------------- | -------------------------------------------------- |
@@ -180,6 +180,8 @@ The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The
 | `wrist_depth_topic`       | `"/wrist_camera/aligned_depth_to_color/image_raw"` |
 | `wrist_camera_info_topic` | `"/wrist_camera/color/camera_info"`                |
 | `ui_overlay_hz`           | `24.0`                                             |
+| `ui_overlay_aspect`       | `1.0`                                              |
+| `ui_overlay_height_px`    | `720`                                              |
 
 Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections of the item class at the same place in item_prompt_classes (shown on the feed and in the result); each mask eroded item_mask_erode_px, its depth (the median of the scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. Rows: bottoms within row_gap_m (m) of each other.
 

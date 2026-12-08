@@ -104,6 +104,8 @@ params:
   wrist_depth_topic: "/wrist_camera/aligned_depth_to_color/image_raw"
   wrist_camera_info_topic: "/wrist_camera/color/camera_info"
   ui_overlay_hz: 24.0
+  ui_overlay_aspect: 1.0
+  ui_overlay_height_px: 720
   item_prompts: ["food container", "cup", "mug", "can"]
   item_prompt_classes: ["food container", "cup", "cup", "can"]
   scan_depth_frames: 3

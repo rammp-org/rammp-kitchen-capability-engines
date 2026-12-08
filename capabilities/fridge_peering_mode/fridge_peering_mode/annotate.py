@@ -2,36 +2,49 @@
 
 render() takes a wrist colour image and an Overlay (every item's box with its class, the selected
 item, the row title, joystick hints, a message, the exit countdown, the scanning animation, a
-digital pan) and returns a new image with it all drawn. Pure numpy + cv2: no ROS, never modifies
-its input.
+digital pan) and returns a NEW frame of a given aspect (RammpUI shows the feed in a square panel
+and crops whatever does not fit: ui_overlay_aspect 1.0), never modifying its input:
 
-The user sits about 60 cm from the screen: big text, few words, flat dark bars, one accent colour
-(the selected item). Colours are alex-style's dark tokens, defined once in RGB and swapped for a
-BGR image. Every size scales with the image height, so 480p and 720p look alike.
+    title band   slate, the row ("Row 1 of 2") or "Scanning the fridge", white
+    image area   the wrist image (the pan's crop widened to the area's shape where the image
+                 allows, the rest letterboxed), the items' boxes with rounded label pills (the
+                 selected one yellow with dark text, the others blue with white text), the
+                 golden scanning line, a message pill
+    info band    slate: the joystick hints (shrunk to fit, every hint whole), or the exit
+                 countdown (the band fills yellow from the left, "Hold > to exit"), or the
+                 message when there are no hints
+
+Styled after RammpUI (colours sampled from the live UI, a rounded sans: the bundled Quicksand Bold,
+OFL, else DejaVu Sans Bold). Text is drawn with PIL once per (string, size) and cached; arrows are
+polygons (Quicksand has none). Pure numpy + cv2 + PIL: no ROS. Sizes scale with the frame's height
+(720 px nominal; RammpUI shows it about 1000 px tall).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-# alex-style dark tokens, RGB
-_INK = (228, 225, 216)
-_PANEL = (20, 21, 22)
-_ACCENT = (226, 104, 60)  # the selected item only
-_ON_ACCENT = (14, 15, 16)
-_ITEM = (47, 98, 232)  # series blue: every other item
-_EXIT = (224, 58, 47)  # series red: the exit ring's fill
-_TRACK = (90, 92, 94)  # status off: the exit ring's track
+# RammpUI tokens, RGB (sampled from the live UI, 2026-12-08)
+_BAND = (0x49, 0x54, 0x6E)  # panel slate: both bands
+_LETTERBOX = (0x2E, 0x34, 0x45)  # around the image where it does not fill its area
+_BLUE = (0x4B, 0x6A, 0xB3)  # primary button: every item but the selected one
+_YELLOW = (0xF4, 0xB2, 0x31)  # the accent: the selected item, the countdown's fill
+_DARK = (0x30, 0x37, 0x48)  # text on yellow
+_WHITE = (255, 255, 255)
 _SCAN_GOLD = (255, 194, 61)  # #FFC23D: the scanning line's core (Alex's spec: golden, glowing)
-_BAR_ALPHA = 0.8
-_FONT = cv2.FONT_HERSHEY_DUPLEX
 _SIDES = ("left", "right", "up", "down")
 _ARROWS = ("<", ">", "^", "v")
 _SCANNING_TEXT = "Scanning the fridge"
-_EXIT_TEXT = "Exit"
+_FONTS = (
+    Path(__file__).resolve().parent / "fonts" / "Quicksand-Bold.ttf",
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+)
+NOMINAL_H = 720.0  # sizes below are for a 720 px tall frame
 
 
 @dataclass(frozen=True)
@@ -44,10 +57,10 @@ class Box:
 @dataclass(frozen=True)
 class Overlay:
     boxes: tuple[Box, ...] = ()
-    title: str = ""  # top-left, e.g. "Row 1 of 2"
-    hints: tuple[str, ...] = ()  # the bottom strip, e.g. ("< > item", "^ v row", "hold to exit")
-    message: str = ""  # a centred banner, wrapped to the image width
-    countdown: tuple[str, float] | None = None  # (side, fraction elapsed): the exit ring
+    title: str = ""  # the title band, e.g. "Row 1 of 2"
+    hints: tuple[str, ...] = ()  # the info band, e.g. ("< > item", "^ v row", "hold to exit")
+    message: str = ""  # a pill on the image (in the info band when there are no hints)
+    countdown: tuple[str, float] | None = None  # (side, fraction elapsed): the info band fills
     scanning: float | None = None  # animation phase in [0, 1): scan line + "Scanning the fridge"
     crop: tuple[int, int, int, int] | None = None  # digital pan (x0, y0, x1, y1) of the source
 
@@ -57,53 +70,120 @@ def row_title(index: int, count: int) -> str:
     return f"Row {index + 1} of {count}"
 
 
-def render(image: np.ndarray, overlay: Overlay, *, bgr: bool) -> np.ndarray:
-    """A new HxWx3 uint8 image: `image` (cropped and rescaled when overlay.crop is set) with the
-    overlay drawn. `bgr` is the channel order of `image`. A grey (2-D) image comes back as 3
-    channels. An empty Overlay returns an unchanged copy."""
-    img = _three_channel(image)
-    h, w = img.shape[:2]
-    to_full = _identity
-    if overlay.crop is not None:
-        img, to_full = _crop(img, overlay.crop)
-    area = (0, 0, w, h)
-    if overlay.hints:  # the info frame: fixed bands, the (cropped) image between them
-        img, to_full, area = _framed(img, to_full, overlay, bgr)
-    d = _Draw(img, bgr, area)
+def frame_size(src_h: int, src_w: int, aspect=None, height=None) -> tuple[int, int]:
+    """(height, width) of the frame render() makes: `height` (default the source's) by
+    height x aspect (default the source's aspect)."""
+    h = int(height or src_h)
+    w = int(round(h * float(aspect))) if aspect else int(round(h * src_w / float(src_h)))
+    return h, max(w, 1)
+
+
+def render(
+    image: np.ndarray, overlay: Overlay, *, bgr: bool, aspect=None, height=None
+) -> np.ndarray:
+    """A new frame_size() x 3 uint8 frame: the bands, `image` in the area between them (cropped
+    by overlay.crop) and the overlay drawn. `bgr`: the channel order of `image` (and of the
+    frame). A grey (2-D) image comes back as 3 channels."""
+    src = _three_channel(image)
+    sh, sw = src.shape[:2]
+    H, W = frame_size(sh, sw, aspect, height)
+    d = _Draw(np.empty((H, W, 3), np.uint8), bgr)
+    tb = d.px(78)
+    bb = d.px(78)
+    area = (0, tb, W, H - bb)
+    to_frame = d.image(src, overlay.crop, area)
     if overlay.scanning is not None:
-        scan_glow(img, (overlay.scanning % 1.0) * (h - 1), bgr)
-    title = d.title_size(overlay.title) if overlay.title else (0, 0)
-    if overlay.hints:
-        title = (0, 0)  # the title has its own band
+        d.scan_line(overlay.scanning % 1.0, area)
     for box in sorted(overlay.boxes, key=lambda b: b.selected):  # the selected one on top
-        d.box(to_full(box.xyxy), box.label, box.selected, keep_out=title)
-    top = d.title(overlay.title) if overlay.title else 0
-    in_band = bool(overlay.hints) and overlay.countdown is not None
-    if in_band:  # the exit countdown fills the info band: never cropped, any direction
-        bottom = d.exit_band(*overlay.countdown)
+        d.box(to_frame(box.xyxy), box.label, box.selected, area)
+    title = overlay.title or (_SCANNING_TEXT if overlay.scanning is not None else "")
+    d.band(0, tb)
+    if title:
+        d.text_line(title, d.px(28), tb, d.px(40), _WHITE)
+    d.band(H - bb, H)
+    if overlay.countdown is not None:
+        d.countdown(*overlay.countdown, H - bb, H)
+    elif overlay.hints:
+        d.hints(overlay.hints, H - bb, H)
+    elif overlay.message:
+        d.centred(overlay.message, H - bb, H)
+    if overlay.message and (overlay.hints or overlay.countdown is not None):
+        d.message_pill(overlay.message, area)
+    return d.img
+
+
+def _three_channel(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 3 and image.shape[2] == 1:
+        image = image[..., 0]
+    if image.ndim == 2:
+        return cv2.cvtColor(np.ascontiguousarray(image), cv2.COLOR_GRAY2RGB)
+    return image[..., :3]
+
+
+def fit_region(crop, src_w: int, src_h: int, area_w: int, area_h: int):
+    """The source region (x0, y0, x1, y1) shown in an area_w x area_h area for `crop` (None: the
+    whole image): the crop widened (or heightened) about its centre to the area's shape as far
+    as the image allows, kept inside it. Whatever still differs in shape is letterboxed."""
+    x0, y0, x1, y1 = (0.0, 0.0, float(src_w), float(src_h)) if crop is None else map(float, crop)
+    x0, x1 = max(0.0, min(x0, x1)), min(float(src_w), max(x0, x1))
+    y0, y1 = max(0.0, min(y0, y1)), min(float(src_h), max(y0, y1))
+    cw, ch = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
+    a = area_w / float(area_h)
+    if cw / ch > a:
+        ch = min(cw / a, float(src_h))
     else:
-        bottom = d.hints(overlay.hints) if overlay.hints else 0
-    lines = [_SCANNING_TEXT] if overlay.scanning is not None else []
-    if overlay.message:
-        lines += d.wrap(overlay.message)
-    if lines:
-        d.banner(lines)
-    if overlay.countdown is not None and not in_band:
-        d.countdown(*overlay.countdown, top=top, bottom=bottom)
-    return img
+        cw = min(ch * a, float(src_w))
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    rx0 = min(max(cx - cw / 2.0, 0.0), src_w - cw)
+    ry0 = min(max(cy - ch / 2.0, 0.0), src_h - ch)
+    return rx0, ry0, rx0 + cw, ry0 + ch
 
 
-def _identity(xyxy):
-    return xyxy
+# ------------------------------------------------------------------ text (PIL, cached)
+
+
+@lru_cache(maxsize=16)
+def _font(px: int):
+    from PIL import ImageFont
+
+    for path in _FONTS:
+        if path.is_file():
+            try:
+                return ImageFont.truetype(str(path), px)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+@lru_cache(maxsize=1024)
+def text_alpha(text: str, px: int) -> np.ndarray:
+    """The text's coverage (uint8, h x w): one line, height the font's ascent + descent."""
+    from PIL import Image, ImageDraw
+
+    font = _font(px)
+    x0, _, x1, _ = font.getbbox(text)
+    try:
+        ascent, descent = font.getmetrics()
+    except AttributeError:  # the bitmap fallback
+        ascent, descent = px, 0
+    img = Image.new("L", (max(1, x1 - x0), max(1, ascent + descent)), 0)
+    ImageDraw.Draw(img).text((-x0, 0), text, font=font, fill=255)
+    out = np.asarray(img, dtype=np.uint8)
+    out.setflags(write=False)
+    return out
+
+
+def font_name() -> str:
+    """The font the text is drawn in (for the log)."""
+    return next((p.name for p in _FONTS if p.is_file()), "PIL's default bitmap font")
 
 
 _SPRITES = {}  # (h, w, bgr) -> (the scan line's glow, rows above its core)
 
 
 def _scan_sprite(h: int, w: int, bgr: bool):
-    """The scanning line's light, made once per image size: a golden core (2 px at 480p) with a
-    soft bloom below it and a longer fading trail above it (it sweeps down), as uint8 light to
-    add onto the image."""
+    """The scanning line's light, made once per area size: a golden core with a soft bloom below
+    it and a longer fading trail above it (it sweeps down), as uint8 light to add on."""
     key = (h, w, bgr)
     if key not in _SPRITES:
         s = h / 480.0
@@ -116,285 +196,244 @@ def _scan_sprite(h: int, w: int, bgr: bool):
         )
         a[np.abs(dy) <= core] = 1.0
         rgb = np.array(_SCAN_GOLD[::-1] if bgr else _SCAN_GOLD, np.float32)
-        col = np.clip(a[:, None] * rgb[None, :], 0, 255).astype(np.uint8)  # rows x 3
-        _SPRITES[key] = (
-            np.ascontiguousarray(np.broadcast_to(col[:, None, :], (len(a), w, 3))),
-            trail,
-        )
+        col = np.clip(a[:, None] * rgb[None, :], 0, 255).astype(np.uint8)
+        sprite = np.ascontiguousarray(np.broadcast_to(col[:, None, :], (len(a), w, 3)))
+        _SPRITES[key] = (sprite, trail)
     return _SPRITES[key]
 
 
-def scan_glow(img: np.ndarray, y: float, bgr: bool) -> None:
-    """The scanning line at row y, in place: its light added (saturating) onto the rows it
-    covers only, no full-image work per frame."""
-    h, w = img.shape[:2]
-    sprite, trail = _scan_sprite(h, w, bgr)
-    top = int(round(y)) - trail
-    a, b = max(top, 0), min(top + sprite.shape[0], h)
-    if b > a:
-        roi = img[a:b]
-        cv2.add(roi, sprite[a - top : b - top], dst=roi)
-
-
-def _framed(img, to_full, overlay, bgr):
-    """The info frame: a title band on top (when there is a title) and the hints band at the
-    bottom, never over the image; the image scaled (aspect kept) into the area between them,
-    centred, the sides dark. (the new image, the box map into it, that area x0, y0, x1, y1)."""
-    h, w = img.shape[:2]
-    d = _Draw(img, bgr)
-    top = d.title_size(overlay.title)[1] if overlay.title else 0
-    bottom = d.hints_height()
-    ah = max(1, h - top - bottom)
-    s = ah / float(h)
-    aw = max(1, int(round(w * s)))
-    x0 = (w - aw) // 2
-    out = np.empty_like(img)
-    out[:] = d.c(_PANEL)
-    out[top : top + ah, x0 : x0 + aw] = cv2.resize(img, (aw, ah), interpolation=cv2.INTER_AREA)
-
-    def mapped(xyxy):
-        a, b, c, e = to_full(xyxy)
-        return (x0 + a * s, top + b * s, x0 + c * s, top + e * s)
-
-    return out, mapped, (x0, top, x0 + aw, top + ah)
-
-
-def _three_channel(image: np.ndarray) -> np.ndarray:
-    if image.ndim == 3 and image.shape[2] == 1:
-        image = image[..., 0]
-    if image.ndim == 2:
-        return cv2.cvtColor(np.ascontiguousarray(image), cv2.COLOR_GRAY2RGB)
-    return np.ascontiguousarray(image[..., :3]).copy()
-
-
-def _crop(img, crop):
-    """(the crop of `img` scaled back to its size, a map from source pixels into it). A crop of
-    another aspect ratio than the image is stretched: the caller picks a matching one."""
-    h, w = img.shape[:2]
-    x0 = min(max(int(crop[0]), 0), w - 1)
-    y0 = min(max(int(crop[1]), 0), h - 1)
-    x1 = min(max(int(crop[2]), x0 + 1), w)
-    y1 = min(max(int(crop[3]), y0 + 1), h)
-    sx, sy = w / (x1 - x0), h / (y1 - y0)
-    out = cv2.resize(img[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_LINEAR)
-
-    def to_full(xyxy):
-        a, b, c, e = xyxy
-        return ((a - x0) * sx, (b - y0) * sy, (c - x0) * sx, (e - y0) * sy)
-
-    return out, to_full
-
-
 class _Draw:
-    """Drawing on one image, sizes scaled from 480p."""
+    """Drawing on one frame, sizes scaled from 720 px tall."""
 
-    def __init__(self, img, bgr, area=None):
+    def __init__(self, img, bgr):
         self.img = img
         self.h, self.w = img.shape[:2]
-        self.s = self.h / 480.0
+        self.s = self.h / NOMINAL_H
         self.bgr = bgr
-        self.area = area or (0, 0, self.w, self.h)  # where the image is: boxes stay inside it
 
     def c(self, rgb):
-        return rgb[::-1] if self.bgr else rgb
+        return tuple(rgb[::-1]) if self.bgr else tuple(rgb)
 
     def px(self, v) -> int:
         return max(1, int(round(v * self.s)))
 
-    def font(self, scale):
-        """(font scale, stroke thickness) for a 480p `scale`."""
-        return scale * self.s, self.px(2)
+    # ---------------------------------------------------------------- shapes
 
-    def text_size(self, text, scale):
-        fs, th = self.font(scale)
-        (tw, tht), base = cv2.getTextSize(text, _FONT, fs, th)
-        return tw, tht, base
-
-    def put(self, text, x, y_base, scale, rgb):
-        fs, th = self.font(scale)
-        cv2.putText(self.img, text, (int(x), int(y_base)), _FONT, fs, self.c(rgb), th, cv2.LINE_AA)
-
-    def bar(self, x0, y0, x1, y1, rgb=_PANEL, alpha=_BAR_ALPHA):
+    def fill(self, x0, y0, x1, y1, rgb):
         x0, y0 = max(int(x0), 0), max(int(y0), 0)
         x1, y1 = min(int(x1), self.w), min(int(y1), self.h)
+        if x1 > x0 and y1 > y0:
+            self.img[y0:y1, x0:x1] = self.c(rgb)
+
+    def band(self, y0, y1):
+        self.fill(0, y0, self.w, y1, _BAND)
+
+    def round_rect(self, x0, y0, x1, y1, r, rgb, thickness=-1):
+        """A rectangle with rounded corners (radius r), filled (thickness -1) or outlined."""
+        x0, y0, x1, y1 = (int(round(v)) for v in (x0, y0, x1, y1))
+        r = int(max(0, min(r, (x1 - x0) // 2, (y1 - y0) // 2)))
+        c = self.c(rgb)
+        if thickness < 0:
+            cv2.rectangle(self.img, (x0 + r, y0), (x1 - r, y1), c, -1)
+            cv2.rectangle(self.img, (x0, y0 + r), (x1, y1 - r), c, -1)
+            for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r), (x0 + r, y1 - r), (x1 - r, y1 - r)):
+                cv2.circle(self.img, (cx, cy), r, c, -1, cv2.LINE_AA)
+            return
+        t = int(thickness)
+        cv2.line(self.img, (x0 + r, y0), (x1 - r, y0), c, t, cv2.LINE_AA)
+        cv2.line(self.img, (x0 + r, y1), (x1 - r, y1), c, t, cv2.LINE_AA)
+        cv2.line(self.img, (x0, y0 + r), (x0, y1 - r), c, t, cv2.LINE_AA)
+        cv2.line(self.img, (x1, y0 + r), (x1, y1 - r), c, t, cv2.LINE_AA)
+        for (cx, cy), a0 in (
+            ((x0 + r, y0 + r), 180),
+            ((x1 - r, y0 + r), 270),
+            ((x1 - r, y1 - r), 0),
+            ((x0 + r, y1 - r), 90),
+        ):
+            cv2.ellipse(self.img, (cx, cy), (r, r), 0, a0, a0 + 90, c, t, cv2.LINE_AA)
+
+    # ---------------------------------------------------------------- text
+
+    def blit(self, alpha, x, y, rgb, split=None, rgb2=None):
+        """Text coverage `alpha` at (x, y) top-left in colour rgb (left of column `split`: rgb2
+        when given), clipped to the frame."""
+        h, w = alpha.shape
+        x, y = int(round(x)), int(round(y))
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, self.w), min(y + h, self.h)
         if x1 <= x0 or y1 <= y0:
             return
+        a = alpha[y0 - y : y1 - y, x0 - x : x1 - x].astype(np.float32)[..., None] * (1 / 255.0)
         roi = self.img[y0:y1, x0:x1]
-        fill = np.empty_like(roi)
-        fill[:] = self.c(rgb)
-        cv2.addWeighted(roi, 1.0 - alpha, fill, alpha, 0.0, dst=roi)
+        col = np.empty((1, x1 - x0, 3), np.float32)
+        col[:] = self.c(rgb)
+        if split is not None and rgb2 is not None:
+            k = int(min(max(split - x0, 0), x1 - x0))
+            col[:, :k] = self.c(rgb2)
+        roi[:] = (roi * (1.0 - a) + col * a).astype(np.uint8)
 
-    def box(self, xyxy, label, selected, keep_out=(0, 0)):
-        """One item's box and its label tag; the tag goes inside the box's top rather than off
-        the image or under the title bar (`keep_out`: its width and height at the top left)."""
-        ax0, ay0, ax1, ay1 = self.area
+    def text_size(self, text, px):
+        a = text_alpha(text, int(px))
+        return a.shape[1], a.shape[0]
+
+    def text_line(self, text, x, band_h, px, rgb, y0=0):
+        """`text` left at x, centred vertically in the band from y0, band_h tall."""
+        a = text_alpha(text, int(px))
+        self.blit(a, x, y0 + (band_h - a.shape[0]) / 2.0, rgb)
+
+    def centred(self, text, y0, y1, px=40):
+        """`text` centred in the band [y0, y1), shrunk to fit its width."""
+        px = self.px(px)
+        while px > 8 and self.text_size(text, px)[0] > self.w - 2 * self.px(24):
+            px = int(px * 0.9)
+        w, h = self.text_size(text, px)
+        self.blit(text_alpha(text, px), (self.w - w) / 2.0, y0 + (y1 - y0 - h) / 2.0, _WHITE)
+
+    # ---------------------------------------------------------------- the image
+
+    def image(self, src, crop, area):
+        """The source (its crop widened to the area's shape) scaled into `area`, letterboxed;
+        returns the map from source pixels into the frame."""
+        ax0, ay0, ax1, ay1 = area
+        aw, ah = ax1 - ax0, ay1 - ay0
+        sh, sw = src.shape[:2]
+        rx0, ry0, rx1, ry1 = fit_region(crop, sw, sh, aw, ah)
+        s = min(aw / (rx1 - rx0), ah / (ry1 - ry0))
+        dw, dh = max(1, int(round((rx1 - rx0) * s))), max(1, int(round((ry1 - ry0) * s)))
+        ox, oy = ax0 + (aw - dw) // 2, ay0 + (ah - dh) // 2
+        self.fill(ax0, ay0, ax1, ay1, _LETTERBOX)
+        part = src[
+            int(ry0) : max(int(ry0) + 1, int(round(ry1))),
+            int(rx0) : max(int(rx0) + 1, int(round(rx1))),
+        ]
+        interp = cv2.INTER_LINEAR if s >= 1.0 else cv2.INTER_AREA
+        self.img[oy : oy + dh, ox : ox + dw] = cv2.resize(part, (dw, dh), interpolation=interp)
+
+        def to_frame(xyxy):
+            a, b, c, e = xyxy
+            return (ox + (a - rx0) * s, oy + (b - ry0) * s, ox + (c - rx0) * s, oy + (e - ry0) * s)
+
+        self.shown = (ox, oy, ox + dw, oy + dh)
+        return to_frame
+
+    def scan_line(self, phase, area):
+        """The golden line at `phase` down the shown image, its light added (saturating) onto
+        only the rows it covers."""
+        x0, y0, x1, y1 = self.shown if hasattr(self, "shown") else area
+        h, w = y1 - y0, x1 - x0
+        sprite, trail = _scan_sprite(h, w, self.bgr)
+        top = int(round(phase * (h - 1))) - trail
+        a, b = max(top, 0), min(top + sprite.shape[0], h)
+        if b > a:
+            roi = self.img[y0 + a : y0 + b, x0:x1]
+            self.img[y0 + a : y0 + b, x0:x1] = cv2.add(roi, sprite[a - top : b - top])
+
+    def box(self, xyxy, label, selected, area):
+        """One item's rounded box and its label pill (above the box, or inside its top when there
+        is no room), both kept inside the shown image."""
+        ax0, ay0, ax1, ay1 = self.shown if hasattr(self, "shown") else area
         x0, x1 = sorted((xyxy[0], xyxy[2]))
         y0, y1 = sorted((xyxy[1], xyxy[3]))
         if x1 < ax0 or y1 < ay0 or x0 > ax1 - 1 or y0 > ay1 - 1:
             return
-        x0, x1 = (int(round(min(max(v, ax0), ax1 - 1))) for v in (x0, x1))
-        y0, y1 = (int(round(min(max(v, ay0), ay1 - 1))) for v in (y0, y1))
-        colour, ink, line, scale = (
-            (_ACCENT, _ON_ACCENT, self.px(5), 1.0) if selected else (_ITEM, _INK, self.px(2), 0.75)
-        )
-        cv2.rectangle(self.img, (x0, y0), (x1, y1), self.c(colour), line)
+        t = self.px(6 if selected else 4)
+        e = t // 2 + 1  # the outline's half width: it stays inside the image too
+        x0, x1 = (min(max(v, ax0 + e), ax1 - 1 - e) for v in (x0, x1))
+        y0, y1 = (min(max(v, ay0 + e), ay1 - 1 - e) for v in (y0, y1))
+        colour = _YELLOW if selected else _BLUE
+        ink = _DARK if selected else _WHITE
+        self.round_rect(x0, y0, x1, y1, self.px(10), colour, t)
         if not label:
             return
-        tw, th, base = self.text_size(label, scale)
-        pad = self.px(6)
-        tag_w, tag_h = tw + 2 * pad, th + base + 2 * pad
-        tx = min(max(x0 - line // 2, ax0), max(ax1 - tag_w, ax0))
-        ty = y0 - line // 2 - tag_h  # above the box ...
-        if ty < ay0 or (tx < keep_out[0] and ty < keep_out[1]):
-            ty = y0 + line // 2 + 1  # ... or just inside its top
-        ty = min(ty, max(ay1 - tag_h, ay0))  # never below the image
-        self.bar(tx, ty, tx + tag_w, ty + tag_h, colour, 1.0)
-        self.put(label, tx + pad, ty + pad + th, scale, ink)
+        px = self.px(32 if selected else 28)
+        tw, th = self.text_size(label, px)
+        padx, pady = self.px(14), self.px(5)
+        pw, ph = tw + 2 * padx, th + 2 * pady
+        tx = min(max(x0 - t / 2, ax0), max(ax1 - pw, ax0))
+        ty = y0 - t / 2 - ph - self.px(4)  # above the box ...
+        if ty < ay0:
+            ty = y0 + t  # ... or just inside its top
+        ty = min(ty, max(ay1 - ph, ay0))
+        self.round_rect(tx, ty, tx + pw, ty + ph, ph // 2, colour)
+        self.blit(text_alpha(label, px), tx + padx, ty + pady, ink)
 
-    def title_size(self, text):
-        """(width, height) of the title bar."""
-        tw, th, base = self.text_size(text, 1.1)
-        return tw + 2 * self.px(14), th + base + 2 * self.px(10)
+    def message_pill(self, text, area):
+        x0, y0, x1, _ = self.shown if hasattr(self, "shown") else area
+        px = self.px(32)
+        while px > 8 and self.text_size(text, px)[0] > (x1 - x0) - 2 * self.px(40):
+            px = int(px * 0.9)
+        tw, th = self.text_size(text, px)
+        padx, pady = self.px(22), self.px(10)
+        pw, ph = tw + 2 * padx, th + 2 * pady
+        px0, py0 = (x0 + x1 - pw) / 2.0, y0 + self.px(16)
+        self.round_rect(px0, py0, px0 + pw, py0 + ph, ph // 2, _BAND)
+        self.blit(text_alpha(text, px), px0 + padx, py0 + pady, _WHITE)
 
-    def title(self, text) -> int:
-        """Draws the title bar; its height."""
-        bw, bh = self.title_size(text)
-        th = self.text_size(text, 1.1)[1]
-        self.bar(0, 0, bw, bh)
-        self.put(text, self.px(14), self.px(10) + th, 1.1, _INK)
-        return bh
+    # ---------------------------------------------------------------- the info band
 
-    def hints_height(self, scale=0.8) -> int:
-        _, th, base = self.text_size("Xg", scale)
-        return th + base + 2 * self.px(10)
-
-    def _hint_width(self, text, scale) -> float:
-        tokens = text.split()
-        gap = self.text_size(" ", scale)[0]
-        return sum(self._token_width(t, scale) for t in tokens) + gap * (len(tokens) - 1)
-
-    def hints(self, hints, scale=0.8) -> int:
-        """Draws the hints strip along the bottom; its height. Every hint whole: the text is made
-        smaller until they all fit the width, the space between them shared out evenly. A lone
-        <, >, ^ or v in a hint is drawn as a solid arrow (Hershey's ^ is a small caret)."""
-        _, th0, base0 = self.text_size("Xg", scale)
-        py = self.px(10)
-        bh = th0 + base0 + 2 * py
-        self.bar(0, self.h - bh, self.w, self.h)
-        margin = self.px(8)
-        fit = scale
-        for _ in range(12):
-            widths = [self._hint_width(t, fit) for t in hints]
-            if sum(widths) + margin * (len(hints) + 1) <= self.w or fit <= 0.3:
-                break
-            fit *= 0.9
-        _, th, _ = self.text_size("Xg", fit)
-        space = max(self.w - sum(widths), 0) / (len(hints) + 1)
-        y_base = self.h - bh + py + th0 - (th0 - th) // 2
-        x = space
-        for text, width in zip(hints, widths, strict=True):
-            self._hint(text, x, y_base, fit)
-            x += width + space
-        return bh
-
-    def exit_band(self, side, fraction, scale=0.8) -> int:
-        """The exit countdown in the info band (instead of the hints): the band fills red from
-        the left by `fraction`, a ring at its left fills clockwise, and "Hold <arrow> to exit"
-        in the middle. The same for every side. Its height."""
-        if side not in _SIDES:
-            raise ValueError(f"countdown side {side!r}: not one of {_SIDES}")
-        f = min(max(float(fraction), 0.0), 1.0)
-        bh = self.hints_height(scale)
-        y0 = self.h - bh
-        self.bar(0, y0, self.w, self.h)
-        if f > 0:
-            self.bar(0, y0, int(round(self.w * f)), self.h, _EXIT, 0.85)
-        r = max(3, int(bh * 0.32))
-        t = max(2, r // 3)
-        cx, cy = self.px(14) + r + t, y0 + bh // 2
-        cv2.circle(self.img, (cx, cy), r + t, self.c(_PANEL), -1, cv2.LINE_AA)
-        cv2.circle(self.img, (cx, cy), r, self.c(_TRACK), t, cv2.LINE_AA)
-        if f > 0:
-            cv2.ellipse(
-                self.img, (cx, cy), (r, r), 0, -90, -90 + 360.0 * f, self.c(_INK), t, cv2.LINE_AA
-            )
-        text = f"Hold {_ARROWS[_SIDES.index(side)]} to exit"
-        _, th, _ = self.text_size("Xg", scale)
-        width = self._hint_width(text, scale)
-        self._hint(text, (self.w - width) / 2, y0 + self.px(10) + th, scale)
-        return bh
-
-    def _hint(self, text, x, y_base, scale) -> None:
-        tokens = [(t, self._token_width(t, scale)) for t in text.split()]
-        gap = self.text_size(" ", scale)[0]
-        for t, tw in tokens:
-            if t in _ARROWS:
-                self._arrow(t, int(x), y_base, tw)
-            else:
-                self.put(t, x, y_base, scale, _INK)
-            x += tw + gap
-
-    def _token_width(self, token, scale) -> int:
+    def _token_width(self, token, px) -> int:
         if token in _ARROWS:
-            return self.text_size("X", scale)[1]  # a square the height of a capital
-        return self.text_size(token, scale)[0]
+            return int(px * 0.62)
+        return self.text_size(token, px)[0]
 
-    def _arrow(self, token, x, y_base, a):
-        top, mid_y, mid_x = y_base - a, y_base - a // 2, x + a // 2
+    def _hint_width(self, text, px) -> int:
+        tokens = text.split()
+        gap = int(px * 0.3)
+        return sum(self._token_width(t, px) for t in tokens) + gap * (len(tokens) - 1)
+
+    def _arrow(self, token, x, y_mid, a, rgb):
+        top, bot, mid_x = y_mid - a // 2, y_mid + a // 2, x + a // 2
         pts = {
-            "<": [(x, mid_y), (x + a, top), (x + a, y_base)],
-            ">": [(x + a, mid_y), (x, top), (x, y_base)],
-            "^": [(mid_x, top), (x, y_base), (x + a, y_base)],
-            "v": [(mid_x, y_base), (x, top), (x + a, top)],
+            "<": [(x, y_mid), (x + a, top), (x + a, bot)],
+            ">": [(x + a, y_mid), (x, top), (x, bot)],
+            "^": [(mid_x, top), (x, bot), (x + a, bot)],
+            "v": [(mid_x, bot), (x, top), (x + a, top)],
         }[token]
-        cv2.fillConvexPoly(self.img, np.array(pts, np.int32), self.c(_INK), cv2.LINE_AA)
+        cv2.fillConvexPoly(self.img, np.array(pts, np.int32), self.c(rgb), cv2.LINE_AA)
 
-    def wrap(self, text, scale=1.0) -> list[str]:
-        """`text` split into lines that fit the image width (a word too long stays whole)."""
-        room = self.w - 2 * self.px(36)
-        lines, line = [], ""
-        for word in text.split():
-            trial = f"{line} {word}" if line else word
-            if line and self.text_size(trial, scale)[0] > room:
-                lines.append(line)
-                line = word
+    def _hint(self, text, x, y0, y1, px, rgb=_WHITE, split=None, rgb2=None):
+        gap = int(px * 0.3)
+        y_mid = (y0 + y1) // 2
+        for t in text.split():
+            tw = self._token_width(t, px)
+            if t in _ARROWS:
+                a = int(px * 0.62)
+                use = (
+                    rgb2 if (split is not None and rgb2 is not None and x + a / 2 < split) else rgb
+                )
+                self._arrow(t, int(x), y_mid, a, use)
             else:
-                line = trial
-        return lines + [line] if line else lines
+                alpha = text_alpha(t, px)
+                self.blit(alpha, x, y_mid - alpha.shape[0] / 2.0, rgb, split, rgb2)
+            x += tw + gap
+        return x
 
-    def banner(self, lines, scale=1.0):
-        sizes = [self.text_size(t, scale) for t in lines]
-        th = max(s[1] for s in sizes)
-        base = max(s[2] for s in sizes)
-        lh = th + base + self.px(8)
-        px, py = self.px(24), self.px(16)
-        bw = min(max(s[0] for s in sizes) + 2 * px, self.w)
-        bh = lh * len(lines) - self.px(8) + 2 * py
-        x0, y0 = (self.w - bw) // 2, (self.h - bh) // 2
-        self.bar(x0, y0, x0 + bw, y0 + bh)
-        for i, (text, (tw, _, _)) in enumerate(zip(lines, sizes, strict=False)):
-            self.put(text, (self.w - tw) / 2, y0 + py + th + i * lh, scale, _INK)
+    def hints(self, hints, y0, y1, px=34):
+        """The hints across the band, every one whole: shrunk until they fit, the space shared
+        out evenly."""
+        px = self.px(px)
+        margin = self.px(16)
+        while px > 8:
+            widths = [self._hint_width(t, px) for t in hints]
+            if sum(widths) + margin * (len(hints) + 1) <= self.w:
+                break
+            px = int(px * 0.92)
+        widths = [self._hint_width(t, px) for t in hints]
+        space = max(self.w - sum(widths), 0) / (len(hints) + 1)
+        x = space
+        for text, w in zip(hints, widths, strict=True):
+            self._hint(text, x, y0, y1, px)
+            x += w + space
 
-    def countdown(self, side, fraction, *, top, bottom):
-        """The exit ring at the middle of `side`, filled clockwise from 12 o'clock by
-        `fraction`."""
+    def countdown(self, side, fraction, y0, y1, px=36):
+        """The exit countdown: the band fills yellow from the left by `fraction`; "Hold <arrow>
+        to exit" in the middle, dark where on yellow. The same for every side."""
         if side not in _SIDES:
             raise ValueError(f"countdown side {side!r}: not one of {_SIDES}")
-        r, t, m = self.px(40), self.px(11), self.px(16)
-        reach = m + r + t
-        cx, cy = {
-            "left": (reach, self.h // 2),
-            "right": (self.w - 1 - reach, self.h // 2),
-            "up": (self.w // 2, top + reach),
-            "down": (self.w // 2, self.h - 1 - bottom - reach),
-        }[side]
-        cv2.circle(self.img, (cx, cy), r + t, self.c(_PANEL), -1, cv2.LINE_AA)
-        cv2.circle(self.img, (cx, cy), r, self.c(_TRACK), t, cv2.LINE_AA)
         f = min(max(float(fraction), 0.0), 1.0)
-        if f > 0:
-            sweep = 360.0 * f
-            cv2.ellipse(
-                self.img, (cx, cy), (r, r), 0, -90, -90 + sweep, self.c(_EXIT), t, cv2.LINE_AA
-            )
-        tw, th, _ = self.text_size(_EXIT_TEXT, 0.7)
-        self.put(_EXIT_TEXT, cx - tw / 2, cy + th / 2, 0.7, _INK)
+        split = int(round(self.w * f))
+        if split > 0:
+            self.fill(0, y0, split, y1, _YELLOW)
+        text = f"Hold {_ARROWS[_SIDES.index(side)]} to exit"
+        px = self.px(px)
+        w = self._hint_width(text, px)
+        self._hint(text, (self.w - w) / 2.0, y0, y1, px, _WHITE, split, _DARK)

@@ -4,7 +4,10 @@ the wrist image, as PNG frames, an MP4 and (with Pillow) a GIF per sequence. Als
 draw at 480p and 720p. No ROS.
 
     uv run --no-project --with numpy --with opencv-python-headless --with pillow python3 \
-        capabilities/fridge_peering_mode/tools/ui_preview.py <out dir> [width height]
+        capabilities/fridge_peering_mode/tools/ui_preview.py <out dir> [width height [screenshot]]
+
+With a RammpUI screenshot (1080 x 1920, the Robot view panel), one pan frame is also pasted into
+its camera panel: in_rammpui.png.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from fridge_peering_mode import annotate as an  # noqa: E402
 from fridge_peering_mode import pan  # noqa: E402
 
 HZ = 24.0
+FRAME = {"aspect": 1.0, "height": 720}  # ui_overlay_aspect, ui_overlay_height_px
 HINTS = ("< > item", "^ v row", "hold at an end to exit")
 
 
@@ -64,7 +68,7 @@ def scan_frames(img, seconds=3.0, period=1.5):
     out = []
     for k in range(int(seconds * HZ)):
         t = k / HZ
-        out.append(an.render(img, an.Overlay(scanning=(t % period) / period), bgr=False))
+        out.append(an.render(img, an.Overlay(scanning=(t % period) / period), bgr=False, **FRAME))
     return out
 
 
@@ -85,7 +89,7 @@ def pan_frames(img, boxes, w, h):
                 hints=HINTS,
                 crop=tw.at(crop, (0, 0, w, h), "still", t),
             )
-            out.append(an.render(img, ov, bgr=False))
+            out.append(an.render(img, ov, bgr=False, **FRAME))
             t += 1.0 / HZ
     return out
 
@@ -101,7 +105,7 @@ def countdown_frames(img, boxes, hold_s=1.5):
                 hints=HINTS,
                 countdown=(side, k / (hold_s * HZ)),
             )
-            out.append(an.render(img, ov, bgr=False))
+            out.append(an.render(img, ov, bgr=False, **FRAME))
     return out
 
 
@@ -142,27 +146,61 @@ def timing(w: int, h: int, n: int = 60) -> dict:
     )
     out = {}
     for name, ov in (("scan", an.Overlay(scanning=0.4)), ("navigate", nav)):
-        an.render(img, ov, bgr=True)
+        an.render(img, ov, bgr=True, **FRAME)
         t0 = time.perf_counter()
         for _ in range(n):
-            an.render(img, ov, bgr=True)
+            an.render(img, ov, bgr=True, **FRAME)
         out[name] = 1000.0 * (time.perf_counter() - t0) / n
     return out
+
+
+def in_context(frame: np.ndarray, screenshot: Path, out: Path) -> Path | None:
+    """`frame` pasted into the RammpUI screenshot's square camera panel (1080 x 1920 phone
+    layout: the image inside the white frame at x 50-1030, y 254-1234), as RammpUI scales it."""
+    shot = cv2.imread(str(screenshot))
+    if shot is None:
+        return None
+    x0, y0, side = 50, 254, 980
+    if shot.shape[0] < y0 + side or shot.shape[1] < x0 + side:
+        return None
+    fh, fw = frame.shape[:2]
+    s = side / float(max(fh, fw))  # contain, as a square frame in a square panel is either way
+    dw, dh = int(round(fw * s)), int(round(fh * s))
+    big = cv2.resize(
+        cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), (dw, dh), interpolation=cv2.INTER_LINEAR
+    )
+    shot[
+        y0 + (side - dh) // 2 : y0 + (side - dh) // 2 + dh,
+        x0 + (side - dw) // 2 : x0 + (side - dw) // 2 + dw,
+    ] = big
+    path = out / "in_rammpui.png"
+    cv2.imwrite(str(path), shot)
+    return path
 
 
 def main(argv) -> int:
     out = Path(argv[1])
     w, h = (int(argv[2]), int(argv[3])) if len(argv) > 3 else (640, 360)
+    shot = Path(argv[4]) if len(argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
     img, boxes = stand_in(w, h)
     made = []
     made += write(scan_frames(img), out, "scan")
-    made += write(pan_frames(img, boxes, w, h), out, "pan")
+    pans = pan_frames(img, boxes, w, h)
+    made += write(pans, out, "pan")
     made += write(countdown_frames(img, boxes), out, "countdown")
-    lines = [f"{w}x{h} @ {HZ:g} Hz (budget {1000 / HZ:.1f} ms/frame)"]
-    for size in ((640, 480), (1280, 720)):
+    if shot is not None:
+        p = in_context(pans[len(pans) // 5 + 10], shot, out)
+        made += [p] if p else []
+    lines = [
+        f"source {w}x{h}, frames {an.frame_size(h, w, **FRAME)[::-1]} @ {HZ:g} Hz (budget "
+        f"{1000 / HZ:.1f} ms/frame), font {an.font_name()}"
+    ]
+    for size in ((640, 360), (640, 480), (1280, 720)):
         t = timing(*size)
-        lines.append(f"{size[0]}x{size[1]}: " + ", ".join(f"{k} {v:.2f} ms" for k, v in t.items()))
+        lines.append(
+            f"source {size[0]}x{size[1]}: " + ", ".join(f"{k} {v:.2f} ms" for k, v in t.items())
+        )
     (out / "timing.txt").write_text("\n".join(lines) + "\n")
     sys.stdout.write("\n".join(lines + [str(p) for p in made]) + "\n")
     return 0
