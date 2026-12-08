@@ -1609,9 +1609,12 @@ planner that does not answer cannot hold up the cancel of a motion in flight; th
 request is still sent, and the box counts as held. A clear that fails is logged
 and never replaces how the planning ended. A box the run may
 still hold when its process exits (a cancel included) is cleared then too, by one
-service call that sends the arm nothing and gives up after 2 s (1 s for the
-service, 1 s for its answer), inside the 3 s the node allows a run between its
-stop and its kill. That last clear is best effort: a run killed first, or a
+service call that sends the arm nothing and gives up after about 2 s of its own
+(1 s for the service, 1 s for its answer, a 0.1 s spin step over at most). That
+last clear is best effort. It runs after the run's own stop and teardown, and the
+node kills a run 3 s after its Ctrl+C, a time the stop alone can use up
+(confirming a motion's cancel may take up to 15 s). So the clear is reached
+before the kill only where the stop was quick; a run killed first, or a
 planner slower to answer, leaves the box to the first plan of the next run, which
 clears it while `planner_table_box` is on (with it off nothing is sent, and a box
 left behind stays until the planner's world is reset). Every planned home is
