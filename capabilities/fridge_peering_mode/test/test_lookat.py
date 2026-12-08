@@ -21,6 +21,7 @@ for _name, _attrs in (
             TOOL_Z=0.0,
             GO_TO_SPEED_SCALE=0.3,
             JOINTS=[f"arm_joint_{i}" for i in range(1, 8)],
+            CONTINUOUS=[0, 2, 4, 6],
         ),
     ),
     (
@@ -363,6 +364,22 @@ def test_home_route_reverses_within_the_tolerance(deg, route):
     got, off = av.home_route(q_now, _rev(q_end), np.radians(3.0))
     assert got == route and off == pytest.approx(np.radians(deg))
     assert av.home_route(q_now, None, np.radians(3.0))[0] == "preset"
+
+
+@pytest.mark.parametrize("turns", [-1, 1])
+def test_same_turn_matches_a_wrapped_reading(turns):
+    # J3 ends past pi in the plan; /joint_states reports it a whole turn away (wrapped)
+    q_end = Q0 + 0.2
+    q_end[2] = np.pi + 0.38
+    q_now = q_end.copy()
+    q_now[2] -= 2 * np.pi * turns
+    q_now[3] += np.radians(1.5)  # J4 is not continuous: left as it is
+    rev = av.same_turn(_rev(q_end), q_now)
+    got, off = av.home_route(q_now, rev, np.radians(3.0))
+    assert got == "reverse" and off == pytest.approx(np.radians(1.5))
+    assert rev.q[-1][2] == pytest.approx(Q0[2] - 2 * np.pi * turns)  # the whole path moved with it
+    assert av.home_route(q_now, _rev(q_end), np.radians(3.0))[0] == "preset"  # unshifted: 360 deg
+    assert av.same_turn(None, q_now) is None
 
 
 def test_home_settled_off_the_end_moves_onto_it_then_reverses():

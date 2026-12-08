@@ -797,8 +797,8 @@ class _ArmMoves:
         logged; refused when all fail."""
         self._base_ok()
         speed = self._lookat_speed_scale()
-        rev = reverse_plan(self._lookat_plan)
         q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+        rev = same_turn(reverse_plan(self._lookat_plan), q_now)
         route, off = home_route(q_now, rev, self.lookat_home_tol)
         self._log.info(
             f"home: {route} (largest joint {math.degrees(off):.2f} deg from the look-at's end, "
@@ -908,6 +908,20 @@ def home_route(q_now, rev, tol_rad: float):
         return "preset", math.inf
     off = float(np.max(np.abs(np.asarray(rev.q[0], dtype=float) - np.asarray(q_now, float))))
     return ("reverse" if off <= tol_rad else "preset"), off
+
+
+def same_turn(plan, q_now):
+    """`plan` with each continuous joint's path shifted by whole turns so that it starts within
+    half a turn of q_now, or None for None. The driver reports continuous joints wrapped to
+    (-pi, pi] (the real transport does), while a cuRobo path runs on from where it started: a
+    look-at that turns J3 from 3.12 past pi ends at 3.52 in the plan and at -2.77 on
+    /joint_states. Compared unshifted, that is 360 deg off and the exit never reverses."""
+    if plan is None:
+        return None
+    q = np.asarray(plan.q, dtype=float).copy()
+    c = rammp_arm.CONTINUOUS
+    q[:, c] -= 2 * np.pi * np.round((q[0, c] - np.asarray(q_now, dtype=float)[c]) / (2 * np.pi))
+    return type(plan)(success=plan.success, message=plan.message, t=plan.t, q=q, qd=plan.qd)
 
 
 def reverse_plan(plan):
