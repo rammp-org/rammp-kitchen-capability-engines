@@ -73,6 +73,7 @@ import rclpy
 from box_opening import LOGGER as log
 from box_opening import guide
 from box_opening.constants import (
+    AIR_SWITCH_S,
     COMPLIANT_DEFAULT,
     GRIPPER_CMD_CLOSED,
     HOME,
@@ -2265,12 +2266,23 @@ class PlannedLineUp:
             if heard is not None and hasattr(self.runner, "speed_said"):
                 self.runner.speed_said = heard
         prime, self.runner.prime_at_go = getattr(self.runner, "prime_at_go", None), None
+        primed_at = None
         if not flies:
             self.place = None
         elif prime is not None and prime():
             # (held back while the person lined up: reach_press.run_reach_press)
+            primed_at = time.monotonic()
             log.info("[press_demo] the driver enters its joint impedance now, at the go")
         shut_fingers(self.watch.ctx, self.runner, self.watch.args.execute)
+        if primed_at is not None:
+            # the plan's first motion goes out as this returns, and the driver refuses a goal sent while the hold
+            # that switches it still runs (~0.3 s: client.prime_compliant, constants.AIR_SWITCH_S). What the
+            # fingers' close has not already taken of it is stood out here, as before the stroke after free air in
+            # position (reach_press.fly_way_in); said in the run's record (review of #139, 2026-12-08)
+            stood = max(0.0, AIR_SWITCH_S - (time.monotonic() - primed_at))
+            if stood > 0.0:
+                time.sleep(stood)
+            self.runner.note("air_switch", primed=True, at_go=True, wait_s=AIR_SWITCH_S, stood_s=round(stood, 3))
 
     def ended(self):
         """The engine's stop (or its pipe closed): the line-up over with no go, nothing pressed; the run ends."""

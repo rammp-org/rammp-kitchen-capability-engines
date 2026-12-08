@@ -629,6 +629,55 @@ def test_a_box_that_moved_after_its_plan_is_found_and_planned_again_at_the_go(mo
     assert go["off_mm"] > 1000 * press_demo.PLANNED_NEAR_M
 
 
+def test_a_plan_older_than_its_bound_at_the_go_is_made_again_before_the_arm_moves(monkeypatch, tmp_path):
+    """Review of #139 (2026-12-08): Open flew a plan of any age where the box had not moved, and a line-up may
+    wait minutes. Older than PLAN_MAX_AGE_S at the go, the plan in hand is not flown: the go is given, and the run
+    finds the box and plans again, as for a box that moved. Its go row says the plan did not fly."""
+    from box_opening.tasks import press_demo
+
+    monkeypatch.setattr(press_demo, "PLAN_MAX_AGE_S", -1.0)  # every plan is too old by the go
+    code, rows, events = _planning_run(monkeypatch, tmp_path)
+    assert code == 0
+    assert events == [("planned", False), ("planned", True), ("flew", True)]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert go["planned"] is False and go["off_mm"] <= 1000 * press_demo.PLANNED_NEAR_M  # (the box had not moved)
+
+
+@pytest.mark.parametrize(
+    "off, flies", [((0.0, 0.0, 0.0), True), ((0.03, 0.0, 0.0), False)], ids=["flies", "re-planned"]
+)
+def test_the_drivers_switch_to_its_impedance_is_sent_at_the_go_and_only_where_the_plan_flies(
+    monkeypatch, tmp_path, off, flies
+):
+    """Review of #139 (2026-12-08): with air_control impedance the hold that puts the driver in its joint impedance
+    went out while the reach was planned, which is now before the person's Open. It is held back (the runner's
+    prime_at_go) and sent at the go where the plan in hand flies, the switch stood out before the first motion
+    (AIR_SWITCH_S, its row air_switch); where the plan is made again, that plan's own prime does it, not this."""
+    from box_opening.tasks import press_demo
+
+    monkeypatch.setattr(press_demo, "AIR_SWITCH_S", 0.05)
+    primes, plans = [], []
+
+    def reach(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
+        plans.append(runner.before_motion is not None)  # whether a go is awaited as this plan is made
+        if runner.before_motion is not None:
+            runner.prime_at_go = lambda: (primes.append(len(plans)), True)[1]
+        runner.run([], execute=True)
+        return 0
+
+    code, rows, _events = _planning_run(monkeypatch, tmp_path, off=off, reach=reach)
+    assert code == 0
+    switched = [r for r in rows if r["leg"] == "air_switch"]
+    if flies:
+        # one plan, made before the go; its prime sent at the go, once, and the switch stood out
+        assert plans == [True] and primes == [1]
+        (row,) = switched
+        assert row["at_go"] is True and row["primed"] is True and 0.0 <= row["stood_s"] <= 0.05
+    else:
+        # the first plan's prime is never sent; the second is made after the go and primes as it always did
+        assert plans == [True, False] and primes == [] and switched == []
+
+
 def test_a_run_stopped_while_it_plans_before_its_go_says_its_line_up_is_over_nothing_pressed(
     monkeypatch, tmp_path, capsys
 ):

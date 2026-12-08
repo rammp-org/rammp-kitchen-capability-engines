@@ -132,11 +132,11 @@ PARAMS = {
     # once it has flown)
     "air_control": "impedance",
     # the look's aim taken while the arm flies to the look pose (constants.AIM_MOVING_ENV, tasks/reach_press: THE AIM
-    # WITHOUT A STOP FOR IT; owner 2026-12-07): "shadow" (the default), taken and recorded beside the aim from the
-    # look pose, which decides as before (the run record's aim_moving rows say how far apart the two are); "on", the
-    # one taken in flight decides where it proves itself (3 hits from poses of their own agreeing within 3 mm, the
-    # camera slow enough at each), else the aim from the look pose as before, the arm then not standing for it;
-    # "off", none taken in flight. Anything else reads as "shadow". Not flown
+    # WITHOUT A STOP FOR IT; owner 2026-12-07): "off" (the default), none taken in flight; "shadow", taken and
+    # recorded beside the aim from the look pose, which decides as before (the run record's aim_moving rows say how
+    # far apart the two are); "on", the one taken in flight decides where it proves itself (3 hits from poses of
+    # their own agreeing within 3 mm, the camera slow enough at each), else the aim from the look pose as before,
+    # the arm then not standing for it. Anything else reads as "off" (reach_press.aim_moving_mode). Not flown
     # "off" since the safety review of 2026-12-07 (finding 2: while the in-flight aim's hook runs, a look the driver
     # ends early, an e-stop among them, is noticed only at the hook's backstop): shadow and on are the owner's to
     # switch on for attended runs
