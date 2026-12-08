@@ -345,8 +345,8 @@ PARAMS = {
     "grab_reach_max_m": 1.15,
     "grab_can_depth_m": 0.04,
     "grab_can_lateral_m": 0.0,
-    "grab_min_raise_m": 0.03,
-    "grab_headroom_margin_m": 0.03,
+    "grab_min_raise_m": 0.01,
+    "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
     "grab_brim_height_m": 0.059,
@@ -370,6 +370,9 @@ PARAMS = {
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
+    # every last look saved here (frame with its detections and where the item was expected,
+    # .png and .json); "" saves nothing
+    "grab_refine_debug_dir": "/tmp/fpm_refine",
 }
 
 

@@ -89,8 +89,8 @@ PARAMS = {
     "grab_reach_max_m": 1.15,
     "grab_can_depth_m": 0.04,
     "grab_can_lateral_m": 0.0,
-    "grab_min_raise_m": 0.03,
-    "grab_headroom_margin_m": 0.03,
+    "grab_min_raise_m": 0.01,
+    "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
     "grab_brim_height_m": 0.059,
@@ -183,6 +183,24 @@ def headroom(item, front, cfg, above=None) -> float:
     if above is not None:
         return float(above) - float(cfg["grab_shelf_thickness_m"]) - top
     return float(front["height"]) / 2.0 - float(cfg["obstacle_wall_m"]) - top
+
+
+def above_note(item, front, cfg, above) -> str:
+    """What the room over the item was taken from, for the log."""
+    cfg = {**PARAMS, **cfg}
+    top = item.bottom + float(item.size[2])
+    room = headroom(item, front, cfg, above)
+    src = (
+        f"the next row's bottom at {above:.3f} less a {cfg['grab_shelf_thickness_m'] * 100:.0f} cm "
+        f"shelf"
+        if above is not None
+        else "the fridge's ceiling (no row over it)"
+    )
+    return (
+        f"{item.item_id}: top {top:.3f} (front height), {room * 100:.1f} cm of room over it to "
+        f"{src}; the raise is that less {cfg['grab_headroom_margin_m'] * 100:.0f} cm, at most "
+        f"{CAN_RAISE_MAX_M * 100:.0f} cm, at least {cfg['grab_min_raise_m'] * 100:.0f} cm"
+    )
 
 
 def can_centre(item, front, cfg) -> np.ndarray:
@@ -305,12 +323,26 @@ def wall_room(item, front, cfg) -> str:
     return ""
 
 
+# names SAM 3 or a prompt may give one item class (chair 12-08: the last look of cup_2 saw "no
+# cup"); the scan's own prompts map to classes by item_prompt_classes first
+SYNONYMS = {
+    "cup": {"cup", "mug", "coffee cup", "drink cup"},
+    "can": {"can", "soda can", "drink can"},
+}
+
+
+def same_class(a: str, b: str) -> bool:
+    a, b = str(a).strip().lower(), str(b).strip().lower()
+    return a == b or any(a in names and b in names for names in SYNONYMS.values())
+
+
 def match_refined(item, found, tol_m: float):
-    """(the detection in `found` that is `item` again, with its item_id; '') or (None, why): the
-    nearest of its class, its centre within `tol_m` of the item's."""
+    """(the detection in `found` that is `item` again, with its item_id and class; '') or (None,
+    why): the nearest of its class (or a SYNONYMS name for it), its centre within `tol_m` of the
+    item's."""
     from dataclasses import replace
 
-    same = [f for f in found if f.cls == item.cls]
+    same = [f for f in found if same_class(f.cls, item.cls)]
     if not same:
         seen = ", ".join(sorted({f.cls for f in found})) or "nothing"
         return None, f"no {item.cls} seen (saw {seen})"
@@ -322,7 +354,7 @@ def match_refined(item, found, tol_m: float):
             f"the nearest {item.cls} is {d * 100:.1f} cm from where it was expected "
             f"(grab_refine_tol_m {tol_m * 100:.0f} cm)"
         )
-    return replace(best, item_id=item.item_id), ""
+    return replace(best, item_id=item.item_id, cls=item.cls), ""
 
 
 def shelf_boxes(item, front, cfg, above=None, clear=0.0) -> list:

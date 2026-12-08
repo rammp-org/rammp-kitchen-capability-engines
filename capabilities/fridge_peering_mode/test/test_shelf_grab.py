@@ -8,6 +8,7 @@ grab_mode "grasp")."""
 import math
 import sys
 import types
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -126,11 +127,13 @@ def test_too_close_is_refused_too():
 
 def test_a_can_under_a_low_shelf_has_no_room_to_lift():
     above = (
-        CAN.bottom + CAN.size[2] + 0.02 + 0.05
-    )  # the shelf over it: 5 cm over its top, 2 cm thick
+        CAN.bottom + CAN.size[2] + 0.02 + 0.015
+    )  # the shelf over it: 1.5 cm over its top, 2 cm thick: 0.5 cm to raise it (1 cm margin)
     ok, why = sg.can_reach(CAN, FRONT, CFG, above=above)
     assert not ok and "to lift it" in why
-    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.12)
+    # 2 cm over it (chair 12-08, can_1): 1 cm, enough to slide it over the shelf's lip
+    assert sg.can_reach(CAN, FRONT, CFG, above=above + 0.005)[0]
+    assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.105)
     assert sg.can_raise(CAN, FRONT, CFG) == pytest.approx(
         sg.CAN_RAISE_MAX_M
     )  # the ceiling far over it
@@ -325,7 +328,7 @@ def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_bac
     assert kw["route"] == "hybrid" and kw["target"] == "can" and kw["yaw_deg"] == pytest.approx(0.0)
     assert np.allclose(kw["container"], sg.can_centre(item(cls), FRONT, CFG))
     room = 0.2 - 0.02 - (CAN.bottom + CAN.size[2])
-    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.03), 20.0))
+    assert consts == pytest.approx((0.04, 0.0, min(0.15, room - 0.01), 20.0))
     assert (grasp.CAN_DEPTH_M, grasp.CAN_LATERAL_M, grasp.HYBRID_RAISE_M) == (0.061, -0.021, 0.15)
     assert grasp.PRE_J2_MAX_DEG == -40.0
     ((label, names),) = world.pushed
@@ -599,9 +602,15 @@ class LastLook:
     def __init__(self, found, front):
         self._front, self.found, self.fronts = front, found, []
 
+    merge_m = 0.0
+
     def detect(self):
         self.fronts.append(self._front)
         return (self.found, "") if self.found is not None else (None, "SAM 3 did not answer")
+
+    def detect_parts(self):
+        found, why = self.detect()
+        return (found, [], why, None) if found is not None else (None, None, why, None)
 
 
 def test_refine_item_detects_in_the_moved_front_and_keeps_the_item_id():
@@ -708,3 +717,37 @@ def test_spheres_and_box_distance_on_a_two_link_arm():
     box = {"name": "wall", "position": [0.0, 0.7, 0.1], "rpy_deg": [0, 0, 0], "dims": [1, 0.2, 1]}
     assert pg.clearance(sp, q, [box]) == (pytest.approx(0.05), "arm_tool_frame vs wall")
     assert pg.box_distance(box, [[0.0, 0.7, 0.1]])[0] == pytest.approx(-0.1)  # inside: negative
+
+
+def test_the_last_look_takes_a_synonym_of_the_class():
+    """Chair 12-08: the last look of cup_2 "saw can, food container", no cup. A mug or a coffee
+    cup is the cup; a can is not."""
+    cup = item("cup")
+    mug = replace(item("cup"), cls="mug", item_id="x")
+    got, why = sg.match_refined(cup, [mug], 0.05)
+    assert got is not None and got.cls == "cup" and got.item_id == cup.item_id, why
+    got, why = sg.match_refined(cup, [replace(item("can"), item_id="y")], 0.05)
+    assert got is None and "no cup seen" in why
+    assert sg.same_class("soda can", "can") and not sg.same_class("can", "cup")
+
+
+def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_path):
+    import json
+
+    from fridge_peering_mode import arm_views, pan
+
+    img = types.SimpleNamespace(
+        encoding="rgb8", height=48, width=64, step=64 * 3, data=bytes(48 * 64 * 3)
+    )
+    still = pan.Still(img, np.eye(4), np.eye(3), 64, 48)
+    seen = [replace(item("can"), item_id="x", box=(2.0, 3.0, 20.0, 30.0))]
+    log = tl.Log() if hasattr(tl, "Log") else types.SimpleNamespace(info=print, warning=print)
+    arm_views.save_refine(
+        str(tmp_path), item("cup"), seen, None, "no cup seen", still, (70.0, 5.0, 90.0, 20.0), log
+    )
+    saved = sorted(p.suffix for p in tmp_path.iterdir())
+    assert saved == [".json", ".png"]
+    rec = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert rec["why"] == "no cup seen" and rec["detections"][0]["cls"] == "can"
+    assert rec["expected_box_px"] == [70.0, 5.0, 90.0, 20.0]
+    assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame

@@ -2049,6 +2049,7 @@ def fake_grab_steps(item, *, front, cfg, arm, ctx, log, world, execute, above, b
     W.grabbed = (item, front)
     W.grab_poses = []
     W.trajs_at_grab = len(arm.trajs)
+    arm.chain = (arm.raw_joints(), arm.tool_at().copy())  # the grab's moves decode from here
 
     def go(dx, dz, n):
         for _ in range(n):
@@ -2295,7 +2296,10 @@ def c12_arm(w, L, out, seen):
     ]
     check(f"{L}: one stream only (the line in); nothing streamed back", len(moved_streams) == 1)
     r = out["grab"].get("retreat", {})
-    rets = [tr for tr in w.arm.trajs[W.trajs_at_grab :] if tr][:2]  # the grab's, the line's
+    after = [tr for tr in w.arm.trajs[W.trajs_at_grab :] if tr]
+    aims = [e for e in w.log.lines if "the camera turned" in e[2]]
+    # the grab's reversed, the aim's reversed (a fake plan: its middle is no pose), the line's
+    rets = [after[0], after[2]] if aims and len(after) >= 3 else after[:2]
     known = all(g is not None for tr in rets for g in tr)
     gp = np.array(W.grab_poses)
     grasp = gp[len(gp) - 7]  # the push's end: where the can was gripped
@@ -2319,6 +2323,11 @@ def c12_arm(w, L, out, seen):
         and r.get("close_found"),
         f"{len(rets)} trajectories, all poses known {known}, lowest {low * 100:.1f} cm over the "
         f"grasp inside, end {look_off * 1000:.1f} mm from the look-at, retreat {r}",
+    )
+    check(
+        f"{L}: the camera turned to the item before the last look, the turn reversed after",
+        bool(aims) and len(after) >= 3,
+        f"{len(aims)} aims, {len(after)} trajectories after the grab",
     )
     check(
         f"{L}: then home and driving handed back",
