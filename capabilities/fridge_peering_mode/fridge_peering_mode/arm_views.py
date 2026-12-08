@@ -408,6 +408,7 @@ class _ArmMoves:
         self._at = None  # the row shown (None: the scan's end)
         self._looked = 0  # scan views detected in
         self._rows = []  # the rows prepared (grab_mode "grasp": the shelf over the item)
+        self.grab_why = ""  # why the last grab() or refine_item() returned None
         self.stills = []  # pan.Still of every scan view detected in, in order
 
     # ------------------------------------------------------------------ frames
@@ -742,6 +743,7 @@ class _ArmMoves:
         return None
 
     def grab(self, item) -> dict:
+        self.grab_why = ""
         if self._cfg.get("grab_mode", "view") == "grasp":
             return self._grasp(item)
         q = poses.grab_view(item, self.grab_standoff)
@@ -750,6 +752,7 @@ class _ArmMoves:
         plan = self._plan_pose(q, self._arm.raw_joints())
         dt = time.monotonic() - t0
         if not plan.success:  # nothing moved: the user may choose another item
+            self.grab_why = f"no plan to the grab view ({plan.message})"
             self._log.warning(
                 f"no plan to the {item.cls} ({item.item_id}) in {dt:.2f} s: {plan.message}"
             )
@@ -803,6 +806,7 @@ class _ArmMoves:
                 base_ok=self._base_ok,
             )
         except shelf_grab.GrabRefused as exc:
+            self.grab_why = str(exc)
             self._log.warning(f"grab: {item.item_id} refused, nothing moved: {exc}")
             return None
         except shelf_grab.GrabFailed as exc:
@@ -811,6 +815,38 @@ class _ArmMoves:
                 f"grabbing the {item.cls}: {exc} -- the arm holds where it is",
                 recoverable=True,
             ) from exc
+
+    def refine_item(self, item):
+        """The last look before the grab, the arm still at the approach's intermediate pose and
+        the chair still: one wrist SAM 3 Detect with its depth (the scan's Scanner.detect), in the
+        held front as it is now (`self._front`, moved with the chair, as `item` is). The `item`
+        re-measured (same item_id): the nearest detection of its class within grab_refine_tol_m
+        of its centre (shelf_grab.match_refined). None, the reason logged and in grab_why, when
+        there is none: nothing moved."""
+        self.grab_why = ""
+        self._base_ok()
+        self._ctx.checkpoint()
+        held = self._scanner._front
+        self._scanner._front = self._front  # the scan's front; the approach moved ours
+        try:
+            found, why = self._scanner.detect()
+        finally:
+            self._scanner._front = held
+        got = None
+        if found is not None:
+            got, why = shelf_grab.match_refined(item, found, float(self._cfg["grab_refine_tol_m"]))
+        if got is None:
+            self.grab_why = f"the last look: {why}"
+            self._log.warning(f"grab: {item.item_id} refused, nothing moved: {self.grab_why}")
+            return None
+        shift = np.asarray(got.center) - np.asarray(item.center)
+        self._log.info(
+            f"grab: {item.item_id} re-measured {np.round(got.center, 3).tolist()}, "
+            f"{np.linalg.norm(shift) * 100:.1f} cm from the estimate "
+            f"(d {shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, {shift[2] * 100:+.1f} cm), "
+            f"{_place(got)}"
+        )
+        return got
 
     def home(self) -> None:
         self._push_world("home")

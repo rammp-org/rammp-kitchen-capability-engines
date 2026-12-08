@@ -90,6 +90,9 @@ PARAMS = {
     "grab_container_reach_in_m": 0.30,
     "grab_container_lift_m": 0.02,
     "grab_container_clear_min_m": 0.005,
+    "grab_pre_j2_max_deg": 20.0,
+    "grab_ik_timeout_s": 10.0,
+    "grab_refine_tol_m": 0.05,
 }
 GRAB_MODES = ("grasp", "view")
 
@@ -117,6 +120,10 @@ def problems(cfg) -> list:
     ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
+    if not -120.0 <= cfg["grab_pre_j2_max_deg"] <= 120.0:
+        out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
+    if not cfg["grab_ik_timeout_s"] > 0.0 or not cfg["grab_refine_tol_m"] > 0.0:
+        out.append("grab_ik_timeout_s and grab_refine_tol_m must be > 0")
     for name in ("grab_headroom_margin_m", "grab_curobo_shelf_clear_m", "grab_brim_tol_m"):
         if cfg[name] < 0.0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
@@ -247,6 +254,26 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
     return True, ""
 
 
+def match_refined(item, found, tol_m: float):
+    """(the detection in `found` that is `item` again, with its item_id; '') or (None, why): the
+    nearest of its class, its centre within `tol_m` of the item's."""
+    from dataclasses import replace
+
+    same = [f for f in found if f.cls == item.cls]
+    if not same:
+        seen = ", ".join(sorted({f.cls for f in found})) or "nothing"
+        return None, f"no {item.cls} seen (saw {seen})"
+    c = np.asarray(item.center, dtype=float)
+    best = min(same, key=lambda f: float(np.linalg.norm(np.asarray(f.center) - c)))
+    d = float(np.linalg.norm(np.asarray(best.center) - c))
+    if d > tol_m:
+        return None, (
+            f"the nearest {item.cls} is {d * 100:.1f} cm from where it was expected "
+            f"(grab_refine_tol_m {tol_m * 100:.0f} cm)"
+        )
+    return replace(best, item_id=item.item_id), ""
+
+
 def shelf_boxes(item, front, cfg, above=None, clear=0.0) -> list:
     """The shelf the item stands on and the one over it (when `above` is given) as set_obstacles
     boxes across the body's inside, from its front to its back wall; `clear` (m) lowers the one
@@ -322,17 +349,21 @@ def grab_selected(
     above=None,
     base_ok=lambda: None,
     libs=None,
+    presolve=None,
 ) -> dict:
     """Grab `item` by its route. `world`: obstacles.PlannerWorld (None: cuRobo gets no fridge
     boxes). `above`: the next row's bottom (front height) or None (the ceiling). `execute` False:
     plan only, nothing moves. Raises GrabRefused when nothing moved, GrabFailed when their code
     refused after the arm moved (it holds there); a cancel (Cancelled) and the arm's own errors
-    propagate as they are."""
+    propagate as they are. `presolve`: the can's pre-grasp IK (presolve_pres, in its own process,
+    by default with the real libraries; None with injected `libs`: theirs, in this one)."""
     from .obstacles import fridge_boxes
 
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
+    if libs is None and presolve is None:
+        presolve = presolve_pres
     grasp, take_out, place_motion, collision_world = libs or _libs()
     route = route_of(item)
     clear = float(cfg["grab_curobo_shelf_clear_m"])
@@ -345,7 +376,7 @@ def grab_selected(
     q_start = np.asarray(arm.raw_joints(), dtype=float)
     try:
         if route == CAN:
-            out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp)
+            out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve)
         else:
             out = _take_out(
                 item,
@@ -373,7 +404,7 @@ def _moved(arm, q_start) -> bool:
     return bool(np.max(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi)) > MOVED_RAD)
 
 
-def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp) -> dict:
+def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=None) -> dict:
     n = heading(front)
     yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
     lift = can_raise(item, front, cfg, above)
@@ -385,26 +416,154 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp) -> dict:
         f"{np.round(item.center, 3).tolist()}, "
         f"yaw {yaw:.0f} deg, raise {lift * 100:.0f} cm" + ("" if execute else " -- planned only")
     )
+    centre = np.asarray(item.center, dtype=float)
     with constants(
         grasp,
         CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),
         CAN_LATERAL_M=float(cfg["grab_can_lateral_m"]),
         HYBRID_RAISE_M=float(lift),
+        PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
     ):
-        return grasp.grab(
-            arm,
-            None,
-            None,
-            bool(execute),
-            log,
-            ctx.progress,
-            pos,
-            route="hybrid",
-            yaw_deg=yaw,
-            container=np.asarray(item.center, dtype=float),
-            checkpoint=ctx.checkpoint,
-            target="can",
+        swap = {}
+        if execute and presolve is not None:
+            _, p_grasp, _, R = grasp.can_targets(centre, yaw)
+            targets = pre_targets(grasp, p_grasp, R)
+            q_now = np.asarray(arm.raw_joints(), dtype=float)
+            consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS}
+            solved, dt = presolve(
+                arm.robot_description(),
+                targets,
+                q_now,
+                consts,
+                ctx.checkpoint,
+                float(cfg["grab_ik_timeout_s"]),
+            )
+            log(f"grab: pre-grasp IK from the arm's joints in {dt:.1f} s (its own process)")
+            swap["nearest_pre"] = solved_pre(grasp, targets, q_now, solved)
+        with constants(grasp, **swap):
+            return grasp.grab(
+                arm,
+                None,
+                None,
+                bool(execute),
+                log,
+                ctx.progress,
+                pos,
+                route="hybrid",
+                yaw_deg=yaw,
+                container=centre,
+                checkpoint=ctx.checkpoint,
+                target="can",
+            )
+
+
+# ------------------------------------------------------------------ the pre-grasp IK, off the GIL
+
+# grasp.py's settings nearest_pre reads, sent to the child as they are set for the call
+PRE_CONSTANTS = ("PRE_SEEDS", "PRE_MAX_CHANGE_DEG", "PRE_LIMIT_DEG", "PRE_J2_MAX_DEG")
+# the child: #142's nearest_pre for each (pre-grasp, quat), from the joints sent. Its imports may
+# print (PyBullet does, on fd 1): fd 1 goes to stderr, the answer to the saved stdout
+_CHILD = """
+import os, pickle, sys
+answer = os.fdopen(os.dup(1), "wb")
+os.dup2(2, 1)
+import numpy as np
+from grab_container import grasp, route_check
+urdf, targets, q_now, consts = pickle.load(sys.stdin.buffer)
+for k, v in consts.items():
+    setattr(grasp, k, np.asarray(v, dtype=float) if isinstance(v, list) else v)
+model = route_check.ToolModel(urdf)
+out = []
+for pre, quat in targets:
+    try:
+        q, change = grasp.nearest_pre(
+            model, np.asarray(pre), np.asarray(quat), np.asarray(q_now), free_j7=True
         )
+        out.append(([float(v) for v in q], float(change)))
+    except grasp.Abort as e:
+        out.append(str(e))
+pickle.dump(out, answer)
+answer.close()
+"""
+
+
+def pre_targets(grasp, p_grasp, R) -> list:
+    """(pre-grasp, quat) at each of #142's HYBRID_STANDOFFS_M, as its _grab_hybrid makes them."""
+    from scipy.spatial.transform import Rotation
+
+    quat = Rotation.from_matrix(R).as_quat()
+    p_grasp = np.asarray(p_grasp, dtype=float)
+    return [(p_grasp - s * R[:, 2], quat) for s in grasp.HYBRID_STANDOFFS_M]
+
+
+def presolve_pres(urdf, targets, q_now, consts, checkpoint, timeout_s):
+    """(#142's nearest_pre for each target: (joints, change) or the Abort's text; seconds), solved
+    in a child Python. In the node, #142's least_squares IK shares the GIL with the executor's
+    threads and gives it up at every LAPACK call: the 3 x 24 seeds took 44-47 s on the chair
+    (0.6 s alone; 46 s offline beside one busy Python thread, docs/shelf_view.md "Grab"). The
+    child has a GIL of its own. `checkpoint` is polled while it runs (a cancel kills it); over
+    `timeout_s`: GrabRefused."""
+    import os
+    import pickle
+    import subprocess
+    import sys
+    import time
+
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    data = pickle.dumps(
+        (
+            urdf,
+            [([float(v) for v in p], [float(v) for v in q]) for p, q in targets],
+            [float(v) for v in q_now],
+            {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in consts.items()},
+        )
+    )
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _CHILD],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        send = data
+        while True:
+            try:
+                out, err = proc.communicate(send, timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                send = None
+                checkpoint()
+                if time.monotonic() - t0 > timeout_s:
+                    raise GrabRefused(
+                        f"the pre-grasp IK took over {timeout_s:g} s (grab_ik_timeout_s)"
+                    ) from None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    if proc.returncode != 0 or not out:
+        tail = err.decode(errors="replace").strip().splitlines()[-1:] or ["no output"]
+        raise GrabRefused(f"the pre-grasp IK failed: {tail[0]}")
+    return pickle.loads(out), time.monotonic() - t0
+
+
+def solved_pre(grasp, targets, q_now, solved):
+    """A stand-in for grasp.nearest_pre answering from `solved` (presolve_pres') for the same
+    target from the same joints; anything else goes to the real one."""
+    real = grasp.nearest_pre
+
+    def nearest_pre(model, pre, quat, q, *args, **kw):
+        for (p, _), got in zip(targets, solved, strict=True):
+            same = np.allclose(p, pre, atol=1e-6) and np.allclose(q_now, q, atol=MOVED_RAD)
+            if same and isinstance(got, str):
+                raise grasp.Abort(got)
+            if same:
+                return [float(v) for v in got[0]], float(got[1])
+        return real(model, pre, quat, q, *args, **kw)
+
+    return nearest_pre
 
 
 def take_out_cfg(cfg, check=None) -> dict:

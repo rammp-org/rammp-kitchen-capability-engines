@@ -338,7 +338,11 @@ raised #142's 0.15 m or less so it stays `grab_headroom_margin_m` (m) under the 
 `grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m); its lines in the fridge kept
 `grab_container_clear_min_m` (m) off the fridge's and the shelves' boxes in PyBullet. The shelf under the item and the
 one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each is moved `grab_curobo_shelf_clear_m`
-(m) away from the item (cuRobo's gripper spheres reach past the hull).
+(m) away from the item (cuRobo's gripper spheres reach past the hull). A can's pre-grasp is #142's IK solution nearest
+the arm's joints (where the approach left it), with J2 at most `grab_pre_j2_max_deg` (deg) instead of #142's -40, and
+within #142's 100 deg of every joint; it is solved in a process of its own and refused after `grab_ik_timeout_s` (s).
+The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
+nearest of its class within `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved.
 
 | Name                         | Default  |
 | ---------------------------- | -------- |
@@ -359,6 +363,9 @@ one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each
 | `grab_container_reach_in_m`  | `0.3`    |
 | `grab_container_lift_m`      | `0.02`   |
 | `grab_container_clear_min_m` | `0.005`  |
+| `grab_pre_j2_max_deg`        | `20.0`   |
+| `grab_ik_timeout_s`          | `10.0`   |
+| `grab_refine_tol_m`          | `0.05`   |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

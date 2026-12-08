@@ -235,7 +235,8 @@ class ShelfView:
             self._progress(CHOOSING, 100.0, self._where(), force=True)
             return None
         if pose is None:  # no plan to it: nothing moved, choose again
-            self.io.warn(f"shelf view: no plan to the grab view of {item.item_id}")
+            why = getattr(self.views, "grab_why", "") or "no plan to it"
+            self.io.warn(f"shelf view: {item.item_id} not grabbed, nothing moved: {why}")
             self._set_note(f"Can't reach the {item.cls}")
             self._show(CHOOSING)
             self._progress(CHOOSING, 100.0, self._where(), force=True)
