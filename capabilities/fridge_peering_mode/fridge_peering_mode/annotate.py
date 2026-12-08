@@ -222,8 +222,8 @@ class _Draw:
     def fill(self, x0, y0, x1, y1, rgb):
         x0, y0 = max(int(x0), 0), max(int(y0), 0)
         x1, y1 = min(int(x1), self.w), min(int(y1), self.h)
-        if x1 > x0 and y1 > y0:
-            self.img[y0:y1, x0:x1] = self.c(rgb)
+        if x1 > x0 and y1 > y0:  # cv2: ~10x faster than numpy broadcasting a colour tuple
+            cv2.rectangle(self.img, (x0, y0), (x1 - 1, y1 - 1), self.c(rgb), -1)
 
     def band(self, y0, y1):
         self.fill(0, y0, self.w, y1, _BAND)

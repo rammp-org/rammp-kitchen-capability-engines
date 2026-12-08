@@ -1339,9 +1339,9 @@ shelf_io.annotate.render = _recording_render
 _orig_frame = shelf_io.ShelfFeed.frame
 
 
-def _recording_frame(self, image, info, screen):
+def _recording_frame(self, image, info, screen, times=None):
     n = len(W.drawn)
-    out = _orig_frame(self, image, info, screen)
+    out = _orig_frame(self, image, info, screen, times)
     if len(W.drawn) > n:
         W.drawn[-1] = (Time.from_msg(image.header.stamp).nanoseconds, W.drawn[-1])
     return out
