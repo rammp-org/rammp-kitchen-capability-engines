@@ -853,8 +853,9 @@ def test_cavity_rechecks_the_planned_paths_at_the_reported_opening(motion, monke
     # 0.35: the most the gripper may stop past the 0.50 asked (OPEN_EXTRA)
     assert [call.args[0] for call in measured.call_args_list] == [0.35, 0.38]
     if approach_clears_at_the_widest:
-        arm.gripper.assert_called_once_with(0.5, open_threshold=1.0)  # sent, not waited for
+        arm.gripper.assert_not_called()
         arm.execute_joint_trajectory.assert_called_once()  # the approach only
+        assert arm.execute_joint_trajectory.call_args.kwargs["gripper"] == 0.5
         assert checked == ["approach, gripper at 0.35", "line, gripper at 0.38"]
         open_first.assert_not_called()
         assert at_pregrasp.call_args.kwargs == {"where": "at the pre-grasp"}
@@ -1102,3 +1103,38 @@ def test_checked_paths_run_as_planned_unless_the_arm_stopped_somewhere_else(moti
     # the lift, then the withdrawal: the lift without a fixed wait after it
     assert [call.args[3] for call in lift_and_out.call_args_list] == ["the raise", "local withdrawal"]
     assert lift_and_out.call_args_list[0].kwargs["settle_s"] == 0.0
+
+
+@pytest.mark.parametrize("initial", [0.0, 0.2, 1.0])
+@pytest.mark.parametrize("approach_succeeds", [True, False])
+def test_approach_streams_gripper_target_even_when_already_open(motion, monkeypatch, initial, approach_succeeds):
+    """A fully open reading must not acknowledge a half-closed target before insertion."""
+    take, pm = motion
+    q = np.zeros(7)
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    arm.gripper_state.return_value = SimpleNamespace(position=initial)
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(
+        error_code=pm.SUCCESSFUL if approach_succeeds else -1, error_string="approach stopped"
+    )
+    wait = Mock(side_effect=pm.Refused("STOPPED at the pre-grasp: aperture did not reach target"))
+    monkeypatch.setattr(take, "gripper_at", wait)
+    insertion, close = Mock(), Mock()
+    monkeypatch.setattr(take, "run_insertion_plan", insertion)
+    monkeypatch.setattr(take, "close_on_brim", close)
+    with pytest.raises(pm.Refused, match="STOPPED"):
+        take.run_take_out(
+            arm,
+            Mock(),
+            q,
+            {},
+            dict(approach_t=[0, 1], approach=[q, q], approach_qd=[q, q]),
+            dict(grip_open=0.5, take_approach_speed_scale=0.3),
+            Mock(),
+            Mock(),
+        )
+    arm.gripper.assert_not_called()
+    assert arm.execute_joint_trajectory.call_args.kwargs["gripper"] == 0.5
+    assert wait.call_count == int(approach_succeeds)
+    insertion.assert_not_called()
+    close.assert_not_called()

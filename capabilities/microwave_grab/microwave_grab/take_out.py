@@ -583,12 +583,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         except pm.Refused as error:
             log(f"the approach does not clear with the gripper at {widest:.2f} ({error}): opening it first")
             on_the_way = False
-    if on_the_way:
-        # returns at the first position sample; the 2F-85 goes on to the setpoint it latched
-        if not arm.gripper(asked, open_threshold=1.0):
-            raise pm.Refused("STOPPED before moving: the gripper reported no position after the command to open")
-        log(f"gripper sent to {asked:.2f}: it opens on the way to the pre-grasp")
-    else:
+    if not on_the_way:
         pos = set_gripper(arm, asked, log, "opened for the brim")
         measured(pos, ("approach", "line", "lift", "out"), "before the approach")
 
@@ -600,6 +595,9 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         rammp_arm.JOINTS,
         zip(legs["approach_t"], legs["approach"], legs["approach_qd"], strict=True),
         speed_scale=c["take_approach_speed_scale"],
+        # Stream with the accepted arm goal and wait for the fingers to stop. A clearance threshold alone
+        # can already be satisfied at the initial aperture (e.g. fully open when asking for 0.50).
+        gripper=asked if on_the_way else None,
     )
     if result.error_code != pm.SUCCESSFUL:
         raise pm.Refused(f"STOPPED before insertion: cuRobo approach failed ({result.error_string})")
