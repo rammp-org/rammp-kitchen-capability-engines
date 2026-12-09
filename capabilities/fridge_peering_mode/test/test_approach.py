@@ -676,9 +676,9 @@ def test_drive_in_auto_grab_holds_the_chair_in_the_window_and_grabs_once_still()
 
 def test_drive_in_auto_grab_pulled_back_leaves_the_window_and_no_window_never_grabs():
     d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, 0.20, 0.03, b_need=0.08, limits=False, auto_grab=True)
-    d.tick(0.05, (0.0, 0.0), 0, (0.15, 0.0, 0.0), 0.0)
+    d.tick(0.05, (0.0, 0.5), 0, (0.20, 0.0, 0.0), 0.0)
     assert d.holding
-    tk = d.tick(0.05, (0.0, -1.0), 0, (0.15, 0.0, 0.0), 0.0)
+    tk = d.tick(0.05, (0.0, -1.0), 0, (0.20, 0.0, 0.0), 0.0)
     assert not d.holding and tk.v < 0.0 and not tk.grab_now
     # contact before the grab reaches: no window
     d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.20, 0.03, b_need=0.08, limits=False, auto_grab=True)

@@ -88,7 +88,7 @@ class ApproachParams:
     blend: float = 0.05  # the chair starts this far before the hand-off
     base_enabled: bool = True
     auto_grab: bool = True  # the drive-in grabs by itself in the grab's window (one Grab press)
-    grab_range: float = 0.10  # m, the window's depth (ChairDrive.grab_window)
+    grab_range: float = 0.05  # m, the window's depth (ChairDrive.grab_window)
     # the drive-in's cap, slow-down and fences (False: the stick drives the chair as in normal
     # operation, the user stops it; snorlax 12-08 night, Alex: the limits spoil the drive)
     drive_limits: bool = False
@@ -594,7 +594,7 @@ class ChairDrive:
     # auto_grab (Alex 12-09: Grab pressed once, in the menu): the chair driving forward into the
     # grab's window (grab_window) is held still there and the grab starts once it is
     auto_grab: bool = False
-    grab_range: float = 0.10
+    grab_range: float = 0.05
     # False: the stick's speed as in ENABLED, both ways, no fence (ready once still from b_need on)
     limits: bool = True
 
@@ -608,6 +608,7 @@ class ChairDrive:
         self.fenced = False  # pushed forward and stopped by a fence: held until the stick lets go
         self.stopped_at_fence = False  # stopped by a fence: kept until the chair drives back
         self.holding = False  # auto_grab: in the grab's window, held still for the grab
+        self.pushed = False  # auto_grab: the stick has driven forward this drive-in
 
     def chair_progress(self) -> float:
         return self.b
@@ -683,8 +684,17 @@ class ChairDrive:
         if self.auto_grab:
             if want < 0.0:
                 self.holding = False  # pulled back: it may leave the window
-            elif lo <= hi and b >= lo:
-                self.holding = True  # in the window (driven in, or there from the start): held
+            if want > 0.0:
+                self.pushed = True
+            # held in the window once the user has driven (snorlax 12-09: in it from the start,
+            # the grab began before the stick was touched), or with nothing to drive
+            if (
+                want >= 0.0
+                and lo <= hi
+                and b >= lo
+                and (self.pushed or self.b_ready - self.b0 <= 0.01)
+            ):
+                self.holding = True
             if self.holding:
                 v = 0.0
         if abs(v) < DRIVE_MIN_MPS:
