@@ -35,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import sys
 import threading
 import time as _time
@@ -102,7 +103,12 @@ LATENCY = {
     "front_measure": Lat(2.9, "measured", "log: 'front held in' 2.27-4.08 s, median 2.9"),
     # the look-at scan (log: 'scan times (s)', 24 runs; runs 13/19/27)
     "lookat_setup": Lat(0.3, "measured", "log scan times: setup 0.09-0.17 + world 0.05-0.22"),
-    "lookat_rank": Lat(6.1, "measured", "log scan times: plan 5.3-9.0 s (median 6.7) less cuRobo"),
+    "lookat_rank": Lat(
+        6.1,
+        "measured",
+        "log scan times: plan 5.3-9.0 s (median 6.7) less cuRobo; "
+        "lazy (CODE): 1/13 of it, computed",
+    ),
     "curobo_plan": Lat(0.58, "measured", "log: plan_to_joints answered 0.41-0.63 s (median .56)"),
     "lookat_move": Lat(4.36, "measured", "log scan times: move 4.31-4.37 s (31 points, 4.1 s)"),
     "settle": Lat(0.30, "measured", "log scan times: settle 0.30-0.31"),
@@ -734,14 +740,14 @@ class GraspGeometry:
     grasp_orientation (grab_container e3ad20f, the robot's; this repo's grab_container has no
     can grab yet). test_flow_timing checks it against #142 where #142 imports."""
 
-    STANDOFF_M = 0.08
+    STANDOFF_M = 0.10
     HYBRID_STANDOFFS_M = (0.08, 0.06, 0.04)
     APPROACH_TILT_DEG = 80.0
     FINGER_ROLL_DEG = 90.0
     CAN_FINGER_ROLL_DEG = 0.0
     CAN_DEPTH_M = 0.061
     CAN_LATERAL_M = -0.021
-    RAISE_M = 0.05
+    RAISE_M = 0.06
 
     def grasp_orientation(self, yaw_deg, roll_deg=None):
         roll_deg = self.FINGER_ROLL_DEG if roll_deg is None else roll_deg
@@ -1141,6 +1147,34 @@ def table(res) -> str:
     return "\n".join(rows)
 
 
+# the 12-09 reviewer's nominal-can budget (review/reviewer-3.md (c)): (phase, target s, the main
+# lane's phases it sums, by their names' start)
+REVIEW_PHASES = (
+    ("Base SHARED + scene capture", 0.8, ("base SHARED", "front measure")),
+    ("Look-at move || scene SAM 3", 1.8, ("look-at:",)),
+    ("Settle + wrist SAM 3 + items", 2.5, ("scan:",)),
+    ("Pan twitch", 0.0, ("pan twitch",)),
+    ("Grab press -> motion", 0.1, ("press:",)),
+    ("Guided route || warm", 7.5, ("grab: the move out", "settle")),
+    ("Grasp", 5.5, ("grasp:",)),
+    ("Back-out || early carry search", 3.5, ("chair: back-off",)),
+    ("Carry home + release", 4.2, ("carry",)),
+)
+
+
+def review_phases(res) -> dict:
+    """{reviewer phase: seconds} for a run (REVIEW_PHASES), and "other" for the rest of its
+    machine time (recovery moves, home)."""
+    out = {name: 0.0 for name, _, _ in REVIEW_PHASES}
+    out["other"] = 0.0
+    for name, sec, cat in phases(res):
+        if cat == "human":
+            continue
+        key = next((n for n, _, pre in REVIEW_PHASES if name.startswith(pre)), "other")
+        out[key] += sec
+    return {k: round(v, 2) for k, v in out.items()}
+
+
 def top(res, n=3) -> list:
     got = [p for p in phases(res) if p[2] != "human"]
     return sorted(got, key=lambda p: -p[1])[:n]
@@ -1152,7 +1186,8 @@ def gantt(results, path) -> None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    style = Path("/Users/alxchunlin/code-stuff/alex-style-guide/matplotlib")
+    style = Path.home() / "code-stuff/alex-style-guide/matplotlib"  # alex_style, when there
+    style = Path(os.environ.get("FLOW_TIMING_STYLE", style))
     ax_style = None
     if style.exists():
         sys.path.insert(0, str(style))
@@ -1176,28 +1211,35 @@ def gantt(results, path) -> None:
     fig, a = plt.subplots(figsize=(13, 0.55 * len(results) + 1.6))
     for k, res in enumerate(results):
         y = len(results) - 1 - k
+        human = [(t0, t1) for t0, t1, _ in res["human"]]
+
+        def machine(t, human=human):  # the time less the user's decisions before it
+            return t - sum(max(0.0, min(t, t1) - t0) for t0, t1 in human)
+
         for s in res["spans"]:
-            if s["lane"] != "main":
+            if s["lane"] != "main" or s["cat"] == "human":
                 continue
-            a.barh(y, s["t1"] - s["t0"], left=s["t0"], height=0.6,
-                   color=cat_color.get(s["cat"], muted), linewidth=0)  # fmt: skip
-        a.text(res["total_s"] + 0.5, y, f"{res['machine_s']:.0f} s machine", va="center",
+            t0, t1 = machine(s["t0"]), machine(s["t1"])
+            a.barh(y, t1 - t0, left=t0, height=0.6, color=cat_color.get(s["cat"], muted),
+                   linewidth=0)  # fmt: skip
+        a.text(res["machine_s"] + 0.5, y, f"{res['machine_s']:.0f} s", va="center",
                fontsize=8, fontfamily="Roboto Mono", color=muted)  # fmt: skip
     a.set_yticks(range(len(results)))
     a.set_yticklabels([r["scenario"] for r in reversed(results)], fontsize=8)
     a.axvline(BUDGET_S, color="#e6c229", linestyle=(0, (4, 3)), linewidth=1.2)
-    a.text(BUDGET_S, len(results) - 0.4, "60 s budget (machine)", fontsize=7.5, color="#e6c229")
-    a.set_xlabel("Time from opening the shelf view, s")
+    a.text(BUDGET_S, len(results) - 0.4, "60 s budget", fontsize=7.5, color="#e6c229")
+    a.set_xlabel("Machine time from opening the shelf view (the user's decisions left out), s")
     a.set_ylabel("Scenario")
     a.grid(axis="x", linestyle=(0, (2, 4)))
-    handles = [plt.Rectangle((0, 0), 1, 1, color=cat_color[c]) for c in CATS]
-    a.legend(handles, CATS, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=len(CATS),
+    cats = [c for c in CATS if c != "human"]
+    handles = [plt.Rectangle((0, 0), 1, 1, color=cat_color[c]) for c in cats]
+    a.legend(handles, cats, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=len(CATS),
              frameon=False, fontsize=8)  # fmt: skip
     if ax_style is not None:
         ax_style.title(
             a,
             "Shelf-view grab: timeline per scenario",
-            "Virtual clock, Jetson-under-load CPU costs; human selection shown grey",
+            "Virtual clock, Jetson-under-load CPU costs (x31); the user's choices left out",
         )
         fig.tight_layout()
         ax_style.save(fig, str(path))
@@ -1215,9 +1257,18 @@ def main(argv) -> int:
     for r in results:
         print(table(r))
         print()
+    print(f"latencies (CPU costs x {CPU_SCALE[cpu]:g}, the Jetson under load):")
+    for name, lat in LATENCY.items():
+        print(f"  {name:20s} {lat.s:7.4f} s  {lat.kind:9s} {lat.source}")
+    print("\nmachine s: " + ", ".join(f"{r['scenario']} {r['machine_s']:.1f}" for r in results))
     (out / "flow_timing.json").write_text(
         json.dumps(
-            [{k: v for k, v in r.items() if k != "log"} for r in results], indent=1, default=str
+            {
+                "latency": {k: vars(v) for k, v in LATENCY.items()},
+                "runs": [{k: v for k, v in r.items() if k != "log"} for r in results],
+            },
+            indent=1,
+            default=str,
         )
     )
     gantt(results, out / "flow_timing.png")
