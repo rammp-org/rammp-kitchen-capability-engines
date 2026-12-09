@@ -1,0 +1,498 @@
+"""The food container's grasp strategy (docs/grab-pipeline-spec.md, workstream D): grab_container's
+fine-tuned YOLO brim detector finds the brim from the wrist camera, the brim point nearest the
+gripper plus a float-demo offset is the grasp point, and grab_container's own hybrid grasp takes it
+from there.
+
+Frames: arm.frame (arm_mount, z up) for every point; the fridge front's axes (n into the fridge, a
+to the robot's left, up: obstacles.front_axes) for the offsets and the look's geometry.
+
+    pre_look  the tool pose the pipeline's move ends on: the wrist camera grab_container_look_back_m
+              (m, level) out of the fridge from the brim's centre as the scan placed it, and
+              grab_container_look_up_m (m) over it, less under a low shelf (look_up: the sight line
+              to the brim's far edge passes under the shelf over it), looking at the brim.
+              grab_container's own view pose (scene.view_pose) with those two numbers: the camera
+              upright, the tool rolled toward the grasp's roll so the wrist doesn't turn between the
+              look and the pre-grasp.
+    grasp     1. detect: grab_container's node finds the brim (its `detect_brim` action, proposed:
+                 GrabContainerBrim) from where the arm is: its ring fit's centre, radius and height,
+                 the camera image turned upright for the detector. Nothing moves.
+              2. the brim point nearest the gripper: the ring's centre less its radius along the
+                 level line from the tool to the centre (within SKEW_MAX_DEG of the fridge's
+                 normal), plus grab_container_brim_offset_m (in, left, up of the front; the float
+                 demo's correction).
+              3. grab_container's grasp from that point (grasp.grab, route "hybrid", the detection
+                 handed to it in place of its own camera read): its offsets, 80 deg tilt and finger
+                 roll make the pose; cuRobo to the pre-grasp as a joint goal (8, 6 or 4 cm back),
+                 a streamed straight push (its 12 N stop), the close at its part-open 0.35, a
+                 streamed raise of grab_container_lift_m or less under the shelf over it. The
+                 pre-grasp is solved and its push and raise body-checked as the can's are
+                 (shelf_grab's presolve, pick_pre, wrist_policy, body_check_streams).
+              4. a close to grab_container_empty_grip or more is a miss (the take-out's check,
+                 kept): the gripper reopens before the raise and the grab fails, the arm holding
+                 there.
+
+GrabRefused when nothing moved (the reason says what to do); GrabFailed once the arm moved (it holds
+where it is, the gripper as it was or reopened after a miss); a cancel propagates.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .. import shelf_grab as sg
+from ..items import from_front
+from ..obstacles import front_axes
+
+# grab_container's node and the action this strategy needs on it (not there yet: proposed to its
+# owner, docs/grab-pipeline-spec.md "D: container")
+ACTION_SERVER = "/grab_container/execute_action"
+DETECT_ACTION = "detect_brim"
+SERVER_WAIT_S = 2.0
+# its 5 frames within 3 s (grasp.DETECT_TIMEOUT_S) plus the action's own subscriptions and tf
+DETECT_TIMEOUT_S = 15.0
+POLL_S = 0.02
+
+BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
+# the brim found this far (level) from the container the scan placed: another container, refused
+BRIM_MATCH_M = 0.10
+# the approach turned at most this far off the fridge's normal toward the gripper (a pinch from
+# further round scrapes the opening's side)
+SKEW_MAX_DEG = 20.0
+LOOK_UP_MIN_M = 0.04  # the camera at least this over the brim (lower: the ring fit's rays graze it)
+LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the container
+
+# ROS parameter -> default (node.py's PARAMS repeats them literally)
+PARAMS = {
+    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
+    "grab_container_look_back_m": 0.30,
+    "grab_container_look_up_m": 0.15,
+}
+
+
+def problems(cfg) -> list:
+    out = []
+    off = cfg["grab_container_brim_offset_m"]
+    if len(off) != 3 or any(abs(float(v)) > 0.05 for v in off):
+        out.append("grab_container_brim_offset_m must be [in, left, up], each within 0.05 m")
+    if not 0.15 <= float(cfg["grab_container_look_back_m"]) <= 0.60:
+        out.append("grab_container_look_back_m must be in [0.15, 0.60]")
+    if not LOOK_UP_MIN_M <= float(cfg["grab_container_look_up_m"]) <= 0.40:
+        out.append(f"grab_container_look_up_m must be in [{LOOK_UP_MIN_M}, 0.40]")
+    return out
+
+
+# ------------------------------------------------------------------ the detection
+
+
+class BrimNotFound(Exception):
+    """The detector found no brim it trusts: str() says why."""
+
+
+@dataclass(frozen=True)
+class Brim:
+    """grab_container's ring fit, in arm.frame: `edge` the outer edge facing the yaw it was asked
+    for; `centre` (with the brim's height as z) and `radius` when its node reports them."""
+
+    edge: np.ndarray
+    radius: float = BRIM_RADIUS_M
+    centre: np.ndarray | None = None
+    evidence: dict = field(default_factory=dict)
+
+    def point_facing(self, yaw_deg: float) -> np.ndarray:
+        """The outer edge an approach along `yaw_deg` (level) meets first."""
+        if self.centre is None:
+            return np.asarray(self.edge, dtype=float)
+        y = math.radians(yaw_deg)
+        return np.asarray(self.centre, dtype=float) - self.radius * np.array(
+            [math.cos(y), math.sin(y), 0.0]
+        )
+
+
+def detect_params(yaw_deg: float) -> dict:
+    """The proposed detect_brim goal's params: the approach's yaw (deg, arm.frame), as
+    grasp.detect_ring takes it."""
+    return {"yaw_deg": round(float(yaw_deg), 3)}
+
+
+def brim_from_payload(payload: dict, frame: str | None = None) -> Brim:
+    """A Brim from detect_brim's result payload: `edge` [x, y, z] (grasp.detect_ring's), and its
+    evidence (radius, spread_m, fit_rms_m, conf, rejected); `centre` [x, y, z] when the node adds
+    it. BrimNotFound when it is in another frame than `frame` or has no edge."""
+    if frame and payload.get("frame") not in (None, frame):
+        raise BrimNotFound(f"the brim came in {payload['frame']!r}, not {frame!r}")
+    if "edge" not in payload:
+        raise BrimNotFound(f"grab_container answered with no edge ({sorted(payload)})")
+    edge = np.asarray(payload["edge"], dtype=float)
+    centre = payload.get("centre")
+    if centre is not None:
+        centre = np.asarray(centre, dtype=float)
+        if centre.shape == (2,):
+            centre = np.array([centre[0], centre[1], edge[2]])
+    keep = ("radius", "spread_m", "fit_rms_m", "conf", "rejected", "frames")
+    return Brim(
+        edge=edge,
+        radius=float(payload.get("radius", BRIM_RADIUS_M)),
+        centre=centre,
+        evidence={k: payload[k] for k in keep if k in payload},
+    )
+
+
+def _wait(future, checkpoint, deadline: float, what: str, timeout_s: float):
+    """Poll a ROS future, the action's checkpoint between polls (a Stop is not held up)."""
+    while not future.done():
+        checkpoint()
+        if time.monotonic() > deadline:
+            raise BrimNotFound(f"grab_container took over {timeout_s:g} s to {what}")
+        time.sleep(POLL_S)
+    return future.result()
+
+
+class GrabContainerBrim:
+    """The brim from grab_container's running node: its YOLO (loaded on the Jetson's GPU since its
+    start) and ring fit through the proposed `detect_brim` action on /grab_container/execute_action
+    (rammp_orchestrator_interfaces/ExecuteAction, no token: it moves nothing). `engine`: the
+    CapabilityEngine whose action this runs in (the client lives in the action's scope).
+    `action_type` / `client`: stand-ins for tests."""
+
+    def __init__(self, engine=None, server=ACTION_SERVER, frame=None, action_type=None,
+                 client=None, timeout_s=DETECT_TIMEOUT_S):  # fmt: skip
+        self._engine, self._server, self._frame = engine, server, frame
+        self._type, self._client, self._timeout = action_type, client, float(timeout_s)
+
+    def warm(self) -> None:
+        """Nothing to load here: grab_container keeps its detector warm from its own start."""
+
+    def _action(self):
+        if self._type is None:
+            from rammp_orchestrator_interfaces.action import ExecuteAction
+
+            self._type = ExecuteAction
+        if self._client is None:
+            self._client = self._engine._action_scope().create_action_client(
+                self._type, self._server
+            )
+        return self._type, self._client
+
+    def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
+        kind, client = self._action()
+        if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
+            raise BrimNotFound(
+                f"grab_container's node is not up ({self._server}): bring it up and Grab again"
+            )
+        goal = kind.Goal(action_id=DETECT_ACTION, params_json=json.dumps(detect_params(yaw_deg)))
+        deadline = time.monotonic() + self._timeout
+        t0 = time.monotonic()
+        handle = _wait(
+            client.send_goal_async(goal), checkpoint, deadline, "take the goal", self._timeout
+        )
+        if not handle.accepted:
+            raise BrimNotFound(
+                "grab_container is busy with another action: Grab again when it ends"
+            )
+        try:
+            got = _wait(
+                handle.get_result_async(), checkpoint, deadline, "find the brim", self._timeout
+            )
+        except BaseException:  # a cancel (or the deadline): its detection stops too
+            handle.cancel_goal_async()
+            raise
+        r = got.result.result if hasattr(got.result, "result") else got.result
+        payload = json.loads(r.payload_json or "{}")
+        if r.status != type(r).STATUS_SUCCESS:
+            why = payload.get("why") or r.error_code or f"status {r.status}"
+            raise BrimNotFound(why)
+        brim = brim_from_payload(payload, self._frame)
+        log(f"grab: grab_container's brim in {time.monotonic() - t0:.1f} s: {brim.evidence}")
+        return brim
+
+
+# ------------------------------------------------------------------ geometry (pure)
+
+
+def brim_centre_scan(item, front, cfg) -> np.ndarray:
+    """Where the scan puts the brim's centre (arm.frame): the item's box centre, laterally and in
+    depth, grab_brim_height_m over its shelf."""
+    return from_front(
+        front,
+        (
+            float(item.depth) + float(item.size[0]) / 2.0,
+            float(item.lateral),
+            float(item.bottom) + float(cfg["grab_brim_height_m"]),
+        ),
+    )
+
+
+def approach_yaw(centre, tool, front, max_skew_deg: float = SKEW_MAX_DEG) -> tuple:
+    """(yaw deg, skew deg): the level line from the tool to the brim's centre, turned back to within
+    `max_skew_deg` of the fridge's normal; skew is that line's angle off the normal, unclamped."""
+    n = front_axes(front)[0]
+    yaw_n = math.degrees(math.atan2(float(n[1]), float(n[0])))
+    d = (np.asarray(centre, dtype=float) - np.asarray(tool, dtype=float))[:2]
+    if float(np.linalg.norm(d)) < 1e-6:
+        return yaw_n, 0.0
+    skew = (math.degrees(math.atan2(float(d[1]), float(d[0]))) - yaw_n + 180.0) % 360.0 - 180.0
+    return yaw_n + max(-max_skew_deg, min(max_skew_deg, skew)), skew
+
+
+def brim_offset(front, cfg) -> np.ndarray:
+    """grab_container_brim_offset_m (in, left, up of the fridge's front) in arm.frame."""
+    n, a, up = front_axes(front)
+    off = [float(v) for v in cfg["grab_container_brim_offset_m"]]
+    return off[0] * n + off[1] * a + off[2] * up
+
+
+def container_raise(item, front, cfg, above=None) -> float:
+    """The raise: grab_container_lift_m, or less under the shelf over the container (its room less
+    grab_headroom_margin_m), at least shelf_grab's CAN_RAISE_FLOOR_M (Grab ready refuses less room
+    than the lift and its margin)."""
+    room = sg.headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"])
+    return max(sg.CAN_RAISE_FLOOR_M, min(float(cfg["grab_container_lift_m"]), room))
+
+
+def look_up(item, front, cfg, above=None) -> tuple:
+    """(m, note): the camera's height over the brim at the look: grab_container_look_up_m, or less
+    so the sight line from it to the brim's far edge passes LOOK_MARGIN_M under the shelf over the
+    container where it enters the fridge (at the front, or at the camera if that is inside); at
+    least LOOK_UP_MIN_M (the note says when that floor holds, the line then cut by the shelf)."""
+    back = float(cfg["grab_container_look_back_m"])
+    want = float(cfg["grab_container_look_up_m"])
+    zc = float(item.depth) + float(item.size[0]) / 2.0
+    hb = float(item.bottom) + float(cfg["grab_brim_height_m"])
+    top = float(item.bottom) + float(item.size[2])
+    limit = top + sg.headroom(item, front, cfg, above) - LOOK_MARGIN_M
+    zf, zcam = zc + BRIM_RADIUS_M, zc - back
+    z0 = max(0.0, zcam)
+    most = (limit - hb) * (zf - zcam) / (zf - z0)
+    if most >= want:
+        return want, ""
+    if most >= LOOK_UP_MIN_M:
+        return (
+            most,
+            f"the look {most * 100:.1f} cm over the brim (not {want * 100:.0f}): the shelf over it",
+        )
+    return LOOK_UP_MIN_M, (
+        f"the look {LOOK_UP_MIN_M * 100:.0f} cm over the brim: the shelf over it leaves "
+        f"{max(most, 0.0) * 100:.1f} cm, so it may hide the brim's far side"
+    )
+
+
+def tool_T_cam(T_cam_G) -> tuple:
+    """(R, t): the camera in the tool frame (scene.view_pose's tool_T_cam) from arm_views' T_cam_G
+    (the tool frame in the camera's)."""
+    T = np.asarray(T_cam_G, dtype=float)
+    R = T[:3, :3].T
+    return R, -R @ T[:3, 3]
+
+
+# ------------------------------------------------------------------ the strategy
+
+
+class ContainerStrategy:
+    """docs/grab-pipeline-spec.md's GraspStrategy for the food container. `detector`: a
+    GrabContainerBrim (or a stand-in with detect(yaw_deg, checkpoint, log) -> Brim). `T_cam_G`:
+    arm_views' camera -> tool transform (the tool frame in the camera's), for pre_look. `libs`:
+    (grasp, scene, stream) stand-ins for grab_container's modules; `presolve`: shelf_grab's
+    presolve_pres by default with the real modules, none with stand-ins."""
+
+    route = sg.TAKE_OUT
+
+    def __init__(self, detector, T_cam_G=None, libs=None, presolve="default"):
+        self.detector, self.T_cam_G, self._libs_in = detector, T_cam_G, libs
+        self.presolve = (
+            (sg.presolve_pres if libs is None else None) if presolve == "default" else presolve
+        )
+        self._warmed = set()
+
+    def libs(self):
+        if self._libs_in is None:
+            from grab_container import grasp, scene, stream
+
+            self._libs_in = (grasp, scene, stream)
+        return self._libs_in
+
+    def warm(self, item, front, cfg, wrist=None) -> None:
+        """Import grab_container's modules (their first import takes seconds) and ask the detector
+        to warm; once per item."""
+        if item.item_id in self._warmed:
+            return
+        self.libs()
+        self.detector.warm()
+        self._warmed.add(item.item_id)
+
+    def pre_look(self, item, front, cfg, above=None) -> np.ndarray:
+        """The tool pose (4x4, arm.frame) of the look at the brim (the module's docstring)."""
+        if self.T_cam_G is None:
+            raise ValueError("pre_look needs the camera -> tool transform (T_cam_G)")
+        cfg = {**PARAMS, **cfg}
+        grasp, scene, _ = self.libs()
+        n = front_axes(front)[0]
+        yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
+        up, _ = look_up(item, front, cfg, above)
+        with sg.constants(
+            scene, VIEW_BACK_M=float(cfg["grab_container_look_back_m"]), VIEW_UP_M=up
+        ):
+            pos, quat = scene.view_pose(
+                brim_centre_scan(item, front, cfg),
+                grasp.grasp_orientation(yaw),
+                tool_T_cam(self.T_cam_G),
+            )
+        from scipy.spatial.transform import Rotation
+
+        T = np.eye(4)
+        T[:3, :3] = Rotation.from_quat(quat).as_matrix()
+        T[:3, 3] = pos
+        return T
+
+    def grasp(self, item, front, cfg, arm, ctx, log, *, execute=True, above=None) -> dict:
+        cfg = {**PARAMS, **cfg}
+        grasp, _, stream = self.libs()
+        cls = str(item.cls)
+        tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
+        c_scan = brim_centre_scan(item, front, cfg)
+        yaw0, _ = approach_yaw(c_scan, tool, front)
+        ctx.progress("detect", 0.0, f"{cls.capitalize()}: finding its brim")
+        try:
+            brim = self.detector.detect(yaw0, ctx.checkpoint, log)
+        except BrimNotFound as e:
+            raise sg.GrabRefused(
+                f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
+            ) from e
+        centre = brim.centre if brim.centre is not None else c_scan
+        off_scan = scan_miss(brim, c_scan, yaw0)
+        if off_scan > BRIM_MATCH_M:
+            raise sg.GrabRefused(
+                f"the brim found is {off_scan * 100:.0f} cm from the {cls} chosen: another "
+                "container? "
+                "Choose it again"
+            )
+        yaw, skew = approach_yaw(centre, tool, front)
+        edge = brim.point_facing(yaw)
+        d = brim_offset(front, cfg)
+        point = edge + d
+        lift = container_raise(item, front, cfg, above)
+        log(
+            f"grab: {item.item_id} by grab_container's hybrid grasp: brim edge "
+            f"{np.round(edge, 3).tolist()} (the point nearest the gripper, yaw {yaw:.0f} deg, "
+            f"{skew:.0f} off the fridge's normal), + {np.round(d * 100, 1).tolist()} cm "
+            f"(grab_container_brim_offset_m), raise {lift * 100:.1f} cm"
+            + ("" if execute else " -- planned only")
+        )
+
+        def located(*_a, **_k):  # grasp.grab's own camera read, answered by the node's detection
+            return point, "grab_container_node", None, brim.evidence
+
+        empty = float(cfg["grab_container_empty_grip"])
+
+        def held():  # right after the close, before the raise: the take-out's miss check
+            pos = float(arm.gripper_state().position)
+            if pos >= empty:
+                arm.gripper(grasp.GRIP_OPEN, timeout_s=grasp.GRIP_SETTLE_S, force=grasp.GRIP_FORCE,
+                            speed=grasp.GRIP_SPEED)  # fmt: skip
+                raise grasp.Abort(
+                    f"{sg.MISSED}: the gripper closed to {pos:.3f} (grab_container_empty_grip "
+                    f"{empty:g}), reopened; nothing lifted"
+                )
+            log(f"grab: the gripper closed on the brim at {pos:.3f}")
+
+        q_start = np.asarray(arm.raw_joints(), dtype=float)
+        try:
+            out = self._hybrid(grasp, stream, item, front, cfg, arm, ctx, log, execute, above,
+                               point, yaw, centre, lift, located, held)  # fmt: skip
+        except grasp.Abort as e:
+            if sg._moved(arm, q_start):
+                raise sg.GrabFailed(str(e)) from e
+            raise sg.GrabRefused(str(e)) from e
+        return {
+            **out,
+            "motion_route": out.get("route"),
+            "route": self.route,
+            "item_id": item.item_id,
+            "brim": {
+                "edge": np.asarray(edge).tolist(),
+                "centre": None if brim.centre is None else np.asarray(brim.centre).tolist(),
+                "radius": brim.radius,
+                **brim.evidence,
+            },
+            "brim_offset": d.tolist(),
+            "approach_yaw_deg": yaw,
+            "raise_m": lift,
+        }
+
+    def _hybrid(self, grasp, stream, item, front, cfg, arm, ctx, log, execute, above, point, yaw,
+                centre, lift, located, held) -> dict:  # fmt: skip
+        """grasp.grab's hybrid route from `point` (the detection, through `located`), the pre-grasp
+        solved and the push and raise body-checked first as the can's are."""
+        with sg.constants(
+            grasp,
+            locate_edge=located,
+            HYBRID_RAISE_M=float(lift),
+            PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
+        ):
+            swap, checked = {}, None
+            if execute and self.presolve is not None:
+                _, p_grasp, _, R = grasp.grasp_targets(point, yaw)
+                q_now = np.asarray(arm.raw_joints(), dtype=float)
+                targets = sg.pre_targets(grasp, p_grasp, R)
+                found, dt = self.presolve(
+                    arm.robot_description(),
+                    targets,
+                    q_now,
+                    {k: getattr(grasp, k) for k in sg.PRE_CONSTANTS},
+                    ctx.checkpoint,
+                    float(cfg["grab_ik_timeout_s"]),
+                    p_grasp,
+                    float(lift),
+                    float(cfg["grab_min_elbow_deg"]),
+                    sg.pre_scene(item, front, cfg, above),
+                )
+                log(
+                    f"grab: the brim's pre-grasp IK from the arm's joints in {dt:.1f} s "
+                    "(its own process)"
+                )
+                solved = sg.pick_pre(arm, found, targets, q_now, log)
+                swap["nearest_pre"] = sg.solved_pre(grasp, targets, q_now, solved)
+                checked, raise_ok = sg.wrist_policy(solved, cfg, log)
+                sg.body_check_streams(arm, solved)
+                if raise_ok is not None and raise_ok < lift - 1e-6:
+                    if raise_ok < float(cfg["grab_min_raise_m"]):
+                        raise sg.GrabRefused(
+                            f"the {item.cls} can be raised only {raise_ok * 100:.0f} cm before the "
+                            "arm stretches straight"
+                        )
+                    log(f"grab: the raise cut to {raise_ok * 100:.0f} cm (the elbow bent)")
+                    grasp.HYBRID_RAISE_M = float(raise_ok)  # put back with the block's constants
+            stream_swap = {"stream_move": sg.joint_push(stream, checked)} if checked else {}
+            with sg.constants(grasp, **swap), sg.constants(stream, **stream_swap):
+                return grasp.grab(
+                    arm,
+                    None,
+                    None,
+                    bool(execute),
+                    log,
+                    sg.can_progress(ctx.progress, item.cls),
+                    np.asarray(arm.get_state()["ee_pos"][:3], dtype=float),
+                    route="hybrid",
+                    yaw_deg=yaw,
+                    container=np.asarray(centre, dtype=float),
+                    checkpoint=ctx.checkpoint,
+                    held=held,
+                )
+
+
+def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
+    """How far (m, level) the brim found is from where the scan put it: its centre from the scan's,
+    or (no centre reported) its edge facing `yaw_deg` from the scan's edge there."""
+    if brim.centre is not None:
+        d = np.asarray(brim.centre, dtype=float) - np.asarray(c_scan, dtype=float)
+    else:
+        y = math.radians(yaw_deg)
+        expect = np.asarray(c_scan, dtype=float) - brim.radius * np.array(
+            [math.cos(y), math.sin(y), 0.0]
+        )
+        d = np.asarray(brim.edge, dtype=float) - expect
+    return float(np.hypot(d[0], d[1]))

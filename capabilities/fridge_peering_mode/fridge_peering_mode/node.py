@@ -62,6 +62,7 @@ from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
 from .shelf_io import Heartbeat, RosIo, ShelfFeed
 from .shelf_view import SessionError, Settings, ShelfView
+from .strategies import container as container_strategy
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 LOOK = "look_inside_fridge"
@@ -499,6 +500,13 @@ PARAMS = {
     "grab_cup_reach_max_m": 0.90,
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
+    # The food container (strategies/container.py): the brim from grab_container's YOLO at the look,
+    # the wrist camera grab_container_look_back_m (m, level) out from the brim's centre and
+    # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
+    # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
+    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
+    "grab_container_look_back_m": 0.30,
+    "grab_container_look_up_m": 0.15,
 }
 
 
@@ -679,6 +687,7 @@ def _problems(cfg) -> list[str]:
             out.append(str(exc))
     out += obstacles.problems(cfg)
     out += shelf_grab.problems(cfg)
+    out += container_strategy.problems(cfg)
     try:
         geo.axis_vector(cfg["up_axis"])
         geo.axis_vector(cfg["scene_forward_axis"])
