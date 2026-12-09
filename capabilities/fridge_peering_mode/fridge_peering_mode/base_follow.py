@@ -67,7 +67,12 @@ REPLAY_EVERY = 5  # recorded ticks per replayed point (20 Hz)
 RELIEF_S = 0.5  # after a force or stall stop: this much of the way it came, reversed
 RECORD_HZ = 50.0  # the grab's joints sampled this often (its way back is their reverse)
 GRAB_LIFT_M = 0.015  # the way back keeps the can this far over where it was grasped (grab_raise_m)
-CARRY_TILT_DEG = 10.0  # the carry's move: the held item tilts at most this off where it was
+CARRY_TILT_DEG = 10.0  # the carry's joint line: the held item tilts at most this off where it was
+# the carry's level path (level_carry): turns of the tool about the vertical tried, least first
+CARRY_YAWS_DEG = tuple(sorted(range(-180, 180, 15), key=lambda y: (abs(y), y)))
+CARRY_KNOT_M, CARRY_KNOT_DEG = 0.005, 1.0  # a knot at least every 5 mm and 1 deg of turn
+CARRY_KNOT_JUMP_DEG = 5.0  # a joint turning more than this between knots: not this path
+CARRY_SPEED_MPS = 0.10  # the level path's tool speed (min-jerk peak 1.875 x this mean)
 CARRY_JOINT_SPEED_RAD_S = 0.4  # the carry's joint line (no cuRobo plan): its largest joint's pace
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
@@ -285,6 +290,47 @@ def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
     qd = np.gradient(q, t, axis=0)
     qd[0] = qd[-1] = 0.0
     return JointPath(True, "", t, q, qd)
+
+
+def level_carry(lv, T_cam_G, q_now, T_now, p_goal, yaw_deg: float):
+    """The carry's level path: the tool (T_now, the arm at q_now) on a straight line to p_goal,
+    turning yaw_deg about the vertical evenly, its tilt as at T_now on every knot (the held item
+    level), each knot's joints the chain's local IK (level.Level.goal) from the last knot's.
+    ([(s, joints)] knots for line_joint_path, '', the end's joints) or (None, why, the end's
+    joints or None): no IK at a knot, or a joint jumping CARRY_KNOT_JUMP_DEG between knots."""
+    from . import geometry as geo
+
+    T_G_cam = geo.invert_transform(np.asarray(T_cam_G, dtype=float))
+    R_now, p_now = np.asarray(T_now)[:3, :3], np.asarray(T_now)[:3, 3]
+    p_goal = np.asarray(p_goal, dtype=float)
+    yaw = math.radians(yaw_deg)
+
+    def pose(f):
+        Rz = Rotation.from_euler("z", yaw * f).as_matrix()
+        return geo.make_transform(Rz @ R_now, p_now + f * (p_goal - p_now)) @ T_G_cam
+
+    q_end, _ = lv.goal(pose(1.0), q_now)
+    if q_end is not None:
+        q_end = q_now + _wrapped(np.asarray(q_end, dtype=float) - q_now)
+    dist = float(np.linalg.norm(p_goal - p_now))
+    n = max(2, math.ceil(dist / CARRY_KNOT_M), math.ceil(abs(yaw_deg) / CARRY_KNOT_DEG))
+    span = dist + 0.1 * abs(yaw)  # the knots' parameter: 0.1 m per rad of turn
+    knots, q = [(0.0, np.asarray(q_now, dtype=float))], np.asarray(q_now, dtype=float)
+    for k in range(1, n + 1):
+        f = k / n
+        got, why = lv.goal(pose(f), q)
+        if got is None:
+            return None, f"no local IK {f:.0%} of the way ({why})", q_end
+        got = q + _wrapped(np.asarray(got, dtype=float) - q)
+        jump = np.abs(got - q)
+        if math.degrees(float(jump.max())) > CARRY_KNOT_JUMP_DEG:
+            return None, (
+                f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
+                f"{f:.0%} of the way"
+            ), q_end
+        knots.append((f * span, got))
+        q = got
+    return knots, "", q
 
 
 def line_joint_path(knots, q_start, speed: float, joint_speed: float = LINE_JOINT_RAD_S):
@@ -803,6 +849,30 @@ class ApproachViews:
             ),
         )
 
+    def home(self) -> None:
+        """Shelf view's home (the views' own: the look-at reversed, or a planned move to
+        home_joints_rad; every leg through the guard). Holding an item the carry did not bring
+        level to home's tool point (no carry, or none passed): said plainly first, with how far
+        the item will be tilted at home (twin park sweep 7e6f540: 86 deg, the can still in the
+        pads at home)."""
+        held, self._held = getattr(self, "_held", None), None
+        if held is not None:
+            self._log.warning(
+                f"home: the arm goes home holding the {held.cls}, not carried level: every leg is "
+                f"body-checked, none is levelled; at home the {held.cls} is tilted "
+                f"{self._home_tilt()} from now"
+            )
+        return self._v.home()
+
+    def _home_tilt(self) -> str:
+        lv, home = getattr(self._v, "_level", None), getattr(self._v, "home_joints", None)
+        if lv is None or home is None:
+            return "an unknown angle (no arm chain or no home_joints_rad)"
+        q = np.asarray([self._v._arm.raw_joints(), home], dtype=float)
+        ups = lv.cameras(q)[:, 2, :3]  # the vertical in each camera frame: its z row
+        c = float(np.clip(ups[0] @ ups[1], -1.0, 1.0))
+        return f"{math.degrees(math.acos(c)):.0f} deg"
+
     def _refused(self, why: str, note: str = "") -> None:
         """A refusal for shelf view: `why` logged and its grab_why; the panel's note `note`, else
         one for the body check's reason (the user's forearm, the person or the seat), else shelf
@@ -1046,6 +1116,7 @@ class ApproachViews:
                         else:
                             self._retreat_arm(item, got, grec, planned)
                         got["home_after"] = True  # shelf_view: home (unless carried), hand back
+                        self._held = None if got.get("carried") else item
                     return got
                 io.warn(f"approach: the grab of {item.item_id} was refused: backing out")
                 self._refused(getattr(v, "grab_why", "") or "the grab was refused")
@@ -1427,13 +1498,19 @@ class ApproachViews:
 
     def _carry_move(self, item) -> tuple[bool, str]:
         """The carry's arm move (in _carry's thread): the tool to home's tool point (FK of
-        home_joints_rad) at its present orientation (the item's tilt kept), by the arm chain's
-        local IK from here (level.Level.goal: the same branch; never cuRobo's own IK), then
-        cuRobo's plan_to_joints to those joints, else a min-jerk joint line, the first whose tool
-        tilts at most CARRY_TILT_DEG off the present on every waypoint; sent through the guard
-        (the body check). (True, '') there; (False, why) with the arm holding the item where it
-        is (no move found, or refused: nothing sent). Replaces go_to_preset(HOLD_LEVEL), which the
-        driver plans unseen (no body check)."""
+        home_joints_rad), the item level, through the guard (the body check). First, for each
+        turn about the vertical in CARRY_YAWS_DEG (least first), level_carry's path: the tool on a
+        straight line there, turning evenly, its tilt as now at every knot (the arm chain's local
+        IK, knot to knot); the first that passes the guard runs. Else the joint line to one of
+        those goals whose tool tilts at most CARRY_TILT_DEG. (True, '') there; (False, why) with
+        the arm holding the item where it is (nothing found or refused: nothing sent).
+
+        Twin park sweep 7e6f540 and run 33 (6e92832): the goal kept the tool's whole orientation
+        (pointing into the fridge) at home's tool point, which is beside the user; the wrist then
+        sits back by the user's forearm or torso (forearm 1.9 cm, torso -3.9 cm; offline from the
+        same starts: 1.9 and -3.9). Turned 15 to 90 deg toward the arm's side it clears (offline,
+        10.5-10.9 cm from the person). cuRobo's plan_to_joints is not used: it holds no tilt, and
+        its goal was the same one."""
         from . import geometry as geo
         from . import twitch as tw
 
@@ -1441,51 +1518,63 @@ class ApproachViews:
         lv, home = getattr(v, "_level", None), getattr(v, "home_joints", None)
         if lv is None or home is None:
             return False, "no local IK to home (no arm chain or no home_joints_rad): the arm holds"
-        q_now = np.asarray(arm.raw_joints(), dtype=float)
-        ee = arm.ee_state()
-        R_now = Rotation.from_quat(ee.orientation).as_matrix()
         T_cam_G = np.asarray(v._T_cam_G, dtype=float)
+        q_now = np.asarray(arm.raw_joints(), dtype=float)
+        T_now = lv.cameras(q_now[None])[0] @ T_cam_G
         p_home = (lv.cameras(np.asarray([home], dtype=float))[0] @ T_cam_G)[:3, 3]
-        T_S_cam = geo.make_transform(R_now, p_home) @ geo.invert_transform(T_cam_G)
-        q_goal, why = lv.goal(T_S_cam, q_now)
-        if q_goal is None:
-            return False, f"no local IK goal at home's tool point ({why}): the arm holds"
-        q_goal = np.asarray(q_goal, dtype=float)
-        up_now = R_now.T @ np.array([0.0, 0.0, 1.0])
+        up_now = T_now[:3, :3].T @ np.array([0.0, 0.0, 1.0])
 
         def tilt_deg(qs):
             R = (lv.cameras(np.asarray(qs, dtype=float)) @ T_cam_G)[:, :3, :3]
             ups = np.einsum("nji,j->ni", R, np.array([0.0, 0.0, 1.0]))
             return float(np.degrees(np.max(np.arccos(np.clip(ups @ up_now, -1.0, 1.0)))))
 
-        tries = []
-        plan = arm.plan_to_joints(q_goal, q_now)
-        if getattr(plan, "success", False):
-            tries.append(("plan", "carry: to home's tool point (cuRobo plan_to_joints)", plan))
-        else:
-            log.info(f"carry: no cuRobo joint plan ({getattr(plan, 'message', '')})")
-        change = float(np.max(np.abs(_wrapped(q_goal - q_now))))
-        pts = tw.min_jerk(q_now, q_goal, max(1.0, change / CARRY_JOINT_SPEED_RAD_S))
-        line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
-        tries.append(("line", "carry: to home's tool point (joint line)", line))
-        whys = []
-        for kind, label, path in tries:
-            tilt = tilt_deg(path.q)
-            if tilt > CARRY_TILT_DEG:
-                whys.append(f"{kind}: the {item.cls} tilts {tilt:.0f} deg")
-                log.info(f"{label}: the {item.cls} would tilt {tilt:.1f} deg: not sent")
-                continue
+        def run(kind, label, path):
             try:
                 with self._labelled(kind, label):
                     v._execute(path, label)
             except EngineError as exc:
                 if "refused:" not in str(exc):
                     raise
-                whys.append(f"{kind}: {exc}")
+                return str(exc)
+            log.info(f"{label}: the {item.cls} tilted at most {tilt_deg(path.q):.1f} deg")
+            return ""
+
+        whys, goals = [], []
+        for yaw in CARRY_YAWS_DEG:
+            knots, why, q_goal = level_carry(lv, T_cam_G, q_now, T_now, p_home, yaw)
+            if q_goal is not None:
+                goals.append((yaw, q_goal))
+            if knots is None:
+                whys.append(f"{yaw:+d} deg: {why}")
                 continue
-            log.info(f"{label}: the {item.cls} tilted at most {tilt:.1f} deg")
-            return True, ""
-        return False, "; ".join(whys) + ": the arm holds"
+            got = self.guard.measure(np.array([k[1] for k in knots]))
+            if not got.ok:
+                whys.append(f"{yaw:+d} deg: {got.why}")
+                continue
+            path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+            label = f"carry: to home's tool point, level, turned {yaw:+d} deg"
+            why = run("line", label, path)
+            if not why:
+                return True, ""
+            whys.append(f"{yaw:+d} deg: {why}")
+        log.info("carry: no level path passes: " + "; ".join(whys[:6]))
+        for yaw, q_goal in goals:  # the joint line, tilting at most CARRY_TILT_DEG
+            change = float(np.max(np.abs(q_goal - q_now)))
+            pts = tw.min_jerk(q_now, q_goal, max(1.0, change / CARRY_JOINT_SPEED_RAD_S))
+            line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
+            tilt = tilt_deg(line.q)
+            if tilt > CARRY_TILT_DEG or not self.guard.measure(line.q).ok:
+                continue
+            why = run("line", f"carry: to home's tool point (joint line), turned {yaw:+d} deg", line)
+            if not why:
+                return True, ""
+            whys.append(f"{yaw:+d} deg, joint line: {why}")
+        return False, (
+            f"no level way to home's tool point passes the body check ({len(whys)} tried; "
+            + "; ".join(whys[:3])
+            + "): the arm holds"
+        )
 
     def _plan_intermediate(self, line, q_now, fwd):
         """(path, '', kind) to the line's end pose, the tool as at the look-at, or (None, why, ''):

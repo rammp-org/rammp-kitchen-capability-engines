@@ -386,10 +386,18 @@ Not yet run: the twin, the arm.
 - **The carry** (`_carry`): the stick drives the chair exactly as in ENABLED, forwarded in SHARED
   (`approach.stick_twist` on the MIB's active profile: the same speeds and turning, no extra cap;
   Alex: "let the user drive gently if they want"). At the same time the arm takes the item to
-  home's tool point with its present orientation (`_carry_move`): a local IK goal on the arm's
-  branch, then cuRobo's `plan_to_joints` (the fridge's and the door's boxes dropped from its
-  world; the seat and user layers stay), else a joint line, the first that keeps the item within
-  10 deg of its tilt and passes the body check. Neither: the arm holds the item where it is. Driving is handed back (ENABLE)
+  home's tool point, level (`_carry_move`). The tool goes there on a straight line, turning about
+  the vertical, with its tilt as now at every knot (`level_carry`: the arm chain's local IK from
+  knot to knot, a knot every 5 mm and 1 deg). Turns of 0, -15, +15, -30 ... 180 deg are tried in
+  that order, and the first path that passes the body check runs. Else the joint line to one of
+  those goals, if the item stays within 10 deg of its tilt and the line passes. Neither: the arm
+  holds the item where it is. Keeping the tool pointing into the fridge, as before, put the wrist
+  beside the user at home's tool point (twin park sweep 7e6f540: torso -3.9 cm; run 33: forearm
+  1.9 cm). Offline from the same starts, a turn of -75 and -15 deg toward the arm's side clears
+  (person 10.8 and 10.5 cm, forearm 7.6 cm, tilt 0.0 deg; `test_carry_libs.py`). cuRobo's
+  `plan_to_joints` is no longer tried: it holds no tilt. When the carry is refused, shelf view's
+  home still runs. It is body-checked but not levelled, and it logs how far the item will be
+  tilted at home (86 deg from those starts). Driving is handed back (ENABLE)
   once the arm's move has ended and the stick has been centred `CARRY_CENTRED_S` (0.5 s). The
   chair is never stopped just to switch.
 - **Exit during the carry:** logged only. The arm's move can't be stopped short of a cancel, so
