@@ -59,7 +59,7 @@ from capability_ui import RunUI, cancel_own_run, wrap
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from rammp_orchestrator_interfaces.srv import Control
 
-from . import LOGGER, guide, line_up, ui_text
+from . import LOGGER, guide, lid_pick, line_up, ui_text
 from .constants import AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_dir
 from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
@@ -141,6 +141,16 @@ PARAMS = {
     # at the look pose and the grip goes from there with no look, its own regrip its only retry. On: the look
     # after the press, and the press once more where the knob reads flush, as flown to 2026-12-03
     "check_open": False,
+    # the lid's spot picked by the user on a preplanned map (tasks/lid_map, lid_pick.py): after the lift the arm
+    # takes the lid to lid_hold_deg, the UI shows the scene camera's live picture with the table where the lid can
+    # go bright, and the arm flies the picked spot's stored carry and sets the lid down there. A lid_map_build
+    # directory: a name in <state_dir>/maps/ or a path. "" (the default): the run chooses the spot itself, as
+    # before. Needs the UI (a goal without it is refused), and the map built from lid_hold_deg
+    "lid_map": "",
+    # with lid_map: the joints (deg, 7) the lid is held at while the user picks: the map's start
+    "lid_hold_deg": [0.0] * 7,
+    # with lid_map: how long the picker waits for the user's pick (s); then the lid goes back on the box
+    "lid_pick_s": 120.0,
     # the run's measured table handed to the planner, a box through its update_scene, while a way HOME is
     # planned, and cleared when the plans are made (worlds.py). Off (the default): box opening sends the
     # planner nothing
@@ -429,6 +439,8 @@ CONSOLE_AGAIN = "Out of time. Start open_box again when you are in place"
 # what the flight view's line-up step says it is: before the run's first move, and in the middle of it
 LINE_UP_DOING = "lining the chair up with the box: move it as told"
 GUIDE_DOING = "the arm rests and the wrist looks: move the chair as told"
+LID_PICK_PHASE = "lid_pick"  # the progress while the user picks the lid's spot on the lid map (lid_pick.py)
+LID_PICK_SAYS = "Pick where the lid goes"
 GUIDE_SAYS = ". Move the chair as told"  # after why no press plans, in the progress of a run that is guided
 # What a run that found no press from where the chair stands says, on the panel and in the progress, from
 # that moment until it asks to be guided: it has not ended, and the arm may still be on its way to rest (the
@@ -825,6 +837,7 @@ class Run:
         # (messages()), and it is answered on its stdin (send())
         self._got, self._lock = [], threading.Lock()
         self._guide = None  # its request to be guided ({"guide": {...}}), until it is taken (take_guide)
+        self._pick = None  # its request for the lid's spot ({"pick": {...}}: tasks/lid_map), until taken (take_pick)
         # its own session: a Ctrl+C at this node's terminal reaches it once, from here. Its
         # lines are decoded whatever they hold: a reader that died would leave the run
         # blocked on a full pipe, mid-motion.
@@ -857,6 +870,8 @@ class Run:
                         # between that one's yes and its go) is no word on where the box is now
                         self._guide = msg["guide"] if isinstance(msg["guide"], dict) else {}
                         self._got = []
+                    elif isinstance(msg, dict) and isinstance(msg.get("pick"), dict):
+                        self._pick = msg["pick"]  # the lid at its holding pose: the user picks its spot
                     else:
                         self._got.append((time.monotonic(), msg))
                 continue
@@ -875,6 +890,13 @@ class Run:
         with self._lock:
             got, self._got = self._got, []
         return got
+
+    def take_pick(self):
+        """Its request for the lid's spot on the lid map, the once (tasks/lid_map.pick_request); None where it
+        has made none since the last one taken."""
+        with self._lock:
+            asked, self._pick = self._pick, None
+        return asked
 
     def take_guide(self):
         """Its request to be guided, the once: {"n", "box": where the box stood, "why": why no press plans
@@ -1013,6 +1035,9 @@ class MockRun:
         self.started = time.monotonic()
         self.timed_out = False
         self.proc = MockProc(len(rows), exit_code, phase_s=phase_s)
+
+    def take_pick(self):
+        return None  # the mock never asks for the lid's spot (no lid map: it moves nothing)
 
     def take_guide(self):
         """Run's: the mock's run never asks to be guided (its line-up, where it has one, comes first)."""
@@ -2396,6 +2421,17 @@ class Capability(CapabilityEngine):
         )
         self._air_control()  # a value it cannot be: refused here, before anything runs
         self._camera_check()  # ... and this one
+        if self._lid_map() is not None and not self.mock:
+            self._lid_hold()  # ... and this one
+            if not ui or timed:
+                # the user picks the lid's spot on the UI and the run waits for them: a goal with no UI, or one the
+                # orchestrator's 120 s bind whole, has no one to pick it, and nothing else picks it
+                raise EngineError(
+                    "not_ready",
+                    "the lid map (lid_map) needs the UI to pick the lid's spot on, and time to wait for it "
+                    f"(ui_line_up_s): this goal has {'no UI' if not ui else 'the orchestrator 120 s'} — nothing ran",
+                    recoverable=True,
+                )
         outcome = None  # the mock's: what this attempt rehearses (mock_fail_repeat), None where it succeeds
         if self.mock:
             # the mock moves nothing: always allowed (availability). mock_fail_repeat's "raise" entries are no
@@ -2650,6 +2686,21 @@ class Capability(CapabilityEngine):
                 if not ask.timed:
                     since, budget_s = time.monotonic(), RUN_BUDGET_S
                 continue
+            picked = run_.take_pick()
+            if picked is not None and sent is None and not cancelled:
+                # the lid at its holding pose (tasks/lid_map): the user picks its spot on the live picture
+                # (lid_pick.pick), and the run is told it, or to put the lid back. The person's time is none of the
+                # run's: the budget moves on by it (the run's own clock pauses too: RunClock.pause). Stop raises
+                # out of here (Cancelled), and the run, the arm at rest holding the lid, is stopped below (_execute)
+                self._progress(log, track, ctx, panel)
+                t_pick = time.monotonic()
+                ctx.progress(LID_PICK_PHASE, track.pct, LID_PICK_SAYS, pausable=False)
+                pick_ui = RunUI(ctx, PANEL_TITLE, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+                spot = lid_pick.pick(self, pick_ui, picked, float(self._param("lid_pick_s")), self.get_logger())
+                run_.send({"lid_spot": spot} if spot is not None else {"stop": True})
+                since += time.monotonic() - t_pick
+                panel.again()
+                continue
             now = time.monotonic()
             if cancelled and sent is None:
                 self.get_logger().warning("cancelled: the run's own stop (Ctrl+C) sent")
@@ -2748,7 +2799,33 @@ class Capability(CapabilityEngine):
             argv += ["--wrist-alone"]
         if self._param("check_open"):  # the look after the press (tasks/reach_lid_off.run_full)
             argv += ["--check-open"]
-        return argv + ["--execute"]  # only ever run where allow_execute is on (execute())
+        lid_map = self._lid_map()
+        if lid_map is not None:  # the user picks the lid's spot (tasks/lid_map)
+            argv += ["--lid-map", lid_map, "--lid-hold-deg", *[repr(float(v)) for v in self._lid_hold()]]
+        return argv + ["--execute"]
+
+    def _lid_map(self):
+        """lid_map's directory (a name in <state_dir>/maps/, or a path), or None where it is off."""
+        name = str(self._param("lid_map") or "")
+        if not name:
+            return None
+        if "/" in name:
+            return name
+        base = self._param("state_dir") or str(state_dir())  # where the run keeps its state (_env)
+        return str(Path(base) / "maps" / name)
+
+    def _lid_hold(self):
+        """lid_hold_deg, seven numbers, or EngineError bad_config before anything runs."""
+        hold = self._param("lid_hold_deg")
+        try:
+            hold = [float(v) for v in hold]
+        except (TypeError, ValueError):
+            hold = []
+        if len(hold) != 7:
+            raise EngineError(
+                "bad_config", f"lid_hold_deg must be 7 joint angles (deg), not {self._param('lid_hold_deg')!r}"
+            )
+        return hold  # only ever run where allow_execute is on (execute())
 
     def _rest_param(self):
         """rest_pose as it is now: the default file where the param is unset, only an explicit "" the built-in pose."""

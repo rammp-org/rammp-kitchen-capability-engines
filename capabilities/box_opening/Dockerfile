@@ -46,6 +46,8 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
 # shared with the other capabilities
 COPY shared/capability_ui/ src/capability_ui/
+# map_picker: the lid map's picker (lid_pick.py: the scene camera's live picture, taps), shared
+COPY shared/map_picker/ src/map_picker/
 COPY capabilities/box_opening/ src/box_opening/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

@@ -29,6 +29,7 @@ sys.path[:0] = [
     str(HERE),
     str(HERE.parents[1] / "capability_engine"),
     str(HERE.parents[1] / "shared" / "capability_ui"),
+    str(HERE.parents[1] / "shared" / "map_picker"),
 ]
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint  # noqa: E402
 

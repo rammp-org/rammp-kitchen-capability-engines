@@ -38,6 +38,9 @@ setup(
             # open_box from a terminal, for a goal with no UI: sends the goal, shows what the node says (a
             # line-up's instructions and its question) and sends the y or n typed (moves nothing itself)
             "open_box_terminal = box_opening.tasks.open_box_terminal:main",
+            # the lid map (tasks/lid_map): the carry from the lid's holding pose to every spot of the counter,
+            # planned with the planner up (moves nothing)
+            "lid_map_build = box_opening.tasks.lid_map_build:main",
         ]
     },
 )

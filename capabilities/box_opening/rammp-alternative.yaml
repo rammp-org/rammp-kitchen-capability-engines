@@ -103,6 +103,13 @@ params:
   # missed, the grip from the look pose with no look, its own regrip its only retry. true: the look after
   # the press, and the press once more where the knob reads flush, as flown to 2026-12-03
   check_open: false
+  # the lid's spot picked by the user on a preplanned map (docs/interface.md, "The lid map"): a lid_map_build
+  # directory, a name in <state_dir>/maps/ or a path. "" (the default): the run chooses the spot itself
+  lid_map: ""
+  # with lid_map: the joints (deg) the lid is held at while the user picks: the map's start
+  lid_hold_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  # with lid_map: how long (s) the picker waits for the pick; then the lid goes back on the box
+  lid_pick_s: 120.0
   # a run's full lines on the node's console too, between the flight view's (off: kept in
   # runs/console-<stamp>.log of the state folder, and the console is the flight view)
   full_console: false

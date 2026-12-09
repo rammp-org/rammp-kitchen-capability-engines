@@ -1,0 +1,4 @@
+# Every repo rule, at 120 columns instead of 100, as capability_ui
+# (its picture code carries the measurements behind each refusal in one line).
+extend = "../../ruff.toml"
+line-length = 120

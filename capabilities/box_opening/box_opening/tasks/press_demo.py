@@ -1519,6 +1519,35 @@ LINE_UP_HELD_S = guide.LOST_S
 LINE_UP_PLACE_S = guide.LOST_S
 
 
+def lid_map_or_exit(args):
+    """--lid-map's map and --lid-hold-deg's joints (rad), or the run ends before anything moves, saying why: the
+    map can't be read, the holding pose isn't given or isn't the map's start, or nothing answers on stdin."""
+    import numpy as np
+
+    from box_opening.tasks import lid_map
+
+    if not args.guide:
+        sys.exit("[press_demo] not starting: --lid-map needs --guide (the user's pick comes on stdin)")
+    if args.lid_hold_deg is None:
+        sys.exit("[press_demo] not starting: --lid-map needs --lid-hold-deg (the map's start)")
+    try:
+        lmap = lid_map.load(args.lid_map)
+    except (OSError, ValueError, KeyError) as e:
+        sys.exit("[press_demo] not starting: the lid map %s can't be read (%s)" % (args.lid_map, e))
+    hold = [math.radians(v) for v in args.lid_hold_deg]
+    off = lmap.start_off_deg(hold)
+    if off > math.degrees(lid_map.AT_HOLD_RAD):
+        sys.exit(
+            "[press_demo] not starting: --lid-hold-deg is %.2f deg from the lid map's start %s: the map was planned "
+            "from another holding pose" % (off, np.round(np.degrees(lmap.q0), 2).tolist())
+        )
+    log.info(
+        "[press_demo] the lid's spot is the user's pick on the lid map %s (%d of %d spots plan, table %.3f m)"
+        % (lmap.path, int(lmap.ok.sum()), len(lmap.x), lmap.table_z)
+    )
+    return lmap, hold
+
+
 class LineUpEar:
     """What the engine says on stdin while the user lines up, heard on a thread of its own: `go`, or `stop`
     (said, or the pipe closed: an engine that is gone has not said go).
@@ -1532,6 +1561,7 @@ class LineUpEar:
         import threading
 
         self.go = self.stop = False
+        self.spot = None  # the lid map's spot the engine said ({"lid_spot": i}: a go with it; tasks/lid_map)
         self._closed = False  # the pipe ended: nothing more will ever be heard
         self._stream = sys.stdin if stream is None else stream
         threading.Thread(target=self._listen, name="line-up-ear", daemon=True).start()
@@ -1547,6 +1577,12 @@ class LineUpEar:
                     continue
                 if isinstance(msg, dict) and msg.get("go") is True:
                     self.go = True
+                elif (
+                    isinstance(msg, dict)
+                    and isinstance(msg.get("lid_spot"), int)
+                    and not isinstance(msg.get("lid_spot"), bool)
+                ):
+                    self.spot, self.go = msg["lid_spot"], True
                 elif isinstance(msg, dict) and msg.get("stop"):
                     self.stop = True
         except (OSError, ValueError):
@@ -1557,7 +1593,7 @@ class LineUpEar:
 
     def again(self):
         """The next round: neither a go nor a stop heard yet, unless the engine is gone."""
-        self.go, self.stop = False, self._closed
+        self.go, self.stop, self.spot = False, self._closed, None
 
     def heard(self):
         return self.go or self.stop
@@ -3032,6 +3068,21 @@ def main():
         "pose), and press once more where it reads flush, as flown to 2026-12-03 (tasks/reach_lid_off.run_full). "
         "Without it (owner 2026-12-03: assume the box opened) one press, and the grip straight from its hold",
     )
+    ap.add_argument(
+        "--lid-map",
+        default=None,
+        help="the user picks the lid's spot on this preplanned map (a lid_map_build directory; tasks/lid_map): "
+        'after the lift the arm takes the lid to --lid-hold-deg, says {"pick": ...} on stdout, and on '
+        '{"lid_spot": i} on stdin flies that spot\'s stored carry and sets the lid down; {"stop": true} puts the '
+        "lid back on the box. Needs --guide (the engine's answers on stdin)",
+    )
+    ap.add_argument(
+        "--lid-hold-deg",
+        type=float,
+        nargs=7,
+        default=None,
+        help="with --lid-map: the joints (deg) the lid is held at while the user picks, the map's start",
+    )
     args = ap.parse_args()
     cli_common.say_rest_or_exit(args, "[press_demo]")  # first: which rest pose this run takes
     # the reach-out reads it (reach_press.run_reach_press): its depth press
@@ -3155,6 +3206,8 @@ def main():
         )
 
         ctx.press_cfg = cfg  # recovery homes go to the mission's rest pose
+        if args.lid_map:
+            ctx.lid_map, ctx.lid_hold = lid_map_or_exit(args)
         if args.execute and not (args.detect_only or args.wrist_detect) and mission_frames_enabled():
             # a debug switch ($BOX_OPENING_MISSION_FRAMES, off by default): the run keeps
             # what its cameras saw and, when the press lands, where the button really
@@ -3189,6 +3242,7 @@ def main():
         # the engine's answers on stdin, heard for the whole run: its go or stop to the line-up before the
         # run (--line-up), and to each one in the middle of it (--guide)
         ear = LineUpEar() if (getattr(args, "line_up", False) or args.guide) else None
+        ctx.ear = ear  # the lid map's pick is answered on it too (tasks/lid_map.ask)
         if getattr(args, "line_up", False):
             # THE LINE-UP (--line-up; owner 2026-11-16): the user is told which way to drive until the
             # container is where the arm opens it, and nothing of the run starts but on their Open

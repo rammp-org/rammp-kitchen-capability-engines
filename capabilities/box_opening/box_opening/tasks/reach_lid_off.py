@@ -694,6 +694,9 @@ SETDOWN_LEAN_MAX_DEG = float(rp.REACH_TILTS_DEG[0])
 # by hand, which nothing times. Never an unbounded loop: each spot left also takes its own footprint
 # out of what is left to try (SpotSearch.aside).
 SETDOWN_SPOTS = 6
+# With the lid map (tasks/lid_map), the table the run measures before the press is the counter the map was planned
+# for within this (m), or the run stops there, nothing pressed: the map's carries end over that table's height
+LID_MAP_TABLE_TOL_M = 0.03
 # The run's time. The engine stops a run that is still going at its budget with a Ctrl+C, wherever
 # it is (node.RUN_BUDGET_S: 90 s, from the run's start — less a line-up made before it — under the
 # orchestrator, whose own cancel comes at 120 s; from its last go for a goal sent by hand), and a
@@ -3963,6 +3966,15 @@ def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, firs
                 % no_walk,
             )
         )
+    return setdown_after(ctx, cfg, chain, carry, quat, contact, hover, drop, world, way=way if later else None)
+
+
+def setdown_after(ctx, cfg, chain, carry, quat, contact, hover, drop, world, way=None):
+    """The legs after a carry leg `carry` that ends at `hover` with the hand at `quat`: the set-down's straight
+    lines from there (the way down to SETDOWN_SLOW_M over `contact`, where the plan has the lid meet the table, the
+    touch on to SETDOWN_PAST_M under it) and the retreat's back up. `way` (a LaterWay): a leaning set-down's way
+    down asked of it. Returns (Carry, None) or (None, why). plan_carry's, and the lid map's stored carries'
+    (lid_map.stored_carry)."""
     carry.gains = dp.COMPLIANT_GAINS
     lines = []
     q = carry.goal_joints
@@ -3979,7 +3991,7 @@ def plan_carry(ctx, cfg, q_from, drop, held=None, over_box=False, way=None, firs
             return None, "%s (%s)" % (name, why)
         lines.append([[float(v) for v in p] for p in pts])
         q = lines[-1][-1]
-    if later:
+    if way is not None:
         # a leaning hand's own body, down the lines it flies, and what stands on the table (LaterWay.descent)
         why = way.descent(drop, lines[0] + lines[1])
         if why is not None:
@@ -6156,6 +6168,19 @@ def choose_spot_before_press(ctx, cfg, runner, eyes, stroke, top_z):
     clock = RunClock(runner)
     _node, watcher, scene_fix, scene_q = eyes
     table_z = _table_z(watcher, scene_fix, ctx.cpose)
+    if lid_map_on(ctx):
+        # the user picks the spot after the lift (tasks/lid_map): before the press only that the table the run
+        # measured is the counter the map was planned for, so a map that can't be used stops nothing half done
+        off = float(table_z) - ctx.lid_map.table_z
+        runner.note("lid_spot_before", lid_map=ctx.lid_map.path, table_z=round(float(table_z), 4), map_off_m=off)
+        if abs(off) > LID_MAP_TABLE_TOL_M:
+            return "the table is at %.3f m, %+.0f mm from the %.3f m the lid map %s was planned at" % (
+                table_z,
+                1000 * off,
+                ctx.lid_map.table_z,
+                ctx.lid_map.path,
+            )
+        return None
     passed, refused, offered = SpotsPassed(), [], set()
     rest = list(pd.rest_joints(cfg))
     seeds = (look_joints(rest), rest)
@@ -6318,7 +6343,10 @@ def carry_ahead(ctx, cfg, eyes, q_end, room=None, home=False, q_grip=None):
     and this carry flies only where that spot is its own. `q_grip`: the
     joints the knob is gripped at, where the lift is not on ctx yet (the
     grip's lookahead): the table the set-down goes by (setdown_table_z).
-    Returns a CarryAhead. CarrySearch's two parts, one after the other."""
+    Returns a CarryAhead. CarrySearch's two parts, one after the other. With the lid map (lid_map_on)
+    nothing: the user picks the spot after the lift."""
+    if lid_map_on(ctx):
+        return None
     return CarrySearch(ctx, cfg, eyes, q_end, room=room, home=home, q_grip=q_grip).start().finish()
 
 
@@ -6709,6 +6737,7 @@ class RunClock:
         self.s = self.since = None
         self.from_go = False
         self.unreadable = None
+        self.paused_s = 0.0  # time the run waited on the user mid-run (pause): the engine's budget does not count it
         self._go = (None, None)  # (the record's size when it was last read, the go found in it)
         raw = (os.environ if env is None else env).get(RUN_BUDGET_ENV)
         if raw is None:
@@ -6771,7 +6800,12 @@ class RunClock:
             go = self._go_since()
             if go is not None:
                 since = go
-        return since + self.s - float(self._now())
+        return since + self.paused_s + self.s - float(self._now())
+
+    def pause(self, s):
+        """`s` seconds the run waited on the user (the lid map's pick: lid_map.ask), which the engine adds to the
+        run's budget as it waits (node.Capability._follow): no longer counted against it here either."""
+        self.paused_s += max(float(s), 0.0)
 
     def known_s(self):
         """The seconds this run is known to have: left_s() where a budget reads; None where nothing
@@ -7151,9 +7185,27 @@ def _spot_fenced(runner, choose, where):
         return why
 
 
+def lid_map_on(ctx):
+    """Whether the user picks the lid's spot on a preplanned map this run (press_demo --lid-map: tasks/lid_map):
+    then no spot is chosen or carried to by the run's own search."""
+    return getattr(ctx, "lid_map", None) is not None
+
+
+def _map_pick(search):
+    """Whether `search` is the lid map's picks (lid_map.MapPick), not a SpotSearch."""
+    from box_opening.tasks.lid_map import MapPick
+
+    return isinstance(search, MapPick)
+
+
 def choose_and_carry(ctx, cfg, runner, eyes, ahead=None):
     """_choose_spot fenced (_spot_fenced), then the carry and set-down it chose flown (_fly_carry),
-    or the lid back on the box where it chose none (put_lid_back). Returns the exit code."""
+    or the lid back on the box where it chose none (put_lid_back). With the lid map (lid_map_on): the
+    holding pose, the user's pick and its stored carry instead (lid_map.MapPick.run). Returns the exit code."""
+    if lid_map_on(ctx):
+        from box_opening.tasks.lid_map import MapPick
+
+        return MapPick(ctx, cfg, runner, eyes, ctx.lid_map, ctx.lid_hold).run()
     got = _spot_fenced(runner, lambda: _choose_spot(ctx, cfg, runner, eyes, ahead), "choosing the lid's spot")
     if isinstance(got, str):
         return put_lid_back(ctx, cfg, runner, got)
@@ -7435,6 +7487,8 @@ def put_lid_back(ctx, cfg, runner, why, search=None):
     (node.ARM_HOLDS_SAID: arm_holds, not recoverable): no `why` handed here says it."""
     from box_opening.runtime import approach
 
+    if _map_pick(search):
+        search = None  # the lid map's picks hold no map of what stands on the table: the lines' own checks
     lifted = ctx.lid_lifted
     if lifted is None or lifted.q_grip is None:
         log.info("[press_demo] STOP: %s — the arm holds the lid (no lift to retrace)" % why)
@@ -7942,6 +7996,9 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
         if search is None:
             return carry_back(ctx, cfg, runner, carry, felt)
         blind = watch is None or refused is None or refused[0] == "failed" or not (watched or {}).get("watched", True)
+        if _map_pick(search) and not blind:
+            # the lid map: back up, back to the holding pose, the spot set aside, and the user picks again
+            return search.again(carry, drop, felt)
         if blind:
             return carry_back(
                 ctx,
