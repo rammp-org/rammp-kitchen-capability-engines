@@ -103,7 +103,16 @@ def execute(motion, arm, model, plan, *, speed, max_scale=1.0, label, checkpoint
     scale = min(float(max_scale), float(speed) / max(peak, 1e-6))
     if not np.isfinite(scale) or not 0.01 <= scale <= 1.0:
         raise motion.Refused(f"{label}: required speed scale is outside the driver range")
-    mode = {} if gains is None else dict(control_mode=motion.IMPEDANCE, gains=gains, preemption=motion.LATEST_WINS)
+    mode = (
+        {}
+        if gains is None
+        else dict(
+            control_mode=motion.IMPEDANCE,
+            gains=gains,
+            preemption=motion.LATEST_WINS,
+            path_tolerance=motion.LOOSE_TOL_RAD,
+        )
+    )
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS, zip(times, qs, velocities, strict=True), speed_scale=scale, **mode
     )
@@ -128,17 +137,31 @@ def check_route(motion, model, checker, held, legs, clear_min, checkpoint=lambda
         bodies = hard if on_floor else checker.bodies
         if carrying and held is None:
             raise motion.Refused(f"{name}: held-container model missing")
-        for q in motion.dense(qs, motion.LINE_STEP_DEG):
+        samples = motion.dense(qs, motion.LINE_STEP_DEG)
+        # Exact skipping (as place_motion.check_path): a joint step dq moves no point of the arm, the gripper or the
+        # held container more than |dq| @ joint_radii(q), so after a sample with clearance d every sample until
+        # that bound adds up to d - clear_min is at least clear_min clear and need not be computed. The legs far
+        # from the oven (the transit) then cost a few samples; those near it are still checked densely. Without
+        # joint_radii/wrap in the caller's module, every sample is checked.
+        skipping = hasattr(motion, "joint_radii") and hasattr(motion, "wrap")
+        covered, margin, radii = 0.0, -1.0, None
+        for k, q in enumerate(samples):
+            if skipping and k > 0 and radii is not None:
+                covered += float(np.abs(motion.wrap(np.asarray(q) - np.asarray(samples[k - 1]))) @ radii)
+                if k < len(samples) - 1 and covered <= margin:
+                    continue
             checkpoint()
-            d = motion.finger_clearance(model.rb, q, bodies, fingers)
-            if not np.isfinite(d[0]):
+            here = motion.finger_clearance(model.rb, q, bodies, fingers)
+            if not np.isfinite(here[0]):
                 raise motion.Refused(f"{name}: non-finite arm clearance")
-            best = min(best, d)
             if carrying:
                 d = held.clearance(model.fk(q), bodies)
                 if not np.isfinite(d[0]):
                     raise motion.Refused(f"{name}: non-finite payload clearance")
-                best = min(best, d)
+                here = min(here, d)
+            best = min(best, here)
+            if skipping:
+                margin, covered, radii = float(here[0]) - clear_min, 0.0, np.asarray(motion.joint_radii(model, q))
         worst[name] = [float(best[0]), best[1]]
         if best[0] < clear_min:
             raise motion.StageFailed(
