@@ -155,7 +155,10 @@ class Arm:
         return True
 
     def gripper_state(self):
-        return types.SimpleNamespace(position=self.g)
+        return types.SimpleNamespace(position=self.g, present=True)
+
+    def ee_state(self):  # drinking's force guard and checks: nothing on the tool
+        return types.SimpleNamespace(force=np.zeros(3), torque=np.zeros(3), age_s=0.0)
 
 
 def _start(model, c, front, cfg=None, fridge=True):
@@ -199,11 +202,12 @@ def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
     out, arm = _grab(model, c, front, CFG)
     assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
     assert [m[0] for m in arm.moves] == [
-        "gripper",
-        "trajectory",
-        "trajectory",
-        "gripper",
-        "trajectory",
+        "gripper",  # closed (0.9)
+        "trajectory",  # cuRobo's plan to pre
+        "trajectory",  # drinking's fast part of the way in (0.04 m/s)
+        "trajectory",  # its slow part under the force guard (0.010 m/s)
+        "gripper",  # opened in the handle: stops at the seat
+        "trajectory",  # the lift
     ]
     lifted = model.fk(arm.q)[:3, 3]
     assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
@@ -217,10 +221,13 @@ def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model
         _grab(model, c, front, CFG, fridge=False)
 
 
-def test_the_cad_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
+def test_the_cad_cup_on_the_floor_right_of_centre_door_95_is_refused_near_a_joint_limit(model):
+    """Every arm shape clear of the door passes 2.5-3.2 deg from a joint limit on its way in and
+    up: drinking's arm_shape refuses under min_limit_margin_deg (8). Grabbed before 12-09, when
+    the shapes' joint limits were not judged."""
     front = near(0.1)  # its grasp point 0.84 m from the arm (level)
-    out, _ = _grab(model, cad_cup(front=front), front, {**CFG, **CAD})
-    assert out["lifted"] and out["seat"]["kind"] == "seated"
+    with pytest.raises(sg.GrabRefused, match="deg from its limit on the way"):
+        _grab(model, cad_cup(front=front), front, {**CFG, **CAD})
 
 
 def test_the_cad_cup_with_the_chair_further_in_is_refused_nothing_moved(model):
@@ -241,23 +248,24 @@ def test_the_cad_cup_has_no_room_on_the_top_shelf():
 
 
 def test_feasible_takes_the_staged_cup_and_refuses_it_3_5_cm_right_for_curobos_goal(model):
-    """Twin 12-08 (f316e0a): 3.5 cm right of centre, every shape at true size or cuRobo's spheres
-    in the door; 6 cm right is the first that passes both."""
+    """Twin 12-08 (f316e0a): 3.5 cm right of centre, every shape at true size, near a joint limit
+    (drinking's arm_shape) or cuRobo's spheres in the door; 6 cm right is the first that passes."""
     urdf = open(URDF).read()
     front = near(0.2)
     cfg = {**sg.PARAMS, **CFG}
     assert cg.feasible(cup(lateral=-0.06, front=front), front, cfg, None, urdf) == (True, "")
     ok, why = cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, urdf)
-    assert not ok and "cuRobo would refuse it in front of the handle" in why
+    assert not ok and "no way into the cup's handle" in why
     assert cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, None) == (True, "")
 
 
 def test_the_chair_stops_short_of_where_the_arm_folds_into_the_door(model):
     """The twin's ride went 31 cm in; there the cup 6 cm right has no shape (the forearm in the
-    door, the elbow at the user's lap); 5 cm back it has."""
+    door, the elbow at the user's lap); 10 cm back it has (5 cm back before 12-09: that shape
+    passes within 8 deg of a joint limit, drinking's arm_shape refuses it)."""
     urdf = open(URDF).read()
     cfg = {**sg.PARAMS, **CFG}
     b, why = cg.chair_stop(cup(lateral=-0.06), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
-    assert (b, why) == (pytest.approx(0.26), "")
+    assert (b, why) == (pytest.approx(0.21), "")
     b, why = cg.chair_stop(cup(lateral=-0.035), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
     assert b is None and re.search(r"move the cup \d+ cm to the right$", why), why

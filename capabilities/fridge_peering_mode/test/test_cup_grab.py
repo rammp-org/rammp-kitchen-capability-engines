@@ -218,17 +218,16 @@ def fake_drinking(handle=None, error=None, seat_at=0.52):
         R = (
             np.asarray(h.R) @ np.array([[0, 1.0, 0], [0, 0, -1.0], [-1.0, 0, 0]]).T
         )  # any level tool
-        off = {k: np.asarray(cg.SITE[f"drinking.grasp.{k}_m"]) for k in ("pre", "inside_top")}
-        return {k: (h.p + h.R @ v, R) for k, v in off.items()} | {
-            "inside_bottom": None,
-            "lifted": None,
-        }
+        keys = ("pre", "inside_bottom", "inside_top", "lifted")
+        off = {k: np.asarray(cg.SITE[f"drinking.grasp.{k}_m"]) for k in keys}
+        return {k: (h.p + h.R @ v, R) for k, v in off.items()}
 
     def seat_verdict(at, push, S):
         ok = S["stop_min"] <= at <= S["stop_max"]
         return ok, "seated" if ok else "flank", f"the fingers stopped at {at:.2f}"
 
-    seat = dict(stop_min=0.49, stop_max=0.545)
+    seat = dict(stop_min=0.49, stop_max=0.545, retry=dict(use=True, max_shift_m=0.008))
+    settings = {"seat": seat, "arm_shape": dict(use=True, min_margin_deg=28.0)}
     D = types.SimpleNamespace(
         handle=types.SimpleNamespace(prompts=["blue handle", "cup handle"], score_threshold=0.3),
         grasp=types.SimpleNamespace(
@@ -237,12 +236,12 @@ def fake_drinking(handle=None, error=None, seat_at=0.52):
             open_speed=0.2,
             open_force=0.2,
             lock_margin=0.05,
-            seat=types.SimpleNamespace(**seat),
+            min_limit_margin_deg=8.0,
         ),  # fmt: skip
     )
     return types.SimpleNamespace(
         handle=types.SimpleNamespace(find=find, grasp_poses=grasp_poses),
-        checks=types.SimpleNamespace(seat_verdict=seat_verdict, setting=lambda G, k: seat),
+        checks=types.SimpleNamespace(seat_verdict=seat_verdict, setting=lambda G, k: settings[k]),
         D=lambda: D,
         arm=lambda look: None,
         calls=calls,
@@ -395,41 +394,35 @@ def run_cup(execute=True, seat_at=0.52, plan_ok=True, look_ok=True, psi=0.0):
     return (lambda: sg.grab_selected(c, **kw)), arm, libs, looked, world
 
 
-def test_the_cup_is_grabbed_by_its_handle_lifted_and_held():
-    go, arm, libs, looked, world = run_cup()
+def test_the_way_in_the_deepest_reseat_and_the_lift_are_checked_before_anything_moves():
+    """The way in and drinking's deepest re-seat (seat.retry.max_shift_m further in) with the
+    fingers closed (0.9) against the fridge and, apart, the cup; the lift with them as they lock
+    (0.52) and closed. The pick itself (drinking's steps on this arm): test_cup_grab_drinking.py."""
+    go, arm, libs, looked, world = run_cup(execute=False)
     out = go()
     assert looked == [(("blue handle", "cup handle"), 0.3)]  # drinking's prompts at the last look
-    assert (
-        out["route"] == sg.CUP and out["lifted"] and out["seat"] == {"at": 0.52, "kind": "seated"}
-    )
-    assert arm.events == [
-        ("plan",),
-        ("gripper", 0.9),  # closed to go into the handle
-        ("trajectory", 5),  # cuRobo's plan to in front of it
-        ("line", "into the handle", 0.03),
-        ("gripper", 0.0),  # opened: the outer jaws on the window's posts
-        ("line", "the lift", cg.LIFT_SPEED_MPS),
-    ]
-    # the way in checked with the fingers closed (0.9) against the fridge and, apart, the cup;
-    # the lift with them as they lock (0.52) and closed
+    assert out["route"] == sg.CUP and out["executed"] is False
     checks = [c for c in libs.pm.checked if c != "closed"]
     assert checks == [
         ("the way in", 0.01, (0.72,), False),
         ("the way in (the cup)", 0.0, (0.72,), True),
+        ("the deepest re-seat", 0.01, (0.72,), False),
+        ("the deepest re-seat (the cup)", 0.0, (0.72,), True),
         ("the lift", 0.01, (0.414, 0.72), False),
     ]
     assert world.pushed[-1][0] == "grab" and "fridge_peering_cup0" in world.pushed[-1][1]
 
 
-def test_fingers_not_seated_in_the_handle_close_back_out_and_fail():
-    go, arm, _, _, _ = run_cup(seat_at=0.62)
-    with pytest.raises(sg.GrabFailed, match="did not lock in the cup's handle"):
-        go()
-    assert arm.events[-3:] == [
-        ("gripper", 0.0),
-        ("gripper", 0.9),
-        ("line", "out of the handle", 0.03),
-    ]
+def test_drinkings_arm_shape_order_roomy_first_then_the_roomiest():
+    why = []
+    margins = {0: 12.0, 1: 40.0, 2: 5.0, 3: 20.0, 4: None}
+
+    def judge(k, q):
+        return None if margins[k] is None else (margins[k], ("way", k))
+
+    got = [k for k, _q, _p in cg.shapes(list(range(5)), judge, 28.0, 8.0, why)]
+    assert got == [1, 3, 0]  # >= 28 nearest first, then >= 8 the roomiest first; 5 deg refused
+    assert len(why) == 1 and "5.0 deg from its limit" in why[0]
 
 
 @pytest.mark.parametrize(

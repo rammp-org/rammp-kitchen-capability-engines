@@ -142,7 +142,6 @@ PARAMS = {
     "grab_min_elbow_deg": 20.0,
     "grab_can_height_frac": 0.6,
     "grab_cup_lift_m": 0.02,
-    "grab_cup_in_mps": 0.03,
     "grab_cup_turn_ok_deg": [-5.0, 35.0],
     "grab_cup_reach_min_m": 0.60,
     "grab_cup_reach_max_m": 0.90,
@@ -217,8 +216,6 @@ def problems(cfg) -> list:
         out.append(
             "grab_cup_lift_m must be in [grab_raise_m, 0.05] (the way back keeps grab_raise_m)"
         )
-    if not 0.0 < cfg["grab_cup_in_mps"] <= 0.05:
-        out.append("grab_cup_in_mps must be in (0, 0.05] (drinking's approach_mps 0.03)")
     if not 0.0 < cfg["grab_cup_reach_min_m"] < cfg["grab_cup_reach_max_m"]:
         out.append("grab_cup_reach_min_m and grab_cup_reach_max_m must be 0 < min < max")
     if not 0.0 < cfg["grab_cup_handle_above_bottom_m"] < cfg["grab_cup_height_m"] <= 0.5:

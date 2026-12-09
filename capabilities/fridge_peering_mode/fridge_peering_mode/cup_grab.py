@@ -16,30 +16,47 @@ drinking.mug.handle_to_axis_m [0, -0.0853, 0], the cup's axis 8.5 cm to the hand
     check    the handle's face turned at most grab_cup_turn_ok_deg from facing the arm (about
              the vertical, + anticlockwise from above), and the cup to its right: else "turn the
              cup so its handle points left".
-    grasp    drinking's grasp poses (handle.grasp_poses: its offsets in the handle's frame, the
-             tool levelled, roll 90; Snorlax's site values, SITE): the fingers closed to 0.9, a
-             cuRobo plan to pre (14.5 cm in front of the window, 3.4 cm over its centre: no hover
-             above it, the shelf over it is in the way), the straight line into the window at
-             grab_cup_in_mps, the fingers opened (0.0, slowly) so their outer faces lock on the
-             window's posts, the stop position judged by drinking's seat_verdict
-             (drinking.grasp.seat), then straight up grab_cup_lift_m (a cm or two: the cup's
-             bottom clears the shelf's lip; the chair backs it out, wheels first, as a can).
-    checks   every in-fridge line (in, up) is planned by dense IK (microwave_grab's plan_line)
-             and checked at true size (place_motion.Checker: the arm's and the 2F-85's meshes)
-             against the fridge, the door and the shelves (PATH_CLEAR_M) with the fingers closed,
-             and the line in also against the cup itself (an octagon round it: no contact). The
-             plan to pre is cuRobo's, its world the fridge's boxes, the shelves and the cup. With
-             a body check on the arm (move_guard.GuardedArm) the plan and both lines are checked
-             against the user and the seat before anything moves.
+    grasp    drinking's pick from "above" on (rammp_drinking/actions.py pick_up at 40697ba), its own
+             functions run on this arm (_DrinkArm, _Force, _grip): drinking's grasp poses
+             (handle.grasp_poses: its offsets in the handle's frame, the tool levelled, roll 90;
+             Snorlax's 12-07 site values, SITE); the fingers closed to gripper_closed 0.9; a cuRobo
+             plan to pre (14.5 cm in front of the window, 3.4 cm over its centre), not to rise_m
+             above it and straight down (the shelf over the cup is in the way: rise_m 0); into the
+             window by actions._insert (approach_fast_mps 0.04 unguarded until the closed
+             fingertips are slow_within_m 3 cm off the handle's face, then approach_mps 0.010 under
+             rammp_feeding's ForceGuard, insert_guard_n 2.5 N back along the way in or across it:
+             a hit backs out to pre); up to inside_top (no move: inside_bottom = inside_top on
+             Snorlax); the hold, pick_up's own loop: actions._open_in_handle (open 0.0 at
+             open_speed / open_force 0.2, the fingers' rest by hold_settle, open_hold's force
+             when they open fully), actions._seat (seat_verdict: 0.49-0.545 seated), the seat's
+             retry (closed and opened in place up to 3 times, then actions._reseat 4 mm deeper or
+             shallower under the insert's guard, at most 3 depths, 8 mm), actions._seat_fail
+             (closed, backed out to pre); the lift straight up grab_cup_lift_m (a cm or two, not
+             drinking's lifted_m 0.30 m: the cup's bottom clears the shelf's lip; the chair backs
+             it out, wheels first, as a can) at lift_mps, after actions._lift_still where the
+             fingers opened fully (open_hold) or lift_check is on; actions.check_held at its end.
+    checks   every line is planned by dense IK (microwave_grab's plan_line) and checked at true size
+             (place_motion.Checker: the arm's and the 2F-85's meshes) against the fridge, the door
+             and the shelves (PATH_CLEAR_M), the lines with the empty fingers also against the
+             cup itself (an octagon round it: no contact): before anything moves (pre, the way in
+             and the deepest re-seat, the lift; the arm shape at pre the nearest whose whole way
+             keeps drinking's arm_shape.min_margin_deg 28 from every joint limit, else the
+             roomiest at least min_limit_margin_deg 8), and again for each line as it is sent. The
+             plan to pre is cuRobo's, its world the fridge's boxes, the shelves and the cup. With a
+             body check on the arm (move_guard.GuardedArm) the plan and the lines are checked
+             against the user and the seat before anything moves, and every move as it is sent.
 
 Refusals (GrabRefused: nothing moved) say what to do; a failure after the arm moved (GrabFailed)
-leaves the fingers closed and backed out of the handle where that is possible, the arm holding.
+leaves the fingers closed and backed out of the handle where drinking's own failure does (a miss,
+a seat outside the band, a force stop on the way in), the arm holding; drinking's message kept.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -63,16 +80,29 @@ STRAW_THICK_M = 0.025  # the straw and its bracket across
 HANDLE_RING_M = (0.03, 0.15)
 HANDLE_RING_UP_M = 0.03
 # drinking's settings this grab runs with: Snorlax's site file (docs/snorlax-site.md, the values
-# its 2026-12-07 picks ran with), over drinking's config/drinking.yaml
+# its 2026-12-07 picks ran with), over drinking's config/drinking.yaml. rammp-feeding's
+# config/machines/snorlax.yaml has other grasp offsets (inside_top_m [0.032, 0, 0.048], ...): they
+# are for the CAD cup (the black tumbler); the site file's local.yaml overrode them for this cup.
 SITE = {
     "drinking.handle.window_m": [0.107, 0.064],
     "drinking.handle.inlier_m": 0.12,
     "drinking.grasp.pre_m": [0.0343, 0.0067, 0.145],
     "drinking.grasp.inside_bottom_m": [0.0343, 0.0067, 0.012],
     "drinking.grasp.inside_top_m": [0.0343, 0.0067, 0.012],
+    "drinking.grasp.lifted_m": [0.3373, 0.0067, 0.012],  # (not run: the lift is grab_cup_lift_m)
     "drinking.grasp.gripper_closed": 0.9,
     "drinking.grasp.open_speed": 0.2,
     "drinking.grasp.open_force": 0.2,
+    "drinking.grasp.gripper_force": 0.2,
+    "drinking.grasp.gripper_speed": 0.2,
+    "drinking.grasp.approach_mps": 0.010,
+    "drinking.grasp.seat.max_up_n": 10.0,
+    "drinking.lift_check.use": False,
+    "drinking.touch_bar.use": False,
+    # NOT Snorlax's (0.20): drinking's planned path ends rise_m above pre and goes straight down,
+    # and its way out of the handle goes back up rise_m. In the fridge the shelf over the cup is
+    # in the way: the plan ends at pre, and the way out ends there
+    "drinking.grasp.rise_m": 0.0,
 }
 # rammp_feeding's state folder for the library (it reads its site file there): an empty one, so
 # nothing of Snorlax's feeding site leaks in. RAMMP_* set only where the process has none.
@@ -81,14 +111,11 @@ PATH_CLEAR_M = 0.01  # the true-size boxes (shelf_grab.PATH_CLEAR_M)
 CUP_CLEAR_M = 0.0  # the closed fingers pass the cup's wall (by design: the window's post is 8.5 mm
 #                   off it); the octagon is up to 8 % past the cylinder
 LINE_SPEED_MAX = 1.0
-LIFT_SPEED_MPS = 0.03
-HELD_TOL = 0.05  # drinking.grasp.held_check.tol: the fingers this far from where they stopped
-GRIP_FORCE = 0.2  # drinking.grasp.gripper_force (Snorlax)
-GRIP_SPEED = 0.2
+ARRIVED_M = 0.002  # rammp_feeding's motion.arrived_m: a straight line this short is no move
 
 
 class _Libs(SimpleNamespace):
-    """rammp_drinking's handle and pick_checks, its D(), microwave_grab's motion helpers."""
+    """rammp_drinking's handle, pick_checks, actions and config, its D()."""
 
 
 _LIBS = None
@@ -103,7 +130,7 @@ def drinking():
         return _LIBS
     for k, v in (("RAMMP_STATE_DIR", STATE_DIR), ("RAMMP_NO_LOCAL", "1"), ("RAMMP_NO_DEV", "1")):
         os.environ.setdefault(k, v)
-    from rammp_drinking import config, handle, pick_checks
+    from rammp_drinking import actions, config, handle, pick_checks
     from rammp_feeding import scene
 
     for dotted, value in SITE.items():
@@ -116,7 +143,7 @@ def drinking():
         camera_in_tool_m=[0.0, 0.0, 0.0], rotation_quat_xyzw=[0.0, 0.0, 0.0, 1.0]
     )
     scene.refresh_mount()
-    _LIBS = _Libs(handle=handle, checks=pick_checks, D=config.D)
+    _LIBS = _Libs(handle=handle, checks=pick_checks, actions=actions, config=config, D=config.D)
     return _LIBS
 
 
@@ -395,15 +422,40 @@ def find_handle(item, front, cfg, look, log, lib=None):
 # ------------------------------------------------------------------ the grasp
 
 
-def lines(model, pm, q_pre, p_pre, p_in, lift_m):
-    """(the line into the window, the lift): dense IK joint waypoints (microwave_grab's
-    plan_line), each from the last one's end."""
+def lines(model, pm, q_pre, P, lift_m, into=None, deeper_m=0.0):
+    """(the way in, the deepest re-seat, the lift): dense IK joint waypoints (microwave_grab's
+    plan_line) from q_pre at drinking's pre (P: handle.grasp_poses) to inside_bottom, up to
+    inside_top (none on Snorlax: the two are equal), then from there `deeper_m` further along
+    `into` (drinking's seat retry, max_shift_m: checked, not run; [] without) and straight up
+    lift_m. Each from the last one's end; a line under ARRIVED_M is none."""
     up = np.array([0.0, 0.0, 1.0])
-    line_in = pm.plan_line(
-        model, q_pre, np.asarray(p_in) - np.asarray(p_pre), "the way into the handle"
+    way = [np.asarray(q_pre, dtype=float)]
+    legs = (
+        (P["pre"][0], P["inside_bottom"][0], "the way into the handle"),
+        (P["inside_bottom"][0], P["inside_top"][0], "up against the handle"),
     )
-    line_up = pm.plan_line(model, line_in[-1], float(lift_m) * up, "the lift")
-    return line_in, line_up
+    for a, b, name in legs:
+        d = np.asarray(b, dtype=float) - np.asarray(a, dtype=float)
+        if np.linalg.norm(d) >= ARRIVED_M:
+            way += list(pm.plan_line(model, way[-1], d, name))[1:]
+    deep = []
+    if into is not None and deeper_m >= ARRIVED_M:
+        d = float(deeper_m) * np.asarray(into, dtype=float)
+        deep = pm.plan_line(model, way[-1], d, "the deepest re-seat")
+    line_up = pm.plan_line(model, way[-1], float(lift_m) * up, "the lift")
+    return way, deep, line_up
+
+
+def chain_margin_deg(model, qs) -> float:
+    """The least distance (deg) of any limited joint from its limit along the joint path qs
+    (rammp_feeding's Arm.margin along drinking's pick_checks.chain_margin); inf without limits."""
+    limits = getattr(model, "limits", None) or ()
+    m = math.inf
+    for q in qs:
+        for v, (lo, hi) in zip(np.asarray(q, dtype=float), limits, strict=False):
+            if lo < hi:
+                m = min(m, math.degrees(min(float(v) - lo, hi - float(v))))
+    return m
 
 
 RANDOM_SEEDS = 24
@@ -437,23 +489,63 @@ SEEDS_DEG = (
 )
 
 
+def margins(lib, G) -> tuple:
+    """(drinking.grasp.arm_shape.min_margin_deg, drinking.grasp.min_limit_margin_deg): an arm shape
+    whose whole way keeps the first is taken nearest first; else the roomiest of those keeping the
+    second (actions._arm_shape's rule)."""
+    A = lib.checks.setting(G, "arm_shape")
+    return float(A["min_margin_deg"]), float(G.min_limit_margin_deg)
+
+
+def shapes(cands, judge, roomy_deg, floor_deg, why):
+    """drinking's arm_shape order over `cands` (nearest first): judge(k, q) -> (margin, paths) or
+    None (refused; why appended by it). Those keeping roomy_deg all the way in the order given,
+    then the rest at least floor_deg, the roomiest first. Yields (k, q, paths)."""
+    tight = []
+    for k, q in enumerate(cands):
+        got = judge(k, q)
+        if got is None:
+            continue
+        m, paths = got
+        if m < floor_deg:
+            why.append(
+                f"arm shape {k + 1}: a joint {m:.1f} deg from its limit on the way (drinking's "
+                f"min_limit_margin_deg {floor_deg:.0f})"
+            )
+            continue
+        if m >= roomy_deg:
+            yield k, q, paths
+        else:
+            tight.append((m, k, q, paths))
+    for _m, k, q, paths in sorted(tight, key=lambda t: -t[0]):
+        yield k, q, paths
+
+
 def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, libs=None) -> dict:
     """The cup grabbed by its handle (module doc). `look(prompts, threshold) -> (WristLook, '') or
     (None, why)`: one segmentation of the wrist camera where the arm is now. `libs`: a namespace
-    of handle, checks, D (drinking()'s) and pm, cw, take_out (microwave_grab's place_motion,
-    collision_world, take_out) to use instead of the real ones."""
-    from scipy.spatial.transform import Rotation
-
-    from .obstacles import fridge_boxes
-    from .shelf_grab import GrabFailed, GrabRefused, curobo_boxes, shelf_boxes
-
+    of handle, checks, actions, config, D (drinking()'s) and pm, cw, take_out (microwave_grab's
+    place_motion, collision_world, take_out) to use instead of the real ones."""
     if libs is None:
         from microwave_grab import collision_world, place_motion, take_out
 
         lib = drinking()
     else:
         lib, place_motion, collision_world, take_out = libs, libs.pm, libs.cw, libs.take_out
+    with drinking_log(log):
+        return _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
+                         place_motion, collision_world, take_out)  # fmt: skip
+
+
+def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib, place_motion,
+              collision_world, take_out) -> dict:  # fmt: skip
+    from scipy.spatial.transform import Rotation
+
+    from .obstacles import fridge_boxes
+    from .shelf_grab import GrabRefused, curobo_boxes, shelf_boxes
+
     D = lib.D()
+    G = D.grasp
     if look is None:
         raise GrabRefused("no wrist camera look for the cup's handle")
     seg, why = look([str(p) for p in D.handle.prompts], float(D.handle.score_threshold))
@@ -461,9 +553,9 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
         raise GrabRefused(f"the last look for the cup's handle: {why}")
     ctx.checkpoint()
     h = find_handle(item, front, cfg, seg, log, lib)
-    poses = lib.handle.grasp_poses(h)
-    p_pre, R = (np.asarray(v, dtype=float) for v in poses["pre"])
-    p_in = np.asarray(poses["inside_top"][0], dtype=float)
+    P = lib.handle.grasp_poses(h)
+    p_pre, R = (np.asarray(v, dtype=float) for v in P["pre"])
+    p_in = np.asarray(P["inside_top"][0], dtype=float)
     lift = float(cfg["grab_cup_lift_m"])
     quat = Rotation.from_matrix(R).as_quat()
     # the cup's axis from the handle seen; its bottom the scan's; its body to the scan's top (at
@@ -479,9 +571,12 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
     cup = cup_boxes(axis, np.asarray(h.R), top=lid, straw=cup_height(cfg))
     model = place_motion.Model()
     q_now = np.asarray(arm.raw_joints(), dtype=float)
-    closed = float(D.grasp.gripper_closed) * place_motion.GRIPPER_FULL_RAD
-    seated = 0.5 * (float(D.grasp.seat.stop_min) + float(D.grasp.seat.stop_max))
+    closed = float(G.gripper_closed) * place_motion.GRIPPER_FULL_RAD
+    seat = lib.checks.setting(G, "seat")
+    seated = 0.5 * (float(seat["stop_min"]) + float(seat["stop_max"]))
     seated *= place_motion.GRIPPER_FULL_RAD
+    deeper = float(seat["retry"]["max_shift_m"]) if seat["retry"]["use"] else 0.0
+    into = -np.asarray(h.R, dtype=float)[:, 2]
     boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
     log(
         f"grab: {item.item_id} by drinking's handle grasp: pre {np.round(p_pre, 3).tolist()}, in "
@@ -493,128 +588,438 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
     ctx.progress("plan", 0.0, "planning the way into the cup's handle")
     checker = place_motion.Checker(model, boxes)
     cup_check = place_motion.Checker(model, cup)
-    body = getattr(arm, "check_path", None)  # move_guard.GuardedArm's (the approach)
-    goal = goal_check(item, front, cfg, above, arm, log)
-    why, chosen = [], None
     try:
-        cands = pre_candidates(model, p_pre, quat, q_now, [np.radians(s) for s in SEEDS_DEG])
-        if not cands:
-            raise GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
-        for k, q_pre in enumerate(cands[:MAX_SHAPES]):
-            ctx.checkpoint()
-            try:
-                line_in, line_up = lines(model, place_motion, q_pre, p_pre, p_in, lift)
-                way_in = [q_pre, *line_in[1:]]
-                path_check(collision_world, place_motion, checker, way_in, PATH_CLEAR_M,
-                           (closed,), ctx, "the way in")  # fmt: skip
-                path_check(collision_world, place_motion, cup_check, way_in,
-                           CUP_CLEAR_M, (closed,), ctx, "the way in (the cup)")  # fmt: skip
-                path_check(collision_world, place_motion, checker, line_up, PATH_CLEAR_M,
-                           (seated, closed), ctx, "the lift")  # fmt: skip
-            except (place_motion.Refused, collision_world.InvalidGeometry) as e:
-                why.append(f"arm shape {k + 1}: {e}")
-                continue
-            g_why = goal(q_pre)
-            if g_why:
-                why.append(f"arm shape {k + 1}: {g_why}")
-                continue
-            plan = arm.plan_to_joints(q_pre, q_now) if hasattr(arm, "plan_to_joints") else None
-            if plan is not None and not plan.success:
-                why.append(f"arm shape {k + 1}: cuRobo: {plan.message}")
-                continue
-            if body is not None:
-                from .move_guard import MoveRefused
-
-                try:
-                    if plan is not None:
-                        body(
-                            plan.q,
-                            "grab: to in front of the cup's handle (cuRobo's plan)",
-                            "preview",
-                        )
-                    body(
-                        np.asarray([*line_in, *line_up[1:]]),
-                        "grab: into the handle and up",
-                        "preview",
-                    )
-                except MoveRefused as e:
-                    why.append(f"arm shape {k + 1}: the body check: {e}")
-                    continue
-            chosen = (q_pre, plan, line_in, line_up)
-            break
+        chosen = _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion,
+                         collision_world, model, checker, cup_check, P, quat, q_now, lift, into,
+                         deeper, closed, seated)  # fmt: skip
+        q_pre, plan, way_in, line_up = chosen
+        out = {
+            "executed": bool(execute),
+            "handle": h.to_json(),
+            "handle_turn_deg": round(handle_turn_deg(h.R, front), 1),
+            "pre": p_pre.round(4).tolist(),
+            "inside": p_in.round(4).tolist(),
+            "lift_m": lift,
+            "route": "drinking_handle",
+        }
+        if not execute:
+            return out
+        dar = _DrinkArm(arm, model, place_motion, collision_world, take_out, ctx, checker,
+                        cup_check, closed)  # fmt: skip
+        out.update(_pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion))
     finally:
         checker.close()
         cup_check.close()
-    if chosen is None:
-        raise GrabRefused("no way into the cup's handle: " + "; ".join(why[:4]))
-    q_pre, plan, line_in, line_up = chosen
-    out = {
-        "executed": bool(execute),
-        "handle": h.to_json(),
-        "handle_turn_deg": round(handle_turn_deg(h.R, front), 1),
-        "pre": p_pre.round(4).tolist(),
-        "inside": p_in.round(4).tolist(),
-        "lift_m": lift,
-        "route": "drinking_handle",
-    }
-    if not execute:
-        return out
+    log(f"grab: holding the cup by its handle, lifted {lift * 100:.1f} cm in the fridge")
+    return out
+
+
+def way_checks(model, pm, cw, checker, cup_check, q_pre, P, lift, into, deeper, closed, seated,
+               ctx, why, k):  # fmt: skip
+    """(the least joint-limit margin all the way, (the way in, the lift)) for the arm shape q_pre
+    at pre, or None (why appended): the way in and the deepest re-seat (lines) at true size
+    against the fridge, its door and the shelves (PATH_CLEAR_M) and the cup (CUP_CLEAR_M) with the
+    fingers closed, the lift against the first with them as they lock and closed."""
+    try:
+        way_in, deep, line_up = lines(model, pm, q_pre, P, lift, into, deeper)
+        for qs, name in ((way_in, "the way in"), (deep, "the deepest re-seat")):
+            if name != "the way in" and len(qs) < 2:
+                continue
+            path_check(cw, pm, checker, qs, PATH_CLEAR_M, (closed,), ctx, name)
+            path_check(cw, pm, cup_check, qs, CUP_CLEAR_M, (closed,), ctx, f"{name} (the cup)")
+        path_check(cw, pm, checker, line_up, PATH_CLEAR_M, (seated, closed), ctx, "the lift")
+    except (pm.Refused, cw.InvalidGeometry) as e:
+        why.append(f"arm shape {k + 1}: {e}")
+        return None
+    return chain_margin_deg(model, [*way_in, *deep, *line_up]), (way_in, line_up)
+
+
+def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision_world, model,
+            checker, cup_check, P, quat, q_now, lift, into, deeper, closed,
+            seated) -> tuple:  # fmt: skip
+    """(q_pre, cuRobo's plan to it or None, the way in, the lift): the first arm shape at pre, in
+    drinking's arm_shape order (shapes), whose way in, deepest re-seat and lift pass the true-size
+    checks, cuRobo's goal test, cuRobo and the body check. GrabRefused when none does."""
+    from .shelf_grab import GrabRefused
+
+    body = getattr(arm, "check_path", None)  # move_guard.GuardedArm's (the approach)
+    goal = goal_check(item, front, cfg, above, arm, log)
+    roomy, floor = margins(lib, lib.D().grasp)
+    why = []
+
+    def judge(k, q_pre):
+        ctx.checkpoint()
+        return way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
+                          lift, into, deeper, closed, seated, ctx, why, k)  # fmt: skip
+
+    cands = pre_candidates(model, P["pre"][0], quat, q_now, [np.radians(s) for s in SEEDS_DEG])
+    if not cands:
+        raise GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
+    for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
+        ctx.checkpoint()
+        g_why = goal(q_pre)
+        if g_why:
+            why.append(f"arm shape {k + 1}: {g_why}")
+            continue
+        plan = arm.plan_to_joints(q_pre, q_now) if hasattr(arm, "plan_to_joints") else None
+        if plan is not None and not plan.success:
+            why.append(f"arm shape {k + 1}: cuRobo: {plan.message}")
+            continue
+        if body is not None:
+            from .move_guard import MoveRefused
+
+            try:
+                if plan is not None:
+                    body(plan.q, "grab: to in front of the cup's handle (cuRobo's plan)", "preview")
+                body(np.asarray([*way_in, *line_up[1:]]), "grab: into the handle and up", "preview")
+            except MoveRefused as e:
+                why.append(f"arm shape {k + 1}: the body check: {e}")
+                continue
+        m = chain_margin_deg(model, [*way_in, *line_up])
+        if math.isfinite(m):
+            log(f"grab: arm shape {k + 1}: {m:.1f} deg from every joint limit all the way in and "
+                f"up (drinking's arm_shape {roomy:.0f}, at least {floor:.0f})")  # fmt: skip
+        return q_pre, plan, way_in, line_up
+    raise GrabRefused("no way into the cup's handle: " + "; ".join(why[:4]))
+
+
+def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion) -> dict:
+    """drinking's pick from in front of the handle to lifted (module doc), its own functions on
+    this arm. -> the out dict's seat, gripper and lifted. GrabFailed (the arm moved) or
+    GrabRefused (it did not) with drinking's message."""
     import rammp_arm
 
+    from .shelf_grab import GrabFailed, GrabRefused, _moved
+
+    A, D = lib.actions, lib.D()
     G = D.grasp
-    ctx.progress("approach", 0.1, "closing the fingers to go into the handle")
-    arm.gripper(float(G.gripper_closed), force=GRIP_FORCE, speed=GRIP_SPEED)
-    ctx.checkpoint()
-    moved = False
+    MoveError = _move_error()
+    robot = _Force(arm)
+    grip = _grip(arm, lib, ctx)
+    q_start = np.asarray(arm.raw_joints(), dtype=float)
+    out = {}
     try:
-        ctx.progress("approach", 0.2, "moving in front of the cup's handle")
+        ctx.progress("approach", 0.1, "closing the fingers to go into the handle")
+        grip(float(G.gripper_closed))
+        ctx.checkpoint()
         if plan is not None:
-            res = arm.execute_joint_trajectory(
-                rammp_arm.JOINTS,
-                zip(plan.t, plan.q, plan.qd, strict=True),
-                speed_scale=rammp_arm.GO_TO_SPEED_SCALE,
-            )
-            moved = True
+            ctx.progress("approach", 0.2, "moving in front of the cup's handle")
+            with _labelled(arm, "plan", "grab: to in front of the cup's handle"):
+                res = arm.execute_joint_trajectory(
+                    rammp_arm.JOINTS,
+                    zip(plan.t, plan.q, plan.qd, strict=True),
+                    speed_scale=rammp_arm.GO_TO_SPEED_SCALE,
+                )
             if getattr(res, "error_code", 0) != place_motion.SUCCESSFUL:
-                raise GrabFailed(
+                raise MoveError(
                     f"the move in front of the handle: {getattr(res, 'error_string', res)}"
                 )
-        ctx.checkpoint()
+            ctx.checkpoint()
+        P = lib.handle.grasp_poses(h)
         ctx.progress("approach", 0.5, "into the cup's handle")
-        speed = float(cfg["grab_cup_in_mps"])
-        take_out.run_insertion_plan(arm, model, take_out.straight_plan(model, line_in), speed,
-                                    LINE_SPEED_MAX, "into the handle")  # fmt: skip
-        moved = True
-        ctx.checkpoint()
+        A._insert(robot, dar, h, P)  # (the fast part, then the slow one under the force guard)
+        # touch_bar off (SITE): drinking's "top" step, the straight to inside_top
+        dar.straight(*P["inside_top"], float(G.approach_mps), "up against the handle",
+                     inside=("cup",), torque_stop=False)  # fmt: skip
         ctx.progress("grasp", 0.6, "opening the fingers in the handle")
-        arm.gripper(float(G.gripper_open), force=float(G.open_force), speed=float(G.open_speed))
-        at = float(arm.gripper_state().position)
-        ok, kind, words = lib.checks.seat_verdict(at, None, lib.checks.setting(G, "seat"))
-        out["seat"] = {"at": round(at, 3), "kind": kind}
-        log(f"grab: {words}")
-        if not ok:
-            arm.gripper(float(G.gripper_closed), force=GRIP_FORCE, speed=GRIP_SPEED)
-            back = list(reversed(line_in))
-            take_out.run_insertion_plan(arm, model, take_out.straight_plan(model, back), speed,
-                                        LINE_SPEED_MAX, "out of the handle")  # fmt: skip
-            raise GrabFailed(f"the fingers did not lock in the cup's handle ({words}); closed and "
-                             f"backed out in front of it")  # fmt: skip
-        ctx.checkpoint()
+        h, s, seat = hold(lib, robot, dar, h, grip, ctx)
+        out["seat"] = seat
         ctx.progress("raise", 0.8, "lifting the cup")
-        take_out.run_insertion_plan(arm, model, take_out.straight_plan(model, line_up),
-                                    LIFT_SPEED_MPS, LINE_SPEED_MAX, "the lift")  # fmt: skip
-        now = float(arm.gripper_state().position)
-        out["gripper"] = round(now, 3)
-        if abs(now - at) > HELD_TOL or now < float(G.gripper_open) + float(G.lock_margin):
-            raise GrabFailed(f"the cup is not held after the lift: the fingers at {now:.2f}, "
-                             f"{at:.2f} as they locked (held_check tol {HELD_TOL:g})")  # fmt: skip
-    except place_motion.Refused as e:
-        if moved:
+        _lift(lib, robot, dar, h, grip, s, lift)
+        A.check_held(grip.position, "at the end of the lift", s)
+        out["gripper"] = round(float(grip.position() or 0.0), 3)
+    except (MoveError, place_motion.Refused) as e:
+        if _moved(arm, q_start):
             raise GrabFailed(str(e)) from e
         raise GrabRefused(str(e)) from e
     out["lifted"] = True
-    log(f"grab: holding the cup by its handle, lifted {lift * 100:.1f} cm in the fridge")
     return out
+
+
+def hold(lib, robot, dar, h, grip, ctx) -> tuple:
+    """drinking's "hold" step, pick_up's own loop (rammp_drinking/actions.py 386-427 at 40697ba;
+    the session file's writes left out): the fingers opened in the handle (actions._open_in_handle),
+    their stop judged (actions._seat); not seated by depth, closed and opened again in place up to
+    seat.retry.jiggle_tries times, then re-seated deeper or shallower (actions._reseat_step,
+    actions._reseat) at most max_tries depths; no retry left, actions._seat_fail (closed, backed
+    out, MoveError). -> (the handle as re-seated, drinking's session values the lift's checks read,
+    {at, kind, openings, shift_m})."""
+    A, checks, G = lib.actions, lib.checks, lib.D().grasp
+    felt = A._on("touch_bar") or A._on("lift_check") or A._grasp_on("seat")
+    tries, depths, jiggles, last, shift = 0, 1, 0, None, 0.0
+    while True:
+        at, push, before, opened = A._open_in_handle(robot, dar, h, grip, felt)
+        if opened or not A._grasp_on("seat"):
+            break
+        tries += 1
+        kind = A._seat(dar, h, grip, at, push, tries)
+        if kind is None:
+            break
+        RT = checks.setting(G, "seat")["retry"]
+        if RT["use"] and kind in checks.DEPTH_KINDS and jiggles < int(RT["jiggle_tries"]):
+            jiggles += 1  # (on the frame: closed and opened again in place -- the flanks draw the
+            ctx.progress("grasp", 0.66, "adjusting the grip on the handle")  # cup onto them)
+            grip(float(G.gripper_closed))
+            continue
+        d = A._reseat_step(kind, last, depths, shift)
+        if d is None:
+            A._seat_fail(dar, h, grip, kind, at, push, tries)
+        ctx.progress("grasp", 0.66, "adjusting the grip on the handle")
+        grip(float(G.gripper_closed))
+        h = A._reseat(robot, dar, h, d)
+        shift, last, depths, jiggles = shift + d, kind, depths + 1, 0
+    s = {"holding": True, "held_at": at, "held_open": bool(opened)}
+    if push is not None:
+        s["push_n"] = push
+    if before is not None:
+        s["closed_f"] = [float(v) for v in before[:3]]
+    if opened:
+        kind = "open_hold"
+    else:
+        kind = checks.seat_verdict(at, push, checks.setting(G, "seat"))[1]
+    seat = {"at": None if at is None else round(float(at), 3), "kind": kind,
+            "openings": max(tries, 1), "shift_m": round(shift, 4)}  # fmt: skip
+    return h, s, seat
+
+
+def _lift(lib, robot, dar, h, grip, s, lift):
+    """drinking's "lift" step to grab_cup_lift_m straight up (not lifted_m: the shelf): a hold
+    with the fingers fully open (open_hold) first lifts lift_check.still_m and reads the cup's
+    weight (actions._lift_still; not felt, let go there and backed out, a miss), as does
+    lift_check (off on Snorlax); the lift refused before it moved, the cup let go where it
+    stands and the fingers backed out (actions.let_go_in_place's steps)."""
+    from .shelf_grab import GrabFailed
+
+    A, D = lib.actions, lib.D()
+    G = D.grasp
+    MoveError = _move_error()
+    up = np.array([0.0, 0.0, 1.0])
+    T0, R0 = dar.tool()
+    if s.get("held_open"):
+        try:
+            A._lift_still(robot, dar, up, s)
+        except MoveError as e:
+            if "did not rise" not in str(e):
+                raise
+            grip(float(G.gripper_closed))
+            A.out_of_handle(dar, h)
+            raise GrabFailed(
+                f"missed the handle: the fingers opened fully and {str(e).split(' -- ')[0]} -- "
+                f"closed again and backed out"
+            ) from e
+    elif A._on("lift_check") and not A._on("touch_bar") and bool(D.lift_check.get("still", True)):
+        A._lift_still(robot, dar, up, s)
+    try:
+        dar.straight(T0 + lift * up, R0, float(G.lift_mps), "the lift", inside=("table",),
+                     carrying=True, torque_stop=False)  # fmt: skip
+    except MoveError as e:
+        if "not moving" not in str(e):
+            raise
+        grip(float(G.gripper_closed))
+        A.out_of_handle(dar, h)
+        raise GrabFailed(f"{e}: let go of the cup where it stands and backed out") from e
+
+
+# ------------------------------------------------------------------ drinking's arm, on this one
+
+
+def _move_error():
+    from rammp_feeding.arm import MoveError
+
+    return MoveError
+
+
+@contextmanager
+def _labelled(arm, kind, label):
+    """move_guard.GuardedArm's labelled() where the arm has it (its move log), else nothing."""
+    if hasattr(arm, "labelled"):
+        with arm.labelled(kind, label):
+            yield
+    else:
+        yield
+
+
+@contextmanager
+def drinking_log(log):
+    """rammp_drinking's and rammp_feeding's log lines (the "rammp" logger: the handle's front face,
+    the fingers' stop, the seat, a force stop) to `log` while the grab runs."""
+    import logging
+
+    class _To(logging.Handler):
+        def emit(self, record):
+            try:
+                log("grab: drinking: " + record.getMessage().strip())
+            except Exception:  # noqa: BLE001 -- a log line never stops the grab
+                pass
+
+    lg = logging.getLogger("rammp")
+    to, level = _To(logging.INFO), lg.level
+    lg.addHandler(to)
+    if lg.getEffectiveLevel() > logging.INFO:
+        lg.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        lg.removeHandler(to)
+        lg.setLevel(level)
+
+
+class _Force:
+    """rammp_feeding's robot as its force module reads it (force.zero, force.ForceGuard):
+    ee_wrench(max_age_s, wait_s) -> (arrival, [fx fy fz tx ty tz]) from the arm driver's /ee_state
+    (the same estimate: the wrench the world applies to the tool, arm_mount's axes). The arrival
+    is when the message came (now less its age); the same message read again keeps its arrival,
+    so one reading counts once. RobotError when none is fresh or it is NaN."""
+
+    def __init__(self, arm):
+        self._arm, self._last = arm, None
+
+    def ee_wrench(self, max_age_s, wait_s=0.0):
+        from rammp_feeding.ros import RobotError
+
+        t_end = time.time() + max(0.0, float(wait_s))
+        while True:
+            try:
+                ee = self._arm.ee_state()
+            except Exception as e:
+                if not _no_reading(e):
+                    raise
+                raise RobotError(f"no force estimate on /ee_state ({e})") from e
+            age = float(getattr(ee, "age_s", 0.0) or 0.0)
+            if age <= float(max_age_s):
+                break
+            if time.time() > t_end:
+                raise RobotError(
+                    f"no fresh force estimate on /ee_state (none in the last {max_age_s:.2f} s)"
+                )
+            time.sleep(0.003)
+        w = np.r_[np.asarray(ee.force, dtype=float)[:3], np.asarray(ee.torque, dtype=float)[:3]]
+        if not np.all(np.isfinite(w)):
+            raise RobotError("the arm's force estimate (/ee_state) is NaN: the arm reports a fault")
+        t = time.time() - age
+        if self._last is not None and abs(t - self._last) < 1e-3:
+            t = self._last
+        self._last = t
+        return t, w
+
+
+def _no_reading(e) -> bool:
+    """The arm's state read failed for want of a reading (no /ee_state, or a stale one), not a
+    cancel, the action's end or an e-stop."""
+    try:
+        from capability_engine.driver_state import ArmError, StateTimeout
+    except ImportError:
+        return type(e).__name__ in ("StateTimeout", "ArmError")
+    return isinstance(e, StateTimeout) or type(e) is ArmError
+
+
+def _grip(arm, lib, ctx):
+    """drinking's grip(position, speed, force) -> where the fingers stopped (its engine's _grip:
+    drinking.grasp.gripper_speed / gripper_force where none is given, gripper_timeout_s), with
+    grip.position, the re-reader its hold_settle and held_check read."""
+    A, G = lib.actions, lib.D().grasp
+
+    def grip(position, speed=None, force=None):
+        ctx.checkpoint()
+        speed, force = lib.config.grip_args(speed, force)
+        if not arm.gripper(float(position), float(G.gripper_timeout_s), force=force, speed=speed):
+            raise _move_error()(f"the gripper: {getattr(arm, 'last_error', '') or 'refused'}")
+        return A.fingers(arm)
+
+    grip.position = lambda: A.fingers(arm)
+    return grip
+
+
+class _DrinkArm:
+    """rammp_feeding's Arm as drinking's pick steps drive it: tool() and straight(). A straight
+    line is planned by dense IK from where the arm is (microwave_grab's plan_line, the tool's
+    orientation kept: every line of the pick is at the one level grasp orientation), checked at
+    true size against the fridge, its door and the shelves (PATH_CLEAR_M) and, unless it carries
+    the cup, against the cup (CUP_CLEAR_M), with the fingers as they are, then sent as one joint
+    trajectory timed so the tool peaks at `mps` (take_out.straight_plan's minimum-jerk profile;
+    rammp_feeding's line cruises at it), through the arm's own execute_joint_trajectory (the body
+    check of move_guard.GuardedArm). `check` (a force guard) is polled as its motion monitor:
+    a reason stops the arm there. MoveError as rammp_feeding's: "REFUSED ... -- not moving",
+    "STOPPED: why", or the driver's end. Under ARRIVED_M: no move."""
+
+    def __init__(self, arm, model, pm, cw, take_out, ctx, checker, cup_check, closed):
+        self.arm, self.model, self.pm, self.cw, self.take_out = arm, model, pm, cw, take_out
+        self.ctx, self.checker, self.cup_check, self.closed = ctx, checker, cup_check, closed
+        self.sent = []  # (label, mps, points): the lines sent
+
+    def q(self):
+        return np.asarray(self.arm.raw_joints(), dtype=float)
+
+    def tool(self, q=None):
+        T = self.model.fk(self.q() if q is None else np.asarray(q, dtype=float))
+        return np.asarray(T[:3, 3], dtype=float).copy(), np.asarray(T[:3, :3], dtype=float).copy()
+
+    def _fingers(self):
+        try:
+            at = float(self.arm.gripper_state().position)
+        except Exception:  # noqa: BLE001 -- not served: checked closed
+            return self.closed
+        return min(max(at, 0.0), 1.0) * self.pm.GRIPPER_FULL_RAD
+
+    def straight(self, Tg, Rg, mps, label, inside=(), carrying=False, torque_stop=True,
+                 check=None, **kw):  # fmt: skip
+        MoveError = _move_error()
+        pm = self.pm
+        self.ctx.checkpoint()
+        q0 = self.q()
+        delta = np.asarray(Tg, dtype=float) - self.tool(q0)[0]
+        if float(np.linalg.norm(delta)) < ARRIVED_M:
+            return [q0]
+        fingers = (self._fingers(),) if not carrying else (self._fingers(), self.closed)
+        try:
+            qs = list(pm.plan_line(self.model, q0, delta, label))
+            path_check(self.cw, pm, self.checker, qs, PATH_CLEAR_M, fingers, self.ctx, label)
+            if not carrying:
+                path_check(self.cw, pm, self.cup_check, qs, CUP_CLEAR_M, fingers, self.ctx,
+                           f"{label} (the cup)")  # fmt: skip
+            plan = self.take_out.straight_plan(self.model, qs)
+            scale = _speed_scale(pm, self.model, plan, mps, label)
+        except (pm.Refused, self.cw.InvalidGeometry) as e:
+            raise MoveError(f"{label} REFUSED: {e} -- not moving") from e
+        import rammp_arm
+
+        stopped = []
+
+        def monitor():
+            why = check(None, None, None)
+            if why:
+                stopped.append(why)
+                return True
+            return False
+
+        self.sent.append((label, float(mps), len(qs)))
+        with _labelled(self.arm, "line", f"grab: {label}"):
+            res = self.arm.execute_joint_trajectory(
+                rammp_arm.JOINTS,
+                zip(plan.t, plan.q, plan.qd, strict=True),
+                speed_scale=scale,
+                **({} if check is None else {"monitor": monitor}),
+            )
+        if stopped:
+            raise MoveError(f"{label} STOPPED: {stopped[0]}")
+        code = getattr(res, "error_code", pm.SUCCESSFUL)
+        if code != pm.SUCCESSFUL:
+            raise MoveError(f"{label}: the arm driver ended it ({code} "
+                            f"{getattr(res, 'error_string', '')})")  # fmt: skip
+        time.sleep(float(getattr(pm, "SETTLE_AFTER_S", 0.0)))
+        return qs
+
+
+def _speed_scale(pm, model, plan, mps, label) -> float:
+    """take_out.run_insertion_plan's timing: the speed scale that makes the tool's fastest segment
+    `mps`; the arm must be at the plan's start."""
+    times = np.asarray(plan.t, dtype=float)
+    travel = np.asarray(pm.pose_lengths(model, plan.q), dtype=float)
+    peak = float(np.max(travel / np.maximum(np.diff(times), 1e-6)))
+    scale = min(LINE_SPEED_MAX, float(mps) / max(peak, 1e-6))
+    if scale < 0.01:
+        raise pm.Refused(f"{label}: required speed scale is below the driver minimum")
+    return scale
 
 
 def goal_check(item, front, cfg, above, arm, log):
@@ -654,8 +1059,10 @@ class _NoCtx:
 def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) -> tuple:
     """(True, '') when some arm shape takes the cup by its handle where the scan's cup puts it
     (nominal_handle: pointing left, square to the arm), checked as the grab checks it without the
-    camera and cuRobo's plan: drinking's grasp poses, the lines in and up at true size against
-    the fridge, its door, the shelves and the cup, cuRobo's goal test at pre (goal_check, with
+    camera and cuRobo's plan: drinking's grasp poses, the way in, the deepest re-seat and the
+    lift at true size against the fridge, its door, the shelves and the cup (way_checks), in
+    drinking's arm_shape order (shapes: none nearer a joint limit than min_limit_margin_deg),
+    cuRobo's goal test at pre (goal_check, with
     `urdf`) and the user and the seat (body_layers: they move with the arm, so the chair's place
     does not matter). Else (False, the first shapes' reasons). `libs` as grab_cup's."""
     from scipy.spatial.transform import Rotation
@@ -670,18 +1077,21 @@ def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) 
     else:
         lib, place_motion, collision_world = libs, libs.pm, libs.cw
     D = lib.D()
+    G = D.grasp
     cfg = {**_params(), **cfg}
     p, R = nominal_handle(item, front, cfg=cfg)
-    poses = lib.handle.grasp_poses(SimpleNamespace(p=p, R=R))
-    p_pre, Rt = (np.asarray(v, dtype=float) for v in poses["pre"])
-    p_in = np.asarray(poses["inside_top"][0], dtype=float)
+    P = lib.handle.grasp_poses(SimpleNamespace(p=p, R=R))
+    p_pre, Rt = (np.asarray(v, dtype=float) for v in P["pre"])
     lift = float(cfg["grab_cup_lift_m"])
     axis = cup_axis(item, front)
     cup = cup_boxes(axis, R, top=max(float(item.size[2]), handle_height(cfg) + 0.07),
                     straw=cup_height(cfg))  # fmt: skip
-    closed = float(D.grasp.gripper_closed) * place_motion.GRIPPER_FULL_RAD
-    seated = 0.5 * (float(D.grasp.seat.stop_min) + float(D.grasp.seat.stop_max))
+    closed = float(G.gripper_closed) * place_motion.GRIPPER_FULL_RAD
+    seat = lib.checks.setting(G, "seat")
+    seated = 0.5 * (float(seat["stop_min"]) + float(seat["stop_max"]))
     seated *= place_motion.GRIPPER_FULL_RAD
+    deeper = float(seat["retry"]["max_shift_m"]) if seat["retry"]["use"] else 0.0
+    roomy, floor = margins(lib, G)
     model = place_motion.Model()
     goal = goal_check(item, front, cfg, above, urdf, log)
     body = _body_check(log)
@@ -690,26 +1100,19 @@ def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) 
     )
     cup_check = place_motion.Checker(model, cup)
     ctx, why = _NoCtx(), []
+
+    def judge(k, q_pre):
+        return way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
+                          lift, -R[:, 2], deeper, closed, seated, ctx, why, k)  # fmt: skip
+
     try:
         quat = Rotation.from_matrix(Rt).as_quat()
         seeds = [np.radians(s) for s in SEEDS_DEG]
         cands = pre_candidates(model, p_pre, quat, seeds[0], seeds[1:])
         if not cands:
             return False, "the arm can't reach in front of the cup's handle (no IK)"
-        for k, q_pre in enumerate(cands[:MAX_SHAPES]):
-            try:
-                line_in, line_up = lines(model, place_motion, q_pre, p_pre, p_in, lift)
-                way_in = [q_pre, *line_in[1:]]
-                path_check(collision_world, place_motion, checker, way_in, PATH_CLEAR_M,
-                           (closed,), ctx, "the way in")  # fmt: skip
-                path_check(collision_world, place_motion, cup_check, way_in,
-                           CUP_CLEAR_M, (closed,), ctx, "the way in (the cup)")  # fmt: skip
-                path_check(collision_world, place_motion, checker, line_up, PATH_CLEAR_M,
-                           (seated, closed), ctx, "the lift")  # fmt: skip
-            except (place_motion.Refused, collision_world.InvalidGeometry) as e:
-                why.append(f"arm shape {k + 1}: {e}")
-                continue
-            g_why = goal(q_pre) or body(np.asarray([q_pre, *line_in[1:], *line_up[1:]]))
+        for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
+            g_why = goal(q_pre) or body(np.asarray([*way_in, *line_up[1:]]))
             if g_why:
                 why.append(f"arm shape {k + 1}: {g_why}")
                 continue
