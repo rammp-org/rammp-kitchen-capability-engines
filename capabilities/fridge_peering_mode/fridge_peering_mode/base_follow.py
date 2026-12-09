@@ -1011,7 +1011,8 @@ class ApproachViews:
             forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
         )
         if not isinstance(views._arm, GuardedArm):
-            views._arm = GuardedArm(views._arm, self.guard)
+            speed = float(cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE))
+            views._arm = GuardedArm(views._arm, self.guard, speed_scale=speed)
         # every trajectory's seconds as it is sent: the feed's grab ETA (grab_progress.py)
         self.guard.on_move = lambda s, label, kind: self._ui("grab_move", s, label)
 
@@ -2230,12 +2231,11 @@ class ApproachViews:
         cands = []
         plan = v._arm.plan_to_joints(q_goal, q_now)
         if getattr(plan, "success", False):
-            out = lv.level(plan, fridge_boxes(v._front, self._cfg), rammp_arm.GO_TO_SPEED_SCALE)
+            speed = float(self._cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE))
+            out = lv.level(plan, fridge_boxes(v._front, self._cfg), speed)
             log.info(f"look-at: {lvl.describe(out)}")
             # run at speed scale 1 by _run: timed now at the go-to pace it was levelled for
-            cands.append(
-                ("plan", "cuRobo's plan_to_joints", at_pace(out.plan, rammp_arm.GO_TO_SPEED_SCALE))
-            )
+            cands.append(("plan", "cuRobo's plan_to_joints", at_pace(out.plan, speed)))
         else:
             log.info(f"approach: no cuRobo joint plan ({getattr(plan, 'message', '')})")
         cands += [("joint path", name, path) for name, path in joint_paths(q_now, q_goal)]

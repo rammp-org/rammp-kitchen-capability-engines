@@ -75,6 +75,7 @@ WHAT_IF = {
     "near_person_mps": None,  # the move out's tool speed near the person (routes.Pace's 0.12)
 }
 LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
+GO_TO_SPEED_SCALE = 0.3  # rammp_arm's: the logged and assumed cuRobo moves ran at it
 BUDGET_S = 60.0  # Alex 12-09: the whole task, failures included, under a minute of machine time
 URDF = (CAP / "test" / "gen_1_5_arm.urdf").read_text()
 TOOL_Z = 0.134  # rammp_arm.TOOL_Z: the tool point past the flange
@@ -578,6 +579,7 @@ class ScanViews:
         self._lookup = lambda a, b: np.eye(4)
         self.lookat_q = np.asarray(routes.DIRECT_PATH_Q[0], dtype=float)
         self.lookat_joint_speed = float(cfg.get("lookat_joint_speed_rad_s", 0.0))
+        self.curobo_speed = float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
         self.kept = kept
 
     def _execute(self, plan, label, speed_scale=None, monitor=None):
@@ -654,6 +656,7 @@ class ScanViews:
             return
         phase("home: cuRobo plan", self.lat["curobo_plan"].s, "compute")
         T = self.lat["home_move_a"].s + self.lat["home_move_per_deg"].s * turn
+        T *= GO_TO_SPEED_SCALE / self.curobo_speed  # the fit's moves ran at go_to_speed_scale
         phase(f"home: move ({turn:.0f} deg)", T, "arm")
         self._raw.q = self.home_joints.copy()
 
@@ -775,7 +778,8 @@ class Grasps:
             phase("grasp: take-out plan", L["takeout_plan"].s, "compute")
             if out == "refuse":
                 raise st.GrabRefused("no take-out plan clears the shelf from here")
-            phase("grasp: take-out approach", L["takeout_approach"].s, "arm")
+            go = GO_TO_SPEED_SCALE / float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
+            phase("grasp: take-out approach", L["takeout_approach"].s * go, "arm")
             self._push_close_raise(
                 arm,
                 ctx,
@@ -796,7 +800,8 @@ class Grasps:
         if out == "refuse":
             raise st.GrabRefused("turn the cup so its handle faces the arm, then Retry")
         phase("grasp: IK + cuRobo to the pre", L["cup_plan"].s, "compute")
-        phase("grasp: to the measured pre", L["cup_pre_move"].s, "arm")
+        go = GO_TO_SPEED_SCALE / float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
+        phase("grasp: to the measured pre", L["cup_pre_move"].s * go, "arm")
         self._push_close_raise(arm, ctx, L["cup_insert"].s, L["cup_lock"].s, L["cup_lift"].s,
                                out, "the fingers did not lock in the cup's handle")  # fmt: skip
         return {"executed": True, "route": "drinking"}
@@ -1063,7 +1068,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
             forearm=a.forearm,
             forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
         )
-        views._arm = mg.GuardedArm(arm, a.guard)
+        views._arm = mg.GuardedArm(arm, a.guard, speed_scale=float(cfg["curobo_speed_scale"]))
         arm.label = lambda: views._arm._label
         a.recorder = lambda: Recorder(arm)
         p = a.pipeline

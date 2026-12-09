@@ -599,6 +599,7 @@ class _ArmMoves:
         self.lookat_max_shift = float(c.get("lookat_max_shift_m", 0.10))
         self.lookat_speed = float(c.get("lookat_speed", 0.5))
         self.lookat_joint_speed = float(c.get("lookat_joint_speed_rad_s", 0.0))
+        self.curobo_speed = float(c.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE))
         self.lookat_max_joint = math.radians(float(c.get("lookat_max_joint_deg", 90.0)))
         self.grab_execute = bool(c.get("grab_execute", True))
         self.lookat_home_tol = math.radians(float(c.get("lookat_home_tol_deg", 3.0)))
@@ -747,9 +748,7 @@ class _ArmMoves:
             res = self._arm.execute_joint_trajectory(
                 list(rammp_arm.JOINTS),
                 [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
-                speed_scale=max(
-                    0.01, rammp_arm.GO_TO_SPEED_SCALE if speed_scale is None else speed_scale
-                ),
+                speed_scale=max(0.01, self.curobo_speed if speed_scale is None else speed_scale),
                 feedback=feedback,
                 **extra,
             )
@@ -1485,9 +1484,9 @@ class _ArmMoves:
         home_joints_rad), it goes on to the preset. Each attempt and the final distance from home
         logged; refused when all fail."""
         self._base_ok()
-        speed = self._lookat_speed_scale()
         q_now = np.asarray(self._arm.raw_joints(), dtype=float)
         rev = same_turn(reverse_plan(self._lookat_plan), q_now)
+        speed = self._lookat_run_scale(rev)  # the look-at's own pace, back
         route, off = home_route(q_now, rev, self.lookat_home_tol)
         self._log.info(
             f"home: {route} (largest joint {math.degrees(off):.2f} deg from the look-at's end, "

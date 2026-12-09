@@ -223,6 +223,10 @@ PARAMS = {
     "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.5,
+    # every free cuRobo move of this capability (go-to, home, the corridor's, the take-out's) runs
+    # at this fraction of its planned speed (Alex 12-09: the microwave capability's CUROBO_SPEED,
+    # open_door.py; 0.75 was too fast there). arm.go_to_speed_scale (0.3) before
+    "curobo_speed_scale": 0.6,
     # the look-at's move timed so its largest joint peaks at this (rad/s; Alex 12-09, a trial:
     # 0.6, the look-at turned at ~0.19 before), its plan as before; 0 keeps lookat_speed's pace
     "lookat_joint_speed_rad_s": 0.6,
@@ -681,6 +685,8 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_max_shift_m must be in [0, 0.3], got {cfg['lookat_max_shift_m']}")
     if not 0.0 <= cfg["lookat_joint_speed_rad_s"] <= 1.0:
         out.append("lookat_joint_speed_rad_s must be in [0, 1]")
+    if not 0.1 <= cfg["curobo_speed_scale"] <= 0.6:
+        out.append("curobo_speed_scale must be in [0.1, 0.6] (the microwave's CUROBO_SPEED)")
     if not 0.0 < cfg["lookat_speed"] <= 1.0:
         out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
     if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:

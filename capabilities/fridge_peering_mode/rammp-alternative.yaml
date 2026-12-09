@@ -141,6 +141,7 @@ params:
   lookat_max_shift_m: 0.1
   lookat_speed: 0.5
   lookat_joint_speed_rad_s: 0.6
+  curobo_speed_scale: 0.6
   lookat_max_joint_deg: 90.0
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1

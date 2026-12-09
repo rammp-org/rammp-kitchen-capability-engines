@@ -1641,8 +1641,10 @@ def take_out_cfg(cfg, check=None) -> dict:
         # #146 552bebc's validated Gen 1.5 retrieval: the whole line in under position control
         "impedance_in": 0.0,
         "grip_open": float(cfg["grab_container_grip_open"]),
-        "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
-        "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
+        "take_approach_speed_scale": float(
+            cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE)
+        ),
+        "take_exit_speed_scale": float(cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE)),
         "motion_speed_scale": 1.0,
         "insert_speed": 0.16,
         "impedance_speed": 0.08,

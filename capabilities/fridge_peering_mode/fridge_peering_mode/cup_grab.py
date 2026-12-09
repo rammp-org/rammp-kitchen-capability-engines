@@ -738,7 +738,7 @@ def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion) -> dict:
                 res = arm.execute_joint_trajectory(
                     rammp_arm.JOINTS,
                     zip(plan.t, plan.q, plan.qd, strict=True),
-                    speed_scale=rammp_arm.GO_TO_SPEED_SCALE,
+                    speed_scale=getattr(arm, "_speed", None) or rammp_arm.GO_TO_SPEED_SCALE,
                 )
             if getattr(res, "error_code", 0) != place_motion.SUCCESSFUL:
                 raise MoveError(

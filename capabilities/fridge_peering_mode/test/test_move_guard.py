@@ -100,7 +100,7 @@ def test_the_person_rule_reads_the_unpadded_person_and_the_padded_seat():
 class FakeArm:
     def __init__(self):
         self.q = np.zeros(7)
-        self.sent, self.planned, self.streams = [], [], 0
+        self.sent, self.planned, self.streams, self.speeds = [], [], 0, []
 
     def raw_joints(self):
         return self.q.copy()
@@ -118,6 +118,7 @@ class FakeArm:
 
     def execute_joint_trajectory(self, names, points, **kw):
         self.sent.append([p[1] for p in points])
+        self.speeds.append(kw.get("speed_scale"))
         self.q = np.asarray(points[-1][1], dtype=float)
         return types.SimpleNamespace(error_code=0, error_string="")
 
@@ -763,11 +764,13 @@ def test_home_under_the_guard_is_a_checked_plan_to_the_home_joints(fake_body):
     raw.q = np.array([0.0, 0.05, 3.0, 0, 0, 0, 0])
     v = object.__new__(av._ArmMoves)
     v._arm, v._log, v.home_preset = arm, log, "home"
+    v.curobo_speed = 0.6  # node.PARAMS' curobo_speed_scale
     v._ctx = types.SimpleNamespace(checkpoint=lambda: None)
     v._base_ok = lambda: None
     v.home_joints = np.array([0.0, 0.0, -3.0, 0, 0, 0, 0])  # J3 0.28 rad the short way
     assert v._go_home() is True  # never go_to_preset (FakeArm fails the test if called)
     assert raw.planned[-1][2] == pytest.approx(-3.0 + 2 * math.pi)
+    assert raw.speeds[-1] == pytest.approx(0.6)  # curobo_speed_scale, not go_to's 0.3
     assert any("move [plan] home" in m for _, m in log.lines)
     v.home_joints = None
     assert v._go_home() is False
