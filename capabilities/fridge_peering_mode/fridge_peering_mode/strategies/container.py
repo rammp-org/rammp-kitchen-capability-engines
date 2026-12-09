@@ -180,9 +180,23 @@ class GrabContainerBrim:
                  client=None, timeout_s=DETECT_TIMEOUT_S):  # fmt: skip
         self._engine, self._server, self._frame = engine, server, frame
         self._type, self._client, self._timeout = action_type, client, float(timeout_s)
+        self.down = ""  # why the detector can't be asked, found by warm(): detect raises it at once
+        self._up = False  # warm() saw the server up
 
     def warm(self) -> None:
-        """Nothing to load here: grab_container keeps its detector warm from its own start."""
+        """grab_container keeps its detector warm from its own start; here, in the strategy's warm
+        thread while the arm moves out, the action server is waited for (SERVER_WAIT_S) so the
+        grasp does not (reviewer 12-09: 2.0 s after the arm arrived). Not up, or no engine:
+        `down` says why, and detect raises NoDetector at once."""
+        try:
+            _, client = self._action()
+        except NoDetector as e:
+            self.down = str(e)
+            return
+        if client.wait_for_server(timeout_sec=SERVER_WAIT_S):
+            self._up = True
+        else:
+            self.down = f"grab_container's node is not up ({self._server})"
 
     def _action(self):
         if self._client is None and self._engine is None:
@@ -198,8 +212,10 @@ class GrabContainerBrim:
         return self._type, self._client
 
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
+        if self.down:
+            raise NoDetector(self.down)
         kind, client = self._action()
-        if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
+        if not self._up and not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             raise NoDetector(f"grab_container's node is not up ({self._server})")
         goal = kind.Goal(action_id=DETECT_ACTION, params_json=json.dumps(detect_params(yaw_deg)))
         deadline = time.monotonic() + self._timeout
@@ -345,6 +361,9 @@ class ContainerStrategy:
             return
         self.libs()
         self.detector.warm()
+        down = getattr(self.detector, "down", "")
+        if down and not self.no_detector:  # the take-out from the grasp's start, no wait there
+            self.no_detector = down
         self._warmed.add(item.item_id)
 
     def pre_look(self, item, front, cfg, env=None) -> np.ndarray:

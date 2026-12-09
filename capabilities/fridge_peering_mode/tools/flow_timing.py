@@ -888,14 +888,18 @@ class Probe:
     """grab_container's detect_brim client with no detect_brim: its server wait, then NoDetector."""
 
     def __init__(self, lat):
-        self.lat = lat
+        self.lat, self.down = lat, ""
 
     def warm(self):
-        pass
+        """GrabContainerBrim.warm: the server waited for in the warm thread, not up."""
+        CLOCK.advance(self.lat["detect_probe"].s)
+        self.down = "grab_container's node is not up"
 
     def detect(self, yaw_deg, checkpoint, log):
         from fridge_peering_mode.strategies import container as sc
 
+        if self.down:
+            raise sc.NoDetector(self.down)
         phase("grasp: detect_brim probe", self.lat["detect_probe"].s, "wait")
         raise sc.NoDetector("grab_container's node has no detect_brim")
 

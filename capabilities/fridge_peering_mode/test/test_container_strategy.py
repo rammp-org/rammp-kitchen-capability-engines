@@ -616,3 +616,26 @@ def test_problems():
     assert ct.problems(CFG_C) == []
     bad = {**CFG_C, "grab_container_brim_offset_m": [0.0, 0.1], "grab_container_look_up_m": 0.01}
     assert len(ct.problems(bad)) == 2
+
+
+def test_the_servers_wait_is_in_warm_and_a_node_found_down_there_costs_the_grasp_nothing():
+    waits = []
+
+    class Counting(Client):
+        def wait_for_server(self, timeout_sec):
+            waits.append(timeout_sec)
+            return self.up
+
+    up = ct.GrabContainerBrim(frame="arm_mount", action_type=Kind,
+                              client=Counting(Result(Result.STATUS_SUCCESS, PAYLOAD)))  # fmt: skip
+    up.warm()
+    up.detect(0.0, lambda: None, lambda s: None)
+    assert waits == [ct.SERVER_WAIT_S]  # in warm only
+    down = ct.GrabContainerBrim(action_type=Kind, client=Counting(up=False))
+    down.warm()
+    with pytest.raises(ct.NoDetector, match="not up"):
+        down.detect(0.0, lambda: None, lambda s: None)
+    assert waits == [ct.SERVER_WAIT_S] * 2  # warm's; detect did not wait again
+    no_engine = ct.GrabContainerBrim()
+    no_engine.warm()
+    assert "no engine" in no_engine.down
