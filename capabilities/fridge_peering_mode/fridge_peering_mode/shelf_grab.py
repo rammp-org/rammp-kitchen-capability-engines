@@ -310,12 +310,19 @@ def gripper_ahead(grasp, arm, item, front, cfg) -> tuple:
 
 
 @lru_cache(maxsize=2)
-def _gripper(urdf: str):
+def tool_model(urdf: str):
+    """#142's route_check.ToolModel of the arm (its IK and FK), built once per model (the grab
+    pipeline's can warms it while the arm moves out: presolve_here's push and raise use it)."""
     from grab_container import route_check
 
+    return route_check.ToolModel(urdf)
+
+
+@lru_cache(maxsize=2)
+def _gripper(urdf: str):
     from .pre_grasp import Gripper
 
-    return Gripper(urdf, route_check.ToolModel(urdf).fk)
+    return Gripper(urdf, tool_model(urdf).fk)
 
 
 def back_wall_fit(item, front, cfg, ahead=GRIPPER_AHEAD_M):
@@ -1087,7 +1094,7 @@ def presolve_here():
         from . import pre_grasp
 
         t0 = _time.monotonic()
-        model = route_check.ToolModel(urdf)
+        model = tool_model(urdf)
         pre, quat = targets[0]
         w = pre_grasp.wrist(grasp, route_check, stream, model, np.asarray(q_now, dtype=float),
                             pre, quat, np.asarray(p_grasp, dtype=float), float(raise_m),

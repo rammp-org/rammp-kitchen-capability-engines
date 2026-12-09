@@ -1,0 +1,423 @@
+"""The grab pipeline's move out (docs/grab-pipeline-spec.md, step 1): the arm from the fridge look
+to the item's pre-look pose on a route computed and body-checked before Grab is pressed, so the arm
+moves the moment it is.
+
+    plan(...)     one route (pure, nothing moves): the guided route Alex hand-guided on 12-09 in
+                  float (DIRECT_PATH_Q, the look-at to the can, arm joints), its tool positions
+                  followed to PRE_LOOK_LEAD_M short of the pre-look pose along the arm's x: the
+                  guided joints for the first DIRECT_LEVEL_FROM of the way, then the chain's local
+                  IK every KNOT_M with the gripper rolled level over DIRECT_ROLL_SPAN (Alex's
+                  "twisted wrist" is its roll; levelling its pitch took the elbow onto the lap,
+                  run 8); then a straight leg to the pre-look pose itself (the can's: #142's own
+                  pre-grasp, so its pre-grasp IK search is skipped). Paced knot by knot (the tool
+                  at most DIRECT_SPEED_MPS, no joint past JOINT_SPEED_RAD_S), min-jerk over all.
+                  A pre-look pose past the guided route's reach by more than DIRECT_DRIVE_MIN_M:
+                  no route; the chair drives in first (the pipeline's drive prompt).
+    RouteCache    every item's route, from where the arm will be when Grab is pressed on it (the
+                  item's pan twitch goal, else the look-at's end), computed in a thread after the
+                  scan and checked by the move guard as it will be sent (move_guard remembers it:
+                  the same path is not checked again at the press).
+
+This is ApproachViews._direct of 12-09 (robot runs 17 and 24 brought the can home) split in two:
+the same route, but planned and checked while the user is still choosing.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
+
+from . import body_layers
+from . import geometry as geo
+
+# Alex's hand-guided path 12-09 (bag jog2, float): the look-at to the can on its shelf, the
+# fingers round it; joints (rad) every <= 0.03 rad. The move out follows it (plan)
+DIRECT_PATH_Q = (
+    (0.4824, -1.9891, -2.9968, -2.1127, -0.3492, -1.3539, 1.6739),
+    (0.5007, -1.9574, -3.0117, -2.1127, -0.3541, -1.3319, 1.6739),
+    (0.5077, -1.9271, -3.0145, -2.1127, -0.3558, -1.3176, 1.6739),
+    (0.5106, -1.8947, -3.0147, -2.1127, -0.3567, -1.3021, 1.6739),
+    (0.5106, -1.8600, -3.0146, -2.1127, -0.3579, -1.2860, 1.6739),
+    (0.5105, -1.8280, -3.0135, -2.1127, -0.3586, -1.2710, 1.6739),
+    (0.5104, -1.7954, -3.0121, -2.1127, -0.3596, -1.2559, 1.6739),
+    (0.5100, -1.7617, -3.0111, -2.1127, -0.3606, -1.2406, 1.6739),
+    (0.5088, -1.7269, -3.0103, -2.1125, -0.3623, -1.2245, 1.6739),
+    (0.5070, -1.6952, -3.0103, -2.1104, -0.3642, -1.2100, 1.6739),
+    (0.5064, -1.6628, -3.0103, -2.1060, -0.3674, -1.1956, 1.6740),
+    (0.5059, -1.6298, -3.0103, -2.1007, -0.3713, -1.1809, 1.6740),
+    (0.5056, -1.5966, -3.0103, -2.0954, -0.3757, -1.1663, 1.6740),
+    (0.5056, -1.5624, -3.0105, -2.0901, -0.3804, -1.1517, 1.6743),
+    (0.5056, -1.5296, -3.0115, -2.0855, -0.3849, -1.1377, 1.6745),
+    (0.5056, -1.4967, -3.0132, -2.0818, -0.3892, -1.1240, 1.6753),
+    (0.5056, -1.4644, -3.0158, -2.0790, -0.3933, -1.1106, 1.6767),
+    (0.5056, -1.4324, -3.0191, -2.0761, -0.3973, -1.0980, 1.6786),
+    (0.5056, -1.4002, -3.0230, -2.0722, -0.4015, -1.0851, 1.6812),
+    (0.5057, -1.3677, -3.0284, -2.0667, -0.4065, -1.0724, 1.6839),
+    (0.5057, -1.3356, -3.0350, -2.0602, -0.4123, -1.0595, 1.6867),
+    (0.5057, -1.3026, -3.0424, -2.0528, -0.4188, -1.0465, 1.6894),
+    (0.5057, -1.2696, -3.0499, -2.0451, -0.4256, -1.0339, 1.6919),
+    (0.5057, -1.2369, -3.0570, -2.0368, -0.4323, -1.0214, 1.6943),
+    (0.5056, -1.2050, -3.0638, -2.0284, -0.4390, -1.0099, 1.6965),
+    (0.5056, -1.1734, -3.0706, -2.0197, -0.4455, -0.9989, 1.6985),
+    (0.5048, -1.1420, -3.0769, -2.0105, -0.4518, -0.9878, 1.7004),
+    (0.5036, -1.1104, -3.0820, -2.0004, -0.4578, -0.9768, 1.7018),
+    (0.5023, -1.0791, -3.0859, -1.9898, -0.4634, -0.9661, 1.7030),
+    (0.5008, -1.0482, -3.0900, -1.9792, -0.4686, -0.9557, 1.7040),
+    (0.4992, -1.0168, -3.0949, -1.9683, -0.4738, -0.9453, 1.7051),
+    (0.4986, -0.9839, -3.1009, -1.9573, -0.4790, -0.9346, 1.7057),
+    (0.4985, -0.9502, -3.1078, -1.9457, -0.4841, -0.9239, 1.7059),
+    (0.4980, -0.9187, -3.1138, -1.9345, -0.4888, -0.9141, 1.7060),
+    (0.4977, -0.8843, -3.1203, -1.9212, -0.4930, -0.9028, 1.7064),
+    (0.4977, -0.8508, -3.1278, -1.9073, -0.4971, -0.8915, 1.7065),
+    (0.4977, -0.8204, -3.1349, -1.8958, -0.5005, -0.8817, 1.7065),
+    (0.4977, -0.7900, -3.1426, -1.8853, -0.5038, -0.8733, 1.7065),
+    (0.4976, -0.7555, -3.1514, -1.8740, -0.5070, -0.8656, 1.7065),
+    (0.4967, -0.7230, -3.1611, -1.8626, -0.5099, -0.8596, 1.7064),
+    (0.4967, -0.6904, -3.1673, -1.8431, -0.5116, -0.8514, 1.7058),
+    (0.4967, -0.6569, -3.1679, -1.8253, -0.5119, -0.8428, 1.7050),
+    (0.4967, -0.6256, -3.1722, -1.8138, -0.5119, -0.8366, 1.7041),
+    (0.4967, -0.5947, -3.1745, -1.8018, -0.5120, -0.8270, 1.7025),
+    (0.4967, -0.5637, -3.1770, -1.7808, -0.5159, -0.7975, 1.6979),
+    (0.4951, -0.5398, -3.1889, -1.7670, -0.5224, -0.7671, 1.6948),
+    (0.4906, -0.5143, -3.2061, -1.7595, -0.5298, -0.7351, 1.6931),
+    (0.4857, -0.4890, -3.2255, -1.7568, -0.5370, -0.7020, 1.6922),
+    (0.4804, -0.4658, -3.2448, -1.7558, -0.5431, -0.6691, 1.6922),
+    (0.4740, -0.4420, -3.2653, -1.7551, -0.5490, -0.6344, 1.6922),
+    (0.4688, -0.4209, -3.2827, -1.7541, -0.5534, -0.6027, 1.6922),
+    (0.4639, -0.4002, -3.3002, -1.7506, -0.5570, -0.5694, 1.6924),
+    (0.4589, -0.3819, -3.3174, -1.7442, -0.5599, -0.5349, 1.6929),
+    (0.4544, -0.3629, -3.3357, -1.7362, -0.5619, -0.5006, 1.6938),
+    (0.4518, -0.3457, -3.3504, -1.7281, -0.5628, -0.4702, 1.6946),
+    (0.4503, -0.3246, -3.3655, -1.7188, -0.5628, -0.4359, 1.6954),
+    (0.4502, -0.2996, -3.3778, -1.7109, -0.5616, -0.4018, 1.6964),
+    (0.4500, -0.2757, -3.3899, -1.7013, -0.5593, -0.3686, 1.6971),
+    (0.4492, -0.2519, -3.4030, -1.6888, -0.5560, -0.3352, 1.6977),
+    (0.4473, -0.2289, -3.4163, -1.6748, -0.5521, -0.3032, 1.6983),
+    (0.4443, -0.2043, -3.4301, -1.6608, -0.5467, -0.2717, 1.6985),
+    (0.4409, -0.1770, -3.4435, -1.6472, -0.5407, -0.2405, 1.6987),
+    (0.4364, -0.1486, -3.4579, -1.6330, -0.5336, -0.2100, 1.6989),
+    (0.4302, -0.1185, -3.4727, -1.6154, -0.5260, -0.1792, 1.6989),
+    (0.4246, -0.0872, -3.4857, -1.5961, -0.5177, -0.1490, 1.6990),
+    (0.4197, -0.0568, -3.4967, -1.5752, -0.5090, -0.1196, 1.6990),
+    (0.4141, -0.0227, -3.5072, -1.5494, -0.4988, -0.0864, 1.6990),
+    (0.4080, 0.0106, -3.5158, -1.5254, -0.4884, -0.0555, 1.6990),
+    (0.4009, 0.0423, -3.5229, -1.5041, -0.4779, -0.0270, 1.6990),
+    (0.3917, 0.0758, -3.5291, -1.4821, -0.4661, 0.0014, 1.6990),
+    (0.3815, 0.1068, -3.5352, -1.4599, -0.4544, 0.0268, 1.6989),
+    (0.3693, 0.1381, -3.5391, -1.4327, -0.4418, 0.0536, 1.6989),
+    (0.3578, 0.1697, -3.5398, -1.4022, -0.4288, 0.0844, 1.6989),
+    (0.3488, 0.2000, -3.5397, -1.3805, -0.4190, 0.1106, 1.6989),
+    (0.3356, 0.2315, -3.5386, -1.3556, -0.4113, 0.1378, 1.6989),
+    (0.3238, 0.2625, -3.5347, -1.3287, -0.4060, 0.1650, 1.6989),
+    (0.3143, 0.2898, -3.5304, -1.2975, -0.4041, 0.1894, 1.6989),
+    (0.3042, 0.3174, -3.5292, -1.2669, -0.4040, 0.2082, 1.6989),
+    (0.2942, 0.3475, -3.5275, -1.2367, -0.4023, 0.2188, 1.6988),
+    (0.2798, 0.3611, -3.5205, -1.2285, -0.3997, 0.2497, 1.6987),
+    (0.2619, 0.3913, -3.5212, -1.2154, -0.4007, 0.2752, 1.6987),
+    (0.2580, 0.4214, -3.5217, -1.2194, -0.4013, 0.2850, 1.6975),
+    (0.2593, 0.4212, -3.5204, -1.2378, -0.3938, 0.2857, 1.6974),
+)
+
+# the route stops this far short of the pre-look pose along the arm's x, then a straight leg to it
+# (12-09: the guided route stopped 12 cm short of the can's grasp point, #142's pre-grasp is 8 cm
+# along its 10-deg nose-down approach short of it: 12 - 7.9 cm)
+PRE_LOOK_LEAD_M = 0.04
+# the wrist levelled between these fractions of the guided route (offline from run 7's look-at:
+# from the start J4 met its limit at 22%; 0.5-0.8 solves with at most 1.7 deg a 5 mm knot, J6 42)
+DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
+DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
+KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm
+DIRECT_SPEED_MPS = 0.12  # the tool's speed along the route (min-jerk mean)
+JOINT_SPEED_RAD_S = 0.4  # ... and its largest joint's
+# Alex 12-09 ("we already have the implementation to drive closer during the grab"): a pre-look
+# pose past the guided route's reach by more than this: the chair drives in (the session's
+# drive-in: the arm held, the fences, auto_grab) by the excess (plus the extra), then the route
+DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.01
+AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
+START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
+
+
+def _wrapped(dq):
+    """A joint step with the continuous joints' wrapped to (-pi, pi]."""
+    dq = np.array(dq, dtype=float)
+    c = list(body_layers.CONTINUOUS)
+    dq[c] = (dq[c] + math.pi) % (2 * math.pi) - math.pi
+    return dq
+
+
+def rolled(R):
+    """R turned about its z (the tool's approach) until its x is level (Alex's first jog)."""
+    z, x = R[:, 2], R[:, 0]
+    h = np.cross(np.array([0.0, 0.0, 1.0]), z)
+    h /= np.linalg.norm(h)
+    h = h if float(x @ h) >= 0.0 else -h
+    ang = math.atan2(float(np.cross(x, h) @ z), float(x @ h))
+    return Rotation.from_rotvec(z * ang).as_matrix() @ R
+
+
+@dataclass
+class Route:
+    """A move out (plan). `path` None when there is none (`why`); `excess_m` > 0: the pre-look
+    pose is that far (along the chair's forward axis) past the guided route's reach."""
+
+    q0: np.ndarray
+    path: object = None  # base_follow.JointPath, timed, at rest at both ends
+    why: str = ""
+    excess_m: float = 0.0
+    at_pre_look: bool = False  # it ends on the pre-look pose (else at the guided route's end)
+    leg_why: str = ""  # why it does not (no leg to it)
+    T_end: np.ndarray | None = None  # the tool pose it ends on (the chain's base frame)
+    knots: list = field(default_factory=list)  # [(s, joints)]
+    length_m: float = 0.0
+    checked: object = None  # the guard's check of path.q (body_layers.PathCheck)
+    seconds: float = 0.0  # to plan and check
+
+
+def plan(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint=lambda: None, log=lambda s: None):
+    """The route from joints q0 to the tool pose T_pre_S (arm_mount; module docstring). `lv`: the
+    arm chain (level.Level; its "camera" T_cam_G from the tool), T_B_S: arm_mount in the chain's
+    base frame, fwd_S the chair's forward axis in arm_mount. Pure: nothing moves, nothing is
+    checked against the body (RouteCache does that)."""
+    from .base_follow import timed_path
+
+    t0 = time.monotonic()
+    q0 = np.asarray(q0, dtype=float)
+    T_cam_G = np.asarray(T_cam_G, dtype=float)
+    T_G_cam = geo.invert_transform(T_cam_G)
+    T_pre = np.asarray(T_B_S, dtype=float) @ np.asarray(T_pre_S, dtype=float)
+    p_t = T_pre[:3, 3]
+    T_look = lv.cameras(q0[None])[0] @ T_cam_G
+    path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
+    tools = lv.cameras(path_q) @ T_cam_G
+    fwd_B = np.asarray(T_B_S, dtype=float)[:3, :3] @ np.asarray(fwd_S, dtype=float)
+    reach_x = float(tools[-1, 0, 3]) + PRE_LOOK_LEAD_M
+    excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
+    out = Route(q0=q0, excess_m=excess)
+    if excess > DIRECT_DRIVE_MIN_M:
+        out.why = (
+            f"the pre-look pose is {excess * 100:.0f} cm past the guided route's reach: the "
+            f"chair drives in first"
+        )
+        out.seconds = time.monotonic() - t0
+        return out
+    # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
+    # shelf in float: the can taken at its foot twisted and fell): it stops short of the pose
+    m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - PRE_LOOK_LEAD_M)))
+    pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3]])
+    s_all = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+    total = float(s_all[-1])
+    pq = np.vstack([q0, path_q[:m]])  # the guided joints at pts
+
+    def pq_at(sk):
+        return np.array([np.interp(sk, s_all, pq[:, i]) for i in range(pq.shape[1])])
+
+    # run 8: levelling the pitch too took the elbow onto the lap; Alex's twisted wrist is its
+    # roll. Up to DIRECT_LEVEL_FROM of the way the guided path's own joints; from there the guided
+    # tool's orientation rolled level over the next DIRECT_ROLL_SPAN of the rest, the chain's
+    # local IK every KNOT_M seeded on the guided joints' own step
+    j = max(1, min(int(np.searchsorted(s_all, DIRECT_LEVEL_FROM * total)), m))
+    knots = [(0.0, q0.copy())]
+    for i in range(1, j + 1):
+        prev = knots[-1][1]
+        knots.append((float(s_all[i]), prev + _wrapped(np.asarray(pq[i]) - prev)))
+    q = knots[-1][1].copy()
+    s0 = float(s_all[j])
+    n_k = max(2, int(math.ceil((total - s0) / KNOT_M)))
+    sp = s0
+    for k in range(1, n_k + 1):
+        if k % 20 == 0:
+            checkpoint()
+        sk = s0 + (total - s0) * k / n_k
+        p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
+        R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
+        f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * DIRECT_ROLL_SPAN))
+        R_k = Slerp([0.0, 1.0], Rotation.from_matrix([R_p, rolled(R_p)]))(f).as_matrix()
+        seed = q + (pq_at(sk) - pq_at(sp))
+        got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, seed)
+        if got_q is None:
+            out.why = f"the guided route: no local IK {sk / total:.0%} of the way ({gwhy})"
+            break
+        got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
+        jump = np.abs(got_q - q)
+        if math.degrees(float(jump.max())) > DIRECT_KNOT_JUMP_DEG:
+            out.why = (
+                f"the guided route: J{int(jump.argmax()) + 1} jumps "
+                f"{math.degrees(float(jump.max())):.0f} deg {sk / total:.0%} of the way"
+            )
+            break
+        knots.append((sk, got_q))
+        q, sp = got_q, sk
+    log(
+        f"route: the guided route, level: {total * 100:.0f} cm through {m} of its "
+        f"{len(path_q)} knots" + (f": {out.why}" if out.why else "")
+    )
+    if out.why:
+        out.seconds = time.monotonic() - t0
+        return out
+    # Alex 12-09 ("why does the IK take so long? just use stream velocity"): on to the pre-look
+    # pose itself, the chain's local IK every KNOT_M, the orientation turned to its own. No leg (no
+    # IK, a flip): the route ends where the guided route does (the strategy's own search from there)
+    T_last = lv.cameras(q[None])[0] @ T_cam_G
+    L = float(np.linalg.norm(T_pre[:3, 3] - T_last[:3, 3]))
+    n_l = max(2, int(math.ceil(L / KNOT_M)))
+    slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T_last[:3, :3], T_pre[:3, :3]]))
+    leg, qq = [], q.copy()
+    for k in range(1, n_l + 1):
+        f = k / n_l
+        p_k = T_last[:3, 3] + f * (T_pre[:3, 3] - T_last[:3, 3])
+        got_q, gwhy = lv.goal(geo.make_transform(slerp(f).as_matrix(), p_k) @ T_G_cam, qq)
+        if got_q is None:
+            out.leg_why = f"no local IK {f:.0%} of the way ({gwhy})"
+            break
+        got_q = qq + _wrapped(np.asarray(got_q, dtype=float) - qq)
+        jump = float(np.max(np.abs(got_q - qq)))
+        if math.degrees(jump) > DIRECT_KNOT_JUMP_DEG:
+            out.leg_why = f"a joint jumps {math.degrees(jump):.0f} deg {f:.0%} of the way"
+            break
+        leg.append((total + L * f, got_q))
+        qq = got_q
+    if out.leg_why:
+        log(f"route: no leg to the pre-look pose ({out.leg_why}): it ends at the guided route's")
+    else:
+        ang = math.degrees(Rotation.from_matrix(T_last[:3, :3].T @ T_pre[:3, :3]).magnitude())
+        log(f"route: on {L * 100:.1f} cm to the pre-look pose, the gripper turning {ang:.0f} deg")
+        knots += leg
+        out.at_pre_look = True
+    # paced knot by knot (offline: one uniform pace stretched it all to 54 s for its two fast
+    # knots by the wrist's singularity): each stretch the time its slower limit needs
+    a_k = np.array([k[0] for k in knots])
+    q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
+    dt_k = np.maximum(
+        np.diff(a_k) / DIRECT_SPEED_MPS,
+        np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / JOINT_SPEED_RAD_S,
+    )
+    u_k = np.r_[0.0, np.cumsum(dt_k)]
+    out.path = timed_path(q_k, u_k, max(1.0, 1.875 * float(u_k[-1])))
+    out.knots, out.length_m = knots, float(a_k[-1])
+    out.T_end = lv.cameras(q_k[-1:])[0] @ T_cam_G
+    out.seconds = time.monotonic() - t0
+    return out
+
+
+def tool_pose(arm) -> np.ndarray:
+    """The tool frame's pose (arm_mount) from the arm's /ee_state (the flange) and TOOL_Z."""
+    import rammp_arm
+
+    ee = arm.ee_state()
+    R = Rotation.from_quat(ee.orientation).as_matrix()
+    p = np.asarray(ee.position, dtype=float) + R @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+    return geo.make_transform(R, p)
+
+
+def at_pose(T_now, T_want) -> tuple[bool, float, float]:
+    """(there, mm, deg): the tool pose T_now within AT_POSE_M and AT_POSE_DEG of T_want."""
+    e_p = float(np.linalg.norm(np.asarray(T_now)[:3, 3] - np.asarray(T_want)[:3, 3]))
+    e_r = math.degrees(
+        Rotation.from_matrix(np.asarray(T_now)[:3, :3].T @ np.asarray(T_want)[:3, :3]).magnitude()
+    )
+    return e_p < AT_POSE_M and e_r < AT_POSE_DEG, e_p * 1000.0, e_r
+
+
+class RouteCache:
+    """Every item's Route (module docstring). `compute(item) -> Route` (planned and checked: the
+    pipeline's); start(items) computes them in a thread, the given order; get(item) the cached one,
+    or computes it now when the thread has not got to it. stop() ends the thread (between items:
+    a route is not cut short, its compute has no cancel of its own but checks `stopped`)."""
+
+    def __init__(self, compute, log):
+        self._compute, self._log = compute, log
+        self._routes = {}
+        self._lock = threading.Lock()
+        self._busy = {}  # item_id -> threading.Event set when its compute ends
+        self._stop = threading.Event()
+        self._thread = None
+
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def start(self, items) -> None:
+        self.stop()
+        self._stop = threading.Event()
+        with self._lock:
+            self._routes.clear()
+            self._busy.clear()
+        items = list(items)
+        if not items:
+            return
+        self._thread = threading.Thread(
+            target=self._run, args=(items,), name="route_cache", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, items) -> None:
+        t0 = time.monotonic()
+        for item in items:
+            if self._stop.is_set():
+                return
+            self._one(item)
+        self._log(
+            f"route cache: {len(items)} route(s) planned and checked in "
+            f"{time.monotonic() - t0:.1f} s"
+        )
+
+    def _one(self, item):
+        with self._lock:
+            if item.item_id in self._routes:
+                return self._routes[item.item_id]
+            ev = self._busy.get(item.item_id)
+            if ev is None:
+                ev = self._busy[item.item_id] = threading.Event()
+                mine = True
+            else:
+                mine = False
+        if not mine:  # the other thread is on it: wait for its answer
+            ev.wait()
+            with self._lock:
+                return self._routes.get(item.item_id)
+        try:
+            route = self._compute(item)
+        except Exception as exc:  # noqa: BLE001 -- the press computes it again and says why
+            self._log(f"route cache: {item.item_id}: {exc!r}")
+            route = None
+        finally:
+            with self._lock:
+                self._busy.pop(item.item_id, None)
+            ev.set()
+        if route is not None:
+            with self._lock:
+                self._routes[item.item_id] = route
+        return route
+
+    def get(self, item):
+        """(Route or None, how): the cached route, the one the thread is computing (waited for),
+        or computed now."""
+        with self._lock:
+            route = self._routes.get(item.item_id)
+            busy = item.item_id in self._busy
+        if route is not None:
+            return route, "cached"
+        got = self._one(item)
+        return got, "waited for" if busy else "planned at the press"
+
+    def peek(self, item):
+        with self._lock:
+            return self._routes.get(item.item_id)
+
+    def drop(self, item_id=None) -> None:
+        """Forget one item's route (or all): the arm or the fridge moved since it was planned."""
+        with self._lock:
+            if item_id is None:
+                self._routes.clear()
+            else:
+                self._routes.pop(item_id, None)
+
+    def stop(self) -> None:
+        self._stop.set()
+        t, self._thread = self._thread, None
+        if t is not None:
+            t.join(timeout=5.0)

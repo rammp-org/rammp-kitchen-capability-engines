@@ -27,11 +27,14 @@ planned by cuRobo's own IK from a folded arm came "really close to Chris's space
                 cleared it by 80 mm); stream() only with a permit. Everything else is the arm's.
 
 `measure(q_path) -> body_layers.PathCheck` is the check (body_layers.check_path on the process's
-sim by default; a stand-in in tests).
+sim by default; a stand-in in tests). `measure(q_path, remember=True)`: a path that passes is
+remembered, and the same path (the same joints, bit for bit) sent later is logged with that check
+instead of being checked again (the grab pipeline's routes, checked at scan time: routes.py).
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 from contextlib import contextmanager
@@ -71,6 +74,7 @@ class MoveGuard:
         self.permits = 0  # streams allowed to open (one per checked prediction)
         self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
         self.last_refused = ""  # why the last refused move was refused
+        self._known = {}  # path key -> PathCheck: checked ahead (measure(remember=True)), passed
 
     def _check(self, q):
         if self._measure is not None:
@@ -88,12 +92,21 @@ class MoveGuard:
             forearm_goal_m=self.forearm_goal_m,
         )
 
-    def measure(self, q_path):
+    @staticmethod
+    def _path_key(q) -> str:
+        q = np.ascontiguousarray(np.atleast_2d(np.asarray(q, dtype=np.float64)))
+        return hashlib.sha1(q.tobytes()).hexdigest() + f"/{q.shape[0]}"
+
+    def measure(self, q_path, remember: bool = False):
         """The check's numbers for `q_path` (body_layers.PathCheck), not logged, nothing refused:
-        to choose among goals before any is planned."""
+        to choose among goals before any is planned. `remember`: when it passes, check() takes
+        this result for the same path instead of checking it again."""
         q = np.atleast_2d(np.asarray(q_path, dtype=float))
         with self._lock:
-            return self._check(q)
+            got = self._check(q)
+            if remember and got.ok:
+                self._known[self._path_key(q)] = got
+        return got
 
     def goal(self, q_goal) -> tuple:
         """(the goal's PathCheck, '' or why it may not be chosen): the arm there clear of the user,
@@ -114,7 +127,10 @@ class MoveGuard:
         check that passes gives one stream permit."""
         q = np.atleast_2d(np.asarray(q_path, dtype=float))
         with self._lock:
-            got = self._check(q)
+            got = self._known.get(self._path_key(q))
+            ahead = got is not None
+            if not ahead:
+                got = self._check(q)
         dur = "" if seconds is None else f" over {seconds:.1f} s"
         person = "none near" if not math.isfinite(got.person_m) else f"{got.person_m * 100:.1f} cm"
         fa = getattr(got, "forearm_m", math.inf)
@@ -128,7 +144,7 @@ class MoveGuard:
         line = (
             f"move [{kind}] {label}: {len(q)} points{dur}, start {joints_text(q[0])}, end "
             f"{joints_text(q[-1])} rad; person {person} ({got.person_at}){forearm}, checked at "
-            f"{got.points} points"
+            f"{got.points} points" + (" (checked ahead, this path)" if ahead else "")
         )
         self.moves.append((kind, label, q[0].copy(), q[-1].copy(), len(q), got.person_m, fa))
         if not got.ok:

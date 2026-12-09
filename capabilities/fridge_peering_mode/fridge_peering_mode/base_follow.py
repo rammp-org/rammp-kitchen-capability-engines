@@ -53,7 +53,7 @@ from capability_engine import EngineError
 
 from . import approach as ap
 from . import arm_views as av
-from . import body_layers
+from . import body_layers, routes
 from . import chair_fence as cf
 from .obstacles import fridge_boxes
 
@@ -81,118 +81,8 @@ DEEPER_LOOKAT_M = (
 )
 PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
-# the direct reach (ApproachViews._direct): the box (arm base frame, m; the tool point) Alex's xyz
-# jog from the look-at swept on 12-09 (x 0.35-0.85, y -0.145-0.006, z 0.285-0.57), grown 5 cm
-DIRECT_BOX = ((0.30, -0.20, 0.24), (0.90, 0.06, 0.62))
-# the jog's start (its joints; the tool at 0.354, -0.059, 0.54, its axis 18 deg right of forward):
-# the direct reach starts here, its orientation held on every line (run 5: from the look-at's own
-# pose, lower and nearer, the line met J4's limit halfway)
-DIRECT_START_Q = (0.277, -1.587, -3.006, -2.264, -0.007, -0.472, 1.496)
-DIRECT_STANDOFF_M = 0.18  # the pre-grasp this far short of the grasp point along the arm's x
-DIRECT_SPEED_MPS, DIRECT_IN_SPEED_MPS = 0.12, 0.06  # the legs' tool speeds (min-jerk mean)
-DIRECT_EMPTY_GRIP = 0.95  # closed past this: nothing between the fingers
-# Alex's hand-guided path 12-09 (bag jog2, float): the look-at to the can on its shelf, the
-# fingers round it; joints (rad) every <= 0.03 rad. The direct reach replays it (ApproachViews._direct)
-DIRECT_PATH_Q = (
-    (0.4824, -1.9891, -2.9968, -2.1127, -0.3492, -1.3539, 1.6739),
-    (0.5007, -1.9574, -3.0117, -2.1127, -0.3541, -1.3319, 1.6739),
-    (0.5077, -1.9271, -3.0145, -2.1127, -0.3558, -1.3176, 1.6739),
-    (0.5106, -1.8947, -3.0147, -2.1127, -0.3567, -1.3021, 1.6739),
-    (0.5106, -1.8600, -3.0146, -2.1127, -0.3579, -1.2860, 1.6739),
-    (0.5105, -1.8280, -3.0135, -2.1127, -0.3586, -1.2710, 1.6739),
-    (0.5104, -1.7954, -3.0121, -2.1127, -0.3596, -1.2559, 1.6739),
-    (0.5100, -1.7617, -3.0111, -2.1127, -0.3606, -1.2406, 1.6739),
-    (0.5088, -1.7269, -3.0103, -2.1125, -0.3623, -1.2245, 1.6739),
-    (0.5070, -1.6952, -3.0103, -2.1104, -0.3642, -1.2100, 1.6739),
-    (0.5064, -1.6628, -3.0103, -2.1060, -0.3674, -1.1956, 1.6740),
-    (0.5059, -1.6298, -3.0103, -2.1007, -0.3713, -1.1809, 1.6740),
-    (0.5056, -1.5966, -3.0103, -2.0954, -0.3757, -1.1663, 1.6740),
-    (0.5056, -1.5624, -3.0105, -2.0901, -0.3804, -1.1517, 1.6743),
-    (0.5056, -1.5296, -3.0115, -2.0855, -0.3849, -1.1377, 1.6745),
-    (0.5056, -1.4967, -3.0132, -2.0818, -0.3892, -1.1240, 1.6753),
-    (0.5056, -1.4644, -3.0158, -2.0790, -0.3933, -1.1106, 1.6767),
-    (0.5056, -1.4324, -3.0191, -2.0761, -0.3973, -1.0980, 1.6786),
-    (0.5056, -1.4002, -3.0230, -2.0722, -0.4015, -1.0851, 1.6812),
-    (0.5057, -1.3677, -3.0284, -2.0667, -0.4065, -1.0724, 1.6839),
-    (0.5057, -1.3356, -3.0350, -2.0602, -0.4123, -1.0595, 1.6867),
-    (0.5057, -1.3026, -3.0424, -2.0528, -0.4188, -1.0465, 1.6894),
-    (0.5057, -1.2696, -3.0499, -2.0451, -0.4256, -1.0339, 1.6919),
-    (0.5057, -1.2369, -3.0570, -2.0368, -0.4323, -1.0214, 1.6943),
-    (0.5056, -1.2050, -3.0638, -2.0284, -0.4390, -1.0099, 1.6965),
-    (0.5056, -1.1734, -3.0706, -2.0197, -0.4455, -0.9989, 1.6985),
-    (0.5048, -1.1420, -3.0769, -2.0105, -0.4518, -0.9878, 1.7004),
-    (0.5036, -1.1104, -3.0820, -2.0004, -0.4578, -0.9768, 1.7018),
-    (0.5023, -1.0791, -3.0859, -1.9898, -0.4634, -0.9661, 1.7030),
-    (0.5008, -1.0482, -3.0900, -1.9792, -0.4686, -0.9557, 1.7040),
-    (0.4992, -1.0168, -3.0949, -1.9683, -0.4738, -0.9453, 1.7051),
-    (0.4986, -0.9839, -3.1009, -1.9573, -0.4790, -0.9346, 1.7057),
-    (0.4985, -0.9502, -3.1078, -1.9457, -0.4841, -0.9239, 1.7059),
-    (0.4980, -0.9187, -3.1138, -1.9345, -0.4888, -0.9141, 1.7060),
-    (0.4977, -0.8843, -3.1203, -1.9212, -0.4930, -0.9028, 1.7064),
-    (0.4977, -0.8508, -3.1278, -1.9073, -0.4971, -0.8915, 1.7065),
-    (0.4977, -0.8204, -3.1349, -1.8958, -0.5005, -0.8817, 1.7065),
-    (0.4977, -0.7900, -3.1426, -1.8853, -0.5038, -0.8733, 1.7065),
-    (0.4976, -0.7555, -3.1514, -1.8740, -0.5070, -0.8656, 1.7065),
-    (0.4967, -0.7230, -3.1611, -1.8626, -0.5099, -0.8596, 1.7064),
-    (0.4967, -0.6904, -3.1673, -1.8431, -0.5116, -0.8514, 1.7058),
-    (0.4967, -0.6569, -3.1679, -1.8253, -0.5119, -0.8428, 1.7050),
-    (0.4967, -0.6256, -3.1722, -1.8138, -0.5119, -0.8366, 1.7041),
-    (0.4967, -0.5947, -3.1745, -1.8018, -0.5120, -0.8270, 1.7025),
-    (0.4967, -0.5637, -3.1770, -1.7808, -0.5159, -0.7975, 1.6979),
-    (0.4951, -0.5398, -3.1889, -1.7670, -0.5224, -0.7671, 1.6948),
-    (0.4906, -0.5143, -3.2061, -1.7595, -0.5298, -0.7351, 1.6931),
-    (0.4857, -0.4890, -3.2255, -1.7568, -0.5370, -0.7020, 1.6922),
-    (0.4804, -0.4658, -3.2448, -1.7558, -0.5431, -0.6691, 1.6922),
-    (0.4740, -0.4420, -3.2653, -1.7551, -0.5490, -0.6344, 1.6922),
-    (0.4688, -0.4209, -3.2827, -1.7541, -0.5534, -0.6027, 1.6922),
-    (0.4639, -0.4002, -3.3002, -1.7506, -0.5570, -0.5694, 1.6924),
-    (0.4589, -0.3819, -3.3174, -1.7442, -0.5599, -0.5349, 1.6929),
-    (0.4544, -0.3629, -3.3357, -1.7362, -0.5619, -0.5006, 1.6938),
-    (0.4518, -0.3457, -3.3504, -1.7281, -0.5628, -0.4702, 1.6946),
-    (0.4503, -0.3246, -3.3655, -1.7188, -0.5628, -0.4359, 1.6954),
-    (0.4502, -0.2996, -3.3778, -1.7109, -0.5616, -0.4018, 1.6964),
-    (0.4500, -0.2757, -3.3899, -1.7013, -0.5593, -0.3686, 1.6971),
-    (0.4492, -0.2519, -3.4030, -1.6888, -0.5560, -0.3352, 1.6977),
-    (0.4473, -0.2289, -3.4163, -1.6748, -0.5521, -0.3032, 1.6983),
-    (0.4443, -0.2043, -3.4301, -1.6608, -0.5467, -0.2717, 1.6985),
-    (0.4409, -0.1770, -3.4435, -1.6472, -0.5407, -0.2405, 1.6987),
-    (0.4364, -0.1486, -3.4579, -1.6330, -0.5336, -0.2100, 1.6989),
-    (0.4302, -0.1185, -3.4727, -1.6154, -0.5260, -0.1792, 1.6989),
-    (0.4246, -0.0872, -3.4857, -1.5961, -0.5177, -0.1490, 1.6990),
-    (0.4197, -0.0568, -3.4967, -1.5752, -0.5090, -0.1196, 1.6990),
-    (0.4141, -0.0227, -3.5072, -1.5494, -0.4988, -0.0864, 1.6990),
-    (0.4080, 0.0106, -3.5158, -1.5254, -0.4884, -0.0555, 1.6990),
-    (0.4009, 0.0423, -3.5229, -1.5041, -0.4779, -0.0270, 1.6990),
-    (0.3917, 0.0758, -3.5291, -1.4821, -0.4661, 0.0014, 1.6990),
-    (0.3815, 0.1068, -3.5352, -1.4599, -0.4544, 0.0268, 1.6989),
-    (0.3693, 0.1381, -3.5391, -1.4327, -0.4418, 0.0536, 1.6989),
-    (0.3578, 0.1697, -3.5398, -1.4022, -0.4288, 0.0844, 1.6989),
-    (0.3488, 0.2000, -3.5397, -1.3805, -0.4190, 0.1106, 1.6989),
-    (0.3356, 0.2315, -3.5386, -1.3556, -0.4113, 0.1378, 1.6989),
-    (0.3238, 0.2625, -3.5347, -1.3287, -0.4060, 0.1650, 1.6989),
-    (0.3143, 0.2898, -3.5304, -1.2975, -0.4041, 0.1894, 1.6989),
-    (0.3042, 0.3174, -3.5292, -1.2669, -0.4040, 0.2082, 1.6989),
-    (0.2942, 0.3475, -3.5275, -1.2367, -0.4023, 0.2188, 1.6988),
-    (0.2798, 0.3611, -3.5205, -1.2285, -0.3997, 0.2497, 1.6987),
-    (0.2619, 0.3913, -3.5212, -1.2154, -0.4007, 0.2752, 1.6987),
-    (0.2580, 0.4214, -3.5217, -1.2194, -0.4013, 0.2850, 1.6975),
-    (0.2593, 0.4212, -3.5204, -1.2378, -0.3938, 0.2857, 1.6974),
-)
-DIRECT_PATH_STANDOFF_M = 0.12  # the replay stops this far short of the grasp point along x
-# run 7: the can's grasp point (arm base) with the chair where the path was guided; the path's end
-# had the can between the fingers. The replay goes to its end, then a line by the can's offset
-# from this when that is over DIRECT_CORRECT_M (the line in from 12 cm met the wrist's
-# singularity, J6 ~0: J3 jumped 5 deg)
-DIRECT_PATH_CAN = (1.043, -0.006, 0.306)
-# the wrist levelled between these fractions of the guided route (offline from run 7's look-at:
-# from the start J4 met its limit at 22%; 0.5-0.8 solves with at most 1.7 deg a 5 mm knot, J6 42)
-DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
-DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
-DIRECT_CORRECT_M = 0.015
-# Alex 12-09 ("we already have the implementation to drive closer during the grab"): a grasp point
-# past the guided route's reach by more than this: the chair drives in (the session's drive-in:
-# the arm held, the fences, auto_grab) by the excess (plus the extra), then the route
-DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.01
+# the grab pipeline's move out is routes.py's (DIRECT_PATH_Q, Alex's guided route of 12-09)
+DIRECT_IN_SPEED_MPS = 0.06  # the straight way out without the chair (min-jerk mean)
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -447,6 +337,91 @@ def level_carry(lv, T_cam_G, q_now, T_now, p_goal, yaw_deg: float):
         knots.append((f * span, got))
         q = got
     return knots, "", q
+
+
+WRIST_ITERS, WRIST_TOL_RAD, WRIST_DAMP = 50, 1e-4, 0.02  # level_home's wrist solve
+HOME_KNOT_DEG = 1.0  # level_home: a knot at least every 1 deg of the big joints' travel (at 2 the
+# wrist, near J6 = 0, turned J5 or J7 over CARRY_KNOT_JUMP_DEG a knot for 18 of 24 turns)
+
+
+def wrist_level(lv, q, R_cam):
+    """(joints, '') with q's J1-J4 kept and J5-J7 turned until the camera frame's rotation is
+    R_cam (damped least squares on the wrist's angular Jacobian; the spherical wrist reaches any
+    orientation away from J6 = 0), or (None, why)."""
+    from . import kin
+
+    q = np.asarray(q, dtype=float).copy()
+    for _ in range(WRIST_ITERS):
+        T = lv.chain.fk(q)[0] @ lv.T_ee_cam
+        e = kin.rotvec(np.asarray(R_cam) @ T[:3, :3].T)
+        if float(np.linalg.norm(e)) < WRIST_TOL_RAD:
+            break
+        J = lv.chain.jacobian(q, lv.T_ee_cam)[3:, 4:7]
+        dq = J.T @ np.linalg.solve(J @ J.T + WRIST_DAMP**2 * np.eye(3), e)
+        q[4:7] += np.clip(dq, -0.1, 0.1)
+    else:
+        return None, "the wrist's solve did not converge"
+    lo, hi = lv.chain.lower[5], lv.chain.upper[5]
+    if not lo + kin.LIMIT_MARGIN_RAD < q[5] < hi - kin.LIMIT_MARGIN_RAD:
+        return None, f"J6 at {math.degrees(q[5]):.0f} deg, near its limit"
+    return q, ""
+
+
+def level_home(lv, T_cam_G, q_now, home, yaw_deg: float):
+    """The carry's level way home (snorlax 12-09 runs 17 and 24: level_carry's straight tool line
+    to home's tool point met J4's limit at 41-48% of the way for every turn under 45 deg, and the
+    rest passed the user's lap; offline, from the 12-09 scan's can, the same six J4 failures):
+    the big joints (J1-J4) on the joint line from q_now to home's (the shape of the home move the
+    robot made, unlevelled, in those runs), the wrist (J5-J7) re-solved at every knot so the held
+    item keeps its tilt, turned yaw_deg about the vertical by the end (wrist_level). J4 stays
+    between where it is and home's. ([(s, joints)] knots for line_joint_path, '') or (None,
+    why)."""
+    q_now = np.asarray(q_now, dtype=float)
+    d = _wrapped(np.asarray(home, dtype=float) - q_now)
+    R0 = (lv.cameras(q_now[None])[0])[:3, :3]
+    n = max(
+        2,
+        math.ceil(math.degrees(float(np.max(np.abs(d[:4])))) / HOME_KNOT_DEG),
+        math.ceil(abs(yaw_deg) / CARRY_KNOT_DEG),
+    )
+    q, qs = q_now.copy(), [q_now.copy()]
+    for k in range(1, n + 1):
+        f = k / n
+        g = q.copy()
+        g[:4] = q_now[:4] + f * d[:4]
+        Rz = Rotation.from_euler("z", math.radians(yaw_deg) * f).as_matrix()
+        got, why = wrist_level(lv, g, Rz @ R0)
+        if got is None:
+            return None, f"{why} {f:.0%} of the way"
+        got = q + _wrapped(got - q)
+        jump = np.abs(got - q)
+        if math.degrees(float(jump.max())) > CARRY_KNOT_JUMP_DEG:
+            return None, (
+                f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
+                f"{f:.0%} of the way"
+            )
+        qs.append(got)
+        q = got
+    qs = np.array(qs)
+    p = (lv.cameras(qs) @ np.asarray(T_cam_G, dtype=float))[:, :3, 3]
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
+    # a knot that moves the tool nowhere still turns joints: the knots' parameter grows anyway
+    s = s + np.arange(len(s)) * 1e-4
+    return list(zip(s.tolist(), qs, strict=True)), ""
+
+
+def yaw_order(R_now, R_home, step: int = 15) -> list:
+    """The turns about the vertical (deg, multiples of `step`) to try, the one that brings the
+    tool nearest home's own orientation first (its wrist nearest home's, which the robot has
+    taken past the user), then outward from it."""
+    def off(y):
+        Rz = Rotation.from_euler("z", math.radians(y)).as_matrix()
+        return Rotation.from_matrix(np.asarray(R_home).T @ Rz @ np.asarray(R_now)).magnitude()
+
+    best = min(range(-180, 180, 5), key=off)
+    best = int(round(best / step)) * step
+    ys = range(-180, 180, step)
+    return sorted(ys, key=lambda y: (min(abs(y - best) % 360, 360 - abs(y - best) % 360), y))
 
 
 def line_joint_path(knots, q_start, speed: float, joint_speed: float = LINE_JOINT_RAD_S):
@@ -899,281 +874,20 @@ class ApproachViews:
         self.grab_note = ""
         self._v.grab_why = ""
         self._relooked = False
-        if self._cfg.get("approach_direct"):
-            from . import shelf_grab
-
-            if shelf_grab.route_of(item) == shelf_grab.CAN:
-                return self._direct(item)
+        if self._cfg.get("approach_direct"):  # the grab pipeline, for items with a strategy
+            strat = self.pipeline.strategy(item)
+            if strat is not None:
+                return self.pipeline.run(item, strat)
         return self._session(item)
-
-    def _direct(self, item):
-        """Alex 12-09 ("a pre computed straight-out reach ... all of this space is always free"):
-        jogging in xyz from the look-at, the look-at's orientation held, the tool went everywhere
-        in DIRECT_BOX (the arm's base frame) and the can sat between the fingers at its deepest.
-        So, the look-at's orientation held all the way, every leg a straight line (level_carry's
-        local IK, knot to knot) checked against the chair and its user only (the guard; no fridge
-        model): to DIRECT_STANDOFF_M short of the grasp point along the arm's x, straight in to it,
-        close, raise grab_raise_m, straight back out, then the carry home while the stick drives.
-        The grasp point (shelf_grab.can_centre) outside DIRECT_BOX: refused, nothing moved."""
-        from . import geometry as geo
-        from . import shelf_grab
-
-        v, log, arm = self._v, self._log, self._v._arm
-        lv = getattr(v, "_level", None)
-        if lv is None:
-            self._refused("no arm chain for the direct reach")
-            return None
-        T_cam_G = np.asarray(v._T_cam_G, dtype=float)
-        q0 = np.asarray(arm.raw_joints(), dtype=float)
-        T0 = lv.cameras(q0[None])[0] @ T_cam_G  # the tool in the chain's (the arm's base) frame
-        T_look = T0.copy()
-        ee = arm.ee_state()
-        R_S = Rotation.from_quat(ee.orientation).as_matrix()
-        p_S = np.asarray(ee.position) + R_S @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
-        T_B_S = T0 @ geo.invert_transform(geo.make_transform(R_S, p_S))  # S -> the base frame
-        c_S = shelf_grab.can_centre(item, v._front, self._cfg)
-        d_S = shelf_grab.scene_offset(item, v._front, self._cfg)
-        if d_S is not None:
-            c_S = c_S + d_S
-        p_t = (T_B_S @ np.r_[c_S, 1.0])[:3]
-        lo, hi = np.array(DIRECT_BOX[0]), np.array(DIRECT_BOX[1])
-        out = np.maximum(lo - p_t, 0.0) + np.maximum(p_t - hi, 0.0)
-        log.info(
-            f"direct: {item.item_id} grasp point {np.round(p_t, 3).tolist()} (arm base), the tool "
-            f"now {np.round(T0[:3, 3], 3).tolist()}; the reach box {DIRECT_BOX}"
-        )
-        if out.max() > 0.0:  # Alex: further is trivial with more arm or driving: go on
-            axis = "forward/back left/right up/down".split()[int(out.argmax())]
-            log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
-        arm.gripper(0.0)
-        # Alex 12-09: the hand-guided path (run 6) is the route, its wrist twisted: the tool follows
-        # its positions to DIRECT_PATH_STANDOFF_M short of the grasp point along x, then straight
-        # in, the orientation turning from the look-at's to level (the first jog's, its pitch
-        # flattened) between DIRECT_LEVEL_FROM and _TO of the way and held; every 5 mm the chain's local IK, knot to knot
-        path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
-        tools = lv.cameras(path_q) @ T_cam_G
-        # past the guided route's reach: the chair drives in by the excess first (the drive-in)
-        T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
-        fwd = ap.forward_in(T_base_S[:3, :3].T)
-        fwd_B = T_B_S[:3, :3] @ fwd
-        reach_x = float(tools[-1, 0, 3]) + DIRECT_PATH_STANDOFF_M
-        excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
-        f2, b = None, 0.0
-        if excess > DIRECT_DRIVE_MIN_M and self._base is not None and self.p.base_enabled:
-            f2, out = self._direct_drive(item, fwd, q0, excess)
-            if f2 is None:
-                self._refused(out)
-                return None
-            b = f2.chair_progress()
-            if out != GRAB:
-                if abs(b) > self.p.base_home_tol:
-                    self._io.info("direct: the chair backs out on the stick, the arm still")
-                    self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
-                return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
-            p_t = p_t - b * fwd_B
-            log.info(f"direct: the chair drove {b * 100:.1f} cm in: the grasp point now "
-                     f"{np.round(p_t, 3).tolist()}")  # fmt: skip
-        # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
-        # shelf in float: the can taken at its foot twisted and fell). The route ends
-        # DIRECT_PATH_STANDOFF_M short of the grasp point; #142's grasp (65% up) takes it from there
-        m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
-        pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3]])
-        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        s_all = np.r_[0.0, np.cumsum(seg)]
-        total = float(s_all[-1])
-        pq = np.vstack([q0, path_q[:m]])  # the guided joints at pts
-
-        def pq_at(sk):
-            return np.array([np.interp(sk, s_all, pq[:, i]) for i in range(pq.shape[1])])
-
-        def rolled(R):  # turned about the tool's z until its x is level (Alex's first jog: x level)
-            z, x = R[:, 2], R[:, 0]
-            h = np.cross(np.array([0.0, 0.0, 1.0]), z)
-            h /= np.linalg.norm(h)
-            h = h if float(x @ h) >= 0.0 else -h
-            ang = math.atan2(float(np.cross(x, h) @ z), float(x @ h))
-            return Rotation.from_rotvec(z * ang).as_matrix() @ R
-
-        # run 8: levelling the pitch too took the elbow onto the lap; Alex's twisted wrist is its
-        # roll. Up to DIRECT_LEVEL_FROM of the way the guided path's own joints; from there the
-        # guided tool's orientation rolled level over the next DIRECT_ROLL_SPAN of the rest, the
-        # chain's local IK every 5 mm seeded on the guided joints' own step. Offline from run 8's
-        # look-at: clears the chair and its user (2 knots over 5 deg, at most 6.1)
-        j = max(1, min(int(np.searchsorted(s_all, DIRECT_LEVEL_FROM * total)), m))
-        knots = [(0.0, q0.copy())]
-        for i in range(1, j + 1):
-            prev = knots[-1][1]
-            knots.append((float(s_all[i]), prev + _wrapped(np.asarray(pq[i]) - prev)))
-        q = knots[-1][1].copy()
-        s0 = float(s_all[j])
-        from scipy.spatial.transform import Slerp
-
-        T_G_cam = geo.invert_transform(T_cam_G)
-        n_k = max(2, int(math.ceil((total - s0) / CARRY_KNOT_M)))
-        why, sp = "", s0
-        for k in range(1, n_k + 1):
-            sk = s0 + (total - s0) * k / n_k
-            p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
-            R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
-            f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * DIRECT_ROLL_SPAN))
-            R_k = Slerp([0.0, 1.0], Rotation.from_matrix([R_p, rolled(R_p)]))(f).as_matrix()
-            seed = q + (pq_at(sk) - pq_at(sp))
-            got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, seed)
-            if got_q is None:
-                why = f"no local IK {sk / total:.0%} of the way ({gwhy})"
-                break
-            got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
-            jump = np.abs(got_q - q)
-            if math.degrees(float(jump.max())) > DIRECT_KNOT_JUMP_DEG:
-                why = (
-                    f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
-                    f"{sk / total:.0%} of the way"
-                )
-                break
-            knots.append((sk, got_q))
-            q, sp = got_q, sk
-        log.info(
-            f"direct: the guided route, level: {total * 100:.0f} cm through {m} of the path's "
-            f"{len(path_q)} knots to the grasp point" + (f": {why}" if why else "")
-        )
-        if why:
-            self._refused(f"direct: the guided route: {why}")
-            return None
-        # Alex 12-09 ("why does the IK take so long? just use stream velocity"): the route goes on
-        # to #142's own pre-grasp (its first stand-off, can_pre_pose), the chain's local IK every
-        # 5 mm, the orientation turned to #142's; from there #142's grab skips its pre-grasp IK
-        # search (shelf_grab.presolve_here). No leg (no IK, a flip): #142's search, as before
-        T_pre = None
-        try:
-            pre_S, R_pre_S = shelf_grab.can_pre_pose(item, v._front, self._cfg)
-            pre_S = pre_S - b * fwd  # the chair driven in: the fridge b nearer
-            T_pre = T_B_S @ geo.make_transform(R_pre_S, pre_S)
-        except Exception as exc:  # noqa: BLE001 -- #142's search instead
-            log.warning(f"direct: no pre-grasp pose for the route's end ({exc!r})")
-        if T_pre is not None:
-            T_last = lv.cameras(q[None])[0] @ T_cam_G
-            L = float(np.linalg.norm(T_pre[:3, 3] - T_last[:3, 3]))
-            n_l = max(2, int(math.ceil(L / CARRY_KNOT_M)))
-            slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T_last[:3, :3], T_pre[:3, :3]]))
-            leg, qq, lwhy = [], q.copy(), ""
-            for k in range(1, n_l + 1):
-                f = k / n_l
-                p_k = T_last[:3, 3] + f * (T_pre[:3, 3] - T_last[:3, 3])
-                got_q, gwhy = lv.goal(geo.make_transform(slerp(f).as_matrix(), p_k) @ T_G_cam, qq)
-                if got_q is None:
-                    lwhy = f"no local IK {f:.0%} of the way ({gwhy})"
-                    break
-                got_q = qq + _wrapped(np.asarray(got_q, dtype=float) - qq)
-                jump = float(np.max(np.abs(got_q - qq)))
-                if math.degrees(jump) > DIRECT_KNOT_JUMP_DEG:
-                    lwhy = f"a joint jumps {math.degrees(jump):.0f} deg {f:.0%} of the way"
-                    break
-                leg.append((total + L * f, got_q))
-                qq = got_q
-            ang = math.degrees(
-                Rotation.from_matrix(T_last[:3, :3].T @ T_pre[:3, :3]).magnitude()
-            )
-            if lwhy:
-                log.warning(f"direct: no leg to #142's pre-grasp ({lwhy}): #142's own search")
-                T_pre = None
-            else:
-                log.info(f"direct: the route goes on {L * 100:.1f} cm to #142's pre-grasp, the "
-                         f"gripper turning {ang:.0f} deg")  # fmt: skip
-                knots += leg
-        got = self.guard.measure(np.array([k[1] for k in knots]))
-        if not got.ok:
-            why = f"direct: the guided route: {got.why}"
-            log.warning(why)
-            self._refused(why)
-            return None
-        # paced knot by knot (offline: one uniform pace stretched it all to 54 s for its two fast
-        # knots by the wrist's singularity): each stretch the time its slower limit needs
-        a_k = np.array([k[0] for k in knots])
-        q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
-        dt_k = np.maximum(
-            np.diff(a_k) / DIRECT_SPEED_MPS,
-            np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / CARRY_JOINT_SPEED_RAD_S,
-        )
-        u_k = np.r_[0.0, np.cumsum(dt_k)]
-        replay = timed_path(q_k, u_k, max(1.0, 1.875 * float(u_k[-1])))
-        with self._labelled("line", "direct: the guided route, level"):
-            v._execute(replay, "direct: the guided route, level", speed_scale=1.0)
-        q1 = np.asarray(arm.raw_joints(), dtype=float)
-        T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the lines' orientation, held
-        if T_pre is not None:
-            e_p = float(np.linalg.norm(T0[:3, 3] - T_pre[:3, 3]))
-            e_r = math.degrees(Rotation.from_matrix(T0[:3, :3].T @ T_pre[:3, :3]).magnitude())
-            if e_p < 0.01 and e_r < 3.0:
-                v.presolve_once = shelf_grab.presolve_here()
-                log.info(f"direct: at #142's pre-grasp ({e_p * 1000:.0f} mm, {e_r:.1f} deg): "
-                         "its pre-grasp IK search skipped")  # fmt: skip
-            else:
-                log.warning(f"direct: {e_p * 1000:.0f} mm, {e_r:.1f} deg from #142's pre-grasp: "
-                            "its own search")  # fmt: skip
-        p_pre = tools[m - 1][:3, 3].copy()
-        # the hand-over: #142's grasp from here (the last look, the planned pre-grasp, the push to
-        # the palm's touch, the close 65% up, the raise), as after the drive-in
-        grec = JointRecorder(arm, log)
-
-        def chair_back():
-            if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
-                self._io.info("direct: the chair backs out on the stick, the arm still")
-                self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
-
-        try:
-            got = self._grab_here(item, fwd, b, grec, refine_ok=False)
-        except EngineError as exc:
-            v.presolve_once = None
-            if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
-                [(r[0], r[1]) for r in grec.rec]
-            ):
-                raise
-            self._grab_stopped(item, grec, exc)
-            self._back_to_look(replay)
-            chair_back()
-            self._io.warn(f"direct: the grab of {item.item_id} stopped: backed out to the look")
-            return {"ended": "exit", "why": "grab_failed"}
-        v.presolve_once = None
-        if got is None:
-            log.warning(f"direct: the grab of {item.item_id} was refused: back along the route")
-            if b:
-                v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
-            self._back_to_look(replay)
-            chair_back()
-            return {"ended": "back"}
-        got = dict(got)
-        if got.get("executed") is not False:
-            # out: straight back along the arm's x to the route's end, the can as held, then the
-            # carry home while the stick drives; else #142's way back and the route reversed
-            q = np.asarray(arm.raw_joints(), dtype=float)
-            T_now = lv.cameras(q[None])[0] @ T_cam_G
-            p_out = np.array([p_pre[0], T_now[1, 3], T_now[2, 3]])
-            knots_out, why, _ = level_carry(lv, T_cam_G, q, T_now, p_out, 0.0)
-            path_out = None
-            if knots_out is not None and self.guard.measure(np.array([k[1] for k in knots_out])).ok:
-                path_out = line_joint_path(knots_out, q, DIRECT_IN_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
-            carried = False
-            if path_out is not None:
-                with self._labelled("line", "direct: straight out"):
-                    v._execute(path_out, "direct: straight out", speed_scale=1.0)
-                chair_back()  # the fridge's front nearer by b: out of it before the carry
-                carried = self._carry(item)
-            else:
-                log.warning(f"direct: no straight way out ({why or 'the body check'}): #142's way back")
-                self._retreat_arm(item, got, grec, replay)
-                chair_back()
-            got.update(home_after=True, carried=carried, route_in="direct")
-            self._held = None if carried else item
-        return got
 
     def _direct_drive(self, item, fwd, q0, need):
         """(the drive-in's ChairDrive, how it ended) for the direct route: the chair in by `need`
-        (+ DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it, fenced as the
+        (+ routes.DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it, fenced as the
         session's drive-in (chair_room's margin, the ride check's contact). (None, why) when the
         chair can't go far enough, nothing moved."""
         v, log = self._v, self._log
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
-        b_goal = need + DIRECT_DRIVE_EXTRA_M
+        b_goal = need + routes.DIRECT_DRIVE_EXTRA_M
         check = SimCorridor(
             v._front, self._cfg, fwd, q0, self.min_clear, self.forearm,
             forearm_goal_m=self.guard.forearm_goal_m,
@@ -1202,18 +916,73 @@ class ApproachViews:
         )  # fmt: skip
         return d, self.drive_in(d, item)
 
-    def _back_out_direct(self, leg, T0):
-        """After a refused or missed direct reach: straight back along the arm's x to where the
-        look-at's tool was, then home is shelf view's."""
-        q = np.asarray(self._v._arm.raw_joints(), dtype=float)
-        lv, T_cam_G = self._v._level, np.asarray(self._v._T_cam_G, dtype=float)
-        p = (lv.cameras(q[None])[0] @ T_cam_G)[:3, 3]
-        if np.linalg.norm(p - T0[:3, 3]) < 0.01:
+    def _straight_out(self, item) -> None:
+        """Without the chair (the grab pipeline): straight back along the arm's x to where the
+        guided route's end is, the item as held (level_carry's line, body-checked), so the carry
+        starts outside the fridge; no line: #142's way back is not known here, the arm holds and
+        the carry starts from where it is (12-09's direct reach did the same)."""
+        v, log, arm = self._v, self._log, self._v._arm
+        lv, T_cam_G = v._level, np.asarray(v._T_cam_G, dtype=float)
+        q = np.asarray(arm.raw_joints(), dtype=float)
+        T_now = lv.cameras(q[None])[0] @ T_cam_G
+        x_out = float((lv.cameras(np.asarray(routes.DIRECT_PATH_Q[-1:]))[0] @ T_cam_G)[0, 3])
+        x_out = min(x_out, float(T_now[0, 3]))
+        p_out = np.array([x_out, T_now[1, 3], T_now[2, 3]])
+        knots, why, _ = level_carry(lv, T_cam_G, q, T_now, p_out, 0.0)
+        if knots is None or not self.guard.measure(np.array([k[1] for k in knots])).ok:
+            log.warning(f"pipeline: no straight way out ({why or 'the body check'}): the carry "
+                        "from here")  # fmt: skip
             return
-        why = leg("direct: back out", np.array([T0[0, 3], p[1], p[2]]), DIRECT_IN_SPEED_MPS)
-        why = why or leg("direct: back to the look-at", T0[:3, 3], DIRECT_SPEED_MPS)
-        if why:
-            self._log.warning(f"direct: {why}: the arm holds")
+        path = line_joint_path(knots, q, DIRECT_IN_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+        if path is not None:
+            with self._labelled("line", "pipeline: straight out"):
+                v._execute(path, "pipeline: straight out", speed_scale=1.0)
+
+    def recorder(self):
+        """A JointRecorder of the arm (the grab's way back if it stops after moving)."""
+        return JointRecorder(self._v._arm, self._log)
+
+    @staticmethod
+    def moved(grec) -> bool:
+        return _moved([(r[0], r[1]) for r in grec.rec])
+
+    def _ui(self, name, *args) -> None:
+        """The UI's guide `name` (workstream A's io.show_drive / io.show_backoff), when the io has
+        it; nothing otherwise. A failure is logged, never raised: the panel must not stop the arm."""
+        fn = getattr(self._io, name, None)
+        if not callable(fn):
+            return
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning(f"ui: {name} failed ({exc!r})")
+
+    # -------------------------------------------------------------- the grab pipeline
+
+    @property
+    def pipeline(self):
+        p = self.__dict__.get("_pipeline")
+        if p is None:
+            from .pipeline import Pipeline
+
+            p = self.__dict__["_pipeline"] = Pipeline(self)
+        return p
+
+    def prepare(self, rows, order) -> dict:
+        """The views' prepare, then (approach_direct) every item's move out planned in a thread
+        (pipeline.Pipeline.prepare)."""
+        why = self._v.prepare(rows, order)
+        if self._cfg.get("approach_direct"):
+            items = [i for r in rows if not why.get(r.row_id) for i in r.items]
+            self.pipeline.prepare(items)
+        return why
+
+    def close(self) -> None:
+        """The run's end: the route cache stopped, then the views' close."""
+        p = self.__dict__.get("_pipeline")
+        if p is not None:
+            p.cache.stop()
+        self._v.close()
 
     def _tied_lookats(self) -> list:
         """[(k, Goal)]: the best-ranked goal of each other look-at candidate no more shifted than
@@ -1879,13 +1648,14 @@ class ApproachViews:
         )
         self._run(path, label, "back-out")
 
-    def _wheels_back(self, f, item, done, home=False, front=None):
+    def _wheels_back(self, f, item, done, home=False, front=None, remaining=None):
         """The chair backs while the stick is pulled back (y past -approach_deadzone), at
         |y| x approach_base_speed_mps at most, and stops when it is let go; the stick's turn and
         forward are not used. The arm is held still: no stream (the driver holds its joints).
         Returns b (the chair's progress from f's anchor, odometry) once done(b, d) is true, d how
         far it has backed. `home`: braking to stop at f's anchor (b = 0). Stale odometry, losing
-        SHARED or a cancel stop the chair (raises)."""
+        SHARED or a cancel stop the chair (raises). `remaining(b, d)`: how far (m) it still has to
+        back, shown on the panel and on the UI's back-off guide (io.show_backoff)."""
         base, p, io, v = self._base, self.p, self._io, self._v
         if base is None or not p.base_enabled:
             return f.chair_progress()
@@ -1929,6 +1699,10 @@ class ApproachViews:
                     v_cmd = 0.0 if want == 0.0 else max(want, v_cmd - p.base_accel * dt)
                     base.drive(v_cmd)
                 msg = "Chair backing up" if v_cmd < 0.0 else "Pull the joystick back"
+                if remaining is not None:
+                    left = max(0.0, float(remaining(b, b_start - b)))
+                    self._ui("show_backoff", left)
+                    msg = f"Back up {max(1, round(left * 100))} cm"
                 panel = (
                     f"Pull the joystick back to back the chair out with the {item.cls}."
                     if front is not None
@@ -1989,13 +1763,14 @@ class ApproachViews:
         }
         got["carried"] = carried
 
-    def _carry(self, item) -> bool:
+    def _carry(self, item, planned=None) -> bool:
         """The carry (retreat): the arm to home's tool point, the item's tilt held (_carry_move), in
         a thread; meanwhile the stick drives the chair as in ENABLED, forwarded in SHARED at
         BACK_RATE_HZ. Returns once the arm's move has ended and the stick has been centred
         CARRY_CENTRED_S: True if the arm reached the carry pose. Exit does not stop the driver's
         move (no stop short of a cancel): the arm finishes it; the chair keeps following the stick.
-        A cancel stops the chair; losing SHARED stops it (raises)."""
+        A cancel stops the chair; losing SHARED stops it (raises). `planned`: () -> _carry_plan's
+        answer, found already (the grab pipeline looks for it while the user backs out)."""
         import threading
 
         v, io, base, log = self._v, self._io, self._base, self._log
@@ -2008,7 +1783,10 @@ class ApproachViews:
                     world.push([], "the carry: the fridge's boxes dropped")
                 else:
                     v._arm.set_obstacles([])
-                result["ok"], result["why"] = self._carry_move(item)
+                if planned is None:
+                    result["ok"], result["why"] = self._carry_move(item)
+                else:  # found while the user backed out (the grab pipeline): run it
+                    result["ok"], result["why"] = self._carry_run(item, planned())
             except Exception as exc:  # noqa: BLE001 -- reported; the chair loop goes on
                 result["ok"], result["why"] = False, repr(exc)
 
@@ -2071,30 +1849,42 @@ class ApproachViews:
         return bool(result.get("ok"))
 
     def _carry_move(self, item) -> tuple[bool, str]:
-        """The carry's arm move (in _carry's thread): the tool to home's tool point (FK of
-        home_joints_rad), the item level, through the guard (the body check). First, for each
-        turn about the vertical in CARRY_YAWS_DEG (least first), level_carry's path: the tool on a
-        straight line there, turning evenly, its tilt as now at every knot (the arm chain's local
-        IK, knot to knot); the first that passes the guard runs. Else the joint line to one of
-        those goals whose tool tilts at most CARRY_TILT_DEG. (True, '') there; (False, why) with
-        the arm holding the item where it is (nothing found or refused: nothing sent).
+        """The carry's arm move (in _carry's thread): _carry_plan, then the path it found, through
+        the guard. (True, '') there; (False, why) with the arm holding the item where it is
+        (nothing found or refused: nothing sent)."""
+        return self._carry_run(item, self._carry_plan(item))
 
-        Twin park sweep 7e6f540 and run 33 (6e92832): the goal kept the tool's whole orientation
-        (pointing into the fridge) at home's tool point, which is beside the user; the wrist then
-        sits back by the user's forearm or torso (forearm 1.9 cm, torso -3.9 cm; offline from the
-        same starts: 1.9 and -3.9). Turned 15 to 90 deg toward the arm's side it clears (offline,
-        10.5-10.9 cm from the person). cuRobo's plan_to_joints is not used: it holds no tilt, and
-        its goal was the same one."""
+    def _carry_plan(self, item, stop=lambda: False):
+        """(JointPath, label, tilt_deg, '') or (None, '', 0, why): the carry's level way home from
+        where the arm is, checked by the guard (measure, remembered: the same path is not checked
+        again when it is sent), nothing moved. Tried in order, the first that passes:
+
+          1 level_home: the big joints on their joint line to home's, the wrist holding the
+            item's tilt, for each turn about the vertical (yaw_order: the one nearest home's
+            own wrist first). Its J4 stays between where it is and home's: never at its limit.
+          2 level_carry (as before 12-10): the tool on a straight line to home's tool point, its
+            tilt held, each turn in CARRY_YAWS_DEG whose end has a local IK goal.
+          3 the joint line to one of those goals, tilting the item at most CARRY_TILT_DEG.
+
+        `stop()` true: stops looking (the run is over). Twin park sweep 7e6f540 and run 33
+        (6e92832): kept pointing into the fridge at home's tool point the wrist sits by the user;
+        turned 15 to 90 deg toward the arm's side it clears. Snorlax 12-09 runs 17 and 24: every
+        level_carry turn failed (J4 at -142 deg for the first six, 15 s), then an unlevelled
+        home. cuRobo's plan_to_joints is not used: it holds no tilt."""
         from . import twitch as tw
 
         v, log, arm = self._v, self._log, self._v._arm
         lv, home = getattr(v, "_level", None), getattr(v, "home_joints", None)
         if lv is None or home is None:
-            return False, "no local IK to home (no arm chain or no home_joints_rad): the arm holds"
+            return None, "", 0.0, (
+                "no local IK to home (no arm chain or no home_joints_rad): the arm holds"
+            )
+        t0 = time.monotonic()
         T_cam_G = np.asarray(v._T_cam_G, dtype=float)
         q_now = np.asarray(arm.raw_joints(), dtype=float)
         T_now = lv.cameras(q_now[None])[0] @ T_cam_G
-        p_home = (lv.cameras(np.asarray([home], dtype=float))[0] @ T_cam_G)[:3, 3]
+        T_home = lv.cameras(np.asarray([home], dtype=float))[0] @ T_cam_G
+        p_home = T_home[:3, 3]
         up_now = T_now[:3, :3].T @ np.array([0.0, 0.0, 1.0])
 
         def tilt_deg(qs):
@@ -2102,56 +1892,73 @@ class ApproachViews:
             ups = np.einsum("nji,j->ni", R, np.array([0.0, 0.0, 1.0]))
             return float(np.degrees(np.max(np.arccos(np.clip(ups @ up_now, -1.0, 1.0)))))
 
-        def run(kind, label, path):
-            try:
-                # timed by its own limits (CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S), so at 1.0
-                # like _run_line's (snorlax 12-09: at go_to_speed_scale 0.3 a 15.7 s carry took 52 s)
-                with self._labelled(kind, label):
-                    v._execute(path, label, speed_scale=1.0)
-            except EngineError as exc:
-                if "refused:" not in str(exc):
-                    raise
-                return str(exc)
-            log.info(f"{label}: the {item.cls} tilted at most {tilt_deg(path.q):.1f} deg")
-            return ""
+        def found(path, label):
+            log.info(f"{label}: found in {time.monotonic() - t0:.1f} s")
+            return path, label, tilt_deg(path.q), ""
 
-        whys, goals = [], []
+        whys = []
+        for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3]):
+            if stop():
+                return None, "", 0.0, "stopped"
+            knots, why = level_home(lv, T_cam_G, q_now, home, yaw)
+            if knots is None:
+                whys.append(f"home's joints, {yaw:+d} deg: {why}")
+                continue
+            path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+            got = self.guard.measure(path.q, remember=True)
+            if got.ok:
+                return found(path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg")
+            whys.append(f"home's joints, {yaw:+d} deg: {got.why}")
+        goals = []
         for yaw in CARRY_YAWS_DEG:
+            if stop():
+                return None, "", 0.0, "stopped"
             knots, why, q_goal = level_carry(lv, T_cam_G, q_now, T_now, p_home, yaw)
             if q_goal is not None:
                 goals.append((yaw, q_goal))
             if knots is None:
                 whys.append(f"{yaw:+d} deg: {why}")
                 continue
-            got = self.guard.measure(np.array([k[1] for k in knots]))
-            if not got.ok:
-                whys.append(f"{yaw:+d} deg: {got.why}")
-                continue
             path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
-            label = f"carry: to home's tool point, level, turned {yaw:+d} deg"
-            why = run("line", label, path)
-            if not why:
-                return True, ""
-            whys.append(f"{yaw:+d} deg: {why}")
-        log.info("carry: no level path passes: " + "; ".join(whys[:6]))
+            got = self.guard.measure(path.q, remember=True)
+            if got.ok:
+                return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")
+            whys.append(f"{yaw:+d} deg: {got.why}")
+        log.info(
+            f"carry: no level path passes ({time.monotonic() - t0:.1f} s): " + "; ".join(whys[:6])
+        )
         for yaw, q_goal in goals:  # the joint line, tilting at most CARRY_TILT_DEG
+            if stop():
+                return None, "", 0.0, "stopped"
             change = float(np.max(np.abs(q_goal - q_now)))
             pts = tw.min_jerk(q_now, q_goal, max(1.0, change / CARRY_JOINT_SPEED_RAD_S))
             line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
-            tilt = tilt_deg(line.q)
-            if tilt > CARRY_TILT_DEG or not self.guard.measure(line.q).ok:
+            if tilt_deg(line.q) > CARRY_TILT_DEG or not self.guard.measure(line.q, True).ok:
                 continue
-            why = run(
-                "line", f"carry: to home's tool point (joint line), turned {yaw:+d} deg", line
-            )
-            if not why:
-                return True, ""
-            whys.append(f"{yaw:+d} deg, joint line: {why}")
-        return False, (
-            f"no level way to home's tool point passes the body check ({len(whys)} tried; "
+            return found(line, f"carry: to home's tool point (joint line), turned {yaw:+d} deg")
+        return None, "", 0.0, (
+            f"no level way home passes the body check ({len(whys)} tried; "
             + "; ".join(whys[:3])
             + "): the arm holds"
         )
+
+    def _carry_run(self, item, planned) -> tuple[bool, str]:
+        """Run _carry_plan's path (timed by its own limits, CARRY_SPEED_MPS and
+        CARRY_JOINT_SPEED_RAD_S, so at speed scale 1.0: snorlax 12-09, at go_to_speed_scale 0.3 a
+        15.7 s carry took 52 s). (True, '') there, (False, why) when there was none or the guard
+        refused it (nothing sent); a stop part way goes up."""
+        path, label, tilt, why = planned
+        if path is None:
+            return False, why
+        try:
+            with self._labelled("line", label):
+                self._v._execute(path, label, speed_scale=1.0)
+        except EngineError as exc:
+            if "refused:" not in str(exc):
+                raise
+            return False, str(exc)
+        self._log.info(f"{label}: the {item.cls} tilted at most {tilt:.1f} deg")
+        return True, ""
 
     def _plan_intermediate(self, line, q_now, fwd):
         """(path, '', kind) to the line's end pose, the tool as at the look-at, or (None, why, ''):
@@ -2630,6 +2437,7 @@ class ApproachViews:
                 )
                 if k % 2 == 0:
                     io.show(self._drive_screen(item, tk, hold, now))
+                    self._ui("show_drive", d.b_ready, tk.b)
                 if k % 10 == 0 and (tk.v != 0.0 or abs(d.v_meas) > ap.STILL_MPS):
                     # the chair's own record (chair 12-08: 21 cm driven against a 15 cm limit, and
                     # no trace to say why): odometry's b, the command, the measured speed, age

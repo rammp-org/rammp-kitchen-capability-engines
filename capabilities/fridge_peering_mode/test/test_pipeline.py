@@ -1,0 +1,491 @@
+"""The grab pipeline (pipeline.py, routes.py) offline: gen_1_5's arm chain (pure numpy), a fake
+driver that jumps to each trajectory's end, a stand-in body check that counts its calls, a fake
+strategy whose pre-look pose is just past the guided route's end. No ROS, no pybullet."""
+
+import ast
+import math
+import threading
+import time
+import types
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import test_lookat  # noqa: F401 -- stubs rammp_arm and capability_engine when not installed
+from fridge_peering_mode import approach as ap
+from fridge_peering_mode import base_follow as bf
+from fridge_peering_mode import body_layers as bl
+from fridge_peering_mode import level as lvl
+from fridge_peering_mode import move_guard as mg
+from fridge_peering_mode import routes
+from fridge_peering_mode import shelf_grab as sg
+from fridge_peering_mode import strategies as st
+from test_shelf_view import CAN, FRONT, Cancelled, FakeIo
+
+CAP = Path(__file__).resolve().parents[1]
+URDF = (CAP / "test" / "gen_1_5_arm.urdf").read_text()
+LV = lvl.Level(URDF, np.eye(4))  # the "camera" is the flange: T_cam_G identity, TOOL_Z 0 (stub)
+GUIDED = np.array(routes.DIRECT_PATH_Q)
+Q0 = GUIDED[0].copy()  # the guided route's start: the look-at it was demonstrated from
+HOME = np.array([0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785])
+
+
+def node_params():
+    tree = ast.parse((CAP / "fridge_peering_mode" / "node.py").read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) == "PARAMS")  # fmt: skip
+    return ast.literal_eval(node.value)
+
+
+CFG = node_params()
+
+
+def guided_end():
+    return LV.cameras(GUIDED[-1:])[0]
+
+
+def pre_look_past(dx):
+    """A pre-look pose dx along the arm's x past the guided route's end, its orientation."""
+    T = guided_end().copy()
+    T[0, 3] += dx
+    return T
+
+
+class Arm:
+    """The driver: a trajectory sent moves the joints to its end at once (its monitor polled at
+    every 10th point: true stops it there). ee_state by the chain's FK."""
+
+    def __init__(self, q0=Q0):
+        self.q = np.asarray(q0, dtype=float).copy()
+        self.sent = []  # (monotonic, points)
+        self.grip = 0.0
+
+    def raw_joints(self):
+        return self.q.copy()
+
+    def ee_state(self):
+        from scipy.spatial.transform import Rotation
+
+        T = LV.chain.fk(self.q[None])[0]
+        return types.SimpleNamespace(
+            position=T[:3, 3], orientation=Rotation.from_matrix(T[:3, :3]).as_quat(),
+            force=(0.0, 0.0, 0.0), linear=(0.0, 0.0, 0.0), age_s=0.0,
+        )  # fmt: skip
+
+    def gripper(self, v):
+        self.grip = v
+
+    def gripper_state(self):
+        return types.SimpleNamespace(position=self.grip)
+
+    def set_obstacles(self, boxes):
+        pass
+
+    def execute_joint_trajectory(self, names, points, **kw):
+        points = list(points)
+        self.sent.append((time.monotonic(), points))
+        monitor = kw.get("monitor")
+        for k, p in enumerate(points):
+            if monitor is not None and k % 10 == 0 and monitor():
+                self.q = np.asarray(p[1], dtype=float)
+                return types.SimpleNamespace(error_code=0, error_string="")
+        self.q = np.asarray(points[-1][1], dtype=float)
+        return types.SimpleNamespace(error_code=0, error_string="")
+
+
+class Guard:
+    """The body check's stand-in: every path passes unless `refuse(q)` says why; calls counted."""
+
+    def __init__(self, refuse=lambda q: ""):
+        self.calls, self.refuse = 0, refuse
+
+    def __call__(self, q):
+        self.calls += 1
+        why = self.refuse(np.asarray(q))
+        return bl.PathCheck(not why, why, 0.5, "", 0.5, "", len(q))
+
+
+class Strategy:
+    route = sg.CAN
+
+    def __init__(self, dx=0.02, grasp=None):
+        self.dx, self.warmed, self.grasped, self._grasp = dx, [], [], grasp
+
+    def warm(self, item, front, cfg, env):
+        self.warmed.append((item.item_id, threading.current_thread().name))
+
+    def pre_look(self, item, front, cfg, env):  # moves with the item (the chair's drive-in)
+        T = pre_look_past(self.dx)
+        T[:3, 3] += np.asarray(item.center, dtype=float) - np.asarray(CAN.center, dtype=float)
+        return T
+
+    def grasp(self, item, front, cfg, arm, ctx, log, env):
+        self.grasped.append(item.item_id)
+        if self._grasp is not None:
+            return self._grasp(arm, ctx)
+        ctx.progress("grasp", 50.0, "closing the gripper")
+        arm.grip = 0.5
+        return {"executed": True}
+
+
+class Base:
+    """The chair: odometry on the io's clock at whatever it was last told."""
+
+    def __init__(self, io):
+        self.io, self.x, self.v, self.t, self.twists = io, 0.0, 0.0, 0.0, []
+
+    def wait(self, ctx, timeout_s=2.0):
+        return True
+
+    def odometry(self):
+        self.x += self.v * (self.io.t - self.t)
+        self.t = self.io.t
+        return (self.x, 0.0, 0.0), 0.0
+
+    def drive(self, vx, wz=0.0):
+        self.odometry()
+        self.v = float(vx)
+        self.twists.append((self.io.t, self.v))
+
+    def stop(self):
+        self.drive(0.0)
+
+    def profile(self):
+        return 1
+
+
+def rig(monkeypatch=None, strategy=None, io=None, base=False, refuse=lambda q: "", cfg=None):
+    """An ApproachViews on fakes, approach_direct on, with `strategy` for every item."""
+    io = io or FakeIo()
+    arm = Arm()
+    log = types.SimpleNamespace(lines=[])
+    log.info = log.warning = log.error = lambda s: log.lines.append(s)
+    v = types.SimpleNamespace(
+        _arm=arm, _level=LV, _T_cam_G=np.eye(4), _front=dict(FRONT), _cfg={},
+        _lookup=lambda a, b: np.eye(4), grab_why="", _base_ok=lambda: None, _world=None,
+        grab_execute=True, home_joints=HOME, _rows=[], _twitch=None, _scanner=None,
+        _ctx=types.SimpleNamespace(checkpoint=io.checkpoint, progress=lambda *a, **k: None),
+        prepare=lambda rows, order: {}, close=lambda: None,
+    )  # fmt: skip
+
+    def execute(plan, label, speed_scale=None, monitor=None):
+        res = v._arm.execute_joint_trajectory(
+            None, [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
+            speed_scale=speed_scale, monitor=monitor,
+        )  # fmt: skip
+        if res.error_code != 0:
+            raise bf.EngineError("refused", f"{label}: {res.error_string}")
+
+    v._execute = execute
+    c = {**CFG, **(cfg or {}), "approach_direct": True, "approach_chair": bool(base)}
+    chair = Base(io) if base else None
+    a = bf.ApproachViews(v, io, c, chair, lambda: "", log)
+    guard = Guard(refuse)
+    a.guard = mg.MoveGuard(log, measure=guard, forearm=a.forearm, forearm_goal_m=0.045)
+    v._arm = mg.GuardedArm(arm, a.guard)
+    strat = strategy or Strategy()
+    a.pipeline._strategies = {sg.CAN: strat}
+    if monkeypatch is not None:  # base_follow's clock: the io's
+        monkeypatch.setattr(bf, "time", types.SimpleNamespace(monotonic=io.now, sleep=io.sleep))
+    return types.SimpleNamespace(a=a, v=v, arm=arm, io=io, log=log, guard=guard, strat=strat,
+                                 base=chair)  # fmt: skip
+
+
+def prepared(r, items=(CAN,)):
+    r.a.pipeline.prepare(list(items))
+    r.a.pipeline.cache._thread.join(30.0)
+    return r.a.pipeline.cache.peek(items[0])
+
+
+# ------------------------------------------------------------------ step 1: the move out
+
+
+def test_the_route_is_planned_and_checked_at_scan_time_and_sent_at_once_on_grab():
+    """The route cache plans the can's move out after the scan and the guard checks it then;
+    Grab sends it with no planning and no second check: press to send well under 200 ms."""
+    r = rig()
+    route = prepared(r)
+    assert route.path is not None and route.at_pre_look and route.checked.ok
+    checks = r.guard.calls
+    t0 = time.monotonic()
+    got = r.a.grab(CAN)
+    first = r.arm.sent[0][0] - t0
+    assert first < 0.2, f"press to first trajectory {first * 1000:.0f} ms"
+    assert r.arm.sent[0][1][-1][1] is route.path.q[-1] or np.allclose(
+        r.arm.sent[0][1][-1][1], route.path.q[-1]
+    )
+    assert any("(checked ahead, this path)" in s for s in r.log.lines)
+    assert got["pipeline"]["route"] == "cached"
+    assert got["pipeline"]["press_to_motion_s"] < 0.2
+    # the press checked nothing again before the move out (only the carry's search after the grab)
+    move_out = [s for s in r.log.lines if "the move out" in s and "move [line]" in s]
+    assert move_out and "checked ahead" in move_out[0]
+    assert r.guard.calls >= checks
+
+
+def test_the_route_ends_on_the_pre_look_pose_with_the_gripper_rolled_level():
+    r = rig()
+    route = prepared(r)
+    T_end = LV.cameras(route.path.q[-1:])[0]
+    there, mm, deg = routes.at_pose(T_end, pre_look_past(0.02))
+    assert there, (mm, deg)
+    assert route.path.t[-1] < 30.0
+
+
+def test_a_route_the_guard_refuses_is_refused_at_the_press_and_nothing_moves():
+    r = rig(refuse=lambda q: "arm_forearm_link 2.0 cm from person/lap (needs 10 cm)" if len(q) > 5
+            else "")  # fmt: skip
+    route = prepared(r)
+    assert route.path is not None and not route.checked.ok
+    assert r.a.grab(CAN) is None
+    assert r.arm.sent == []
+    assert "person/lap" in r.v.grab_why
+
+
+def test_an_arm_off_the_routes_start_gets_a_route_from_where_it_is():
+    r = rig()
+    prepared(r)
+    r.arm.q = r.arm.q + np.radians([3.0, 0, 0, 0, 0, 0, 0])
+    got = r.a.grab(CAN)
+    assert got["pipeline"]["route"] == "planned again at the press"
+    assert np.allclose(r.arm.sent[0][1][0][1], Q0 + np.radians([3.0, 0, 0, 0, 0, 0, 0]))
+
+
+def test_a_pre_look_pose_past_the_guided_reach_without_the_chair_is_refused_saying_drive():
+    r = rig(strategy=Strategy(dx=0.15))
+    route = prepared(r)
+    assert route.path is None and route.excess_m == pytest.approx(0.11, abs=0.01)
+    assert r.a.grab(CAN) is None
+    assert r.arm.sent == []
+    assert r.a.grab_note.startswith("Drive 11 cm closer")
+
+
+def test_past_the_guided_reach_the_chair_drives_in_first_then_the_route_from_there(monkeypatch):
+    """The drive prompt runs before anything moves; after it, the route is planned from where the
+    chair stopped (the pre-look pose moved back by the chair's drive)."""
+    r = rig(monkeypatch, strategy=Strategy(dx=0.10), base=True)
+    prepared(r)
+    calls = []
+
+    def drive(item, fwd, q0, need):
+        calls.append((need, len(r.arm.sent)))
+        r.base.x = need + 0.01
+        return types.SimpleNamespace(chair_progress=lambda: need + 0.01), bf.GRAB
+
+    r.a._direct_drive = drive
+    r.a._wheels_back = lambda f, item, done, home=False, front=None, remaining=None: 0.0
+    r.a._carry = lambda item, planned=None: True
+    got = r.a.grab(CAN)
+    assert calls and calls[0][1] == 0  # nothing moved before the drive
+    assert got["pipeline"]["route"] == "planned after the drive-in"
+    assert got["pipeline"]["chair_in_m"] == pytest.approx(0.07, abs=0.01)
+    T_end = LV.cameras(np.asarray(r.arm.sent[0][1][-1][1])[None])[0]
+    want = pre_look_past(0.10)  # the strategy's pose, moved back by the chair's drive
+    want[0, 3] -= got["pipeline"]["chair_in_m"]
+    assert routes.at_pose(T_end, want)[0]
+
+
+# ------------------------------------------------------------------ step 2: warm
+
+
+def test_the_strategy_warms_in_its_own_thread_while_the_arm_moves():
+    r = rig()
+    prepared(r)
+    r.a.grab(CAN)
+    assert r.strat.warmed == [(CAN.item_id, "warm")]
+    assert r.strat.grasped == [CAN.item_id]
+
+
+def test_a_stop_while_waiting_for_warm_is_immediate():
+    gate = threading.Event()
+
+    class Slow(Strategy):
+        def warm(self, item, front, cfg, env):
+            gate.wait(5.0)
+
+    io = FakeIo(cancel_at=0.0)
+    r = rig(strategy=Slow(), io=io)
+    prepared(r)
+    r.a._settle = lambda: None
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        r.a.grab(CAN)
+    gate.set()
+    assert time.monotonic() - t0 < 1.0
+    assert r.strat.grasped == []
+
+
+# ------------------------------------------------------------------ step 3: grasp outcomes
+
+
+def test_a_refused_grasp_backs_out_along_the_route_at_the_joint_pace_not_the_exits():
+    """Snorlax 12-09: the back-out after a refusal took 26 s (the route at the exit's half pace).
+    Now at the joint pace of every way back: well under the route's own time."""
+
+    def refuse(arm, ctx):
+        raise sg.GrabRefused("the can is too near the back wall for the open gripper")
+
+    r = rig(strategy=Strategy(grasp=refuse))
+    route = prepared(r)
+    got = r.a.grab(CAN)
+    assert got == {"ended": "back"}
+    back = r.arm.sent[-1][1]
+    assert np.allclose(back[-1][1], Q0, atol=1e-6)
+    assert back[-1][0] < route.path.t[-1]
+    old = bf.back_along(route.path, route.path.q[-1], r.a.p.speed / r.a.p.exit_speed)
+    assert old.t[-1] > 1.8 * back[-1][0]
+    assert "back wall" in r.v.grab_why
+
+
+def test_a_grasp_that_fails_after_moving_backs_out_the_way_it_went_then_the_route():
+    def fail(arm, ctx):
+        time.sleep(0.05)  # the recorder (50 Hz) sees it before and after
+        arm._arm.q = arm._arm.q + np.radians([0, 2.0, 0, 0, 0, 0, 0])
+        time.sleep(0.05)
+        raise sg.GrabFailed("a force of 14 N on the gripper")
+
+    r = rig(strategy=Strategy(grasp=fail))
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert got == {"ended": "exit", "why": "grab_failed"}
+    assert np.allclose(r.arm.q, Q0, atol=1e-6)
+
+
+def test_exit_during_the_move_out_backs_out_along_it():
+    io = FakeIo(buttons=[(0.0, bf.EXIT)])
+    r = rig(io=io)
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert got == {"ended": "exit", "why": "approach_exit"}
+    assert r.strat.grasped == []
+    assert np.allclose(r.arm.q, Q0, atol=1e-6)
+
+
+# ------------------------------------------------------------------ step 4: the back-off
+
+
+def test_the_gripper_closing_shows_the_back_off_and_the_stick_drives_until_the_can_is_out(
+    monkeypatch,
+):
+    """The close shows the back-off guide at once; then the stick drives the chair back (as in
+    normal operation) with the distance left shown, and the carry runs once the can is out."""
+    io = FakeIo(stick=lambda t: (0.0, -1.0) if t < 6.0 else (0.0, 0.0), limit=120.0)
+    shown = []
+    io.show_backoff = lambda m: shown.append((io.t, m))
+    r = rig(monkeypatch, io=io, base=True)
+    prepared(r)
+    carried = []
+
+    def carry(item, planned=None):
+        carried.append((io.t, planned()))
+        return True
+
+    r.a._carry = carry
+    got = r.a.grab(CAN)
+    assert got["home_after"] and got["carried"]
+    assert shown and shown[0][1] > 0.0  # at the close, before any driving
+    assert min(m for _, m in shown) == 0.0 or shown[-1][1] < shown[0][1]
+    assert all(m2 <= m1 + 1e-9 for (_, m1), (_, m2) in zip(shown[1:], shown[2:]))
+    path, label, tilt, why = carried[0][1]
+    assert path is not None and tilt < 0.5, why
+    assert got["retreat"]["wheels_m"] >= shown[0][1] - 0.01
+    assert r.base.twists[-1][1] == 0.0
+
+
+# ------------------------------------------------------------------ the carry (J4's limit)
+
+
+def carry_start():
+    """The arm at the guided route's end, the gripper as Alex's demonstration held it."""
+    return GUIDED[-1].copy()
+
+
+def test_level_home_keeps_j4_between_where_it_is_and_homes_and_the_item_level():
+    q0 = carry_start()
+    T0 = LV.cameras(q0[None])[0]
+    ok = 0
+    for yaw in bf.yaw_order(T0[:3, :3], LV.cameras(HOME[None])[0][:3, :3]):
+        knots, why = bf.level_home(LV, np.eye(4), q0, HOME, yaw)
+        if knots is None:
+            continue
+        ok += 1
+        q = np.array([k[1] for k in knots])
+        lo, hi = sorted((q0[3], HOME[3]))
+        assert np.all(q[:, 3] >= lo - 1e-9) and np.all(q[:, 3] <= hi + 1e-9)
+        assert np.allclose(bf._wrapped(q[-1] - HOME)[:4], 0.0, atol=1e-9)
+        ups = LV.cameras(q)[:, 2, :3]
+        tilt = np.degrees(np.arccos(np.clip(ups @ ups[0], -1, 1))).max()
+        assert tilt < 0.1
+    assert ok >= 3
+
+
+def test_the_carry_tries_homes_joints_first_and_finds_a_level_way_fast():
+    r = rig()
+    r.arm.q = carry_start()
+    t0 = time.monotonic()
+    path, label, tilt, why = r.a._carry_plan(types.SimpleNamespace(cls="can"))
+    assert path is not None, why
+    assert label.startswith("carry: home's joints")
+    assert tilt < 0.1
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_the_carry_search_stops_when_told():
+    r = rig()
+    r.arm.q = carry_start()
+    path, label, tilt, why = r.a._carry_plan(types.SimpleNamespace(cls="can"), stop=lambda: True)
+    assert path is None and why == "stopped"
+
+
+# ------------------------------------------------------------------ the guard's memory
+
+
+def test_the_guard_skips_only_a_path_it_checked_bit_for_bit():
+    g = Guard()
+    log = types.SimpleNamespace(info=lambda s: None, warning=lambda s: None)
+    guard = mg.MoveGuard(log, measure=g)
+    q = np.linspace(Q0, Q0 + 0.1, 20)
+    guard.measure(q, remember=True)
+    guard.check(q, "the move out", "line")
+    assert g.calls == 1
+    guard.check(q + 1e-9, "another", "line")
+    assert g.calls == 2
+    bad = mg.MoveGuard(log, measure=Guard(lambda q: "too near"))
+    bad.measure(q, remember=True)  # refused paths are never remembered
+    with pytest.raises(mg.MoveRefused):
+        bad.check(q, "the move out", "line")
+
+
+# ------------------------------------------------------------------ the UI seam
+
+
+def test_the_ui_guides_are_called_when_the_io_has_them_and_never_stop_the_arm():
+    r = rig()
+    r.a._ui("show_drive", 0.2, 0.05)  # no such widget yet: nothing
+    calls = []
+    r.io.show_drive = lambda target, now: calls.append((target, now))
+    r.a._ui("show_drive", 0.2, 0.05)
+    r.io.show_backoff = lambda m: 1 / 0
+    r.a._ui("show_backoff", 0.1)
+    assert calls == [(0.2, 0.05)]
+    assert any("show_backoff failed" in s for s in r.log.lines)
+
+
+def test_items_without_a_strategy_keep_the_corridor_approach():
+    r = rig()
+    r.a.pipeline._strategies = {sg.CAN: None}
+    r.a._session = lambda item: "session"
+    assert r.a.grab(replace(CAN, cls="can")) == "session"
+
+
+def test_the_env_carries_the_scene_offset_and_the_camera_to_tool_transform():
+    r = rig()
+    env = r.a.pipeline.env(CAN, FRONT)
+    assert isinstance(env, st.GrabEnv)
+    n, a_, up = sg.front_axes(FRONT)
+    off = CFG["grab_can_scene_offset_m"]
+    assert np.allclose(env.scene_offset, off[0] * n + off[1] * a_ + off[2] * up)
+    assert env.above is None  # model_shelves off
+    assert np.array_equal(env.T_cam_tool, np.eye(4))
+    assert math.isfinite(ap.held_depth(FRONT, np.zeros(3), CAN))
