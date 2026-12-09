@@ -244,6 +244,16 @@ PARAMS = {
     # nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the chair parks
     # where it was when the spot was taken. Where place_away_from is seen, that rule orders the spots instead
     "preferred_spot": [0.0, 0.0],
+    # the feeding table's fork holder: the segmenter class of the object the container goes beside ("" = off: the
+    # fixed preferred_spot). The container's centre goes preferred_offset (m, arm_mount axes) from that object's centre
+    # (the median of its mask's depth points), so it follows the object wherever the chair parks. With several of that
+    # class seen (a fork holder and a real cup are both "drink cup"), the one nearest where it was when preferred_spot
+    # was measured (preferred_spot - preferred_offset), within preferred_next_to_radius; none that near: the fixed
+    # preferred_spot. Scores under preferred_next_to_min_score are not counted
+    "preferred_next_to": "",
+    "preferred_offset": [0.0, 0.0],
+    "preferred_next_to_radius": 0.25,
+    "preferred_next_to_min_score": 0.5,
     # the picture's reach (m from the arm's base axis) while preferred_spot is in use, in place of `reach`: the feeding
     # spot is closer to the user than the counter's. The place's own plan still decides what the arm can do
     "preferred_reach": [0.45, 1.10],
@@ -812,7 +822,7 @@ class Capability(CapabilityEngine):
             # the kitchen counter (the microwave seen): its rule; any other table: the preferred spot, if one is set
             away = self.cfg.get("place_away_from") or ""
             avoid = pctx.camera.object_points(away) if away else None
-            prefer = self._preferred_spot() if avoid is None else None
+            prefer = self._preferred_target(pctx.camera) if avoid is None else None
             gap_cm = float(self.cfg.get("place_away_gap", 0.15)) * 100
             first = (
                 f"{away}: {len(avoid)} points, the spots {gap_cm:.0f} cm from it first"
@@ -878,6 +888,33 @@ class Capability(CapabilityEngine):
             + f", {time.monotonic() - t0:.1f} s"
         )
         return out
+
+    def _preferred_target(self, camera):
+        """Where the container should ideally go on a table without the microwave: preferred_offset from the
+        preferred_next_to object nearest where it was when preferred_spot was measured, or preferred_spot itself
+        (none set, none seen near): (x, y) or None."""
+        spot = self._preferred_spot()
+        cls = self.cfg.get("preferred_next_to") or ""
+        if spot is None or not cls:
+            return spot
+        offset = np.array([float(v) for v in self.cfg.get("preferred_offset") or (0.0, 0.0)][:2])
+        expected = np.array(spot) - offset
+        seen = camera.object_centres(cls, float(self.cfg.get("preferred_next_to_min_score", 0.5)))
+        near = [(float(np.hypot(*(np.array(c[:2]) - expected))), c) for c in seen]
+        near = [n for n in near if n[0] <= float(self.cfg.get("preferred_next_to_radius", 0.25))]
+        if not near:
+            self.get_logger().info(
+                f"place_here: no {cls} within {float(self.cfg.get('preferred_next_to_radius', 0.25)) * 100:.0f} cm of "
+                f"x={expected[0]:.3f} y={expected[1]:.3f} ({len(seen)} seen): the fixed preferred spot"
+            )
+            return spot
+        d, (x, y, score) = min(near)
+        target = (round(x + offset[0], 4), round(y + offset[1], 4))
+        self.get_logger().info(
+            f"place_here: the {cls} at x={x:.3f} y={y:.3f} (score {score:.2f}, {d * 100:.0f} cm from where it was "
+            f"measured, {len(seen)} seen): the container beside it at x={target[0]:.3f} y={target[1]:.3f}"
+        )
+        return target
 
     def _preferred_spot(self):
         p = [float(v) for v in (self.cfg.get("preferred_spot") or [])]

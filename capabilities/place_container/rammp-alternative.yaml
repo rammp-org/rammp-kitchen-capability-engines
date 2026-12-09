@@ -166,6 +166,14 @@ params:
   # should ideally go, checked first; [0.0, 0.0] = none (the spots nearest the arm first). Only the same place on the
   # table if the chair parks where it did when it was taken. Where place_away_from is seen, its rule orders the spots.
   preferred_spot: [0.0, 0.0]
+  # the object the container goes beside on that table ("" = off: the fixed preferred_spot): its centre plus
+  # preferred_offset (m, arm_mount axes), so the spot follows it wherever the chair parks. Of several of that class
+  # (a fork holder and a cup are both "drink cup"), the one nearest preferred_spot - preferred_offset, within
+  # preferred_next_to_radius; none that near: the fixed preferred_spot
+  preferred_next_to: ""
+  preferred_offset: [0.0, 0.0]
+  preferred_next_to_radius: 0.25
+  preferred_next_to_min_score: 0.5
   # the picture's reach (m from the arm's base axis) while preferred_spot is in use, in place of reach
   preferred_reach: [0.45, 1.10]
   scene_color_topic: /scene_camera/color/image_raw
