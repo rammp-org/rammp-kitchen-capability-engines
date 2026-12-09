@@ -84,8 +84,9 @@ def test_a_new_kind_starts_afresh():
 
 def test_layers_band_and_map_and_they_pickle():
     g = dg.drive(1.2, 1.5)
-    band, card = g.layers()
+    band, cue, card = g.layers()
     assert isinstance(band, dg.DriveBand) and isinstance(card, MiniMap)
+    assert isinstance(cue, dg.DriveCue) and cue.words == "Forward 30 cm" and cue.arrow == "^"
     assert band.arrow == "^" and band.words == "0.3 m forward" and band.end == dg.TARGET
     assert dg.backoff(0.2).band().end == dg.HOME
     assert pickle.loads(pickle.dumps(g.apply(an.Overlay()))) is not None  # the worker gets it

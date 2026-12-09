@@ -930,6 +930,8 @@ class ApproachViews:
         )
         if not isinstance(views._arm, GuardedArm):
             views._arm = GuardedArm(views._arm, self.guard)
+        # every trajectory's seconds as it is sent: the feed's grab ETA (grab_progress.py)
+        self.guard.on_move = lambda s, label, kind: self._ui("grab_move", s, label)
 
     def __getattr__(self, name):
         return getattr(self._v, name)
@@ -2306,6 +2308,7 @@ class ApproachViews:
         return float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
 
     def _grab_phase(self, item, phase, message):
+        self._ui("grab_step", "grasp", item)  # the feed's Grasp (grab_progress.py)
         if phase == "approach":
             self._show_phase(item, "reach")
         elif phase == "grasp" and "clos" in str(message):
@@ -2422,6 +2425,7 @@ class ApproachViews:
         the gripper past approach_force_stop_n (then RELIEF_S of the path back first), a cancel,
         the driver's own abort (_run's relief)."""
         io, arm, log = self._io, self._v._arm, self._log
+        self._ui("grab_step", "reach", item)  # the feed's Reach (grab_progress.py)
         hold = ap.SideHold(self.p)
         beat = _Beat(io)
         f0 = np.asarray(arm.ee_state().force, dtype=float)[:3]

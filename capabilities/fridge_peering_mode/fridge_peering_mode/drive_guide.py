@@ -16,9 +16,18 @@ the layers drawn on the feed, in the demo's UI style (ramms_ui_tools, docs/STYLE
     image       the toolkit's MiniMap (example 10), chair-up: the chair now (white outline), where
                 it should end (yellow: the target of the user's driving, as a selected item is),
                 the fridge (slate, its front thicker) ahead of it
+    cue         DriveCue at the image's foot, live to the cm (reviewer round 3, (b)): a big arrow
+                and "Forward 8 cm" -> "5 cm" -> "2 cm", then "Hold!" on SUCCESS green with a tick
+                in the band (back off: "Back 8 cm" ... then "Clear!"); the cm change once the true
+                value is 0.75 cm away (odometry noise doesn't flicker them)
+    banner      "Resuming…" (the toolkit's StatusPill) the moment the chair stops in the band
+                (STOP_M over STOP_S: the drive-in's auto-grab then starts the arm), "Going home…"
+                once the back-off is done; the feed keeps it after the guide until the arm moves
+                (grab_progress.GrabTracker.banner)
 
-Distances are rounded as example 10 rounds them (5 cm under 0.3 m, 10 cm under 1 m) and change only
-once the true value is 3/4 of a rounding step away, so odometry noise doesn't flicker the words.
+The info band's and the panel's distances are rounded as example 10 rounds them (5 cm under 0.3 m,
+10 cm under 1 m) and change only once the true value is 3/4 of a rounding step away, so odometry
+noise doesn't flicker the words.
 "There" is within tolerance_m, and left only past 1.5 times it.
 
 Frames: distances are along the fridge front's normal, from its plane to base_link (the chair's
@@ -32,14 +41,26 @@ Pure: numpy, cv2 and the toolkit. No ROS.
 from __future__ import annotations
 
 import math
+import time
+from collections import deque
 from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 from ramms_ui_tools import Overlay, style
 from ramms_ui_tools.guides import MessagePill
-from ramms_ui_tools.parking import CHAIR, Face, Footprint, MiniMap, Pose2D, metres, metres_step
-from ramms_ui_tools.render import Z_BANDS
+from ramms_ui_tools.parking import (
+    CHAIR,
+    MAP_PX,
+    Face,
+    Footprint,
+    MiniMap,
+    Pose2D,
+    StatusPill,
+    metres,
+    metres_step,
+)
+from ramms_ui_tools.render import Z_BANDS, Z_LAYER
 
 FORWARD, BACK, THERE = "forward", "back", "there"
 DRIVE, BACKOFF = "drive", "backoff"
@@ -50,6 +71,9 @@ FRIDGE_WIDTH_M = 0.45  # the fridge on the map (node.py fridge_width_m)
 FRIDGE_DEPTH_M = 0.45  # its body behind the front (obstacle_body_depth_m)
 MIN_SPAN_M = 1.6  # the map's least span (m from the chair's centre to the card's top)
 Z_DRIVE_BAND = Z_BANDS + 1  # over the info band
+CM_HYST = 0.75  # the cue's cm change once the true value is this many cm from the shown one
+STOP_S, STOP_M = 0.3, 0.004  # stopped: moved less than STOP_M over the last STOP_S
+RESUMING, GOING_HOME = "Resuming…", "Going home…"
 
 
 @dataclass(frozen=True)
@@ -134,6 +158,48 @@ def _home(canvas, cx, ym, size, ink) -> None:
 
 
 @dataclass(frozen=True)
+class DriveCue:
+    """The live readout at the image's foot: a slate card with a big arrow ("^" forward, "v"
+    back) and the words ("Forward 8 cm"); `there`: SUCCESS green with dark text and a tick
+    ("Hold!"): the word says it, the tick shows it, the colour agrees (docs/STYLE_GUIDE.md)."""
+
+    arrow: str
+    words: str
+    there: bool = False
+    beside_map: bool = True  # centred in the room left of the MiniMap's bottom-right card
+    z: float = Z_LAYER + 1
+
+    def draw(self, canvas, layout) -> None:
+        ax0, _, ax1, ay1 = layout.area
+        m = canvas.px(16)
+        right = ax1 - (canvas.px(MAP_PX) + canvas.px(12) if self.beside_map else 0)
+        icon, gap, padx, pady = canvas.px(64), canvas.px(18), canvas.px(26), canvas.px(14)
+        px = canvas.fit_px(self.words, canvas.px(56), (right - ax0) - 2 * m - icon - gap - 2 * padx)
+        tw, th = canvas.text_size(self.words, px)
+        w, h = padx + icon + gap + tw + padx, max(icon, th) + 2 * pady
+        x0 = max(ax0 + m, (ax0 + right - w) / 2.0)
+        y0 = ay1 - canvas.px(20) - h
+        fill = style.SUCCESS if self.there else style.ROLE_SURFACE
+        ink = style.ROLE_TEXT_ON_ACCENT if self.there else style.ROLE_TEXT
+        canvas.round_rect(x0, y0, x0 + w, y0 + h, canvas.px(22), fill)
+        ym = y0 + h / 2.0
+        if self.there:
+            _tick(canvas, x0 + padx + icon / 2.0, ym, icon * 0.8, ink)
+        elif self.arrow:
+            canvas.arrow(self.arrow, x0 + padx, ym, icon, ink)
+        canvas.text(self.words, x0 + padx + icon + gap, ym - th / 2.0, px, ink)
+
+
+def _tick(canvas, cx, cy, size, ink) -> None:
+    s = size / 2.0
+    pts = np.array(
+        [[cx - 0.8 * s, cy], [cx - 0.25 * s, cy + 0.55 * s], [cx + 0.8 * s, cy - 0.6 * s]]
+    )
+    cv2.polylines(canvas.img, [np.round(pts).astype(np.int32)], False, canvas.c(ink),
+                  max(3, canvas.px(9)), cv2.LINE_AA)  # fmt: skip
+
+
+@dataclass(frozen=True)
 class DriveGuide:
     """One moment of a chair guide: its words, the panel's sentence and the feed's layers."""
 
@@ -149,10 +215,33 @@ class DriveGuide:
     face: Face | None = None  # the fridge's front, in base_link now (the map)
     span: float = MIN_SPAN_M
     footprint: Footprint = CHAIR
+    cm: int = 0  # the cue's live distance, whole cm (sticky by CM_HYST)
+    stopped: bool = False  # the chair has stopped (STOP_M over STOP_S)
 
     @property
     def there(self) -> bool:
         return self.state == THERE
+
+    @property
+    def cue_words(self) -> str:
+        """ "Forward 8 cm", "Back 3 cm", "Hold!" (drive, in the band), "Clear!" (back off)."""
+        if self.there:
+            return "Hold!" if self.kind == DRIVE else "Clear!"
+        return f"{'Forward' if self.state == FORWARD else 'Back'} {max(1, self.cm)} cm"
+
+    @property
+    def banner(self) -> str:
+        """ "Resuming…" once the chair has stopped in the drive's band; "Going home…" once the
+        back-off is done; else ""."""
+        if self.there and self.kind == BACKOFF:
+            return GOING_HOME
+        if self.there and self.stopped:
+            return RESUMING
+        return ""
+
+    def cue(self) -> DriveCue:
+        arrow = {FORWARD: "^", BACK: "v"}.get(self.state, "")
+        return DriveCue(arrow, self.cue_words, self.there, beside_map=self.goal is not None)
 
     @property
     def say(self) -> tuple:
@@ -165,24 +254,28 @@ class DriveGuide:
         return DriveBand(arrow, words, self.fraction, HOME if self.kind == BACKOFF else TARGET)
 
     def layers(self, top: bool = True) -> tuple:
-        """The band, and the map (in a bottom corner, else a top one when `top`)."""
-        out = [self.band()]
+        """The band, the cue, the banner, and the map (in a bottom corner, else a top one when
+        `top`)."""
+        out = [self.band(), self.cue()]
+        if self.banner:
+            out.append(StatusPill(self.banner))
         if self.goal is not None:
             out.append(MiniMap(self.footprint, self.goal, self.face, self.span, top=top))
         return tuple(out)
 
     def apply(self, overlay: Overlay | None = None) -> Overlay:
         """`overlay` with the guide: the title, the band in place of its hints and countdown, the
-        map. A message pill on the image stays (the map keeps off the top corners then)."""
+        map. A message pill on the image stays (the map keeps off the top corners then), unless the
+        banner takes its place."""
         ov = overlay or Overlay()
-        pill = (MessagePill(ov.message),) if ov.message else ()  # render puts it in the band
+        pill = (MessagePill(ov.message),) if ov.message and not self.banner else ()
         return replace(
             ov,
             title=self.title,
             hints=(),
             message="",
             countdown=None,
-            layers=ov.layers + self.layers(top=not ov.message) + pill,
+            layers=ov.layers + self.layers(top=not (ov.message or self.banner)) + pill,
         )
 
 
@@ -201,10 +294,24 @@ class _Sticky:
         return self.shown
 
 
+class _StickyCm:
+    """A distance in whole cm as the cue shows it: it changes only once the true value is CM_HYST
+    cm from it."""
+
+    def __init__(self):
+        self.shown = None
+
+    def __call__(self, a: float) -> int:
+        cm = abs(float(a)) * 100.0
+        if self.shown is None or abs(cm - self.shown) >= CM_HYST:
+            self.shown = int(round(cm))
+        return self.shown
+
+
 class Guides:
     """The guides' state through one grab: the start of each way (the track's 0), the sticky
-    distance, whether the chair is there (with hysteresis). One per run; reset() between guides
-    is automatic when the kind changes."""
+    distance, whether the chair is there (with hysteresis), whether it has stopped. One per run;
+    reset() between guides is automatic when the kind changes. `clock`: monotonic seconds."""
 
     def __init__(
         self,
@@ -212,17 +319,32 @@ class Guides:
         fridge_width_m: float = FRIDGE_WIDTH_M,
         fridge_depth_m: float = FRIDGE_DEPTH_M,
         footprint: Footprint = CHAIR,
+        clock=time.monotonic,
     ):
         if not tolerance_m > 0.0:
             raise ValueError(f"tolerance_m must be > 0, got {tolerance_m}")
         self.tol = float(tolerance_m)
         self.fridge = (float(fridge_width_m), float(fridge_depth_m))
         self.footprint = footprint
+        self._clock = clock
         self.reset()
 
     def reset(self) -> None:
         self._kind, self._start, self._there = None, None, False
-        self._sticky = _Sticky()
+        self._sticky, self._cm = _Sticky(), _StickyCm()
+        self._seen = deque()  # (t, to_go): the last STOP_S and one before
+
+    def _stopped(self, to_go: float) -> bool:
+        """Whether the chair has moved less than STOP_M over the last STOP_S (a full window)."""
+        t = self._clock()
+        seen = self._seen
+        seen.append((t, float(to_go)))
+        while len(seen) > 2 and seen[1][0] <= t - STOP_S:
+            seen.popleft()
+        if t - seen[0][0] < STOP_S:
+            return False
+        vals = [v for _, v in seen]
+        return max(vals) - min(vals) < STOP_M
 
     def _begin(self, kind: str, start: float) -> None:
         if kind != self._kind:
@@ -266,6 +388,8 @@ class Guides:
             face=self._face(float(now_m)),
             span=self._span(float(now_m), to_go),
             footprint=self.footprint,
+            cm=self._cm(to_go),
+            stopped=self._stopped(to_go),
         )
 
     def backoff(self, remaining_m: float, fridge_m: float | None = None) -> DriveGuide:
@@ -296,6 +420,8 @@ class Guides:
             face=None if fridge_m is None else self._face(float(fridge_m)),
             span=self._span(0.0 if fridge_m is None else float(fridge_m), -left),
             footprint=self.footprint,
+            cm=self._cm(left),
+            stopped=self._stopped(-left),
         )
 
     def _face(self, dist: float) -> Face:

@@ -12,7 +12,9 @@
              for the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop"; with a grab
              held at its pre-look "retry", "adjust" or "back_out") does the same for a run
              without the UI (standalone, the twin). show_drive / show_backoff: the grab
-             pipeline's chair guides (drive_guide.py) on the feed and the panel.
+             pipeline's chair guides (drive_guide.py) on the feed and the panel. grab_step /
+             grab_move and the screens shown: the grab's progress (grab_progress.GrabTracker:
+             Reach -> Grasp -> Carry, the ETA, "Resuming…") for the feed.
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
              still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
              instead, the row's boxes and the crop made on it every frame (pan.live_view), so the
@@ -26,6 +28,9 @@
              engine's process, each of the frame's native calls waited for the GIL behind the
              engine's busy threads (the 12-09 chair: 50-60 ms a frame, spikes of 400). A tap maps
              through the layout of the last frame drawn to the item whose box is under it.
+             During a grab (set_grab) every frame also carries the grab's progress: the target's
+             reticle projected with that frame's camera pose, the steps, the ETA; it is redrawn
+             every tick even when the camera's stream pauses, so the feed never looks frozen.
 
 Nothing here commands the arm.
 """
@@ -46,9 +51,24 @@ from ramms_ui_tools.taps import TapRipple, frame_point
 
 from . import annotate, pan
 from . import drive_guide as dg
+from . import grab_progress as gp
 from . import items as itm
 from .shelf_grab import shown_name
-from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, SCANNING, TILT
+from .shelf_view import (
+    ADJUST,
+    BACK_OUT,
+    CARRY,
+    CHOOSING,
+    EXIT,
+    EXITING,
+    GRAB,
+    GRABBING,
+    LET_GO,
+    PICK,
+    RETRY,
+    SCANNING,
+    TILT,
+)
 
 STOP_ID = "stop"
 BUTTONS = {
@@ -63,6 +83,7 @@ BUTTONS = {
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
+HELD = "held"  # pipeline.HELD: the grab held at its pre-look, the user choosing
 LIVE_RESUME_FRAMES = 2  # pan_live: after the still, this many fresh live frames in a row: live
 LIVE_FRAMES = 4  # pan_live: the newest frames kept; the newest TF has reached is shown
 LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (projection noise)
@@ -133,6 +154,10 @@ class RosIo:
         self._panel = None
         self._guides = dg.Guides(fridge_width_m=float(cfg.get("fridge_width_m", dg.FRIDGE_WIDTH_M)))
         self._guide_said = None
+        self._guide_last = None  # the last guide shown (its banner outlives it: clear_guide)
+        self.grab = gp.GrabTracker()  # the grab's progress, drawn by the feed
+        if feed is not None:
+            feed.set_grab(self.grab)
         self._closed = threading.Event()
         # no more panels: set at the hand-back (the orchestrator takes the UI back with the chair:
         # chair 12-08, "RequestUserInput goal rejected ... ui_control was reclaimed") and at close
@@ -247,16 +272,48 @@ class RosIo:
     ) -> dg.DriveGuide:
         """Step 4: back up remaining_m more before the arm homes (fridge_m: base_link's distance
         from the fridge front, for the map). As show_drive."""
+        if self.grab.active:  # the gripper has closed: the grab's Carry
+            self.grab.step(gp.CARRY)
         return self._show_guide(self._guides.backoff(remaining_m, fridge_m), panel)
 
     def clear_guide(self) -> None:
-        """No chair guide on the feed (the next show_drive / show_backoff starts afresh)."""
+        """No chair guide on the feed (the next show_drive / show_backoff starts afresh). A guide
+        that ended on its banner ("Resuming…": the chair stopped in the band) leaves it on the
+        feed until the arm's next step or trajectory."""
+        last, self._guide_last = self._guide_last, None
+        if last is not None and last.banner and self.grab.active:
+            self.grab.banner(last.banner)
         self._guides.reset()
         self._guide_said = None
         if self._feed is not None:
             self._feed.set_guide(None)
 
+    # ------------------------------------------------------------------ the grab's progress
+
+    def grab_step(self, step: str, item=None) -> None:
+        """The grab's `step` (grab_progress.REACH, GRASP, CARRY) runs from now; `item` the target
+        as the arm sees it now (base_follow's hooks)."""
+        self.grab.step(step, item)
+
+    def grab_move(self, seconds: float, label: str = "") -> None:
+        """A trajectory of `seconds` was sent now (move_guard's check): the ETA counts it down."""
+        self.grab.move(seconds, label)
+
+    def _track(self, screen) -> None:
+        """The grab's progress from the screens: the Grab press (shelf view's GRABBING) starts
+        Reach on the selected item; choosing, scanning or letting go ends it; going home ends it
+        unless the item is being carried; the grab held at its pre-look pauses the ETA."""
+        phase, g = screen.phase, self.grab
+        if phase == GRABBING and not g.active:
+            sel = next((i for i in screen.items if i.item_id == screen.selected), None)
+            g.begin(sel)
+        elif phase in (CHOOSING, SCANNING, LET_GO) or (phase == EXITING and g.current != gp.CARRY):
+            g.end()
+        elif phase == HELD:
+            g.hold()
+
     def _show_guide(self, guide, panel: bool):
+        self._guide_last = guide
         if self._feed is not None:
             self._feed.set_guide(guide)
         if panel and guide.say != self._guide_said:
@@ -268,6 +325,7 @@ class RosIo:
         return self._engine.fpm_base_lost()
 
     def show(self, screen) -> None:
+        self._track(screen)
         if self._feed is not None:
             self._feed.set(screen)
         # the bar in 5% steps: a panel update per step, not per frame
@@ -415,6 +473,7 @@ class ShelfFeed:
         self._renderer = getattr(engine, "fpm_renderer", None) or InProcess()
         self._sparkles = bool(cfg.get("feed_scan_sparkles", False))
         self._guide = None  # a drive_guide.DriveGuide drawn over the screen (set_guide)
+        self._grab = None  # a grab_progress.GrabTracker: the grab's progress (set_grab)
         self._ripple = None  # (frame point, hit, monotonic) of the last tap
         self._shown = None  # (Layout, ((item_id, xyxy source px), ...)) of the last frame drawn
         self._decoded = (None, None, False)  # (source msg, array, bgr): a still decoded once
@@ -430,6 +489,10 @@ class ShelfFeed:
         """A chair guide (drive_guide.DriveGuide) drawn over every screen; None: none."""
         with self._lock:
             self._guide = guide
+
+    def set_grab(self, tracker) -> None:
+        """The grab's progress (grab_progress.GrabTracker) drawn over every screen while active."""
+        self._grab = tracker
 
     def tap(self, tap_point, image_size=None):
         """The item id under a tap on the feed (RammpUI's tap_point in pixels of the frame it
@@ -513,7 +576,8 @@ class ShelfFeed:
             with self._lock:
                 image, info, screen, guide = self._image, self._info, self._screen, self._guide
             still = getattr(screen, "still", None)
-            moving = animated(screen) or guide is not None or self._rippling()
+            grabbing = self._grab is not None and self._grab.active
+            moving = animated(screen) or guide is not None or grabbing or self._rippling()
             if still is None and (image is None or (image is sent and not moving)):
                 continue
             sent = image  # an animated screen or a still is drawn every tick
@@ -639,10 +703,7 @@ class ShelfFeed:
                     out.append((item, box))
             return out
         if T is None and screen.items and info is not None:
-            T = self._T_cam_S(image)
-            K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
-            K[0, :] *= image.width / float(info.width or image.width)
-            K[1, :] *= image.height / float(info.height or image.height)
+            T, K = self._T_cam_S(image), _K(image, info)
         if T is not None and K is not None:
             for item in screen.items:
                 box = itm.project_box(item, self._front, T, K)
@@ -686,6 +747,29 @@ class ShelfFeed:
         guide = self._guide
         return ov if guide is None else guide.apply(ov)
 
+    def grab_layers(self, image, info, T=None, K=None, guide=None) -> tuple:
+        """The grab's progress on this image (empty when no grab runs): the target's reticle
+        (Reach and Grasp: once carried the item is in the fingers, not where it stood) projected
+        with this frame's camera pose (T_cam_S T and K when given, else TF at the
+        frame's stamp, else the latest, and camera_info), the steps, the ETA (not while a chair
+        guide shows its own count), the banner."""
+        g = self._grab
+        hud = None if g is None else g.hud()
+        if hud is None:
+            return ()
+        out = list(hud.layers(eta=guide is None))
+        item = None if g.current == gp.CARRY else g.item
+        if item is not None and self._front is not None and image is not None:
+            if T is None and info is not None:
+                T, K = self._T_at(image), _K(image, info)
+                if T is None:
+                    T = self._T_cam_S(image)
+            if T is not None and K is not None:
+                r = gp.reticle(item, self._front, T, K)
+                if r is not None:
+                    out.insert(0, r)
+        return tuple(out)
+
     def _rippling(self) -> bool:
         r = self._ripple
         return r is not None and time.monotonic() - r[2] < RIPPLE_S
@@ -703,6 +787,10 @@ class ShelfFeed:
         times["source"], t = _lap(t)
         boxes = self.boxes(image, info, screen, T, K, None if view is None else view.boxes)
         ov = self.overlay(image, info, screen, boxes=boxes)
+        grab = self.grab_layers(image, info, T, K, self._guide)
+        if grab:
+            banner = any(isinstance(x, gp.StatusPill) for x in grab)
+            ov = replace(ov, layers=ov.layers + grab, message="" if banner else ov.message)
         if screen is not None:
             full = (0, 0, arr.shape[1], arr.shape[0])
             if view is not None:  # live: the crop made on this frame, followed smoothly
@@ -740,6 +828,14 @@ class ShelfFeed:
             arr, bgr = image_array(image)
             self._decoded = (image, arr, bgr)
         return arr, bgr
+
+
+def _K(image, info) -> np.ndarray:
+    """camera_info's K at the image's own size."""
+    K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
+    K[0, :] *= image.width / float(info.width or image.width)
+    K[1, :] *= image.height / float(info.height or image.height)
+    return K
 
 
 def pick_box(boxes, xy, radius: float = 0.0):
