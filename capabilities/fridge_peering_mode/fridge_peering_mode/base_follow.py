@@ -885,14 +885,15 @@ class ApproachViews:
                 return self.pipeline.run(item, strat)
         return self._session(item)
 
-    def _direct_drive(self, item, fwd, q0, need):
+    def _direct_drive(self, item, fwd, q0, need, goal=None):
         """(the drive-in's ChairDrive, how it ended) for the direct route: the chair in by `need`
         (+ routes.DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it,
         fenced as the session's drive-in (chair_room's margin, the ride check's contact). (None,
-        why) when the chair can't go far enough, nothing moved."""
+        why) when the chair can't go far enough, nothing moved. `goal`: the stop (m in) when not
+        need's (the pipeline's Adjust: need 0, the stop the suggested drive)."""
         v, log = self._v, self._log
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
-        b_goal = need + routes.DIRECT_DRIVE_EXTRA_M
+        b_goal = need + routes.DIRECT_DRIVE_EXTRA_M if goal is None else float(goal)
         check = SimCorridor(
             v._front, self._cfg, fwd, q0, self.min_clear, self.forearm,
             forearm_goal_m=self.guard.forearm_goal_m,

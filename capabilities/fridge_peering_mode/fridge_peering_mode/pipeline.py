@@ -15,11 +15,20 @@ strategy (strategies/), run by base_follow.ApproachViews.grab with approach_dire
               sent; joined (with ctx.checkpoint()) when the arm arrives. Exit or the stick held
               sideways stops the move and it backs out along the route.
     3 grasp   the strategy's grasp from the pre-look pose, its joints recorded (JointRecorder: its
-              way back if it stops after moving). GrabRefused: back along the route at the joint
-              pace of every way back (LINE_JOINT_RAD_S, not the exit's slow-down: nothing is held
-              and the route was just run; snorlax 12-09 took 26 s), the user chooses again.
-              GrabFailed: the grab's own path reversed, then the route
-              (ApproachViews._grab_stopped).
+              way back if it stops after moving). GrabRefused, or GrabFailed after the grab's own
+              path reversed to the pre-look (ApproachViews._grab_stopped): the arm HOLDS at the
+              pre-look and the feed says why in one line with the fix (failures.explain); the
+              user chooses (Alex 12-09: "having to go all the way back to the beginning"):
+                Retry     the grasp again from here (a new look; no scan, no move out)
+                Adjust    the stick drives the chair (the drive-in's fences, the drive guide),
+                          then Retry
+                Back out  back along the route at the joint pace of every way back
+                          (LINE_JOINT_RAD_S; snorlax 12-09's 26 s was the exit's pace), then
+                          shelf view (refused) or home (failed)
+              by the panel's buttons, the ~/ui_button topic, a tap on the item (Retry), the
+              stick forward (Adjust) or held sideways (Back out). Holding an item after a
+              failure: backed out as before. Every refusal and failure, here and before any
+              motion, writes a bundle (failures.write, /tmp/fpm_fail).
     4 back    the moment the gripper closes the back-off guide shows (io.show_backoff(remaining_m,
               fridge_m) when the UI has it, drive_guide.py), and once the grasp returns the
               stick drives the chair as in normal operation (ApproachViews._wheels_back) until
@@ -46,11 +55,16 @@ import numpy as np
 from capability_engine import EngineError
 
 from . import approach as ap
-from . import routes
+from . import failures, routes
 from . import shelf_grab as sg
 from . import strategies as st
+from .shelf_view import ADJUST, BACK_OUT, EXIT, GRAB, RETRY, Screen
 
 WARM_WAIT_S = 0.05  # the warm thread joined this often, a checkpoint between
+HOLD_DT_S = 0.05  # the hold's loop (buttons, stick, taps)
+HOLD_SHOW_EVERY = 4  # the hold's screen sent every this many ticks
+ADJUST_M = 0.05  # Adjust's drive when the reason suggests none
+HELD = "held"  # the hold's screen phase
 
 
 class _GrabCtx:
@@ -271,18 +285,18 @@ class Pipeline:
                 )
                 route, how = self._compute(item, q0=q_now), "planned again at the press"
         if route is None:
-            a._refused(f"no move out to the {item.cls} (see the log)")
+            self._refuse(item, f"no move out to the {item.cls} (see the log)", "1 out")
             return None
         _, fwd = self._frames or self.frames()
         front, it, b, f2 = v._front, item, 0.0, None
         if route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M:
             if a._base is None or not a.p.base_enabled:
                 why = route.why + " (no chair: approach_chair off or the base not ours)"
-                a._refused(why, f"Drive {max(1, round(route.excess_m * 100))} cm closer")
+                self._refuse(item, why, "1 out", route=route)
                 return None
             f2, out = a._direct_drive(item, fwd, q_now, route.excess_m)
             if f2 is None:
-                a._refused(out)
+                self._refuse(item, out, "1 out: the drive-in", route=route)
                 return None
             b = f2.chair_progress()
             if out != "grab":  # base_follow.GRAB: Exit, held sideways, or pulled back out
@@ -295,7 +309,7 @@ class Pipeline:
             how = "planned after the drive-in"
         if route.path is None:
             log.warning(f"pipeline: {item.item_id} refused, nothing moved: {route.why}")
-            a._refused(route.why)
+            self._refuse(item, route.why, "1 out", route=route)
             self._chair_back(f2, item)
             return None
         env = self.env(it, front, b)
@@ -331,7 +345,7 @@ class Pipeline:
             if not a.guard.last_refused:
                 raise
             log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
-            a._refused(a.guard.last_refused)
+            self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
             self._chair_back(f2, item)
             return None
         if out == "exit":
@@ -365,28 +379,80 @@ class Pipeline:
 
         ctx = v._ctx
         gctx = _GrabCtx(ctx, on_phase, on_closed)
-        grec = a.recorder()
-        try:
-            with grec:
-                got = strat.grasp(it, front, cfg, v._arm, gctx, log.info, env)
-        except st.GrabRefused as exc:
-            log.warning(f"pipeline: the grab of {item.item_id} was refused: {exc}: back out")
-            a._refused(str(exc))
-            self._back(route.path, "grab: back along the move out (refused)")
+        anchor = f2  # the chair's first drive (the drive-in's, else Adjust's): backs out to it
+        tries = 0
+        while True:
+            tries += 1
+            closed.clear()  # a miss's close showed the back-off guide: the next close shows it
+            grec = a.recorder()
+            lines = []
+
+            def tee(msg, lines=lines):
+                lines.append(msg)
+                log.info(msg)
+
+            try:
+                with grec:
+                    got = strat.grasp(it, front, cfg, v._arm, gctx, tee, env)
+                break
+            except st.GrabRefused as exc:
+                failed, err = False, exc
+                log.warning(f"pipeline: the grab of {item.item_id} was refused: {exc}: the arm "
+                            "holds at the pre-look")  # fmt: skip
+            except (st.GrabFailed, EngineError) as exc:
+                if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
+                    raise
+                if not a.moved(grec):
+                    raise
+                failed, err = True, exc
+                a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
+            reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
+                                  strat=strat, env=env, front=front, held=True, moved=failed,
+                                  lines=lines)  # fmt: skip
+            if failed and self._holding(err):  # an item in the fingers: no Retry; as before
+                self._back(route.path, "grab: back along the move out (the grab stopped)")
+                v._front = held_front
+                self._chair_back(anchor, item)
+                io.warn(f"pipeline: the grab of {item.item_id} stopped: backed out to the look")
+                return {"ended": "exit", "why": "grab_failed"}
+            while True:
+                choice = self._hold(it, front, reason, anchor is not None or self._can_drive())
+                log.info(f"pipeline: {item.item_id}: {choice} (the grab held: {reason.line})")
+                if choice != ADJUST:
+                    break
+                f3, out, db = self._adjust(it, fwd, reason)
+                if f3 is None:
+                    reason = failures.explain(out, it.cls, "adjust", held=True)
+                    continue
+                anchor = anchor or f3
+                if abs(db) > 1e-3:
+                    d = -db * np.asarray(fwd, dtype=float)
+                    front = ap.shifted_front(front, d)
+                    it = replace(it, center=tuple(np.asarray(it.center, dtype=float) + d))
+                    b += db
+                    v._front = front
+                    env = self.env(it, front, b)
+                    log.info(f"pipeline: Adjust: the chair drove {db * 100:.1f} cm in "
+                             f"({b * 100:.1f} cm since the scan)")  # fmt: skip
+                if out == GRAB:
+                    choice = RETRY
+                    break
+                reason = replace(reason, line=f"the chair drove {db * 100:.0f} cm: Retry, Adjust "
+                                 "or Back out")  # fmt: skip
+            if choice == RETRY:
+                self.last["retries"] = tries
+                continue
+            # Back out: shelf view's note says why (the line without its choices)
+            note = reason.line.split(":")[0]
+            a._refused(reason.why, note[0].upper() + note[1:])
+            self._back(route.path, "grab: back along the move out (Back out)")
             v._front = held_front
-            self._chair_back(f2, item)
+            self._chair_back(anchor, item)
+            if failed:
+                io.warn(f"pipeline: the grab of {item.item_id} stopped: backed out to the look")
+                return {"ended": "exit", "why": "grab_failed"}
             return {"ended": "back"}
-        except (st.GrabFailed, EngineError) as exc:
-            if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
-                raise
-            if not a.moved(grec):
-                raise
-            a._grab_stopped(it, grec, exc)
-            self._back(route.path, "grab: back along the move out (the grab stopped)")
-            v._front = held_front
-            self._chair_back(f2, item)
-            io.warn(f"pipeline: the grab of {item.item_id} stopped: backed out to the look")
-            return {"ended": "exit", "why": "grab_failed"}
+        f2 = anchor
         got = dict(got or {})
         if got.get("executed") is False:  # grab_execute false: planned only, the arm stays
             return got
@@ -396,6 +462,145 @@ class Pipeline:
         got.update(home_after=True, carried=carried, route_in="pipeline", pipeline=self.last)
         a._held = None if carried else item
         return got
+
+    # ------------------------------------------------------------------ refusals and the hold
+
+    def _refuse(self, item, why, step, route=None, grec=None, strat=None, env=None, front=None,
+                held=False, moved=False, lines=()) -> failures.Reason:  # fmt: skip
+        """A refusal or failure: its plain line (failures.explain) as the panel's note and its
+        bundle written (failures.write; a failure there is logged, never raised)."""
+        a = self.a
+        reason = failures.explain(why, item.cls, step, held=held, moved=moved)
+        if not held:
+            a._refused(why, reason.line[0].upper() + reason.line[1:])
+        try:
+            d = self._bundle(item, reason, route, grec, strat, env, front, lines)
+            a._log.warning(f"pipeline: {item.item_id}: {reason.line} [{reason.step}, "
+                           f"{reason.check}] -- bundle {d}")  # fmt: skip
+        except Exception as exc:  # noqa: BLE001 -- a debug record must not stop the grab
+            a._log.warning(f"pipeline: {item.item_id}: {reason.line} (no bundle: {exc!r})")
+        return reason
+
+    def _bundle(self, item, reason, route, grec, strat, env, front, lines) -> str:
+        a, v = self.a, self.a._v
+        arm = v._arm
+        state = {"item": item.to_dict() if hasattr(item, "to_dict") else str(item)}
+        try:
+            state["joints"] = np.asarray(arm.raw_joints(), dtype=float)
+            state["gripper"] = float(arm.gripper_state().position)
+        except Exception as exc:  # noqa: BLE001
+            state["joints_error"] = repr(exc)
+        if a._base is not None:
+            try:
+                got = a._base.odometry()
+                state["odometry"] = None if got is None else {"pose": got[0], "age_s": got[1]}
+            except Exception as exc:  # noqa: BLE001
+                state["odometry_error"] = repr(exc)
+        state["pipeline"] = dict(self.last)
+        paths = {}
+        if route is not None and getattr(route, "path", None) is not None:
+            paths["planned"] = {"t": route.path.t, "q": route.path.q, "how": "the move out"}
+        if route is not None:
+            paths["route_why"] = getattr(route, "why", "")
+        if grec is not None:
+            paths["attempted"] = [{"t": r[0], "q": r[1]} for r in grec.rec]
+        sdata = None
+        if strat is not None:
+            sdata = strategy_data(strat, item, front if front is not None else v._front,
+                                  a._cfg, env)  # fmt: skip
+        wrist = None
+        if env is not None:
+            wrist = env.wrist.latest()
+        dump = getattr(v, "_dump_model", None)
+        scan = None
+        if callable(dump):
+
+            def scan(stem):
+                dump(getattr(v, "_last_found", None) or [item], stem=stem)
+
+        return failures.write(item.item_id, reason, wrist=wrist, scan=scan, state=state,
+                              paths=paths, strategy=sdata, log_lines=lines)  # fmt: skip
+
+    def _holding(self, exc) -> bool:
+        from .base_follow import GRIP_HOLDING
+
+        try:
+            pos = float(self.a._v._arm.gripper_state().position)
+        except Exception:  # noqa: BLE001 -- unknown: as open (_grab_stopped's)
+            return False
+        return pos >= GRIP_HOLDING and sg.MISSED not in str(exc)
+
+    def _can_drive(self) -> bool:
+        a = self.a
+        return a._base is not None and bool(a.p.base_enabled)
+
+    def _hold(self, item, front, reason, drive) -> str:
+        """The arm holds at the pre-look; the feed says why (reason.line) and the user chooses:
+        RETRY (Retry, Grab, a tap on the item), ADJUST (Adjust, the stick forward; `drive`: the
+        chair is ours) or BACK_OUT (Back out, Exit, the stick held sideways). Stop cancels (the
+        arm already still); losing SHARED stops."""
+        from .base_follow import stopped
+
+        a, v, io = self.a, self.a._v, self.a._io
+        hold = ap.SideHold(a.p)
+        name = item.cls.capitalize()
+        buttons = (RETRY, ADJUST, BACK_OUT) if drive else (RETRY, BACK_OUT)
+        ask = "Retry, Adjust (drive) or Back out." if drive else "Retry or Back out."
+        hints = (("^ adjust: drive",) if drive else ()) + ("hold < or > to back out",)
+        if reason.drive_m and drive:
+            d_front = a._front_m(front)
+            if d_front is not None:
+                a._ui("show_drive", d_front - reason.drive_m, d_front, panel=False)
+        if hasattr(io, "tapped"):
+            io.tapped()  # a tap before the hold is not a choice
+        k = 0
+        try:
+            while True:
+                v._ctx.checkpoint()
+                why = a._lost()
+                if why:
+                    raise stopped(why)
+                now = io.now()
+                if k % HOLD_SHOW_EVERY == 0:
+                    io.show(Screen(HELD, title=f"{name}: the grab stopped", hints=hints,
+                                   message=reason.line, countdown=hold.countdown(now),
+                                   buttons=buttons, panel=f"{reason.line[0].upper()}"
+                                   f"{reason.line[1:]}. The arm holds here. {ask}"))  # fmt: skip
+                b = io.button()
+                if b in (RETRY, GRAB):
+                    return RETRY
+                if b == ADJUST and drive:
+                    return ADJUST
+                if b in (BACK_OUT, EXIT):
+                    return BACK_OUT
+                tapped = io.tapped() if hasattr(io, "tapped") else None
+                if tapped is not None and tapped == item.item_id:
+                    return RETRY
+                sample = io.stick()
+                if hold.update(sample, now):
+                    return BACK_OUT
+                if drive and sample is not None and float(sample[1]) > a.p.deadzone:
+                    return ADJUST
+                if k % 100 == 0:
+                    io.progress(HELD, 0.0, f"{item.item_id}: the grab held: {reason.line}")
+                k += 1
+                io.sleep(HOLD_DT_S)
+        finally:
+            a._ui("clear_guide")
+
+    def _adjust(self, item, fwd, reason):
+        """Adjust: the stick drives the chair, the arm held at the pre-look and riding with it
+        (the drive-in's ChairDrive and fences, up to the reason's drive or ADJUST_M, the drive
+        guide shown). (drive, how it ended, b driven) or (None, why, 0) when it can't drive."""
+        a = self.a
+        if not self._can_drive():
+            return None, "Adjust needs the chair (approach_chair off or the base not ours)", 0.0
+        q = np.asarray(a._v._arm.raw_joints(), dtype=float)
+        goal = max(float(reason.drive_m or 0.0), ADJUST_M) + routes.DIRECT_DRIVE_EXTRA_M
+        f3, out = a._direct_drive(item, fwd, q, 0.0, goal=goal)
+        if f3 is None:
+            return None, out, 0.0
+        return f3, out, float(f3.chair_progress())
 
     def _back_off(self, item, front, fwd, f2, b, got) -> bool:
         a, v, log = self.a, self.a._v, self.a._log
@@ -466,3 +671,32 @@ class Pipeline:
     def _chair_out(self, f2, item, out):
         self._chair_back(f2, item)
         return {"ended": "exit", "why": "approach_exit"} if out == "exit" else {"ended": "back"}
+
+
+def strategy_data(strat, item, front, cfg, env) -> dict:
+    """What the strategy aimed at, for a failure's bundle: its pre-look pose, the can's centre and
+    grasp point, the cup's handle as the scan placed it, the container's brim (its last
+    detection) and whatever the strategy kept of its last grasp (`last`)."""
+    out = {"route": strat.route, "item": item.to_dict() if hasattr(item, "to_dict") else None}
+
+    def part(name, fn):
+        try:
+            out[name] = fn()
+        except Exception as exc:  # noqa: BLE001 -- a debug record
+            out[name + "_error"] = repr(exc)
+
+    part("pre_look", lambda: strat.pre_look(item, front, cfg, env))
+    if strat.route == sg.CAN:
+        part("can_centre", lambda: sg.can_centre(item, front, cfg))
+        part("can_point", lambda: sg.can_point(item, front, cfg))
+    elif strat.route == sg.CUP:
+        from . import cup_grab
+
+        part("handle_scan", lambda: cup_grab.nominal_handle(item, front, cfg={**sg.PARAMS, **cfg}))
+    last = getattr(strat, "last", None)
+    if last:
+        out["last"] = last
+    if env is not None:
+        out["scene_offset"] = env.scene_offset
+        out["chair_b"] = env.chair_b
+    return out

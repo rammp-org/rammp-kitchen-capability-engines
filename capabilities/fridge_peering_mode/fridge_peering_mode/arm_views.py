@@ -777,10 +777,11 @@ class _ArmMoves:
 
     # ------------------------------------------------------------------ the scan
 
-    def _dump_model(self, found) -> None:
+    def _dump_model(self, found, stem=None) -> None:
         """Alex 12-09 ("visualize the can and fridge model ... I suspect its very different from
         the real one"): the front, the fridge's boxes, the items, each can's grasp point and the
-        scan's colour still with its camera pose, to MODEL_DIR/<stamp>.json / .png."""
+        scan's colour still with its camera pose, to MODEL_DIR/<stamp>.json / .png (`stem`: to
+        <stem>.json / .png instead: a failure's bundle, pipeline.py)."""
         import json
         import os
 
@@ -790,8 +791,10 @@ class _ArmMoves:
         from .obstacles import fridge_boxes
         from .shelf_io import image_array
 
-        os.makedirs(MODEL_DIR, exist_ok=True)
-        stem = os.path.join(MODEL_DIR, time.strftime("%Y%m%d-%H%M%S"))
+        self._last_found = list(found)  # a failure's bundle records them again
+        if stem is None:
+            os.makedirs(MODEL_DIR, exist_ok=True)
+            stem = os.path.join(MODEL_DIR, time.strftime("%Y%m%d-%H%M%S"))
         cfg = self._cfg
         out = {
             "front": self._front,

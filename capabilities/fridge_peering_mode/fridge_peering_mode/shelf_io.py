@@ -9,8 +9,9 @@
              (poll_ui_event keeps only the latest: slower and a tap then a button lose the tap):
              Stop cancels the run at once (the engine's own cancel: a move in flight stops), Grab
              and Exit go to the session, a tap on the feed picks the item under it (ShelfFeed.tap)
-             for the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
-             for a run without the UI (standalone, the twin). show_drive / show_backoff: the grab
+             for the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop"; with a grab
+             held at its pre-look "retry", "adjust" or "back_out") does the same for a run
+             without the UI (standalone, the twin). show_drive / show_backoff: the grab
              pipeline's chair guides (drive_guide.py) on the feed and the panel.
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
              still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
@@ -47,12 +48,15 @@ from . import annotate, pan
 from . import drive_guide as dg
 from . import items as itm
 from .shelf_grab import shown_name
-from .shelf_view import EXIT, GRAB, SCANNING
+from .shelf_view import ADJUST, BACK_OUT, EXIT, GRAB, RETRY, SCANNING
 
 STOP_ID = "stop"
 BUTTONS = {
     GRAB: {"button_id": GRAB, "label": "Grab"},
     EXIT: {"button_id": EXIT, "label": "Exit"},
+    RETRY: {"button_id": RETRY, "label": "Retry"},
+    ADJUST: {"button_id": ADJUST, "label": "Adjust"},
+    BACK_OUT: {"button_id": BACK_OUT, "label": "Back out"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next

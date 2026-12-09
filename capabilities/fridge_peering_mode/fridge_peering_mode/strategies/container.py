@@ -33,6 +33,12 @@ to the robot's left, up: obstacles.front_axes) for the offsets and the look's ge
 
 GrabRefused when nothing moved (the reason says what to do); GrabFailed once the arm moved (it holds
 where it is, the gripper as it was or reopened after a miss); a cancel propagates.
+
+Fallback: grab_container without the detect_brim action (its goal rejected, its node not up, no
+engine to call it from: NoDetector) -> the container is grabbed by the route it had before the
+pipeline, microwave_grab's take-out (shelf_grab.grab_selected, TAKE_OUT: its own body-aware
+cavity plan from where the arm is), and every later grasp goes there at once. The log and the
+result's "container_path" say which ran (Alex 12-09: a container must not be a sure refusal).
 """
 
 from __future__ import annotations
@@ -194,9 +200,7 @@ class GrabContainerBrim:
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
         kind, client = self._action()
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
-            raise BrimNotFound(
-                f"grab_container's node is not up ({self._server}): bring it up and Grab again"
-            )
+            raise NoDetector(f"grab_container's node is not up ({self._server})")
         goal = kind.Goal(action_id=DETECT_ACTION, params_json=json.dumps(detect_params(yaw_deg)))
         deadline = time.monotonic() + self._timeout
         t0 = time.monotonic()
@@ -313,9 +317,15 @@ class ContainerStrategy:
 
     route = sg.TAKE_OUT
 
-    def __init__(self, detector, libs=None, presolve="default", execute=True, **_):
+    def __init__(self, detector, libs=None, presolve="default", execute=True, world=None,
+                 base_ok=None, take_out=None, **_):  # fmt: skip
         self.detector, self._libs_in = detector, libs
         self.execute = bool(execute)
+        self.world, self.base_ok = world, base_ok or (lambda: None)
+        # shelf_grab.grab_selected's stand-in (tests); the take-out when there is no detect_brim
+        self._take_out = take_out or sg.grab_selected
+        self.no_detector = ""  # why the brim detector can't be asked: the take-out from then on
+        self.last = {}  # the last grasp's brim and path (a failure's bundle)
         self.presolve = (
             (sg.presolve_pres if libs is None else None) if presolve == "default" else presolve
         )
@@ -371,17 +381,29 @@ class ContainerStrategy:
         tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
         c_scan = brim_centre_scan(item, front, cfg)
         yaw0, _ = approach_yaw(c_scan, tool, front)
+        self.last = {"scan_centre": c_scan.tolist(), "yaw0_deg": yaw0}
+        if self.no_detector:
+            return self._fallback(item, front, cfg, arm, ctx, log, above, self.no_detector)
         ctx.progress("detect", 0.0, f"{cls.capitalize()}: finding its brim")
         try:
             brim = self.detector.detect(yaw0, ctx.checkpoint, log)
         except NoDetector as e:
-            raise sg.GrabRefused(f"the {cls} can't be grabbed yet: {e}") from e
+            self.no_detector = str(e)
+            return self._fallback(item, front, cfg, arm, ctx, log, above, self.no_detector)
         except BrimNotFound as e:
             raise sg.GrabRefused(
                 f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
             ) from e
         centre = brim.centre if brim.centre is not None else c_scan
         off_scan = scan_miss(brim, c_scan, yaw0)
+        self.last.update(
+            path="detect_brim",
+            brim_edge=np.asarray(brim.edge).tolist(),
+            brim_centre=None if brim.centre is None else np.asarray(brim.centre).tolist(),
+            brim_radius=brim.radius,
+            brim_evidence=brim.evidence,
+            scan_miss_m=off_scan,
+        )
         if off_scan > BRIM_MATCH_M:
             raise sg.GrabRefused(
                 f"the brim found is {off_scan * 100:.0f} cm from the {cls} chosen: another "
@@ -425,11 +447,13 @@ class ContainerStrategy:
             if sg._moved(arm, q_start):
                 raise sg.GrabFailed(str(e)) from e
             raise sg.GrabRefused(str(e)) from e
+        log(f"grab: {item.item_id}: the container's path: detect_brim + grab_container's grasp")
         return {
             **out,
             "motion_route": out.get("route"),
             "route": self.route,
             "item_id": item.item_id,
+            "container_path": "detect_brim",
             "brim": {
                 "edge": np.asarray(edge).tolist(),
                 "centre": None if brim.centre is None else np.asarray(brim.centre).tolist(),
@@ -440,6 +464,22 @@ class ContainerStrategy:
             "approach_yaw_deg": yaw,
             "raise_m": lift,
         }
+
+    def _fallback(self, item, front, cfg, arm, ctx, log, above, why) -> dict:
+        """microwave_grab's take-out (shelf_grab.grab_selected's TAKE_OUT) from where the arm is:
+        the module's Fallback."""
+        log(
+            f"grab: {item.item_id}: the container's path: microwave_grab's take-out (fallback: "
+            f"{why})"
+        )
+        self.last["path"] = "take_out"
+        self.last["fallback_why"] = why
+        ctx.progress("plan", 0.0, f"{str(item.cls).capitalize()}: the take-out")
+        out = self._take_out(
+            item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=log, world=self.world,
+            execute=self.execute, above=above, base_ok=self.base_ok,
+        )  # fmt: skip
+        return {**out, "container_path": "take_out", "container_fallback": why}
 
     def _hybrid(self, grasp, stream, item, front, cfg, arm, ctx, log, execute, above, point, yaw,
                 centre, lift, located, held) -> dict:  # fmt: skip
@@ -516,7 +556,9 @@ def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
     return float(np.hypot(d[0], d[1]))
 
 
-def make(*, engine=None, execute=True, **_) -> ContainerStrategy:
+def make(*, engine=None, execute=True, world=None, base_ok=None, **_) -> ContainerStrategy:
     """The registry's (strategies.strategy_for): grab_container's brim through its node, called
-    from `engine`'s running action."""
-    return ContainerStrategy(GrabContainerBrim(engine=engine), execute=execute)
+    from `engine`'s running action; microwave_grab's take-out when it has no detect_brim."""
+    return ContainerStrategy(
+        GrabContainerBrim(engine=engine), execute=execute, world=world, base_ok=base_ok
+    )

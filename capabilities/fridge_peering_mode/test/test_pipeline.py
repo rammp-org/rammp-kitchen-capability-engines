@@ -16,11 +16,13 @@ import test_lookat  # noqa: F401 -- stubs rammp_arm and capability_engine when n
 from fridge_peering_mode import approach as ap
 from fridge_peering_mode import base_follow as bf
 from fridge_peering_mode import body_layers as bl
+from fridge_peering_mode import failures, routes
 from fridge_peering_mode import level as lvl
 from fridge_peering_mode import move_guard as mg
-from fridge_peering_mode import routes
+from fridge_peering_mode import pipeline as pl
 from fridge_peering_mode import shelf_grab as sg
 from fridge_peering_mode import strategies as st
+from fridge_peering_mode.shelf_view import ADJUST, BACK_OUT, RETRY
 from test_shelf_view import CAN, FRONT, Cancelled, FakeIo
 
 CAP = Path(__file__).resolve().parents[1]
@@ -39,6 +41,14 @@ def node_params():
 
 
 CFG = node_params()
+
+
+@pytest.fixture(autouse=True)
+def fail_dir(tmp_path, monkeypatch):
+    """Every refusal's bundle (failures.write) in the test's own directory."""
+    d = tmp_path / "fpm_fail"
+    monkeypatch.setattr(failures, "FAIL_DIR", str(d))
+    return d
 
 
 def guided_end():
@@ -258,7 +268,7 @@ def test_a_pre_look_pose_past_the_guided_reach_without_the_chair_is_refused_sayi
     assert route.path is None and route.excess_m == pytest.approx(0.11, abs=0.01)
     assert r.a.grab(CAN) is None
     assert r.arm.sent == []
-    assert r.a.grab_note.startswith("Drive 11 cm closer")
+    assert r.a.grab_note == "Can't reach the can from here: drive 11 cm closer, then Grab again"
 
 
 def test_past_the_guided_reach_the_chair_drives_in_first_then_the_route_from_there(monkeypatch):
@@ -337,17 +347,24 @@ def test_a_stop_while_waiting_for_warm_is_immediate():
 # ------------------------------------------------------------------ step 3: grasp outcomes
 
 
-def test_a_refused_grasp_backs_out_along_the_route_at_the_joint_pace_not_the_exits():
+def test_a_refused_grasp_holds_then_back_out_goes_along_the_route_at_the_joint_pace():
     """Snorlax 12-09: the back-out after a refusal took 26 s (the route at the exit's half pace).
-    Now at the joint pace of every way back: well under the route's own time."""
+    Now the arm holds at the pre-look until the user chooses; Back out then goes at the joint pace
+    of every way back: well under the route's own time."""
 
     def refuse(arm, ctx):
         raise sg.GrabRefused("the can is too near the back wall for the open gripper")
 
-    r = rig(strategy=Strategy(grasp=refuse))
+    io = FakeIo(buttons=[(0.3, BACK_OUT)])
+    r = rig(strategy=Strategy(grasp=refuse), io=io)
     route = prepared(r)
     got = r.a.grab(CAN)
     assert got == {"ended": "back"}
+    held = [sc for _, sc in io.screens if sc.phase == pl.HELD]
+    assert held and held[0].buttons == (RETRY, BACK_OUT)  # no chair: no Adjust
+    assert held[0].message == "the can is too near the fridge's back wall: Back out"
+    assert len(r.arm.sent) == 2  # the move out, then (after the choice) the back-out
+    assert r.a.grab_note == "The can is too near the fridge's back wall"
     back = r.arm.sent[-1][1]
     assert np.allclose(back[-1][1], Q0, atol=1e-6)
     assert back[-1][0] < route.path.t[-1]
@@ -356,18 +373,222 @@ def test_a_refused_grasp_backs_out_along_the_route_at_the_joint_pace_not_the_exi
     assert "back wall" in r.v.grab_why
 
 
-def test_a_grasp_that_fails_after_moving_backs_out_the_way_it_went_then_the_route():
-    def fail(arm, ctx):
-        time.sleep(0.05)  # the recorder (50 Hz) sees it before and after
-        arm._arm.q = arm._arm.q + np.radians([0, 2.0, 0, 0, 0, 0, 0])
-        time.sleep(0.05)
-        raise sg.GrabFailed("a force of 14 N on the gripper")
+def fail_after_moving(arm, ctx):
+    time.sleep(0.05)  # the recorder (50 Hz) sees it before and after
+    arm._arm.q = arm._arm.q + np.radians([0, 2.0, 0, 0, 0, 0, 0])
+    time.sleep(0.05)
+    raise sg.GrabFailed("a force of 14 N on the gripper")
 
-    r = rig(strategy=Strategy(grasp=fail))
-    prepared(r)
+
+def test_a_grasp_that_fails_after_moving_reverses_to_the_pre_look_holds_then_backs_out():
+    io = FakeIo(buttons=[(0.3, BACK_OUT)])
+    r = rig(strategy=Strategy(grasp=fail_after_moving), io=io)
+    route = prepared(r)
     got = r.a.grab(CAN)
     assert got == {"ended": "exit", "why": "grab_failed"}
+    held = [(t, sc) for t, sc in io.screens if sc.phase == pl.HELD]
+    assert held[0][1].message == "the gripper met something (14 N): Retry or Back out"
+    # held at the pre-look (its own path reversed) before the choice, then the route back
+    assert np.allclose(r.arm.sent[-2][1][-1][1], route.path.q[-1], atol=1e-6)
     assert np.allclose(r.arm.q, Q0, atol=1e-6)
+
+
+def test_retry_grasps_again_from_the_pre_look_without_a_new_move_out(monkeypatch):
+    """The cup's look found it 7 cm off the scan: the feed says so with the fix; Retry (here a
+    tap on the item) runs the strategy's grasp again from where the arm holds: no back-out, no
+    second move out, no scan."""
+    tries = []
+
+    def once(arm, ctx):
+        tries.append(1)
+        if len(tries) == 1:
+            raise sg.GrabRefused("the brim found is 7 cm from the can chosen: another container?")
+        arm.grip = 0.5
+        return {"executed": True}
+
+    io = FakeIo()
+    io.tapped = lambda: CAN.item_id if io.t >= 0.3 else None
+    r = rig(strategy=Strategy(grasp=once), io=io)
+    monkeypatch.setattr(r.a.pipeline, "_back_off", lambda *a: True)
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert len(tries) == 2 and got["home_after"] and got["pipeline"]["retries"] == 1
+    assert len(r.arm.sent) == 1  # the move out only
+    held = [sc for _, sc in io.screens if sc.phase == pl.HELD]
+    assert held[0].message == "the can is 7 cm from where the scan saw it: Retry looks again"
+    assert held[0].panel.endswith("The arm holds here. Retry or Back out.")
+
+
+def test_retry_by_its_button_after_a_failure_that_moved():
+    tries = []
+
+    def grasp(arm, ctx):
+        tries.append(1)
+        if len(tries) == 1:
+            return fail_after_moving(arm, ctx)
+        return {"executed": True}
+
+    io = FakeIo(buttons=[(0.3, RETRY)])
+    r = rig(strategy=Strategy(grasp=grasp), io=io)
+    r.a.pipeline._back_off = lambda *a: True
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert len(tries) == 2 and got["home_after"]
+
+
+def test_adjust_drives_the_chair_with_the_guide_then_retries_from_there(monkeypatch):
+    """Can't reach from here: the feed says drive 5 cm closer and shows the drive guide; the
+    stick pushed forward is Adjust: the chair drives (the drive-in's fences, the arm held), and
+    the grasp is tried again on the item as the arm sees it after the drive."""
+    tries = []
+
+    def grasp(arm, ctx):
+        tries.append(1)
+        if len(tries) == 1:
+            raise sg.GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
+        return {"executed": True}
+
+    def stick(t):  # pushed forward once the hold is on the feed
+        held = io.screens and io.screens[-1][1].phase == pl.HELD
+        return (0.0, 1.0) if held else (0.0, 0.0)
+
+    io = FakeIo(stick=stick)
+    guides = []
+    io.show_drive = lambda target, now, panel=True: guides.append((target, now))
+    io.clear_guide = lambda: guides.append("clear")
+    strat = Strategy(grasp=grasp)
+    seen = []
+    real = strat.grasp
+
+    def grasp_seen(item, front, cfg, arm, ctx, log, env):
+        seen.append((np.asarray(item.center, dtype=float), env.chair_b))
+        return real(item, front, cfg, arm, ctx, log, env)
+
+    strat.grasp = grasp_seen
+    r = rig(monkeypatch, strategy=strat, io=io, base=True)
+    monkeypatch.setattr(r.a.pipeline, "_back_off", lambda *a: True)
+    prepared(r)
+    drives = []
+
+    def drive(item, fwd, q0, need, goal=None):
+        drives.append((need, goal))
+        return types.SimpleNamespace(chair_progress=lambda: 0.04), bf.GRAB
+
+    monkeypatch.setattr(r.a, "_direct_drive", drive)
+    got = r.a.grab(CAN)
+    assert got["home_after"] and len(tries) == 2
+    assert drives == [(0.0, pytest.approx(0.05 + routes.DIRECT_DRIVE_EXTRA_M))]
+    held = [sc for _, sc in io.screens if sc.phase == pl.HELD]
+    assert held[0].buttons == (RETRY, ADJUST, BACK_OUT)
+    assert held[0].message == "can't reach the can from here: drive 5 cm closer, then Retry"
+    assert guides[0] != "clear" and guides[0][1] - guides[0][0] == pytest.approx(0.05)
+    assert "clear" in guides
+    # the second try on the item 4 cm nearer (fwd: the arm's x here), the chair 4 cm in
+    np.testing.assert_allclose(seen[1][0], seen[0][0] - [0.04, 0.0, 0.0], atol=1e-9)
+    assert seen[1][1] == pytest.approx(0.04)
+
+
+def test_a_stop_while_held_is_immediate_and_the_arm_stays():
+    def refuse(arm, ctx):
+        raise sg.GrabRefused("the can is too near the back wall for the open gripper")
+
+    io = FakeIo(cancel_at=0.5)
+    r = rig(strategy=Strategy(grasp=refuse), io=io)
+    prepared(r)
+    with pytest.raises(Cancelled):
+        r.a.grab(CAN)
+    assert len(r.arm.sent) == 1  # the move out; nothing after
+
+
+# ------------------------------------------------------------------ the failure bundle
+
+
+def test_every_refusal_writes_a_bundle_with_the_reason_images_model_joints_and_paths(fail_dir):
+    import json
+
+    def refuse(arm, ctx):
+        raise sg.GrabRefused("the can is too near the back wall for the open gripper")
+
+    io = FakeIo(buttons=[(0.3, BACK_OUT)])
+    r = rig(strategy=Strategy(grasp=refuse), io=io)
+    rgb = np.zeros((48, 64, 3), np.uint8)
+    rgb[..., 0] = 200
+    frame = st.WristFrame(rgb, np.ones((24, 32)), np.eye(3), np.eye(3), np.eye(4), 7)
+    r.a.pipeline.wrist = lambda: types.SimpleNamespace(latest=lambda: frame)
+    dumped = []
+
+    def dump_model(found, stem=None):
+        dumped.append([i.item_id for i in found])
+        Path(stem + ".json").write_text("{}")
+        Path(stem + ".png").write_bytes(b"png")
+
+    r.v._dump_model = dump_model
+    route = prepared(r)
+    r.a.grab(CAN)
+    (d,) = list(fail_dir.iterdir())
+    assert d.name.endswith("_" + CAN.item_id)
+    names = {p.name for p in d.iterdir()}
+    assert {
+        "reason.txt",
+        "reason.json",
+        "wrist.png",
+        "wrist_depth.npy",
+        "wrist.json",
+        "scan.json",
+        "scan.png",
+        "state.json",
+        "paths.json",
+        "strategy.json",
+    } <= names
+    assert "errors.txt" not in names, (d / "errors.txt").read_text()
+    txt = (d / "reason.txt").read_text()
+    assert txt.startswith("the can is too near the fridge's back wall: Back out")
+    reason = json.loads((d / "reason.json").read_text())
+    assert reason["step"] == "3 grasp (try 1)" and reason["check"] == "back_wall"
+    state = json.loads((d / "state.json").read_text())
+    np.testing.assert_allclose(state["joints"], route.path.q[-1], atol=1e-6)
+    paths = json.loads((d / "paths.json").read_text())
+    np.testing.assert_allclose(paths["planned"]["q"], route.path.q)
+    assert "attempted" in paths
+    strat = json.loads((d / "strategy.json").read_text())
+    assert {"pre_look", "can_centre", "can_point"} <= set(strat)
+    assert dumped == [[CAN.item_id]]
+    assert any(f"bundle {d}" in m for m in r.log.lines)
+
+
+def test_a_refusal_before_any_motion_writes_its_bundle_too(fail_dir):
+    import json
+
+    r = rig(strategy=Strategy(dx=0.15))
+    prepared(r)
+    assert r.a.grab(CAN) is None
+    (d,) = list(fail_dir.iterdir())
+    reason = json.loads((d / "reason.json").read_text())
+    assert reason["step"] == "1 out" and reason["check"] == "reach"
+    assert reason["drive_m"] == pytest.approx(0.11) and not reason["moved"]
+
+
+def test_only_the_newest_bundles_are_kept(tmp_path):
+    for k in range(failures.KEEP + 3):
+        (tmp_path / f"20261209-1200{k:02d}-000_can_1").mkdir()
+    failures.prune(str(tmp_path))
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert len(left) == failures.KEEP and left[0].startswith("20261209-120003")
+
+
+@pytest.mark.parametrize(
+    "why, line",
+    [
+        ("the brim found is 7 cm from the food container chosen: another container? Choose it",
+         "the can is 7 cm from where the scan saw it: Retry looks again"),
+        ("the pre-look pose is 5 cm past the guided route's reach: the chair drives in first",
+         "can't reach the can from here: drive 5 cm closer, then Retry"),
+        ("nothing between the fingers: the gripper closed to 0.910, reopened",
+         "the gripper closed on nothing: Retry"),
+    ],
+)  # fmt: skip
+def test_the_reason_is_one_plain_line_with_its_fix(why, line):
+    assert failures.explain(why, "can", "3 grasp", held=True).line == line
 
 
 def test_exit_during_the_move_out_backs_out_along_it():

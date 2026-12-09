@@ -55,6 +55,8 @@ SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
     "let_go",
 )
 GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
+# after a grab refused or failed at the item's pre-look, the arm holding there (pipeline.py)
+RETRY, ADJUST, BACK_OUT = "retry", "adjust", "back_out"
 
 
 def grabbable(item) -> bool:

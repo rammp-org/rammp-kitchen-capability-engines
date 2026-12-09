@@ -425,19 +425,55 @@ def test_it_is_the_registrys_strategy_for_the_container():
     assert s.route == sg.TAKE_OUT and s.execute is False
 
 
-def test_no_detect_brim_on_grab_container_is_refused_at_once_nothing_moved():
+class TakeOut:
+    """shelf_grab.grab_selected's stand-in: the take-out's calls recorded."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, item, **kw):
+        self.calls.append((item.item_id, kw))
+        return {"executed": True, "lifted": True, "route": sg.TAKE_OUT}
+
+
+@pytest.mark.parametrize("missing", ["no detect_brim", "node not up"])
+def test_without_detect_brim_the_container_falls_back_to_the_take_out_and_says_so(missing):
     """Today's grab_container: its engine rejects the detect_brim goal (an action_id it doesn't
-    have). The grab is refused with that reason, in well under the detector's timeout."""
+    have), or its node isn't up. The container is grabbed by microwave_grab's take-out (the route
+    before the pipeline) from where the arm is, at once, the log and the result saying which path
+    ran; the next grasp goes straight to the take-out without asking again."""
     import time
 
+    client = Client(accepted=False) if missing == "no detect_brim" else Client(up=False)
     arm = Arm()
     g, sc, st = libs(arm)
-    det = ct.GrabContainerBrim(action_type=Kind, client=Client(accepted=False))
-    s = ct.ContainerStrategy(det, libs=(g, sc, st), presolve=None)
+    det = ct.GrabContainerBrim(action_type=Kind, client=client)
+    take = TakeOut()
+    world, base_ok = object(), (lambda: None)
+    s = ct.ContainerStrategy(det, libs=(g, sc, st), presolve=None, take_out=take, world=world,
+                             base_ok=base_ok)  # fmt: skip
+    lines = []
     t0 = time.monotonic()
-    with pytest.raises(sg.GrabRefused, match="grab_container has no detect_brim action yet"):
-        s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lambda m: None, strats.GrabEnv())
-    assert time.monotonic() - t0 < 1.0 and g.calls == []
+    out = s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lines.append, strats.GrabEnv())
+    assert time.monotonic() - t0 < ct.SERVER_WAIT_S + 1.0 and g.calls == []
+    assert out["container_path"] == "take_out" and out["lifted"]
+    assert take.calls[0][0] == FOOD.item_id
+    kw = take.calls[0][1]
+    assert kw["world"] is world and kw["base_ok"] is base_ok and kw["arm"] is arm
+    assert any("microwave_grab's take-out (fallback" in m for m in lines)
+    asked = len(client.goals)
+    s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lines.append, strats.GrabEnv())
+    assert len(take.calls) == 2 and len(client.goals) == asked
+    assert s.last["path"] == "take_out"
+
+
+def test_with_detect_brim_the_take_out_is_not_used():
+    arm = Arm()
+    g, sc, st = libs(arm)
+    take = TakeOut()
+    s = ct.ContainerStrategy(Detector(ring_at()), libs=(g, sc, st), presolve=None, take_out=take)
+    out = s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lambda m: None, strats.GrabEnv())
+    assert take.calls == [] and out["container_path"] == "detect_brim"
 
 
 def test_without_an_engine_the_brim_is_refused_not_crashed():
@@ -526,7 +562,7 @@ def test_the_client_asks_detect_brim_for_the_yaw_and_reads_the_ring():
 @pytest.mark.parametrize(
     "client, why",
     [
-        (Client(up=False), "not up"),
+        (Client(up=False), "not up"),  # a NoDetector: the take-out instead
         (Client(Result(1, PAYLOAD), accepted=False), "has no detect_brim action yet"),
         (Client(Result(2, {"why": "ring not seen stably (0/5 good frames)"}, "refused")),
          "ring not seen stably"),

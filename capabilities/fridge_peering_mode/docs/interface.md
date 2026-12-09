@@ -68,6 +68,13 @@ orchestrator at least every `progress_period_s` (it cancels a run silent for 120
 Without the UI (standalone, the twin), `~/ui_button` (`std_msgs/String`: `grab`, `exit` or `stop`)
 does what the panel's buttons do.
 
+A grab refused or failed at the item's pre-look holds the arm there: the feed and the panel say
+why in one line with the fix, and the panel offers `retry`, `adjust` (the stick drives the chair,
+then Retry) and `back_out` (also on `~/ui_button`; a tap on the item is Retry, the stick forward
+Adjust, held sideways Back out). Every refusal or failure writes `/tmp/fpm_fail/<stamp>_<item>/`
+(`reason.txt`/`.json`, `wrist.png`, `scan.json`/`.png`, `state.json`, `paths.json`,
+`strategy.json`, `log.txt`); the newest 50 are kept.
+
 ## Publishes
 
 | Topic                                | Type                                           | Rate                              | Meaning                                                                                                                                                                       |
@@ -91,7 +98,7 @@ The wrist feed goes to the UI bridge's overlay topic through `ctx.publish_overla
 | `/wrist_camera/color/image_raw`                  | `sensor_msgs/Image`                            | yes                | The wrist feed (`wrist_color_topic`), and SAM 3's image                                               |
 | `/wrist_camera/aligned_depth_to_color/image_raw` | `sensor_msgs/Image`                            | yes                | Wrist depth aligned to colour: the items in 3D                                                        |
 | `/wrist_camera/color/camera_info`                | `sensor_msgs/CameraInfo`                       | yes                | Wrist intrinsics                                                                                      |
-| `/fridge_peering_mode/ui_button`                 | `std_msgs/String`                              | no                 | `grab`, `exit` or `stop`: the panel's buttons without the UI                                          |
+| `/fridge_peering_mode/ui_button`                 | `std_msgs/String`                              | no                 | `grab`, `exit`, `stop`, `retry`, `adjust` or `back_out`: the panel's buttons without the UI           |
 
 It calls SAM 3's `rammp_perception_interfaces/srv/Detect` (`sam3_service`) on `wrist_color_topic`,
 cuRobo through `self.arm` (plan, update_scene), the driver's `go_to_preset` and trajectory action,
