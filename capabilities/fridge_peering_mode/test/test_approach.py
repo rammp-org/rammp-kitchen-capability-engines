@@ -652,6 +652,42 @@ def test_drive_in_without_limits_is_ready_once_still_where_the_grab_reaches():
     assert not d.tick(0.05, (0.0, 1.0), 0, (0.30, 0.0, 0.0), 0.0).ready  # driving: not ready
 
 
+def test_drive_in_auto_grab_holds_the_chair_in_the_window_and_grabs_once_still():
+    # Alex 12-09: one Grab press; the chair driven into the window is held there and grabs
+    d = ap.ChairDrive(
+        (0.0, 0.0, 0.0),
+        0.40,
+        0.20,
+        0.03,
+        b_need=0.08,
+        limits=False,
+        auto_grab=True,
+        grab_range=0.10,
+    )
+    assert d.grab_window() == pytest.approx((0.13, 0.23))
+    rows = drive(d, lambda t: (0.0, 1.0), 8.0, profile=2)  # full stick all along
+    grabs = [r for r in rows if r[4].grab_now]
+    assert grabs, "never grabbed"
+    b = grabs[0][1]
+    assert 0.13 <= b <= 0.40 - ap.cf.MARGIN_COLLISION_M
+    assert not any(r[4].ready for r in rows)  # no Grab button
+    assert all(r[2] == 0.0 for r in rows if r[1] >= 0.13 and r[0] > grabs[0][0] - 1e-9)
+
+
+def test_drive_in_auto_grab_pulled_back_leaves_the_window_and_no_window_never_grabs():
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, 0.20, 0.03, b_need=0.08, limits=False, auto_grab=True)
+    d.tick(0.05, (0.0, 0.0), 0, (0.15, 0.0, 0.0), 0.0)
+    assert d.holding
+    tk = d.tick(0.05, (0.0, -1.0), 0, (0.15, 0.0, 0.0), 0.0)
+    assert not d.holding and tk.v < 0.0 and not tk.grab_now
+    # contact before the grab reaches: no window
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.20, 0.03, b_need=0.08, limits=False, auto_grab=True)
+    lo, hi = d.grab_window()
+    assert lo > hi
+    rows = drive(d, lambda t: (0.0, 1.0), 3.0, profile=0)
+    assert not any(r[4].grab_now for r in rows)
+
+
 def test_ride_check_finds_where_the_held_arm_meets_the_fridge():
     def clearance(q, b):
         return 0.10 - b, "the gripper vs the shelf"

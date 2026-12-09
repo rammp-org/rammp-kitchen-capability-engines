@@ -169,7 +169,9 @@ def test_the_live_crop_follows_smoothly_without_jitter():
     b = (300.0, 50.0, 620.0, 250.0)  # a flick: moves from its first frame, there in ~3 tau
     t0 = 20 / 15
     first = f.at(b, full, "k", t0 + 1 / 15)
-    assert 100 < first[0] < 300 and abs((first[3] - first[1]) / (first[2] - first[0]) - 0.625) < 0.01
+    assert (
+        100 < first[0] < 300 and abs((first[3] - first[1]) / (first[2] - first[0]) - 0.625) < 0.01
+    )
     xs = [f.at(b, full, "k", t0 + k / 15)[0] for k in range(2, 6)]
     assert all(x1 >= x0 for x0, x1 in zip([first[0], *xs], xs, strict=False)) and xs[-1] >= 295
     assert f.at(a, full, "other", 3.0) == (100, 50, 420, 250)  # a new frame size: a jump

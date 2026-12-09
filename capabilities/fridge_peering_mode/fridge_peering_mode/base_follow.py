@@ -453,6 +453,8 @@ def params_from(cfg) -> ap.ApproachParams:
         blend=float(cfg["approach_blend_m"]),
         base_enabled=bool(cfg["approach_chair"]),
         drive_limits=bool(cfg["approach_drive_limits"]),
+        auto_grab=bool(cfg["approach_auto_grab"]),
+        grab_range=float(cfg["approach_grab_range_m"]),
         base_speed=float(cfg["approach_base_speed_mps"]),
         base_accel=float(cfg["approach_base_accel_mps2"]),
         base_max=float(cfg["approach_base_max_m"]),
@@ -693,6 +695,35 @@ class SimCorridor:
 
 
 # ------------------------------------------------------------------ the views wrapper
+
+
+def gauge(frac: float, n: int = 12) -> str:
+    """An ASCII bar, `frac` of it full (the feed's font has no block glyphs)."""
+    k = int(round(min(max(frac, 0.0), 1.0) * n))
+    return "[" + "=" * k + "-" * (n - k) + "]"
+
+
+def _auto_grab_text(item, tk, b0) -> tuple:
+    """(banner, panel) for the drive-in with auto_grab: how far forward to the grab's window and
+    how far at most, a live gauge, then the grab."""
+    lo, hi, b = tk.lo, tk.hi, tk.b
+    if lo > hi:
+        return (
+            f"Can't get close enough to the {item.cls}",
+            "Pull the joystick back to back out.",
+        )
+    if tk.holding:
+        return f"Grabbing the {item.cls}", "Hold still: grabbing."
+    if b > hi:
+        back = max(1, round((b - hi) * 100))
+        return f"Too close: back up {back} cm", f"Back up {back} cm to grab the {item.cls}."
+    go, most = max(lo - b, 0.0), max(hi - b, 0.0)
+    frac = (b - b0) / (lo - b0) if lo > b0 else 1.0
+    return (
+        f"Forward {go * 100:.0f} cm  {gauge(frac)}",
+        f"Drive forward {go * 100:.0f} cm, no more than {most * 100:.0f}: "
+        f"the {item.cls} is grabbed once you're there.",
+    )
 
 
 class ApproachViews:
@@ -1107,6 +1138,8 @@ class ApproachViews:
                     tol,
                     b_need=b_need,
                     limits=self.p.drive_limits,
+                    auto_grab=self.p.auto_grab,
+                    grab_range=self.p.grab_range,
                 )
                 out = self.drive_in(f2, item)
                 b = f2.chair_progress()
@@ -2036,6 +2069,13 @@ class ApproachViews:
             + (f", and short of {d.b_stop * 100:.0f} cm" if math.isfinite(d.b_stop) else "")
         )
         last, k = time.monotonic(), 0
+        self._drive_b0 = d.chair_progress()
+        if self.p.auto_grab:
+            lo, hi = d.grab_window()
+            log.info(
+                f"approach: the drive-in: the grab starts by itself with the chair stopped "
+                f"{lo * 100:.0f}-{hi * 100:.0f} cm in"
+            )
         try:
             while True:
                 v._ctx.checkpoint()
@@ -2059,6 +2099,12 @@ class ApproachViews:
                 base.drive(tk.v)
                 button = io.button()
                 if button == GRAB and tk.ready:
+                    return GRAB
+                if tk.grab_now:
+                    log.info(
+                        f"approach: the chair stopped {tk.b * 100:.1f} cm in, in the grab's window "
+                        f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm): grabbing"
+                    )
                     return GRAB
                 if button == EXIT or hold.update(sample, now):
                     return EXIT
@@ -2098,6 +2144,17 @@ class ApproachViews:
         from .shelf_view import Screen
 
         name = item.cls.capitalize()
+        if self.p.auto_grab:
+            msg, panel = _auto_grab_text(item, tk, self._drive_b0)
+            return Screen(
+                ap.APPROACHING,
+                title=f"{name}: drive up to it",
+                hints=("^ drive forward", "v back", "hold < or > to exit"),
+                message=msg,
+                countdown=hold.countdown(now),
+                buttons=(EXIT,),
+                panel=panel,
+            )
         # stopped at a fence, a new push may still creep on: say how far (never a plain "push to
         # drive closer" under "Can't get closer")
         cm = max(1, round(tk.closer * 100)) if tk.closer >= 0.005 else 0

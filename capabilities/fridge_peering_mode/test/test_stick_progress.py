@@ -233,8 +233,27 @@ def test_shelf_view_choosing_and_let_go_with_the_stick_held(stick, buttons):
     assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
 
 
-def drive_screen(tk):
-    return bf.ApproachViews._drive_screen(None, CAN, tk, ap.SideHold(ap.ApproachParams()), 0.0)
+def drive_screen(tk, auto_grab=False, b0=0.0):
+    me = types.SimpleNamespace(p=ap.ApproachParams(auto_grab=auto_grab), _drive_b0=b0)
+    return bf.ApproachViews._drive_screen(me, CAN, tk, ap.SideHold(ap.ApproachParams()), 0.0)
+
+
+def test_drive_in_screen_with_auto_grab_says_how_far_and_how_far_at_most():
+    tk = ap.DriveTick(0.2, 0.05, 0.15, False, False, "forward", lo=0.13, hi=0.23)
+    s = drive_screen(tk, auto_grab=True)
+    assert s.message.startswith("Forward 8 cm") and "[" in s.message
+    assert "no more than 18" in s.panel and s.buttons == (bf.EXIT,)
+    s = drive_screen(
+        ap.DriveTick(0.0, 0.15, 0.05, False, False, "", lo=0.13, hi=0.23, holding=True),
+        auto_grab=True,
+    )
+    assert s.message == "Grabbing the can"
+    s = drive_screen(
+        ap.DriveTick(0.0, 0.30, -0.1, False, False, "", lo=0.13, hi=0.23), auto_grab=True
+    )
+    assert s.message == "Too close: back up 7 cm"
+    s = drive_screen(ap.DriveTick(0.0, 0.0, 0.2, False, False, "", lo=0.2, hi=0.1), auto_grab=True)
+    assert s.message == "Can't get close enough to the can"
 
 
 def test_drive_in_screen_at_a_fence_never_says_push_to_drive_closer():

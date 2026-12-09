@@ -349,6 +349,11 @@ PARAMS = {
     # contact; False: the stick drives the chair exactly as in normal operation and the user stops
     # it (Grab offered once the chair is still within the grab's reach)
     "approach_drive_limits": False,
+    # one Grab press (the menu's): the drive-in grabs by itself once the chair is driven into the
+    # grab's window (up to approach_grab_range_m deep, short of the pre-grasp distance and of
+    # contact) and stopped there; the panel says how far forward, and how far at most
+    "approach_auto_grab": True,
+    "approach_grab_range_m": 0.10,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,

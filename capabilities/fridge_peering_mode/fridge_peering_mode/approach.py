@@ -87,6 +87,8 @@ class ApproachParams:
     reach_max: float = 0.68  # the arm never reaches further than this
     blend: float = 0.05  # the chair starts this far before the hand-off
     base_enabled: bool = True
+    auto_grab: bool = True  # the drive-in grabs by itself in the grab's window (one Grab press)
+    grab_range: float = 0.10  # m, the window's depth (ChairDrive.grab_window)
     # the drive-in's cap, slow-down and fences (False: the stick drives the chair as in normal
     # operation, the user stops it; snorlax 12-08 night, Alex: the limits spoil the drive)
     drive_limits: bool = False
@@ -556,6 +558,10 @@ class DriveTick:
     at_fence: bool  # stopped by a fence, Grab not offered (short of b_need, or still settling)
     chair: str  # "", "forward", "back"
     closer: float = 0.0  # stopped (ready or at a fence): m closer a push may still get it
+    grab_now: bool = False  # auto_grab: the chair stopped in the grab's window: grab
+    lo: float = 0.0  # auto_grab: the grab's window, b from lo to hi (lo > hi: none)
+    hi: float = 0.0
+    holding: bool = False  # auto_grab: in the window, the chair held still for the grab
 
 
 @dataclass
@@ -585,7 +591,12 @@ class ChairDrive:
     b0: float = 0.0
     trace: list = field(default_factory=list)  # (t, b, v_cmd, to_go)
     b_need: float = 0.0  # the grab reaches from here on: never ready before
-    limits: bool = True  # False: the stick's speed as in ENABLED, both ways, no fence (ready once still from b_need on)
+    # auto_grab (Alex 12-09: Grab pressed once, in the menu): the chair driving forward into the
+    # grab's window (grab_window) is held still there and the grab starts once it is
+    auto_grab: bool = False
+    grab_range: float = 0.10
+    # False: the stick's speed as in ENABLED, both ways, no fence (ready once still from b_need on)
+    limits: bool = True
 
     def __post_init__(self):
         self.fwd0 = np.array([math.cos(self.odom0[2]), math.sin(self.odom0[2])])
@@ -596,9 +607,17 @@ class ChairDrive:
         self.sent = []  # (t, |v_cmd|): in flight over the last cf.in_flight_window
         self.fenced = False  # pushed forward and stopped by a fence: held until the stick lets go
         self.stopped_at_fence = False  # stopped by a fence: kept until the chair drives back
+        self.holding = False  # auto_grab: in the grab's window, held still for the grab
 
     def chair_progress(self) -> float:
         return self.b
+
+    def grab_window(self) -> tuple:
+        """(lo, hi): the chair's b the grab starts from: up to the pre-grasp distance (ready_tol
+        past it), short of contact by MARGIN_COLLISION_M, at most grab_range deep and never short
+        of b_need (where the grab reaches). lo > hi: no such b."""
+        hi = min(self.b_ready + self.ready_tol, self.b_stop - cf.MARGIN_COLLISION_M)
+        return max(self.b_need, hi - self.grab_range), hi
 
     def _fence_speed(self, to_fence, margin, odom_age, in_flight) -> float:
         """The fastest command toward a fence `to_fence` ahead (margin short of it): the clamp
@@ -660,6 +679,14 @@ class ChairDrive:
             v = -min(-want, DRIVE_CAP_MPS, math.sqrt(2.0 * cf.DECEL_MPS2 * max(ahead, 0.0)))
         else:
             v = 0.0
+        lo, hi = self.grab_window()
+        if self.auto_grab:
+            if want < 0.0:
+                self.holding = False  # pulled back: it may leave the window
+            elif lo <= hi and b >= lo:
+                self.holding = True  # in the window (driven in, or there from the start): held
+            if self.holding:
+                v = 0.0
         if abs(v) < DRIVE_MIN_MPS:
             v = 0.0
         # held at a fence while the stick stays forward, once the chair is still (a 0 while it
@@ -685,7 +712,15 @@ class ChairDrive:
         closer = self.closer(odom_age) if self.limits and v == 0.0 and (ready or at_fence) else 0.0
         chair = "forward" if v > 0 else ("back" if v < 0 else "")
         self.trace.append((self.t, b, v, to_go))
-        return DriveTick(v, b, to_go, ready, at_fence, chair, closer)
+        grab_now = False
+        if self.auto_grab:
+            grab_now = (
+                self.holding and still and self.b_need <= b <= self.b_stop - cf.MARGIN_COLLISION_M
+            )
+            ready = False  # no Grab button: the grab starts by itself
+        return DriveTick(
+            v, b, to_go, ready, at_fence, chair, closer, grab_now, lo, hi, self.holding
+        )
 
 
 # ------------------------------------------------------------------ the stick

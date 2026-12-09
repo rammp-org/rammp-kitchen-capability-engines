@@ -206,7 +206,9 @@ class CropFollow:
                 self._goal = goal
             dt = max(0.0, float(now) - self._t)
             a = 1.0 - math.exp(-dt / self.tau) if self.tau > 0 else 1.0
-            self._shown = tuple(s + (g - s) * a for s, g in zip(self._shown, self._goal, strict=True))
+            self._shown = tuple(
+                s + (g - s) * a for s, g in zip(self._shown, self._goal, strict=True)
+            )
         self._t = float(now)
         if all(abs(a - b) < 0.5 for a, b in zip(self._shown, full, strict=True)):
             return None
