@@ -750,7 +750,10 @@ CHAIR_STEP_M = 0.05  # chair_stop's steps back from the window's deepest
 SHIFT_STEPS_M = (0.02, 0.04, 0.06, 0.08, 0.10)  # chair_stop's staging hint: the cup moved right
 
 
-def chair_stop(item, front, cfg, above, forward, b_need, b_max, urdf=None, libs=None, log=print):
+def chair_stop(
+    item, front, cfg, above, forward, b_need, b_max, urdf=None, libs=None, log=print,
+    checkpoint=lambda: None,
+):  # fmt: skip
     """The approach's window for a cup (approach.chair_window on can_reach's geometry) narrowed to
     where the grab itself finds a way in (feasible): (b, '') the deepest b from b_max back to
     b_need, in CHAIR_STEP_M steps, with the item and the front moved -b along `forward` as the arm
@@ -764,6 +767,7 @@ def chair_stop(item, front, cfg, above, forward, b_need, b_max, urdf=None, libs=
     fwd = np.asarray(forward, dtype=float)
 
     def at(b, right=0.0):
+        checkpoint()  # snorlax 12-09: a Stop waited 34 s for this search to end
         d = -b * fwd
         f = shifted_front(front, d)
         _, a, _ = front_axes(front)

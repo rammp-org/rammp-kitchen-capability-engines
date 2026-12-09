@@ -2151,9 +2151,11 @@ class ApproachViews:
                 urdf = None
             b, why = cup_grab.chair_stop(
                 item, self._v._front, self._cfg, above, fwd, b_need, b_max, urdf,
-                log=self._log.info,
+                log=self._log.info, checkpoint=self._v._ctx.checkpoint,
             )  # fmt: skip
         except Exception as exc:  # noqa: BLE001
+            if "Cancel" in type(exc).__name__:
+                raise
             self._log.warning(f"approach: the cup's way in not checked before the drive ({exc!r})")
             return b_max, ""
         self._log.info(
