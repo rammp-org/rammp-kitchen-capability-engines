@@ -4,12 +4,14 @@ make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
 import json
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pybullet
 import pytest
 from capability_engine import sim
 from capability_engine.arm_messages import GripperTarget, Plan
@@ -57,6 +59,19 @@ DOOR_1209 = {
     "open_sign": -1.0,
 }
 CARRY_1209 = np.radians((26.99283, -114.8788, 178.80666, -125.17741, 3.5148, -67.57959, 166.1579))
+# 12-09 afternoon on the arm (data/microwave_runs_20261209_afternoon): the open 21:53's door (as its console logged
+# it: the mean handle, the hinge's detected edge and its pivot, the door's heights; no door_mid), pushed to 101 deg, and
+# the carry every close that afternoon started from (gripper 0.925)
+DOOR_1209PM = {
+    "closed_normal": [-1.0, 0.0054, 0.0],
+    "closed_handle": [0.7192, -0.1404, 0.337],
+    "door_z": [0.2505, 0.456],
+    "hinge": [0.7635, 0.1415, 0.2953],
+    "hinge_pivot": [0.7828, 0.1622, 0.2953],
+    "door_open_deg": 100.76,
+    "open_sign": -1.0,
+}
+CARRY_1209PM = np.radians((26.99545, -114.88397, 178.80797, -125.18245, 3.51666, -67.582, 156.7473))
 
 
 @pytest.fixture(scope="module")
@@ -329,6 +344,8 @@ def test_a_refused_return_home_says_so_and_holds(fk):
         (DOOR_1209, 90.0, REAL_CARRY),
         (DOOR_1208, 90.0, REAL_CARRY),
         (DOOR_1209, 90.0, CARRY_1209),
+        (DOOR_1209PM, None, CARRY_1209PM),  # 12-09 afternoon: the door at the file's 101 deg, its handle 30 cm out
+        (DOOR_1209PM, 90.0, CARRY_1209PM),
     ],
 )
 def test_holding_plans_the_container_level(fk, door, deg, start):
@@ -502,3 +519,29 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
 def test_a_level_move_from_elsewhere_does_not_run(fk):
     arm = SimpleNamespace(joint_states=lambda: SimpleNamespace(position=VIEW), execute_joint_trajectory=None)
     assert not cd.run_level(arm, fk, CARRY, [CARRY], "test", 1.0)
+
+
+def test_the_plan_search_builds_the_sim_before_it_forks(fk, monkeypatch):
+    """12-09 afternoon on the arm: the holding close's search (forked, plan_apart) reached its first chair check and
+    built the sim there, reading the arm's model through the node's ROS subscription, which doesn't work in a forked
+    process: no model in 10 s, then no answer at all for the search's 40 s. As the node has it: the model only from a
+    provider that works in the process that set it, no sim yet, the keep-out on; the afternoon's door at 90 deg (as
+    the operator set it) from the afternoon's carry. The search plans, and reads the model only here."""
+    for name in ("_SIM", "_SIM_ARGS", "_MODEL_PROVIDER", "_KEEP_OUT"):
+        monkeypatch.setattr(sim, name, None)
+    here, reads = os.getpid(), []
+
+    def provider():  # as the node's: /arm/robot_description, readable only in the node's own process
+        reads.append(os.getpid())
+        if os.getpid() != here:
+            raise RuntimeError("no /arm/robot_description in a forked process")
+        return sim._resolve_meshes(URDF.read_text(), URDF.parent)
+
+    sim.set_model_provider(provider)
+    cd.dc.enable_chair_collision()
+    try:
+        p = cd.plan_apart(fk, cd.door_frame(DOOR_1209PM, 90.0), CARRY_1209PM, holding=True)
+        assert p["holding"] and reads == [here]
+    finally:
+        if sim._SIM is not None:
+            pybullet.disconnect(physicsClientId=sim._SIM[1].physics_client_id)

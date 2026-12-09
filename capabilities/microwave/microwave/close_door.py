@@ -146,9 +146,11 @@ HOLD_HANDLE_CLEAR_M = 0.03  # ... the container this far from the handle on the 
 HOLD_LEAD_M = 0.01  # the container meets the door at least this far ahead of the hand and its camera ...
 HOLD_LEAD_STEP_DEG = 10.0  # ... at every door angle this far apart, from open to shut
 # ... and the container this far from the hinge's pivot all the way down, through the sweep and the seat: a push
-# laid out on the tool's u started the container 6 cm from the pivot (it sits ~9 cm nearer the hinge than the tool
-# on the open door), and it ground the door's hinge end 1.4 cm from the pivot to the 28 N stop (twin, 12-08)
-HOLD_HINGE_CLEAR_M = 0.06
+# laid out on the tool's u drove the container into the door's hinge end, 1.4 cm from the pivot, to the 28 N stop (twin,
+# 12-08). Between that and the handle (HOLD_HANDLE_CLEAR_M) a 17 cm container has little room on a 30 cm door: 6 cm
+# here refused every close 12-09 afternoon on the arm (its sweep's chord passes 4.7-5.9 cm from the pivot). At 4 cm the
+# twin shuts that door (at 101 deg and at 90) and the 12-08 one, the container's brim alone on the door.
+HOLD_HINGE_CLEAR_M = 0.04
 HOLD_V_SWEEP = 0.05  # ... swept this fast (V_SWEEP with an empty hand): food in the hand, a softer first touch
 # ... and seated this fast (V_SEAT): the container is stiffer than the fingers' pads; at V_SEAT it met the frame at
 # 21 N and 36 N a tick later, with the door shut (twin, 12-08)
@@ -706,17 +708,39 @@ def plan(fk, df, q0, push_z=None, holding=False):
     raise Refused(f"no plan passes every gate -- refusing, arm untouched. Most common: {worst}")
 
 
+def _no_model_after_fork():
+    raise sim.SimModelError(
+        "the plan search's process can't read the arm's model (ROS doesn't work after a fork): the sim must be built"
+        " before the search forks (plan_apart)"
+    )
+
+
 def _worker_init():
     """A forked worker dies on SIGTERM, which is how the pool ends it: the node's own handler, inherited, only begins
-    the node's stop."""
+    the node's stop. And it never reads the arm's model: the model provider is the node's ROS subscription, which
+    doesn't work in a forked process (12-09 on the arm: the chair check built the sim there, the read timed out after
+    10 s, closing the subscription hung, and the search gave no answer for its 40 s). A sim not built before the fork
+    is an error at once instead."""
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    if sim.has_model_provider():
+        sim.set_model_provider(_no_model_after_fork)
+
+
+def _ready_to_fork(q0):
+    """What the search's chair checks need, built here, before the fork (the forked process inherits it): the sim,
+    from the arm's model (read through ROS, which works only here), and the chair's boxes in it (the keep-out adds them
+    on its first check). Nothing when no keep-out is on."""
+    if sim.keep_out_enabled():
+        sim.keep_out_message(sim.make_sim()[1], np.asarray(q0, float))
 
 
 def plan_apart(fk, df, q0, push_z=None, holding=False):
     """plan() in a forked process of its own (as the open's plan search): in the node the search shares the
     interpreter with the callbacks of the arm's state. On snorlax (12-08) it ran 0.55 s alone, 0.89 s beside the
-    arm's state and 1.36 s beside a wrist camera too; forked, 0.66 s beside either. Returns and raises what plan()
-    does; Refused too when the process gives no answer."""
+    arm's state and 1.36 s beside a wrist camera too; forked, 0.66 s beside either. The sim its chair checks use is
+    built first, here (_ready_to_fork). Returns and raises what plan() does; Refused too when the process gives no
+    answer."""
+    _ready_to_fork(q0)
     with multiprocessing.get_context("fork").Pool(1, _worker_init) as pool:
         try:
             return pool.apply_async(plan, (fk, df, q0, push_z, holding)).get(PLAN_BUDGET_S + 10.0)
