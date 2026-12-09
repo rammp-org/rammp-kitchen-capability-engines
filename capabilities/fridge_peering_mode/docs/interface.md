@@ -354,7 +354,7 @@ without their buffer; within 0.1 mm of the twin) with 1 cm to the fridge's boxes
 `grab_brim_tol_m` shorter is refused), `grab_container_depth_m` (m) along the line in from its face, the hand pitched
 `grab_container_pitch_deg` nose-down, the gripper at `grab_container_grip_open`, the pre-grasp
 `grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m); its lines in the fridge kept
-`grab_container_clear_min_m` (m) off the fridge's and the shelves' boxes in PyBullet. The shelf under the item and the
+`grab_container_clear_min_m` (m) off the fridge's and the shelves' boxes in PyBullet, less 0.1 mm (`shelf_grab.TAKE_OUT_CLEAR_SLACK_M`: the brim and pitch put a fingertip at about 5 mm by design). The shelf under the item and the
 one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each is moved `grab_curobo_shelf_clear_m`
 (m) away from the item (cuRobo's gripper spheres reach past the hull). A can's pre-grasp is #142's IK solution nearest
 the arm's joints (where the approach left it), with J2 at most `grab_pre_j2_max_deg` (deg) instead of #142's -40, and

@@ -236,7 +236,13 @@ def fake_libs(arm, fail=None):
     pm.Checker, pm.Model = Checker, lambda: "model"
     cw = types.ModuleType("collision_world")
     cw.InvalidGeometry = type("InvalidGeometry", (ValueError,), {})
-    cw.check_local_path = lambda *a, **k: arm.events.append(("check", a[-1]))
+
+    def check_local_path(*a, **k):
+        arm.events.append(("check", a[-1]))
+        arm.clear_mins.append(a[4])
+
+    arm.clear_mins = []
+    cw.check_local_path = check_local_path
     to = types.ModuleType("take_out")
 
     def step(name, exc):
@@ -360,6 +366,13 @@ def test_a_container_runs_the_take_out_stopped_after_its_lift():
     assert to.execute_withdrawal.__name__ == "execute_withdrawal"  # put back
     (checker,) = pm.checkers
     assert checker.closed and "fridge_peering_shelf_under" in checker.boxes
+
+
+def test_the_take_out_checks_at_its_minimum_less_a_tenth_of_a_millimetre():
+    # twin 12-08: refused at 4.996 mm against 5.000, the fingertip at the design's 5 mm
+    _, arm, _ = grab(FOOD)
+    assert arm.clear_mins == [pytest.approx(CFG["grab_container_clear_min_m"] - 1e-4)]
+    assert sg.TAKE_OUT_CLEAR_SLACK_M == 1e-4
 
 
 def test_take_out_cfg_is_the_cavity_take_out_on_the_driver_api():

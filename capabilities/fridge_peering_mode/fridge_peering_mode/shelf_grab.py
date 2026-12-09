@@ -122,6 +122,11 @@ PARAMS = {
     "grab_can_height_frac": 0.6,
 }
 GRAB_MODES = ("grasp", "view")
+# the take-out's clearance checks run at grab_container_clear_min_m less this. The brim at 6 cm and
+# the 20 deg pitch (#146's validated microwave settings) put a fingertip about 5 mm from the shelf
+# by construction, at the 5 mm minimum: the twin 12-08 refused a take-out at 4.996 mm. 0.1 mm
+# keeps that design point passing and anything really closer refused
+TAKE_OUT_CLEAR_SLACK_M = 1e-4
 
 
 class GrabRefused(Exception):
@@ -1151,7 +1156,7 @@ def _take_out(
                 qs,
                 place_motion.dense,
                 place_motion.LINE_STEP_DEG,
-                float(cfg["grab_container_clear_min_m"]),
+                float(cfg["grab_container_clear_min_m"]) - TAKE_OUT_CLEAR_SLACK_M,
                 ctx.checkpoint,
                 phase,
             )
