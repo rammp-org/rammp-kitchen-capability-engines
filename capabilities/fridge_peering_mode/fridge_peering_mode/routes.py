@@ -147,7 +147,10 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 ("we already have the implementation to drive closer during the grab"): a pre-look
 # pose past the guided route's reach by more than this: the chair drives in (the session's
 # drive-in: the arm held, the fences, auto_grab) by the excess (plus the extra), then the route
-DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.01
+# Alex 12-09 run 1 (lap 4.5 cm at the edge of reach): the extra 0.01 -> 0.21, the chair 20 cm
+# closer than the least drive so the move out ends short of full extension; still capped by
+# chair_room (approach_base_max_m) and the held arm's ride check, refused only short of the need
+DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.21
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
 # ... and from further, up to this (every joint), blended in from where the arm is (blended): the
