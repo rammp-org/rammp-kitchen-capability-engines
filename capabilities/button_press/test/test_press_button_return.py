@@ -333,6 +333,28 @@ def test_preflight_waits_for_the_wrist_colour_image():
     assert waited[:2] == ["info", "color"]
 
 
+def test_preflight_does_not_close_the_gripper_when_wrist_tf_is_missing():
+    closed = []
+
+    def missing_tf():
+        raise Abort("wrist camera transform unavailable")
+
+    run = pb.Run.__new__(pb.Run)
+    run.args = pb.Args(execute=True)
+    run.arm = SimpleNamespace(
+        state=lambda: {"gripper_pos": 0.0, "ee_pos": np.r_[HOME, 0, 0, 0, 1], "position": np.zeros(7)},
+        status=lambda: ([], []),
+        gripper_present=lambda: True,
+        close_gripper=lambda: closed.append(True) or 1.0,
+        joints=lambda: np.zeros(7),
+    )
+    run.per = SimpleNamespace(wait=lambda *args: object(), cam_rotation_in_base=missing_tf)
+    run.log = lambda rec: None
+    with pytest.raises(Abort, match="nothing commanded: wrist camera transform unavailable"):
+        run.preflight()
+    assert closed == []
+
+
 def test_only_the_legs_toward_the_panel_are_clearance_checked():
     """Straight out along the normal and back from the button: not checked (they touch the panel or only move
     away from it); the straight lead-in to staging: checked."""

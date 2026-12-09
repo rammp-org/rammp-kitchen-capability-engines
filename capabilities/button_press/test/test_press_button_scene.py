@@ -105,6 +105,7 @@ class FakeRun:
     def __init__(self):
         self.logged = []
         self.per = FakePer()
+        self.scene_model = False
 
     def log(self, rec):
         self.logged.append(rec)
@@ -161,6 +162,18 @@ def test_a_scene_estimate_above_the_floor_is_kept(monkeypatch):
     looks(monkeypatch, scene=(high, R))
     origin, _, _ = pb.first_look(FakeRun(), args())
     assert np.allclose(origin, high + pb.SCENE_NORMAL_CORRECTION_M * R[:, 2])
+
+
+def test_the_button_models_scene_estimate_gets_the_cameras_offset_and_no_pull(monkeypatch):
+    high = np.array([0.80, -0.25, 0.20])
+
+    def scene(run, target, **kw):
+        run.scene_model = True
+        return high, facing_the_arm()
+
+    monkeypatch.setattr(pb, "measure_panel_frame_scene", scene)
+    origin, _, source = pb.first_look(FakeRun(), args())
+    assert source == "scene" and np.allclose(origin, high + pb.SCENE_TO_WRIST_M)
 
 
 def test_the_floor_does_not_touch_a_wrist_estimate(monkeypatch):
@@ -249,6 +262,25 @@ def test_far_defaults_to_the_scene_camera():
     assert a.far == "scene" and a.scene_ns == "/scene_camera"
 
 
+def test_dome_fit_without_a_panel_plane_reports_the_depth_error(monkeypatch):
+    per = argparse.Namespace(
+        bridge=None,
+        get=lambda *_: object(),
+        intrinsics=lambda: (400.0, 400.0, 320.0, 200.0),
+    )
+    run = argparse.Namespace(per=per, log=lambda _: None, checkpoint=lambda: None, args=pb.Args())
+
+    def fail_plane(*_):
+        raise pb.PlaneFitError("only 3 valid panel depth pixels")
+
+    monkeypatch.setattr(pb, "to_bgr_depth", lambda *_: (None, None))
+    monkeypatch.setattr(pb.button_model, "detect", lambda *_, **__: (object(), ""))
+    monkeypatch.setattr(pb.dome_pattern, "panel_plane", fail_plane)
+
+    with pytest.raises(Abort, match="panel plane fit failed: only 3 valid panel depth pixels"):
+        pb.measure_panel_frame_domes(run, "start_30s")
+
+
 # ---- measure_panel_frame_scene: the frames' searches --------------------------------------------
 
 
@@ -266,7 +298,35 @@ class SceneFeed:
 
 def scene_run():
     arm = argparse.Namespace(ee_pos=lambda: np.zeros(3), kin=argparse.Namespace(base_pos=np.zeros(3)))
-    return argparse.Namespace(per=SceneFeed(), arm=arm, log=lambda rec: None, checkpoint=lambda: None)
+    return argparse.Namespace(
+        per=SceneFeed(), arm=arm, log=lambda rec: None, checkpoint=lambda: None, args=pb.Args(), scene_model=False
+    )
+
+
+FRAME = {"bgr": None, "color_K": None, "T_base_color": None}  # what scene_frame_from_msgs gives, emptied
+
+
+def scene_look(monkeypatch, spots):
+    """measure_panel_frame_scene on five frames the finder fits at B, the button model answering `spots`."""
+    spots = iter(spots)
+    monkeypatch.setattr(pb.scene_finder, "find_microwave", lambda **kw: (fit(B), ""))
+    monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: dict(FRAME))
+    monkeypatch.setattr(pb.button_model, "scene_button", lambda *a: next(spots))
+    run = scene_run()
+    origin, _ = pb.measure_panel_frame_scene(run, "start_30s", use_detections=False)
+    return origin, run.scene_model
+
+
+def test_the_button_models_scene_button_replaces_the_front_corner_estimate(monkeypatch):
+    seen = B + [0.0, 0.03, -0.02]
+    origin, from_model = scene_look(monkeypatch, [seen] * 5)
+    assert from_model and np.allclose(origin, seen)
+
+
+def test_a_scene_frame_without_the_models_button_keeps_the_front_corner_estimate(monkeypatch):
+    seen = B + [0.0, 0.03, -0.02]
+    origin, from_model = scene_look(monkeypatch, [seen, seen, None, seen, seen])
+    assert not from_model and np.allclose(origin, B)
 
 
 def test_the_scene_frames_are_searched_side_by_side(monkeypatch):
@@ -275,7 +335,8 @@ def test_the_scene_frames_are_searched_side_by_side(monkeypatch):
         return fit(B), ""
 
     monkeypatch.setattr(pb.scene_finder, "find_microwave", find)
-    monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: {})
+    monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: dict(FRAME))
+    monkeypatch.setattr(pb.button_model, "scene_button", lambda *a: None)
     t0 = time.monotonic()
     origin, _ = pb.measure_panel_frame_scene(scene_run(), "start_30s", use_detections=False)
     assert time.monotonic() - t0 < 0.9
@@ -289,6 +350,7 @@ def test_the_scene_finders_reasons_still_reach_the_abort(monkeypatch):
         "find_microwave",
         lambda **kw: (fit(B), "") if next(found) else (None, "no microwave front: size 20 x 25 cm"),
     )
-    monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: {})
+    monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: dict(FRAME))
+    monkeypatch.setattr(pb.button_model, "scene_button", lambda *a: None)
     with pytest.raises(Abort, match="2/5 .*no microwave front: size"):
         pb.measure_panel_frame_scene(scene_run(), "start_30s", use_detections=False)

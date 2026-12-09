@@ -46,7 +46,7 @@ import rammp_arm
 from geometry_msgs.msg import PoseStamped
 from scipy.spatial.transform import Rotation
 
-from button_press import Abort, MotionFailed, dome_pattern, say, scene_finder, set_tee
+from button_press import Abort, MotionFailed, button_model, dome_pattern, say, scene_finder, set_tee
 from button_press.collision import Clearance, PlannerWorld, microwave_boxes
 from button_press.collision import describe as describe_boxes
 from button_press.geometry import PlaneFitError, max_joint_delta_deg
@@ -75,7 +75,6 @@ from button_press.perception import (
     microwave_box,
     scene_frame_from_msgs,
     to_bgr_depth,
-    why_no_fit,
 )
 from button_press.press_arm import (
     CART_SPEED,
@@ -102,6 +101,22 @@ STANDOFF_M = 0.02
 # frame"). Was 0.0265, a per-rig fit that absorbed the HERL bench's depth error.
 FINGERTIP_PAST_TOOL_M = 0.041
 PREPRESS_TOOL_R_PANEL = np.diag([-1.0, 1.0, -1.0])  # the tool's axes (columns) in the panel frame
+# Look and press from above. Every motion (staging, lead-in, pre-press, the press stroke, the back-out) is
+# built in the panel frame TILTED this far about the panel's x (right) axis, so "out" points out AND up:
+# the tool looks down at the buttons and presses along its own axis, diagonally down into the panel, the
+# top edge of the closed fingertips leading. The collision boxes and the fingertip's clearance from the
+# panel keep the measured panel frame. 0 = the straight-in press. On gen_1_5 2026-12-08 the straight
+# press had no IK with the chair parked closer than about 0.90 m from the button; 30 reached from 0.85 m.
+PRESS_PITCH_DOWN_DEG = 15.0
+
+
+def motion_frame(R):
+    """The panel frame the motions are built in: R tilted PRESS_PITCH_DOWN_DEG about its x axis."""
+    t = np.radians(PRESS_PITCH_DOWN_DEG)
+    c, s = float(np.cos(t)), float(np.sin(t))
+    return np.asarray(R) @ np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+
+
 MIN_PREPRESS_FINGERTIP_CLEAR_M = 0.01  # pre-press fingertip must be at least this far out of the fitted plane
 # ---- refusals before anything moves
 # No cap on the start -> staging / pre-press distance (removed 2026-10-12 at the user's request; was
@@ -133,7 +148,7 @@ RETRY_BACKOFF_M = 0.03  # re-detect at staging failed: back straight out this fa
 # from the approach), back straight out this far along the panel normal first -- the approach
 # in reverse, sim-gated and at this package's own speed -- and back to the pre-press spot after an
 # aborted stroke in a straight line, never through cuRobo.
-RETREAT_OUT_M = 0.15
+RETREAT_OUT_M = 0.12
 HOME_TOL_DEG = 1.0  # go_home: the arm is home when every joint is within this of its start
 # The wrist camera: box-opening's D405 mount. Was "camera_color_optical_frame" (this package's own hand-eye
 # node); 2026-10-15 the restarted arm driver began publishing the Kinova vision module's frames under that
@@ -157,10 +172,16 @@ SCENE_MIN_FITS_DETECTED = 3  # ... when the segmenter's box narrowed the search 
 SCENE_MAX_SPREAD_M = 0.02  # and agree on the button to within this
 SCENE_MAX_NORMAL_SPREAD_DEG = 5.0  # and on the normal to within this
 SCENE_TIMEOUT_S = 8.0
-SCENE_STAGE_OUT_M = 0.08  # staging = pre-press this much further out: the fingertip ~10 cm in front of the
+SCENE_STAGE_OUT_M = 0.05  # staging = pre-press this much further out: the fingertip ~7 cm in front of the
 # panel (the pre-press fingertip is ~2 cm out), by the CORRECTED scene estimate
 # (SCENE_NORMAL_CORRECTION_M). The wrist camera is then ~25 cm away (domes: >= 22).
 # History 2026-10-15: 0.15 / 0.25 / 0.35 / 0.27 against the uncorrected estimate.
+# The scene camera's button against the wrist camera's (wrist - scene, base xyz) when the button model found
+# the button in the scene frames (button_model.scene_button). Three runs on gen_1_5 2026-12-08, cm:
+# 0.8 -7.5 -1.8 / 0.7 -4.1 -1.7 / 1.2 -4.9 -3.3. The pixel is right (the scene finder's and the model's agree
+# within 1 px), so this is the two cameras' mounts disagreeing: it goes when the scene camera is calibrated.
+# With it the wrist look found the button 2.3-2.6 cm from the scene estimate (about 12 without).
+SCENE_TO_WRIST_M = (0.0, -0.055, -0.023)
 SCENE_NORMAL_CORRECTION_M = 0.09  # the scene estimate is moved this far toward the arm along its normal: in every
 # good run 2026-10-15 the wrist found the button 9-15 cm CLOSER than the scene camera
 # (14-15 cm until 15:40, ~9 cm since 16:34). The smallest is used, so what is left
@@ -201,6 +222,8 @@ class Args:
     presses: int = 1  # 0 = go to the spot and come back without pressing
     no_return: bool = False  # stay at the pre-press spot at the end
     log_dir: str = ""  # a folder per action in this directory (run.jsonl, console.log, bag/); "" = none
+    # the button model runs the TensorRT engine built into this directory, else its weights on torch; "" = torch
+    button_engine_dir: str = button_model.ENGINE_DIR
     record_bag: bool = True  # with log_dir: a rosbag of the run in its folder (bag.py)
     bag_frame_hz: float = 1.0  # camera frames a second in the rosbag (the cameras run at 15)
     mount_rpy_deg: tuple = (0.0, 0.0, 0.0)  # the arm base's orientation in rammp_arm.FRAME (mount.yaml)
@@ -215,7 +238,11 @@ class Args:
     stop_nm: float = CONTACT_STOP_NM  # contact press: stop when a wrist torque is this far off
     lead_in: float = STAGE_LEAD_IN_M  # cuRobo only to a point this much further out than staging
     stage_out: float | None = None  # scene estimate: stage this far out (None = SCENE_STAGE_OUT_M)
-    prepress_aim_mm: tuple = (0.0, 0.0)  # the pre-press spot this far off the button's centre, x right / y up
+    # the pre-press spot this far off the button's centre, x right / y up in the motions' (pitched) frame, mm.
+    # gen_1_5 2026-12-08: the closed 2F-85 has a gap between its fingertips, so a centred press pushes
+    # nothing: 7 right puts the left fingertip on the button; 11 down puts the fingertips' top edge, which
+    # leads in the pitched press, on its centre line
+    prepress_aim_mm: tuple = (7.0, -11.0)
 
 
 def start_bag(engine, run_dir, args):
@@ -285,6 +312,7 @@ class Run:
         self.seed_posture = None
         self.q0 = None  # the start joints (preflight): where go_home returns the arm
         self.panel = None  # (button xyz, panel normal out) of the latest estimate: go_home backs out from it
+        self.scene_model = False  # the scene estimate's button is the button model's (measure_panel_frame_scene)
 
     def log(self, rec):
         """Append one record (plus a timestamp) to the run log, if there is one."""
@@ -347,29 +375,18 @@ class Run:
         st = self.arm.state()
         grip = float(st.get("gripper_pos", -1))
         problems, info = self.arm.status()
+        present = self.arm.gripper_present()
         for line in info:
             say(f"  {line}")
         say(
             f"  gripper_pos    : {grip:.3f}  ({'closed' if grip > GRIPPER_CLOSED_ABOVE else 'NOT closed'})"
-            f"{'' if self.arm.gripper_present() else '  -- gripper NOT present'}"
+            f"{'' if present else '  -- gripper NOT present'}"
         )
         say(
             f"  tool xyz       : {np.round(st['ee_pos'][:3], 3)}  "
             f"joints (deg) {np.round(np.degrees(st['position']), 1)}"
         )
-        # Speed: no Kortex preset under RAMMP -- PressArm times every leg (CART_SPEED / JOINT_SPEED).
-        if grip <= GRIPPER_CLOSED_ABOVE and self.arm.gripper_present():
-            # Preflight closes it (added 2026-10-13 at the user's request). Only once everything
-            # read so far is fine, and only on an execute run: a dry run moves nothing.
-            if not a.execute:
-                say("  gripper        : open -- an execute run closes it here (dry run: left as it is)")
-            elif problems:
-                problems.append("gripper is open (not closed: fix the problems above first)")
-            else:
-                say("  gripper        : open -- closing it (keep clear of the fingers)")
-                grip = self.arm.close_gripper()  # MotionFailed / Abort: the run ends here
-                say(f"  gripper_pos    : {grip:.3f}  (closed)")
-        elif grip <= GRIPPER_CLOSED_ABOVE:
+        if grip <= GRIPPER_CLOSED_ABOVE and not present:
             problems.append("gripper must be CLOSED (this presses with the closed fingertips)")
         say("  waiting for camera_info ...")
         if self.per.wait("info", 5, None) is None:
@@ -382,6 +399,14 @@ class Run:
             say(f"  tf {rammp_arm.FRAME} <- {a.camera_frame}: ok (camera +z in base = {np.round(R_bc[:, 2], 3)})")
         except Abort as e:
             problems.append(str(e))
+
+        if grip <= GRIPPER_CLOSED_ABOVE and present and not problems:
+            if a.execute:
+                say("  gripper        : open -- closing it (keep clear of the fingers)")
+                grip = self.arm.close_gripper()
+                say(f"  gripper_pos    : {grip:.3f}  (closed)")
+            else:
+                say("  gripper        : open -- an execute run closes it here (dry run: left as it is)")
 
         start_joints = self.arm.joints()
         self.seed_posture = start_joints
@@ -582,7 +607,7 @@ def stamp_ns(msg) -> int:
 def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     """Precise panel frame from the dome detector: the measurement the press is planned from.
 
-    Runs dome_pattern.detect on DOME_FRAMES frames, drops odd ones, and needs DOME_MIN_FITS to
+    Runs button_model.detect on DOME_FRAMES frames, drops odd ones, and needs DOME_MIN_FITS to
     agree on the target pixel; then fits the panel plane and moves it into the arm base frame.
     `after` (ns, ROS clock): ignore frames captured before it -- pass the moment the arm stopped.
     Returns (origin = button xyz, R = panel axes), arm base frame. Raises Abort with a hint
@@ -592,7 +617,7 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     if target not in dome_pattern.NAMES:
         raise Abort(f"dome detector knows {dome_pattern.NAMES}, not {target!r}")
     fx, fy, cx, cy = per.intrinsics()
-    fits, seen, last, t0, reasons, prev = [], 0, None, time.monotonic(), [], None
+    fits, seen, last, t0, reasons = [], 0, None, time.monotonic(), []
     while seen < DOME_FRAMES and time.monotonic() - t0 < 6.0:
         run.checkpoint()
         color, depth = per.get("color", FRESH_S), per.get("depth", FRESH_S)
@@ -607,16 +632,14 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
         last = color
         seen += 1
         bgr, d = to_bgr_depth(per.bridge, color, depth)
-        fit = dome_pattern.detect(bgr, d, fx, hint=prev)
-        if fit is None and prev is not None:
-            fit = dome_pattern.detect(bgr, d, fx)  # the hint lost it: search the whole frame
-        prev = fit or prev
+        fit, why = button_model.detect(bgr, d, fx, run.args.button_engine_dir)
         if fit is None:
-            reasons.append(why_no_fit(bgr, d, fx))
+            reasons.append(why)
             continue
         try:
             n, dd, _, _ = dome_pattern.panel_plane(bgr, d, fit, (fx, fy, cx, cy))
-        except PlaneFitError:
+        except PlaneFitError as e:
+            reasons.append(f"panel plane fit failed: {e}")
             continue
         fits.append((np.array(fit.px[target]), n, dd, fit, color.header.stamp))
     pxs = np.array([f[0] for f in fits]) if fits else np.zeros((0, 2))
@@ -720,7 +743,7 @@ def measure_panel_frame_scene(run: Run, target: str, use_detections: bool = True
     per = run.per
     T_c = T_d = None
     tool = run.arm.ee_pos()
-    boxes, searches = [], []
+    boxes, searches, frames, fit_frames = [], [], [], []
     fits, reasons, seen, last, t0 = [], [], 0, (None, None), time.monotonic()
     with ThreadPoolExecutor(SCENE_FRAMES) as pool:
         while seen < SCENE_FRAMES and time.monotonic() - t0 < SCENE_TIMEOUT_S:
@@ -742,22 +765,46 @@ def measure_panel_frame_scene(run: Run, target: str, use_detections: bool = True
                 else None
             )
             boxes.append(None if box is None else [round(v, 3) for v in box])
+            frames.append(scene_frame_from_msgs(per.bridge, c, d, ci, di, T_c, T_d))
             searches.append(
                 pool.submit(
                     scene_finder.find_microwave,
-                    **scene_frame_from_msgs(per.bridge, c, d, ci, di, T_c, T_d),
+                    **frames[-1],
                     target=target,
                     tool_xyz=tool,
                     arm_base=run.arm.kin.base_pos,
                     roi=None if box is None else box[:4],
                 )
             )
-    for search in searches:  # in frame order
+    for search, frame in zip(searches, frames, strict=False):  # in frame order
         fit, why = search.result()
         if fit is None:
             reasons.append(why)
         else:
             fits.append(fit)
+            fit_frames.append(frame)
+    # The target's dome from the button model on each scene frame, on the finder's front plane, in place of
+    # the stored offset from the front's corner. Every frame or none: the fits must still agree after.
+    spots = [
+        button_model.scene_button(
+            fr["bgr"], fr["color_K"], fr["T_base_color"], f.button, f.n, target, run.args.button_engine_dir
+        )
+        for f, fr in zip(fits, fit_frames, strict=False)
+    ]
+    run.scene_model = bool(fits) and all(p is not None for p in spots)
+    if run.scene_model:
+        moved = np.median([p - f.button for p, f in zip(spots, fits, strict=False)], axis=0)
+        for f, p in zip(fits, spots, strict=False):
+            f.button = p
+        say(
+            f"  scene camera: button model found {target} in {len(fits)}/{len(fits)} frames, "
+            f"{np.round(moved * 100, 1)} cm (base xyz) from the front-corner estimate"
+        )
+    elif fits:
+        say(
+            f"  scene camera: button model found {target} in {sum(p is not None for p in spots)}/{len(fits)} "
+            "frames: keeping the front-corner estimate"
+        )
     n_box = sum(b is not None for b in boxes)
     if not use_detections:
         say("  scene camera: detections off, searching the whole view")
@@ -816,11 +863,18 @@ def first_look(run: Run, a):
         try:
             run.per.start_scene()
             origin, R = measure_panel_frame_scene(run, a.target, use_detections=a.detections)
-            origin = origin + SCENE_NORMAL_CORRECTION_M * R[:, 2]
-            say(
-                f"  scene estimate moved {SCENE_NORMAL_CORRECTION_M*100:.0f} cm toward the arm (its known depth error) "
-                f"-> button xyz (base) {np.round(origin, 3)}"
-            )
+            if run.scene_model:  # the model's button is not moved toward the arm: staging stands further out
+                origin = origin + np.array(SCENE_TO_WRIST_M)
+                say(
+                    f"  scene estimate (button model) moved {np.round(np.array(SCENE_TO_WRIST_M) * 100, 1)} cm "
+                    f"(base xyz), its offset from the wrist camera's -> button xyz (base) {np.round(origin, 3)}"
+                )
+            else:
+                origin = origin + SCENE_NORMAL_CORRECTION_M * R[:, 2]
+                say(
+                    f"  scene estimate moved {SCENE_NORMAL_CORRECTION_M*100:.0f} cm toward the arm (its known "
+                    f"depth error) -> button xyz (base) {np.round(origin, 3)}"
+                )
             run.log({"stage": "scene_normal_correction", "m": SCENE_NORMAL_CORRECTION_M, "origin": origin.tolist()})
             if origin[2] < SCENE_MIN_BUTTON_Z_M:
                 say(
@@ -1098,15 +1152,22 @@ def _press_button(run: Run, a, pub) -> dict:
     say(f"\n== detect: {a.target} ==")
     origin, R, source = first_look(run, a)
     run.set_obstacles(origin, R, f"{source} estimate")
+    Rm = motion_frame(R)  # the tilted frame the motions are built in (PRESS_PITCH_DOWN_DEG)
+    run.panel = (run.panel[0], Rm[:, 2])  # go_home backs out along the axis the approach came in on
+    say(f"  tool pitched {PRESS_PITCH_DOWN_DEG:.0f} deg down: motions along {np.round(Rm[:, 2], 3)}")
     cam_d = float(np.linalg.norm(origin - run.per.cam_position_in_base()))
     stage_out, limit_turn = staging_plan(source, cam_d)
     if source == "scene" and a.stage_out is not None:
         stage_out = a.stage_out
+    if source == "scene" and stage_out is not None and run.scene_model:
+        stage_out += SCENE_NORMAL_CORRECTION_M  # the wrist looks from as far as with the moved estimate
     if stage_out is not None:
         # Go to a staging pose in front of the (rough) button, re-detect the domes from there, and
         # plan everything else from that close measurement.
-        check_fingertip(*prepress_pose(origin, R, aim_mm=a.prepress_aim_mm), origin, R, "pre-press spot (far estimate)")
-        p_st, R_st = prepress_pose(origin, R, out=stage_out, aim_mm=a.prepress_aim_mm)
+        check_fingertip(
+            *prepress_pose(origin, Rm, aim_mm=a.prepress_aim_mm), origin, R, "pre-press spot (far estimate)"
+        )
+        p_st, R_st = prepress_pose(origin, Rm, out=stage_out, aim_mm=a.prepress_aim_mm)
         if source == "scene":
             say(
                 f"  scene camera estimate: staging {stage_out*100:.0f} cm out from the pre-press spot "
@@ -1116,7 +1177,7 @@ def _press_button(run: Run, a, pub) -> dict:
             say(f"  camera is {cam_d*100:.0f} cm from the button (> {CLOSE_VIEW_M*100:.0f}): staging closer first")
         if limit_turn:
             check_move(p0, R0, p_st, R_st, "staging pose")
-        lead, p_lead, lead_leg = pick_lead_in(run, p_st, R_st, R[:, 2], max(0.0, a.lead_in))
+        lead, p_lead, lead_leg = pick_lead_in(run, p_st, R_st, Rm[:, 2], max(0.0, a.lead_in))
         if not a.execute:  # dry run: goal gates only (go_to_ee_pose has no plan-only mode)
             arm.go_to_ee_pose(p_lead, R_st, "to the lead-in point" if lead_leg else "to staging", run.log)
             say(
@@ -1127,16 +1188,20 @@ def _press_button(run: Run, a, pub) -> dict:
             return done
         run.step("stage", 0.25)
         say("\n== go to the staging pose ==")
-        go_to_staging(run, p_st, R_st, R[:, 2], lead)
+        go_to_staging(run, p_st, R_st, Rm[:, 2], lead)
         stopped = run.per.get_clock().now().nanoseconds  # the leg returned: the arm is still
         run.reanchor_seed("at the staging pose")
         run.step("redetect", 0.4)
         say("\n== re-detect from the staging pose ==")
-        origin, R = redetect_at_staging(run, a, origin, R, source, stopped)
+        origin, R = redetect_at_staging(run, a, origin, Rm, source, stopped)  # Rm: its retry's back-out axis
         run.set_obstacles(origin, R, "wrist re-detect at staging")
-    n_out = R[:, 2]
+        Rm = motion_frame(R)
+        run.panel = (run.panel[0], Rm[:, 2])
+    n_out = Rm[:, 2]
+    # the pitched pre-press fingertip against the measured panel plane (plan_press checks the tilted one)
+    check_fingertip(*prepress_pose(origin, Rm, aim_mm=a.prepress_aim_mm), origin, R, "pre-press spot (panel plane)")
     run.step("plan", 0.5)
-    go, _, _, p_goal, R_goal = plan_press(run, a, pub, p0, origin, R, a.presses, not a.no_return)
+    go, _, _, p_goal, R_goal = plan_press(run, a, pub, p0, origin, Rm, a.presses, not a.no_return)
     if not a.execute:
         say("\ndry run -- every leg passed the gates; set allow_execute to move")
         return done

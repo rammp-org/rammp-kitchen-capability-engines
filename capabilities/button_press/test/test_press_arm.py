@@ -121,6 +121,7 @@ def test_a_press_with_no_surface_stops_on_its_own_checks():
     with pytest.raises(Abort, match="no touch") as e:
         press_arm(arm).press_contact(SPOT, N_OUT, "press 1", lambda rec: None)
     assert not isinstance(e.value, MotionFailed) and arm.closed
+    assert "HOLDING HERE" not in str(e.value)
 
 
 def test_no_efforts_refuses_the_press_before_the_stream_opens():

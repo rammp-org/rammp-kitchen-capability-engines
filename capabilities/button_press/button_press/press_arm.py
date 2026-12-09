@@ -110,7 +110,9 @@ CONTACT_TOUCH_NM = 3.0  # touch = any wrist torque this far off its baseline (bo
 CONTACT_MIN_TOUCH_M = 0.004  # a touch before this struck something in front of the panel (box-opening
 # EARLY_TRIP_FRAC). Was 0.008: 2026-10-15 real contact starts 7-10 mm in and a
 # good press that clicked registered at 7.6 mm, refused as "struck something else"
-CONTACT_MAX_TOUCH_M = 0.03  # no touch by this: no surface -- the panel is not where the camera put it
+CONTACT_MAX_TOUCH_M = 0.04  # no touch by this: no surface -- the panel is not where the camera put it.
+# Was 0.03: on gen_1_5 2026-12-08 the touch came at 28.7-31.3 mm on every press (20 modelled), and the
+# pitched stroke (press_button.PRESS_PITCH_DOWN_DEG) is longer than the straight one
 CONTACT_PUSH_M = 0.001  # the press: at most this far past the touch. Was 0.008 (box-opening's
 # button_travel_m), then 0.004. 2026-10-15: the wrist torques only register the
 # touch 2-4 mm after real contact (1-2 N.m of free-air noise keeps the threshold
@@ -612,5 +614,5 @@ class PressArm:
             f"holding {depth*1000:.1f} mm in after {t:.2f} s"
         )
         if stop[0] not in ("pressed", "stop"):
-            raise Abort(f"{name}: {stop[1]} -- session closed, HOLDING HERE")
+            raise Abort(f"{name}: {stop[1]}")
         return {"stop": stop[0], "touch_m": press.touch_m, "depth_m": depth, "peak_nm": peak, "t_s": t}

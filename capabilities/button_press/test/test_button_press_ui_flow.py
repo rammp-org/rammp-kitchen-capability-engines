@@ -67,7 +67,7 @@ class Base:
 def load():
     """node.py's module constants, failure(), and the Capability class with only its UI methods (base: Base)."""
     tree = ast.parse((PKG / "node.py").read_text())
-    consts = {"MAX_PRESSES", "AT_PANEL", "AT_PANEL_NOTE", "UI_ACTIONS", "UI_MAX_PRESSES", "MOCK_RESULT"}
+    consts = {"MAX_PRESSES", "AT_PANEL", "AT_PANEL_NOTE", "UI_ACTIONS", "UI_OFFERED", "UI_MAX_PRESSES", "MOCK_RESULT"}
     body = [
         n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in consts for t in n.targets)
     ]
@@ -222,10 +222,10 @@ def test_ui_targets_are_the_detectors_names_and_the_ids_read_as_buttons():
     assert UI_ACTIONS["press_start"][0] == "start_30s" and UI_ACTIONS["press_defrost"][0] == "wgt_time_defrost"
 
 
-def test_availability_offers_only_the_five_ui_actions_and_press_button_stays_an_action():
+def test_availability_offers_only_press_start_and_press_button_stays_an_action():
     node, _ = make()
-    assert [a.action_id for a in node.availability("microwave_1", {})] == list(UI_ACTIONS)
-    assert "press_button" in [a.action_id for a in Capability.actions]
+    assert [a.action_id for a in node.availability("microwave_1", {})] == ["press_start"]
+    assert [a.action_id for a in Capability.actions] == ["press_button", "press_start"]
 
 
 def test_the_count_asked_becomes_the_presses_param():
