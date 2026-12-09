@@ -72,6 +72,7 @@ import collections
 import json
 import re
 import sys
+import threading
 import time
 from functools import partial
 from types import SimpleNamespace
@@ -1030,6 +1031,10 @@ PUSH_BLENDED = (
 PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
 PUSH_OVER_SPEED_SCALE = 0.6  # the way in (up, over, down inside the door) at this x the free moves' speed (12-08,
 #   the user: slower)
+PUSH_OVER_BLEND_M = 0.03  # ... passing its two corners this close, not PUSH_BLEND_M (12-08, the user: slightly
+#   more). Rounding the corner over the inside of the door by 3 cm, the hand starts down ~7 cm before it, about where
+#   its middle clears the door's inner face (PUSH_BEHIND_DOOR_M). 12-03, 5 cm over the top and 5 cm behind the door,
+#   the hand hit the door's top edge dropping in
 HOME_PRESET = "home"  # the open ends at this preset of the driver's (return_home), where the other tasks end
 HOME_JOINTS = None  # ... its joints (rad), read by the node from the robot's arm_presets.yaml: the way back from the
 #   door goes on to them in the same blended motion (12-08, the user: straight home, not stopping at the view pose).
@@ -1098,24 +1103,77 @@ def _way_home(ai, start):
     return [], "; by the view pose: ".join(whys)
 
 
-def _run_push_blended(ai, P, plans, labels, speeds, held, home=False):
-    """The checked plans `labels` (in order) as ONE motion: self.arm.blend joins them (one planner call), each leg at
-    its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned with, passing each junction
-    within PUSH_BLEND_M; `home` (with HOME_JOINTS): the way home (_way_home) after them, in the same motion. The
-    blend's corners are collision-checked by the planner; the result runs exactly. If it can't be blended (PUSH_BLEND
-    off, the arm not at the first plan's start, no blend, a blend under the floor), the plans run one by one, the way
-    home's too while the arm is at their start (PUSH_AT_START_DEG). Where the way home can't be planned or isn't run,
-    it is left to return_home's go_to_preset. 12-03: blending through every 4th checked waypoint had the driver plan
-    27 legs, each at cuRobo's minimum duration (over, down and push 39 s). Raises Refused."""
+def _blend_legs(P, plans, labels, speeds, blend_m):
+    """The checked plans `labels` as self.arm.blend takes them: (legs, each junction's radius, speeds, holds, the
+    quats held), each leg at its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned
+    with."""
     by = dict(plans)
     moves = {lb: (quat, hold) for lb, _, quat, hold, _ in _push_moves(P)}
-    legs = [by[lb] for lb in labels]
-    sp = [speeds.get(lb) or rammp_arm.GO_TO_SPEED_SCALE for lb in labels]
-    holds = [moves[lb][1] for lb in labels]
-    quats = [moves[lb][0] for lb in labels]
-    radius = [PUSH_BLEND_M] * (len(labels) - 1)
+    return (
+        [by[lb] for lb in labels],
+        [blend_m] * (len(labels) - 1),
+        [speeds.get(lb) or rammp_arm.GO_TO_SPEED_SCALE for lb in labels],
+        [moves[lb][1] for lb in labels],
+        [moves[lb][0] for lb in labels],
+    )
+
+
+def _ask_blend(ai, legs, radius, sp, holds, quats):
+    """The planner's one motion through `legs` (self.arm.blend: nothing moves): (it, "") or (None, why it isn't
+    run). Its corners are the blend's own samples: the floor, as each plan it joins was checked."""
+    bl = ai.blend(legs, radius, speed_scale=sp, hold=holds, hold_orientation=quats)
+    if not bl.success:
+        return None, f"no blend: {bl.message}"
+    low = dc.path_below_floor(np.asarray(bl.q, dtype=float))
+    return (None, f"the blend takes the {low}") if low else (bl, "")
+
+
+def _blend_ahead(ai, P, plans, labels, speeds, blend_m):
+    """_run_push_blended's blend of `labels`, passing each junction within `blend_m`, asked of the planner in a thread
+    while the move before them runs: the plans were checked before the grasp, so it needs nothing from the arm
+    (self.arm may be called from any thread during an action). 12-08: the arm stood 0.9 s after backing off the
+    handle while it was asked. Returns wait(): blocks until the planner has answered, re-raises what the call raised
+    (Cancelled), returns _ask_blend's answer. None where nothing is asked (PUSH_BLEND off, no blend in this arm
+    interface)."""
+    if not PUSH_BLEND or not hasattr(ai, "blend"):
+        return None
+    out = {}
+
+    def run():
+        try:
+            out["got"] = _ask_blend(ai, *_blend_legs(P, plans, labels, speeds, blend_m))
+        except BaseException as e:  # noqa: BLE001 -- handed to wait(), which re-raises it in the caller's thread
+            out["error"] = e
+
+    t = threading.Thread(target=run, name=f"blend: {', '.join(labels)}", daemon=True)
+    t.start()
+
+    def wait():
+        t.join()
+        if "error" in out:
+            raise out["error"]
+        return out["got"]
+
+    return wait
+
+
+def _run_push_blended(ai, P, plans, labels, speeds, held, home=False, ahead=None):
+    """The checked plans `labels` (in order) as ONE motion: self.arm.blend joins them (one planner call), each leg at
+    its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned with, passing each junction
+    within PUSH_BLEND_M; `home` (with HOME_JOINTS): the way home (_way_home) after them, in the same motion. `ahead`
+    (not with `home`): _blend_ahead's wait() for these plans, asked with its own radius while the move before them
+    ran. The blend's corners are collision-checked by the planner; the result runs exactly. If it can't be blended
+    (PUSH_BLEND off, the arm not at the first plan's start, no blend, a blend under the floor), the plans run one by
+    one, the way home's too while the arm is at their start (PUSH_AT_START_DEG). Where the way home can't be planned
+    or isn't run, it is left to return_home's go_to_preset. 12-03: blending through every 4th checked waypoint had
+    the driver plan 27 legs, each at cuRobo's minimum duration (over, down and push 39 s). Raises Refused."""
+    by = dict(plans)
+    legs, radius, sp, holds, quats = _blend_legs(P, plans, labels, speeds, PUSH_BLEND_M)
     name, way = ", ".join(labels), []
     why = "PUSH_BLEND off" if not PUSH_BLEND else "" if hasattr(ai, "blend") else "no blend in this arm interface"
+    bl = None
+    if ahead is not None:
+        bl, why = ahead()
     if home and HOME_JOINTS is not None:
         way, home_why = _way_home(ai, np.asarray(legs[-1].q, dtype=float)[-1])
         for pl in way:
@@ -1131,12 +1189,8 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, home=False):
     if not why:
         off = _settled_off(ai, np.asarray(legs[0].q, dtype=float)[0])
         why = f"the arm is {off:.1f} deg from the first plan's start" if off > PUSH_AT_START_DEG else ""
-    if not why:
-        bl = ai.blend(legs, radius, speed_scale=sp, hold=holds, hold_orientation=quats)
-        why = "" if bl.success else f"no blend: {bl.message}"
-    if not why:  # the corners are the blend's own samples: the floor, as each plan it joins was checked
-        low = dc.path_below_floor(np.asarray(bl.q, dtype=float))
-        why = f"the blend takes the {low}" if low else ""
+    if not why and bl is None:
+        bl, why = _ask_blend(ai, legs, radius, sp, holds, quats)
     if not why:
         corners = ", ".join(f"{c * 100:.1f}" for c in np.asarray(bl.corner_m, dtype=float))
         say(f"push-open: {name} -- one blended motion through {len(legs)} checked plans (corners {corners} cm)")
@@ -1157,8 +1211,9 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, home=False):
 def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     """The push-open's moves as _plan_push_open checked them, in order: open the gripper, back off the handle
     (exact, GRASPED_GAINS), then PUSH_BLENDED's first motion in position control -- up and back, over the door, down
-    inside it, at PUSH_OVER_SPEED_SCALE, the gripper closing meanwhile (a narrower hand round the door: closed ~1 s
-    into the up and back, 12-08) --, the push (exact, GRASPED_GAINS, at its own speed), then the second in position
+    inside it, at PUSH_OVER_SPEED_SCALE, its blend asked of the planner while the hand backs off the handle (12-08,
+    the user: less waiting), the gripper closing meanwhile (a narrower hand round the door: closed ~1 s into the up
+    and back, 12-08) --, the push (exact, GRASPED_GAINS, at its own speed), then the second in position
     control: back off the door, up, back over it and, with HOME_JOINTS, on home. Saves the door's new opening and
     calls `on_pushed()` once the door is pushed, before the way back; returns True."""
     by = dict(plans)
@@ -1172,15 +1227,19 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
         time.sleep(0.02)
     if on_release is not None:
         on_release()
-    _run_push_exact(ai, P, "back off the handle", by["back off the handle"], None, held)
-    gripper_done = dc.gripper_on_the_move(ai, 1.0, "push-open: a narrower hand round the door")
+    ahead = _blend_ahead(ai, P, plans, PUSH_BLENDED[0], over, PUSH_OVER_BLEND_M)
+    gripper_done = None
     try:
-        _run_push_blended(ai, P, plans, PUSH_BLENDED[0], over, None)
+        _run_push_exact(ai, P, "back off the handle", by["back off the handle"], None, held)
+        gripper_done = dc.gripper_on_the_move(ai, 1.0, "push-open: a narrower hand round the door")
+        _run_push_blended(ai, P, plans, PUSH_BLENDED[0], over, None, ahead=ahead)
     except BaseException:
-        try:  # never left running; the move's own error is the one raised
-            gripper_done()
-        except BaseException:  # noqa: BLE001
-            pass
+        for wait in (ahead, gripper_done):
+            try:  # never left running; the move's own error is the one raised
+                if wait is not None:
+                    wait()
+            except BaseException:  # noqa: BLE001
+                pass
         raise
     gripper_done()
     _run_push_exact(ai, P, "push open", by["push open"], push_speed, held)

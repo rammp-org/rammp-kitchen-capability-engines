@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import signal
+import threading
 import time
 
 import numpy as np
@@ -466,7 +467,7 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door
     monkeypatch.setattr(
         microwave_open,
         "_run_push_blended",
-        lambda ai, P, plans, labels, speeds, held, home=False: ran.append(
+        lambda ai, P, plans, labels, speeds, held, home=False, ahead=None: ran.append(
             (labels, speeds, held, home)
         ),
     )
@@ -489,6 +490,80 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door
         "opened",
         (("back off the door", "back up", "back over the door"), {}, None, True),
     ]
+
+
+def _way_in_run(monkeypatch, blended, back_off=lambda: None):
+    """_run_push_plans for an arm whose planner answers `blended`; `back_off()` runs as the move off
+    the handle: (what ran in order, the radii the blend was asked with)."""
+    ran, asked = [], threading.Event()
+
+    class Arm:
+        radii = []
+
+        def gripper(self, position, **kw):
+            pass
+
+        def get_state(self):
+            return {"gripper_pos": 0.0}
+
+        def blend(self, legs, radius, **kw):
+            self.radii.append(list(radius))
+            ran.append("blend asked")
+            asked.set()
+            return blended
+
+    def exact(ai, P, lb, *a):
+        if lb == "back off the handle":
+            assert asked.wait(5.0), "the blend wasn't asked while the hand backed off"
+            back_off()
+        ran.append(lb)
+
+    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group]
+    labels += ["back off the handle", "push open"]
+    leg = Plan(True, "ok", q=np.zeros((2, 7)))
+    monkeypatch.setattr(
+        microwave_open, "_push_moves", lambda P: [(lb, None, None, 0, True) for lb in labels]
+    )
+    monkeypatch.setattr(microwave_open, "_settled_off", lambda ai, q: 0.0)
+    monkeypatch.setattr(microwave_open, "_run_push_exact", exact)
+    monkeypatch.setattr(microwave_open, "HOME_JOINTS", None)
+    monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
+    monkeypatch.setattr(dc, "gripper_on_the_move", lambda *a, **kw: lambda: None)
+    monkeypatch.setattr(
+        dc, "run_checked_plan", lambda ai, pl, label, *a: ran.append("blend run") or True
+    )
+    arm = Arm()
+    try:
+        microwave_open._run_push_plans(arm, None, [(lb, leg) for lb in labels], None, None)
+    except RuntimeError as e:
+        ran.append(str(e))
+    return ran, arm.radii
+
+
+def test_the_way_ins_blend_is_asked_while_the_hand_backs_off_the_handle(door_sim, monkeypatch):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.03, 0.03]))
+    ran, radii = _way_in_run(monkeypatch, blended)
+    assert ran == ["blend asked", "back off the handle", "blend run", "push open"] + [
+        "blend asked",
+        "blend run",
+    ]
+    # the way in at its own radius, asked once; the way back at PUSH_BLEND_M
+    assert radii == [[microwave_open.PUSH_OVER_BLEND_M] * 2, [microwave_open.PUSH_BLEND_M] * 2]
+
+
+def test_a_way_in_the_planner_wont_blend_runs_move_by_move(door_sim, monkeypatch):
+    ran, _ = _way_in_run(monkeypatch, Plan(False, "no"))
+    way_in = list(microwave_open.PUSH_BLENDED[0])
+    assert ran[:6] == ["blend asked", "back off the handle", *way_in, "push open"]
+
+
+def test_a_back_off_that_stops_waits_for_the_blend_asked_ahead(door_sim, monkeypatch):
+    def stops():
+        raise RuntimeError("the back-off stopped")
+
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.03, 0.03]))
+    assert _way_in_run(monkeypatch, blended, stops)[0] == ["blend asked", "the back-off stopped"]
+    assert not [t for t in threading.enumerate() if t.name.startswith("blend: ")]
 
 
 class _Clock:
