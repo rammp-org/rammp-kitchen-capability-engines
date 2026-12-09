@@ -155,13 +155,16 @@ class Arm:
         return True
 
     def gripper_state(self):
-        return types.SimpleNamespace(position=self.g)
+        return types.SimpleNamespace(position=self.g, present=True)
+
+    def ee_state(self):  # drinking's force guard and checks: nothing on the tool
+        return types.SimpleNamespace(force=np.zeros(3), torque=np.zeros(3), age_s=0.0)
 
 
-def _start(model, c, front, cfg=None, fridge=True):
-    """Where the approach leaves the arm: the tool level at drinking's pre, in an arm shape clear
-    of the user (body_layers) and (`fridge`) 1 cm off the fridge and its door, as the approach's
-    own checks leave it."""
+def _start(model, c, front, cfg=None, fridge=True, at=None):
+    """Where the approach leaves the arm: the tool level at drinking's pre (or `at`, a 4x4 tool
+    pose), in an arm shape clear of the user (body_layers) and (`fridge`) 1 cm off the fridge and
+    its door, as the approach's own checks leave it."""
     from fridge_peering_mode import body_layers
     from fridge_peering_mode.obstacles import fridge_boxes
     from scipy.spatial.transform import Rotation
@@ -169,6 +172,8 @@ def _start(model, c, front, cfg=None, fridge=True):
     lib = cg.drinking()
     p, R = cg.nominal_handle(c, front, cfg=cfg)
     pre, Rt = lib.handle.grasp_poses(types.SimpleNamespace(p=p, R=R))["pre"]
+    if at is not None:
+        pre, Rt = np.asarray(at)[:3, 3], np.asarray(at)[:3, :3]
     quat = Rotation.from_matrix(Rt).as_quat()
     seed = np.radians([0, 40, 0, 110, 0, -60, 90])
     checker = pm.Checker(model, fridge_boxes(front, {**sg.PARAMS, **CFG, **(cfg or {})}))
@@ -199,14 +204,35 @@ def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
     out, arm = _grab(model, c, front, CFG)
     assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
     assert [m[0] for m in arm.moves] == [
-        "gripper",
-        "trajectory",
-        "trajectory",
-        "gripper",
-        "trajectory",
+        "gripper",  # closed (0.9)
+        "trajectory",  # cuRobo's plan to pre
+        "trajectory",  # drinking's fast part of the way in (0.04 m/s)
+        "trajectory",  # its slow part under the force guard (0.010 m/s)
+        "gripper",  # opened in the handle: stops at the seat
+        "trajectory",  # the lift
     ]
     lifted = model.fk(arm.q)[:3, 3]
     assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
+
+
+def test_the_strategy_grabs_the_staged_cup_from_its_pre_look(model):
+    """strategies/cup.py: the arm at its pre-look (an arm shape there clear of the user and the
+    fridge), the handle seen from about where the wrist camera is there (0.33 m out of the window:
+    the pre-look 19.5 cm out, the camera about 13 cm behind the tool point), then the grab."""
+    from fridge_peering_mode.strategies.cup import CupStrategy
+
+    front = near(0.2)
+    c = cup(lateral=-0.06, front=front)
+    s = CupStrategy(world=World())
+    T = s.pre_look(c, front, CFG)
+    arm = Arm(model, _start(model, c, front, CFG, at=T))
+    assert np.allclose(model.fk(arm.q)[:3, 3], T[:3, 3], atol=1e-3)
+    look, _ = render(c, front, back=0.33, rise=0.03)
+    s.warm(c, front, CFG, lambda prompts, thr: (look, ""))
+    out = s.grasp(c, front, CFG, arm, Ctx(), print)
+    assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
+    assert [m[0] for m in arm.moves] == ["gripper", "trajectory", "trajectory", "trajectory",
+                                         "gripper", "trajectory"]  # fmt: skip
 
 
 def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model):
@@ -217,10 +243,13 @@ def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model
         _grab(model, c, front, CFG, fridge=False)
 
 
-def test_the_cad_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
+def test_the_cad_cup_on_the_floor_right_of_centre_door_95_is_refused_near_a_joint_limit(model):
+    """Every arm shape clear of the door passes 2.5-3.2 deg from a joint limit on its way in and
+    up: drinking's arm_shape refuses under min_limit_margin_deg (8). Grabbed before 12-09, when
+    the shapes' joint limits were not judged."""
     front = near(0.1)  # its grasp point 0.84 m from the arm (level)
-    out, _ = _grab(model, cad_cup(front=front), front, {**CFG, **CAD})
-    assert out["lifted"] and out["seat"]["kind"] == "seated"
+    with pytest.raises(sg.GrabRefused, match="deg from its limit on the way"):
+        _grab(model, cad_cup(front=front), front, {**CFG, **CAD})
 
 
 def test_the_cad_cup_with_the_chair_further_in_is_refused_nothing_moved(model):
@@ -241,23 +270,24 @@ def test_the_cad_cup_has_no_room_on_the_top_shelf():
 
 
 def test_feasible_takes_the_staged_cup_and_refuses_it_3_5_cm_right_for_curobos_goal(model):
-    """Twin 12-08 (f316e0a): 3.5 cm right of centre, every shape at true size or cuRobo's spheres
-    in the door; 6 cm right is the first that passes both."""
+    """Twin 12-08 (f316e0a): 3.5 cm right of centre, every shape at true size, near a joint limit
+    (drinking's arm_shape) or cuRobo's spheres in the door; 6 cm right is the first that passes."""
     urdf = open(URDF).read()
     front = near(0.2)
     cfg = {**sg.PARAMS, **CFG}
     assert cg.feasible(cup(lateral=-0.06, front=front), front, cfg, None, urdf) == (True, "")
     ok, why = cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, urdf)
-    assert not ok and "cuRobo would refuse it in front of the handle" in why
+    assert not ok and "no way into the cup's handle" in why
     assert cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, None) == (True, "")
 
 
 def test_the_chair_stops_short_of_where_the_arm_folds_into_the_door(model):
     """The twin's ride went 31 cm in; there the cup 6 cm right has no shape (the forearm in the
-    door, the elbow at the user's lap); 5 cm back it has."""
+    door, the elbow at the user's lap); 10 cm back it has (5 cm back before 12-09: that shape
+    passes within 8 deg of a joint limit, drinking's arm_shape refuses it)."""
     urdf = open(URDF).read()
     cfg = {**sg.PARAMS, **CFG}
     b, why = cg.chair_stop(cup(lateral=-0.06), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
-    assert (b, why) == (pytest.approx(0.26), "")
+    assert (b, why) == (pytest.approx(0.21), "")
     b, why = cg.chair_stop(cup(lateral=-0.035), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
     assert b is None and re.search(r"move the cup \d+ cm to the right$", why), why

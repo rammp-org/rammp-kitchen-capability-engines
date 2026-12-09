@@ -419,10 +419,14 @@ the fridge's floor and `grab_cup_reach_min_m` 0.82 instead (`docs/shelf_view.md`
 masks that are not 3-15 cm from the cup's axis are dropped (the blue bowl), the rest go to drinking's `handle.find`. The
 handle's window must be turned within `grab_cup_turn_ok_deg` (deg, + anticlockwise from above) of facing the arm and
 the cup to its right, else the grab is refused ("turn the cup so its handle points left"); no handle seen is refused
-too (no can grasp for a cup). Drinking's grasp poses (Snorlax's site values): the fingers closed to 0.9, a cuRobo
-plan to 14.5 cm in front of the window, the straight line into it at `grab_cup_in_mps` (m/s), the fingers opened to
-0.0 so their outer faces lock on the window's posts (drinking's seat bands judge where they stop: not seated, they
-close, back out and the grab fails), then straight up `grab_cup_lift_m` (m, at least `grab_raise_m`). Grab ready: its
+too (no can grasp for a cup). Drinking's pick, its own functions on this arm (`rammp_drinking/actions.py` at 40697ba), with
+Snorlax's 12-07 site values: the fingers closed to 0.9, a cuRobo plan to 14.5 cm in front of the window (not to 20 cm
+above it and straight down: the shelf over the cup), into the window at 0.04 m/s until the closed fingertips are 3 cm
+off the handle's face, then at 0.010 m/s under the arm's force estimate (2.5 N back along the way in or across it
+stops and backs out), the fingers opened to 0.0 at 0.2 speed and force so their outer faces lock on the window's posts,
+drinking's seat bands judging where they stop (0.49-0.545 seated; otherwise closed and opened again in place up to 3
+times, then 4 mm deeper or shallower, at most 3 depths and 8 mm; still not seated, they close, back out and the grab
+fails), then straight up `grab_cup_lift_m` (m, at least `grab_raise_m`) at 0.08 m/s and drinking's held check. Grab ready: its
 grasp point `grab_cup_reach_min_m` .. `grab_cup_reach_max_m` (m, level) from the arm's base, the gripper beside the
 handle 1 cm clear of the open door's bins (or the left wall), and at least `grab_cup_height_m` + `grab_cup_lift_m` +
 `grab_headroom_margin_m` (0.20 m) from the cup's shelf to the next one. Before the chair drives in, its window is
@@ -434,44 +438,50 @@ planning to it. The panel's note names the reason: the staging hint, the user's 
 forearm link), the user or the seat, or "Can't reach past the fridge's door". The cup's box in the checks: its axis from the
 handle seen, its bottom the scan's, its body to the scan's top and the straw on to `grab_cup_height_m`. The lines are checked at true size with 1 cm to the fridge and
 the shelves and no contact with the cup; the cuRobo plan and the lines against the user before anything moves.
+`grab_cup_scene_offset_m` (m: up, left, out of the window, in the handle's frame) is the cup's float-demo correction
+(`tools/float_offset.py`): the handle drinking's finder measured, the cup's box and the fridge's model all move by it
+before the grasp is planned, as `grab_can_scene_offset_m` moves the can's scene. In the grab pipeline
+(`strategies/cup.py`) the move ends `grab_cup_look_back_m` (m) further out than drinking's pre on the handle where the
+scan's cup puts it, the tool already in the grasp's level orientation; the wrist camera looks there, the arm still.
 
-| Name                             | Default             |
-| -------------------------------- | ------------------- |
-| `grab_mode`                      | `grasp`             |
-| `grab_reach_min_m`               | `0.7`               |
-| `grab_reach_max_m`               | `1.15`              |
-| `grab_can_depth_m`               | `0.015`             |
-| `grab_can_lateral_m`             | `0.0`               |
-| `grab_min_raise_m`               | `0.01`              |
-| `grab_raise_m`                   | `0.015`             |
-| `grab_palm_contact_n`            | `5.0`               |
-| `grab_headroom_margin_m`         | `0.01`              |
-| `grab_shelf_thickness_m`         | `0.02`              |
-| `grab_curobo_shelf_clear_m`      | `0.02`              |
-| `grab_brim_height_m`             | `0.060`             |
-| `grab_brim_tol_m`                | `0.04`              |
-| `grab_container_depth_m`         | `-0.025`            |
-| `grab_container_pitch_deg`       | `20.0`              |
-| `grab_container_grip_open`       | `0.5`               |
-| `grab_container_reach_in_m`      | `0.3`               |
-| `grab_container_lift_m`          | `0.02`              |
-| `grab_container_clear_min_m`     | `0.005`             |
-| `grab_container_empty_grip`      | `0.97`              |
-| `grab_pre_j2_max_deg`            | `20.0`              |
-| `grab_ik_timeout_s`              | `30.0`              |
-| `grab_refine_tol_m`              | `0.05`              |
-| `grab_refine_debug_dir`          | `"/tmp/fpm_refine"` |
-| `grab_min_wrist_deg`             | `10.0`              |
-| `grab_wrist_swing_max_deg`       | `30.0`              |
-| `grab_min_elbow_deg`             | `20.0`              |
-| `grab_can_height_frac`           | `0.6`               |
-| `grab_cup_lift_m`                | `0.02`              |
-| `grab_cup_in_mps`                | `0.03`              |
-| `grab_cup_turn_ok_deg`           | `[-5.0, 35.0]`      |
-| `grab_cup_reach_min_m`           | `0.6`               |
-| `grab_cup_reach_max_m`           | `0.9`               |
-| `grab_cup_handle_above_bottom_m` | `0.058`             |
-| `grab_cup_height_m`              | `0.17`              |
+| Name                             | Default                   |
+| -------------------------------- | ------------------------- |
+| `grab_mode`                      | `grasp`                   |
+| `grab_reach_min_m`               | `0.7`                     |
+| `grab_reach_max_m`               | `1.15`                    |
+| `grab_can_depth_m`               | `0.015`                   |
+| `grab_can_lateral_m`             | `0.0`                     |
+| `grab_min_raise_m`               | `0.01`                    |
+| `grab_raise_m`                   | `0.015`                   |
+| `grab_palm_contact_n`            | `5.0`                     |
+| `grab_headroom_margin_m`         | `0.01`                    |
+| `grab_shelf_thickness_m`         | `0.02`                    |
+| `grab_curobo_shelf_clear_m`      | `0.02`                    |
+| `grab_brim_height_m`             | `0.060`                   |
+| `grab_brim_tol_m`                | `0.04`                    |
+| `grab_container_depth_m`         | `-0.025`                  |
+| `grab_container_pitch_deg`       | `20.0`                    |
+| `grab_container_grip_open`       | `0.5`                     |
+| `grab_container_reach_in_m`      | `0.3`                     |
+| `grab_container_lift_m`          | `0.02`                    |
+| `grab_container_clear_min_m`     | `0.005`                   |
+| `grab_container_empty_grip`      | `0.97`                    |
+| `grab_pre_j2_max_deg`            | `20.0`                    |
+| `grab_ik_timeout_s`              | `30.0`                    |
+| `grab_refine_tol_m`              | `0.05`                    |
+| `grab_refine_debug_dir`          | `"/tmp/fpm_refine"`       |
+| `grab_min_wrist_deg`             | `10.0`                    |
+| `grab_wrist_swing_max_deg`       | `30.0`                    |
+| `grab_min_elbow_deg`             | `20.0`                    |
+| `grab_can_height_frac`           | `0.6`                     |
+| `grab_cup_lift_m`                | `0.02`                    |
+| `grab_cup_turn_ok_deg`           | `[-5.0, 35.0]`            |
+| `grab_cup_reach_min_m`           | `0.6`                     |
+| `grab_cup_reach_max_m`           | `0.9`                     |
+| `grab_cup_handle_above_bottom_m` | `0.058`                   |
+| `grab_cup_height_m`              | `0.17`                    |
+| `grab_cup_scene_offset_m`        | `[0.008, -0.011, -0.005]` |
+| `grab_cup_look_back_m`           | `0.05`                    |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

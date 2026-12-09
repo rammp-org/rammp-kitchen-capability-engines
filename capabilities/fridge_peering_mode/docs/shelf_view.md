@@ -320,10 +320,16 @@ Alex: the cup is the drinking task's (a white tumbler with black straps, a blue 
 handle with the drinking task's own code, from shelf view's own look and wrist camera; after the grab it is held like
 a can (the retreat, then the carry to home's tool point). `cup_grab.py` runs `rammp_drinking` (40697ba) as a library:
 its `handle.find` on one SAM 3 segmentation with its handle prompts at the last look (masks off a ring 3-15 cm round
-the selected cup dropped: the blue bowl), its `grasp_poses` with Snorlax's site values, its `seat_verdict` on where the
-opened fingers stop. The motion is ours: a cuRobo plan to drinking's pre (14.5 cm in front of the window, no hover over
-it: the shelf over it), the straight line into the window, the fingers opened to 0.0 (their outer faces lock on the
-window's posts), straight up `grab_cup_lift_m`. A cup with no handle seen is refused (no can grasp for a cup).
+the selected cup dropped: the blue bowl), its `grasp_poses` with Snorlax's site values, and (12-09, Alex: "the same
+offsets and the same motion as the rammp-drinking task, the motion that fully captures the handle") its pick's own
+steps on our arm (`actions._insert`, `_open_in_handle`, `_seat`, `_reseat`, `_seat_fail`, `_lift_still`,
+`check_held`, pick_up's hold loop): a cuRobo plan to drinking's pre (14.5 cm in front of the window; drinking's 20 cm
+hover over it and the straight down are left out: the shelf over it), into the window fast to 3 cm short of the
+handle's face and then at 10 mm/s under the arm's force estimate (2.5 N stops it and backs out), the fingers opened to
+0.0 slowly (their outer faces lock on the window's posts), the seat judged by drinking's bands and retried as drinking
+retries it (closed and opened in place, then 4 mm deeper or shallower), straight up `grab_cup_lift_m` (not drinking's
+0.30 m). Each line is planned by our dense IK and checked against the fridge, the shelves, the cup and the user as it is
+sent (`cup_grab._DrinkArm`). A cup with no handle seen is refused (no can grasp for a cup).
 
 **The cup's heights**: the cup in use as rammp-drinking's `docs/snorlax-site.md` measured it on 12-07 (the wrist
 camera's depth, over the table): the rim 0.144 m, the handle frame's top bar 0.111-0.128 m, the window's centre 0.058 m

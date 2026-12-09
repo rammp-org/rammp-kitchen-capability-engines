@@ -262,12 +262,13 @@ params:
   grab_refine_tol_m: 0.05
   grab_refine_debug_dir: /tmp/fpm_refine
   grab_cup_lift_m: 0.02
-  grab_cup_in_mps: 0.03
   grab_cup_turn_ok_deg: [-5.0, 35.0]
   grab_cup_reach_min_m: 0.6
   grab_cup_reach_max_m: 0.9
   grab_cup_handle_above_bottom_m: 0.058
   grab_cup_height_m: 0.17
+  grab_cup_scene_offset_m: [0.008, -0.011, -0.005]
+  grab_cup_look_back_m: 0.05
 publishes:
   - /base/setpoint/twist
   - /fridge_peering_mode/status
