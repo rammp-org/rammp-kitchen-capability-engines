@@ -125,7 +125,7 @@ Failures: `refused` (a check failed; the message says which and the arm holds), 
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
 (true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
 
-`open_door_ui` and `close_door_ui` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
+`open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
 with `execute` (the node's `UI_ACTIONS`), starting from where the arm is (home, after an open; `from_view_pose`
@@ -138,7 +138,8 @@ Stop cancels the run as the orchestrator's cancel does (the motion stops, the ar
 "Stopped" notice with **Done** says whether the hand may be on the handle (during an open after the grasp: it is; let
 go of it before anything else). A recoverable failure before the hand is on the handle (a check refused, nothing past
 it moved) shows its reason with the same button and **Stop**; retry waits for an explicit tap. A failure with the hand
-still on the handle, or an unrecoverable one, is shown with Done only and not retried. Every wait is bounded: Done at
+still on the handle, or an unrecoverable one, is shown with Done only and not retried. A success shows its message
+and the action ends at once, without waiting for Done. Every wait is bounded: Done at
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI

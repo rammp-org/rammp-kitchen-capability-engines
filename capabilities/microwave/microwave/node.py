@@ -159,8 +159,8 @@ def home_joints(path):
 UI_ACTIONS = {
     # the push-open on explicitly: off by default on this branch (d7b1b43), and without it the open ends holding the
     # handle, so the close couldn't follow
-    "open_door_ui": ("open", "Open Microwave Door", {"execute": True, "push_open": True}),
-    "close_door_ui": ("close", "Close Microwave Door", {"execute": True}),
+    "open_door": ("open", "Open Microwave Door", {"execute": True, "push_open": True}),
+    "close_door": ("close", "Close Microwave Door", {"execute": True}),
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
@@ -376,9 +376,9 @@ class Capability(CapabilityEngine):
         notice says whether the hand may be on the handle). A recoverable failure before the hand is on the handle (a
         check refused, nothing past it moved) shows its reason and offers the same button again, with Stop, waiting
         for an explicit tap; one with the hand still on the handle, or any other, is shown with Done only and not
-        retried. Every wait is bounded: Done at most NOTICE_TIMEOUT_S, a retry at most PROMPT_TIMEOUT_S (then the
-        refusal is returned as it is). The Stop panel's text follows the open's grasp and release (_PanelCtx); an
-        orchestrator cancel shows nothing more."""
+        retried. A success shows its notice and ends at once (no wait for Done). Every wait is bounded: Done at most
+        NOTICE_TIMEOUT_S, a retry at most PROMPT_TIMEOUT_S (then the refusal is returned as it is). The Stop panel's
+        text follows the open's grasp and release (_PanelCtx); an orchestrator cancel shows nothing more."""
         action_id, label, params = UI_ACTIONS[ui_id]
         title = UI_TITLE[action_id]
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
@@ -424,7 +424,11 @@ class Capability(CapabilityEngine):
                     ui.error(ui_text.unexpected(action_id, error, bool(getattr(self, "_holding_handle", False))))
                 raise
             not_home = UI_NOT_HOME if result.get("returned_home") is False else ""
-            ui.done(UI_DONE[action_id] + not_home, mock=bool(result.get("mock")))
+            message = UI_DONE[action_id] + not_home
+            if result.get("mock"):
+                message = f"Mock: {message} No arm motion."
+            # the task ends on its own (12-09, the user): the final notice is shown, not waited on for Done
+            ui.notice(message, timeout_s=0.0)
             return result
 
     def _say(self, text):
@@ -462,12 +466,12 @@ class Capability(CapabilityEngine):
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS); `open` / `close` stay callable directly (their
         params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
-        object) on the door's own opened state, written by execute() below on a real success: open_door_ui refused
-        once it's already open, close_door_ui refused while it isn't -- unknown (never touched) counts as closed,
+        object) on the door's own opened state, written by execute() below on a real success: open_door refused
+        once it's already open, close_door refused while it isn't -- unknown (never touched) counts as closed,
         matching a microwave that starts shut (box_opening's own gate, same pattern)."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
         opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
-        action_of = {"open_door_ui": "open", "close_door_ui": "close"}
+        action_of = {"open_door": "open", "close_door": "close"}
         out = []
         for a in offered:
             wants_open = action_of[a.action_id] == "open"
