@@ -386,6 +386,7 @@ def lowering(release_above, stops_at=None):
         IMPEDANCE=1,
         LATEST_WINS=1,
         START_TOL_DEG=1.0,
+        LOOSE_TOL_RAD=0.5,
         wrap_deg=lambda q: np.degrees(q),
         wait_still=lambda *args, **kwargs: True,
         exit_impedance=lambda arm, log: None,

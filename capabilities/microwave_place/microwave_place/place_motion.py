@@ -396,8 +396,10 @@ def pose_lengths(model, qs):
 
 
 def compliant(gains):
-    """move_joints' `impedance` dict for `gains` (kq, zeta, torque_limit)."""
-    return {**gains, "path_tol": LOOSE_TOL_RAD}
+    """The impedance gains for execute_joint_trajectory: kq, zeta, torque_limit only. The driver refuses any other
+    key (gen_1_5 2026-12-09: "path_tol" here refused the lowering and the release tilt); the loose path tolerance
+    goes in execute_joint_trajectory's own path_tolerance."""
+    return {k: gains[k] for k in ("kq", "zeta", "torque_limit")}
 
 
 class Recorder:
@@ -535,6 +537,7 @@ def lower(arm, model, descent, cfg, rec, log):
         gains=compliant(gains),
         preemption=LATEST_WINS,
         monitor=monitor,
+        path_tolerance=LOOSE_TOL_RAD,
     )
     ok = result.error_code == SUCCESSFUL
     if not ok and not (state["z"] is not None and arm.monitor_stopped):
@@ -1329,7 +1332,15 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     if sum(pose_lengths(model, shift)) > 1e-6:
         check_actual(c, "side shift", shift, True)
         move_line(
-            arm, model, shift, "side shift", c["insert_speed"], "holding the container", checkpoint=ctx.checkpoint
+            arm,
+            model,
+            shift,
+            "side shift",
+            c["insert_speed"],
+            "holding the container",
+            checkpoint=ctx.checkpoint,
+            cfg=c,
+            log=log,
         )
     ctx.checkpoint()
     q_s = np.asarray(arm.raw_joints(), dtype=float)
@@ -1352,7 +1363,17 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     check_line(model, [q_pre], cand["pre"], cand["pre"], h, "measured pre-insert")
     line = cavity_line(model, q_pre, cand["target"], c, "line in", True, "in")
     check_tilt(model, [("line in", line, LINE_STEP_DEG)], R0, c["tilt_max_deg"])
-    move_line(arm, model, line, "line in", c["insert_speed"], "holding the container", checkpoint=ctx.checkpoint)
+    move_line(
+        arm,
+        model,
+        line,
+        "line in",
+        c["insert_speed"],
+        "holding the container",
+        checkpoint=ctx.checkpoint,
+        cfg=c,
+        log=log,
+    )
     time.sleep(SETTLE_AFTER_S)
     q_in = np.asarray(arm.raw_joints(), dtype=float)
     d, turn = end_pose_error(model, q_in, cand["target"], h)
@@ -1464,7 +1485,9 @@ def _level_back_out(arm, model, q, z, pre, c, ctx, log):
         raise Refused(f"STOPPED, gripper open, hand NOT backed out (position control): {e}") from e
     ctx.progress("back-out", 0.0)
     log("-> checked straight back-out to above the pre-insert pose")
-    move_line(arm, model, back, "the back-out", c["insert_speed"], "gripper open", checkpoint=ctx.checkpoint)
+    move_line(
+        arm, model, back, "the back-out", c["insert_speed"], "gripper open", checkpoint=ctx.checkpoint, cfg=c, log=log
+    )
     end = np.r_[np.asarray(pre, dtype=float)[:2], z]
     d = float(np.linalg.norm(model.fk(np.asarray(arm.raw_joints(), dtype=float))[:3, 3] - end))
     log(f"backed out: {d * 100:.1f} cm from above the pre-insert pose")
@@ -1475,10 +1498,43 @@ def _level_back_out(arm, model, q, z, pre, c, ctx, log):
         )
 
 
-def move_line(arm, model, qs, what, speed, state, checkpoint=lambda: None):
-    """Execute the checked straight samples through the driver API."""
+def move_line(arm, model, qs, what, speed, state, checkpoint=lambda: None, cfg=None, log=print):
+    """Execute the checked straight samples through the driver API: as one joint trajectory, or (cfg stream_lines)
+    streamed on joint_velocity following exactly those joints (stream_line)."""
     plan = shared_planner.straight_plan(sys.modules[__name__], model, qs)
+    if cfg is not None and cfg.get("stream_lines", False):
+        checkpoint()
+        stream_line(arm, model, plan, what, float(cfg.get("stream_speed", 0.04)), state, log)
+        checkpoint()
+        return
     shared_planner.execute(sys.modules[__name__], arm, model, plan, speed=speed, label=what, checkpoint=checkpoint)
+
+
+def stream_line(arm, model, plan, what, speed, state, log):
+    """One checked straight line streamed (grab_container's stream_move on joint_velocity, `checked` = the line's timed
+    joints): the arm follows the checked joints, so the elbow cannot drift off them, at `speed` m/s on average
+    (min-jerk). It stops itself, the driver holding where the arm is, when the tool force moves STOP_FORCE_N (12 N)
+    off its start, the tool tracks STOP_TRACK_M (1.5 cm) off the line, or a joint STOP_JOINT_DEG (4 deg) off its
+    reference: a touch of the door or the cavity holds the arm there instead of pushing on. Refused (STOPPED ...)
+    with the reason then."""
+    from types import SimpleNamespace
+
+    from . import stream
+
+    qs = np.asarray(plan.q, dtype=float)
+    T0, T1 = model.fk(qs[0]), model.fk(qs[-1])
+    move = T1[:3, 3] - T0[:3, 3]
+    if np.linalg.norm(move) < 1e-4:
+        return
+    p0, R0, _ = stream.tool_state(arm)  # the line from where the driver's tool point is now, by the planned move
+    turn = Rotation.from_matrix(T1[:3, :3] @ T0[:3, :3].T)
+    checked = SimpleNamespace(t=np.asarray(plan.t, dtype=float), q=qs, qd=np.asarray(plan.qd, dtype=float))
+    try:
+        stream.stream_move(
+            arm, stream.FilletPath(p0, None, p0 + move), (turn * R0).as_quat(), speed, what, log, checked=checked
+        )
+    except stream.Abort as e:
+        raise Refused(f"STOPPED {state}: {e}") from e
 
 
 def ready(arm):

@@ -130,8 +130,15 @@ PARAMS = {
     "impedance_kq": list(rammp_arm.IMPEDANCE["kq"]),
     "impedance_zeta": rammp_arm.IMPEDANCE["zeta"],
     "impedance_torque_limit": list(rammp_arm.IMPEDANCE["torque_limit"]),
-    # the hand's speed where the glass should be (m/s): what the contact test was tuned at
-    "lower_speed": 0.12,
+    # the hand's speed where the glass should be (m/s): what the contact test was tuned at (place_container's lowering:
+    # 2 cm/s with the same vz contact rule). 0.12 made the line down's speed_scale 1.125, which the driver refuses
+    # (gen_1_5 2026-12-09: "speed_scale must be in [0.01, 1]")
+    "lower_speed": 0.02,
+    # the checked straight lines (side shift, line in, back-out) streamed on the driver's joint_velocity controller,
+    # following exactly the checked joints (place_motion.stream_line), at stream_speed m/s on average: the stream stops
+    # itself on a 12 N force change or a 1.5 cm tracking error and holds there. false: one joint trajectory each
+    "stream_lines": False,
+    "stream_speed": 0.04,
     # the plans (plans/, last_plan.json) and the descent recordings (descents/)
     "state_dir": "/config/microwave_place",
     # microwave/open_door's shared door.json; must use the same persistent directory.

@@ -103,7 +103,16 @@ def execute(motion, arm, model, plan, *, speed, max_scale=1.0, label, checkpoint
     scale = min(float(max_scale), float(speed) / max(peak, 1e-6))
     if not np.isfinite(scale) or not 0.01 <= scale <= 1.0:
         raise motion.Refused(f"{label}: required speed scale is outside the driver range")
-    mode = {} if gains is None else dict(control_mode=motion.IMPEDANCE, gains=gains, preemption=motion.LATEST_WINS)
+    mode = (
+        {}
+        if gains is None
+        else dict(
+            control_mode=motion.IMPEDANCE,
+            gains=gains,
+            preemption=motion.LATEST_WINS,
+            path_tolerance=motion.LOOSE_TOL_RAD,
+        )
+    )
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS, zip(times, qs, velocities, strict=True), speed_scale=scale, **mode
     )
