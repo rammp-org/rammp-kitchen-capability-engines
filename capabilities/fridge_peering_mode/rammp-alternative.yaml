@@ -140,7 +140,7 @@ params:
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
   lookat_level: true
-  grab_execute: false
+  grab_execute: true
   scan_overview_standoffs_m: [0.45, 0.5, 0.55, 0.6]
   scan_overview_span_m: 0.5
   scan_overview_inset_m: 0.05
@@ -191,9 +191,9 @@ params:
   door_depth_m: 0.10668
   door_slab_m: 0.0445
   door_pin_behind_face_m: 0.019
-  approach_enabled: false
-  cup_handoff: true
-  approach_chair: false
+  approach_enabled: true
+  cup_handoff: false
+  approach_chair: true
   approach_speed_mps: 0.1
   approach_accel_mps2: 0.3
   approach_deadzone: 0.15

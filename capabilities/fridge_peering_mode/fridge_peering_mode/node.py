@@ -205,7 +205,7 @@ PARAMS = {
     # lookat_level: the wrist camera's horizon kept level through the look-at and its reverse
     # (level.py: the goal by a local IK, then J7 turned to cancel the roll; logged per run)
     "lookat_level": True,
-    "grab_execute": False,
+    "grab_execute": True,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
     "scan_overview_inset_m": 0.05,
@@ -322,11 +322,11 @@ PARAMS = {
     # approach_pregrasp_m, approach_grab_ready_m, approach_reach_max_m, approach_blend_m,
     # approach_trim_margin_m and approach_height_offset_m shape the stick-driven allocation the
     # retreat uses
-    "approach_enabled": False,
+    "approach_enabled": True,
     # cup_handoff: Grab on a cup ends shelf view with the arm where it is, for the drinking
     # task's own handle pick-up (rammp-drinking pick_up_drink) launched by the user
-    "cup_handoff": True,
-    "approach_chair": False,
+    "cup_handoff": False,
+    "approach_chair": True,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,
