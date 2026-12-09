@@ -58,9 +58,9 @@ params:
   open_hook_tilt_deg: 5
   open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
-  # Tried in this order, the first that plans is used. In the offline sweeps (gen_1_5; bar middle 0.368 m, 3,248 handle
-  # spots, and 0.328 m) every hook planned at 55 or 45: 1,150 at 55, 117 at 45 (each after 55 failed), none at 60 or
-  # 65. Those two ran only after 55 and 45 had failed, so they only lengthened refusals; on the robot they failed too
+  # Tried in this order, the first that plans is used. In the offline sweeps (gen_1_5; bar middle 0.368 and 0.328 m,
+  # 3,248 handle spots each) every hook planned at 55 or 45: 1,360 at 55, 135 at 45 (each after 55 failed), none at 60
+  # or 65. Those two ran only after 55 and 45 had failed, so they only lengthened refusals; on the robot they failed too
   # (20261208_235810_open, ~2.3 s each).
   open_hook_lags_deg: [55.0, 45.0]
   open_hook_home_preset: home
@@ -103,8 +103,9 @@ params:
   open_preflight_s: 72.0
   open_hook_preflight_s: 40.0
   # The approach's cuRobo plan is abandoned after 4 s and the hook refused, asking cuRobo nothing more (it finishes the
-  # plan anyway). Offline every approach of a handle that hooked planned within 1.48 s (1,275), and the four that took
-  # 3.4-7.9 s were handles 60-66 cm out that refused anyway. The robot's one recorded approach took 0.95 s (the same
+  # plan anyway). Offline (bar middle 0.368 and 0.328 m, 3,248 handle spots each) every approach of a handle that hooked
+  # planned within 1.59 s (1,495; 4 over 1.4 s), and the 17 that took over 3 s (up to 10.8 s) were handles 60-66 cm out
+  # that refused anyway. The robot's one recorded approach took 0.95 s (the same
   # handle offline: 0.40-0.69 s); 4 s leaves room for that factor. 0: no limit but open_hook_preflight_s.
   open_hook_approach_plan_s: 4.0
   # true: refuse before planning when the plan library planned 4 or more handles within 4 cm of this one and none

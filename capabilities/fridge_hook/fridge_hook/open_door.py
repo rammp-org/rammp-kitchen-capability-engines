@@ -111,9 +111,9 @@ HOOK_LINEUP_M = 0.0
 HOOK_PREFLIGHT_S = 40.0
 # the hook approach's cuRobo plan (the free move to the line-up) is abandoned after this long, and the hook declined
 # (the node's open_hook_approach_plan_s; 0: no limit but HOOK_PREFLIGHT_S). Offline (gen_1_5, the twin's cuRobo on an
-# Orin) every approach of a handle that hooked planned within 1.48 s (1275 of them), and the four that took 3.4-7.9 s
-# were handles 60-66 cm out that refused anyway. The robot's one recorded approach (2026-12-08) took 0.95 s, 1.4-2.3x
-# the same handle's offline
+# Orin) every approach of a handle that hooked planned within 1.59 s (1495 of them), and the 17 that took over 3 s (up
+# to 10.8 s) were handles 60-66 cm out that refused anyway. The robot's one recorded approach (2026-12-08) took
+# 0.95 s, 1.4-2.3x the same handle's offline
 HOOK_APPROACH_PLAN_S = 0.0
 HOOK_DEFAULT_SPEED = 0.7
 HOOK_EARLY_PULL_SCALE = 0.90
