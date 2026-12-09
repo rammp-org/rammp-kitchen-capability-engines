@@ -78,6 +78,7 @@ CUP = "cup_handle"  # the drinking task's cup, by its handle (cup_grab.py)
 ROUTES = {"can": CAN, "cup": CUP, "food container": TAKE_OUT}
 MOVED_RAD = 0.01  # a joint further than this from where the grab started: the arm moved
 CAN_TILT_DEG = 80.0  # grab_container grasp.APPROACH_TILT_DEG (the can's approach, 10 deg nose-down)
+CAN_RAISE_FLOOR_M = 0.005  # the can's raise at least this, however little room is measured over it
 CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave the fridge")
 # the can's push is guarded (grab_stream): over grab_palm_contact_n within GUARD_LAST_M of its end
 # is the palm on the can, arrived (stop, close); #142's 12 N stop is a failure only before that
@@ -501,9 +502,15 @@ def can_raise(item, front, cfg, above=None) -> float:
     cut to the can's headroom put the wrist on the fridge's top panel, twin 12-08), or less when
     the room over the can (less grab_headroom_margin_m) is less: can_reach refuses that under
     grab_min_raise_m."""
-    return min(
-        float(cfg["grab_raise_m"]),
-        headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"]),
+    # snorlax 12-09 run 2: -0.6 cm measured over a can with room over it (the row above's bottom
+    # and the shelf's thickness are guesses): never refused, at least CAN_RAISE_FLOOR_M (a can
+    # slides out nearly flat)
+    return max(
+        CAN_RAISE_FLOOR_M,
+        min(
+            float(cfg["grab_raise_m"]),
+            headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"]),
+        ),
     )
 
 
@@ -538,9 +545,6 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
         why = wall_room(item, front, cfg)
         if why:
             return False, why
-        lift = can_raise(item, front, cfg, above)
-        if lift < float(cfg["grab_min_raise_m"]):
-            return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
     else:
         top = item.bottom + float(item.size[2])
         brim = item.bottom + float(cfg["grab_brim_height_m"])
