@@ -42,8 +42,10 @@ params:
   # the close's arm motion and during close_base's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes
   # back afterwards. A value above the driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused
   # and the action runs on the thresholds the driver has. The open's are the driver's loose profile: on the
-  # default's 12 N.m, joint 3 stopped a grasp at 12.09 as the jaws closed on the bar (12-08).
-  open_contact_thresholds: [24.0, 24.0, 18.0, 18.0, 6.0, 6.0, 6.0]
+  # default's 12 N.m, joint 3 stopped a grasp at 12.09 as the jaws closed on the bar (12-08). Joints 5-7 at the
+  # ceiling's 7: on 6, joint 5 stopped a hook pull at 6.03 with the door at ~92 deg, as the bar slid out of the
+  # light squeeze at the end of the pull (20261208_235810_open).
+  open_contact_thresholds: [24.0, 24.0, 18.0, 18.0, 7.0, 7.0, 7.0]
   close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   close_base_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   open_grasp_offset_m: 0.10
@@ -56,7 +58,10 @@ params:
   open_hook_tilt_deg: 5
   open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
-  open_hook_lags_deg: [65.0, 60.0, 55.0, 45.0]
+  # Tried in this order, the first that plans is used. In the offline sweep of 3,248 handle spots (bar middle 0.368 m)
+  # the 840 that hooked all did at 55 (768) or 45 (72); 65 and 60 never did, and each one tried first plans a whole
+  # swing before its back-off is refused (~2.3 s each on snorlax, 20261208_235810_open). 60 and 65 stay last.
+  open_hook_lags_deg: [55.0, 45.0, 60.0, 65.0]
   open_hook_home_preset: home
   # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
   # trajectory at the joints just measured (no streaming session), sent only when that reading is under

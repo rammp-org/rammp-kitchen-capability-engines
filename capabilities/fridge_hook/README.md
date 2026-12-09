@@ -56,12 +56,12 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
 | `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
-| `open_hook_lags_deg`                             | `[65, 60, 55, 45]`. Try those end angles between the hand and door in order.                            |
+| `open_hook_lags_deg`                             | `[55, 45, 60, 65]`. Try those end angles between the hand and door in order.                            |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                        |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
 | `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
-| `open_contact_thresholds`                        | `[24, 24, 18, 18, 6, 6, 6]`. The driver's contact thresholds (N·m) while an open is on the door.        |
+| `open_contact_thresholds`                        | `[24, 24, 18, 18, 7, 7, 7]`. The driver's contact thresholds (N·m) while an open is on the door.        |
 | `close_contact_thresholds`                       | `[16, 16, 12, 12, 6, 6, 4]`. The same for the close's arm motion.                                       |
 | `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                             |
 | `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
