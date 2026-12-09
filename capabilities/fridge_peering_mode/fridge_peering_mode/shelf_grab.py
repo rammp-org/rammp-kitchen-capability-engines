@@ -39,9 +39,11 @@ Our item is not the input either PR was tuned on, so the mapping is ours (docs/s
 The planner's world: the fridge's carcass, cabinet and door (obstacles.py) plus the shelf under the
 item and the one over it (shelf_boxes), each shelf in cuRobo's world lowered / raised by
 curobo_shelf_clear_m (cuRobo's gripper spheres reach past the hull, as collision_world's sphere
-compensation says). The take-out's in-fridge lines (in, lift, the planned withdrawal) are also
-checked in PyBullet against the true-size boxes (collision_world .check_local_path, its own gate).
-#142's push and raise are streamed: not collision-checked, the force stop is the check.
+compensation says). The take-out's in-fridge lines (in, lift, the planned
+withdrawal) are also checked in PyBullet against the true-size boxes (collision_world
+.check_local_path, its own gate), with the fingers at the opening they reach in with and closed, as
+#146's cavity take-out checks them (not fully open: open, the lower fingertip reads 5.7 mm into the
+shelf at the brim). #142's push and raise are streamed: checked as predicted at true size.
 
 can_reach(): the "Grab ready" check (geometry only, no arm): the class has a grab, the grasp point
 is at most reach_max_m from the arm's base and it (the take-out: its nearest pre-grasp, 0.15 m back)
@@ -122,11 +124,6 @@ PARAMS = {
     "grab_can_height_frac": 0.6,
 }
 GRAB_MODES = ("grasp", "view")
-# the take-out's clearance checks run at grab_container_clear_min_m less this. The brim at 6 cm and
-# the 20 deg pitch (#146's validated microwave settings) put a fingertip about 5 mm from the shelf
-# by construction, at the 5 mm minimum: the twin 12-08 refused a take-out at 4.996 mm. 0.1 mm
-# keeps that design point passing and anything really closer refused
-TAKE_OUT_CLEAR_SLACK_M = 1e-4
 
 
 class GrabRefused(Exception):
@@ -1127,6 +1124,26 @@ def take_out_cfg(cfg, check=None) -> dict:
     return c
 
 
+def clear_note(worst) -> str:
+    """check_local_path's worst record per phase (its `report`), for the log: the least clearance
+    on each checked path, not only on a refused one."""
+    out = []
+    for phase, r in worst.items():
+        if not r.get("pair"):
+            out.append(f"{phase} nothing near")
+            continue
+        fingers = r["gripper_closed"]
+        how = (
+            "closed"
+            if fingers is True
+            else "open"
+            if fingers is False
+            else f"knuckle {float(fingers):.2f} rad"
+        )
+        out.append(f"{phase} {r['distance_mm']:.1f} mm ({r['pair']}, fingers {how})")
+    return "; ".join(out) or "no path checked"
+
+
 def _take_out(
     item, front, cfg, arm, ctx, log, execute, above, take_out, place_motion, collision_world
 ) -> dict:
@@ -1148,6 +1165,15 @@ def _take_out(
     )
     boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
     checker = place_motion.Checker(model, boxes, within=place_motion.CHECK_WITHIN)
+    # The fingers every in-fridge path is checked with, as #146's cavity take-out sets them
+    # (microwave_grab_node._cavity_grasp): the knuckle at the opening they reach in with, and
+    # closed. check_local_path's default is fully open and closed, and fully open the lower
+    # fingertip reads 5.7 mm into the shelf at the brim (the twin's 4.999 / 4.83 / 3.98 mm
+    # refusals were the first sample past the shelf's front face, not the minimum). run_take_out
+    # moves the knuckle to what the gripper reports (grip_measured): at the pre-grasp the line in,
+    # lift and withdrawal are checked again at the measured opening before the arm goes in.
+    fingers = [float(cfg["grab_container_grip_open"]) * place_motion.GRIPPER_FULL_RAD, True]
+    worst = {}
     try:
 
         def check(phase, qs):
@@ -1156,12 +1182,17 @@ def _take_out(
                 qs,
                 place_motion.dense,
                 place_motion.LINE_STEP_DEG,
-                float(cfg["grab_container_clear_min_m"]) - TAKE_OUT_CLEAR_SLACK_M,
+                float(cfg["grab_container_clear_min_m"]),
                 ctx.checkpoint,
                 phase,
+                lambda record: worst.__setitem__(phase, record),
+                fingers=tuple(fingers),
             )
 
-        c = take_out_cfg(cfg, check)
+        def grip_measured(position):
+            fingers[0] = float(position) * place_motion.GRIPPER_FULL_RAD
+
+        c = {**take_out_cfg(cfg, check), "grip_measured": grip_measured}
         log(
             f"grab: {item.item_id} by microwave_grab's take-out: brim "
             f"{np.round(point, 3).tolist()}, grasp "
@@ -1174,6 +1205,10 @@ def _take_out(
         # out, not the take-out
         cand, legs = take_out.plan_cavity_take_out(
             arm, model, q0, cand, c, 0.0, ctx.checkpoint, log
+        )
+        log(
+            f"grab: the take-out's checked paths, gripper at {c['grip_open']:.2f}: "
+            + clear_note(worst)
         )
         out = {
             "executed": bool(execute),

@@ -221,7 +221,7 @@ def fake_libs(arm, fail=None):
     grasp.PRE_J2_MAX_DEG = -40.0
     pm = types.ModuleType("place_motion")
     pm.Refused = type("Refused", (Exception,), {})
-    pm.CHECK_WITHIN, pm.LINE_STEP_DEG = 0.05, 1.0
+    pm.CHECK_WITHIN, pm.LINE_STEP_DEG, pm.GRIPPER_FULL_RAD = 0.05, 1.0, 0.8
     pm.dense = lambda qs, step: qs
     pm.checkers = []
 
@@ -238,10 +238,15 @@ def fake_libs(arm, fail=None):
     cw.InvalidGeometry = type("InvalidGeometry", (ValueError,), {})
 
     def check_local_path(*a, **k):
-        arm.events.append(("check", a[-1]))
+        arm.events.append(("check", a[6]))
         arm.clear_mins.append(a[4])
+        arm.fingers.append(k.get("fingers"))
+        a[7](  # its report: the worst sample
+            dict(phase=a[6], distance_mm=9.0, required_mm=a[4] * 1000, pair="tip vs shelf_under",
+                 gripper_closed=k.get("fingers", (False,))[0])
+        )  # fmt: skip
 
-    arm.clear_mins = []
+    arm.clear_mins, arm.fingers = [], []
     cw.check_local_path = check_local_path
     to = types.ModuleType("take_out")
 
@@ -286,6 +291,8 @@ def fake_libs(arm, fail=None):
 
     def run_take_out(arm_, model, q0, cand, legs, cfg, ctx, log):
         arm.q[0] += 0.5
+        cfg["grip_measured"](0.45)  # #146: the opening the gripper reports at the pre-grasp ...
+        cfg["collision_check"]("line, gripper at 0.45", [q0])  # ... the line in checked again
         step("lift", pm.Refused)
         to.execute_withdrawal(
             arm_, model, cand["pre"], cfg, ctx, log, {"out_target": np.array([0.7, 0, 0.3])}
@@ -357,7 +364,8 @@ def test_a_dry_run_plans_only():
 def test_a_container_runs_the_take_out_stopped_after_its_lift():
     out, arm, (_, to, pm, _) = grab(FOOD)
     names = [e[0] for e in arm.events]
-    assert names == ["grasp_pose", "standoffs", "check", "plan", "lift"]  # no withdrawal, no carry
+    # no withdrawal, no carry; the line in checked again at the gripper's measured opening
+    assert names == ["grasp_pose", "standoffs", "check", "plan", "check", "lift"]
     assert arm.events[1] == ("standoffs", 0.0)  # the joystick backs it out
     _, point, reach_in, depth, up, pitch, heading = arm.events[0]
     assert to_front(FRONT, point) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.060])
@@ -368,11 +376,30 @@ def test_a_container_runs_the_take_out_stopped_after_its_lift():
     assert checker.closed and "fridge_peering_shelf_under" in checker.boxes
 
 
-def test_the_take_out_checks_at_its_minimum_less_a_tenth_of_a_millimetre():
-    # twin 12-08: refused at 4.996 mm against 5.000, the fingertip at the design's 5 mm
+def test_the_take_out_checks_its_minimum_with_the_fingers_it_reaches_in_with():
+    """#146's cavity take-out's finger states (microwave_grab_node._cavity_grasp): the knuckle at
+    grab_container_grip_open (x 0.8 rad, the 2F-85's travel) and closed, then at the opening the
+    gripper reports (grip_measured). Not check_local_path's default fully open: twin 12-08's
+    4.999 / 4.83 / 3.98 mm refusals were the open lower fingertip crossing the shelf's front face.
+    At grab_container_clear_min_m itself: no slack."""
     _, arm, _ = grab(FOOD)
-    assert arm.clear_mins == [pytest.approx(CFG["grab_container_clear_min_m"] - 1e-4)]
-    assert sg.TAKE_OUT_CLEAR_SLACK_M == 1e-4
+    assert arm.clear_mins == [CFG["grab_container_clear_min_m"]] * 2
+    assert arm.fingers == [(pytest.approx(0.4), True), (pytest.approx(0.36), True)]
+    assert not hasattr(sg, "TAKE_OUT_CLEAR_SLACK_M")
+
+
+def test_the_take_out_logs_its_least_clearance_per_path():
+    worst = {
+        "insertion": dict(distance_mm=8.94, required_mm=5.0, pair="finger vs shelf_under",
+                          gripper_closed=0.4),
+        "withdrawal": dict(distance_mm=28.6, required_mm=5.0, pair="finger vs shelf_under",
+                           gripper_closed=True),
+        "approach": dict(distance_mm=9000.0, required_mm=5.0, pair="", gripper_closed=0.4),
+    }  # fmt: skip
+    assert sg.clear_note(worst) == (
+        "insertion 8.9 mm (finger vs shelf_under, fingers knuckle 0.40 rad); withdrawal 28.6 mm "
+        "(finger vs shelf_under, fingers closed); approach nothing near"
+    )
 
 
 def test_take_out_cfg_is_the_cavity_take_out_on_the_driver_api():

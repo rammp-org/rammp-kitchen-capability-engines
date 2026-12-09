@@ -440,3 +440,79 @@ def test_the_true_size_gripper_matches_the_twin_at_ip1s_push_end():
     assert pg.clearance(pg.Spheres(urdf, buffer=0.0), q, [shelf])[0] < 0.025
     g = pg.Gripper(urdf, route_check.ToolModel(urdf).fk)
     assert g.clearance(p, R.as_matrix(), [shelf])[0] == pytest.approx(true[0], abs=1e-4)
+
+
+# ------------------------------------------------------------------ the take-out over the shelf
+# Twin 12-08, 336f671, 26-container-drive: the food container's brim 0.889 m out (the chair 21.1 cm
+# in), its shelf estimated at 0.361 (true 0.354), the arm at the aim's end. Refused: "insertion:
+# arm_robotiq_85_right_finger_tip_link vs fridge_peering_shelf_under clearance 3.979 mm" at 30 cm,
+# 4.430 at 25, 4.726 at 20 (and 4.999 / 4.83 mm at 1.075 / 1.025 m, no drive-in). Those were the
+# first samples under 5 mm as the FULLY OPEN lower fingertip came over the shelf's front face
+# (check_local_path's default fingers): open it ends 5.7 mm into the shelf at the grasp.
+FOOD_FRONT = {**FRONT, "origin": np.array([0.759, 0.0, 0.277])}
+FOOD_AIM = np.array([0.2168, -0.7984, 2.9259, -2.2569, -0.3997, 0.1153, 1.7662])
+
+
+def _food():
+    return item(
+        "food container", depth=0.13, lateral=0.0, bottom=0.084, size=(0.17, 0.17, 0.09),
+        front=FOOD_FRONT,
+    )  # fmt: skip
+
+
+def test_the_take_out_reaches_in_9_mm_over_the_shelf_with_its_fingers_half_closed(model):
+    """With #146's finger states (the knuckle at grab_container_grip_open, closed) the twin's
+    refused take-out plans whole at its 30 cm stand-off and runs to the lift; the least
+    clearance of the line in is 9 mm, at grab_container_clear_min_m (5 mm) without slack."""
+    food, logs = _food(), []
+    arm = Arm(model, FOOD_AIM)
+    cfg = {**CFG, "door_open_deg": 180.0}
+    out = sg.grab_selected(
+        food, front=FOOD_FRONT, cfg=cfg, arm=arm, ctx=Ctx(), log=logs.append, world=World(),
+        execute=True,
+    )  # fmt: skip
+    assert out["lifted"] and out["pre_grasp"] == pytest.approx([0.564, 0.0, 0.421], abs=0.002)
+    (note,) = (m for m in logs if "checked paths" in m)
+    insertion = float(note.split("insertion ")[1].split(" mm")[0])
+    assert 8.5 <= insertion <= 9.5 and "knuckle 0.40 rad" in note
+    # the same grasp, the fingers fully open: inside the estimated shelf
+    point = sg.container_point(food, FOOD_FRONT, cfg)
+    cand = take_out.grasp_pose(
+        model,
+        FOOD_AIM,
+        point,
+        0.30,
+        cfg["grab_container_depth_m"],
+        0.0,
+        20.0,
+        sg.heading(FOOD_FRONT),
+    )
+    q = model.ik(cand["target"], cand["quat"], FOOD_AIM)
+    checker = pm.Checker(model, sg.shelf_boxes(food, FOOD_FRONT, cfg))
+    try:
+        assert checker.clearance(q, closed=False)[0] == pytest.approx(-0.0057, abs=0.001)
+        assert checker.clearance(q, closed=0.4)[0] == pytest.approx(0.009, abs=0.0005)
+    finally:
+        checker.close()
+
+
+def test_a_gripper_stopped_too_open_is_checked_again_and_never_goes_in(model):
+    """The gripper stops 0.14 more open than asked (set_gripper allows 0.15): at the pre-grasp
+    #146 checks the line in again at the opening it reports (grip_measured), 0.36: under 5 mm,
+    so it stops there, outside the fridge, holding (GrabFailed: the arm moved)."""
+
+    class Wide(Arm):
+        def gripper(self, position, **kw):
+            self.g = float(position) - 0.14 if position < 0.6 else 0.7
+            return True
+
+    arm = Wide(model, FOOD_AIM)
+    with pytest.raises(
+        sg.GrabFailed, match="STOPPED at the pre-grasp: the gripper stopped at 0.36"
+    ):
+        sg.grab_selected(
+            _food(), front=FOOD_FRONT, cfg={**CFG, "door_open_deg": 180.0}, arm=arm, ctx=Ctx(),
+            log=print, world=World(), execute=True,
+        )  # fmt: skip
+    T = model.fk(arm.q)
+    assert T[0, 3] == pytest.approx(0.564, abs=0.005)  # at the pre-grasp, 19.5 cm out of the front
