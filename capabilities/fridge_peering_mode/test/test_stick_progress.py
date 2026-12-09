@@ -155,6 +155,21 @@ def test_wheels_back_with_the_stick_held(monkeypatch):
     assert all(p == ap.RETREATING for _, p in io.progresses)
 
 
+def test_wheels_back_without_limits_sends_the_stick_as_in_normal_driving(monkeypatch):
+    # approach_drive_limits false (Alex 12-09): the stick's twist, turn and forward included
+    io = FakeIo(stick=held(HELD_S, (0.4, -0.8)), limit=HELD_S + 10.0)
+    a = session(monkeypatch, io)
+    sent, drive = [], a._base.drive
+    a._base.drive = lambda vx, wz=0.0: (sent.append((vx, wz)), drive(vx, wz))[1]
+    a._wheels_back(FakeFollower(), CAN, lambda b, d: io.t >= 1.0, front={})
+    assert ap.stick_twist(0.4, -0.8, a._base.profile()) in sent
+    a.p = replace(a.p, drive_limits=True)  # the old way: back only, capped at base_speed
+    sent.clear()
+    a._wheels_back(FakeFollower(), CAN, lambda b, d: io.t >= 2.0, front={})
+    assert sent
+    assert all(wz == 0.0 and -a.p.base_speed - 1e-9 <= vx <= 0.0 for vx, wz in sent)
+
+
 def test_carry_with_the_stick_held_after_the_arm_is_home(monkeypatch):
     io = FakeIo(stick=held(HELD_S, (0.0, 1.0)), limit=HELD_S + 10.0)
     a = session(monkeypatch, io)

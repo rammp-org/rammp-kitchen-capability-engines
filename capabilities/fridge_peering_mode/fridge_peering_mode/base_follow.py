@@ -324,10 +324,14 @@ def level_carry(lv, T_cam_G, q_now, T_now, p_goal, yaw_deg: float):
         got = q + _wrapped(np.asarray(got, dtype=float) - q)
         jump = np.abs(got - q)
         if math.degrees(float(jump.max())) > CARRY_KNOT_JUMP_DEG:
-            return None, (
-                f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
-                f"{f:.0%} of the way"
-            ), q_end
+            return (
+                None,
+                (
+                    f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
+                    f"{f:.0%} of the way"
+                ),
+                q_end,
+            )
         knots.append((f * span, got))
         q = got
     return knots, "", q
@@ -1097,7 +1101,11 @@ class ApproachViews:
                 # 5 the drive-in: the arm holds its joints and rides with the chair; the stick
                 # drives the chair as in ENABLED, up to the pre-grasp distance
                 f2 = ap.ChairDrive(
-                    self._odom_now()[0], b_contact, b_goal, tol, b_need=b_need,
+                    self._odom_now()[0],
+                    b_contact,
+                    b_goal,
+                    tol,
+                    b_need=b_need,
                     limits=self.p.drive_limits,
                 )
                 out = self.drive_in(f2, item)
@@ -1371,13 +1379,20 @@ class ApproachViews:
                 if why:
                     raise stopped(why)
                 sample = io.stick()
-                sy = 0.0 if sample is None else float(sample[1])
-                want = sy * p.base_speed if sy < -p.deadzone else 0.0
-                if home and want < 0.0:
-                    want = max(want, -math.sqrt(2.0 * p.base_accel * max(b, 0.0)))
-                # up at base_accel, at once to zero when let go (the MIB brakes on its profile)
-                v_cmd = 0.0 if want == 0.0 else max(want, v_cmd - p.base_accel * dt)
-                base.drive(v_cmd)
+                if not p.drive_limits:
+                    # as in normal operation: the stick's twist (forward, back, turn), no cap and
+                    # no braking (Alex 12-09: the user goes where they want)
+                    sx, sy = (0.0, 0.0) if sample is None else (float(sample[0]), float(sample[1]))
+                    v_cmd, w_cmd = ap.stick_twist(sx, sy, base.profile())
+                    base.drive(v_cmd, w_cmd)
+                else:
+                    sy = 0.0 if sample is None else float(sample[1])
+                    want = sy * p.base_speed if sy < -p.deadzone else 0.0
+                    if home and want < 0.0:
+                        want = max(want, -math.sqrt(2.0 * p.base_accel * max(b, 0.0)))
+                    # up at base_accel, at once to zero when let go (the MIB brakes on its profile)
+                    v_cmd = 0.0 if want == 0.0 else max(want, v_cmd - p.base_accel * dt)
+                    base.drive(v_cmd)
                 msg = "Chair backing up" if v_cmd < 0.0 else "Pull the joystick back"
                 panel = (
                     f"Pull the joystick back to back the chair out with the {item.cls}."
@@ -1535,7 +1550,6 @@ class ApproachViews:
         same starts: 1.9 and -3.9). Turned 15 to 90 deg toward the arm's side it clears (offline,
         10.5-10.9 cm from the person). cuRobo's plan_to_joints is not used: it holds no tilt, and
         its goal was the same one."""
-        from . import geometry as geo
         from . import twitch as tw
 
         v, log, arm = self._v, self._log, self._v._arm
@@ -1590,7 +1604,9 @@ class ApproachViews:
             tilt = tilt_deg(line.q)
             if tilt > CARRY_TILT_DEG or not self.guard.measure(line.q).ok:
                 continue
-            why = run("line", f"carry: to home's tool point (joint line), turned {yaw:+d} deg", line)
+            why = run(
+                "line", f"carry: to home's tool point (joint line), turned {yaw:+d} deg", line
+            )
             if not why:
                 return True, ""
             whys.append(f"{yaw:+d} deg, joint line: {why}")

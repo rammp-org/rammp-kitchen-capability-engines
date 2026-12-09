@@ -25,6 +25,7 @@ e-stop whenever allow_execute is on.
     ros2 topic pub --once /fridge_peering_mode/ui_button std_msgs/String '{data: grab}'
 """
 
+import math
 import time
 
 import numpy as np
@@ -265,6 +266,9 @@ PARAMS = {
     # (shelf view may start away from home); empty: always on to the preset
     "home_joints_rad": [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785],
     "home_tol_deg": 2.0,
+    # the arm to home_preset before anything else in a run (its start pose is not known to be a
+    # good one), unless every joint is within home_tol_deg of home_joints_rad already
+    "home_at_start": True,
     # with approach_enabled, the look-at's local IK also starts from these joints (rad,
     # arm_joint_1..7) and from home_joints_rad, J1 held (level.Level.goals): a look-at that
     # cleared the armrest bracket by 80 mm (twin c904d3b, from home toward a front 0.97 m
@@ -817,6 +821,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
     def _fpm_run(self, ctx, ui) -> dict:
         cfg, log = self.fpm_cfg, self.get_logger()
         ctx.checkpoint()
+        if cfg["home_at_start"]:
+            self._fpm_home_at_start(ctx)
         t0 = time.monotonic()
         self._fpm_enter_base(ctx)
         t_base = time.monotonic() - t0
@@ -845,6 +851,31 @@ class Capability(UiGoalRetry, CapabilityEngine):
             if self._fpm_base_held:  # not handed back: a grab, a stop, a failure -> IDLE
                 self._fpm_base_held = False
                 self.fpm_base.exit()
+
+    def _fpm_home_at_start(self, ctx) -> None:
+        """The arm to the driver's home_preset before the run (Alex 12-09: no guarantee it starts
+        anywhere good); nothing if every joint is within home_tol_deg of home_joints_rad.
+        EngineError "home_failed" (nothing else moved) when the preset fails."""
+        cfg, log = self.fpm_cfg, self.get_logger()
+        home = np.asarray(cfg["home_joints_rad"], dtype=float)
+        q = np.asarray(self.arm.raw_joints(), dtype=float)
+        if home.size == q.size:
+            off = float(np.max(np.abs((q - home + np.pi) % (2.0 * np.pi) - np.pi)))
+            if math.degrees(off) <= float(cfg["home_tol_deg"]):
+                log.info(f"shelf view: the arm starts at home ({math.degrees(off):.1f} deg)")
+                return
+            log.info(f"shelf view: the arm starts {math.degrees(off):.0f} deg from home: homing")
+        ctx.progress(LOOK, 0.0, "taking the arm home before starting")
+        ok = self.arm.go_to_preset(cfg["home_preset"])
+        ctx.checkpoint()
+        if not ok:
+            why = getattr(self.arm, "last_error", "") or "the driver refused or failed"
+            raise EngineError(
+                "home_failed",
+                f"couldn't take the arm home before starting ({why}) -- nothing else moved",
+                recoverable=True,
+            )
+        log.info(f"shelf view: the arm is home ({cfg['home_preset']})")
 
     def _fpm_measure_front(self, ctx):
         """(front, odom3d's instance id or "sam3", report): front_measure's, or EngineError
