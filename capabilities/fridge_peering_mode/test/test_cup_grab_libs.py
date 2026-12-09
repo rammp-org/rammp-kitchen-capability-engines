@@ -32,7 +32,7 @@ if not (URDF and os.path.exists(URDF)):
 from fridge_peering_mode import cup_grab as cg  # noqa: E402
 from fridge_peering_mode import shelf_grab as sg  # noqa: E402
 from test_cup_grab import TOP, cup  # noqa: E402
-from test_shelf_grab import CFG, Ctx, World, fake_libs, near  # noqa: E402
+from test_shelf_grab import CFG, Ctx, World, fake_libs, item, near  # noqa: E402
 
 from capability_engine import sim  # noqa: E402
 
@@ -52,13 +52,13 @@ def model():
     rammp_arm.TOOL_Z = tool_z
 
 
-def render(c, front, psi=0.0, bowl=True, back=0.33, rise=0.10):
+def render(c, front, psi=0.0, bowl=True, back=0.33, rise=0.10, cfg=None):
     """A WristLook of the cup's handle: its frame (posts POST, top bar BAR, sill SILL round the
     WIN_H x WIN_W window) flat in its plane, the window's centre where nominal_handle puts it,
     seen from `back` m in front of it and `rise` m above, looking at it; with `bowl`, a blue patch
     12 cm left of the window (21 cm from the cup's axis: the bowl). 640 x 400, f 398 (the
     OAK-D's)."""
-    p, R = cg.nominal_handle(c, front, psi)
+    p, R = cg.nominal_handle(c, front, psi, cfg)
     n = np.asarray(front["normal"], float)
     o = p - back * n + rise * UP
     z = (p - o) / np.linalg.norm(p - o)
@@ -154,22 +154,34 @@ class Arm:
         return types.SimpleNamespace(position=self.g)
 
 
-def _start(model, c, front):
-    """Where the approach leaves the arm: the tool level, 25 cm back from drinking's pre."""
+def _start(model, c, front, cfg=None, fridge=True):
+    """Where the approach leaves the arm: the tool level at drinking's pre, in an arm shape clear
+    of the user (body_layers) and (`fridge`) 1 cm off the fridge and its door, as the approach's
+    own checks leave it."""
+    from fridge_peering_mode import body_layers
+    from fridge_peering_mode.obstacles import fridge_boxes
     from scipy.spatial.transform import Rotation
 
     lib = cg.drinking()
-    p, R = cg.nominal_handle(c, front)
+    p, R = cg.nominal_handle(c, front, cfg=cfg)
     pre, Rt = lib.handle.grasp_poses(types.SimpleNamespace(p=p, R=R))["pre"]
-    back = np.asarray(pre) - 0.25 * np.asarray(front["normal"])
     quat = Rotation.from_matrix(Rt).as_quat()
-    (q, *_) = cg.pre_candidates(model, back, quat, np.radians([0, 40, 0, 110, 0, -60, 90]))
-    return q
+    seed = np.radians([0, 40, 0, 110, 0, -60, 90])
+    checker = pm.Checker(model, fridge_boxes(front, {**sg.PARAMS, **CFG, **(cfg or {})}))
+    try:
+        for q in cg.pre_candidates(model, np.asarray(pre), quat, seed, n_random=48):
+            if fridge and checker.clearance(q, closed=0.72)[0] < 0.01:
+                continue
+            if body_layers.check_path(np.asarray([q]), sim.make_sim()).ok:
+                return q
+    finally:
+        checker.close()
+    raise AssertionError("no arm shape at drinking's pre clear of the user and the fridge")
 
 
-def _grab(model, c, front, cfg, execute=True):
-    look, _ = render(c, front)
-    arm = Arm(model, _start(model, c, front))
+def _grab(model, c, front, cfg, execute=True, fridge=True):
+    look, _ = render(c, front, cfg=cfg)
+    arm = Arm(model, _start(model, c, front, cfg, fridge))
     out = sg.grab_selected(
         c, front=front, cfg={**sg.PARAMS, **cfg}, arm=arm, ctx=Ctx(), log=print, world=World(),
         execute=execute, libs=fake_libs(arm), look=lambda prompts, thr: (look, ""),
@@ -177,8 +189,8 @@ def _grab(model, c, front, cfg, execute=True):
     return out, arm
 
 
-def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
-    front = near(0.2)
+def test_the_staged_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
+    front = near(0.1)  # its grasp point 0.84 m from the arm (level)
     c = cup(lateral=-0.06, front=front)
     out, arm = _grab(model, c, front, CFG)
     assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
@@ -193,15 +205,26 @@ def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
     assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
 
 
-def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model):
-    front = near(0.2)
-    c = cup(lateral=-0.06, bottom=-0.38, front=front)
+def test_the_chair_further_in_puts_the_forearm_in_the_door_refused_nothing_moved(model):
+    front = near(0.2)  # 0.75 m: under grab_cup_reach_min_m, which Grab ready keeps
+    c = cup(lateral=-0.06, front=front)
     with pytest.raises(sg.GrabRefused, match="no way into the cup's handle"):
-        _grab(model, c, front, CFG)
+        # no shape at pre is clear of both the user and the door: start from one clear of the user
+        _grab(model, c, front, {**CFG, "grab_cup_reach_min_m": 0.6}, fridge=False)
 
 
-def test_the_top_shelf_needs_0_20_m_over_the_cup():
-    front = near(0.2)
-    c = cup(front=front)
-    ok, why = sg.can_reach(c, front, {**sg.PARAMS, **CFG}, above=TOP + 0.19 + 0.02)
+def test_the_top_shelf_has_no_room_for_the_cups_straw():
+    front = near(0.1)
+    ok, why = sg.can_reach(cup(bottom=TOP, front=front), front, {**sg.PARAMS, **CFG})
     assert not ok and "no room over the cup" in why
+
+
+def test_the_12_07_measured_cup_on_the_top_shelf_is_grabbed(model):
+    """rammp-drinking docs/snorlax-site.md's cup: the window 0.058 m up, the straw's end 0.164."""
+    cfg = {**CFG, "grab_cup_handle_above_bottom_m": 0.058, "grab_cup_height_m": 0.164,
+           "grab_cup_reach_min_m": 0.60}  # fmt: skip
+    front = near(0.2)
+    c = item("cup", depth=0.075, lateral=-0.06, bottom=TOP, size=(0.089, 0.089, 0.144),
+             front=front)  # fmt: skip
+    out, _ = _grab(model, c, front, cfg)
+    assert out["lifted"] and out["seat"]["kind"] == "seated"

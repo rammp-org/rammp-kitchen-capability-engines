@@ -48,11 +48,17 @@ import numpy as np
 from .items import from_front, to_front
 from .obstacles import _box, front_axes
 
-# The drinking cup, measured (rammp-drinking docs/snorlax-site.md, 2026-12-07)
-CUP_RADIUS_M = 0.0445
-CUP_TOP_M = 0.164  # its lid at 0.144, the bent straw's end at 0.164 over its bottom
-HANDLE_ABOVE_BOTTOM_M = 0.058  # the window's centre (the handle point drinking's finder reports)
+# The drinking cup: rammp-feeding's CAD of it (sim/assets/cad, cup_body_upright,
+# cup_holder_upright, cup_straw_bracket_upright), measured from the meshes. Its heights are
+# parameters (grab_cup_handle_above_bottom_m, grab_cup_height_m) with these as defaults:
+# rammp-drinking docs/snorlax-site.md measured a cup with its window's centre at 0.058 and its
+# straw's end at 0.164 (12-07), and says the CAD is another cup; the twin uses the CAD.
+CUP_RADIUS_M = 0.0445  # its widest, under the lid (0.037 at its bottom)
+CUP_TOP_M = 0.270  # the bent straw's top over its bottom (its lid at 0.205)
+HANDLE_ABOVE_BOTTOM_M = 0.150  # the window's centre (the handle point drinking's finder reports)
 HANDLE_TO_AXIS_M = 0.0853  # drinking.mug.handle_to_axis_m [0, -0.0853, 0]: the axis to its right
+STRAW_OUT_M = 0.127  # the straw's end from the axis, away from the handle (the right)
+STRAW_THICK_M = 0.025  # the straw and its bracket across
 # a mask is the cup's handle only when its points' median is this far from the cup's axis (level)
 # and between its bottom and its top (+ HANDLE_RING_UP_M)
 HANDLE_RING_M = (0.03, 0.15)
@@ -125,14 +131,25 @@ def cup_axis(item, front) -> np.ndarray:
     return from_front(front, (q[0], q[1], float(item.bottom)))
 
 
-def nominal_handle(item, front, psi_deg: float = 0.0):
+def handle_height(cfg=None) -> float:
+    """The window's centre over the cup's bottom (m): grab_cup_handle_above_bottom_m."""
+    return float((cfg or {}).get("grab_cup_handle_above_bottom_m", HANDLE_ABOVE_BOTTOM_M))
+
+
+def cup_height(cfg=None) -> float:
+    """The cup's top, its straw's, over its bottom (m): grab_cup_height_m."""
+    return float((cfg or {}).get("grab_cup_height_m", CUP_TOP_M))
+
+
+def nominal_handle(item, front, psi_deg: float = 0.0, cfg=None):
     """drinking's Handle (p, R) where the scan's cup puts it, the handle pointing left: R's x up,
-    y to the robot's left turned psi_deg, z out of the window toward the arm."""
+    y to the robot's left turned psi_deg, z out of the window toward the arm; the window's centre
+    grab_cup_handle_above_bottom_m over the scan's bottom."""
     n, a, up = front_axes(front)
     c, s = math.cos(math.radians(psi_deg)), math.sin(math.radians(psi_deg))
     z = c * -n + s * -a
     R = np.column_stack([up, np.cross(z, up), z])
-    p = cup_axis(item, front) + up * HANDLE_ABOVE_BOTTOM_M + R[:, 1] * HANDLE_TO_AXIS_M
+    p = cup_axis(item, front) + up * handle_height(cfg) + R[:, 1] * HANDLE_TO_AXIS_M
     return p, R
 
 
@@ -148,15 +165,15 @@ def handle_turn_deg(R, front) -> float:
 def grasp_point(item, front, cfg) -> np.ndarray:
     """Where the tool goes, the fingers in the window (drinking's inside_top offset on the nominal
     handle): the target the approach and Grab ready measure before the handle is seen."""
-    p, R = nominal_handle(item, front)
+    p, R = nominal_handle(item, front, cfg=cfg)
     off = np.asarray(SITE["drinking.grasp.inside_top_m"], dtype=float)
     return p + R @ off
 
 
 def headroom_need(cfg) -> float:
-    """Room (m) the cup needs between its shelf and the next one's underside: the straw's end
-    lifted grab_cup_lift_m, plus grab_headroom_margin_m."""
-    return CUP_TOP_M + float(cfg["grab_cup_lift_m"]) + float(cfg["grab_headroom_margin_m"])
+    """Room (m) the cup needs between its shelf and the next one's underside: its top (the
+    straw's, grab_cup_height_m) lifted grab_cup_lift_m, plus grab_headroom_margin_m."""
+    return cup_height(cfg) + float(cfg["grab_cup_lift_m"]) + float(cfg["grab_headroom_margin_m"])
 
 
 def left_limit(front, cfg) -> tuple:
@@ -199,15 +216,18 @@ def wall_room(item, front, cfg) -> str:
 
 # how far left of the handle's centre the arm reaches (m) on its way in and out, for Grab ready's
 # geometry: the closed fingers' links are 47 mm out from the tool axis (gen_1_5 at drinking's 0.9),
-# the arm's wrist further. Measured at true size (docs/shelf_view.md, "The cup"): door 95 deg, top
-# shelf, the cup's axis 6 cm right of centre: 35 mm to the door's bins; at the centre, 23 mm into
-# them; 10 mm at about 3.4 cm right of centre, which this puts at PATH_CLEAR_M
+# the arm's wrist further. Measured at true size (docs/shelf_view.md, "The cup"), door 95 deg, the
+# cup's axis 6 cm right of centre: 35 mm to the door's bins (the 12-07 cup on the top shelf, the
+# CAD cup on the floor); at the centre 23 / 20 mm into them; 3 cm right: 6 mm (CAD, floor); 10 mm at
+# about 3.4 cm right of centre, which this puts at PATH_CLEAR_M
 GRIPPER_HALF_M = 0.075
 
 
-def cup_boxes(axis, R, top=CUP_TOP_M, name="cup"):
+def cup_boxes(axis, R, top=CUP_TOP_M, name="cup", straw=None):
     """The round cup as four boxes turned 0 / 45 / 90 / 135 deg about its axis: their union holds
-    the octagon round it (at most 8 % past the cylinder). `axis`: its bottom's centre."""
+    the octagon round it (at most 8 % past the cylinder). `axis`: its bottom's centre; `top` its
+    body's top. `straw` (its top over the bottom, above `top`): one more box from `top` to it,
+    STRAW_OUT_M out from the axis away from the handle (R's -y)."""
     up = np.array([0.0, 0.0, 1.0])
     out = []
     for k in range(4):
@@ -218,6 +238,13 @@ def cup_boxes(axis, R, top=CUP_TOP_M, name="cup"):
         B = np.column_stack([x, np.cross(up, x), up])
         dims = (2 * CUP_RADIUS_M, 2 * CUP_RADIUS_M * math.tan(math.pi / 8), top)
         out.append(_box(f"{name}{k}", np.asarray(axis) + up * top / 2, B, dims))
+    if straw is not None and straw > top:
+        x = -np.asarray(R, dtype=float)[:, 1]
+        x = x - float(x @ up) * up
+        x /= np.linalg.norm(x)
+        B = np.column_stack([x, np.cross(up, x), up])
+        c = np.asarray(axis) + x * STRAW_OUT_M / 2 + up * (top + straw) / 2
+        out.append(_box(f"{name}_straw", c, B, (STRAW_OUT_M, STRAW_THICK_M, straw - top)))
     return out
 
 
@@ -438,9 +465,17 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
     p_in = np.asarray(poses["inside_top"][0], dtype=float)
     lift = float(cfg["grab_cup_lift_m"])
     quat = Rotation.from_matrix(R).as_quat()
+    # the cup's axis from the handle seen; its bottom the scan's; its body to the scan's top (at
+    # least to the handle's top bar), its straw on to grab_cup_height_m
     axis = np.asarray(h.p) + np.asarray(h.R) @ np.array([0.0, -HANDLE_TO_AXIS_M, 0.0])
-    axis = axis - np.array([0.0, 0.0, HANDLE_ABOVE_BOTTOM_M])
-    cup = cup_boxes(axis, np.asarray(h.R))
+    axis[2] = float(cup_axis(item, front)[2])
+    over = float(h.p[2] - axis[2])
+    log(
+        f"grab: the window's centre {over:.3f} m over the scan's bottom (the cup model: "
+        f"{handle_height(cfg):.3f}, grab_cup_handle_above_bottom_m)"
+    )
+    lid = max(float(item.size[2]), over + 0.07)  # the handle's top bar 0.067 over its centre
+    cup = cup_boxes(axis, np.asarray(h.R), top=lid, straw=cup_height(cfg))
     model = place_motion.Model()
     q_now = np.asarray(arm.raw_joints(), dtype=float)
     closed = float(D.grasp.gripper_closed) * place_motion.GRIPPER_FULL_RAD

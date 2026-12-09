@@ -142,8 +142,10 @@ PARAMS = {
     "grab_cup_lift_m": 0.02,
     "grab_cup_in_mps": 0.03,
     "grab_cup_turn_ok_deg": [-5.0, 35.0],
-    "grab_cup_reach_min_m": 0.60,
+    "grab_cup_reach_min_m": 0.82,
     "grab_cup_reach_max_m": 0.90,
+    "grab_cup_handle_above_bottom_m": 0.150,
+    "grab_cup_height_m": 0.270,
 }
 GRAB_MODES = ("grasp", "view")
 # cuRobo's start-state test (MotionGen.check_start_state: the constraint rollout, activation
@@ -212,6 +214,11 @@ def problems(cfg) -> list:
         out.append("grab_cup_in_mps must be in (0, 0.05] (drinking's approach_mps 0.03)")
     if not 0.0 < cfg["grab_cup_reach_min_m"] < cfg["grab_cup_reach_max_m"]:
         out.append("grab_cup_reach_min_m and grab_cup_reach_max_m must be 0 < min < max")
+    if not 0.0 < cfg["grab_cup_handle_above_bottom_m"] < cfg["grab_cup_height_m"] <= 0.5:
+        out.append(
+            "grab_cup_handle_above_bottom_m and grab_cup_height_m must be "
+            "0 < handle < height <= 0.5"
+        )
     if abs(cfg["grab_can_lateral_m"]) > 0.05 or not -0.05 <= cfg["grab_can_depth_m"] <= 0.10:
         out.append(
             "grab_can_depth_m must be in [-0.05, 0.10] and grab_can_lateral_m in [-0.05, 0.05] "

@@ -442,12 +442,17 @@ PARAMS = {
     # A cup (cup_grab.py): the drinking task's handle finder at the last look, the handle pointing
     # left, its window turned within grab_cup_turn_ok_deg (deg, + anticlockwise from above) of
     # facing the arm; Grab ready with its grasp point grab_cup_reach_min_m .. grab_cup_reach_max_m
-    # (m) from the arm's base; into the window at grab_cup_in_mps (m/s), lifted grab_cup_lift_m (m)
+    # (m) from the arm's base; into the window at grab_cup_in_mps (m/s), lifted grab_cup_lift_m (m).
+    # The cup's model: its window's centre grab_cup_handle_above_bottom_m (m) over its bottom, its
+    # top (the straw's) grab_cup_height_m (m): rammp-feeding's CAD of it (0.150, 0.270); the cup
+    # rammp-drinking docs/snorlax-site.md measured on 12-07 is 0.058, 0.164
     "grab_cup_lift_m": 0.02,
     "grab_cup_in_mps": 0.03,
     "grab_cup_turn_ok_deg": [-5.0, 35.0],
-    "grab_cup_reach_min_m": 0.60,
+    "grab_cup_reach_min_m": 0.82,
     "grab_cup_reach_max_m": 0.90,
+    "grab_cup_handle_above_bottom_m": 0.150,
+    "grab_cup_height_m": 0.270,
 }
 
 
