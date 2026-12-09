@@ -790,3 +790,22 @@ def test_the_pick_and_carry_buttons_have_labels():
 
     assert shelf_io.BUTTONS[PICK]["label"] == "Pick on screen"
     assert shelf_io.BUTTONS[CARRY]["label"] == "Carry home"
+
+
+def test_the_cups_reach_model_is_the_grabs_own_feasibility_where_the_chair_would_be(monkeypatch):
+    from fridge_peering_mode import cup_grab
+    from fridge_peering_mode import strategies as st
+    from fridge_peering_mode.strategies import cup
+
+    asked = []
+
+    def feasible(item, front, cfg, above, urdf=None, libs=None, log=None):
+        asked.append((item.item_id, above, urdf))
+        return False, "the arm can't reach in front of the cup's handle (no IK)"
+
+    monkeypatch.setattr(cup_grab, "feasible", feasible)
+    s = cup.CupStrategy(libs="libs", robot_description=lambda: "<urdf/>")
+    env = st.GrabEnv(above=0.42)
+    ok, why = s.feasible_at(CAN, FRONT, {}, env)
+    assert not ok and why.endswith("(no IK)")
+    assert asked == [(CAN.item_id, 0.42, "<urdf/>")]

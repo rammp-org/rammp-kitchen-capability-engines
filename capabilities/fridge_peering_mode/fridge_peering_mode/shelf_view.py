@@ -59,6 +59,10 @@ GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
 # several of the item's class where it should be, numbered on the live feed (recovery.py)
 RETRY, ADJUST, BACK_OUT, PICK = "retry", "adjust", "back_out", "pick"
 CARRY = "carry"  # an item in the fingers after a failure: carry it home (pipeline.py)
+# nothing found: the arm holds at the look (reviewer 12-09: going home lost the look); TILT is
+# offered when the views can tilt the camera (Views.tilt, optional)
+NOTHING_HELD, TILT = "nothing", "tilt"
+NOTHING_TRIES = 2  # Retry / Tilt scan again at most this many times, then only Exit
 
 
 def grabbable(item) -> bool:
@@ -148,7 +152,9 @@ class ShelfView:
             if why := cup_as_can_why(it):
                 io.info(f"shelf view: {it.item_id}: no grab: {why}")
         if not found:
-            return self._exit("nothing_found", NOTHING)
+            found = self._nothing()
+            if not found:
+                return self._exit("nothing_found", NOTHING)
         rows = rw.group_rows(found, self.s.row_gap_m)
         order = sorted(range(len(rows)), key=lambda k: _dist(rows[k].centroid(), self.s.arm_point))
         self._progress(SCANNING, 50.0, f"{len(found)} item(s) found: planning the views")
@@ -172,6 +178,53 @@ class ShelfView:
         self._progress(CHOOSING, 100.0, self._where(), force=True)
         io.info(f"shelf view: first row shown {self.metrics['first_row_s']} s after the start")
         return self._navigate()
+
+    def _nothing(self) -> list:
+        """Nothing found: the arm holds at the look, the live feed on; Retry scans again, Tilt
+        (when the views have tilt()) tilts the camera and scans, each NOTHING_TRIES times at most;
+        Exit, or the stick held to a side, exits. -> the items a scan found, or [] (exit)."""
+        io, views = self.io, self.views
+        can_tilt = callable(getattr(views, "tilt", None))
+        tries = 0
+        while True:
+            left = tries < NOTHING_TRIES
+            buttons = ((RETRY, TILT) if can_tilt else (RETRY,)) if left else ()
+            ask = ["Retry looks again", "Tilt looks lower"][: len(buttons)]
+            panel = f"{NOTHING}. " + (", ".join(ask) + " or " if ask else "") + "Exit."
+            io.info(f"shelf view: nothing found: the arm holds at the look ({tries} rescans)")
+            self.stick.disarm()
+            k, choice = 0, None
+            while choice is None:
+                io.checkpoint()
+                self._check_base()
+                now = io.now()
+                self._progress(NOTHING_HELD, 0.0, "nothing found: Retry or Exit")
+                if k % 4 == 0:
+                    cd = self.stick.countdown(now)
+                    io.show(Screen(NOTHING_HELD, message=NOTHING, buttons=(*buttons, EXIT),
+                                   hints=("hold < or > to exit",), countdown=cd,
+                                   panel=panel))  # fmt: skip
+                k += 1
+                b = io.button()
+                if b in buttons or b == EXIT:
+                    choice = b
+                    break
+                ev = self.stick.update(io.stick(), now, lambda d: False)
+                if ev is not None and ev.kind == "exit":
+                    choice = EXIT
+                    break
+                io.sleep(self.s.loop_s)
+            if choice == EXIT:
+                return []
+            tries += 1
+            io.info(f"shelf view: nothing found: {choice}")
+            self._show(SCANNING, panel="Scanning the fridge again.")
+            if choice == TILT:
+                views.tilt()
+            found = list(views.scan())
+            io.info(f"shelf view: {choice}: {len(found)} item(s)")
+            if found:
+                return found
 
     def _navigate(self) -> dict:
         io, s = self.io, self.s

@@ -48,7 +48,7 @@ from . import annotate, pan
 from . import drive_guide as dg
 from . import items as itm
 from .shelf_grab import shown_name
-from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, SCANNING
+from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, SCANNING, TILT
 
 STOP_ID = "stop"
 BUTTONS = {
@@ -59,6 +59,7 @@ BUTTONS = {
     BACK_OUT: {"button_id": BACK_OUT, "label": "Back out"},
     PICK: {"button_id": PICK, "label": "Pick on screen"},
     CARRY: {"button_id": CARRY, "label": "Carry home"},
+    TILT: {"button_id": TILT, "label": "Tilt"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
