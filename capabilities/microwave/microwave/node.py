@@ -125,9 +125,9 @@ PARAMS = {
     "ui_line_up": False,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
     # lined up: the chair within these of the placement the open was tuned at (open_door.LINE_UP_REF). Provisional,
-    # loosened from 3 cm / 4 cm / 4 deg after the first chair run (12-09): opens worked from 2.5 cm further out and
-    # 8 cm further right of it; the envelope itself is not measured
-    "line_up_along_m": 0.06,
+    # from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it; one 3.5 cm
+    # closer was refused (hinge fit 23 cm). The envelope itself is not measured
+    "line_up_along_m": 0.03,
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,

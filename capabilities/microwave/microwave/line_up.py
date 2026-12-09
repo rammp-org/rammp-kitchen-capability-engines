@@ -70,7 +70,10 @@ T_BASE_ARM_GEN15 = (0.077, 0.344, 0.502)
 FOOTPRINT = Footprint()
 DOOR_PAST_HANDLE_M = 0.03  # the door's free edge this far past the handle (as ui_view.door_line)
 HANDLE_HALF_M = 0.075  # the handle bar's half height, drawn
-LOCK_N = 3  # with odom: the face is fixed in odom at the median of the first this many looks, then moved by odom alone
+LOCK_N = 3  # with odom: the face is fixed in odom at the median of this many looks, then moved by odom alone
+# ... and taken again (LOCK_N looks) once the chair has stood this still this long: odometry drifts over a drive
+# (12-09: 2-4 cm along after a 0.5 m, 45 deg drive), the camera doesn't
+STILL_S, STILL_M, STILL_DEG = 0.6, 0.005, 0.5
 REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's face is re-taken when the median moves this far
 CAMERA_FRESH_S = 1.5  # without odom: a measurement older than this is no pose
 FEED_HZ = 15.0
@@ -218,15 +221,19 @@ def _median_face(faces) -> Face:
 
 class Tracker:
     """The microwave's face in W and the chair's pose there. `odom()`: base_link in odom now, or None when TF has
-    none. With odom, W is odom and the face is locked there after LOCK_N looks: the estimator's look-to-look
-    drift no longer moves it, only the chair's odometry does. Without, W is the reference placement's
-    base_link and the chair's pose is the last fresh measurement's."""
+    none. With odom, W is odom and the face is fixed there by LOCK_N looks: while the chair drives only its
+    odometry moves it (no look-to-look jitter); once the chair is still (watch()) LOCK_N new looks fix it again,
+    undoing the odometry's drift. Without, W is the reference placement's base_link and the chair's pose is the
+    last fresh measurement's."""
 
     def __init__(self, odom, clock=time.monotonic):
         self.odom, self.clock = odom, clock
-        self.faces = []  # in W
+        self.face_W = None  # the fixed face in W (odom)
+        self.pending = []  # looks (faces in W) toward the next fix
+        self.wants_looks = True
         self.last = None  # (face in base_link, monotonic time) of the last measurement
         self.use_odom = None  # decided by the first measurement
+        self._still = None  # (pose, since, looked again): the chair's pose since it last moved
 
     def add(self, face_base: Face, P: Pose2D | None) -> None:
         """A measurement: the face in base_link, and the chair's pose in odom when its frame was taken (or None)."""
@@ -234,18 +241,32 @@ class Tracker:
         self.last = (face_base, now)
         if self.use_odom is None:
             self.use_odom = P is not None
-        if self.use_odom and P is not None and not self.locked:
-            self.faces.append(face_base.moved(P))
+        if self.use_odom and P is not None and self.wants_looks:
+            self.pending.append(face_base.moved(P))
+            if len(self.pending) >= LOCK_N:
+                self.face_W, self.pending, self.wants_looks = _median_face(self.pending), [], False
+                if self._still is not None:
+                    self._still = (*self._still[:2], True)  # this still spell is measured
 
-    @property
-    def locked(self) -> bool:
-        """With odom, once LOCK_N looks fixed the face: later looks are not needed."""
-        return bool(self.use_odom) and len(self.faces) >= LOCK_N
+    def watch(self, P: Pose2D | None, now: float) -> None:
+        """The chair's odom pose now: once it has stood still STILL_S since it last moved, look again."""
+        if not self.use_odom or P is None:
+            return
+        if self._still is None or (
+            math.hypot(P.x - self._still[0].x, P.y - self._still[0].y) > STILL_M
+            or abs(math.degrees(math.atan2(math.sin(P.yaw - self._still[0].yaw), math.cos(P.yaw - self._still[0].yaw))))
+            > STILL_DEG
+        ):
+            self._still = (P, now, False)
+            return
+        if not self._still[2] and self.face_W is not None and now - self._still[1] >= STILL_S:
+            self.wants_looks, self.pending = True, []
+            self._still = (*self._still[:2], True)
 
     def face(self, ref_face: Face) -> Face | None:
         """The face in W: odom's median; without odom the reference's own (W is then fixed to the microwave)."""
         if self.use_odom:
-            return _median_face(self.faces) if self.locked else None
+            return self.face_W
         return ref_face if self.last is not None else None
 
     def pose(self, ref_face: Face) -> Pose2D | None:
@@ -579,6 +600,7 @@ class Guide:
         self.clock = clock
         self.model = None
         self.model_face = None
+        self.parking = None  # the last update's Parking
         self.last_front = None  # (Front in arm_mount, its face in base_link)
         T_cam_arm = np.linalg.inv(self.T_arm_cam)
         self.target_px = tuple(
@@ -591,7 +613,7 @@ class Guide:
 
     def measured(self, front: Front | None, pose: Pose2D | None = None) -> None:
         """A look's front (None: it found none) and the chair's odom pose when its frame was taken."""
-        if front is None or self.tracker.locked:
+        if front is None or (self.tracker.use_odom and not self.tracker.wants_looks):
             return
         face = front.face(self.T_base_arm, self.width)
         self.last_front = (front, face)
@@ -629,15 +651,21 @@ class Guide:
             )
         return self.model
 
-    def view(self) -> View:
+    def view(self, at: Pose2D | None = None) -> View:
+        """The View now. `at`: draw the live front for the chair at this odom pose (the shown camera frame's, so the
+        outline moves with the image, not ahead of it), keeping the words as the last update left them."""
         model = self._ensure_model()
-        pose = self.tracker.pose(self.ref_face) if model is not None else None
-        if model is None:
-            from ramms_ui_tools.parking import Parking
-
-            parking = Parking(NO_POSE, footprint=FOOTPRINT)
+        if at is not None and model is not None and self.parking is not None:
+            pose, parking = at, self.parking
         else:
-            parking = model.update(pose, self.clock())
+            pose = self.tracker.pose(self.ref_face) if model is not None else None
+            if model is None:
+                from ramms_ui_tools.parking import Parking
+
+                parking = Parking(NO_POSE, footprint=FOOTPRINT)
+            else:
+                parking = model.update(pose, self.clock())
+            self.parking = parking
         live_px = live_top = None
         if pose is not None and self.last_front is not None:
             # the last measured front, carried to now by the chair's motion since (odom), or as measured
@@ -667,18 +695,22 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
     from rclpy.time import Time
     from scipy.spatial.transform import Rotation
 
-    def tf(target, source):
+    def tf(target, source, stamp=None):
         try:
-            t = cam.tf_buffer.lookup_transform(target, source, Time()).transform
-        except Exception:  # noqa: BLE001 -- tf2's exceptions: none
-            return None
+            t = cam.tf_buffer.lookup_transform(target, source, Time() if stamp is None else Time.from_msg(stamp))
+            t = t.transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions: none (or not yet at that stamp: the newest)
+            if stamp is None:
+                return None
+            return tf(target, source)
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
         T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
         return T
 
-    def odom():
-        T = tf("odom", "base_link")
+    def odom(stamp=None):
+        """base_link in odom at the camera frame's `stamp` (None: the newest)."""
+        T = tf("odom", "base_link", stamp)
         if T is None:
             return None
         return Pose2D(float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
@@ -698,14 +730,16 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
     state = {"view": g.view()}
 
     def frame(_now):
+        src = feed.source  # the Image on screen: the outline drawn for the chair where it was then
+        at = odom(src.header.stamp) if g.tracker.use_odom and src is not None else None
         with lock:
-            state["view"] = g.view()
+            state["view"] = g.view(at=at) if at is not None else g.view()
             return overlay(state["view"], guide_style)
 
     feed.set_overlay(frame)
     feed.start()
     ui.show_overlay()
-    t0, said, said_at, n_meas, n_found = time.monotonic(), None, 0.0, 0, 0
+    t0, said, said_at, n_meas, n_found, look_s = time.monotonic(), None, 0.0, 0, 0, 0.0
     beat = t0
     try:
         while True:
@@ -714,11 +748,12 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
             if time.monotonic() - beat >= BEAT_S:  # the orchestrator cancels a run silent for 120 s
                 ctx.progress("open", 0.0, "lining up the chair")
                 beat = time.monotonic()
-            pose = odom()  # the newest frame is ~1/30 s old: the chair's pose as it was taken
-            front = None
-            if not g.tracker.locked:  # locked: odometry alone moves the face, no more looks
+            g.tracker.watch(odom(), time.monotonic())
+            front = pose = None
+            if g.tracker.use_odom is None or g.tracker.wants_looks:  # else odometry alone moves the face
                 f = cam.grab()
-                det = None
+                pose = odom(f.get("stamp"))  # the chair where the frame was taken
+                det, t_look = None, time.monotonic()
                 if f["base_T_cam"] is not None:
                     try:
                         with dc.quiet():  # the look's own lines, a few times a second: not in the log
@@ -730,6 +765,7 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
                     except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
                         log(f"line-up: detection failed on a frame: {error!r}")
                 n_meas += 1
+                look_s = time.monotonic() - t_look
                 front = Front.from_det(det)
                 n_found += front is not None
             with lock:
@@ -752,7 +788,7 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
                 )
                 log(
                     f"line-up: {view.parking.state} {where}({n_found}/{n_meas} looks found the handle, "
-                    f"odom {g.tracker.use_odom})"
+                    f"odom {g.tracker.use_odom}, last look {look_s * 1000:.0f} ms)"
                 )
             if ui._wait({"open"}, LOOP_S) == "open":  # Stop raises (ui's own cancel)
                 lined = view.parking.state == PARKED
