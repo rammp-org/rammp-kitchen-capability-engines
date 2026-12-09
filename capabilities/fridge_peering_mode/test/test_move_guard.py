@@ -323,11 +323,16 @@ def test_the_forearm_box_parameter():
             body_layers.forearm_boxes(bad)
 
 
-def test_the_forearm_rule_never_closes_in_on_it():
-    # 10 cm; a move starting or ending nearer (the look-at is 5.2 cm off): its nearer end less 5 mm
-    assert body_layers.forearm_need(0.20, 0.15) == pytest.approx(0.10)
-    assert body_layers.forearm_need(0.052, 0.30) == pytest.approx(0.047)
-    assert body_layers.forearm_need(0.30, 0.052) == pytest.approx(0.047)
+def test_the_forearm_rule_is_its_floor_or_a_nearer_start():
+    # approach_forearm_goal_min_m (4.5 cm) for every move; one starting nearer: its start less 5 mm
+    assert body_layers.forearm_need(0.20) == pytest.approx(body_layers.FOREARM_GOAL_MIN_M)
+    assert body_layers.forearm_need(0.052) == pytest.approx(0.045)
+    # a look-at further off makes no later move harder (twin a11a104: 8.2 cm made it need 7.7)
+    assert body_layers.forearm_need(0.082) == pytest.approx(0.045)
+    assert body_layers.forearm_need(0.03) == pytest.approx(0.025)  # from where the arm is
+    assert body_layers.forearm_need(0.003) == 0.0
+    assert body_layers.forearm_need(0.20, goal_m=0.06) == pytest.approx(0.06)
+    assert body_layers.forearm_goal_ok(0.046) and not body_layers.forearm_goal_ok(0.044)
 
 
 @pytest.fixture
@@ -353,7 +358,7 @@ def test_a_move_over_the_forearm_is_refused_and_logged(fake_forearm):
     out = np.zeros((5, 7))
     out[:, 1] = [0.0, 0.05, 0.10, 0.10, 0.10]  # away from it: passes
     got = guard.check(out, "approach: the line to the intermediate", "stream")
-    assert got.ok and got.forearm_need == pytest.approx(0.047)
+    assert got.ok and got.forearm_need == pytest.approx(0.045)
     over = out.copy()
     over[:, 1] = [0.0, -0.01, -0.03, 0.05, 0.10]  # 2.2 cm over it on the way: the twin's line
     with pytest.raises(mg.MoveRefused, match="forearm"):
@@ -361,18 +366,7 @@ def test_a_move_over_the_forearm_is_refused_and_logged(fake_forearm):
     with pytest.raises(mg.MoveRefused, match="forearm"):  # and its reverse, the back-out
         guard.check(over[::-1], "approach: the line, reversed", "back-out")
     lines = [m for _, m in log.lines]
-    assert all("forearm " in m and "needs 4.7" in m for m in lines)
-
-
-def test_the_forearm_allowance_comes_from_the_start_and_a_goal_keeps_its_minimum():
-    # a goal 1.9 cm from the forearm (64df8af's look-at candidate 5) makes no allowance of its own
-    assert body_layers.forearm_need(0.052, 0.019) == pytest.approx(body_layers.FOREARM_GOAL_MIN_M)
-    assert body_layers.forearm_need(0.30, 0.019) == pytest.approx(body_layers.FOREARM_GOAL_MIN_M)
-    assert body_layers.forearm_need(0.30, 0.07) == pytest.approx(0.065)
-    assert body_layers.forearm_need(0.03, 0.028) == pytest.approx(0.025)  # from where it is
-    assert body_layers.forearm_need(0.30, 0.019, goal_m=0.0) == pytest.approx(0.014)
-    assert not body_layers.forearm_goal_ok(0.052, 0.019)
-    assert body_layers.forearm_goal_ok(0.052, 0.046) and body_layers.forearm_goal_ok(0.03, 0.026)
+    assert all("forearm " in m and "needs 4.5" in m for m in lines)
 
 
 def test_a_goal_near_the_forearm_is_refused_though_its_path_is_never_nearer(fake_forearm):
@@ -383,20 +377,27 @@ def test_a_goal_near_the_forearm_is_refused_though_its_path_is_never_nearer(fake
     to_goal[:, 1] = np.linspace(0.0, -0.033, 5)  # 5.2 cm closing steadily to 1.9 at its end
     got = guard.measure(to_goal)
     assert got.forearm_m == pytest.approx(got.forearm_end_m)  # never nearer than its end
-    with pytest.raises(mg.MoveRefused, match="a goal needs 4.5"):
+    with pytest.raises(mg.MoveRefused, match="needs 4.5 cm: approach_forearm_goal_min_m 4.5"):
         guard.check(to_goal, "look-at: to candidate 5's goal", "preview")
-    _, why = guard.goal(to_goal[0], to_goal[-1])
-    assert "1.9 cm from the user's forearm (a goal needs 4.5" in why
-    # a goal at the minimum: its path may come to it
+    assert guard.goal(to_goal[-1])[1] == "1.9 cm from the user's forearm (a goal needs 4.5)"
+    # a goal at the floor: its path may come to it
     ok = to_goal.copy()
     ok[:, 1] = np.linspace(0.0, -0.007, 5)  # 4.5 cm
     assert guard.check(ok, "look-at: to a goal 4.5 cm off", "preview").ok
-    assert guard.goal(ok[0], ok[-1])[1] == ""
-    # from a start the user has accepted 1.9 cm off: a move that does not close in is sent
+    assert guard.goal(ok[-1])[1] == ""
+    # from a start nearer than the floor (1.9 cm, where the arm is): no nearer than 1.4
     back = np.zeros((3, 7))
     back[:, 1] = [-0.033, -0.031, -0.030]
     assert guard.check(back, "approach: back toward the look-at", "back-out").ok
-    assert guard.goal(back[0], back[-1])[1] == ""
+    closer = back.copy()
+    closer[:, 1] = [-0.033, -0.036, -0.040]  # 1.9 cm closing to 1.2
+    with pytest.raises(mg.MoveRefused, match="its start's 1.9 less 5 mm"):
+        guard.check(closer, "closer", "back-out")
+    # from a look-at 8.2 cm off, a path down to 7.5 (twin a11a104's elbow-up paths, refused there
+    # at a need of 7.7) passes: the floor is the rule, not the start
+    far = np.zeros((3, 7))
+    far[:, 1] = [0.030, 0.023, 0.040]
+    assert guard.check(far, "approach: to the intermediate (J2 first)", "plan").ok
 
 
 class TwoGoals:
@@ -410,17 +411,55 @@ class TwoGoals:
         return [(n, np.asarray(q_start) + np.r_[t, j2, 0, 0, 0, 0, 0]) for n, j2, t in self.g]
 
 
-def test_look_at_goals_rank_by_forearm_clearance_then_travel(fake_forearm):
+def test_look_at_goals_rank_by_camera_shift_past_the_forearm_margin(fake_forearm):
     raw, log = FakeArm(), Log()
     guard = mg.MoveGuard(log, forearm=fake_forearm)
     guard._sim = object()
     arm = mg.GuardedArm(raw, guard)
-    lv = TwoGoals([("near", -0.033, 0.0), ("4.7 cm", -0.005, 0.0), ("6.2 cm", 0.01, 0.3),
-                   ("12 cm, far", 0.068, 0.5), ("15 cm, near", 0.098, 0.1)])  # fmt: skip
-    goals, whys = lvl.rank_goals(arm, lv, np.eye(4), raw.q)
-    assert [g.name for g in goals] == ["15 cm, near", "12 cm, far", "6.2 cm", "4.7 cm"]
+    lv = TwoGoals([("near", -0.033, 0.0), ("4.7 cm", -0.005, 0.0), ("5.0 cm", -0.002, 0.0),
+                   ("6.2 cm", 0.01, 0.3), ("15 cm", 0.098, 0.1)])  # fmt: skip
+    goals, whys = lvl.rank_goals(arm, lv, np.eye(4), raw.q, shift=0.05)
+    # past 5.5 cm (the floor + 1 cm) the forearm doesn't rank: the least travel; the rest after,
+    # the furthest from it first
+    assert [g.name for g in goals] == ["15 cm", "6.2 cm", "5.0 cm", "4.7 cm"]
     assert len(whys) == 1 and whys[0].startswith("near goal: 1.9 cm")
-    assert goals[2].forearm_m == pytest.approx(0.062)
+    assert goals[1].forearm_m == pytest.approx(0.062) and goals[1].shift == 0.05
+    # across the look-at's candidates (twin a11a104): the least camera shift wins over the
+    # furthest from the forearm (candidate 10, 0.10 m, 8.2 cm); 5.3 cm (candidate 0) ranks after
+    g = [lvl.Goal("c10", HOME, 0.082, 0.42, 0.10, True),
+         lvl.Goal("c4", HOME, 0.069, 0.38, 0.05, True),
+         lvl.Goal("c0", HOME, 0.053, 0.66, 0.0, False)]  # fmt: skip
+    assert [x.name for x in sorted(g, key=lvl.Goal.key)] == ["c4", "c10", "c0"]
+
+
+def test_a_refused_way_to_the_intermediate_looks_again_from_the_least_shifted_look_at(fake_body):
+    """twin a11a104: from the look-at shifted 10 cm the line and every planned move to the
+    intermediate came within 2 cm of the door; once per grab, the arm goes back (checked) to the
+    look-at goal with the least camera shift and the approach starts again from there."""
+    from test_approach import CFG
+
+    raw, arm, log = guarded(fake_body)
+    executed = []
+    c10 = lvl.Goal("c10", np.r_[0.0, 0.02, 0, 0, 0, 0, 0], 0.082, 0.4, 0.10, True)
+    c4 = lvl.Goal("c4", np.r_[0.0, 0.05, 0, 0, 0, 0, 0], 0.069, 0.4, 0.05, True)
+    c0 = lvl.Goal("c0", np.r_[0.0, 0.04, 0, 0, 0, 0, 0], 0.053, 0.6, 0.0, False)
+    v = types.SimpleNamespace(
+        _arm=arm, _level=NoGoal(), _front=front(origin=(0.97, 0.0, 0.27)),
+        lookat_ranked=[(c4, 4, None, None), (c10, 10, None, None), (c0, 0, None, None)],
+        lookat_chosen=c10, _lookat_speed_scale=lambda: 0.5,
+        _execute=lambda plan, label, speed_scale=None: executed.append((plan, label)),
+    )  # fmt: skip
+    a = object.__new__(bf.ApproachViews)
+    a._v, a._log, a._own_cfg, a._relooked = v, Log(), CFG, False
+    assert not a._relook("arm_half_arm_2_link 7.5 cm from forearm/0")  # not the fridge: no
+    assert a._relook("1.0 cm from arm_robotiq_85_left_finger_link vs fridge_peering_door")
+    ((plan, label),) = executed
+    assert np.allclose(plan.q[-1], c0.q) and v.lookat_chosen is c0  # the least shift
+    assert "back to the look-at with the least camera shift, the c0 goal" in label
+    assert any("move [preview] look-at: to the c0 goal" in m for _, m in log.lines)
+    assert not a._relook("fridge_peering_door")  # once per grab
+    a._relooked, v.lookat_chosen = False, c0
+    assert not a._relook("fridge_peering_door")  # none less shifted
 
 
 def test_joint_paths_end_where_asked_and_move_first_joints_first():

@@ -214,9 +214,11 @@ class _NoCuRobo:
 def test_the_twins_look_at_has_a_goal_clear_of_the_armrest_bracket(arm):
     """Twin 12-08, 20-chair-64df8af: all 13 look-at candidates refused, every local IK goal with
     J1 about 10 deg (home 27), half_arm_2 39.5 mm into the armrest bracket. With J1 held (and the
-    home and a5edf33 seeds), the goals ranked by their distance to the user's forearm, a goal
-    clears the bracket by at least 2 cm and the forearm by approach_forearm_goal_min_m; one 1.9 cm
-    from the forearm (candidate 5, J1 held) is never tried."""
+    home and a5edf33 seeds), ranked (level.Goal.key), a goal clears the bracket by at least 2 cm
+    and the forearm by 1 cm past approach_forearm_goal_min_m, with the least camera shift that
+    does (candidate 4, 5 cm; candidate 0's best is 5.3 cm from the forearm; a11a104 took
+    candidate 10, shifted 10 cm, and its line passed the door at 1 cm); one 1.9 cm from the
+    forearm (candidate 5, J1 held) is never tried."""
     import types
 
     import test_approach as ta
@@ -257,7 +259,9 @@ def test_the_twins_look_at_has_a_goal_clear_of_the_armrest_bracket(arm):
     assert bl.check_path(plan.q, arm, forearm=fa).ok
     assert to_bracket(chosen) >= 0.02
     d_goal = bl.check_path([chosen], arm, forearm=fa).forearm_m
-    assert d_goal >= bl.FOREARM_GOAL_MIN_M
+    assert d_goal >= bl.FOREARM_GOAL_MIN_M + 0.01
+    assert v.lookat_chosen.shift == pytest.approx(0.05, abs=1e-3)
+    assert any("look-at: candidate 4 (camera shift 0.05 m)" in m for m in log.lines)
     assert any(f"chosen goal is {d_goal * 100:.1f} cm from the user's forearm" in m
                for m in log.lines)  # fmt: skip
     assert any("candidate 5: J1 held goal: 1.4 cm from the user's forearm" in m
@@ -302,3 +306,75 @@ def test_the_lines_ik_keeps_the_look_ats_branch(arm):
     assert ends["sim"][4] == pytest.approx(-52.0, abs=4.0)
     assert ends["chain"][4] == pytest.approx(-26.0, abs=4.0)
     assert ends["chain"][6] == pytest.approx(108.0, abs=4.0)
+
+
+# twin 12-08, 21-chair-a11a104: the look-at a11a104 chose (candidate 10, the camera 10 cm to the
+# hinge side) and can_1 on the fixed front (0.97, 0, 0.27)
+C10_LOOKAT = np.array([0.5271, -1.9968, 3.1089, -2.0458, -0.3537, -1.3406, 1.4490])
+TWIN_CAN = (1.251, -0.065, 0.415)
+
+
+def test_the_twins_can_has_a_line_from_the_least_shifted_look_at(arm):
+    """From candidate 10 the line to the intermediate passes the door at 1.1 cm (the twin: 1.0;
+    needs 2): refused. From the look-at the ranking now picks (candidate 4) the line is clear and
+    its joints pass the guard."""
+    import types
+
+    import test_approach as ta
+    import test_level as tl
+    from fridge_peering_mode import approach as ap
+    from fridge_peering_mode import arm_views as av
+    from fridge_peering_mode import base_follow as bf
+    from fridge_peering_mode import level as lvl
+    from fridge_peering_mode import move_guard as mg
+    from fridge_peering_mode import node
+    from fridge_peering_mode import shelf_grab as sg
+    from fridge_peering_mode.items import Item, to_front
+    from scipy.spatial.transform import Rotation
+
+    from capability_engine import sim
+
+    scene, rb = arm
+    cfg = dict(node.PARAMS)
+    front = ta.front(origin=(0.97, 0.0, 0.27))
+    lv = lvl.Level(tl.URDF, tl.T_EE_CAM)
+    fa = bl.forearm_boxes(FOREARM)
+    log = _Log()
+    guard = mg.MoveGuard(log, lambda q: bl.check_path(q, arm, forearm=fa), forearm=fa)
+    v = object.__new__(av._ArmMoves)
+    v._arm, v._log, v._level, v.lookat_level = mg.GuardedArm(_NoCuRobo(), guard), log, lv, True
+    v._ctx = types.SimpleNamespace(checkpoint=lambda: None)
+    v._front, v._cfg, v._T_cam_G = front, cfg, np.eye(4)
+    v.home_joints, v.lookat_seed = tl.HOME, tl.A5_LOOKAT
+    v.lookat_max_joint = np.radians(90.0)
+    v._lookat_speed_scale = lambda: 0.5
+    plan, _, why = v._lookat_plan_to([T[:3, 3] for T in tl.twin_candidates(lv)], tl.TWIN_TARGET,
+                                     tl.HOME)  # fmt: skip
+    assert plan is not None, why
+    c = np.asarray(TWIN_CAN)
+    size = (0.066, 0.066, 0.122)
+    f = to_front(front, c)
+    item = Item("can_1", "can", 0.9, tuple(c), size, float(f[0] - size[0] / 2), float(f[1]),
+                float(f[2]), float(f[2] - size[2] / 2), (0, 0, 1, 1), 0)  # fmt: skip
+    p = bf.params_from(cfg)
+    clear = float(cfg["approach_corridor_clear_m"])
+    out = {}
+    for name, q0 in (("candidate 10", C10_LOOKAT), ("chosen", np.asarray(plan.q[-1]))):
+        pos, quat = sim.tool_pose(scene, rb, q0)
+        line, why = ap.intermediate_line(
+            pos, Rotation.from_quat(quat).as_matrix(), sg.grasp_point(item, front, cfg), front, p
+        )
+        assert line is not None, why
+        check = bf.SimCorridor(front, cfg, (1.0, 0.0, 0.0), q0, clear, fa, lv)
+        try:
+            got = ap.corridor(line, 0.0, p, check.ik, check.clearance, clear, b_max=0.0)
+        finally:
+            check.close()
+        out[name] = (got, line, q0)
+    bad, line, _ = out["candidate 10"]
+    assert not bad.ok and "fridge_peering_door" in bad.why
+    assert bad.min_clear == pytest.approx(0.011, abs=0.003)
+    good, line, q0 = out["chosen"]
+    assert good.ok and good.s_max >= line.s_end - 0.005, good.why
+    path = bf.line_joint_path(good.joints, q0, p.speed)
+    assert guard.check(path.q, "approach: the line to the intermediate", "line").ok

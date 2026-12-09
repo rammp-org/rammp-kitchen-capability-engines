@@ -227,15 +227,15 @@ hooks in `node.py` and `shelf_view._grab`.
 - **Every arm move is body-checked** (`move_guard`: the session runs on a `GuardedArm`). Its whole
   joint path, at least every 2 deg, must keep every link past the shoulder 10 cm from the user's
   boxes as written (`body_layers.PERSON_CLEAR_M`; home is 10.6 cm from the lap, 8.6 from the
-  padded lap), 1 cm from the seat's boxes as cuRobo pads them, and 10 cm from the user's near
-  forearm and hand (`approach_forearm_box_m`: 37 x 9 x 8 cm on the near armrest pad, as the twin
-  measures it; cuRobo's person layer has no arms). Less only by what the move's ends allow: its start
-  (where the arm is, which the user has accepted; the look-at is 5.2 cm from it, home 7.1) less 5
-  mm, and its end less 5 mm but never under `approach_forearm_goal_min_m` (4.5 cm). So no move
-  goes to a goal (the look-at, the aim, the intermediate, the pre-grasp, the carry, home) nearer
-  the forearm than 4.5 cm, unless it ends no nearer than it started (a move back): a near goal
-  can't make its own allowance (64df8af's look-at candidate 5, J1 held: a goal 1.9 cm from the
-  forearm, its path 1.4, passed under the old nearer-end rule). Twin 12-08 chair repro: the line out passed the elbow 2.4 cm over
+  padded lap), 1 cm from the seat's boxes as cuRobo pads them, and `approach_forearm_goal_min_m` (4.5 cm)
+  from the user's near forearm and hand (`approach_forearm_box_m`: 37 x 9 x 8 cm on the near
+  armrest pad, as the twin measures it; cuRobo's person layer has no arms). That floor is the
+  one rule: every move keeps it, and so every goal (the look-at, the aim, the intermediate, the
+  pre-grasp, the carry, home) is at least that far; a move that starts nearer (where the arm is,
+  which the user has accepted) comes no nearer than its start less 5 mm. A near goal makes no
+  allowance of its own (64df8af's look-at candidate 5, J1 held: 1.9 cm from the forearm), and a
+  look-at further off never makes later moves harder (twin a11a104: the look-at 8.2 cm off made
+  the elbow-up paths to the intermediate need 7.7 cm, and they were refused at 7.5). Twin 12-08 chair repro: the line out passed the elbow 2.4 cm over
   it, and its reverse the same. Too close: refused, nothing
   sent. The intermediate's line, the aim, cuRobo's plan to #142's pre-grasp (a candidate too close
   is passed over), #142's push and raise (their predicted joints; a stream opens only after its
@@ -249,16 +249,22 @@ hooks in `node.py` and `shelf_view._grab`.
   local IK with J1 held where the arm has it (weight 1000, a null-space pull 0.1), from the start,
   from `home_joints_rad` and from `lookat_seed_joints_rad` (the c904d3b look-at, 80 mm from the
   armrest bracket), then the plain local IK; a goal too near the user, or under 4.5 cm from the
-  forearm, is dropped before it is planned. Every candidate's goals are ranked together: the
-  furthest from the forearm first (up to 10 cm), then the least joint travel; the chosen goal's
-  distance to the forearm is logged. For each in turn, the first path that passes the body check
-  is run, exactly as checked: cuRobo's `plan_to_joints` to it, else a joint path to it clear of
-  the fridge's boxes; then cuRobo's own IK's plan at each candidate. Twin 64df8af: the plain local
-  IK swung J1 from 27 to about 10 deg for all 13 candidates, half_arm_2 39.5 mm inside the
-  armrest bracket, all refused. Now (gen_1_5, `test_body_layers.py`): 7 candidates have a goal
-  4.6 to 8.2 cm from the forearm; candidates 1, 3, 5 and 7 (1.4 to 3.9 cm) are dropped; the
-  chosen goal is candidate 10's from the known look-at (camera shifted 10 cm, J1 30 deg, a joint
-  line, 24 deg), 8.2 cm from the forearm and 75 mm from the bracket. The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
+  forearm, is dropped before it is planned. Every candidate's goals are ranked together: those at least 1 cm past the
+  forearm's floor (5.5 cm) by the least camera shift, then the least joint travel (the forearm
+  further off does not rank); the rest after them, the furthest from the forearm first. The
+  chosen goal's distance to the forearm is logged. For each in turn, the first path that passes
+  the body check is run, exactly as checked: cuRobo's `plan_to_joints` to it, else a joint path
+  to it clear of the fridge's boxes; then cuRobo's own IK's plan at each candidate. Twin 64df8af:
+  the plain local IK swung J1 from 27 to about 10 deg for all 13 candidates, half_arm_2 39.5 mm
+  inside the armrest bracket, all refused. Twin a11a104 ranked by the forearm alone and took
+  candidate 10 (the camera 10 cm to the hinge side, 8.2 cm from the forearm): the line to can_1
+  passed the door at 1.0 cm and every planned move came within 2 cm of it. Now (gen_1_5,
+  `test_body_layers.py`): candidate 4 (5 cm shift, J1 held, 22 deg), 6.9 cm from the forearm and
+  57 mm from the bracket; candidate 0's goals are 4.6 and 5.3 cm from the forearm; candidates 1,
+  3, 5 and 7 (1.4 to 3.9 cm) are dropped. From candidate 4 the line to can_1 is clear and passes
+  the guard. Should the line and every planned move to the intermediate still be refused for the
+  fridge's boxes, the arm goes back once, by a checked joint plan, to the look-at goal with the
+  least camera shift and the approach starts again from there (logged). The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
   driver's preset; the back-off is to a local IK goal. Every path is checked with its
   free-spinning joints stepping the short way from point to point, as the driver turns them, and a
   step near half a turn (over 170 deg) is refused (twin c904d3b: the sim's IK gave the line's end

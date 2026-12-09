@@ -331,13 +331,12 @@ PARAMS = {
         0.41,
     ],
     # the user's near forearm and hand on the armrest (cuRobo's person layer has no arms): centre
-    # x, y, z then size x, y, z (m, arm_mount) per box; every approach and grab move keeps 10 cm
-    # off it, less only what its ends allow (body_layers.forearm_need): its start (where the arm
-    # is) less 5 mm, its end less 5 mm but never under approach_forearm_goal_min_m. gen_1_5: 37 x
-    # 9 x 8 cm on the near armrest pad, as the twin measures it (12-08 chair repro)
+    # x, y, z then size x, y, z (m, arm_mount) per box; every approach and grab move keeps
+    # approach_forearm_goal_min_m off it (body_layers.forearm_need). gen_1_5: 37 x 9 x 8 cm on the
+    # near armrest pad, as the twin measures it (12-08 chair repro)
     "approach_forearm_box_m": [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08],
-    # no move goes to a goal nearer the user's forearm than this (m), unless back toward where it
-    # started (a look-at 1.9 cm from it passed before: 64df8af's candidate 5)
+    # the forearm's floor (m), the one knob: no move comes nearer, so no goal is nearer; a move
+    # starting nearer (where the arm is) comes no nearer than its start less 5 mm
     "approach_forearm_goal_min_m": 0.045,
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,

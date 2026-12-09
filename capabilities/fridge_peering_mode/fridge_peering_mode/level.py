@@ -275,7 +275,11 @@ def plan_lookat(
 
 
 CUROBO_IK = "cuRobo's IK goal, checked"
-FOREARM_RANK_CAP_M = 0.10  # forearm distances past this rank alike (the rule's full clearance)
+# a look-at goal this far past the forearm's floor (approach_forearm_goal_min_m) ranks by its camera
+# shift and joint travel alone; one nearer ranks after them (twin a11a104: the furthest from the
+# forearm, 8.2 cm, was the camera shifted 10 cm to the hinge side, and the line from it to the can
+# passed 1.0 cm from the door)
+FOREARM_RANK_MARGIN_M = 0.01
 
 
 @dataclass
@@ -284,16 +288,21 @@ class Goal:
     q: np.ndarray
     forearm_m: float  # the goal's distance to the user's forearm (inf: none given)
     travel: float  # its largest joint change from the start (rad)
+    shift: float = 0.0  # its camera's shift from the look-at's first candidate (m)
+    roomy: bool = True  # forearm_m at least FOREARM_RANK_MARGIN_M past the floor
 
     def key(self):
-        return (-min(self.forearm_m, FOREARM_RANK_CAP_M), self.travel)
+        if self.roomy:
+            return (0, self.shift, self.travel)
+        return (1, -self.forearm_m, self.shift, self.travel)
 
 
-def rank_goals(arm, lv, T_S_cam, start, seeds=()) -> tuple[list, list]:
-    """([Goal], [why]): the look-at goals (Level.goals, or a stand-in Level's one goal) that may
-    be gone to from `start` (the guard's goal_check: clear of the user there, not too near the
-    forearm), best first: the furthest from the user's forearm (up to FOREARM_RANK_CAP_M), then
-    the least joint travel; why each other one was dropped."""
+def rank_goals(arm, lv, T_S_cam, start, seeds=(), shift=0.0) -> tuple[list, list]:
+    """([Goal], [why]): the look-at goals (Level.goals, or a stand-in Level's one goal) the guard
+    lets be chosen (goal_check: clear of the user there, approach_forearm_goal_min_m off the
+    forearm), best first (Goal.key): those FOREARM_RANK_MARGIN_M past that floor by the least
+    camera `shift`, then the least joint travel; the rest after them, the furthest from the forearm
+    first; why each other one was dropped."""
     start = np.asarray(start, dtype=float)
     whys = []
     if hasattr(lv, "goals"):
@@ -304,23 +313,29 @@ def rank_goals(arm, lv, T_S_cam, start, seeds=()) -> tuple[list, list]:
         if q is None:
             whys.append(f"no local IK goal ({why})")
     check = getattr(arm, "goal_check", None)
+    floor = getattr(getattr(arm, "guard", None), "forearm_goal_m", 0.0)
     out = []
     for name, q in found:
         fa = math.inf
         if check is not None:
-            got, why = check(start, q)
+            got, why = check(q)
             if why:
                 whys.append(f"{name} goal: {why}")
                 continue
             fa = float(getattr(got, "forearm_m", math.inf))
-        out.append(Goal(name, np.asarray(q, dtype=float), fa, float(np.max(np.abs(q - start)))))
+        travel = float(np.max(np.abs(q - start)))
+        roomy = fa >= floor + FOREARM_RANK_MARGIN_M
+        out.append(Goal(name, np.asarray(q, dtype=float), fa, travel, float(shift), roomy))
     out.sort(key=Goal.key)
     return out, whys
 
 
 def goal_text(g: Goal) -> str:
     fa = "no forearm given" if not math.isfinite(g.forearm_m) else f"{g.forearm_m * 100:.1f} cm"
-    return f"the {g.name} goal (forearm {fa}, largest joint turn {math.degrees(g.travel):.0f} deg)"
+    return (
+        f"the {g.name} goal (forearm {fa}, camera shift {g.shift:.2f} m, largest joint turn "
+        f"{math.degrees(g.travel):.0f} deg)"
+    )
 
 
 def _guarded(arm, lv, start, boxes, speed_scale, log, failed, by_pose, goals, whys):

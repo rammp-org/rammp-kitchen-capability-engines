@@ -495,12 +495,14 @@ class SimCorridor:
     fridge's boxes (obstacles.fridge_boxes on the held front) as bodies moved b toward the arm, and
     the chair's seat (padded, as cuRobo keeps it) and its user (as written; both move with the arm):
     a link body_layers.SEAT_CLEAR_M from the seat, PERSON_CLEAR_M from the person or
-    body_layers.forearm_need from the user's forearm (`forearm`, forearm_boxes; its need from the
-    seed's distance) counts as `min_clear` from the fridge (the corridor's one number). `lv` a
-    level.Level: the line's IK is its chain's (Level.line_ik: the elbow held toward the seed's
-    branch) instead of the sim's."""
+    body_layers.forearm_need from the user's forearm (`forearm`, forearm_boxes; `forearm_goal_m`,
+    or the seed's distance less 5 mm when that is nearer) counts as `min_clear` from the fridge
+    (the corridor's one number). `lv` a level.Level: the line's IK is its chain's
+    (Level.line_ik: the elbow held toward the seed's branch) instead of the sim's."""
 
-    def __init__(self, front, cfg, u, seed, min_clear=0.0, forearm=(), lv=None):
+    def __init__(
+        self, front, cfg, u, seed, min_clear=0.0, forearm=(), lv=None, forearm_goal_m=None
+    ):
         import pybullet as pb
 
         from capability_engine import sim
@@ -532,10 +534,13 @@ class SimCorridor:
         self.min_clear = float(min_clear)
         self.body_boxes = body_layers.seat_and_person()  # raises when missing: never no check
         self.forearm = tuple(forearm)
+        self.forearm_goal_m = (
+            body_layers.FOREARM_GOAL_MIN_M if forearm_goal_m is None else float(forearm_goal_m)
+        )
         self.forearm_need = 0.0
         if self.forearm:  # from the seed (where the path starts): never closer than that
             d0 = body_layers.clear_of_body([self.seed], (self.scene, self.rb), 0.0, self.forearm)[1]
-            self.forearm_need = body_layers.forearm_need(d0, math.inf)
+            self.forearm_need = body_layers.forearm_need(d0, self.forearm_goal_m)
 
     def ik(self, pos, quat):
         """Joints for the tool at (pos, quat), continued from the last (the seed): the free-spinning
@@ -646,7 +651,39 @@ class ApproachViews:
         when refused, nothing moved: grab_why the reason, grab_note the panel's."""
         self.grab_note = ""
         self._v.grab_why = ""
+        self._relooked = False
         return self._session(item)
+
+    def _relook(self, why: str) -> bool:
+        """Once per grab, when the way to the intermediate is refused for the fridge's boxes:
+        back to a less-shifted look-at goal (arm_views' ranking: the least camera shift, then its
+        rank), by a checked joint plan, for the line from there (twin a11a104: from the look-at
+        shifted 10 cm to the hinge side the line passed 1.0 cm from the door). True if it moved."""
+        from . import level as lvl
+        from .obstacles import fridge_boxes
+
+        v, log = self._v, self._log
+        cur = getattr(v, "lookat_chosen", None)
+        if getattr(self, "_relooked", True) or cur is None or "fridge_peering_" not in why:
+            return False
+        self._relooked = True
+        less = [g for g, *_ in getattr(v, "lookat_ranked", []) if g.shift < cur.shift - 1e-6]
+        if not less:
+            return False
+        g = min(less, key=lambda g: g.shift)  # min is stable: the best ranked at that shift
+        plan = lvl.plan_lookat(
+            v._arm, v._level, None, None, v._arm.raw_joints(), fridge_boxes(v._front, self._cfg),
+            v._lookat_speed_scale(), log, free_ik=False, goals=[g], curobo_ik=False,
+        )  # fmt: skip
+        if not plan.success:
+            log.info(f"approach: no checked move back to {lvl.goal_text(g)}: {plan.message}")
+            return False
+        label = f"approach: back to the look-at with the least camera shift, {lvl.goal_text(g)}"
+        log.info(f"{label}: the way to the intermediate was refused ({why})")
+        with self._labelled("plan", label):
+            v._execute(plan, label, v._lookat_speed_scale())
+        v.lookat_chosen = g
+        return True
 
     def _refused(self, why: str, note: str = "") -> None:
         """A refusal for shelf view: `why` logged and its grab_why; the panel's note `note`, else
@@ -714,6 +751,7 @@ class ApproachViews:
             self.min_clear,
             self.forearm,
             getattr(v, "_level", None),
+            self.guard.forearm_goal_m,
         )
         ride = None
         try:
@@ -749,6 +787,8 @@ class ApproachViews:
                 f"({c.why or 'IK lost along it'}): one planned move to it instead"
             )
             planned, why, kind = self._plan_intermediate(line, q_back, fwd)
+            if planned is None and self._relook(f"{c.why}; {why}"):
+                return self._session(item)  # the line and the intermediate from there
             if planned is None:
                 log.warning(f"approach: refused: no planned move to the intermediate: {why}")
                 self._refused(
@@ -759,7 +799,13 @@ class ApproachViews:
                 )
                 return None
             check = SimCorridor(
-                v._front, self._cfg, fwd, planned.q[-1], self.min_clear, self.forearm
+                v._front,
+                self._cfg,
+                fwd,
+                planned.q[-1],
+                self.min_clear,
+                self.forearm,
+                forearm_goal_m=self.guard.forearm_goal_m,
             )
             try:
                 ride = ap.ride_check(planned.q[-1], b_ride, check.clearance, self.min_clear)
@@ -1347,7 +1393,15 @@ class ApproachViews:
         else:
             log.info(f"approach: no cuRobo joint plan ({getattr(plan, 'message', '')})")
         cands += [("joint path", name, path) for name, path in joint_paths(q_now, q_goal)]
-        check = SimCorridor(v._front, self._cfg, fwd, q_now, self.min_clear, self.forearm)
+        check = SimCorridor(
+            v._front,
+            self._cfg,
+            fwd,
+            q_now,
+            self.min_clear,
+            self.forearm,
+            forearm_goal_m=self.guard.forearm_goal_m,
+        )
         scored = []
         try:
             for kind, name, path in cands:

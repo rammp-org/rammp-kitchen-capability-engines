@@ -538,6 +538,8 @@ class _ArmMoves:
         self.lookat_backoff = float(c.get("lookat_backoff_m", 0.10))
         home = [float(v) for v in c.get("home_joints_rad", [])]
         self.home_joints = np.asarray(home) if len(home) == len(rammp_arm.JOINTS) else None
+        self.lookat_ranked = []  # the guarded look-at's goals, ranked (_lookat_attempts)
+        self.lookat_chosen = None  # ... and the one it went to (level.Goal)
         seed = [float(v) for v in c.get("lookat_seed_joints_rad", [])]
         self.lookat_seed = np.asarray(seed) if len(seed) == len(rammp_arm.JOINTS) else None
         self.home_tol = math.radians(float(c.get("home_tol_deg", 2.0)))
@@ -822,23 +824,29 @@ class _ArmMoves:
                 f"look-at: candidate {k} (camera shift {shift:.2f} m) planned in {dt:.2f} s, "
                 f"largest joint turn {math.degrees(turn):.0f} deg"
             )
+            self.lookat_chosen = (
+                goals[0] if goals else lvl.Goal("cuRobo's IK", q[-1], math.inf, turn, shift)
+            )
             return plan, p, ""
         return None, None, first_why or "no candidate"
 
     def _lookat_attempts(self, lv, poses_k, start) -> list:
         """The guarded look-at's tries, in order: every candidate's local IK goals that the guard
-        lets it go to (level.rank_goals), ranked together (the furthest from the user's forearm
-        up to 10 cm, then the least joint travel: 64df8af's candidate 5, 1.9 cm from it, never
-        before one at 4-6), one goal each; then cuRobo's own IK at each candidate, in order (its
-        path checked). [(k, p, T_cam, [Goal] or [], curobo_ik)]."""
+        lets it go to (level.rank_goals), ranked together (Goal.key: those 1 cm past the forearm's
+        floor by the least camera shift, then the least joint travel; the rest after them), one
+        goal each; then cuRobo's own IK at each candidate, in order (its path checked).
+        [(k, p, T_cam, [Goal] or [], curobo_ik)]."""
         seeds = (("home", self.home_joints), ("the known look-at", self.lookat_seed))
         ranked = []
+        p0 = np.asarray(poses_k[0][1], dtype=float) if poses_k else None
         for k, p, T in poses_k:
-            goals, whys = lvl.rank_goals(self._arm, lv, T, start, seeds)
+            shift = float(np.linalg.norm(np.asarray(p, dtype=float) - p0))
+            goals, whys = lvl.rank_goals(self._arm, lv, T, start, seeds, shift)
             ranked += [(g, k, p, T) for g in goals]
             for why in whys:
                 self._log.info(f"look-at candidate {k}: {why}: dropped")
         ranked.sort(key=lambda r: r[0].key())
+        self.lookat_ranked = ranked  # base_follow's re-look: the least-shifted one
         for g, k, _, _ in ranked[:5]:
             self._log.info(f"look-at: ranked: candidate {k}, {lvl.goal_text(g)}")
         out = [(k, p, T, [g], False) for g, k, p, T in ranked]

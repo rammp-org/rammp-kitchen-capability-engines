@@ -50,14 +50,13 @@ QUERY_SLACK_M = 0.10  # distances are looked for this far past the margin (for t
 PERSON_CLEAR_M = 0.10
 SEAT_CLEAR_M = 0.01
 # the user's near forearm and hand on the armrest pad (cuRobo's person layer has no arms; twin
-# 12-08 chair repro: the elbow passed 2.5 cm over it on the line out and its reverse): at least
-# this far (forearm_need), or less only by what the move's ends allow: its START (where the arm
-# is, which the user has accepted; the look-at is 5.2 cm from it, home 7.1) less FOREARM_SLACK_M,
-# and its END less FOREARM_SLACK_M but never under FOREARM_GOAL_MIN_M (approach_forearm_goal_min_m):
-# an end nearer than that is refused unless it is no nearer than the start allows (a move back to
-# where the arm was). A near goal can't make its own allowance (64df8af's look-at candidate 5: a
-# goal 1.9 cm from the forearm, its path down to 1.4, passed under the nearer-end rule)
-FOREARM_CLEAR_M = 0.10
+# 12-08 chair repro: the elbow passed 2.5 cm over it on the line out and its reverse): every move
+# keeps FOREARM_GOAL_MIN_M (approach_forearm_goal_min_m, the one knob) off it, and so ends no
+# nearer; a move that starts nearer (where the arm is, which the user has accepted) comes no nearer
+# than its start less FOREARM_SLACK_M. No other allowance: a near goal makes none of its own
+# (64df8af's look-at candidate 5, 1.9 cm off, passed under a nearer-END rule), and a look-at
+# further off never makes later moves harder (twin a11a104: a look-at 8.2 cm off made its elbow-up
+# paths to the intermediate need 7.7 cm, and the approach was refused at 7.5)
 FOREARM_SLACK_M = 0.005
 FOREARM_GOAL_MIN_M = 0.045
 DENSE_STEP_RAD = math.radians(2.0)  # a path checked at least this finely (the largest joint step)
@@ -215,22 +214,15 @@ def forearm_boxes(flat) -> tuple:
     return tuple(out)
 
 
-def forearm_need(
-    d_start: float,
-    d_end: float,
-    clear_m: float = FOREARM_CLEAR_M,
-    goal_m: float = FOREARM_GOAL_MIN_M,
-) -> float:
-    """The least distance a move may come to the forearm (the module's note): min(clear_m, the
-    start's distance less FOREARM_SLACK_M, max(goal_m, the end's less FOREARM_SLACK_M))."""
-    end = max(goal_m, d_end - FOREARM_SLACK_M)
-    return max(0.0, min(clear_m, d_start - FOREARM_SLACK_M, end))
+def forearm_need(d_start: float, goal_m: float = FOREARM_GOAL_MIN_M) -> float:
+    """The least distance a move may come to the forearm (the module's note): goal_m, or for a move
+    starting nearer than that, its start's distance less FOREARM_SLACK_M."""
+    return goal_m if d_start >= goal_m else max(0.0, d_start - FOREARM_SLACK_M)
 
 
-def forearm_goal_ok(d_start: float, d_goal: float, goal_m: float = FOREARM_GOAL_MIN_M) -> bool:
-    """A goal this far from the forearm may be gone to from a start this far (forearm_need's rule
-    at the goal itself): at least goal_m, or no nearer than the start less FOREARM_SLACK_M."""
-    return d_goal >= min(goal_m, d_start - FOREARM_SLACK_M)
+def forearm_goal_ok(d_goal: float, goal_m: float = FOREARM_GOAL_MIN_M) -> bool:
+    """A goal (a pose a move is planned to) this far from the forearm may be chosen: goal_m off."""
+    return d_goal >= goal_m
 
 
 def unwrap(joint_path) -> np.ndarray:
@@ -286,7 +278,6 @@ def check_path(
     seat_m: float = SEAT_CLEAR_M,
     boxes=None,
     forearm=(),
-    forearm_m: float = FOREARM_CLEAR_M,
     forearm_goal_m: float = FOREARM_GOAL_MIN_M,
 ) -> PathCheck:
     """The whole `joint_path` (densified) against the padded seat (at least seat_m), the person's
@@ -298,13 +289,13 @@ def check_path(
     q = densify(joint_path)
     _, d_p, l_p, b_p = clear_of_body(q, sim, person_m, person)
     _, d_s, l_s, b_s = clear_of_body(q, sim, seat_m, seat)
-    d_f, at_f, need_f, d1 = math.inf, "", 0.0, math.inf
+    d_f, at_f, need_f, d0, d1 = math.inf, "", 0.0, math.inf, math.inf
     if forearm:
-        _, d_f, l_f, b_f = clear_of_body(q, sim, forearm_m, forearm)
+        _, d_f, l_f, b_f = clear_of_body(q, sim, forearm_goal_m, forearm)
         at_f = f"{l_f} vs {b_f}"
-        d0 = clear_of_body(q[:1], sim, forearm_m, forearm)[1]
-        d1 = clear_of_body(q[-1:], sim, forearm_m, forearm)[1]
-        need_f = forearm_need(d0, d1, forearm_m, forearm_goal_m)
+        d0 = clear_of_body(q[:1], sim, forearm_goal_m, forearm)[1]
+        d1 = clear_of_body(q[-1:], sim, forearm_goal_m, forearm)[1]
+        need_f = forearm_need(d0, forearm_goal_m)
     why = []
     if jump > MAX_CONTINUOUS_STEP_RAD:
         why.append(
@@ -312,14 +303,14 @@ def check_path(
             f"way the driver turns it is not clear)"
         )
     if d_f < need_f:
-        goal = (
-            f"; its end is {d1 * 100:.1f} cm from it, a goal needs {forearm_goal_m * 100:.1f}"
-            if d1 < forearm_goal_m
-            else ""
+        floor = (
+            f"approach_forearm_goal_min_m {forearm_goal_m * 100:.1f}"
+            if need_f >= forearm_goal_m
+            else f"its start's {d0 * 100:.1f} less {FOREARM_SLACK_M * 1000:.0f} mm"
         )
         why.append(
             f"{at_f.split(' vs ')[0]} {d_f * 100:.1f} cm from the user's forearm (needs "
-            f"{need_f * 100:.1f} cm{goal})"
+            f"{need_f * 100:.1f} cm: {floor})"
         )
     if d_p < person_m:
         why.append(f"{l_p} {d_p * 100:.1f} cm from {b_p} (needs {person_m * 100:.0f} cm)")

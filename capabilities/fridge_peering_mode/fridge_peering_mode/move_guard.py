@@ -6,8 +6,8 @@ planned by cuRobo's own IK from a folded arm came "really close to Chris's space
                 free-spinning joints the short way from point to point, as the driver turns
                 them), at least PERSON_CLEAR_M from the person's boxes, SEAT_CLEAR_M from the
                 padded seat and body_layers.forearm_need from the user's forearm
-                (approach_forearm_box_m; an end nearer than approach_forearm_goal_min_m only
-                back toward where it started); refused (MoveRefused, nothing sent; last_refused why)
+                (approach_forearm_box_m: approach_forearm_goal_min_m, or a start nearer than
+                that less 5 mm); refused (MoveRefused, nothing sent; last_refused why)
                 otherwise. Every move is logged once: its kind (line, aim, plan, back-out, stream,
                 ...), label, start and end joints (rad), its points and its least distances to the
                 person and the user's forearm. A stream's joints are not known before it runs
@@ -95,21 +95,18 @@ class MoveGuard:
         with self._lock:
             return self._check(q)
 
-    def goal(self, q_start, q_goal) -> tuple:
-        """(the goal's PathCheck, '' or why it may not be gone to from q_start): the goal alone
-        clear of the user, and no nearer the forearm than forearm_goal_m (or the start's distance
-        less the slack: body_layers.forearm_goal_ok). Not logged."""
+    def goal(self, q_goal) -> tuple:
+        """(the goal's PathCheck, '' or why it may not be chosen): the arm there clear of the user,
+        and forearm_goal_m off the forearm (body_layers.forearm_goal_ok). Not logged."""
         got = self.measure([q_goal])
         if not got.ok:
             return got, got.why
         d_goal = getattr(got, "forearm_m", math.inf)
-        if math.isfinite(d_goal):
-            d0 = getattr(self.measure([q_start]), "forearm_m", math.inf)
-            if not body_layers.forearm_goal_ok(d0, d_goal, self.forearm_goal_m):
-                return got, (
-                    f"{d_goal * 100:.1f} cm from the user's forearm (a goal needs "
-                    f"{self.forearm_goal_m * 100:.1f}; the start is {d0 * 100:.1f})"
-                )
+        if not body_layers.forearm_goal_ok(d_goal, self.forearm_goal_m):
+            return got, (
+                f"{d_goal * 100:.1f} cm from the user's forearm (a goal needs "
+                f"{self.forearm_goal_m * 100:.1f})"
+            )
         return got, ""
 
     def check(self, q_path, label: str, kind: str, seconds: float | None = None):
@@ -200,8 +197,8 @@ class GuardedArm:
     def check_path(self, q_path, label: str, kind: str = "stream"):
         return self.guard.check(q_path, label, kind)
 
-    def goal_check(self, q_start, q_goal):
-        return self.guard.goal(q_start, q_goal)
+    def goal_check(self, q_goal):
+        return self.guard.goal(q_goal)
 
     @staticmethod
     def _key(q):
