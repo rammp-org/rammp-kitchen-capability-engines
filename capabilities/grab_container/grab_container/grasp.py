@@ -24,6 +24,7 @@ outline on the brim's plane instead: the outer edge facing the approach holds to
 radius must be the brim's (RING_RADIUS_M), which rejects partial and wrong masks.
 """
 
+import math
 import time
 from collections import Counter
 
@@ -113,6 +114,10 @@ HYBRID_STANDOFFS_M = (HYBRID_STANDOFF_M, 0.06, 0.04)
 # the chair's shake read 11-13 N on earlier streamed raises, so the raise alone stops at HYBRID_RAISE_STOP_FORCE_N.
 HYBRID_RAISE_M = 0.15
 HYBRID_RAISE_STOP_FORCE_N = 20.0
+# its average speed: twice the streamed route's raise (STREAM_RAISE_SPEED_MPS), 5 s for the 15 cm. A min-jerk move peaks
+# at 1.875x (5.6 cm/s); its peak acceleration (0.035 m/s^2) adds ~0.02 N on a held bowl, against the force stop above
+# (gen_1_5 2026-12-08 17:11: the raise read 14.7 N at 1.5 cm/s)
+HYBRID_RAISE_SPEED_MPS = 0.03
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
 GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
@@ -121,6 +126,30 @@ APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to th
 STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
 STREAM_RAISE_SPEED_MPS = 0.015
 STREAM_SPEED_SCALE = 1.0  # scales both streamed speeds above and stream.ROT_SPEED_RADPS
+# the fastest any streamed move may go on average, scaled: the approach at stream_speed_scale's limit 2.5 (3x, 6 cm/s,
+# tripped the tracking stop on gen_1_5)
+STREAM_MAX_MPS = 0.05
+
+
+def check_stream_speed_scale(scale):
+    """ValueError unless stream_speed_scale `scale` is in (0, the largest scale, to 0.01 rounded down, that keeps every
+    streamed move's average speed at most STREAM_MAX_MPS]: 1.66, with the hybrid raise the fastest."""
+    name, fastest = max(
+        [
+            ("the streamed approach", STREAM_APPROACH_SPEED_MPS),
+            ("the streamed raise", STREAM_RAISE_SPEED_MPS),
+            ("the hybrid raise", HYBRID_RAISE_SPEED_MPS),
+        ],
+        key=lambda item: item[1],
+    )
+    top = math.floor(STREAM_MAX_MPS / fastest * 100 + 1e-9) / 100
+    if not 0 < scale <= top:
+        raise ValueError(
+            f"stream_speed_scale {scale}: must be in (0, {top:.2f}]: at {top:.2f} {name} streams at "
+            f"{top * fastest * 100:.2f} cm/s on average, and over {STREAM_MAX_MPS * 100:.0f} cm/s (the approach at 3x, "
+            "6 cm/s, tripped the tracking stop on gen_1_5) is refused"
+        )
+
 
 # Custom scan pose, captured from /joint_states (already in RADIANS — no np.radians()).
 # Camera looks at the box; joints are mid-range (joint 4 off its limit). To change it:
@@ -575,7 +604,7 @@ def _grab_streamed(
     return result
 
 
-PRE_SEEDS = 24  # IK seeds round the arm's joints for nearest_pre
+PRE_SEEDS = 64  # IK seeds round the arm's joints for nearest_pre (solved in one batch, _ik_many: ~0.14 s on the Orin)
 PRE_MAX_CHANGE_DEG = 100.0  # the most any joint may turn from the view to the pre-grasp (cuRobo's pose goal: 177)
 # cuRobo's limits: the URDF's (J2 128.3, J4 147.3, J6 119.7 deg) less its joint_limit_margin_rad 0.100 (5.7 deg),
 # less 0.1 deg. A goal inside that margin is refused (GOAL_IN_LIMIT_MARGIN, gen_1_5 2026-12-07 19:32: J4 at -145)
@@ -590,17 +619,74 @@ def _wrap(dq):
     return (np.asarray(dq) + np.pi) % (2 * np.pi) - np.pi
 
 
-def _ik(model, p, R, seed, lo, hi):
-    """One least-squares IK solve on route_check.ToolModel from `seed` within [lo, hi], or None when it misses."""
-    from scipy.optimize import least_squares
+IK_ITERATIONS = 100  # the most Levenberg-Marquardt steps per batch
+IK_POSITION_TOL_M = 0.001  # a solution puts the tool within this of the goal ...
+IK_ROTATION_TOL_RAD = np.radians(0.5)  # ... and turned within this of it
+_ROT_WEIGHT = 0.15  # rotation error's weight against position (m per rad), as route_check.ToolModel._residual
+_SEED_WEIGHT = 0.001  # the pull toward each seed, as route_check.ToolModel._residual
 
-    seed = np.clip(np.asarray(seed, dtype=float), lo + 1e-6, hi - 1e-6)
-    args = (np.asarray(p, dtype=float), R.inv(), seed)
-    fit = least_squares(model._residual, seed, jac=model._jacobian, bounds=(lo, hi), max_nfev=60, args=args)
-    err = model._residual(fit.x, *args)
-    if np.linalg.norm(err[:3]) > 0.001 or np.linalg.norm(err[3:6]) > 0.15 * np.radians(0.5):
-        return None
-    return fit.x
+
+def _ik_many(model, p, R, seeds, lo, hi):
+    """IK on route_check.ToolModel from every row of `seeds` (n, 7) at once within [lo, hi]: the joints (n, 7) and
+    whether each row reached (p, R) within IK_POSITION_TOL_M / IK_ROTATION_TOL_RAD. Each row minimises
+    route_check.ToolModel._residual (position, weighted rotation, a small pull to its seed) by Levenberg-Marquardt
+    steps clipped to the bounds; all rows step together, so the cost is one numpy pass per step, not per seed."""
+    p = np.asarray(p, dtype=float)
+    target_inv = R.inv().as_matrix()
+    q = np.clip(np.asarray(seeds, dtype=float), lo + 1e-6, hi - 1e-6)
+    anchor = q.copy()
+    n = len(q)
+    eye = np.eye(7)
+
+    def evaluate(q):
+        position, rotation, linear, angular = model.fk_many(q)
+        r = np.concatenate(
+            (
+                position - p,
+                _ROT_WEIGHT * Rotation.from_matrix(rotation @ target_inv).as_rotvec(),
+                _SEED_WEIGHT * (q - anchor),
+            ),
+            axis=1,
+        )
+        J = np.concatenate(
+            (linear, _ROT_WEIGHT * angular, np.broadcast_to(_SEED_WEIGHT * eye, (n, 7, 7))),
+            axis=1,
+        )
+        return r, J
+
+    def reached(r):
+        return (np.linalg.norm(r[:, :3], axis=1) <= IK_POSITION_TOL_M) & (
+            np.linalg.norm(r[:, 3:6], axis=1) <= _ROT_WEIGHT * IK_ROTATION_TOL_RAD
+        )
+
+    r, J = evaluate(q)
+    cost = np.einsum("ij,ij->i", r, r)
+    damping = np.full(n, 1e-2)
+    done = np.zeros(n, dtype=bool)
+    for _ in range(IK_ITERATIONS):
+        JT = J.transpose(0, 2, 1)
+        JTJ = JT @ J
+        g = (JT @ r[:, :, None])[:, :, 0]
+        # a joint on its bound whose descent direction points out of the bounds stays there this step
+        free = ~(((q <= lo + 1e-9) & (g > 0)) | ((q >= hi - 1e-9) & (g < 0)))
+        both = free[:, :, None] & free[:, None, :]
+        A = np.where(both, JTJ + damping[:, None, None] * (JTJ * eye + 1e-9 * eye), eye)
+        step = -np.linalg.solve(A, np.where(free, g, 0.0)[:, :, None])[:, :, 0]
+        q_new = np.clip(q + step, lo, hi)
+        r_new, J_new = evaluate(q_new)
+        cost_new = np.einsum("ij,ij->i", r_new, r_new)
+        better = (cost_new < cost) & ~done
+        q[better], r[better], J[better] = q_new[better], r_new[better], J_new[better]
+        gain = np.where(better, cost - cost_new, 0.0)
+        cost[better] = cost_new[better]
+        damping = np.where(better, np.maximum(damping * 0.3, 1e-7), np.minimum(damping * 10.0, 1e7))
+        # a row is done once its cost stops falling (converged, its pull to the seed included) or its steps are all
+        # refused (damped out); the rest keep stepping
+        done |= (better & (gain <= 1e-12 * np.maximum(cost, 1e-12))) | (better & (np.abs(step).max(axis=1) < 1e-9))
+        done |= damping >= 1e7
+        if done.all():
+            break
+    return q, reached(r)
 
 
 def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6):
@@ -614,24 +700,21 @@ def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, s
         hi = hi.copy()
         hi[1] = min(hi[1], np.radians(j2_max_deg))
     q_ref = np.asarray(q_ref, dtype=float)
-    R = Rotation.from_quat(quat)
-    best = None
+    starts = []
     for k in range(seeds):
         if k == 0:
-            seed = q_ref
+            starts.append(q_ref)
         elif k < seeds * 2 // 3:
-            seed = q_ref + rng.normal(0.0, spread, 7)
+            starts.append(q_ref + rng.normal(0.0, spread, 7))
         else:
-            seed = rng.uniform(np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi))
-        q = _ik(model, p, R, seed, lo, hi)
-        if q is None:
-            continue
-        change = float(np.max(np.abs(_wrap(q - q_ref))))
-        if best is None or change < best[1]:
-            best = (q, change)
-    if best is None:
+            starts.append(rng.uniform(np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)))
+    q, ok = _ik_many(model, p, Rotation.from_quat(quat), np.array(starts), lo, hi)
+    if not ok.any():
         return None
-    return [float(x) for x in q_ref + _wrap(best[0] - q_ref)], best[1]  # the short way round on the free joints
+    change = np.max(np.abs(_wrap(q[ok] - q_ref)), axis=1)
+    best = int(np.argmin(change))
+    nearest = q[ok][best]
+    return [float(x) for x in q_ref + _wrap(nearest - q_ref)], float(change[best])  # the short way round (free joints)
 
 
 def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
@@ -727,7 +810,7 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         result["raise_stream"] = (
             {"mock": True}
             if mock
-            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * STREAM_RAISE_SPEED_MPS, "raise", log)
+            else stream.stream_move(arm, lift, quat, STREAM_SPEED_SCALE * HYBRID_RAISE_SPEED_MPS, "raise", log)
         )
         result["raised"] = True
         log("raised + holding")

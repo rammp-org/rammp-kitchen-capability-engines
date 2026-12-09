@@ -248,6 +248,14 @@ def reason(action_id, raw, said=(), last_error=""):
             r"(.*?) from where the swing ended -- still holding the handle",
             lambda m: ("From where the door swing ended, pushing it further open can't be planned safely.", None),
         ),
+        (  # the push-open checked on the way to the line-up didn't plan, and nor did the open planned again there
+            r"(.*?) -- stopping (?:at the line-up|where it started), before touching the handle",
+            lambda m: (
+                f"The arm stopped before touching the handle: it can't find a safe way to "
+                f"{WHAT.get(action_id, 'do this')} from here: {W.clean(m[1])[0].lower()}{W.clean(m[1])[1:]}",
+                "Move the wheelchair so the microwave is straight ahead at a comfortable reach.",
+            ),
+        ),
         (
             r"(.*?) -- refusing before any motion",
             lambda m: (

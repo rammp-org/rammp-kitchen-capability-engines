@@ -235,7 +235,10 @@ class Context:
     def poll_ui_event(self) -> dict | None:
         """Non-blocking: returns (and consumes) the most recent event the bridge
         has reported since the last call -- {"type": "button", "button_id": ...}
-        or {"type": "object_tapped", "instance_id": ...} -- or None if nothing
+        or {"type": "object_tapped", "instance_id": ...}, or, for a tap on a
+        camera image away from every object, {"type": "image_tapped",
+        "stream_id": ..., "tap_point": [x, y], "image_size": [w, h]} (pixels
+        of that stream's frame) -- or None if nothing
         new. A button event means the panel's goal has ended; the next
         update_user_panel() call transparently opens a fresh one."""
         return self._engine._ui_poll_event(self)
@@ -781,6 +784,14 @@ class CapabilityEngine(Node):
                 run.ui_pending_event = {
                     "type": "object_tapped",
                     "instance_id": payload.get("instance_id", ""),
+                }
+        elif payload.get("event_type") == "image_tapped":
+            with run.ui_lock:
+                run.ui_pending_event = {
+                    "type": "image_tapped",
+                    "stream_id": payload.get("stream_id", ""),
+                    "tap_point": payload.get("tap_point"),
+                    "image_size": payload.get("image_size"),
                 }
 
     def _ui_on_result(self, run: "_Run", goal_handle, result_future) -> None:

@@ -37,6 +37,29 @@ RUN pip freeze | grep -iE '^numpy==' > /tmp/keep.txt \
     && pip install --no-cache-dir -c /tmp/keep.txt open3d==0.20.0 \
     && rm /tmp/keep.txt
 
+# The learned handle detector (handle_model.py) on the Jetson CUDA torch of the base. Keep the base's torch,
+# torchvision and numpy at their installed versions, as in microwave_grab and grab_container.
+RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
+    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 onnx==1.23.2 onnxslim==0.1.98 \
+    && rm /tmp/keep.txt
+
+# It runs a TensorRT engine when one was built on the robot (handle_model.py: engines are specific to the machine
+# and the TensorRT version, so none is in the image). TensorRT 10.3 runtime, builder and Python bindings, as
+# JetPack 6.2.1 ships them (L4T r36.4), as in microwave_grab's image and rammp-perception's yoloe image; onnx and
+# onnxslim above are what the build exports through.
+ARG TRT_VERSION=10.3.0.30-1+cuda12.5
+RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
+        -o /etc/apt/trusted.gpg.d/jetson-ota-public.asc \
+    && echo "deb https://repo.download.nvidia.com/jetson/common r36.4 main" \
+        > /etc/apt/sources.list.d/nvidia-l4t-common.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "libnvinfer10=${TRT_VERSION}" "libnvinfer-plugin10=${TRT_VERSION}" "libnvinfer-vc-plugin10=${TRT_VERSION}" \
+        "libnvonnxparsers10=${TRT_VERSION}" "python3-libnvinfer=${TRT_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+# Never pip-install or download at run time: what the image has is what runs.
+ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
+
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.
@@ -66,6 +89,11 @@ RUN . /opt/ros/humble/setup.sh \
     && . /ros2_ws/install/setup.sh \
     && colcon build \
     && rm -rf build log
+
+# The planning's local IK (measured on the close's search) solves many tiny (6x6) systems: multi-threaded
+# OpenBLAS made each inverse ~3 ms on a busy Jetson, doubling the close's search (microwave/__init__.py
+# sets the same). One thread. OMP_NUM_THREADS is left alone: open3d's detection work uses it.
+ENV OPENBLAS_NUM_THREADS=1
 
 # `ros2 launch` on Humble has no SIGTERM handler. As PID 1 it ignores the
 # SIGTERM `docker stop` (and `sheppy woof`) sends and is SIGKILLed after the

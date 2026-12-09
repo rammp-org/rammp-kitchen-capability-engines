@@ -88,6 +88,12 @@ def test_no_placement_helps():
     assert "up to 10 cm wouldn't help" in what and "straight ahead" in todo
 
 
+def test_a_push_open_that_cant_be_planned_from_the_line_up():
+    raw = "no grasp -- stopping at the line-up, before touching the handle, gripper untouched." + HOLDS
+    what, todo = T.reason("open", raw)
+    assert what.startswith("The arm stopped before touching the handle") and "straight ahead" in todo
+
+
 def test_a_stop_with_nothing_said_names_the_arms_error():
     what, todo = T.reason("close", "the close stopped short" + HOLDS, [], "arm is E-STOPPED -- clear it first")
     assert what.startswith("The arm stopped before the door was shut: the emergency stop is pressed")

@@ -184,18 +184,21 @@ class WristCamera:
         [(score, mask (bool, image-sized), class)]. [] (says why) without a service, a reply or an instance."""
         return self.sam3_detect()[0]
 
-    def sam3_detect(self):
+    def sam3_detect(self, prompts=None):
         """SAM 3 on this camera's colour image: (instances as sam3_handle_instances, the RGB-D frame they are masks
         of, as `grab` returns it). SAM 3 segments the newest image on the topic when the request reaches it, not a
         frame grabbed before asking, so the frame is the buffered one with the reply's stamp. ([], None) (says why)
-        without a service, a reply, an instance, or that frame still buffered."""
+        without a service, a reply, an instance, or that frame still buffered. `prompts`: these instead of
+        `sam3_prompts` (one reply holds one mask per pixel, the best-scoring instance's: what lies on another
+        object, a handle on its door, needs a call of its own)."""
+        prompts = self.sam3_prompts if prompts is None else list(prompts)
         if self._sam3 is None:
             return [], None
         if not self._sam3.wait_for_service(timeout_sec=2.0):
             say(f"  no SAM 3 service {self._sam3.srv_name} (is the sam3 node up?)")
             return [], None
         req = self._sam3.srv_type.Request(
-            prompts=self.sam3_prompts, image_topic=self.color_topic, score_threshold=float(self.sam3_threshold)
+            prompts=prompts, image_topic=self.color_topic, score_threshold=float(self.sam3_threshold)
         )
         done, fut = threading.Event(), self._sam3.call_async(req)
         fut.add_done_callback(lambda _: done.set())
@@ -208,7 +211,7 @@ class WristCamera:
             return [], None
         objs = sorted((o for o in resp.detections.objects if o.mask_id > 0), key=lambda o: -o.score)
         if not objs:
-            say(f"  SAM 3 found no {' / '.join(self.sam3_prompts)} ({resp.message})")
+            say(f"  SAM 3 found no {' / '.join(prompts)} ({resp.message})")
             return [], None
         frame = self.frame_at(resp.detections.header.stamp)
         if frame is None:

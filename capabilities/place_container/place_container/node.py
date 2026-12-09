@@ -44,6 +44,7 @@ import contextlib
 import json
 import threading
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -225,6 +226,28 @@ PARAMS = {
     # from above at an angle, where the container fits shaded green, its outline at the spot with the most room;
     # Place here places there. false = the tappable spots on the camera image (spots.py)
     "picker_view": True,
+    # place_here's reach filter: the picker's green only where the place plans from the arm's current pose (the
+    # place's own dry run, cuRobo off: the chosen spot is still checked in full at Place here). On gen_1_5, after a
+    # grab, most of the table the camera calls free could not be placed on (J4's limit, the descent's reach, the
+    # person's boxes). false: the green is every free spot, as before
+    "reach_filter": True,
+    # greedy: check the free spots nearest the arm first and stop at the first that plans; the green is that spot and
+    # the place goes exactly there (a spot a few cm from one that plans can still be refused). One check took ~25 s on
+    # the Jetson. false: spread the checks over the green, reach_filter_budget_s in all, each free cell taking the
+    # answer of the nearest check within 8 cm
+    "reach_filter_greedy": True,
+    "reach_filter_greedy_s": 60.0,  # greedy: at most this long a look; no spot planned by then: none offered
+    "reach_filter_budget_s": 25.0,  # spread: at most this long a look; free spots not checked in time are not green
+    # greedy: [x, y] (m, arm_mount) where the container should ideally go -- checked first if it is free, else the
+    # free cell nearest it, then the free spots nearest it. [0.0, 0.0] (the arm's base, never on the table) = none:
+    # the spots nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the
+    # chair parks where it was when the spot was taken
+    "preferred_spot": [0.0, 0.0],
+    # greedy, with no preferred_spot: the free spots whose container edge leaves place_away_gap (m) from what the
+    # segmenter calls this class (its mask's depth points) first, nearest the arm; then the rest, the most room from it
+    # first. So the container doesn't go down against the microwave, where it is hard to grab again. "" = off
+    "place_away_from": "microwave",
+    "place_away_gap": 0.15,
     "scene_color_topic": "/scene_camera/color/image_raw",
     # frames (each with the table's mask, ~5 a second) fused for the picture
     "view_frames": 5,
@@ -512,7 +535,7 @@ class Capability(CapabilityEngine):
                 if not run_ui.user_stopped:
                     run_ui.error(ui.bug_message("place_here"))
                 raise
-        run_ui.done(ui.PLACED, mock=self.mock)
+        run_ui.done(ui.placed_message(result.get("not_back")), mock=self.mock)
         return result
 
     def _place_here_run(self, pctx, choice):
@@ -639,9 +662,11 @@ class Capability(CapabilityEngine):
 
     def _pick_spot_view(self, pctx, run_ui, note=""):
         """The picker as a picture (table_view.py) on the UI's overlay feed: the table, where the container fits
-        (green), its outline at the free spot with the most room. Place here places there; Look again looks
-        again; Use marked spot (if a valid one is saved). Returns the place's params, as _pick_spot does.
-        Standalone: the marked spot (mock: the spot shown), else refused."""
+        (green), its outline at the free spot with the most room. A tap on the picture (or on the scene camera's
+        image, if the user switched the overlay to it) moves the outline to where it was tapped, if the container
+        fits there (table_view.tapped); a tap where it doesn't says so and leaves the outline. Place here places
+        at the outline; Look again looks again; Use marked spot (if a valid one is saved). Returns the place's
+        params, as _pick_spot does. Standalone: the marked spot (mock: the spot shown), else refused."""
         marked = self._marked_spot()
         overlay = _Overlay(run_ui, self.get_logger())
         try:
@@ -652,15 +677,34 @@ class Capability(CapabilityEngine):
                 finally:
                     run_ui.quiet()
                 spot = None if view.problem else view.spot
+                radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                 if view.image is not None:
-                    radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                     overlay.show(table_view.with_ring(view, spot["x"], spot["y"], radius) if spot else view.image)
                 if spot:
                     buttons, message = [ui.PLACE, ui.LOOK], ui.view_message(note)
                 else:
                     buttons, message = [ui.LOOK], ui.no_spot_message(view.problem, marked is not None, note)
                 buttons += [ui.MARKED] if marked is not None else []
-                answer = run_ui.ask(message, buttons)
+                chosen = {"spot": spot, "how": "the free spot with the most room"}
+
+                def on_image_tap(event, view=view, chosen=chosen, radius=radius):
+                    tapped, why = table_view.tapped(view, event)
+                    where = f"{event.get('stream_id')} at {event.get('tap_point')} of {event.get('image_size')}"
+                    if tapped is None:
+                        self.get_logger().info(f"place_here: tap on {where}: {why}")
+                        run_ui.select_object(None, message=ui.tap_refused_message(why))
+                        return
+                    self.get_logger().info(
+                        f"place_here: tap on {where} -> spot x={tapped['x']:.3f} y={tapped['y']:.3f}"
+                    )
+                    chosen["spot"], chosen["how"] = tapped, "where the user tapped"
+                    overlay.show(table_view.with_ring(view, tapped["x"], tapped["y"], radius))
+                    run_ui.select_object(None, message=ui.VIEW_TAPPED)
+
+                # taps only with a spot on offer: no green to tap otherwise, or the look's checks (the camera against
+                # the arm) refused it
+                answer = run_ui.ask(message, buttons, on_image_tap=on_image_tap if spot else None)
+                spot = chosen["spot"]
                 note = ""
                 if answer is None:
                     if run_ui.connected:
@@ -679,9 +723,9 @@ class Capability(CapabilityEngine):
                 if answer == ui.PLACE["button_id"] and spot:
                     table_z = spot["z"] + float(self.cfg["table_z_bias"])
                     self.get_logger().info(
-                        f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f}, table z {table_z:.3f} (incl. "
-                        f"+{self.cfg['table_z_bias']:.3f} bias), from the table ({view.source}) over {view.frames} "
-                        "frames"
+                        f"place_here: spot x={spot['x']:.3f} y={spot['y']:.3f} ({chosen['how']}), table z "
+                        f"{table_z:.3f} (incl. +{self.cfg['table_z_bias']:.3f} bias), from the table ({view.source}) "
+                        f"over {view.frames} frames"
                     )
                     return dict(x=spot["x"], y=spot["y"], table_z=table_z)
         finally:
@@ -761,16 +805,87 @@ class Capability(CapabilityEngine):
         except RuntimeError as e:
             problem, mask_problem = f"the scene camera isn't ready ({e})", False
         else:
-            view = self._fuse(scenes)
+            away = self.cfg.get("place_away_from") or ""
+            avoid = pctx.camera.object_points(away) if away and not self._preferred_spot() else None
+            if away and not self._preferred_spot():
+                gap_cm = float(self.cfg.get("place_away_gap", 0.15)) * 100
+                self.get_logger().info(
+                    f"place_here: {away}: "
+                    + (
+                        f"{len(avoid)} points, the spots {gap_cm:.0f} cm from it first"
+                        if avoid is not None
+                        else "not seen: the spots nearest the arm first"
+                    )
+                )
+            view = self._fuse(scenes, avoid)
             view.source = source
             return view
         return SimpleNamespace(
             problem=problem, image=None, spot=None, frames=0, tilt_deg=None, source=source, mask_problem=mask_problem
         )
 
-    def _fuse(self, scenes):
+    def _can_place(self, xs, ys, zs):
+        """For each table point: (does the place plan there from the arm's current pose, why not), or None if
+        reach_filter_budget_s ran out before it (the dry run of _place, cuRobo off: fast). The picker's reach filter."""
+        model = plan.Model(self.cfg["tip_past_tool"], self.cfg["pitch_deg"])
+        quiet = types.SimpleNamespace(checkpoint=lambda: None, progress=lambda *a, **k: None)
+        saved = self.cfg["curobo_check"]
+        self.cfg["curobo_check"] = False
+        greedy = bool(self.cfg.get("reach_filter_greedy"))
+        budget = float(self.cfg.get("reach_filter_greedy_s" if greedy else "reach_filter_budget_s", 25.0))
+        out, t0 = [], time.monotonic()
+        try:
+            for x, y, z in zip(xs, ys, zs, strict=False):
+                if time.monotonic() - t0 > budget or (greedy and any(a and a[0] for a in out)):
+                    out.append(None)
+                    continue
+                spot = dict(x=float(x), y=float(y), table_z=float(z) + float(self.cfg["table_z_bias"]))
+                t1 = time.monotonic()
+                try:
+                    self._place(model, {**spot, "allow_empty_gripper": True}, False, quiet, lambda text: None)
+                    out.append((True, ""))
+                except plan.Refused as e:
+                    out.append((False, str(e)))
+                ok, why = out[-1]
+                self.get_logger().info(
+                    f"place_here: reach filter: x={x:.3f} y={y:.3f}: {'plans' if ok else 'refused'} "
+                    f"({time.monotonic() - t1:.1f} s){'' if ok else ' -- ' + why[:220]}"
+                )
+        finally:
+            self.cfg["curobo_check"] = saved
+        n_ok = sum(1 for a in out if a and a[0])
+        n_done = sum(1 for a in out if a is not None)
+        first = (
+            "nearest the preferred spot"
+            if self._preferred_spot()
+            else f"away from the {self.cfg['place_away_from']}, nearest the arm"
+            if self.cfg.get("place_away_from")
+            else "nearest the arm"
+        )
+        mode = f" (greedy: {first} first, stop at the first that plans)" if greedy else ""
+        self.get_logger().info(
+            f"place_here: reach filter{mode}: "
+            f"{n_ok} of {n_done} checked spots plan ({len(out) - n_done} not checked"
+            + (")" if greedy and n_ok else f" in the {budget:.0f} s budget)")
+            + f", {time.monotonic() - t0:.1f} s"
+        )
+        return out
+
+    def _preferred_spot(self):
+        p = [float(v) for v in (self.cfg.get("preferred_spot") or [])]
+        return (p[0], p[1]) if len(p) == 2 and (p[0], p[1]) != (0.0, 0.0) else None
+
+    def _fuse(self, scenes, avoid=None):
+        feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
+        greedy = bool(self.cfg.get("reach_filter_greedy"))
         view = table_view.fuse(
             scenes,
+            feasible=feasible,
+            feasible_greedy=greedy,
+            feasible_prefer=self._preferred_spot(),
+            feasible_avoid=avoid,
+            feasible_avoid_gap=float(self.cfg.get("place_away_gap", 0.15)),
+            feasible_radius=0.015 if greedy else 0.08,
             footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
             edge_margin=float(self.cfg["spot_edge_margin"]),
             clearance=float(self.cfg["spot_clearance"]),
@@ -924,7 +1039,14 @@ class Capability(CapabilityEngine):
                 result = self._place(model, params, True, ctx, log)
                 if self.cfg["return_mode"] != "blended":  # legacy: the separate reset brings it back
                     ctx.progress("reset", 0.0)
-                    self._reset(model, {"execute": True, "empty": True}, True, log)
+                    try:
+                        self._reset(model, {"execute": True, "empty": True}, True, log)
+                    except plan.Refused as e:
+                        if "STOPPED" in str(e):  # the reset moved and was stopped (e-stop, an aborted goal): a failure
+                            raise
+                        # refused before it moved: the container is down, say so, don't go back to the picker
+                        self.get_logger().warning(f"place_here: placed, but not back at the start: {e}")
+                        result = {**result, "not_back": str(e)}
                 return result
             if action_id == "place":
                 return {**self._place(model, params, execute, ctx, log), "note": note}

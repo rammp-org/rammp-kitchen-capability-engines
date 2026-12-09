@@ -25,6 +25,19 @@ PICK = "Tap where to put the container, then press Place here."
 TAP_FIRST = "Tap a spot on the table first. "
 MOVING = "Placing the container: the arm is moving. Press Stop to stop it."
 PLACED = "The container is on the table and the arm is back at its start."
+
+
+def placed_message(not_back=None):
+    """place_here's Done notice; `not_back`: why the arm didn't go back to its start after the place (it stayed by
+    the container, the hand open)."""
+    if not not_back:
+        return PLACED
+    return (
+        f"The container is on the table, but the arm stayed by it. {reason(not_back)[0]} "
+        "Move it away from the container before the next step."
+    )
+
+
 REFUSED_OFF = (
     "Placing is switched off on this robot (allow_execute is false). Start place_container with "
     "allow_execute:=true, with someone at the e-stop."
@@ -111,14 +124,25 @@ def error_panel(action_id, message):
 
 VIEW = (
     "The picture shows the table from above. Green is where the container fits; the yellow circle is where it "
-    "will go, the free spot with the most room. Press Place here and the arm carries the container over, lowers "
-    "it until it touches the table, lets go and moves back. If the picture looks wrong, press Look again."
+    "will go, the free spot with the most room. Tap anywhere in the green to put it there instead. Press Place "
+    "here and the arm carries the container over, lowers it until it touches the table, lets go and moves back. "
+    "If the picture looks wrong, press Look again."
+)
+# a tap on the picture (node._pick_spot_view): it took, or why not
+VIEW_TAPPED = (
+    "The yellow circle is where you tapped. Press Place here to put the container there, or tap somewhere else "
+    "in the green."
 )
 
 
 def view_message(note=""):
     """The picture picker's text (node._pick_spot_view): `note` (why it is asking again) first."""
     return f"{note}{VIEW}"
+
+
+def tap_refused_message(why):
+    """The picture picker's text after a tap it can't use: `why` (table_view.tapped), then what to do."""
+    return f"{why[:1].upper()}{why[1:]}. The yellow circle stays where it was; tap inside the green to move it."
 
 
 def pick_message(n_spots, note=""):
