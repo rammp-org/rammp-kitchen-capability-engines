@@ -17,8 +17,11 @@ virtual time from LATENCY (every entry says where its number comes from):
               from the log (or assumed, said so)
     chair     odometry follows the commanded speed with a first-order lag
     user      selects after `select_s`, chooses at a hold after `choice_s` (both human: excluded
-              from machine time), pulls the stick back when the back-off guide shows, centres it
-              when the carry starts
+              from machine time), taps a candidate of a pick on screen after `choice_s`, pulls
+              the stick back when the back-off guide shows, centres it when the carry starts
+    recovery  grab_recovery's own steps run (the look's decision, the views checked while the arm
+              moves out, the retarget, the re-grasp, the pick); the wrist look (look_items) costs
+              a scan's SAM 3 detect and sees what the scenario says (`looks`)
 
 Threads run on the clock as discrete events: a thread runs to its end when started, on its own
 copy of the clock; join() and is_alive() answer by that copy's end time.
@@ -55,6 +58,7 @@ import test_lookat  # noqa: E402,F401 -- stubs rammp_arm and capability_engine w
 from fridge_peering_mode import base_follow as bf  # noqa: E402
 from fridge_peering_mode import body_layers as bl  # noqa: E402
 from fridge_peering_mode import failures, routes  # noqa: E402
+from fridge_peering_mode import grab_recovery as gr  # noqa: E402
 from fridge_peering_mode import level as lvl  # noqa: E402
 from fridge_peering_mode import move_guard as mg  # noqa: E402
 from fridge_peering_mode import pipeline as pl  # noqa: E402
@@ -194,6 +198,14 @@ LATENCY = {
     "takeout_insert": Lat(2.0, "assumed", "reach_in at insert_speed 0.16 m/s, ramps"),
     "takeout_close": Lat(1.0, "assumed", "GRIP_CLOSE at speed 1.0 (GRIP_WAIT_S 4 s at most)"),
     "takeout_lift": Lat(1.5, "computed", "take_lift 2-4 cm at take_lift_speed 0.05 m/s peak"),
+    # the recovery (grab_recovery.py)
+    "can_reopen": Lat(0.9, "assumed", "can.miss_check's reopen to GRIP_OPEN: as the close, 0.9 s"),
+    "view_joint_deg": Lat(
+        25.0,
+        "assumed",
+        "deg: a better view at VIEW_MAX_JOINT_DEG (the scene's own views turn a joint 31-55 deg: "
+        "none passes, the scenario's view is assumed at the limit)",
+    ),
     "bundle_write": Lat(
         0.018, "measured", "failures.write here (640x400 wrist, 800-point path), " "x CPU scale"
     ),
@@ -506,6 +518,7 @@ class User:
         self.mode, self.mode_t = "", 0.0
         self.choosing_since = self.held_since = None
         self.pending, self.tap = [], None
+        self.picking = None  # (since, the candidate tapped): a pick on screen showing
         self.armed = True  # the user selects once per visit to the shelf view
         self.tapped_visit = False  # the item tapped (highlighted) in this visit
         self.human = []  # (t0, t1, what): the user's decisions (not machine time)
@@ -545,6 +558,9 @@ class User:
         if screen.phase == pl.HELD and self.held_since is None:
             self.held_since = now
             TL.mark("hold: the user chooses (human)", "human", "main")
+        if screen.phase == gr.PICKING and self.picking is None:  # the first candidate tapped
+            self.picking = (now, screen.items[0].item_id)
+            TL.mark("pick on screen: the user taps (human)", "human", "main")
 
     def stick(self):
         late = CLOCK.now() - self.mode_t >= self.lat["user_reaction"].s
@@ -577,6 +593,10 @@ class User:
         return None
 
     def tapped(self):
+        if self.picking is not None and CLOCK.now() - self.picking[0] >= self.choice_s:
+            (t0, iid), self.picking = self.picking, None
+            self.human.append((t0, CLOCK.now(), "pick on screen"))
+            return iid
         t, self.tap = self.tap, None
         return t
 
@@ -737,7 +757,9 @@ def _ik_to(arm, p_to, steps=12):
 
 class Grasps:
     """sg.grab_selected and cup_grab.grab_cup as their phases. `outcomes`: per call, "ok",
-    "refuse" (GrabRefused, nothing moved) or "fail" (GrabFailed after the push)."""
+    "refuse" (GrabRefused: off where the scan saw it, nothing moved), "unseen" (GrabRefused: not
+    seen at the last look), "fail" (GrabFailed: a force after the push) or "miss" (the can's
+    miss_check: closed on nothing, reopened, GrabFailed with shelf_grab.MISSED)."""
 
     def __init__(self, lat, cpu, outcomes=()):
         self.lat, self.cpu, self.outcomes, self.calls = lat, cpu, list(outcomes), 0
@@ -784,6 +806,15 @@ class Grasps:
         TL.mark("grasp: close", "arm")
         CLOCK.advance(close_s)
         arm.grip = 0.3
+        if out == "miss":  # strategies/can.miss_check: closed past empty, reopened
+            arm.grip = 0.85
+            TL.mark("grasp: closed on nothing, reopen", "arm")
+            CLOCK.advance(self.lat["can_reopen"].s)
+            arm.grip = 0.0
+            raise st.GrabFailed(
+                f"{sg.MISSED}: the gripper closed to 0.850 on the can "
+                "(grab_container_empty_grip 0.8), reopened; nothing lifted"
+            )
         TL.mark("grasp: raise", "arm")
         arm.move_to(_ik_to(arm, arm.tool()[:3, 3] + [0.0, 0.0, 0.015]), raise_s)
 
@@ -807,6 +838,8 @@ class Grasps:
                 arm.check_path(q, f"grab: the {k} (predicted joints)", "stream")  # the guard's
             if out == "refuse":
                 raise st.GrabRefused("the can is 7 cm from where the scan saw it (the last look)")
+            if out == "unseen":
+                raise st.GrabRefused("the can isn't seen where the scan saw it (the last look)")
             TL.mark("grasp: to the pre-grasp", "arm")
             if not arm.go_to_joint_config(q_pre, "approach: view -> pre-grasp"):  # #142's
                 raise st.GrabRefused(f"approach: {arm.last_error}")
@@ -1025,21 +1058,60 @@ class Scenario:
     select_s: float = 5.0  # log: first row to Grab, median 5.0 s
     choice_s: float = 2.0
     lookat_kept: bool = False  # the session's look-at done before: its plan kept (lookat_cache)
+    # what each recovery look (grab_recovery.look_items) sees where the item should be: "same"
+    # (it, where the scan saw it), "moved" (one of its class 7 cm to the left), "two" (two of its
+    # class, 7 cm left and 6 cm right), "none"; () no wrist camera (no look)
+    looks: tuple = ()
+    view: bool = False  # a better view checked (assumed at view_joint_deg when the scene has none)
 
 
 SCENARIOS = (
     Scenario("can", "can_1"),
     Scenario("cup (blue handle)", "cup_3", handle=True),
     Scenario("container (take-out)", "food_container_1"),
-    Scenario("can: refused, Retry", "can_1", outcomes=("refuse",), choices=(sv.RETRY,)),
-    Scenario("can: refused, Adjust", "can_1", outcomes=("refuse",), choices=(sv.ADJUST,)),
+    # refused: the recovery's look sees nothing, no better view passes (the scene's): the hold
     Scenario(
-        "can: refused, Back out, Grab", "can_1", outcomes=("refuse",), choices=(sv.BACK_OUT,)
+        "can: refused, Retry", "can_1", outcomes=("refuse",), choices=(sv.RETRY,), looks=("none",)
+    ),  # fmt: skip
+    Scenario(
+        "can: refused, Adjust", "can_1", outcomes=("refuse",), choices=(sv.ADJUST,), looks=("none",)
+    ),  # fmt: skip
+    Scenario(
+        "can: refused, Back out, Grab",
+        "can_1",
+        outcomes=("refuse",),
+        choices=(sv.BACK_OUT,),
+        looks=("none",),
     ),  # fmt: skip
     Scenario(
         "can: failed after the push, Retry", "can_1", outcomes=("fail",), choices=(sv.RETRY,)
     ),  # fmt: skip
     Scenario("can, the node's next run (look-at kept)", "can_1", lookat_kept=True),
+    # the automatic recoveries (recovery.py's branches), no choice by the user but the pick
+    Scenario(
+        "recovery: can 7 cm off, auto-retarget", "can_1", outcomes=("refuse",), looks=("moved",)
+    ),  # fmt: skip
+    Scenario(
+        "recovery: can not seen, better view, grab",
+        "can_1",
+        outcomes=("unseen",),
+        looks=("none", "same"),
+        view=True,
+    ),  # fmt: skip
+    Scenario(
+        "recovery: closed on nothing, re-grasp", "can_1", outcomes=("miss",), looks=("same",)
+    ),  # fmt: skip
+    Scenario(
+        "recovery: two cans, pick on screen", "can_1", outcomes=("refuse",), looks=("two",)
+    ),  # fmt: skip
+    Scenario(
+        "recovery: not seen from the view, Back out to the shelf view, Grab",
+        "can_1",
+        outcomes=("unseen",),
+        looks=("none", "none"),
+        view=True,
+        choices=(sv.BACK_OUT,),
+    ),  # fmt: skip
 )
 
 
@@ -1098,7 +1170,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
     geom = GraspGeometry()
     grasps = Grasps(L, scale, scn.outcomes)
     grasps.opts = opts
-    mods = [bf, pl, routes, s_cup, s_box, mg]
+    mods = [bf, pl, routes, s_cup, s_box, mg, gr]
     with _patched(clock, tl, grasps, mods), contextlib.ExitStack() as stack:
         put = stack.enter_context(contextlib.ExitStack())
         saved = []
@@ -1173,6 +1245,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
 
         cup._prepare = prepared
         _instrument(a, p, user, L)
+        _recovery(p, scn, next(i for i in items if i.item_id == scn.target), L)
 
         TL.mark("open: the arm home check", "node")
         clock.advance(L["home_check"].s)
@@ -1200,6 +1273,52 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         "grasp_calls": grasps.calls, "log": log.lines,
         "carry": next((ln.split("; carry: ", 1)[1] for ln in log.lines if "; carry: " in ln), ""),
     }  # fmt: skip
+
+
+def _recovery(p, scn, target, L):
+    """grab_recovery's wrist look (look_items: a scan's SAM 3 detect, seeing scn.looks one by
+    one) and, scn.view, a better view at view_joint_deg when the scene's own views (planned for
+    real, in their thread) have none that passes."""
+    from fridge_peering_mode import grab_recovery as gr
+    from fridge_peering_mode import twitch as tw
+    from fridge_peering_mode.obstacles import front_axes
+
+    if scn.looks:
+        looks = list(scn.looks)
+        offsets = {"same": (0.0,), "moved": (0.07,), "two": (0.07, -0.06), "none": ()}
+
+        def look(front):
+            phase("recovery: wrist look (SAM 3)", L["sam3_detect"].s, "perception")
+            what = looks.pop(0) if looks else "none"
+            scan = getattr(p, "_scan_front", None) or front
+            d = np.asarray(front["origin"], dtype=float) - np.asarray(scan["origin"], dtype=float)
+            c = np.asarray(target.center, dtype=float) + d
+            side = front_axes(front)[1]
+            return [replace(target, item_id=f"seen_{k}", center=tuple(c + o * side))
+                    for k, o in enumerate(offsets[what])], ""  # fmt: skip
+
+        p.looker = look
+    if not scn.view:
+        return
+    plan_views = p._plan_views
+
+    def planned(item, front, env, q_pre):
+        got, why = plan_views(item, front, env, q_pre)
+        if got is not None:
+            return got, why
+        q_pre = np.asarray(q_pre, dtype=float)
+        turn = math.radians(L["view_joint_deg"].s)
+        q_view = q_pre + np.array([0, 0, 0, 0, 0, turn, 0])  # the wrist tilted: the largest turn
+        dur = max(gr.VIEW_MIN_S, turn / gr.VIEW_JOINT_SPEED_RAD_S)
+        paths = []
+        for q0, q1 in ((q_pre, q_view), (q_view, q_pre)):
+            pts = tw.min_jerk(q0, q1, dur)
+            paths.append(bf.JointPath(True, "", *(np.array([x[j] for x in pts]) for j in range(3))))
+            p.a.guard.measure(paths[-1].q, remember=True)
+        view = types.SimpleNamespace(name="back (assumed)")
+        return gr._ViewPlan(item.item_id, view, paths[0], paths[1], q_view), ""
+
+    p._plan_views = planned
 
 
 def _T_tool():
@@ -1260,6 +1379,11 @@ def _instrument(a, p, user, L):
     wrap(p, "_back", before=lambda *a_, **k: TL.mark("back out along the route", "arm"))
     wrap(a, "home", before=lambda: TL.mark("home", "arm"))
     wrap(p.cache, "get", before=lambda item: TL.mark("press: route cache", "wait"))
+    # the refusal's reason and bundle, and the recovery's steps (grab_recovery.py; its moves are
+    # marked by their own labels)
+    wrap(p, "_refuse", before=lambda *a_, **k: TL.mark("refused: reason + bundle", "compute"))
+    wrap(p, "_look", after=lambda *a_, **k: TL.mark("recovery: decide", "compute"))
+    wrap(a, "_grab_stopped", before=lambda *a_, **k: TL.mark("the stopped grab reversed", "arm"))
     for name in ("grasp",):
         for s in p._strategies.values():
             wrap(s, name, before=lambda *a_, **k: TL.mark("grasp", "compute"))

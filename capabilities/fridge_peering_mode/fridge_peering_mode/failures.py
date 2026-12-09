@@ -97,8 +97,8 @@ def explain(why: str, cls: str, step: str, held: bool, moved: bool = False) -> R
     if m:
         return out(f"{m.group(0).strip()}, then {again}", "cup_turn")
     if "isn't seen" in low or "no handle" in low or "last look" in low or "no wrist camera" in low:
-        what = "brim" if "brim" in low else "handle" if "handle" in low else cls
-        return out(f"the camera didn't find the {cls}'s {what}: {again} looks again", "not_seen")
+        what = "'s brim" if "brim" in low else "'s handle" if "handle" in low else ""
+        return out(f"the camera didn't find the {cls}{what}: {again} looks again", "not_seen")
     if "force of" in low:
         n = _cm(w, r"force of (\d+(?:\.\d+)?) N")
         return out(f"the gripper met something ({n:.0f} N): {again} or Back out"

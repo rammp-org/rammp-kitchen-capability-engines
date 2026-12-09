@@ -667,6 +667,10 @@ def test_only_the_newest_bundles_are_kept(tmp_path):
          "can't reach the can from here: drive 5 cm closer, then Retry"),
         ("nothing between the fingers: the gripper closed to 0.910, reopened",
          "the gripper closed on nothing: Retry"),
+        ("the can isn't seen where the scan saw it (the last look)",
+         "the camera didn't find the can: Retry looks again"),
+        ("no handle seen at the last look",
+         "the camera didn't find the can's handle: Retry looks again"),
     ],
 )  # fmt: skip
 def test_the_reason_is_one_plain_line_with_its_fix(why, line):

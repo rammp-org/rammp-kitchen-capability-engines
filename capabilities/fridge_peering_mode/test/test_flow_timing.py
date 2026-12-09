@@ -74,6 +74,34 @@ def test_human_time_is_the_selection_and_the_choices_only(results):
     assert r["human_s"] == pytest.approx(5.0 + 2.0, abs=0.2)
 
 
+@pytest.mark.parametrize(
+    "name, used, looks, moves, human",
+    [
+        ("recovery: can 7 cm off, auto-retarget", ["look"], 1, 0, ["selection"]),
+        ("recovery: can not seen, better view, grab", ["look", "view"], 2, 1, ["selection"]),
+        ("recovery: closed on nothing, re-grasp", ["look", "regrasp"], 1, 0, ["selection"]),
+        ("recovery: two cans, pick on screen", ["look", "pick"], 1, 0,
+         ["selection", "pick on screen"]),
+    ],
+)  # fmt: skip
+def test_each_recovery_scenario_takes_its_branch_by_itself(results, name, used, looks, moves,
+                                                           human):  # fmt: skip
+    r = results[name]
+    got = r["pipeline"]["recovery"]
+    assert (got["used"], got["looks"], got["moves"]) == (used, looks, moves), got
+    assert [w for _, _, w in r["human"]] == human
+    assert r["grasp_calls"] == 2
+
+
+def test_not_seen_from_either_view_holds_and_backs_out_to_the_shelf_view(results):
+    r = results["recovery: not seen from the view, Back out to the shelf view, Grab"]
+    assert [w for _, _, w in r["human"]] == ["selection", "recovery choice", "selection"]
+    names = [s["name"] for s in r["spans"] if s["lane"] == "main"]
+    for step in ("recovery: wrist look", "recovery: to the back", "recovery: back from the back",
+                 "grab: back along the move out (Back out)"):  # fmt: skip
+        assert any(n.startswith(step) for n in names), names
+
+
 def test_a_thread_runs_on_its_own_copy_of_the_clock():
     clock, tl = ft.Clock(), ft.Timeline()
     ft.CLOCK, ft.TL = clock, tl
