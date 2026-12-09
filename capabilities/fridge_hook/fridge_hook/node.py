@@ -16,6 +16,7 @@ import rammp_arm
 import yaml
 from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine import arm as arm_module
+from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
@@ -208,6 +209,10 @@ PARAMS = {
     # if the hand's opening force at that stop is under this (N); over it the open stops there, the bar in the jaws
     "open_hook_firm_deg": 0.0,
     "open_hook_relax_force_n": 13.0,
+    # profile hook: a grip lost in the pull with the door at least this far open (deg): the jaws open and the arm backs
+    # off and goes home, as at the pull's end, and the open counts at 90 to 96 deg (open_door.HOOK_LET_GO_DEG).
+    # Negative: the arm stops there with the jaws closed, for release_only
+    "open_hook_let_go_deg": -1.0,
     # profile hook: how far straight out from the grasp the hand lines up (m); 0 = the front grasp's first (0.12)
     "open_hook_lineup_m": 0.0,
     # how much deeper than the middle of the finger pads the front and hook grasps take the bar (m, 0 to 0.02)
@@ -303,15 +308,14 @@ PARAMS = {
 
 # The UI's buttons (one press each, no settings): the action each runs, with what. An open first moves the arm to the
 # start pose (start_joints_deg: where the wrist camera sees the handle) at UI_START_SPEED, then opens: the hook at its
-# configured speed. The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its
-# own settings (base_close.SETTINGS). A wheelchair move the open's push or the close needs is asked for on the UI
-# (Continue, then the rest with chair_moved), or, on the open's "wheelchair drives" button, driven by the base
-# (drive_base) within the goal.
-UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
-UI_START_SPEED = 0.5
+# configured speed, the wheelchair still (the hook open never asks for a wheelchair move, so it has no driving button).
+# The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its own settings
+# (base_close.SETTINGS). A wheelchair move the close (or the standard profile's push) needs is asked for on the UI
+# (Continue, then the rest with chair_moved). UI_START_SPEED 1: the start pose at GO_TO_SPEED_SCALE (0.3, the
+# deployment's go_to speed, as a direct go_to_start); until 12-09 0.5: ~26 s from home, ~13 s at 1 (planned offline).
+UI_START_SPEED = 1.0
 UI_ACTIONS = {
-    "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
-    "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
+    "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
     "close_door": ("close", "Close Fridge Door", {"execute": True}),
     "close_door_with_driving": ("close_base", "Close Fridge Door (with driving)", {"execute": True}),
 }
@@ -382,6 +386,21 @@ def _joint_gap_deg(q_a, q_b):
     d = np.asarray(q_a, float) - np.asarray(q_b, float)
     d[rammp_arm.CONTINUOUS] = (d[rammp_arm.CONTINUOUS] + np.pi) % (2 * np.pi) - np.pi
     return float(np.degrees(np.max(np.abs(d))))
+
+
+def _start_refused(why):
+    """go_to_start's refusal: cuRobo found no path to the start pose (`why`: its message, or the driver's error)."""
+    msg = " ".join(str(why).split())
+    hint = (
+        " The arm's start is inside an obstacle of the planner's world (the boxes it names): teleop it clear first."
+        if "START_STATE" in msg
+        else ""
+    )
+    return EngineError(
+        "refused",
+        f"cuRobo found no collision-free path to the fridge start pose: {msg}.{hint} -- the arm holds where it is",
+        recoverable=True,
+    )
 
 
 class Capability(CapabilityEngine):
@@ -505,6 +524,7 @@ class Capability(CapabilityEngine):
             hook_force=self.cfg["open_hook_force"],
             hook_firm_deg=self.cfg["open_hook_firm_deg"],
             hook_relax_force_n=self.cfg["open_hook_relax_force_n"],
+            hook_let_go_deg=self.cfg["open_hook_let_go_deg"],
             hook_lineup_m=self.cfg["open_hook_lineup_m"],
             grasp_deeper_m=self.cfg["open_grasp_deeper_m"],
             hook_home_preset=self.cfg["open_hook_home_preset"],
@@ -700,11 +720,11 @@ class Capability(CapabilityEngine):
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS), with panels (capability_ui.RunUI): what it is doing, with
         Stop (it cancels this run as the orchestrator's cancel does: the arm and base stop, then a "Stopped" notice);
-        a wheelchair move it needs (Continue / Stop; the "wheelchair drives" button drives it instead); a recoverable
-        refusal (its reason, the same button to try again, Stop); and how it ended (Done). A failure that may have left
-        the hand on the handle, or any other, is shown with Done only and not retried. Every wait is bounded (Done
-        UI_NOTICE_TIMEOUT_S, a question UI_PROMPT_TIMEOUT_S, then no_answer). With no UI session (no token) nothing is
-        shown or waited for: a move or retry it would ask for ends the goal as the direct action would.
+        a wheelchair move it needs (Continue / Stop); a recoverable refusal (its reason, the same button to try again,
+        Stop); and how it ended (Done). A failure that may have left the hand on the handle, or any other, is shown
+        with Done only and not retried. Every wait is bounded (Done UI_NOTICE_TIMEOUT_S, a question
+        UI_PROMPT_TIMEOUT_S, then no_answer). With no UI session (no token) nothing is shown or waited for: a move or
+        retry it would ask for ends the goal as the direct action would.
 
         An open goes to the start pose first (go_to_start at UI_START_SPEED, then the open, in the one press): the
         open looks from there. Not in commissioning (open_step_through: every motion there is confirmed), and not
@@ -733,7 +753,7 @@ class Capability(CapabilityEngine):
             # commissioning: a close would move the arm at its own speed with no confirmations
             error = EngineError(
                 "commissioning_open_only",
-                "open_step_through is on (commissioning): the UI runs only Open Fridge Door",
+                "open_step_through is on (commissioning): the UI runs only Open Fridge",
                 recoverable=True,
             )
             self._ui_failed(ui, action_id, error)
@@ -1375,7 +1395,7 @@ class Capability(CapabilityEngine):
         ):
             raise EngineError(
                 "step_through_parked_only",
-                "Step-through requires the stationary Open Fridge Door button, with wrist re-look motion disabled.",
+                "Step-through requires the stationary Open Fridge button, with wrist re-look motion disabled.",
                 recoverable=True,
             )
         if action_id == "go_to_start":  # mock too: self.arm's mock plans and moves the mock joints
@@ -1687,6 +1707,18 @@ class Capability(CapabilityEngine):
             latch = self._contact_latch() if execute else ""
             if latch:
                 payload = {**(payload or {}), "contact_stop": latch}
+            short = (getattr(open_door, "LAST_CHECKS", None) or {}).get("hook_short") if action_id == "open" else None
+            if short and short.get("backed_off") and not latch:
+                # the hook let go short of the open band and the arm backed off (and went home): not at the handle
+                raise EngineError(
+                    "door_short",
+                    f"the hook pull ended with the door ~{short['door_deg']:.0f} deg open, outside the 90 to "
+                    f"{open_door.HOOK_ANGLE_DEG + 2:g} deg an open counts"
+                    + (" (the grip on the bar was lost)" if short.get("grip_lost") else "")
+                    + ": the hand let go and the arm backed off the handle",
+                    recoverable=True,
+                    payload=payload,
+                )
             raise EngineError(
                 "stopped",
                 f"the {action_id} stopped short -- the arm holds where it is{self._latch_words(latch)}",
@@ -1757,9 +1789,10 @@ class Capability(CapabilityEngine):
 
     def _go_to_start(self, ctx, execute, speed, note, step=""):
         """Action go_to_start: the arm to start_joints_deg by cuRobo's joint-space plan from where it is, against the
-        robot's world (no fridge: it isn't detected yet). Planned here first, so a dry run says whether it would go
-        and a refusal names the obstacle before anything moves; executing, the driver plans it again from the measured
-        joints and runs it (go_to_joint_config). A refusal or a stop leaves the arm holding where it is."""
+        robot's world (no fridge: it isn't detected yet). A dry run plans it here and says whether it would go;
+        executing, the driver plans it from the measured joints and runs it (go_to_joint_config), with no plan of the
+        node's own first (12-09: one cuRobo plan, ~0.35 s offline, before a move the driver plans again anyway). A
+        refusal names what blocked the plan; a refusal or a stop leaves the arm holding where it is."""
         action_id = "go_to_start"
         target = np.radians(np.asarray(self.cfg["start_joints_deg"], float))
         ctx.checkpoint()
@@ -1777,30 +1810,26 @@ class Capability(CapabilityEngine):
                 world.push([], "go_to_start: the robot's world, no fridge (not detected yet)")
             if self.cfg.get("go_to_start_stepped") and not self.mock:
                 return self._go_to_start_stepped(ctx, execute, target, note, step)
-            ctx.progress(action_id, 0.0, f"planning to the fridge start pose (furthest joint {gap:.0f} deg away)")
-            plan = self.arm.plan_to_joints(list(map(float, target)), list(map(float, q_now)))
-            if not plan.success:
-                msg = " ".join(str(plan.message).split())
-                hint = (
-                    " The arm's start is inside an obstacle of the planner's world (the boxes it names): teleop it "
-                    "clear first."
-                    if "START_STATE" in msg
-                    else ""
-                )
-                raise EngineError(
-                    "refused",
-                    f"cuRobo found no collision-free path to the fridge start pose: {msg}.{hint} -- the arm holds "
-                    "where it is",
-                    recoverable=True,
-                )
-            planned_s = float(plan.t[-1]) if len(plan.t) else 0.0
             if not execute:
+                ctx.progress(action_id, 0.0, f"planning to the fridge start pose (furthest joint {gap:.0f} deg away)")
+                plan = self.arm.plan_to_joints(list(map(float, target)), list(map(float, q_now)))
+                if not plan.success:
+                    raise _start_refused(plan.message)
+                planned_s = float(plan.t[-1]) if len(plan.t) else 0.0
                 done = f"dry run: the fridge start pose plans ({planned_s:.1f} s at full speed); nothing moved"
                 ctx.progress(action_id, 1.0, f"{note}. {done}" if note else done)
                 return {"executed": False, "note": f"{note}. {done}" if note else done}
-            ctx.progress(action_id, 0.1, "moving to the fridge start pose")
+            ctx.progress(action_id, 0.1, f"moving to the fridge start pose (furthest joint {gap:.0f} deg away)")
             scale = max(0.01, rammp_arm.GO_TO_SPEED_SCALE * speed)  # `speed` scales it, as in every fridge run
-            if not self.arm.go_to_joint_config(target, label="go_to_start", speed_scale=scale):
+            try:
+                reached = self.arm.go_to_joint_config(target, label="go_to_start", speed_scale=scale)
+            except ArmRefused as e:  # the driver's plan or its move: the arm holds where it is
+                if "PLANNING_FAILED" in str(e):
+                    raise _start_refused(e) from e
+                raise EngineError(
+                    "stopped", f"the move to the fridge start pose: {e} -- the arm holds where it is", recoverable=True
+                ) from e
+            if not reached:
                 raise EngineError(
                     "stopped",
                     f"the move to the fridge start pose stopped short ({self.arm.last_error}) -- the arm holds where "

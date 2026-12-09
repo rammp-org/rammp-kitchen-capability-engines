@@ -5,14 +5,16 @@ the bar from the front and pivots about it as the door swings. The existing
 `fridge` capability pulls partway, releases, goes around the door, and pushes
 it open. The hook package uses the same `fridge` engine id.
 
-The touchscreen has four buttons, one press each:
+The touchscreen has three buttons, one press each:
 
-| Button id                 | Label                                | What it runs                                                     |
-| ------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
-| `open_door`               | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press        |
-| `open_door_drive`         | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs |
-| `close_door`              | Close Fridge Door                    | `close`, at `close_speed`                                        |
-| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`, at its default settings                            |
+| Button id                 | Label                            | What it runs                                            |
+| ------------------------- | -------------------------------- | ------------------------------------------------------- |
+| `open_door`               | Open Fridge                      | `go_to_start` at speed 1, then `open`, in the one press |
+| `close_door`              | Close Fridge Door                | `close`, at `close_speed`                               |
+| `close_door_with_driving` | Close Fridge Door (with driving) | `close_base`, at its default settings                   |
+
+The hook open keeps the wheelchair still, so it has one button and no driving
+variant. A direct `open` with `drive_base` true is still accepted.
 
 The open looks for the handle from the start pose, so the button goes there
 first; there is no separate button for it. `go_to_start` stays a direct goal,
@@ -33,7 +35,7 @@ The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
 Start one fridge engine per ROS domain. The image uses `allow_execute: false`
 by default. For an attended run with someone at the e-stop, enable
 `allow_execute` in Sheppy's parameter panel. Send `open` with no goal
-options with the arm at the start pose, or press **Open Fridge Door**.
+options with the arm at the start pose, or press **Open Fridge**.
 
 The fragment's defaults are the gen_1_5 chair's: the 30° mount
 (`mount_tilt_deg`), its start pose (`start_joints_deg`) and the kitchenette
@@ -54,6 +56,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                      |
 | `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                            |
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
+| `open_hook_let_go_deg`                           | `45.0`. Grip lost with the door at least this open: let go, back off, go home. Negative: stop.          |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
 | `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
 | `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                    |

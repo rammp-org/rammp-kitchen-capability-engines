@@ -95,6 +95,12 @@ HOOK_RELAX_MAX_FORCE_N = 13.0
 # the arm further than this from the planned stop after the jaws loosen: the rest of the pull is planned again
 HOOK_RELAX_REPLAN_DEG = 0.9  # under planning.START_TOL_DEG; 0.5 re-planned (3-4 s, the arm still) for a 0.6 deg settle
 HOOK_BACK_OFF_M = 0.05
+# A grip lost in the hook pull with the door at least this far open (deg; the grip watch's angle at the loss, else the
+# hand's): the door is past its seal and free, so the jaws open and the arm backs off and goes home as at the pull's
+# end, and the open counts if the door is 90 to HOOK_ANGLE_DEG + 2. None: the arm stops there, the jaws closed, for
+# release_only (as until 12-09). The node's open_hook_let_go_deg. 12-09: grips lost at 82 and 94 deg, 12-08 at 92,
+# each with the door open and the arm then left stopped at the handle.
+HOOK_LET_GO_DEG = None
 # the driver's preset the arm goes to after a completed hook open and its back-off (the node's open_hook_home_preset;
 # '' = stay off the handle). Planned by cuRobo against the open door and the cabinet, pushed first.
 HOOK_HOME_PRESET = ""
@@ -346,6 +352,7 @@ def configure(
     hook_approach_plan_s=None,
     hook_library_refuse=None,
     jaws_on_approach=None,
+    hook_let_go_deg=None,
     hook_lags_deg=None,
     hook_force=None,
     hook_firm_deg=None,
@@ -383,7 +390,7 @@ def configure(
     global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S, LOOK_MAX_AGE_S
     global OPEN_POLICY_S, FRONT_SEARCH_S, SIDE_FIXED_SEARCH_S, HOOK_PREFLIGHT_S, HOOK_LAGS_DEG
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
-    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH
+    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH, HOOK_LET_GO_DEG
     HOOK_HOME_PRESET = str(hook_home_preset)
     P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
@@ -439,6 +446,10 @@ def configure(
         LIBRARY_REFUSE = bool(hook_library_refuse)
     if jaws_on_approach is not None:
         JAWS_ON_APPROACH = bool(jaws_on_approach)
+    if hook_let_go_deg is not None:  # negative: off
+        if not np.isfinite(hook_let_go_deg) or hook_let_go_deg > 180:
+            raise ValueError("open_hook_let_go_deg must be from 0 to 180 deg, or negative for off")
+        HOOK_LET_GO_DEG = float(hook_let_go_deg) if hook_let_go_deg >= 0 else None
     P.configure_planning(
         push_first, release_replan, plan_during_pull, release_reuse_m, push_point_deg, replan_while_releasing
     )
@@ -1587,6 +1598,20 @@ class GripLost(Refused):
     """The bar left the jaws during the pull (pull_checks.GripWatch) and the arm was stopped."""
 
 
+def save_lost_door_angle(watch, hand_deg, sign):
+    """Before a GripLost in the hook pull: the door file's door_open_deg to where the door had got -- the grip watch's
+    angle when the jaws lost the bar (the door is free from there), else the hand's at the stop (`hand_deg`). Neither
+    valid: the file is left as it is. Returns the angle saved, or None."""
+    lost = None if watch.lost is None else watch.lost.get("door_deg")
+    deg = abs(float(lost)) if lost is not None and np.isfinite(lost) else float(hand_deg)
+    if not np.isfinite(deg):
+        say("  door file: no valid door angle at the grip loss -- left as it was")
+        return None
+    save_door_geometry(door_open_deg=float(np.clip(deg, 0.0, 180.0)), open_sign=sign)
+    say(f"  door file: the door ~{deg:.0f} deg open, where the grip was lost")
+    return deg
+
+
 def note_pull(plan, deg, watch, trace):
     """LAST_CHECKS["pull"]: what the pull showed about the door (door_check reads it when the open ends)."""
     door = plan["door"]
@@ -2038,6 +2063,22 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
             say("  hook: the fingers reopened during the pull -- the hand is not holding the handle")
             return False
         if watch.lost is not None or watch.is_empty(closure):
+            # the door file first: the angle the door had reached, so release_only backs off against it and a close
+            # sees the door open, not the firm pull's HOOK_FIRM_DEG (12-09: a close refused at "open only ~8 deg")
+            lost_deg = save_lost_door_angle(watch, inferred, model.df.sign)
+            if HOOK_LET_GO_DEG is not None and lost_deg is not None and lost_deg >= HOOK_LET_GO_DEG:
+                # the door is open and free (12-09: 82 and 94 deg, the arm then left stopped at the handle): let go
+                # and back off as at the pull's end, the back-off planned again from where the arm stopped
+                say(
+                    f"  {watch.words()}, the door ~{lost_deg:.0f} deg open (at least open_hook_let_go_deg "
+                    f"{HOOK_LET_GO_DEG:g}): the jaws open and the arm backs off, as at the pull's end"
+                )
+                note_pull(plan, lost_deg, watch, arc)
+                plan["hook_short"] = not 90.0 <= lost_deg <= HOOK_ANGLE_DEG + 2
+                plan["hook_grip_lost_deg"] = float(lost_deg)
+                plan["after"].replan = True
+                P._release(ai, early=fast, hold=True)
+                return True
             raise GripLost(
                 f"{watch.words()} during the hook pull. The arm stopped; the jaws are closed on nothing and the door "
                 "is free. Check the door, then send the open with release_only true to open the jaws and back off."
@@ -2887,7 +2928,16 @@ def run(
                 P.FINAL_ANGLE_DEG = float(load_door()["door_open_deg"])
             verified = door_check(90.0)
             if plan.get("hook_short"):
-                say("Hook pull ended outside 90 to 96 deg: the hand let go and backed off; the open does not count.")
+                lost = plan.get("hook_grip_lost_deg")
+                deg = float(lost if lost is not None else load_door()["door_open_deg"])
+                # the node's error: the hand let go and the arm backed off (and went home), not a stop at the handle
+                LAST_CHECKS["hook_short"] = dict(door_deg=deg, grip_lost=lost is not None, backed_off=bool(ok))
+                say(
+                    f"Hook pull ended with the door ~{deg:.0f} deg open, outside 90 to {HOOK_ANGLE_DEG + 2:g}"
+                    + (" (the grip was lost)" if lost is not None else "")
+                    + f": the hand let go and {'backed off' if ok else 'the back-off stopped short'}; "
+                    "the open does not count."
+                )
                 return False
             return ok and verified
         if ok and not P.NEXT_STEP:  # an open still waiting for its wheelchair move has not pushed yet
