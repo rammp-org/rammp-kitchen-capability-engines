@@ -173,6 +173,24 @@ def reversed_path(rec, slow: float = 1.0, last_s: float | None = None):
     return JointPath(True, "", tr, qr, qd)
 
 
+def replay_paced(rec, lv, T_cam_G):
+    """reversed_path's joints (every REPLAY_EVERY-th tick reversed) paced by paced_joint_path:
+    the tool (the chain's FK, `lv`'s camera with T_cam_G from the tool) at most
+    routes.NEAR_ITEM_MPS, every joint at most LINE_JOINT_RAD_S, trapezoidal. None without a chain
+    or with fewer than 2 points."""
+    if lv is None or T_cam_G is None or len(rec) < 2:
+        return None
+    q = np.array([r[1] for r in rec], dtype=float)
+    idx = sorted(set(range(0, len(q), REPLAY_EVERY)) | {len(q) - 1})
+    q = q[idx][::-1]
+    p = (lv.cameras(q) @ np.asarray(T_cam_G, dtype=float))[:, :3, 3]
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
+    # a joint turning where the tool stands still still takes its time (paced by its joints)
+    s = s + np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(q, axis=0)), axis=1))] * 1e-6
+    return paced_joint_path(list(zip(s, q, strict=True)), q[0], routes.NEAR_ITEM_MPS,
+                            LINE_JOINT_RAD_S)  # fmt: skip
+
+
 def joint_line(qs, dt_step: float):
     """Joints `qs` (every ~2 cm of a line, in order) as a JointPath, dt_step s apart, the first
     and the last step twice as long (gentle ends), still at both ends."""
@@ -1800,13 +1818,21 @@ class ApproachViews:
         except Exception as exc:  # noqa: BLE001 -- the stop's own error goes up
             self._log.error(f"{label}: no relief move ({exc!r}): the arm holds")
 
-    def _replay(self, rec, label):
+    def _replay(self, rec, label, paced=False):
         """Send `rec` ((t, joints) as the arm went, joints unwrapped) reversed as one joint
         trajectory at approach_exit_speed_mps / approach_speed_mps of its own pace, shifted by
         whole turns to the driver's wrapped joints (same_turn), through _execute (the
         180-degree guard). Refused (raises, nothing sent) when the arm is more than REPLAY_TOL_RAD
-        from where the recording ends."""
-        path = reversed_path(rec, self.p.speed / max(self.p.exit_speed, 1e-3))
+        from where the recording ends. `paced` (the gripper empty): the same joints paced
+        trapezoidally at the way back's limits instead (replay_paced: the tool at most
+        routes.NEAR_ITEM_MPS, the move out's onto the item, every joint at most LINE_JOINT_RAD_S,
+        every way back's)."""
+        path = None
+        if paced:
+            path = replay_paced(rec, getattr(self._v, "_level", None),
+                                getattr(self._v, "_T_cam_G", None))  # fmt: skip
+        if path is None:
+            path = reversed_path(rec, self.p.speed / max(self.p.exit_speed, 1e-3))
         if path is None:
             return
         q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
@@ -2485,8 +2511,8 @@ class ApproachViews:
             if way is None:
                 raise stopped(f"retreat: no way back with the {item.cls}: {info}") from exc
             self._replay(way, "approach: the stopped grab, reversed (holding)")
-        else:
-            self._replay(rec, "approach: the stopped grab, reversed")
+        else:  # nothing in the fingers: at the way back's pace (reviewer 12-09: 8 cm in 9.7 s)
+            self._replay(rec, "approach: the stopped grab, reversed", paced=True)
         self._unaim()
 
     def _settle(self):

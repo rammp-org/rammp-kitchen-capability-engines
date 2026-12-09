@@ -801,7 +801,7 @@ def test_a_take_outs_miss_backs_out_the_way_it_went_not_as_holding(why, holding,
     a._show_phase = lambda item, phase: None
     a._unaim = lambda: None
     a._lift = lambda: 0.02
-    a._replay = lambda way, label: replayed.append(label)
+    a._replay = lambda way, label, paced=False: replayed.append(label)
     monkeypatch.setattr(bf.ap, "grab_return", lambda *a: ([(0.0, np.zeros(7))], ""))
     grec = types.SimpleNamespace(
         rec=[(0.0, np.zeros(7), np.zeros(3)), (1.0, np.ones(7), np.ones(3))]

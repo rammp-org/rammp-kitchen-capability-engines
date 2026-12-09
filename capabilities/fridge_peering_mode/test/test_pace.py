@@ -97,3 +97,26 @@ def test_the_carry_holds_its_tool_speed_joint_speed_and_acceleration_and_says_wh
     assert binds["tool"] > 0.2 and binds["joints"] > 0.3 and binds["accel"] > 0.0
     assert abs(binds["tool"] + binds["joints"] + binds["accel"] - 1.0) < 1e-9
     assert "the tool at most 0.20 m/s binds" in bf.binds_text(binds, 0.20, 0.65, 0.35)
+
+
+class Chain:
+    """A stand-in chain: the tool 0.5 m out along J1's turn (FK of the first joint only)."""
+
+    def cameras(self, q):
+        q = np.atleast_2d(q)
+        T = np.tile(np.eye(4), (len(q), 1, 1))
+        T[:, 0, 3], T[:, 1, 3] = 0.5 * np.cos(q[:, 0]), 0.5 * np.sin(q[:, 0])
+        return T
+
+
+def test_an_empty_grippers_way_back_out_of_a_stopped_grab_is_paced_at_the_way_backs_limits():
+    t = np.linspace(0.0, 4.5, 226)  # an 8 cm push at 2 cm/s, recorded at 50 Hz
+    q = np.zeros((226, 7))
+    q[:, 0] = np.linspace(0.0, 0.16, 226)  # 0.5 m x 0.16 rad: 8 cm of tool travel
+    rec = list(zip(t, q, strict=True))
+    path = bf.replay_paced(rec, Chain(), np.eye(4))
+    assert np.allclose(path.q[0], q[-1]) and np.allclose(path.q[-1], q[0])  # reversed
+    assert path.t[-1] < 2.0  # 8 cm at most 0.10 m/s, trapezoidal (was 9.7 s)
+    v = 0.5 * np.max(np.abs(np.diff(path.q[:, 0]) / np.diff(path.t)))
+    assert v <= routes.NEAR_ITEM_MPS + 1e-3
+    assert bf.replay_paced(rec, None, None) is None  # no chain: the slow replay, as before
