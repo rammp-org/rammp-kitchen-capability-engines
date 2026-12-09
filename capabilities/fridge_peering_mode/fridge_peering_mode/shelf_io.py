@@ -14,7 +14,10 @@
              without the UI (standalone, the twin). show_drive / show_backoff: the grab
              pipeline's chair guides (drive_guide.py) on the feed and the panel. grab_step /
              grab_move and the screens shown: the grab's progress (grab_progress.GrabTracker:
-             Reach -> Grasp -> Carry, the ETA, "Resuming…") for the feed.
+             Reach -> Grasp -> Carry, the ETA, "Resuming…") for the feed; grab_doing and
+             grab_preview what the robot does while the arm is still and the candidate paths it
+             tries (reviewer-10); route_badge a word on an item's label before Grab ("drive
+             +12 cm": the route cache found it past the reach).
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
              still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
              instead, the row's boxes and the crop made on it every frame (pan.live_view), so the
@@ -31,6 +34,9 @@
              During a grab (set_grab) every frame also carries the grab's progress: the target's
              reticle projected with that frame's camera pose, the steps, the ETA; it is redrawn
              every tick even when the camera's stream pauses, so the feed never looks frozen.
+             It starts with the action, before the fridge is measured (say(): "Homing arm…",
+             "Measuring fridge…" over the live image and the scan line; set_front() once the
+             front is held), so the user sees the camera from the tap.
 
 Nothing here commands the arm.
 """
@@ -53,7 +59,7 @@ from . import annotate, pan
 from . import drive_guide as dg
 from . import grab_progress as gp
 from . import items as itm
-from .shelf_grab import shown_name
+from .shelf_grab import route_of, shown_name
 from .shelf_view import (
     ADJUST,
     BACK_OUT,
@@ -68,6 +74,7 @@ from .shelf_view import (
     RETRY,
     SCANNING,
     TILT,
+    Screen,
 )
 
 STOP_ID = "stop"
@@ -90,6 +97,9 @@ LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (proj
 STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
 STAGES_LOG_S = 10.0  # the per-stage times logged this often while the feed runs
 POLL_S = 0.05  # the UI's events read this often (poll_ui_event keeps only the latest)
+READY_TITLE = "Getting ready"  # the feed's title before the session (ShelfFeed.say)
+HOMING = "Homing arm…"
+MEASURING = "Measuring fridge…"
 TAP_RADIUS_PX = 32.0  # a tap this close to a box (px of the 720 px frame) still picks it
 RIPPLE_S = 0.5  # a tap's ripple on the feed (ramms_ui_tools.taps.RIPPLE_S)
 WORKER_WAIT_S = 5.0  # the feed's first frames wait this long for the render worker to be up
@@ -299,6 +309,20 @@ class RosIo:
         """A trajectory of `seconds` was sent now (move_guard's check): the ETA counts it down."""
         self.grab.move(seconds, label)
 
+    def grab_doing(self, label: str = "", sweep: bool = False) -> None:
+        """What the robot does while the arm is still ("Plotting path…", "Finding blue
+        handle…"; `sweep`: the camera is being read), in the grab's pill (GrabTracker.doing)."""
+        self.grab.doing(label, sweep)
+
+    def grab_preview(self, pts_S, state, what="path", k=0, n=0, reason="", item_id=None) -> None:
+        """A candidate the grab is trying, on the feed (GrabTracker.preview): read-only."""
+        self.grab.preview(pts_S, state, what, k, n, reason, item_id)
+
+    def route_badge(self, item_id=None, text: str = "") -> None:
+        """A badge on an item's label before Grab ("drive +12 cm"); item_id None: none left."""
+        if self._feed is not None:
+            self._feed.set_badge(item_id, text)
+
     def _track(self, screen) -> None:
         """The grab's progress from the screens: the Grab press (shelf view's GRABBING) starts
         Reach on the selected item; choosing, scanning or letting go ends it; going home ends it
@@ -306,7 +330,7 @@ class RosIo:
         phase, g = screen.phase, self.grab
         if phase == GRABBING and not g.active:
             sel = next((i for i in screen.items if i.item_id == screen.selected), None)
-            g.begin(sel)
+            g.begin(sel, None if sel is None else route_of(sel))
         elif phase in (CHOOSING, SCANNING, LET_GO) or (phase == EXITING and g.current != gp.CARRY):
             g.end()
         elif phase == HELD:
@@ -474,6 +498,8 @@ class ShelfFeed:
         self._sparkles = bool(cfg.get("feed_scan_sparkles", False))
         self._guide = None  # a drive_guide.DriveGuide drawn over the screen (set_guide)
         self._grab = None  # a grab_progress.GrabTracker: the grab's progress (set_grab)
+        self._sweep = False  # the grab's camera being read (its hud): the scan line this frame
+        self._badges = {}  # item_id -> a word on its label ("drive +12 cm": set_badge)
         self._ripple = None  # (frame point, hit, monotonic) of the last tap
         self._shown = None  # (Layout, ((item_id, xyxy source px), ...)) of the last frame drawn
         self._decoded = (None, None, False)  # (source msg, array, bgr): a still decoded once
@@ -484,6 +510,27 @@ class ShelfFeed:
     def set(self, screen) -> None:
         with self._lock:
             self._screen = screen
+
+    def set_front(self, front) -> None:
+        """The fridge front the items are boxed in (the feed starts before it is measured)."""
+        self._front = front
+
+    def say(self, text: str, title: str = READY_TITLE) -> None:
+        """Before the session (the action's start: homing, measuring the fridge): the live wrist
+        image, the scan line and `text` in the message pill, so the feed is live from the tap
+        (reviewer-10 §1.1) instead of blank until the scan."""
+        self.set(Screen(SCANNING, title=title, message=text))
+
+    def set_badge(self, item_id=None, text: str = "") -> None:
+        """A word or two added to `item_id`'s label ("drive +12 cm": the route cache found it past
+        the arm's reach, P5(b)); "" removes it; item_id None removes them all."""
+        with self._lock:
+            if item_id is None:
+                self._badges = {}
+            elif text:
+                self._badges = {**self._badges, str(item_id): str(text)}
+            else:
+                self._badges = {k: v for k, v in self._badges.items() if k != str(item_id)}
 
     def set_guide(self, guide) -> None:
         """A chair guide (drive_guide.DriveGuide) drawn over every screen; None: none."""
@@ -724,9 +771,14 @@ class ShelfFeed:
         ov = annotate.Overlay(layers=layers)
         if screen is not None:
             sel, labels = screen.selected, dict(getattr(screen, "labels", ()) or ())
+            badges = self._badges
             ov = annotate.Overlay(
                 boxes=tuple(
-                    annotate.Box(b, labels.get(i.item_id) or shown_name(i), i.item_id == sel)
+                    annotate.Box(
+                        b,
+                        labels.get(i.item_id) or badged(shown_name(i), badges.get(i.item_id)),
+                        i.item_id == sel,
+                    )  # fmt: skip
                     for i, b in boxes
                 ),
                 title=screen.title,
@@ -759,15 +811,27 @@ class ShelfFeed:
             return ()
         out = list(hud.layers(eta=guide is None))
         item = None if g.current == gp.CARRY else g.item
-        if item is not None and self._front is not None and image is not None:
+        paths = hud.path is not None or hud.ghost is not None
+        if (item is not None and self._front is not None or paths) and image is not None:
             if T is None and info is not None:
                 T, K = self._T_at(image), _K(image, info)
                 if T is None:
                     T = self._T_cam_S(image)
             if T is not None and K is not None:
-                r = gp.reticle(item, self._front, T, K)
-                if r is not None:
-                    out.insert(0, r)
+                if item is not None and self._front is not None:
+                    r = gp.reticle(item, self._front, T, K)
+                    if r is not None:
+                        out.insert(0, r)
+                # the candidate paths (reviewer-10 §2), projected with this frame's pose
+                if hud.ghost is not None:
+                    runs = gp.project_path(hud.ghost[0], T, K)
+                    if runs:
+                        out.insert(0, gp.PathPreview(runs, gp.REJECTED, hud.ghost[1]))
+                if hud.path is not None:
+                    runs = gp.project_path(hud.path[0], T, K)
+                    if runs:
+                        out.insert(0, gp.PathPreview(runs, hud.path[1], hud.path[2]))
+        self._sweep = hud.sweep
         return tuple(out)
 
     def _rippling(self) -> bool:
@@ -787,10 +851,14 @@ class ShelfFeed:
         times["source"], t = _lap(t)
         boxes = self.boxes(image, info, screen, T, K, None if view is None else view.boxes)
         ov = self.overlay(image, info, screen, boxes=boxes)
+        self._sweep = False
         grab = self.grab_layers(image, info, T, K, self._guide)
         if grab:
             banner = any(isinstance(x, gp.StatusPill) for x in grab)
             ov = replace(ov, layers=ov.layers + grab, message="" if banner else ov.message)
+            if self._sweep and ov.scanning is None:  # the camera being read: the scan line
+                phase = (time.monotonic() % SCAN_PERIOD_S) / SCAN_PERIOD_S
+                ov = replace(ov, scanning=phase, scan_text="")
         if screen is not None:
             full = (0, 0, arr.shape[1], arr.shape[0])
             if view is not None:  # live: the crop made on this frame, followed smoothly
@@ -836,6 +904,11 @@ def _K(image, info) -> np.ndarray:
     K[0, :] *= image.width / float(info.width or image.width)
     K[1, :] *= image.height / float(info.height or image.height)
     return K
+
+
+def badged(label: str, badge: str | None) -> str:
+    """An item's label with its badge ("can · drive +12 cm"), or the label alone."""
+    return f"{label} · {badge}" if badge else label
 
 
 def pick_box(boxes, xy, radius: float = 0.0):

@@ -395,7 +395,7 @@ def cup_libs(arm, lib):
     return types.SimpleNamespace(**vars(lib), pm=pm, cw=cw, take_out=to)
 
 
-def run_cup(execute=True, seat_at=0.52, plan_ok=True, look_ok=True, psi=0.0):
+def run_cup(execute=True, seat_at=0.52, plan_ok=True, look_ok=True, psi=0.0, ctx=None):
     front = near(0.2)
     c = cup(front=front)
     arm = CupArm(seat_at, plan_ok)
@@ -408,7 +408,7 @@ def run_cup(execute=True, seat_at=0.52, plan_ok=True, look_ok=True, psi=0.0):
         return (look_at(c, [], front), "") if look_ok else (None, "SAM 3 did not answer in 20 s")
 
     world = World()
-    kw = dict(front=front, cfg={**sg.PARAMS, **CFG}, arm=arm, ctx=Ctx(), log=lambda s: None,
+    kw = dict(front=front, cfg={**sg.PARAMS, **CFG}, arm=arm, ctx=ctx or Ctx(), log=lambda s: None,
               world=world, execute=execute, libs=fake_libs(arm), look=look,
               cup_libs=libs)  # fmt: skip
     return (lambda: sg.grab_selected(c, **kw)), arm, libs, looked, world
@@ -460,6 +460,40 @@ def test_refusals_move_nothing(kw, words):
     assert not [e for e in arm.events if e[0] not in ("plan", "gripper")] and np.allclose(arm.q, 0)
     if kw.get("look_ok", True):  # closed from the look on, then back to where they were
         assert [e for e in arm.events if e[0] == "gripper"] == [("gripper", 0.9), ("gripper", 0.0)]
+
+
+class PreviewCtx(Ctx):
+    """The pipeline's _GrabCtx as far as a strategy sees it: preview() records."""
+
+    def __init__(self):
+        super().__init__()
+        self.previews = []
+
+    def preview(self, pts, state, what="path", k=0, n=0, reason=""):
+        self.previews.append((state, what, k, n, reason, None if pts is None else len(pts)))
+
+
+@pytest.mark.parametrize("plan_ok", [True, False])
+def test_each_arm_shape_tried_shows_on_the_feed_and_changes_nothing(plan_ok):
+    """reviewer-10 §2: every arm shape the cup's search tries is previewed (the gripper's way in
+    from drinking's pre, the same for every shape) and its end said: refused with its reason, or
+    taken; the grab's own checks and result are the same as without the preview."""
+    ctx = PreviewCtx()
+    go, arm, libs, _, _ = run_cup(execute=False, plan_ok=plan_ok, ctx=ctx)
+    go_plain, _, libs_plain, _, _ = run_cup(execute=False, plan_ok=plan_ok)
+    if plan_ok:
+        assert go()["executed"] is False and go_plain()["executed"] is False
+        assert ctx.previews[-1][0] == "accepted"
+    else:
+        with pytest.raises(sg.GrabRefused):
+            go()
+        with pytest.raises(sg.GrabRefused):
+            go_plain()
+        assert [p[0] for p in ctx.previews[:2]] == ["trying", "rejected"]
+        assert "GRAPH_FAIL" in ctx.previews[1][4]
+    assert ctx.previews[0][:2] == ("trying", "arm shape") and ctx.previews[0][3] >= 1
+    assert all(p[5] in (3, 4) for p in ctx.previews)  # pre, in, up (and the gripper now)
+    assert libs.pm.checked == libs_plain.pm.checked
 
 
 def test_a_dry_run_plans_only():

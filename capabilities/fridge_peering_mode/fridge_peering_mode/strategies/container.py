@@ -464,6 +464,7 @@ class ContainerStrategy:
                 "container? "
                 "Choose it again"
             )
+        ctx.progress("plan", 0.0, f"{cls.capitalize()}: planning the grasp on its brim")
         yaw, skew = approach_yaw(centre, tool, front)
         edge = brim.point_facing(yaw)
         d = brim_offset(front, cfg)

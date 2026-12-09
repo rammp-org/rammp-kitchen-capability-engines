@@ -27,6 +27,26 @@ A banner ("Resuming…", the toolkit's StatusPill: a SUCCESS tick on slate) show
 drive guide's chair stops in its band until the arm's next step starts (at most BANNER_S), so the
 hand-over from the user's driving to the arm's motion is never a silent pause.
 
+Perceived speed (reviewer-10): where the arm sits still the pill says what the robot is doing.
+
+    doing       a sub-phase label in place of the step's name ("Plotting path…", "Finding blue
+                handle…", "Planning handle grasp…", "Re-checking item…"), with the scan line
+                swept over the image while the camera is being read (SAM 3, the brim detector);
+                cleared by the next trajectory, the next step or the hold
+    preview     the candidate paths the grab is trying, projected on the live wrist feed (the
+                camera at the look-at looks down the approach corridor): a marching dashed line
+                while one is checked ("Checking path 2/4…"), the one refused fading out under a
+                short reason ("Near lap · trying 3/4"), the one taken solid ("Path clear")
+                then a faint rail the arm follows; chips (one dot per candidate) for a search
+                whose moves are behind the camera (the carry's turns). The engine passes a few
+                tool points in arm_mount (FK it has already done) with a lock swap; the feed
+                projects them every frame with that frame's camera pose (PathPreview, a picklable
+                layer). Read-only: nothing here changes what is planned or sent.
+
+Per-route typical lengths (TYPICAL_BY_ROUTE): the merged flow_timing (12-09, int/out/final): Reach
+from the press (its compute and the move out), Grasp from the move out's end to the raise, Carry
+the carry home.
+
 GrabTracker is the state (thread-safe: the engine's threads write, the feed's thread reads); it
 draws nothing. Pure: numpy and the toolkit, no ROS.
 """
@@ -34,6 +54,7 @@ draws nothing. Pure: numpy and the toolkit, no ROS.
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -42,7 +63,7 @@ import cv2
 import numpy as np
 from ramms_ui_tools import style
 from ramms_ui_tools.parking import StatusPill
-from ramms_ui_tools.progress import Checklist, WaitPill
+from ramms_ui_tools.progress import BOTTOM, TOP, Checklist, WaitPill
 from ramms_ui_tools.render import Z_BOXES
 
 from . import items as itm
@@ -50,13 +71,294 @@ from . import items as itm
 REACH, GRASP, CARRY = "reach", "grasp", "carry"
 STEP_IDS = (REACH, GRASP, CARRY)
 STEPS = ("Reach", "Grasp", "Carry")  # the Checklist's words
-# each step's typical length (s), for the parts no trajectory plans: the medians of snorlax 12-09's
-# baseline runs (timing/baseline-runs.csv): route_s 17.0; preik_s 9.1 + grasp_moves_s 6.5 + close_s
-# 2.0; home_s 6.7. Only used between trajectories: a planned one's own seconds win.
-TYPICAL_S = {REACH: 17.0, GRASP: 17.6, CARRY: 6.7}
+# each step's typical length (s), for the parts no trajectory plans, per grab (shelf_grab.CAN, CUP,
+# TAKE_OUT): the merged flow_timing (int/out/final/flow_timing.json, 12-09): Reach the press's
+# compute + the move out (can 0.67 + 7.82, cup 1.37 + 6.04, container 2.88 + 8.20), Grasp the move
+# out's end to the raise (can's push, close, raise; the cup's look, handle find, arm shape, insert,
+# lock, lift; the container's take-out plan and moves), Carry the carry home. Only used between
+# trajectories: a planned one's own seconds win. (Snorlax 12-09's baseline medians, 17.0 / 17.6 /
+# 6.7, were before the speed work: a 6.5 s can grasp read "~18 s left".)
+TYPICAL_BY_ROUTE = {
+    "can": {REACH: 8.5, GRASP: 6.6, CARRY: 8.4},
+    "cup_handle": {REACH: 7.4, GRASP: 23.3, CARRY: 7.3},
+    "take_out": {REACH: 11.1, GRASP: 11.3, CARRY: 6.3},
+}
+TYPICAL_S = {REACH: 8.5, GRASP: 11.3, CARRY: 7.3}  # a grab of no known route: the routes' medians
 BANNER_S = 4.0  # "Resuming…" stays at most this long when no step follows
 RESUMING = "Resuming…"
 Z_RETICLE = Z_BOXES + 1  # over the boxes, under the bands and the pills
+Z_PATH = Z_BOXES + 0.5  # a path preview: over the boxes, under the reticle
+
+# ---- perceived speed (reviewer-10): what the robot is doing while the arm is still
+PLOTTING = "Plotting path…"  # the press's route compute (not cached yet)
+RECHECKING = "Re-checking item…"  # recovery's wrist look
+LOOK_LABELS = {  # the strategy's own wrist look at the pre-look, by route (shelf_grab's)
+    "cup_handle": "Finding blue handle…",
+    "take_out": "Finding rim…",
+    "can": "Looking at the can…",
+}
+# the path preview's states (GrabTracker.preview)
+TRYING, REJECTED, ACCEPTED, RAIL = "trying", "rejected", "accepted", "rail"
+PREVIEW_STATES = (TRYING, REJECTED, ACCEPTED, RAIL)
+PREVIEW_PTS = 16  # tool points kept of a candidate (downsampled)
+NEAR_M = 0.08  # a path is clipped where it comes nearer the camera than this (its near plane)
+REJECT_S = 0.35  # a refused candidate fades out over this
+REJECT_LABEL_S = 0.8  # ... its reason stays in the pill at least this long (four words, read)
+ACCEPT_S = 0.4  # the candidate taken: solid, "Path clear", for this long; then a rail
+RAIL_ALPHA = 0.45  # the rail's opacity
+RAIL_EASE_S = 0.25  # solid to rail over this
+MARCH_PX_S = 60.0  # the trying dashes march toward the item this fast (px at 720)
+DASH_PX, GAP_PX = 20.0, 14.0  # the dashes (px at 720)
+PATH_CLEAR = "Path clear"
+
+
+def short_reason(why: str) -> str:
+    """Two or three words for a refused candidate, from its why (the body check's "<link> 2.0 cm
+    from <body> (needs ...)", the IK's, the planner's): "Near lap", "Near forearm", "Out of
+    reach", ... The full why is logged."""
+    w = str(why).lower()
+    body = re.findall(r"cm from ([^(;]+)", w)  # what the arm came too near (not the arm's link)
+    for part in body:
+        for keys, words in (
+            (("forearm",), "Near forearm"),
+            (("lap",), "Near lap"),
+            (("seat",), "Near seat"),
+            (("person", "user", "torso", "head", "knee", "leg", "chest"), "Near you"),
+        ):
+            if any(k in part for k in keys):
+                return words
+    if body:
+        return "Too tight"
+    for keys, words in (
+        (("past the guided", "no local ik", "no ik", "can't reach", "out of reach"),
+         "Out of reach"),
+        (("jump", "flip", "free-spinning"), "Joint flip"),
+        (("limit",), "Joint limit"),
+        (("curobo", "no plan"), "No plan"),
+        (("fridge", "wall", "shelf", "door", "collid", "clear"), "Too tight"),
+    ):  # fmt: skip
+        if any(k in w for k in keys):
+            return words
+    return "Blocked"
+
+
+def drive_badge(excess_m: float) -> str:
+    """The badge on the label of an item the route cache found `excess_m` past the guided route's
+    reach (P5(b)): the cm the chair drives in (the refusal's own number, routes.plan's why)."""
+    return f"drive +{max(1, round(float(excess_m) * 100.0))} cm"
+
+
+def phase_label(phase: str, message: str = "") -> tuple | None:
+    """(label, sweep) for a strategy's progress(phase, message) as the pipeline sees it: the
+    label for the still parts of a grasp ("Finding rim…", "Planning handle grasp…"), sweep true
+    while a detector reads the camera; ("", False) for a moving phase (its trajectory's ETA says
+    it); None for a phase it doesn't know (leave the pill as it is)."""
+    m = str(message).lower()
+    if phase == "detect":
+        return "Finding rim…" if "brim" in m or "rim" in m else "Looking at it…", True
+    if phase == "plan":
+        if "handle" in m:
+            return "Planning handle grasp…", False
+        if "take-out" in m or "take out" in m:
+            return "Planning take-out…", False
+        if "brim" in m or "rim" in m:
+            return "Planning rim grasp…", False
+        return "Planning grasp…", False
+    if phase in ("approach", "grasp", "raise", "lift"):
+        return "", False
+    return None
+
+
+def project_path(pts_S, T_cam_S, K, near: float = NEAR_M) -> tuple:
+    """The 3D polyline pts_S (N x 3, arm_mount) on an image whose camera is at T_cam_S (S to the
+    optical frame) with intrinsics K: ((u, v), ...) runs in source px, the polyline clipped where
+    it comes nearer the camera than `near` (m; a segment crossing it cut there, so a path from
+    behind the camera starts at the image's edge). () when nothing is in front."""
+    P = np.asarray(pts_S, dtype=float).reshape(-1, 3)
+    if len(P) < 2:
+        return ()
+    T = np.asarray(T_cam_S, dtype=float)
+    C = P @ T[:3, :3].T + T[:3, 3]
+    runs, run = [], []
+    for a, b in zip(C[:-1], C[1:]):  # noqa: B905 -- equal lengths
+        za, zb = float(a[2]), float(b[2])
+        if za < near and zb < near:
+            if len(run) > 1:
+                runs.append(run)
+            run = []
+            continue
+        if za < near:  # entering: cut at the plane
+            a = a + (b - a) * ((near - za) / (zb - za))
+        if zb < near:  # leaving
+            b = a + (b - a) * ((near - float(a[2])) / (zb - float(a[2])))
+        if not run:
+            run = [a]
+        run.append(b)
+        if zb < near:
+            runs.append(run)
+            run = []
+    if len(run) > 1:
+        runs.append(run)
+    out = []
+    lim = 2.0e4  # px: cv2's anti-aliased lines take coordinates under 2^15
+    for r in runs:
+        Q = np.asarray(r, dtype=float)
+        u = np.clip(K[0, 0] * Q[:, 0] / Q[:, 2] + K[0, 2], -lim, lim)
+        v = np.clip(K[1, 1] * Q[:, 1] / Q[:, 2] + K[1, 2], -lim, lim)
+        out.append(tuple((float(x), float(y)) for x, y in zip(u, v)))  # noqa: B905
+    return tuple(out)
+
+
+def _resample(pts: np.ndarray, step: float) -> tuple:
+    """(points every `step` px along the polyline, their arc lengths)."""
+    d = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    s = np.r_[0.0, np.cumsum(d)]
+    if s[-1] <= 0.0:
+        return pts[:1], s[:1]
+    n = max(2, int(np.ceil(s[-1] / step)) + 1)
+    t = np.linspace(0.0, s[-1], n)
+    return np.stack([np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])], axis=1), t
+
+
+@dataclass(frozen=True)
+class PathPreview:
+    """A candidate path on the image (GrabTracker.preview, projected by the feed): `runs` of
+    SOURCE px points from the gripper toward the item. TRYING: dashes marching toward the item
+    (ROLE_PROGRESS on a dark edge: the system working); REJECTED: the dashes in the quieter text
+    colour, fading out over REJECT_S; ACCEPTED: solid for ACCEPT_S, then easing into a RAIL (the
+    same line at RAIL_ALPHA) the arm follows. A dot marks the end. No yellow (that is the item's,
+    the reticle), no status colour on the image (STYLE_GUIDE.md): the words in the pill say it."""
+
+    runs: tuple
+    state: str = TRYING
+    age_s: float = 0.0
+    z: float = Z_PATH
+
+    def alpha(self) -> float:
+        if self.state == REJECTED:
+            return max(0.0, 1.0 - self.age_s / REJECT_S)
+        if self.state == RAIL:
+            return RAIL_ALPHA
+        if self.state == ACCEPTED and self.age_s > ACCEPT_S:
+            f = min(1.0, (self.age_s - ACCEPT_S) / RAIL_EASE_S)
+            return 1.0 - (1.0 - RAIL_ALPHA) * f
+        return 1.0
+
+    def draw(self, canvas, layout) -> None:
+        a = self.alpha()
+        if a <= 0.02 or not self.runs:
+            return
+        lines = []
+        for r in self.runs:
+            P = np.array([layout.to_frame(p) for p in r], dtype=float)
+            if len(P) > 1:
+                lines.append(P)
+        if not lines:
+            return
+        allp = np.vstack(lines)
+        pad = canvas.px(16)
+        x0 = max(0, int(np.floor(allp[:, 0].min())) - pad)
+        y0 = max(0, int(np.floor(allp[:, 1].min())) - pad)
+        x1 = min(canvas.w, int(np.ceil(allp[:, 0].max())) + pad)
+        y1 = min(canvas.h, int(np.ceil(allp[:, 1].max())) + pad)
+        if x1 <= x0 or y1 <= y0:
+            return
+        roi = canvas.img[y0:y1, x0:x1]
+        dst = roi if a >= 0.999 else roi.copy()
+        ink = style.ROLE_TEXT_SECONDARY if self.state == REJECTED else style.ROLE_PROGRESS
+        rail = self.state == RAIL or (self.state == ACCEPTED and self.age_s > ACCEPT_S)
+        t = max(2, canvas.px(5))
+        edge = 0 if rail else t + max(2, canvas.px(4))
+        dash = self.state in (TRYING, REJECTED)
+        shift = 4  # sub-pixel points: the dashes march smoothly
+        k = float(1 << shift)
+        dark, c = canvas.c(style.DARK_TEXT), canvas.c(ink)
+        for P in lines:
+            Q = P - (x0, y0)
+            if dash:
+                period = canvas.px(DASH_PX) + canvas.px(GAP_PX)
+                pts, s = _resample(Q, max(1.0, canvas.px(3)))
+                off = (self.age_s * canvas.px(MARCH_PX_S)) if self.state == TRYING else 0.0
+                on = ((s - off) % period) < canvas.px(DASH_PX)
+                segs, cur = [], []
+                for p, o in zip(pts, on):  # noqa: B905
+                    if o:
+                        cur.append(p)
+                    elif cur:
+                        segs.append(cur)
+                        cur = []
+                if cur:
+                    segs.append(cur)
+                segs = [np.round(np.asarray(g) * k).astype(np.int32) for g in segs if len(g) > 1]
+            else:
+                segs = [np.round(Q * k).astype(np.int32)]
+            if not segs:
+                continue
+            if edge:
+                cv2.polylines(dst, segs, False, dark, edge, cv2.LINE_AA, shift)
+            cv2.polylines(dst, segs, False, c, t, cv2.LINE_AA, shift)
+        end = lines[-1][-1] - (x0, y0)
+        ce = (int(round(end[0])), int(round(end[1])))
+        r = max(3, canvas.px(7))
+        if edge:
+            cv2.circle(dst, ce, r + max(1, canvas.px(3)), dark, -1, cv2.LINE_AA)
+        cv2.circle(dst, ce, r, c, -1, cv2.LINE_AA)
+        if dst is not roi:
+            cv2.addWeighted(dst, float(a), roi, 1.0 - float(a), 0.0, dst=roi)
+
+
+@dataclass(frozen=True)
+class Chips:
+    """One dot per candidate of a search (GrabTracker.preview's k of n), on a slate pill just
+    above the WaitPill: refused a hollow ring with a slash, the one being checked filled
+    ROLE_PROGRESS, the one taken filled with a tick, the rest hollow. The words are in the pill
+    ("Checking carry 2/5…"); the dots show how far through the search it is."""
+
+    n: int
+    k: int
+    rejected: tuple = ()
+    accepted: int | None = None
+    top: bool = False  # under a WaitPill at the image's top (a chair guide holds the foot)
+    z: float = Z_BOXES + 2
+
+    def draw(self, canvas, layout) -> None:
+        n = int(self.n)
+        if n < 2:
+            return
+        ax0, _, ax1, ay1 = layout.area
+        d, gap, pad = canvas.px(18), canvas.px(12), canvas.px(12)
+        w = 2 * pad + n * d + (n - 1) * gap
+        h = d + 2 * canvas.px(8)
+        th = canvas.text_size("Ag", canvas.px(style.TEXT_MIN))[1]
+        pill_h = th + 2 * canvas.px(9)  # the WaitPill's height (progress.WaitPill)
+        x = (ax0 + ax1 - w) / 2.0
+        if self.top:
+            y = layout.area[1] + canvas.px(16) + pill_h + canvas.px(10)
+        else:
+            y = ay1 - canvas.px(22) - pill_h - canvas.px(10) - h
+        canvas.round_rect(x, y, x + w, y + h, h // 2, style.ROLE_SURFACE)
+        t = max(2, canvas.px(3))
+        fill, ring = canvas.c(style.ROLE_PROGRESS), canvas.c(style.ROLE_TEXT_SECONDARY)
+        white = canvas.c(style.WHITE)
+        for i in range(n):
+            cx = int(round(x + pad + i * (d + gap) + d / 2.0))
+            cy = int(round(y + h / 2.0))
+            r = d // 2
+            if self.accepted is not None and i == self.accepted:
+                cv2.circle(canvas.img, (cx, cy), r, fill, -1, cv2.LINE_AA)
+                q = r * 0.55
+                pts = np.array([(cx - q, cy), (cx - q * 0.3, cy + q * 0.7), (cx + q, cy - q * 0.6)])
+                cv2.polylines(canvas.img, [np.round(pts).astype(np.int32)], False, white,
+                              max(1, t - 1), cv2.LINE_AA)  # fmt: skip
+            elif i in self.rejected:
+                cv2.circle(canvas.img, (cx, cy), r - t // 2, ring, max(1, t - 1), cv2.LINE_AA)
+                q = int(round(r * 0.6))
+                cv2.line(canvas.img, (cx - q, cy + q), (cx + q, cy - q), ring, max(1, t - 1),
+                         cv2.LINE_AA)  # fmt: skip
+            elif i == self.k and self.accepted is None:
+                cv2.circle(canvas.img, (cx, cy), r, fill, -1, cv2.LINE_AA)
+            else:
+                cv2.circle(canvas.img, (cx, cy), r - t // 2, ring, max(1, t - 1), cv2.LINE_AA)
 
 
 @dataclass(frozen=True)
@@ -127,11 +429,23 @@ class Hud:
     exact: bool  # eta_s from a planned trajectory alone
     banner: str = ""
     paused: bool = False  # the grab holds (refused at the pre-look): no ETA
+    label: str = ""  # what the robot is doing now, in place of the step's name (doing, preview)
+    sweep: bool = False  # the camera is being read: the scan line over the image
+    path: tuple | None = None  # (pts_S, state, age_s) of the candidate path shown
+    ghost: tuple | None = None  # (pts_S, age_s) of the candidate just refused, fading
+    chips: tuple | None = None  # (n, k, rejected, accepted) of the search's candidates
+    clear: bool = False  # "Path clear": a candidate was just taken
 
     @property
     def eta_text(self) -> str:
-        """ "Reach · 4 s left", "Grasp · ~9 s left", "Grasp · a moment", or the step alone."""
+        """ "Reach · 4 s left", "Grasp · ~9 s left", "Grasp · a moment", or the step alone; with a
+        label: "Finding blue handle… · ~21 s", or the label alone."""
         name = STEPS[self.step]
+        if self.label:
+            if self.eta_s is None or self.eta_s <= 0.0:
+                return self.label
+            s = max(1, int(math.ceil(self.eta_s - 1e-6)))
+            return f"{self.label} · {'' if self.exact else '~'}{s} s"
         if self.eta_s is None:
             return name
         if self.eta_s <= 0.0:
@@ -140,20 +454,42 @@ class Hud:
         return f"{name} · {'' if self.exact else '~'}{s} s left"
 
     def layers(self, eta: bool = True) -> tuple:
-        """The Checklist, the ETA pill (unless `eta` is False: a guide's count stands in), the
-        banner."""
+        """The Checklist, the pill (the ETA, unless `eta` is False: a guide's count stands in; a
+        label shows even then, the guide has no words for it: at the image's top, the guide's
+        cue holds its foot), the chips under or over it, the banner (or "Path clear")."""
         out = [Checklist(STEPS, self.step, self.spin_s)]
-        if eta and not self.paused:
+        at = BOTTOM if eta else TOP
+        if self.label and not self.paused:
+            out.append(WaitPill(self.eta_text if eta else self.label, self.spin_s,
+                                show_after_s=math.inf, at=at))  # fmt: skip
+        elif eta and not self.paused:
             out.append(WaitPill(self.eta_text, self.spin_s, show_after_s=math.inf))
+        if self.chips is not None and not self.paused:
+            out.append(Chips(*self.chips, top=not eta))
         if self.banner:
             out.append(StatusPill(self.banner))
+        elif self.clear:
+            out.append(StatusPill(PATH_CLEAR))
         return tuple(out)
 
 
+@dataclass(frozen=True)
+class _Preview:
+    pts: np.ndarray | None  # N x 3, arm_mount (None: a search behind the camera: chips only)
+    state: str
+    t: float
+    what: str
+    k: int
+    n: int
+    label: str
+
+
 class GrabTracker:
-    """See the module's docstring. `clock`: seconds, monotonic (injected in tests)."""
+    """See the module's docstring. `clock`: seconds, monotonic (injected in tests). `typical_s`:
+    every grab's step lengths (tests); else per route (TYPICAL_BY_ROUTE, begin's route)."""
 
     def __init__(self, typical_s: dict | None = None, clock=time.monotonic):
+        self._fixed = None if typical_s is None else dict(typical_s)
         self.typical = dict(TYPICAL_S if typical_s is None else typical_s)
         self._clock = clock
         self._lock = threading.Lock()
@@ -170,6 +506,14 @@ class GrabTracker:
             self._move = None  # (start, seconds) of the last trajectory sent in this step
             self._banner = None  # (text, until)
             self._paused = False
+            self._quiet()
+
+    def _quiet(self) -> None:
+        """No sub-phase, no path, no chips (under the lock)."""
+        self._doing = None  # (label, sweep)
+        self._preview = None  # _Preview: the candidate shown
+        self._ghost = None  # (pts, t, label) of the candidate refused last
+        self._chips = None  # [what, n, k, rejected, accepted, t]
 
     @property
     def active(self) -> bool:
@@ -181,8 +525,11 @@ class GrabTracker:
         step = self._step
         return None if step is None else STEP_IDS[step]
 
-    def begin(self, item=None) -> None:
-        """The Grab press: Reach starts (again, after a back out)."""
+    def begin(self, item=None, route: str | None = None) -> None:
+        """The Grab press: Reach starts (again, after a back out). `route`: the grab the item gets
+        (shelf_grab.route_of): its typical step lengths."""
+        if self._fixed is None:
+            self.typical = dict(TYPICAL_BY_ROUTE.get(route, TYPICAL_S))
         self.step(REACH, item)
 
     def step(self, step: str, item=None) -> None:
@@ -202,25 +549,95 @@ class GrabTracker:
                 return
             self._step, self._since, self._move = i, now, None
             self._banner = None  # the arm's next step: the banner has done its job
+            self._quiet()
 
     def move(self, seconds: float, label: str = "") -> None:
-        """A trajectory of `seconds` was sent now (move_guard's check, as it is sent)."""
+        """A trajectory of `seconds` was sent now (move_guard's check, as it is sent): the
+        sub-phase and the search's chips are over (the path's rail stays)."""
         if not seconds > 0.0 or not math.isfinite(seconds):
             return
         with self._lock:
             if self._step is not None:
                 self._move = (self._clock(), float(seconds))
                 self._banner = None
+                self._doing = None
+                self._chips = None
 
     def hold(self) -> None:
         """The grab holds (refused or failed at the pre-look, the user choosing): no ETA."""
         with self._lock:
             self._paused = True
+            self._quiet()
 
     def banner(self, text: str = RESUMING, seconds: float = BANNER_S) -> None:
         """`text` at the image's top until the next step or trajectory, or `seconds`."""
         with self._lock:
             self._banner = (str(text), self._clock() + float(seconds))
+
+    def doing(self, label: str = "", sweep: bool = False) -> None:
+        """What the robot is doing while the arm is still ("Finding blue handle…"), in the pill in
+        place of the step's name until the next trajectory, step or doing(); `sweep`: the camera
+        is being read (the scan line). doing() clears it. Nothing when no grab runs."""
+        with self._lock:
+            if self._step is not None:
+                self._doing = (str(label), bool(sweep)) if label else None
+
+    def preview(self, pts_S, state: str, what: str = "path", k: int = 0, n: int = 0,
+                reason: str = "", item_id: str | None = None) -> None:  # fmt: skip
+        """A candidate of a search the grab runs (the module's docstring): its tool points
+        `pts_S` (N x 3, arm_mount; None: behind the camera, chips only), `state` (TRYING,
+        REJECTED, ACCEPTED, RAIL), the `k`-th (0-based) of `n` candidates of `what` ("path",
+        "arm shape", "carry"), `reason` a refusal's why. Ignored when no grab runs, or `item_id`
+        is not the grab's item (the route cache planning another). A lock swap: cheap enough for
+        every candidate."""
+        if self._step is None or state not in PREVIEW_STATES:
+            return
+        if item_id is not None and self.item is not None:
+            if str(item_id) != str(getattr(self.item, "item_id", item_id)):
+                return
+        pts = None
+        if pts_S is not None:
+            pts = np.asarray(pts_S, dtype=float).reshape(-1, 3)
+            if len(pts) > PREVIEW_PTS:
+                idx = np.unique(np.round(np.linspace(0, len(pts) - 1, PREVIEW_PTS)).astype(int))
+                pts = pts[idx]
+            pts = pts.copy()
+        n, k = max(0, int(n)), max(0, int(k))
+        of = f" {k + 1}/{n}" if n > 1 else ""
+        label = ""
+        if state == TRYING:
+            label = f"Checking {what}{of}…"
+        elif state == REJECTED:
+            more = n > 1 and k + 1 < n
+            label = short_reason(reason) + (f" · trying {k + 2}/{n}" if more else "")
+        now = self._clock()
+        with self._lock:
+            if self._step is None:
+                return
+            if n > 1:
+                c = self._chips
+                if c is None or c[0] != what or c[1] != n:
+                    c = [what, n, k, (), None, now]
+                c[2], c[5] = k, now
+                if state == REJECTED and k not in c[3]:
+                    c[3] = c[3] + (k,)
+                if state == ACCEPTED:
+                    c[4] = k
+                self._chips = c
+            if state == REJECTED:
+                if pts is not None:
+                    self._ghost = (pts, now, label)
+                else:
+                    self._ghost = (None, now, label)
+                cur = self._preview
+                if cur is not None and cur.state == TRYING and cur.k == k and cur.what == what:
+                    self._preview = None  # the refused one leaves as the ghost
+                self._doing = None
+                return
+            if state == RAIL and pts is None:
+                return
+            self._preview = _Preview(pts, state, now, what, k, n, label)
+            self._doing = (label, False) if label else None
 
     # ------------------------------------------------------------ the feed's side
 
@@ -248,11 +665,32 @@ class GrabTracker:
         now = self._clock() if now is None else now
         with self._lock:
             step, since, banner, paused = self._step, self._since, self._banner, self._paused
+            doing, pv, ghost, chips = self._doing, self._preview, self._ghost, self._chips
         if step is None:
             return None
         text = banner[0] if banner is not None and now < banner[1] else ""
         left, exact = self.eta(now)
-        return Hud(step, max(0.0, now - since), left, exact, text, paused)
+        label, sweep = doing if doing is not None else ("", False)
+        if ghost is not None and now - ghost[1] < REJECT_LABEL_S:
+            label, sweep = ghost[2], False  # the refusal's reason, read before the next try
+        path = None
+        if pv is not None and pv.pts is not None:
+            state = pv.state
+            if state == ACCEPTED and now - pv.t > ACCEPT_S + RAIL_EASE_S:
+                state = RAIL
+            path = (pv.pts, state, max(0.0, now - pv.t))
+        gpath = None
+        if ghost is not None and ghost[0] is not None and now - ghost[1] < REJECT_S:
+            gpath = (ghost[0], max(0.0, now - ghost[1]))
+        clear = (pv is not None and pv.pts is not None and pv.state == ACCEPTED
+                 and now - pv.t < ACCEPT_S)  # fmt: skip
+        ch = None
+        if chips is not None:
+            done = chips[4] is not None
+            if not done or now - chips[5] < ACCEPT_S:
+                ch = (chips[1], chips[2], tuple(chips[3]), chips[4])
+        return Hud(step, max(0.0, now - since), left, exact, text, paused, label, sweep, path,
+                   gpath, ch, clear)  # fmt: skip
 
 
 def banner_only(text: str = RESUMING) -> tuple:

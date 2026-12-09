@@ -59,7 +59,7 @@ from . import failures, routes
 from . import recovery as rc
 from . import shelf_grab as sg
 from . import strategies as st
-from .grab_recovery import Recovering
+from .grab_recovery import PLOTTING, RAIL, Recovering
 from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, Screen
 
 WARM_WAIT_S = 0.05  # the warm thread joined this often, a checkpoint between
@@ -73,16 +73,22 @@ HELD = "held"  # the hold's screen phase
 class _GrabCtx:
     """The views' ctx for a strategy's grasp: progress also drives the panel's phase text and
     spots the close (#142's "grasp" phase with "clos" in it); gripper_closed() for strategies that
-    say so themselves."""
+    say so themselves; preview(pts_S, state, what, k, n, reason) shows a candidate it tries on the
+    feed (grab_recovery's _preview: read-only)."""
 
-    def __init__(self, ctx, on_phase, on_closed):
+    def __init__(self, ctx, on_phase, on_closed, on_preview=None):
         self._ctx, self._on_phase, self._on_closed = ctx, on_phase, on_closed
+        self._on_preview = on_preview
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
 
     def gripper_closed(self):
         self._on_closed()
+
+    def preview(self, *args, **kw):
+        if self._on_preview is not None:
+            self._on_preview(*args, **kw)
 
     def progress(self, phase, pct, message="", *args, **kw):
         try:
@@ -98,11 +104,17 @@ class ScannerWrist:
     """strategies.Wrist on arm_views.Scanner: its newest colour and depth frames and the camera's
     pose at the colour frame's stamp; its SAM 3 segment."""
 
-    def __init__(self, scanner):
-        self._s = scanner
+    def __init__(self, scanner, on_look=None):
+        self._s, self._on_look = scanner, on_look
 
     def segment(self, prompts, threshold):
-        return self._s.segment(prompts, threshold)
+        if self._on_look is not None:
+            self._on_look(True)  # the feed: what it looks for, the scan line (reviewer-10 §1.3)
+        try:
+            return self._s.segment(prompts, threshold)
+        finally:
+            if self._on_look is not None:
+                self._on_look(False)
 
     def latest(self):
         s = self._s
@@ -168,7 +180,7 @@ class Pipeline(Recovering):
 
     def wrist(self):
         scanner = getattr(self.a._v, "_scanner", None)
-        return st.NoWrist() if scanner is None else ScannerWrist(scanner)
+        return st.NoWrist() if scanner is None else ScannerWrist(scanner, self._looking)
 
     def env(self, item, front, chair_b=0.0) -> st.GrabEnv:
         a, v = self.a, self.a._v
@@ -219,6 +231,7 @@ class Pipeline(Recovering):
             return
         mine = [i for i in items if self.strategy(i) is not None]
         mine.sort(key=lambda i: float(np.linalg.norm(np.asarray(i.center, dtype=float))))
+        self.a._ui("route_badge", None)  # the last scan's badges gone; this one's as found
         self.cache.start(mine)
 
     def start_joints(self, item) -> np.ndarray:
@@ -262,6 +275,8 @@ class Pipeline(Recovering):
             + (f" ({route.variant}, after {len(tried)} refused)" if tried and not route.why else "")
             + f" (planned and checked in {route.seconds:.2f} s)"
         )
+        if in_cache:
+            self._badge(item, route)
         return route
 
     # ------------------------------------------------------------------ the run
@@ -290,6 +305,9 @@ class Pipeline(Recovering):
             v._twitch = None
             tw.stop()
         q_now = np.asarray(v._arm.raw_joints(), dtype=float)
+        self._look_route = strat.route
+        if self.cache.peek(item) is None:
+            a._ui("grab_doing", PLOTTING)  # reviewer-10 §1.4: the press's compute, said
         route, how = self.cache.get(item)
         self.cache.pause()  # no other item's route while this one grabs (resumed by run)
         if route is not None and route.path is not None:
@@ -307,6 +325,7 @@ class Pipeline(Recovering):
                     f"pipeline: the arm is {math.degrees(off):.1f} deg from where {item.item_id}'s "
                     f"route starts: planned again from here"
                 )
+                a._ui("grab_doing", PLOTTING)
                 route, how = self._compute(item, q0=q_now), "planned again at the press"
         if route is None:
             self._refuse(item, f"no move out to the {item.cls} (see the log)", "1 out")
@@ -329,6 +348,7 @@ class Pipeline(Recovering):
             front = ap.shifted_front(v._front, d)
             it = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
             log.info(f"pipeline: the chair drove {b * 100:.1f} cm in: the move out from here")
+            a._ui("grab_doing", PLOTTING)
             route = self._compute(it, front, q0=np.asarray(v._arm.raw_joints(), float), chair_b=b)
             how = "planned after the drive-in"
         if route.path is None:
@@ -362,6 +382,8 @@ class Pipeline(Recovering):
             "at_pre_look": route.at_pre_look,
             "chair_in_m": round(b, 3),
         }
+        if how.startswith("cached"):  # planned before the press: its rail on the feed at once
+            self._preview(it, self._tool_points(route.path.q), RAIL)
         log.info(
             f"pipeline: Grab {item.item_id}: the move out ({how}) sent "
             f"{(t_send - t_press) * 1000:.0f} ms after the press, {route.path.t[-1]:.1f} s long"
@@ -405,9 +427,10 @@ class Pipeline(Recovering):
 
         def on_phase(phase, message):
             a._grab_phase(it, phase, message)
+            self._phase_doing(phase, message)
 
         ctx = v._ctx
-        gctx = _GrabCtx(ctx, on_phase, on_closed)
+        gctx = _GrabCtx(ctx, on_phase, on_closed, lambda *p, **k: self._preview(it, *p, **k))
         anchor = f2  # the chair's first drive (the drive-in's, else Adjust's): backs out to it
         tries = 0
         tally = self.tally()  # recovery.py: each automatic recovery at most once in this grab
@@ -732,6 +755,7 @@ class Pipeline(Recovering):
             log.info(f"pipeline: {why_here}: no leg onto the {it.cls}'s pre-look ({why})")
             return False
         env.q_pre = np.asarray(path.q[-1], dtype=float)
+        self._preview(it, self._tool_points(path.q, T_B_S), RAIL)
         warm = threading.Thread(target=lambda: strat.warm(it, front, a._cfg, env), name="warm",
                                 daemon=True)  # fmt: skip
         warm.start()

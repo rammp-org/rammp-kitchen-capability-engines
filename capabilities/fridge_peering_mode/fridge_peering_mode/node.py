@@ -60,7 +60,7 @@ from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
-from .shelf_io import FeedRenderer, Heartbeat, RosIo, ShelfFeed
+from .shelf_io import HOMING, MEASURING, FeedRenderer, Heartbeat, RosIo, ShelfFeed
 from .shelf_view import SessionError, Settings, ShelfView
 from .strategies import container as container_strategy
 
@@ -920,7 +920,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 ui.refuse(f"{TITLE} is off: arm motion is disabled on this robot.")
                 raise EngineError("execution_disabled", DISABLED_REASON, recoverable=True)
             try:
-                return self._fpm_run(hb, ui)
+                return self._fpm_live(hb, ui)
             except EngineError as error:
                 if not (ui.user_stopped or hb.cancelled()):
                     hb.progress("failed", 100.0, "the failure notice is up", pausable=False)
@@ -935,11 +935,25 @@ class Capability(UiGoalRetry, CapabilityEngine):
             ui.quiet()  # no Stop watcher, so no panel resent, once the action is over
             hb.stop()
 
-    def _fpm_run(self, ctx, ui) -> dict:
+    def _fpm_live(self, ctx, ui) -> dict:
+        """_fpm_run with the feed live from the tap (reviewer-10 §1.1): the wrist image, the scan
+        line and what the robot does, through homing and the front's measure, until the session
+        takes it over."""
+        tf = self.create_action_tf_buffer()
+        feed = ShelfFeed(self, ctx, self.fpm_cfg, tf, None)
+        try:
+            feed.start()
+            return self._fpm_run(ctx, ui, feed, tf)
+        finally:
+            feed.stop()
+
+    def _fpm_run(self, ctx, ui, feed=None, tf=None) -> dict:
         cfg, log = self.fpm_cfg, self.get_logger()
         ctx.checkpoint()
         if cfg["home_at_start"]:
-            self._fpm_home_at_start(ctx)
+            self._fpm_home_at_start(ctx, feed)
+        if feed is not None:
+            feed.say(MEASURING)
         t0 = time.monotonic()
         self._fpm_enter_base(ctx)
         t_base = time.monotonic() - t0
@@ -958,7 +972,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 f"{front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, {n[2]:+.2f}); {report}"
             )
             self.fpm_front.hold_for_run(front)
-            out = self._fpm_session(ctx, ui, front, iid)
+            out = self._fpm_session(ctx, ui, front, iid, feed, tf)
             out["front"]["source"] = cfg["front_source"]
             out["front"]["measured"] = report
             out["timing"] = {"base_s": round(t_base, 2), "front_hold_s": round(t_front, 2)}
@@ -973,7 +987,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 self._fpm_base_held = False
                 self.fpm_base.exit()
 
-    def _fpm_home_at_start(self, ctx) -> None:
+    def _fpm_home_at_start(self, ctx, feed=None) -> None:
         """The arm to the driver's home_preset before the run (Alex 12-09: no guarantee it starts
         anywhere good); nothing if every joint is within home_tol_deg of home_joints_rad.
         EngineError "home_failed" (nothing else moved) when the preset fails."""
@@ -987,6 +1001,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 return
             log.info(f"shelf view: the arm starts {math.degrees(off):.0f} deg from home: homing")
         ctx.progress(LOOK, 0.0, "taking the arm home before starting")
+        if feed is not None:
+            feed.say(HOMING)
         ok = self.arm.go_to_preset(cfg["home_preset"])
         ctx.checkpoint()
         if not ok:
@@ -1124,11 +1140,15 @@ class Capability(UiGoalRetry, CapabilityEngine):
         front, frames, iid = got
         return front, iid, {"odom3d_estimates": frames}
 
-    def _fpm_session(self, ctx, ui, front, iid) -> dict:
+    def _fpm_session(self, ctx, ui, front, iid, feed=None, tf=None) -> dict:
+        """The shelf view on `feed` (live since the action started; stopped by its owner) or a
+        feed of its own."""
         cfg, log = self.fpm_cfg, self.get_logger()
-        tf = self.create_action_tf_buffer()
+        tf = self.create_action_tf_buffer() if tf is None else tf
         world = obstacles.PlannerWorld(self.arm, log) if cfg["obstacles"] else None
-        feed = ShelfFeed(self, ctx, cfg, tf, front)
+        own = feed is None
+        feed = ShelfFeed(self, ctx, cfg, tf, front) if own else feed
+        feed.set_front(front)
         io = None
         try:
             feed.start()
@@ -1153,7 +1173,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
         finally:
             if io is not None:
                 io.close()
-            feed.stop()
+            if own:
+                feed.stop()
             if world is not None:
                 world.clear()
         out["front"] = {

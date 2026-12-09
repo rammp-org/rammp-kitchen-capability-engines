@@ -882,3 +882,127 @@ def test_a_leg_is_a_straight_local_ik_line_onto_the_pose_paced_as_the_routes_las
     far = T0.copy()
     far[0, 3] += 0.3
     assert routes.leg(LV, np.eye(4), q0, np.eye(4), far)[0] is None  # more than a leg
+
+
+# ------------------------------------------------------------------ the feed's view (reviewer-10)
+
+
+def watched(r):
+    """The io's feed hooks recorded: grab_doing, grab_preview, route_badge."""
+    seen = []
+    r.io.grab_doing = lambda label="", sweep=False: seen.append(("doing", label, sweep))
+    r.io.grab_preview = lambda pts, state, what="path", k=0, n=0, reason="", item_id=None: (
+        seen.append(("preview", state, what, k, n, reason, item_id, pts, len(r.arm.sent)))
+    )
+    r.io.route_badge = lambda item_id=None, text="": seen.append(("badge", item_id, text))
+    return seen
+
+
+def test_an_uncached_grab_says_plotting_and_shows_each_variant_tried():
+    """Grab before the route cache has the item: "Plotting path…", then each variant as it is
+    planned and checked (the first refused by the body check, the next taken), all before the
+    move out is sent; the path points are the tool's, in arm_mount, a few of them."""
+    refused = []
+
+    def refuse(q):
+        if len(q) > 5 and not refused:
+            refused.append(1)
+            return "arm_forearm_link 2.0 cm from person/lap (needs 10 cm)"
+        return ""
+
+    r = rig(refuse=refuse)
+    seen = watched(r)
+    got = r.a.grab(CAN)
+    assert got["pipeline"]["route"] == "planned at the press"
+    assert ("doing", "Plotting path…", False) in seen
+    pv = [(s[1], s[3], s[4]) for s in seen if s[0] == "preview" and s[2] == "path"]
+    n = len(routes.VARIANTS)
+    assert pv[:4] == [("trying", 0, n), ("rejected", 0, n), ("trying", 1, n), ("accepted", 1, n)]
+    rej = next(s for s in seen if s[0] == "preview" and s[1] == "rejected")
+    assert "person/lap" in rej[5] and rej[6] == CAN.item_id
+    acc = next(s for s in seen if s[0] == "preview" and s[1] == "accepted")
+    assert 2 <= len(acc[7]) <= 16
+    assert all(s[8] == 0 for s in seen if s[0] == "preview" and s[2] == "path")  # before moving
+    assert np.allclose(acc[7][-1], LV.cameras(r.arm.sent[0][1][-1][1][None])[0][:3, 3], atol=1e-6)
+
+
+def test_a_cached_grab_shows_its_rail_at_once_and_no_plotting():
+    r = rig()
+    prepared(r)
+    seen = watched(r)
+    r.a.grab(CAN)
+    assert not [s for s in seen if s[0] == "doing" and s[1] == "Plotting path…"]
+    rails = [s for s in seen if s[0] == "preview" and s[1] == "rail"]
+    assert rails and rails[0][6] == CAN.item_id
+
+
+def test_the_previews_change_nothing_planned_or_sent():
+    a, b = rig(), rig()
+    watched(b)
+    b.io.grab_preview = lambda *p, **k: 1 / 0  # even a broken one
+    for r in (a, b):
+        r.a.grab(CAN)
+    assert len(a.arm.sent) == len(b.arm.sent)
+    for (_, pa), (_, pb) in zip(a.arm.sent, b.arm.sent, strict=True):
+        assert np.allclose(np.array([p[1] for p in pa]), np.array([p[1] for p in pb]))
+    assert any("path preview failed" in s for s in b.log.lines)
+
+
+def test_an_item_past_the_reach_gets_its_drive_badge_from_the_route_cache():
+    """P5(b): once the route cache has an item past the guided route's reach, its label says how
+    far the chair will drive, before Grab; a new scan clears the badges first."""
+    r = rig(strategy=Strategy(dx=0.10))
+    seen = watched(r)
+    route = prepared(r)
+    assert route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M
+    badges = [s for s in seen if s[0] == "badge"]
+    assert badges[0] == ("badge", None, "")
+    cm = round(route.excess_m * 100)
+    assert badges[-1] == ("badge", CAN.item_id, f"drive +{cm} cm") and 5 <= cm <= 12
+    r2 = rig()
+    seen2 = watched(r2)
+    prepared(r2)
+    assert [s for s in seen2 if s[0] == "badge"][-1] == ("badge", CAN.item_id, "")
+
+
+def test_a_strategy_phase_and_its_wrist_look_name_themselves_on_the_feed():
+    r = rig()
+    seen = watched(r)
+    p = r.a.pipeline
+    p._look_route = sg.CUP
+    p._phase_doing("plan", "planning the way into the cup's handle")
+    p._looking(True)
+    p._looking(False)
+    p._phase_doing("approach", "into the cup's handle")
+    p._phase_doing("held", "")
+    doing = [s[1:] for s in seen if s[0] == "doing"]
+    assert doing == [("Planning handle grasp…", False), ("Finding blue handle…", True),
+                     ("", False), ("", False)]  # fmt: skip
+    called = []
+    w = pl.ScannerWrist(types.SimpleNamespace(segment=lambda pr, th: called.append(pr) or "seg"),
+                        lambda on: called.append(on))  # fmt: skip
+    assert w.segment(["blue handle"], 0.3) == "seg" and called == [True, ["blue handle"], False]
+
+
+def test_the_carrys_turns_show_as_chips_behind_the_camera():
+    """The carry's search (its moves behind the wrist camera): chips only, no path; a turn the
+    body check refuses, then the next taken."""
+    refused = []
+
+    def refuse(q):
+        if len(q) > 5 and not refused:
+            refused.append(1)
+            return "arm_wrist 0.4 cm from seat/back (padded, needs 1 cm)"
+        return ""
+
+    r = rig(refuse=refuse)
+    r.arm.q = carry_start()
+    seen = watched(r)
+    path, *_ = r.a._carry_plan(types.SimpleNamespace(cls="can"))
+    assert path is not None
+    chips = [(s[1], s[2], s[3], s[4], s[7]) for s in seen if s[0] == "preview"]
+    n = 2 * bf.CARRY_YAW_TRIES
+    assert chips[:3] == [("trying", "carry", 0, n, None), ("rejected", "carry", 0, n, None),
+                         ("trying", "carry", 1, n, None)]  # fmt: skip
+    assert chips[-1][0] == "accepted" and all(c[3] == n and c[4] is None for c in chips)
+    assert [c[2] for c in chips] == sorted(c[2] for c in chips)  # one turn after the other

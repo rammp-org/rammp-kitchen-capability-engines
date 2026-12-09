@@ -2122,35 +2122,50 @@ class ApproachViews:
             path, lim["binds"] = carry_path(knots, q_now, speed, joint_speed, accel)
             return path
 
+        n_try, k_try = 2 * CARRY_YAW_TRIES, iter(range(2 * CARRY_YAW_TRIES))
+
+        def chip(state, k, why=""):  # the turns tried, as chips in the feed's pill (read-only)
+            self._ui("grab_preview", None, state, "carry", k, n_try, why)
+
         for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3])[:CARRY_YAW_TRIES]:
             if stop():
                 return None, "", 0.0, "stopped"
+            k = next(k_try)
+            chip("trying", k)
             knots, why = level_home(lv, T_cam_G, q_now, home, yaw)
             if knots is None:
                 whys.append(f"home's joints, {yaw:+d} deg: {why}")
+                chip("rejected", k, why)
                 continue
             path = paced(knots)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
+                chip("accepted", k)
                 return found(
                     path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
                 )
             whys.append(f"home's joints, {yaw:+d} deg: {got.why}")
+            chip("rejected", k, got.why)
         goals = []
         for yaw in CARRY_YAWS_DEG[:CARRY_YAW_TRIES]:
             if stop():
                 return None, "", 0.0, "stopped"
+            k = next(k_try)
+            chip("trying", k)
             knots, why, q_goal = level_carry(lv, T_cam_G, q_now, T_now, p_home, yaw)
             if q_goal is not None:
                 goals.append((yaw, q_goal))
             if knots is None:
                 whys.append(f"{yaw:+d} deg: {why}")
+                chip("rejected", k, why)
                 continue
             path = paced(knots)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
+                chip("accepted", k)
                 return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")
             whys.append(f"{yaw:+d} deg: {got.why}")
+            chip("rejected", k, got.why)
         log.info(
             f"carry: no level path passes ({time.monotonic() - t0:.1f} s): " + "; ".join(whys[:6])
         )

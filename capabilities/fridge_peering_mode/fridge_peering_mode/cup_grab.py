@@ -725,11 +725,17 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
     goal = goal_check(item, front, cfg, above, arm, log)
     roomy, floor = margins(lib, lib.D().grasp)
     why = []
+    show = _shower(ctx, arm, P, lift)  # each shape on the feed (reviewer-10 §2; read-only)
+    cur = {"n": 0}
 
     def judge(k, q_pre):
         ctx.checkpoint()
-        return way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
-                          lift, into, deeper, closed, seated, ctx, why, k)  # fmt: skip
+        show("trying", k, cur["n"])
+        got = way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
+                         lift, into, deeper, closed, seated, ctx, why, k)  # fmt: skip
+        if got is None:
+            show("rejected", k, cur["n"], why[-1] if why else "")
+        return got
 
     def searches():
         if prep is not None and prep.seeds:
@@ -748,11 +754,13 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
         tried += cands
         if not cands:
             continue
+        cur["n"] = len(cands[:MAX_SHAPES])
         for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
             ctx.checkpoint()
             g_why = goal(q_pre)
             if g_why:
                 why.append(f"arm shape {k + 1}: {g_why}")
+                show("rejected", k, cur["n"], g_why)
                 continue
             plan = leg(model, place_motion, collision_world, checker, cup_check, q_now, q_pre,
                        closed, ctx, log)  # fmt: skip
@@ -760,6 +768,7 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
                 plan = arm.plan_to_joints(q_pre, q_now)
                 if not plan.success:
                     why.append(f"arm shape {k + 1}: cuRobo: {plan.message}")
+                    show("rejected", k, cur["n"], f"cuRobo: {plan.message}")
                     continue
             if body is not None:
                 from .move_guard import MoveRefused
@@ -772,7 +781,9 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
                          "preview")  # fmt: skip
                 except MoveRefused as e:
                     why.append(f"arm shape {k + 1}: the body check: {e}")
+                    show("rejected", k, cur["n"], str(e))
                     continue
+            show("accepted", k, cur["n"])
             m = chain_margin_deg(model, [*way_in, *line_up])
             if math.isfinite(m):
                 log(f"grab: arm shape {k + 1} ({name}): {m:.1f} deg from every joint limit all "
@@ -783,6 +794,37 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
     if not tried:
         raise GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
     raise GrabRefused("no way into the cup's handle: " + "; ".join(why[:4]))
+
+
+def _shower(ctx, arm, P, lift):
+    """show(state, k, n, reason) for _choose's arm shapes on the feed: the gripper's way in (from
+    where it is to drinking's pre, into the window, up by the lift; arm.frame), the same for every
+    shape (they differ in the arm's joints, not the tool's way), through ctx.preview when the ctx
+    has it (the pipeline's _GrabCtx). Never raises: a picture."""
+    fn = getattr(ctx, "preview", None)
+    if not callable(fn):
+        return lambda *a, **k: None
+    pts = []
+    try:
+        from .routes import tool_pose
+
+        pts.append(np.asarray(tool_pose(arm)[:3, 3], dtype=float))
+    except Exception:  # noqa: BLE001, S110 -- from drinking's pre then
+        pass
+    try:
+        p_in = np.asarray(P["inside_top"][0], dtype=float)
+        pts += [np.asarray(P["pre"][0], dtype=float), p_in, p_in + np.array([0.0, 0.0, lift])]
+        way = np.asarray(pts, dtype=float)
+    except Exception:  # noqa: BLE001 -- chips alone
+        way = None
+
+    def show(state, k, n, reason=""):
+        try:
+            fn(way, state, "arm shape", k, n, reason)
+        except Exception:  # noqa: BLE001, S110 -- a picture must not stop the grab
+            pass
+
+    return show
 
 
 LEG_MAX_RAD = 0.35  # leg(): no joint turning more than this ...

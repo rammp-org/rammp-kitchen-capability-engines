@@ -29,10 +29,13 @@ import numpy as np
 
 from . import approach as ap
 from . import failures, routes
+from . import grab_progress as gp
 from . import recovery as rc
 from . import shelf_grab as sg
 from .shelf_view import BACK_OUT, EXIT, GRAB, Screen
 
+TRYING, REJECTED, ACCEPTED, RAIL = gp.TRYING, gp.REJECTED, gp.ACCEPTED, gp.RAIL
+PLOTTING = gp.PLOTTING
 RECOVERING = "recovering"  # recovery's screens (what happened, what the robot does about it)
 PICKING = "picking"  # the pick on screen
 VIEW_MAX_JOINT_DEG = 25.0  # a view move turns no joint further than this
@@ -60,7 +63,10 @@ class Recovering:
         log = a._log.info
         tried, first, spent = [], None, 0.0
         pace = routes.Pace.of(a._cfg, a.guard)
+        n = len(routes.VARIANTS)
+        guided = self._guided_points(q0, T_B_S, T_pre)  # what each variant follows (the feed)
         for k, var in enumerate(routes.VARIANTS):
+            self._preview(item, guided, TRYING, "path", k, n)
             route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log,
                                 pace, variant=var)  # fmt: skip
             if route.path is not None:
@@ -72,7 +78,14 @@ class Recovering:
             spent += route.seconds
             route.tried, route.seconds = list(tried), spent
             first = first or route
-            if not route.why or (route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M):
+            past = route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M
+            if route.why:
+                pts = guided if route.path is None else self._tool_points(route.path.q, T_B_S)
+                self._preview(item, pts, REJECTED, "path", k, 1 if past else n, route.why)
+            else:
+                self._preview(item, self._tool_points(route.path.q, T_B_S), ACCEPTED, "path", k,
+                              n)  # fmt: skip
+            if not route.why or past:
                 break
             tried.append((var.name, route.why))
             if k + 1 < len(routes.VARIANTS):
@@ -82,6 +95,75 @@ class Recovering:
             route = replace(first, tried=tried, seconds=spent,
                             why=f"{first.why} (and {len(tried) - 1} other route(s))")  # fmt: skip
         return route, tried
+
+    # ---- the candidates on the feed (reviewer-10 §2): read-only, a lock swap each
+
+    def _preview(self, item, pts_S, state, what="path", k=0, n=0, reason="") -> None:
+        """A candidate `item`'s grab is trying, on the feed (io.grab_preview, when the io has it;
+        grab_progress.GrabTracker.preview): never raises, never changes what is planned."""
+        fn = getattr(self.a._io, "grab_preview", None)
+        if not callable(fn):
+            return
+        try:
+            fn(pts_S, state, what, k, n, reason, getattr(item, "item_id", None))
+        except Exception as exc:  # noqa: BLE001 -- a picture must not stop the grab
+            self.a._log.warning(f"pipeline: the path preview failed ({exc!r})")
+
+    def _tool_points(self, qs, T_B_S=None):
+        """The tool's points (arm_mount) at up to gp.PREVIEW_PTS of the joint path `qs` (the
+        chain's FK), or None (no chain, no frames)."""
+        v = self.a._v
+        lv, T_cam_G = getattr(v, "_level", None), getattr(v, "_T_cam_G", None)
+        try:
+            if T_B_S is None:
+                T_B_S = (getattr(self, "_frames", None) or self.frames())[0]
+            q = np.asarray(qs, dtype=float)
+            if lv is None or T_cam_G is None or q.ndim != 2 or len(q) < 2:
+                return None
+            idx = np.unique(np.round(np.linspace(0, len(q) - 1, gp.PREVIEW_PTS)).astype(int))
+            T = lv.cameras(q[idx]) @ np.asarray(T_cam_G, dtype=float)
+            p = T[:, :3, 3] - np.asarray(T_B_S, dtype=float)[:3, 3]
+            return p @ np.asarray(T_B_S, dtype=float)[:3, :3]  # B -> S: R^T (p - t)
+        except Exception:  # noqa: BLE001 -- no picture
+            return None
+
+    def _phase_doing(self, phase, message) -> None:
+        """A strategy's progress phase as the pill's label (grab_progress.phase_label: "Planning
+        handle grasp…" while the arm is still, nothing once it moves)."""
+        got = gp.phase_label(phase, message)
+        if got is not None:
+            self.a._ui("grab_doing", *got)
+
+    def _looking(self, on: bool) -> None:
+        """The strategy's own wrist look (ScannerWrist.segment) on the feed: what it looks for
+        (gp.LOOK_LABELS by the grab's route) and the scan line while SAM 3 runs."""
+        if on:
+            label = gp.LOOK_LABELS.get(getattr(self, "_look_route", None), "Looking…")
+            self.a._ui("grab_doing", label, True)
+        else:
+            self.a._ui("grab_doing", "")
+
+    def _badge(self, item, route) -> None:
+        """P5(b): the route cache found `item` past the guided route's reach: "drive +N cm" on its
+        label before Grab is pressed (grab_progress.drive_badge); else no badge."""
+        past = route is not None and route.path is None and (
+            route.excess_m > routes.DIRECT_DRIVE_MIN_M)  # fmt: skip
+        self.a._ui("route_badge", item.item_id, gp.drive_badge(route.excess_m) if past else "")
+
+    def _guided_points(self, q0, T_B_S, T_pre):
+        """The tool's way along the guided route (routes.DIRECT_PATH_Q, which every variant
+        follows) from q0 to the pre-look pose T_pre (arm_mount), for the feed while a variant is
+        being planned; None without the chain."""
+        try:
+            guided = np.asarray(routes.DIRECT_PATH_Q, dtype=float)
+            pts = self._tool_points(np.vstack([np.asarray(q0, dtype=float)[None], guided]), T_B_S)
+            if pts is None:
+                return None
+            end = np.asarray(T_pre, dtype=float)[:3, 3]
+            pts = pts[: max(2, int(np.argmin(np.linalg.norm(pts - end, axis=1))) + 1)]
+            return np.vstack([pts, end])
+        except Exception:  # noqa: BLE001 -- no picture
+            return None
 
     def _recover(self, tally, it, front, b, reason, failed, strat, fwd):
         """The automatic recovery for a refusal or failure at the pre-look (recovery.py's
@@ -327,7 +409,11 @@ class Recovering:
         a = self.a
         a._v._ctx.checkpoint()
         t0 = time.monotonic()
-        found, why = self.look_items(front)
+        a._ui("grab_doing", gp.RECHECKING, True)  # the pill and the scan line while it looks
+        try:
+            found, why = self.look_items(front)
+        finally:
+            a._ui("grab_doing", "")
         tally.looks += 1
         if found is None:
             dec = rc.Decision(rc.NONE, why=f"no look: {why}")
