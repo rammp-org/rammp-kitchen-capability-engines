@@ -41,7 +41,6 @@ e-stop whenever allow_execute is on.
 """
 
 import contextlib
-import hashlib
 import json
 import threading
 import time
@@ -269,9 +268,9 @@ PARAMS = {
     # place_here's picker from a preplanned map (place_map.py): the spots where the place plans from the grab's end
     # pose at the counter's height, worked out offline by tools/preplan.py; the user picks among them on the scene
     # camera's live image, nothing is planned while they pick. A map directory (map.npz, plans/): a name in
-    # <state_dir>/maps/ or a path; "" = the picture picker (picker_view) that looks for free space and plans while
-    # the user waits
-    "place_map": "counter_gen15",
+    # <state_dir>/maps/ or a path (counter_gen15 on gen_1_5's stack); "" = the picture picker (picker_view) that looks
+    # for free space and plans while the user waits
+    "place_map": "",
     # the picked spot's stored plan runs as it is (no planning) with the arm within this (deg, any joint) of the map's
     # start; within place_map_lineup_deg a short joint move to the map's start (its samples checked like the plan's:
     # the chair and user boxes, the container's tilt, limits) goes first; further, the place plans the spot from where
@@ -1875,34 +1874,18 @@ class Capability(CapabilityEngine):
 
     def _check_level_contact_zone(self, model, p, log):
         """cuRobo's check of a level plan's contact zone (_check_contact_zone), in this process: only it asks the
-        planner. A place map's stored plan that passed it before (the same joints, the same planner volumes as copied
-        in chair/) is not asked again (_curobo_passed)."""
+        planner. A place map's stored plan that passed it earlier in this node's life is not asked again (the
+        planner's volumes are only known to be the same within it: nothing is kept across restarts)."""
         key = getattr(p, "map_key", None)
-        if key is not None and self.cfg["curobo_check"] and key in self._curobo_passed():
-            log(
-                "cuRobo check: this stored plan's ends passed it before (same joints, same chair volumes): "
-                "not asked again"
-            )
+        passed = self.__dict__.setdefault("_curobo_ok", set())
+        if key is not None and self.cfg["curobo_check"] and key in passed:
+            log("cuRobo check: this stored plan's ends passed it earlier in this node's life: not asked again")
             return
         self._check_contact_zone(
             model, p.descent, p.table_tool, log, q_approach=p.knots[-1] if p.approach else None, q_retreat=p.back[1][-1]
         )
         if key is not None and self.cfg["curobo_check"]:
-            passed = self._curobo_passed()
             passed.add(key)
-            try:
-                self._save("place_map_curobo_ok.json", {"keys": sorted(passed)})
-            except OSError as e:
-                self.get_logger().warning(f"place map: couldn't save the cuRobo checks passed ({e})")
-
-    def _curobo_passed(self):
-        """The stored plans whose cuRobo check passed: keys '<map id>:<chair volumes id>:<spot>' (state_dir)."""
-        if getattr(self, "_curobo_ok", None) is None:
-            try:
-                self._curobo_ok = set(self._load("place_map_curobo_ok.json", "none yet").get("keys", []))
-            except (plan.Refused, OSError, ValueError):
-                self._curobo_ok = set()
-        return self._curobo_ok
 
     def _stored_plan(self, model, spot, table_z, q_raw, headings, speed, log):
         """A _LevelMemo holding the place map's stored plan for the picked spot (place_here's map picker), when the
@@ -1922,8 +1905,14 @@ class Capability(CapabilityEngine):
             why = "the spot isn't the map's"
         elif abs(pmap.table_z - float(table_z)) > 1e-9:
             why = f"table_z {table_z:.3f} isn't the map's {pmap.table_z:.3f}"
-        elif speed != self.cfg["go_to_speed_scale"] or not headings or headings[0][0] != pmap.hand[k]:
-            why = "the hand or speed isn't the map's"
+        elif pmap.speed is None or abs(pmap.speed - float(speed)) > 1e-9:
+            why = f"the map's plans run at speed {pmap.speed}, the place at {speed}"
+        elif pmap.chair_id != place_map.chair_id(level_path.CHAIR_DIR, level_path.CHAIR_LAYERS):
+            why = "the map was planned against other chair and user boxes"
+        elif pmap.urdf_id != self._urdf_id():
+            why = "the map was planned on another arm model (URDF)"
+        elif not headings or headings[0][0] != pmap.hand[k]:
+            why = "the hand isn't the map's"
         elif off > float(self.cfg["place_map_lineup_deg"]):
             why = (
                 f"the arm is {off:.2f} deg from the map's start, past place_map_lineup_deg "
@@ -1937,10 +1926,7 @@ class Capability(CapabilityEngine):
         if p is None:
             log(f"place map: no stored plan for spot {k} in {pmap.path}/plans: planning it now, the map's hand first")
             return None
-        chair_id = hashlib.sha256(
-            b"".join((level_path.CHAIR_DIR / f"layer_mebot_{n}.yaml").read_bytes() for n in level_path.CHAIR_LAYERS)
-        ).hexdigest()[:16]
-        p.map_key = f"{pmap.id}:{chair_id}:{k}"
+        p.map_key = f"{pmap.id}:{k}"
         # the container's up as the map's start holds it: the stored plan was checked with it, and any other hand
         # planned after it (cuRobo refusing this one) is checked with it too
         up = level_path.up_in_tool(model.fk(pmap.q0)[:3, :3])
@@ -1960,6 +1946,12 @@ class Capability(CapabilityEngine):
             f"runs {how}: no planning"
         )
         return memo
+
+    def _urdf_id(self):
+        """place_map.urdf_id of the driver's URDF (the model the arm runs), once per node."""
+        if getattr(self, "_urdf_id_cache", None) is None:
+            self._urdf_id_cache = place_map.urdf_id(self.arm.robot_description())
+        return self._urdf_id_cache
 
     def _line_up(self, model, q_from, q_to, carry, up, table_z, speed):
         """The stored carry (t, q, qd) from q_to, with a short joint move q_from -> q_to (minimum jerk, timed as the

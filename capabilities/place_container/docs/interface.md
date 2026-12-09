@@ -242,7 +242,7 @@ contact arming 2026-11-10).
 | `sam3_service`           | `"/perception/sam3/detect"`                  | `place_here`: SAM3's `rammp_perception_interfaces/srv/Detect` for that fallback (~0.65 s a frame)                                                                                                                                                                       |
 | `sam3_score_min`         | `0.5`                                        | `place_here`: SAM3's masks below this score are left out                                                                                                                                                                                                                |
 | `scene_wait_s`           | `3.0`                                        | `place_here`: wait this long for the camera's depth, camera_info and tf (s)                                                                                                                                                                                             |
-| `place_map`              | `"counter_gen15"`                            | `place_here`: the picker from a preplanned map (`place_map.py`, below): a directory (`map.npz`, `plans/`) by name in `<state_dir>/maps/` or a path. Refused if it can't be read; `""` = the picture picker (`picker_view`)                                              |
+| `place_map`              | `""`                                         | `place_here`: the picker from a preplanned map (`place_map.py`, below): a directory (`map.npz`, `plans/`) by name in `<state_dir>/maps/` or a path (`counter_gen15` on gen_1_5). Refused if it can't be read; `""` = the picture picker (`picker_view`)                 |
 | `place_map_plan_tol_deg` | `0.1`                                        | map picker: the picked spot's stored plan runs as it is with every joint within this of the map's start (deg)                                                                                                                                                           |
 | `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the spot is planned from where the arm is, the map's hand first (deg)                                                                                 |
 | `place_map_hz`           | `3.0`                                        | map picker: the live picture's frames a second                                                                                                                                                                                                                          |
@@ -334,7 +334,8 @@ runs, and calls SAM3 (`/perception/sam3/detect`) for the table's mask when neith
 
 ### The map picker (`place_map.py`, `tools/preplan.py`)
 
-With `place_map` set (the default on the robot; mock runs keep the picture picker), `place_here` doesn't look for
+With `place_map` set (off by default: a stack sets it to a map in its state directory; mock runs keep the picture
+picker), `place_here` doesn't look for
 free space and plan while the user waits. The place's planning was run offline, once, at every spot of a grid over
 the counter.
 
@@ -342,20 +343,27 @@ the counter.
   down, the back-out; every timed sample checked against the padded chair and user boxes, joint limits, speeds and
   the container's tilt) from one start pose (the joints the grab leaves the arm in) at one table height, at every
   spot of a 2 cm grid, hand directions in `hand_angles_deg` order. It writes `map.npz` (each spot: plans or not,
-  the hand that planned, why not) and `plans/<i>.pkl.xz`, each plan exactly as it was checked. `counter_gen15`:
+  the hand that planned, why not; and what the plans were made with: `speed`, the `go_to_speed_scale` it was run
+  with, `--speed`, required; `chair_id`, the chair and user boxes; `urdf_id`, the arm model's joints and collision
+  shapes) and `plans/<i>.pkl.xz`, each plan exactly as it was checked. `counter_gen15`:
   x 0.40-1.30 m, y -0.80-0.70 m (`arm_mount`), `table_z` 0.193, 2227 of 3496 spots plan; 164 MB, so it lives in
   the state directory, not the image. The tool's docstring has the command.
 - **The picture:** the scene camera's colour image, refreshed `place_map_hz` times a second, cropped to the map's
   area. Each frame fits a plane to the depth near the map's table height. The map's planned spots where the table
   is seen under the container's footprint plus `spot_edge_margin` are in full colour, the rest dimmed. A tilted
   table (`max_table_tilt_deg`) or one not at the map's height means the camera or the counter isn't the one the map
-  was planned for: no spot can be picked, and the text says why. What stands on the table is not checked: the user
-  picks the spot. The arm's collisions are the map's (the chair, the person) and cuRobo's at Place here.
+  was planned for: no spot can be picked, and the text says why. **What stands on the table is not checked**, by
+  design: the user picks the spot, and only the robot's own collisions are checked. A spot on top of a cup shows as
+  pickable, and the descent stops on whatever it meets (contact detection). The arm's
+  collisions are the map's (the chair, the person) and cuRobo's at Place here.
 - **A tap** on the picture (or the scene camera's own image) meets the fitted plane and snaps to the nearest
   pickable spot; the container's outline is drawn there. Place here checks that spot against the newest frame.
 - **The place** runs the spot's stored plan with no planning when the arm is within `place_map_plan_tol_deg` of the
-  map's start. Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
+  map's start and the map was made with the node's own `go_to_speed_scale`, chair and user boxes and arm model (the
+  driver's URDF, compared by `urdf_id`); anything else, or a map from before these were recorded, is planned live.
+  Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
   in front of it as one trajectory. Further, the spot is planned live from where the arm is, the map's hand first.
-  cuRobo's end check runs as for any place; a stored plan that passed it once (the same map, the same chair
-  volumes) is remembered in `<state_dir>/place_map_curobo_ok.json` and not asked again. The descent onto the table
+  cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of
+  the node's life (nothing is kept across restarts: the planner's volumes may have changed). The descent onto the
+  table
   is the impedance lowering with contact detection, as before.

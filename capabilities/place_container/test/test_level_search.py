@@ -8,7 +8,6 @@ python3 -m pytest -q capabilities/place_container/test/test_level_search.py
 
 import ast
 import contextlib
-import hashlib
 import os
 import re
 import time
@@ -18,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from place_container import forked, plan
+from place_container import forked, place_map, plan
 
 ROOT = Path(__file__).resolve().parents[3]
 NODE = ROOT / "capabilities/place_container/place_container/node.py"
@@ -262,7 +261,7 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
             raise plan.Refused(f"{label} at 50%: arm_forearm_link 0.5 cm from person/lap")
 
     Capability._place_level.__globals__.update(
-        hashlib=hashlib,
+        place_map=place_map,
         level_path=SimpleNamespace(
             up_in_tool=LEVEL_PATH.up_in_tool,
             CHAIR_DIR=tmp_path,
@@ -282,10 +281,15 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
         path=str(tmp_path),
         plan=lambda i: stored if i == 3 else None,
         start_off_deg=lambda q: float(np.degrees(np.max(np.abs(np.asarray(q))))),
+        speed=0.6,  # what the plans were made with: the node's own speed, chair boxes and arm model
+        chair_id=place_map.chair_id(tmp_path, ("platform", "seat", "person")),
+        urdf_id="urdf1",
     )
     node.cfg.update(place_map="counter", place_map_plan_tol_deg=0.1, place_map_lineup_deg=3.0, curobo_check=True)
     node._map_spot = 3
     node._place_map = lambda: pmap
+    node._urdf_id = lambda: "urdf1"
+    node.pmap = pmap
     saved = {}
 
     def load_(name, missing):
@@ -300,18 +304,39 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
     return node, state, run, saved
 
 
-def test_a_map_spot_runs_its_stored_plan_and_curobo_is_asked_once(tmp_path):
+def test_a_map_spot_runs_its_stored_plan_and_curobo_is_asked_once_per_node(tmp_path):
     node, state, run, saved = with_map(tmp_path)
     result, logs, p, asked = run()
     assert state.planned == []  # nothing planned: the stored plan
     assert asked == [-30] and result["hand"] == "-30 deg"
     assert any("spot 3's stored plan" in line and "no planning" in line for line in logs)
-    assert len(saved["place_map_curobo_ok.json"]["keys"]) == 1
     node._level_memo = None
-    node._curobo_ok = None  # as a new action, the passed checks read back from the state dir
     result, logs, p, asked = run()
-    assert state.planned == [] and asked == []  # the same stored plan: cuRobo not asked again
+    assert state.planned == [] and asked == []  # the same stored plan, the same node: cuRobo not asked again
     assert any("not asked again" in line for line in logs)
+    del node._curobo_ok  # a restarted node: the planner's volumes may have changed, cuRobo asked again
+    node._level_memo = None
+    result, logs, p, asked = run()
+    assert asked == [-30]
+    assert saved == {}  # nothing kept on disk
+
+
+@pytest.mark.parametrize(
+    "change, says",
+    [
+        (dict(speed=0.8), "the map's plans run at speed 0.8, the place at 0.6"),
+        (dict(speed=None), "the map's plans run at speed None"),  # a map from before the speed was recorded
+        (dict(chair_id="other"), "planned against other chair and user boxes"),
+        (dict(urdf_id="other"), "planned on another arm model"),
+    ],
+)
+def test_a_map_planned_with_another_speed_chair_or_arm_model_is_not_used(tmp_path, change, says):
+    node, state, run, saved = with_map(tmp_path)
+    for k, v in change.items():
+        setattr(node.pmap, k, v)
+    result, logs, p, asked = run()
+    assert state.planned == [-30]  # planned now, the map's hand first
+    assert any("stored plan not used" in line and says in line for line in logs)
 
 
 def test_a_map_spot_a_little_off_its_start_lines_up_then_runs_the_stored_plan(tmp_path):
@@ -339,4 +364,4 @@ def test_a_map_spot_with_the_arm_far_off_its_start_is_planned_now(tmp_path):
     result, logs, p, asked = run()
     assert state.planned == [-30]  # planned from where the arm is, the map's hand first
     assert any("stored plan not used" in line and "5.00 deg" in line for line in logs)
-    assert "place_map_curobo_ok.json" not in saved  # only stored plans are remembered
+    assert saved == {}

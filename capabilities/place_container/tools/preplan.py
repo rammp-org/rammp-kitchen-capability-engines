@@ -10,7 +10,8 @@ place_map to <name>.
 
 In the place_container image (the driver's URDF from a run's bag: /arm/robot_description):
   python3 tools/preplan.py --urdf robot.urdf --out counter_gen15 --table_z 0.193 \\
-      --q0_deg 29.93 -117.89 -178.58 -127.31 2.11 -64.73 -14.48 --x 0.40 1.30 --y -0.80 0.70 --step 0.02 --workers 8
+      --q0_deg 29.93 -117.89 -178.58 -127.31 2.11 -64.73 -14.48 --x 0.40 1.30 --y -0.80 0.70 --step 0.02 --workers 8 \\
+      --speed 0.6
 
 --table_z is the place's table_z (the table's height plus table_z_bias); --q0_deg the joints (deg, as the driver
 reports them) the grab leaves the arm in.
@@ -104,7 +105,7 @@ def main():
     a.add_argument("--y", type=float, nargs=2, default=[-0.80, 0.70])
     a.add_argument("--step", type=float, default=0.02)
     a.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
-    a.add_argument("--speed", type=float, default=None, help="go_to_speed_scale (default: the node's)")
+    a.add_argument("--speed", type=float, required=True, help="go_to_speed_scale the robot's node runs at (its params)")
     args = a.parse_args()
     out = Path(args.out)
     (out / "plans").mkdir(parents=True, exist_ok=True)
@@ -112,7 +113,7 @@ def main():
     xs = np.round(np.arange(args.x[0], args.x[1] + 1e-9, args.step), 4)
     ys = np.round(np.arange(args.y[0], args.y[1] + 1e-9, args.step), 4)
     spots = [(float(x), float(y)) for x in xs for y in ys]
-    overrides = {"plan_workers": 0} | ({"go_to_speed_scale": args.speed} if args.speed is not None else {})
+    overrides = {"plan_workers": 0, "go_to_speed_scale": args.speed}
     t0, res = time.monotonic(), []
     ctx = mp.get_context("fork")
     with ctx.Pool(args.workers, initializer=_init, initargs=(args.urdf, q0, args.table_z, overrides)) as pool:
@@ -125,6 +126,8 @@ def main():
                     flush=True,
                 )
     res.sort()
+    from place_container import level_path, place_map
+
     np.savez(
         out / "map.npz",
         x=[spots[r[0]][0] for r in res],
@@ -136,6 +139,10 @@ def main():
         q0=q0,
         table_z=args.table_z,
         step=args.step,
+        # what the plans were made with: the node runs a stored plan only when all three are its own
+        speed=args.speed,
+        chair_id=place_map.chair_id(level_path.CHAIR_DIR, level_path.CHAIR_LAYERS),
+        urdf_id=place_map.urdf_id(Path(args.urdf).read_text()),
     )
     print(f"{out}: {sum(r[1] for r in res)} of {len(res)} spots plan, {time.monotonic() - t0:.0f} s")
 

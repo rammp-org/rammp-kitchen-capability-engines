@@ -183,7 +183,9 @@ params:
   # the grab's end pose, planned offline by tools/preplan.py, bright on the scene camera's live image; nothing is
   # planned while the user picks. A map directory (map.npz, plans/): a name in <state_dir>/maps/ or a path. The
   # robot must have it: place_here refuses without it. "" = the picture picker above (picker_view).
-  place_map: counter_gen15
+  # "" here (the picture picker): a stack with the map in its state directory (gen_1_5: maps/counter_gen15, made by
+  # tools/preplan.py) sets place_map in its own deployment params; one without would refuse every place_here
+  place_map: ""
   # At Place here the picked spot's stored plan runs as it is with every joint within place_map_plan_tol_deg (deg)
   # of the map's start; within place_map_lineup_deg a checked joint move to the map's start goes first; further,
   # the spot is planned from where the arm is (the map's hand direction first).

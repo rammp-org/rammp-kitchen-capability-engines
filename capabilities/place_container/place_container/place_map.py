@@ -50,6 +50,11 @@ class PlaceMap:
         self.q0 = np.asarray(d["q0"], float)
         self.table_z = float(d["table_z"])
         self.step = float(d["step"])
+        # what its plans were made with (tools/preplan.py): None in a map from before they were recorded, which no
+        # stored plan of runs from (node._stored_plan)
+        self.speed = float(d["speed"]) if "speed" in d.files else None
+        self.chair_id = str(d["chair_id"]) if "chair_id" in d.files else None
+        self.urdf_id = str(d["urdf_id"]) if "urdf_id" in d.files else None
         if not self.ok.any():
             raise ValueError(f"{path}: no spot in the map plans")
         # the grid as a lookup table: cell (i, j) -> spot index (-1: none), so a point finds its spot in O(1)
@@ -98,6 +103,52 @@ class PlaceMap:
 
 def load(path):
     return PlaceMap(Path(path))
+
+
+def chair_id(chair_dir, layers):
+    """The chair and user boxes the plans are checked against (the layer files level_path.Chair reads), as an id."""
+    return hashlib.sha256(
+        b"".join((Path(chair_dir) / f"layer_mebot_{n}.yaml").read_bytes() for n in layers)
+    ).hexdigest()[:16]
+
+
+def urdf_id(text):
+    """The arm model a plan's joints mean something in, as an id: every joint (type, parent, child, origin, axis,
+    limits) and every link's collision shapes (mesh file names, not their paths: the same model resolves its meshes
+    elsewhere offline), so a different URDF file of the same model gets the same id."""
+    import json
+    import xml.etree.ElementTree as ET
+
+    def num(el, attr, default="0 0 0"):
+        return [round(float(v), 6) for v in (el.get(attr, default) if el is not None else default).split()]
+
+    robot = ET.fromstring(text)
+    joints = []
+    for j in robot.findall("joint"):
+        lim = j.find("limit")
+        joints.append(
+            [
+                j.get("name"),
+                j.get("type"),
+                j.find("parent").get("link"),
+                j.find("child").get("link"),
+                num(j.find("origin"), "xyz"),
+                num(j.find("origin"), "rpy"),
+                num(j.find("axis"), "xyz", "1 0 0") if j.find("axis") is not None else None,
+                None if lim is None else [round(float(lim.get(a, "nan")), 6) for a in ("lower", "upper")],
+            ]
+        )
+    links = []
+    for link in robot.findall("link"):
+        shapes = []
+        for c in link.findall("collision"):
+            g = c.find("geometry")
+            for shape in list(g) if g is not None else []:
+                attrs = {k: (Path(v).name if k == "filename" else v) for k, v in sorted(shape.attrib.items())}
+                shapes.append([shape.tag, attrs, num(c.find("origin"), "xyz"), num(c.find("origin"), "rpy")])
+        links.append([link.get("name"), shapes])
+    blob = json.dumps([sorted(joints, key=lambda x: x[0]), sorted(links, key=lambda x: x[0])], sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def encode(obj):
