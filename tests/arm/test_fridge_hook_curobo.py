@@ -521,6 +521,43 @@ def test_the_close_runs_as_one_trajectory_and_leaves_the_door_to_swing_shut(frid
     assert close_door.LAST_CHAIR_BACK == 0.0
 
 
+def test_the_close_search_refuses_at_its_time_limit_with_the_moves_it_tried(fridge, monkeypatch):
+    """The close's search (every wheelchair move) runs under close_plan_s: every planner request
+    is cut off there, and the close refuses naming the moves it tried, nothing moved, instead of
+    searching on to the planner's whole budget (past the orchestrator's action limit)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    monkeypatch.setattr(close_door, "CLOSE_PLAN_S", 30.0)
+    deadlines, calls = [], []
+
+    def slow(*a, **kw):  # two moves search to the end; the third runs out of time
+        deadlines.append(planner.deadline)
+        calls.append(1)
+        if len(calls) == 3:
+            raise planning.OverBudget("deadline reached")
+        return None, "no push start clears the door"
+
+    monkeypatch.setattr(close_door, "plan_close", slow)
+    q0 = np.array(arm.q)
+    with pytest.raises(
+        planning.OverBudget,
+        match=r"30 s limit \(close_plan_s\): wheelchair moves tried: \+0 cm, \+5 cm;",
+    ):
+        close_door.run(arm, planner, False)
+    assert all(d is not None for d in deadlines)  # every move's planning ran under the limit
+    assert planner.deadline is None  # and it is lifted after
+    assert np.allclose(arm.q, q0)
+    monkeypatch.setattr(close_door, "CLOSE_PLAN_S", 0.0)  # 0: no limit of its own
+    deadlines.clear()
+    calls.clear()
+    monkeypatch.setattr(
+        close_door, "plan_close", lambda *a, **kw: deadlines.append(planner.deadline) or (None, "x")
+    )
+    with pytest.raises(dc.Refused, match="no wheelchair move from"):
+        close_door.run(arm, planner, False)
+    assert deadlines and all(d is None for d in deadlines)
+
+
 def test_a_close_whose_door_is_already_at_its_close_to_angle_refuses_before_planning(fridge):
     """12-08 on the chair: an open that lost the bar near 92 deg left the door file at the 8 deg
     its seal pull had saved, and the close searched every push start at every wheelchair move
@@ -708,16 +745,48 @@ def test_the_container_pushes_too_and_its_route_is_checked(fridge, monkeypatch):
     c = close_door.container_centre(pos, quat)
     assert np.linalg.norm(c - pos) == pytest.approx(F.CONTAINER_CENTRE_TOOL_M)
     # cuRobo doesn't see the container: a route that would carry it into the door is refused here
-    checked = []
-    monkeypatch.setattr(close_door, "container_route_gap", lambda *a: checked.append(1) or 0.0)
+    checked, paths = [], []
+    monkeypatch.setattr(close_door, "container_leg_gap", lambda *a: checked.append(1) or 0.0)
+    leg = planner.leg
+    monkeypatch.setattr(
+        planner, "leg", lambda goal, *a, **kw: paths.append(goal.path) or leg(goal, *a, **kw)
+    )
     arm.gripper_pos = 0.8  # the gripper closed: it holds the container
-    with pytest.raises(dc.Refused):
+    with pytest.raises(dc.Refused, match="the container would pass"):
         close_door.run(arm, planner, False, chair_back=0.0)  # every route refused for the container
     assert checked  # cuRobo's routes were checked for the container
+    # each route stopped at its first leg the container fails: no push leg was planned after it
+    assert "free" in paths and "through" not in paths
+    assert {t[4] for t in close_door.TRIED} == {
+        False,
+        True,
+    }  # the route round still tried after a container miss
     checked.clear()
     arm.gripper_pos = 0.0  # open: an empty hand
     assert close_door.run(arm, planner, False, chair_back=0.0)  # no container: the same plans
     assert not checked
+
+
+def test_a_straight_route_failure_the_route_round_never_fixed_skips_it(fridge, monkeypatch):
+    """cuRobo's graph search finding no route to the push start (and a push with a joint near its
+    limit, or a route it can't retime) never planned by the route round the free edge in any
+    recorded sweep: that start's route round isn't asked for."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    for failure, via_tried in (
+        ("to the push start: cuRobo found no plan (MotionGenStatus.GRAPH_FAIL: no path)", False),
+        (
+            "push 40 deg round the hinge: point 15/42: J4 at -142 deg, within 6 deg of its limit",
+            False,
+        ),
+        ("to the push start: cuRobo found no plan (CONSTRAINT_VIOLATED: the 'level' hold)", True),
+    ):
+        assert close_door.via_cannot_fix(failure) == (not via_tried)
+        monkeypatch.setattr(planner, "motion", lambda *a, failure=failure, **kw: (None, failure))
+        with pytest.raises(dc.Refused):
+            close_door.run(arm, planner, False, chair_back=0.0)
+        assert close_door.TRIED
+        assert ({t[4] for t in close_door.TRIED} == {False, True}) == via_tried
 
 
 def test_push_starts_out_of_the_arms_reach_are_not_tried(fridge, monkeypatch):

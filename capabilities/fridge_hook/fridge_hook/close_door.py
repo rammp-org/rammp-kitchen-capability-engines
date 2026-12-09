@@ -622,17 +622,27 @@ def _ik_seeds(fk):
     return _SEEDS[fk]
 
 
-def container_route_gap(fk, motion, boxes, upto):
-    """How close (m) the held container comes to `boxes` over the first `upto` legs of `motion` (cuRobo's route: it
-    doesn't see the container)."""
+# The straight route's failures that the route round the free edge never fixed (every recorded close sweep, 12-08:
+# cuRobo's GRAPH_FAIL 0 of 1146, the push with a joint near its limit 0 of 209, FINETUNE_TRAJOPT_FAIL 0 of 19,
+# GOAL_IN_LIMIT_MARGIN 0 of 3). It did fix some container, cuRobo-rejected push and level-hold failures: those still
+# try it.
+VIA_CANNOT_FIX = ("GRAPH_FAIL", "FINETUNE_TRAJOPT_FAIL", "GOAL_IN_LIMIT_MARGIN", "of its limit")
+
+
+def via_cannot_fix(why):
+    """True when the straight route failed in a way the route round the free edge never fixed (VIA_CANNOT_FIX)."""
+    return any(f in str(why) for f in VIA_CANNOT_FIX)
+
+
+def container_leg_gap(fk, leg, boxes):
+    """How close (m) the held container comes to `boxes` along one planned leg (about 40 of its points)."""
     gap = np.inf
-    for leg in motion.legs[:upto]:
-        if not len(leg.q):
-            continue
-        pos, quats = fk.poses(np.asarray(leg.q)[:: max(1, len(leg.q) // 40)])
-        for p, q in zip(pos, quats, strict=True):
-            c = container_centre(p, q)
-            gap = min(gap, min(_box_gap(c[None, :], b) for b in boxes) - F.CONTAINER_M / 2)
+    if not len(leg.q):
+        return gap
+    pos, quats = fk.poses(np.asarray(leg.q)[:: max(1, len(leg.q) // 40)])
+    for p, q in zip(pos, quats, strict=True):
+        c = container_centre(p, q)
+        gap = min(gap, min(_box_gap(c[None, :], b) for b in boxes) - F.CONTAINER_M / 2)
     return gap
 
 
@@ -866,10 +876,25 @@ def _plan_start(
     vias = (True, False) if prefer is not None and prefer.get("via") else (False, True)
     for via in vias:
         goals, info = geo.goals(p_now, route_world, radius, via, q_reach=None if container else q_reach)
+
+        n_route = len(goals) - 1  # every leg but the last, the push
+
+        def container_clear(k, leg, n_route=n_route):
+            """cuRobo doesn't see the container: each leg of its route to the push start (all but the push), checked
+            as it is planned -- a route that already fails doesn't have its push leg planned too."""
+            if not container or k >= n_route:
+                return ""
+            gap = container_leg_gap(planner.fk, leg, fridge_boxes)
+            if gap >= F.CONTAINER_CLEARANCE_M:
+                return ""
+            return f"the container would pass {gap * 100:.1f} cm from the door or cabinet on the way to the push"
+
         # from where the arm is: a start inside an obstacle raises StartNotClear (run then tries the other moves if
         # only the fridge's boxes block it) -- but not with the door swept along a wheelchair move in the world,
         # where it rules out that move only
-        motion, why = planner.motion(goals, st["position"], start_pose=(p_now, quat), from_arm=not move)
+        motion, why = planner.motion(
+            goals, st["position"], start_pose=(p_now, quat), from_arm=not move, check=container_clear
+        )
         TRIED.append((move, radius, z, yaw, via, "route + push planned" if motion is not None else str(why)[:200]))
         if motion is None:
             if "START_STATE" in str(why) and str(why).startswith(f"{goals[0].label}:"):
@@ -877,20 +902,12 @@ def _plan_start(
                 # turn and route starts from there and plans in that same world -- this move is out
                 return None, f"with this move, the arm's start pose is blocked: {why}"
             why = f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: {why}"
-            # a pose of the straight route can't be reached at all: the route round won't help (but the route round's
-            # own waypoint unreachable, when the preference tried it first, leaves the straight route to try)
-            if pl.goal_unreachable(why) and not via:
+            # a pose of the straight route can't be reached at all, or a failure the route round never fixed: the route
+            # round won't help (but the route round's own failure, when the preference tried it first, leaves the
+            # straight route to try)
+            if (pl.goal_unreachable(why) or via_cannot_fix(why)) and not via:
                 break
             continue
-        if container:  # cuRobo doesn't see the container: its route there, checked here
-            gap = container_route_gap(planner.fk, motion, fridge_boxes, len(goals) - 1)
-            if gap < F.CONTAINER_CLEARANCE_M:
-                why = (
-                    f"{radius * 100:.0f} cm from the hinge, z {z:.3f}, hand turned {yaw:+.0f} deg: the container "
-                    f"would pass {gap * 100:.1f} cm from the door or cabinet on the way to the push"
-                )
-                TRIED.append((move, radius, z, yaw, via, why))
-                continue
         back, retreat = None, None
         for g, dist in geo.retreat_goals(info["end"], first=prefer.get("retreat") if prefer else None):
             back, _ = planner.motion([g], motion.q_end, start_pose=(info["end"], geo.quat))
@@ -928,6 +945,10 @@ def _plan_start(
 
 
 CLOSE_LIBRARY = None  # close_library.CloseLibrary the node loads (close_library param); None: none
+CLOSE_PLAN_S = (
+    60.0  # the close's search (every wheelchair move) refuses past this (s); 0: only PLAN_BUDGET_S. The node's
+)
+# close_plan_s
 
 FLICK, PUSH = "flick", "push"  # the close's strategies (strategy())
 LAST_STRATEGY = None  # the last close's strategy (FLICK, PUSH): the node reports it
@@ -1082,65 +1103,79 @@ def run(
                 )
             )
         t_search, timed = time.monotonic(), []
-        for move in moves:
-            t_move = time.monotonic()
-            # re-detected after the move: the measured move is in the door already, the planned one isn't added
-            shift = np.zeros(2) if moved_already and measured is not None else np.asarray(chair_back_dir, float) * move
-            try:
-                if moved_already:
-                    motion, info = _plan_after_move(
-                        planner, door, st, settings, shift, close_to_deg, chair_back_dir, chair_back is None, prefer
-                    )
-                else:
-                    motion, info = plan_close(
-                        planner,
-                        door,
-                        st,
-                        settings,
-                        shift,
-                        close_to_deg,
-                        move=move,
-                        chair_dir=chair_back_dir,
-                        quiet=chair_back is None,
-                    )
-            except pl.StartNotClear as e:
-                # the hand starts inside the door (or its handle) as planned with this move: the door moves with the
-                # wheelchair, so another move may clear it -- only the chair's own layers rule
-                # every move out. With no boxes named (the planner's explanation can fail), the other moves are tried:
-                # a start that is really blocked fails each of them after one plan (plan_close)
-                if e.blocking() and not e.only_fridge():
-                    raise
-                motion, info = None, str(e)
-            if motion is not None and move and not moved_already:
-                # 11-12: a dry run found 20 cm back with this move's plan (the arm held while the door sweeps past),
-                # then the execute (chair_moved: move 0, the door where the move put it, from the arm) refused twice
-                # from the identical pose -- two different searches. The executed close (chair_moved, or drive_base's
-                # re-plan after driving) makes the after-move plan, so a move is only offered if that plans too.
-                try:  # the push start this move's plan took, first
-                    after, after_info = _plan_after_move(
-                        planner,
-                        door,
-                        st,
-                        settings,
-                        shift,
-                        close_to_deg,
-                        chair_back_dir,
-                        chair_back is None,
-                        _pick(info, move),
-                    )
+        # the search's time limit (CLOSE_PLAN_S): every cuRobo request is cut off at it, and the close refuses with
+        # what it tried, inside the orchestrator's action limit -- not after the planner's whole budget (PLAN_BUDGET_S)
+        out_of_time, previous_deadline = None, planner.deadline
+        if CLOSE_PLAN_S:
+            limit = time.monotonic() + CLOSE_PLAN_S
+            planner.deadline = limit if previous_deadline is None else min(previous_deadline, limit)
+        try:
+            for move in moves:
+                t_move = time.monotonic()
+                # re-detected after the move: the measured move is in the door already, the planned one isn't added
+                shift = (
+                    np.zeros(2) if moved_already and measured is not None else np.asarray(chair_back_dir, float) * move
+                )
+                try:
+                    if moved_already:
+                        motion, info = _plan_after_move(
+                            planner, door, st, settings, shift, close_to_deg, chair_back_dir, chair_back is None, prefer
+                        )
+                    else:
+                        motion, info = plan_close(
+                            planner,
+                            door,
+                            st,
+                            settings,
+                            shift,
+                            close_to_deg,
+                            move=move,
+                            chair_dir=chair_back_dir,
+                            quiet=chair_back is None,
+                        )
                 except pl.StartNotClear as e:
-                    after, after_info = None, str(e)
-                if after is None:
-                    motion, info = None, f"plans during the move, but not once the chair has moved: {after_info}"
-            timed.append((move, time.monotonic() - t_move, motion is not None))
-            if motion is not None:
-                found = (motion, info)
-                chair_back = move
-                break
-            why = info
-            LAST_MOVE_WHY.append((move, str(why)))
-            if move == 0:
-                say(f"  without a wheelchair move: {why}")
+                    # the hand starts inside the door (or its handle) as planned with this move: the door moves with
+                    # the wheelchair, so another move may clear it -- only the chair's own layers rule every move out.
+                    # With no boxes named (the planner's explanation can fail), the other moves are tried: a start
+                    # that is really blocked fails each of them after one plan (plan_close)
+                    if e.blocking() and not e.only_fridge():
+                        raise
+                    motion, info = None, str(e)
+                if motion is not None and move and not moved_already:
+                    # 11-12: a dry run found 20 cm back with this move's plan (the arm held while the door sweeps
+                    # past), then the execute (chair_moved: move 0, the door where the move put it, from the arm)
+                    # refused twice from the identical pose -- two different searches. The executed close
+                    # (chair_moved, or drive_base's re-plan after driving) makes the after-move plan, so a move is
+                    # only offered if that plans too.
+                    try:  # the push start this move's plan took, first
+                        after, after_info = _plan_after_move(
+                            planner,
+                            door,
+                            st,
+                            settings,
+                            shift,
+                            close_to_deg,
+                            chair_back_dir,
+                            chair_back is None,
+                            _pick(info, move),
+                        )
+                    except pl.StartNotClear as e:
+                        after, after_info = None, str(e)
+                    if after is None:
+                        motion, info = None, f"plans during the move, but not once the chair has moved: {after_info}"
+                timed.append((move, time.monotonic() - t_move, motion is not None))
+                if motion is not None:
+                    found = (motion, info)
+                    chair_back = move
+                    break
+                why = info
+                LAST_MOVE_WHY.append((move, str(why)))
+                if move == 0:
+                    say(f"  without a wheelchair move: {why}")
+        except pl.OverBudget as e:
+            out_of_time = e
+        finally:
+            planner.deadline = previous_deadline
         if len(moves) > 1:  # where the search's time went, for the logs
             say(
                 f"  wheelchair moves tried ({time.monotonic() - t_search:.1f} s): "
@@ -1148,6 +1183,18 @@ def run(
             )
         if found is None:
             _say_tried()
+            if out_of_time is not None:
+                done = [m for m, _, _ in timed]
+                raise pl.OverBudget(
+                    f"no close plan within the {CLOSE_PLAN_S:.0f} s limit (close_plan_s): "
+                    + (
+                        f"wheelchair moves tried: {', '.join(f'{m * 100:+.0f} cm' for m in done)}; "
+                        if len(moves) > 1 and done
+                        else ""
+                    )
+                    + (f"last: {why}" if why else "no push start had finished planning")
+                    + " -- refusing, nothing moved."
+                )
             if len(moves) > 1:
                 lo, hi = min(moves), max(moves)
                 raise Refused(

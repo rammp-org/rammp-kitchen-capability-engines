@@ -73,12 +73,14 @@ params:
   # run), and agreed with cuRobo on 3200 boundary probes. open_hook_library: the plan library
   # (plan_library) that orders the lags and seeds the approach; "packaged", a path, or "" for none.
   # close_library: the close's plan library (close_library), which orders the close's push starts
-  # and back-outs; "packaged", a path, or "" for none.
+  # and back-outs; "packaged", a path, or "" for none. close_plan_s: the close's search time limit
+  # (s); past it the close refuses with the wheelchair moves it tried, nothing moved; 0 for none.
   # open_fresh_start_frame true: the run's start frame is the first one captured after the goal, not
   # the camera's last frame of the action before (a 2 s wait for its pose once it is over 10 s old).
   open_swing_checks: local
   open_hook_library: packaged
   close_library: packaged
+  close_plan_s: 60.0
   open_fresh_start_frame: false
   open_pull_kq: [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
   open_pull_zeta: 1.5

@@ -218,6 +218,9 @@ PARAMS = {
     # plans them, orders the close's push starts and back-outs. "packaged": the one shipped with this package
     # (close_library.jsonl); a path; "" for none. Used only when built with this configuration (close_library.settings)
     "close_library": "packaged",
+    # the close's search time limit (s): past it, the close refuses with the wheelchair moves it tried, nothing moved.
+    # 0: only the planner's whole budget (PLAN_BUDGET_S, 240 s: past the orchestrator's action limit)
+    "close_plan_s": 60.0,
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -514,6 +517,9 @@ class Capability(CapabilityEngine):
         )
         open_door.PLAN_LIBRARY = self._plan_library()
         close_door.CLOSE_LIBRARY = self._close_library()
+        if self.cfg["close_plan_s"] < 0:
+            raise ValueError("close_plan_s must be 0 (no limit of its own) or positive")
+        close_door.CLOSE_PLAN_S = float(self.cfg["close_plan_s"])
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":

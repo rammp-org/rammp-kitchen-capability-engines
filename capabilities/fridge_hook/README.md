@@ -86,6 +86,24 @@ A close that can't plan refuses before searching in two cases:
 
 The log lists each wheelchair move tried and its time.
 
+A search that can't plan gives up sooner:
+
+- A push start's route round the free edge is not tried after the straight
+  route failed in a way the route round never fixed in any recorded sweep:
+  cuRobo's graph search finding no route (0 of 1146), the push with a joint
+  near its limit (0 of 209), or a route cuRobo can't retime (0 of 19).
+- The container is checked on each leg of cuRobo's route as it is planned, so a
+  route that already carries it into the door doesn't have its push leg planned
+  too. The verdict is the same as checking the whole route afterwards.
+- The whole search, over every wheelchair move, stops at `close_plan_s` (60 s)
+  and refuses with the moves it tried, nothing moved. Before, only the
+  planner's 240 s budget bounded it, past the orchestrator's 120 s action
+  limit.
+
+Offline (this Jetson, real cuRobo, the twin's door), these cut the cuRobo
+requests of a refusal by 63% (the slowest refusal 52 s to 28 s) and the slowest
+plan from 74 s to 37 s, with the same verdicts and wheelchair moves.
+
 `close_base` reads the same gripper. Holding the container, it keeps the
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
 hand is only turned about vertical, smallest turn first. Turns where the hand
@@ -176,6 +194,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.   |
 | `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
 | `close_library`                                  | `packaged`. The close's plan library, which orders its push starts and back-outs. `""`: none.           |
+| `close_plan_s`                                   | `60.0`. The close's search time limit (s): past it, it refuses with the moves it tried. `0`: none.      |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
