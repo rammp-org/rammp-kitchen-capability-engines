@@ -5,19 +5,25 @@ the bar from the front and pivots about it as the door swings. The existing
 `fridge` capability pulls partway, releases, goes around the door, and pushes
 it open. The hook package uses the same `fridge` engine id.
 
-The touchscreen has four buttons, one press each:
+The touchscreen has three buttons, one press each:
 
-| Button id                 | Label                                | What it runs                                                     |
-| ------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
-| `open_door`               | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press        |
-| `open_door_drive`         | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs |
-| `close_door`              | Close Fridge Door                    | `close`, at `close_speed`                                        |
-| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`, at its default settings                            |
+| Button id                 | Label                            | What it runs                                            |
+| ------------------------- | -------------------------------- | ------------------------------------------------------- |
+| `open_door`               | Open Fridge                      | `go_to_start` at speed 1, then `open`, in the one press |
+| `close_door`              | Close Fridge Door                | `close`, at `close_speed`                               |
+| `close_door_with_driving` | Close Fridge Door (with driving) | `close_base`, at its default settings                   |
+
+The hook open keeps the wheelchair still, so it has one button and no driving
+variant. A direct `open` with `drive_base` true is still accepted.
 
 The open looks for the handle from the start pose, so the button goes there
 first; there is no separate button for it. `go_to_start` stays a direct goal,
 and a direct `open` still plans from wherever the arm is. In commissioning
 (`open_step_through`) the button does not move to the start pose by itself.
+
+The move to the start pose and the hook open's way home run as fast as the
+approach to the handle: cuRobo's full speed (`speed_scale` 1) at any `speed` of
+0.7 or more, slower below it.
 
 Both closes from `fridge` are available. `close` pushes the door most of the
 way shut with the arm. `close_base` looks with the scene camera, reaches round
@@ -33,7 +39,7 @@ The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
 Start one fridge engine per ROS domain. The image uses `allow_execute: false`
 by default. For an attended run with someone at the e-stop, enable
 `allow_execute` in Sheppy's parameter panel. Send `open` with no goal
-options with the arm at the start pose, or press **Open Fridge Door**.
+options with the arm at the start pose, or press **Open Fridge**.
 
 The fragment's defaults are the gen_1_5 chair's: the 30° mount
 (`mount_tilt_deg`), its start pose (`start_joints_deg`) and the kitchenette
@@ -60,24 +66,32 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                      |
 | `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                            |
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
+| `open_hook_let_go`                               | `true`. A failure after the jaws close on the bar lets go and backs off. `false`: stop.                 |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
 | `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
-| `open_hook_lags_deg`                             | `[65, 60, 55, 45]`. Try those end angles between the hand and door in order.                            |
+| `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                    |
+| `open_hook_approach_plan_s`                      | `4.0`. The approach's cuRobo plan is given up after this long; the hook refuses.                        |
+| `open_hook_library_refuse`                       | `false`. `true` refuses at once where the library's near handles all refused.                           |
+| `open_jaws_on_approach`                          | `true`. Closed jaws open while the approach runs; it stops 6 cm out if they are not open by then.       |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                        |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
 | `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
-| `open_contact_thresholds`                        | `[24, 24, 18, 18, 6, 6, 6]`. The driver's contact thresholds (N·m) while an open is on the door.        |
+| `open_contact_thresholds`                        | `[24, 24, 18, 18, 7, 7, 7]`. The driver's contact thresholds (N·m) while an open is on the door.        |
 | `close_contact_thresholds`                       | `[16, 16, 12, 12, 6, 6, 4]`. The same for the close's arm motion.                                       |
 | `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                             |
 | `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
 | `open_hook_home_preset` / `cabinet_bay_file`     | `home` / empty. After the back-off the arm goes to the `home` preset; the standard collision world.     |
+| `open_hook_home_ahead`                           | `true`. The way to that preset is planned while the arm backs off, then run; else `go_to_preset`.       |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
-| `open_swing_checks`                              | `pose`. `stretch` sends the swing's door checks that share a door world to cuRobo as one request.       |
+| `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.   |
+| `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
+| `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                |
+| `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales
