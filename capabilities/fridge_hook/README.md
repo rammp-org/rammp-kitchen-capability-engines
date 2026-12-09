@@ -73,6 +73,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
+| `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales

@@ -33,6 +33,7 @@ from scipy.spatial.transform import Slerp
 from fridge_hook._door import timing
 from fridge_hook._door.common import Refused, say
 
+from . import forked
 from .kinematics import JOINTS
 from .world import OBSTACLE_PREFIX
 
@@ -60,6 +61,10 @@ SETTLE_S = 0.3  # after a motion, let the arm's state catch up
 # each pose. "local": the same per-stretch trajectories, each checked here against its stretch's door (door_checks:
 # cuRobo's spheres and padding, its collision test), no planner request (the leg's own cuRobo check and the join stay)
 SEGMENT_CHECKS = "pose"
+# The legs solved here (Planner._along: the IK along the line or arc, then SEGMENT_CHECKS "local"'s door checks) in a
+# child process forked for each leg (forked.run), out of reach of the node's other threads; its cuRobo check stays here.
+# False: in the planning thread, as before
+LOCAL_LEGS_FORKED = False
 # The open's start check (Planner.preflight_start): True asks cuRobo first for a stationary trajectory at the measured
 # joints (the blend's per-state check: collision, self-collision, joint limits; ~10 ms), and the joint plan to the same
 # joints (~0.25 s, the check that names what the start collides with) only when that is refused
@@ -443,29 +448,22 @@ class Planner:
         (the line; or round the hinge, the radius and height going linearly), the hand turning evenly, each point solved
         from the last (one branch, the spare joint keeping J2/J4/J6 off their limits); timed to start and end at rest.
         Returns (LocalPlan, None) or (None, why)."""
-        p0, q0 = start_pose if start_pose is not None else self.tool(q_start)
-        poses, caps = path_poses(goal, np.asarray(p0, float), np.asarray(q0, float))
-        qs, q = [], np.asarray(q_start, float)
-        for k, (pos, quat) in enumerate(poses):
-            self.check_budget()
-            nq, why = self.fk.ik(pos, quat, q)
-            if nq is None:
-                self.last_failure["waypoint"] = k + 1
-                self.last_failure["previous_limit_margin_deg"] = self.limit_margin(q)
-                return None, f"{goal.label}: point {k + 1}/{len(poses)}: {why}"
-            jump = float(np.degrees(np.max(np.abs(nq - q))))
-            if jump > MAX_STEP_DEG:
-                return None, f"{goal.label}: point {k + 1}/{len(poses)}: a joint jumps {jump:.0f} deg"
-            qs.append(nq)
-            q = nq
-        t, qq, qd = timed(np.asarray(q_start, float), np.asarray(qs), caps)
-        plan = LocalPlan(True, "local IK", t, qq, qd)
         local_first = goal.segment_worlds is not None and SEGMENT_CHECKS == "local" and self.door_checks is not None
-        if local_first:
-            # the door checks cost no planner request: a leg that meets the door fails before cuRobo is asked
-            why = self._check_segments(goal, np.asarray(q_start, float), np.asarray(qs), segments(goal, p0, q0))
-            if why:
-                return None, f"{goal.label}: {why}"
+        solved = None
+        if LOCAL_LEGS_FORKED:
+            try:
+                work = partial(self._solve_forked, goal, q_start, start_pose, local_first)
+                solved = forked.run(work, self.check_budget)
+            except forked.NoAnswer as e:
+                say(f"    {goal.label}: solved in the planning thread ({e})")
+        if solved is None:
+            plan, why, qs = self._solve_along(goal, q_start, start_pose, local_first)
+        else:
+            plan, why, qs, failure, checks = solved
+            self.last_failure.update(failure)
+            self.local_checks += checks
+        if plan is None:
+            return None, why
         # cuRobo checks it now, in this leg's own world: every state against the world, the chair's layers and the arm
         # itself, and the joint limits (a one-leg blend validates it), so a leg that clips something fails here, where
         # the search can still try another placement, not when the motion is joined
@@ -484,13 +482,49 @@ class Planner:
         )
         self.plan_s += time.monotonic() - t0
         if not res.success:
-            self.last_failure["min_path_limit_margin_deg"] = self.limit_margin(qq)
+            self.last_failure["min_path_limit_margin_deg"] = self.limit_margin(plan.q)
             return None, f"{goal.label}: cuRobo rejects it ({_short(res.message)})"
         if goal.segment_worlds is not None and not local_first:
-            why = self._check_segments(goal, np.asarray(q_start, float), np.asarray(qs), segments(goal, p0, q0))
+            p0, q0 = start_pose if start_pose is not None else self.tool(q_start)
+            why = self._check_segments(goal, np.asarray(q_start, float), qs, segments(goal, p0, q0))
             if why:
                 return None, f"{goal.label}: {why}"
         return plan, None
+
+    def _solve_forked(self, goal, q_start, start_pose, local_first):
+        """_solve_along in forked.run's child: (plan, why, points, last_failure, door checks made). The child's copy of
+        this planner checks its deadline and budget by the clock alone; the parent runs the action's cancel check."""
+        self.checkpoint = lambda: None
+        checks = self.local_checks
+        plan, why, qs = self._solve_along(goal, q_start, start_pose, local_first)
+        return plan, why, qs, self.last_failure, self.local_checks - checks
+
+    def _solve_along(self, goal, q_start, start_pose, local_first):
+        """_along's work here: the IK at every point and, with `local_first`, the door checks. (LocalPlan, None, the
+        IK's points) or (None, why, None)."""
+        p0, q0 = start_pose if start_pose is not None else self.tool(q_start)
+        poses, caps = path_poses(goal, np.asarray(p0, float), np.asarray(q0, float))
+        qs, q = [], np.asarray(q_start, float)
+        for k, (pos, quat) in enumerate(poses):
+            self.check_budget()
+            nq, why = self.fk.ik(pos, quat, q)
+            if nq is None:
+                self.last_failure["waypoint"] = k + 1
+                self.last_failure["previous_limit_margin_deg"] = self.limit_margin(q)
+                return None, f"{goal.label}: point {k + 1}/{len(poses)}: {why}", None
+            jump = float(np.degrees(np.max(np.abs(nq - q))))
+            if jump > MAX_STEP_DEG:
+                return None, f"{goal.label}: point {k + 1}/{len(poses)}: a joint jumps {jump:.0f} deg", None
+            qs.append(nq)
+            q = nq
+        t, qq, qd = timed(np.asarray(q_start, float), np.asarray(qs), caps)
+        plan = LocalPlan(True, "local IK", t, qq, qd)
+        if local_first:
+            # the door checks cost no planner request: a leg that meets the door fails before cuRobo is asked
+            why = self._check_segments(goal, np.asarray(q_start, float), np.asarray(qs), segments(goal, p0, q0))
+            if why:
+                return None, f"{goal.label}: {why}", None
+        return plan, None, np.asarray(qs)
 
     def _check_segments(self, goal, q_start, qs, segs):
         """Each run of points of a through leg (`qs`, the pose `segs` each is on its way to) checked by cuRobo against

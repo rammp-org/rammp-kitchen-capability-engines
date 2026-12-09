@@ -179,6 +179,13 @@ params:
   # planner_poll_s: how often a request to the planner polls for its answer, in seconds (0.002 on the
   # chair's replay); 0 = arm.poll_s, as before. Motions keep arm.poll_s.
   planner_poll_s: 0.0
+  # planner_fork_local_legs: the legs the node solves itself (the IK along the straight-in, the pulls and
+  # the back-off, and the swing's door checks) run in a child process forked for each, which shares no
+  # interpreter lock with the node's camera, rosbag and UI threads. Offline, a hook pull's IK and checks:
+  # 0.06 s alone, 2.6 s beside 8 busy callback threads, 0.09 s forked. A fork costs ~16 ms in a
+  # process of the node's size (about 10 a hook preflight); far more beside cuRobo's CUDA in one process
+  # (145 ms: the offline benches, not the robot). false: in the planning thread.
+  planner_fork_local_legs: true
   # How each look measures the door's direction: handle_model (the printed handle's model fit to SAM 3's
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).

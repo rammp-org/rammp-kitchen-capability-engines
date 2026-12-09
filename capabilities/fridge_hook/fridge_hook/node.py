@@ -36,6 +36,7 @@ from . import (
     motion,
     open_door,
     plan_library,
+    planning,
     push_open,
     relocalize,
     scene_look,
@@ -133,6 +134,9 @@ PARAMS = {
     # how often a request to the planner polls for its answer (s); 0: arm.poll_s (0.01), as before. A hook open asks
     # the planner about 80 things before it moves, each answered in a few ms and each then waiting out two polls
     "planner_poll_s": 0.0,
+    # the legs the node solves itself (the IK along a line or an arc and the swing's door checks; Planner._along) in a
+    # child process forked for each, away from the node's other threads; false: in the planning thread, as before
+    "planner_fork_local_legs": False,
     "planner_sweep_config": "/config/robot/curobo/planner.yaml",
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
@@ -551,6 +555,7 @@ class Capability(CapabilityEngine):
         if not 0.0 <= self.cfg["planner_poll_s"] <= 0.05:
             raise ValueError("planner_poll_s must be from 0 (arm.poll_s) to 0.05 s")
         arm_module.PLANNER_POLL_S = float(self.cfg["planner_poll_s"]) or None
+        planning.LOCAL_LEGS_FORKED = bool(self.cfg["planner_fork_local_legs"])
         self._fk = None  # the arm's forward kinematics, from its model (read in the first action)
         self._stage = None
         if self.cfg["stage_viz_enabled"] and not self.mock:
