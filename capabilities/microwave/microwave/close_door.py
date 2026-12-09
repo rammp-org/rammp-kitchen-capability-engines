@@ -79,7 +79,8 @@ ABOVE_TOP_M = 0.08  # the hand's lowest point this far over the door's top above
 FINGER_BELOW_TOOL_M = 0.03  # the fingertips this far past the tool point
 SEAT_FROM_M = 0.04  # the sweep ends this far out from the closed door's face (the door may meet its frame early)
 EXT_M = 0.06  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
-BACK_OFF_M = 0.08  # after the push, straight out from the closed door this far
+BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far (12-09: at 0.08 cuRobo took the start
+# of the move home, the tool 11 cm off the face, to be in the padded shut-door box)
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
 BODY_PAST_DOOR_M = 0.12  # ... and past the door's free edge (the control panel)
 ARM_CLEAR_M = 0.01  # the arm's capsules this far clear of the door, handle and body boxes
