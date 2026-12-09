@@ -174,3 +174,51 @@ def test_same_branch_and_min_jerk():
     assert pts[0][0] == 0.0 and pts[-1][0] == pytest.approx(0.4)
     assert np.allclose(pts[-1][1], 0.1) and np.allclose(pts[0][2], 0) and np.allclose(pts[-1][2], 0)
     assert twitch.duration_for(np.zeros(7), np.zeros(7), 0.0, 1.0) == twitch.MIN_S
+
+
+def test_in_the_background_the_goals_arrive_and_the_twitch_follows(lv, centre):
+    arm, log = Arm(centre), Log()
+    t = twitch.Twitcher(arm, lv, CFG, arm.raw_joints(), log, UP)
+    t.prepare(items(), background=True)  # returns at once
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and len(t.goals) < 4:
+        time.sleep(0.01)
+    assert set(t.goals) == {"left", "right", "low", "middle"}
+    t.aim("left")
+    while time.monotonic() < deadline and t._at != "left":
+        time.sleep(0.01)
+    assert t._at == "left"
+    t.stop()
+    assert t._thread is None
+
+
+def test_stopped_during_the_background_checks_no_more_are_made(lv, centre):
+    arm, log = Arm(centre), Log()
+    gate = threading.Event()
+    plan = arm.plan_to_joints
+
+    def slow_plan(q, start):
+        gate.wait(1.0)
+        return plan(q, start)
+
+    arm.plan_to_joints = slow_plan
+    t = twitch.Twitcher(arm, lv, CFG, arm.raw_joints(), log, UP)
+    t.prepare(items(), background=True)
+    t._closed = True  # stop()'s flag, set while the first check is in flight
+    gate.set()
+    t.stop()
+    assert arm.planned == 1 and not arm.sent
+
+
+def test_go_to_takes_the_arm_to_a_routes_start_by_the_twitchs_own_move(lv, centre):
+    t, arm, _ = make(lv, centre)
+    t.aim("left")
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and t._at != "left":
+        time.sleep(0.01)
+    t.stop()
+    assert t.go_to(t.q_centre)  # a route planned before the goal was known starts at the centre
+    q = arm.raw_joints()
+    assert np.max(np.abs(twitch.same_branch(t.q_centre, q) - q)) < 1e-6
+    assert t.go_to(t.goals["right"][0])
+    assert not t.go_to(t.q_centre + 0.5)  # not a twitch configuration: the caller replans

@@ -1330,7 +1330,8 @@ class _ArmMoves:
                 raise refused(f"going home ({self.home_preset}): {why}")
 
     def _twitch_prepare(self, items) -> None:
-        """pan_twitch: each item's twitch (twitch.py), after the look-at scan."""
+        """pan_twitch: each item's twitch (twitch.py), after the look-at scan, checked in the
+        twitch's thread."""
         if not (self.pan_twitch and self._lookat_start is not None and self._level is not None):
             return
         self._push_world("pan twitch")
@@ -1342,7 +1343,7 @@ class _ArmMoves:
             self._log,
             itm.front_basis(self._front)[1][:, 2],
         )
-        self._twitch.prepare(items)
+        self._twitch.prepare(items, background=True)  # the first row shows at once
 
     def _twitch_centre(self) -> None:
         """Twitching stopped and the arm back at the look-at's end (before any other move)."""

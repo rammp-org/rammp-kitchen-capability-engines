@@ -66,7 +66,7 @@ from fridge_peering_mode.items import Item  # noqa: E402
 # and twitch are fakes here): each cut's flag, True since its commit; run(opts=) sets them back
 CODE = {
     "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
-    "twitch_background": False,  # the twitch's cuRobo checks after the first row is shown
+    "twitch_background": True,  # the twitch's cuRobo checks in its thread (Twitcher.prepare)
 }
 LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
 BUDGET_S = 60.0  # Alex 12-09: the whole task, failures included, under a minute of machine time
@@ -109,6 +109,7 @@ LATENCY = {
     "sam3_detect": Lat(2.24, "measured", "log scan times: detect 1.76-2.66 s (sam3_wait ~1)"),
     "scan_items": Lat(0.9, "measured", "log scan times: depth 0.0-0.42 + items 0.59-0.97"),
     "twitch_plan": Lat(0.58, "measured", "log: pan twitch 'N of N item(s) in' 3.2-3.9 s"),
+    "twitch_back": Lat(0.4, "assumed", "twitch.duration_for: 0.3 s floor, 4 deg at 15 deg/s"),
     # the arm
     "exec_overhead": Lat(0.12, "measured", "log: a move's next event 0.1-0.15 s after its end"),
     "home_move_a": Lat(1.68, "computed", "fit to log home moves: 2.07 s (7 deg), 8.5 s (123)"),
@@ -570,6 +571,8 @@ class ScanViews:
         n = sum(len(r.items) for r in rows)
         if not self.opts["twitch_background"]:
             phase(f"pan twitch: {n} cuRobo plans", n * self.lat["twitch_plan"].s, "compute")
+        else:  # checked in its thread; a route cached before its goal starts at the centre
+            self._twitch = _TwitchAtPress(self._raw, self.lookat_q, self.lat)
         TL.mark("first row", "compute")
         return {}
 
@@ -597,6 +600,25 @@ class ScanViews:
         T = self.lat["home_move_a"].s + self.lat["home_move_per_deg"].s * turn
         phase(f"home: move ({turn:.0f} deg)", T, "arm")
         self._raw.q = self.home_joints.copy()
+
+
+class _TwitchAtPress:
+    """twitch.Twitcher in the background (CODE["twitch_background"]) as the press sees it: no
+    goals (the cache's routes start at the centre: the worst case), the arm turned toward the
+    selection (4 deg on the wrist), and brought back to the route's start by the twitch's own
+    short move (Twitcher.go_to) once the route is in hand."""
+
+    def __init__(self, arm, q_centre, lat):
+        self.arm, self.lat = arm, lat
+        self.q_centre, self.goals = np.asarray(q_centre, dtype=float), {}
+
+    def stop(self):
+        self.arm.q = self.q_centre + np.radians([0, 0, 0, 0, 0, 0, 4.0])
+
+    def go_to(self, q):
+        phase("press: the twitch back to the route's start", self.lat["twitch_back"].s, "arm")
+        self.arm.q = np.asarray(q, dtype=float).copy()
+        return True
 
 
 # ------------------------------------------------------------------ the grasps (their phases)

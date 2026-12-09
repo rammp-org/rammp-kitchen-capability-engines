@@ -279,6 +279,9 @@ class Pipeline:
         route, how = self.cache.get(item)
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
+            if off > routes.START_TOL_RAD and tw is not None and tw.go_to(route.q0):
+                q_now = np.asarray(v._arm.raw_joints(), dtype=float)  # the twitch's short move
+                off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             if off > routes.START_TOL_RAD:
                 log.info(
                     f"pipeline: the arm is {math.degrees(off):.1f} deg from where {item.item_id}'s "

@@ -102,12 +102,26 @@ class Twitcher:
 
     # ---------------------------------------------------------------- after the scan
 
-    def prepare(self, items) -> None:
-        """Each item's twitch goal, checked by cuRobo; logged in one line."""
+    def prepare(self, items, background: bool = False) -> None:
+        """Each item's twitch goal, checked by cuRobo; logged in one line. `background`: in the
+        twitch's own thread (snorlax 12-09: five cuRobo checks held the first row back 2.9-4.1 s
+        at load); goals arrive one by one (aim() at an item without one yet does nothing), and
+        stop() ends the checks between two items."""
+        if background:
+            self._thread = threading.Thread(
+                target=self._prepare, args=(items, True), name="pan_twitch", daemon=True
+            )
+            self._thread.start()
+            return
+        self._prepare(items, False)
+
+    def _prepare(self, items, in_thread: bool) -> None:
         t0 = time.monotonic()
         p, z0 = self._T0[:3, 3], self._T0[:3, 2]
         skipped = []
         for item in items:
+            if self._closed:
+                return
             d = np.asarray(item.center, dtype=float) - p
             if float(np.linalg.norm(d)) < 1e-3:
                 continue
@@ -139,9 +153,13 @@ class Twitcher:
             + (f", camera turns {min(turns):.1f}-{max(turns):.1f} deg" if turns else "")
             + (f"; none for {', '.join(skipped)}" if skipped else "")
         )
-        if self.goals:
-            self._thread = threading.Thread(target=self._run, name="pan_twitch", daemon=True)
-            self._thread.start()
+        if not self.goals:
+            return
+        if in_thread:
+            self._run()
+            return
+        self._thread = threading.Thread(target=self._run, name="pan_twitch", daemon=True)
+        self._thread.start()
 
     # ---------------------------------------------------------------- while choosing
 
@@ -214,6 +232,22 @@ class Twitcher:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+
+    def go_to(self, q) -> bool:
+        """After stop(): the arm to `q` (the centre or one of the goals, where the move out's
+        cached route starts) by the twitch's own short move, when the arm is off it and within
+        the twitch's reach of it; True if the arm is there (moved or not). Blocking."""
+        q = np.asarray(q, dtype=float)
+        if not (any(np.allclose(q, g) for g, _ in self.goals.values())
+                or np.allclose(q, self.q_centre)):  # fmt: skip
+            return False
+        q_now = np.asarray(self._arm.raw_joints(), dtype=float)
+        if float(np.max(np.abs(same_branch(q, q_now) - q_now))) > 2 * MAX_JOINT_RAD:
+            return False
+        want = next((k for k, (g, _) in self.goals.items() if np.allclose(q, g)), "")
+        self._at = "?"
+        self._move(want, cancellable=False)
+        return True
 
     def centre(self) -> None:
         """Stop twitching and return the arm to the look-at's end joints (blocking)."""
