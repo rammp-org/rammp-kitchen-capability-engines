@@ -88,14 +88,17 @@ def near(d):
 def test_routes_by_class():
     assert [sg.route_of(item(c)) for c in ("can", "cup", "food container", "mug")] == [
         sg.CAN,
-        None,  # a cup without the blue handle seen beside it: no grab (coordinator 12-09)
+        sg.CAN,  # a cup without the blue handle, the can's size: the can's grab (Alex 12-09)
         sg.TAKE_OUT,
         None,
     ]
     assert sg.route_of(replace(item("cup"), handle=True)) == sg.CUP
     assert sg.can_reach(item("mug"), FRONT, CFG) == (False, "no grab for a mug")
-    assert sg.can_reach(item("cup"), FRONT, CFG) == (
-        False, "no grab for a cup without the blue handle"
+    wide = item("cup", size=(0.09, 0.09, 0.12))
+    assert sg.route_of(wide) is None
+    assert sg.can_reach(wide, FRONT, CFG) == (
+        False, "no grab for a plain cup 9.0 cm wide: over the can grab's 7.6 cm "
+        "(grab_cup_as_can_extra_m)"
     )  # fmt: skip
 
 

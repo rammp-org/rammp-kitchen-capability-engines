@@ -43,7 +43,7 @@ from . import rows as rw
 from .annotate import row_title
 from .gestures import Centred, GestureParams, StickInput
 from .items import missing
-from .shelf_grab import ROUTES, route_of
+from .shelf_grab import ROUTES, cup_as_can_why, route_of
 
 # phases (the Screen's and progress()'s)
 SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
@@ -59,7 +59,7 @@ GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
 
 def grabbable(item) -> bool:
     """False for an item whose class has a grab its look rules out (shelf_grab.route_of: a cup
-    without the blue handle beside it): no Grab button for it, and a Grab press is ignored."""
+    without the blue handle, wider than the can's grab): no Grab button, a Grab press ignored."""
     return ROUTES.get(item.cls) is None or route_of(item) is not None
 
 NOTHING = "Nothing to grab in the fridge"
@@ -138,6 +138,9 @@ class ShelfView:
         found = list(self.views.scan())
         self.metrics["scan_s"] = round(io.now() - self._t0, 2)
         io.info(f"shelf view: scan found {len(found)} item(s) in {self.metrics['scan_s']} s")
+        for it in found:
+            if why := cup_as_can_why(it):
+                io.info(f"shelf view: {it.item_id}: no grab: {why}")
         if not found:
             return self._exit("nothing_found", NOTHING)
         rows = rw.group_rows(found, self.s.row_gap_m)

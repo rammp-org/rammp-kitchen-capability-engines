@@ -149,6 +149,7 @@ PARAMS = {
     "grab_cup_height_m": 0.170,
     "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],  # jog4, 12-09 (node.py)
     "grab_cup_look_back_m": 0.05,
+    "grab_cup_as_can_extra_m": 0.01,
 }
 GRAB_MODES = ("grasp", "view")
 # cuRobo's start-state test (MotionGen.check_start_state: the constraint rollout, activation
@@ -230,6 +231,11 @@ def problems(cfg) -> list:
         out.append("grab_cup_scene_offset_m must be [up, left, out] (m), each within 0.10")
     if not 0.0 <= cfg["grab_cup_look_back_m"] <= 0.20:
         out.append("grab_cup_look_back_m must be in [0, 0.20]")
+    if not 0.0 <= cfg["grab_cup_as_can_extra_m"] <= GRIPPER_OPEN_M - CAN_WIDTH_M:
+        out.append(
+            f"grab_cup_as_can_extra_m must be in [0, {GRIPPER_OPEN_M - CAN_WIDTH_M:.3f}] "
+            "(the can's width plus it within the gripper's opening)"
+        )
     if abs(cfg["grab_can_lateral_m"]) > 0.05 or not -0.05 <= cfg["grab_can_depth_m"] <= 0.10:
         out.append(
             "grab_can_depth_m must be in [-0.05, 0.10] and grab_can_lateral_m in [-0.05, 0.05] "
@@ -241,13 +247,42 @@ def problems(cfg) -> list:
 # ------------------------------------------------------------------ geometry (pure)
 
 
+# A plain cup (no blue handle) is grabbed as a can when it fits between the fingers as a can does
+# (Alex 12-09): its width across the fridge (the fingers close across it, #142's can roll) at most
+# CAN_WIDTH_M plus grab_cup_as_can_extra_m. CAN_WIDTH_M: the 12 oz can #142's grab is used on
+# (6.6 cm); no width check of the can's own exists to take it from. The 2F-85 opens 8.5 cm.
+CAN_WIDTH_M = 0.066
+GRIPPER_OPEN_M = 0.085
+# grab_cup_as_can_extra_m, set from the node's parameters at its start (set_cup_as_can_extra) so
+# the label, the Grab button and the pipeline all route the same cup the same way
+CUP_AS_CAN_EXTRA_M = PARAMS["grab_cup_as_can_extra_m"]
+
+
+def set_cup_as_can_extra(extra_m: float) -> None:
+    global CUP_AS_CAN_EXTRA_M
+    CUP_AS_CAN_EXTRA_M = float(extra_m)
+
+
+def cup_as_can_why(item) -> str:
+    """'' when `item` is not a plain cup or fits the can's grab; else why it gets no grab."""
+    if ROUTES.get(item.cls) != CUP or getattr(item, "handle", False):
+        return ""
+    width, most = float(item.size[1]), CAN_WIDTH_M + CUP_AS_CAN_EXTRA_M
+    if width <= most:
+        return ""
+    return (
+        f"a plain cup {width * 100:.1f} cm wide: over the can grab's {most * 100:.1f} cm "
+        "(grab_cup_as_can_extra_m)"
+    )
+
+
 def route_of(item) -> str | None:
     """The grab `item` gets, None for none. A cup gets the handle grab only when the scan saw the
-    blue handle beside it (Item.handle, handle_label.py); a plain cup gets none (coordinator 12-09,
-    until Alex says otherwise)."""
+    blue handle beside it (Item.handle, handle_label.py); a plain cup gets the can's grab when it
+    fits between the fingers as a can (cup_as_can_why), none when wider."""
     r = ROUTES.get(item.cls)
     if r == CUP and not getattr(item, "handle", False):
-        return None
+        return None if cup_as_can_why(item) else CAN
     return r
 
 
@@ -259,8 +294,8 @@ SHOWN = {CUP: "cup: blue handle"}
 
 
 def shown_name(item) -> str:
-    if route_of(item) == CUP and not getattr(item, "handle", False):
-        return item.cls
+    """The box's label: "cup: blue handle" for the drinking cup, the class otherwise (a plain cup
+    grabbed as a can reads "cup")."""
     return SHOWN.get(route_of(item), item.cls)
 
 
@@ -573,7 +608,7 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
     r = route_of(item)
     if r is None:
         if ROUTES.get(item.cls) == CUP:
-            return False, f"no grab for a {item.cls} without the blue handle"
+            return False, f"no grab for {cup_as_can_why(item)}"
         return False, f"no grab for a {item.cls}"
     d = reach_distance(item, front, cfg, arm_point)
     if r == CUP:

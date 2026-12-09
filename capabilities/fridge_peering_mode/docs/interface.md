@@ -443,6 +443,9 @@ the shelves and no contact with the cup; the cuRobo plan and the lines against t
 before the grasp is planned, as `grab_can_scene_offset_m` moves the can's scene. In the grab pipeline
 (`strategies/cup.py`) the move ends `grab_cup_look_back_m` (m) further out than drinking's pre on the handle where the
 scan's cup puts it, the tool already in the grasp's level orientation; the wrist camera looks there, the arm still.
+A plain cup (no blue handle seen) is grabbed as a can (the can's strategy, label "cup") when its width across the
+fridge is at most the can's 6.6 cm plus `grab_cup_as_can_extra_m` (m); a wider one gets no Grab button, and the scan's
+log says why.
 
 The grab pipeline's food container (`strategies/container.py`, not yet the Grab button's route): the pipeline's move
 ends on the look, the wrist camera `grab_container_look_back_m` (m, level) out of the fridge from the brim's centre as
@@ -492,6 +495,7 @@ the raise and fails the grab.
 | `grab_cup_height_m`              | `0.17`                    |
 | `grab_cup_scene_offset_m`        | `[0.008, -0.011, -0.005]` |
 | `grab_cup_look_back_m`           | `0.05`                    |
+| `grab_cup_as_can_extra_m`        | `0.01`                    |
 | `grab_container_brim_offset_m`   | `[0.0, 0.0, 0.0]`         |
 | `grab_container_look_back_m`     | `0.3`                     |
 | `grab_container_look_up_m`       | `0.15`                    |

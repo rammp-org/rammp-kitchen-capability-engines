@@ -515,6 +515,9 @@ PARAMS = {
     # window's range), up and left +-1.5 cm (odometry's yaw: 1.2 cm more right with it)
     "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],
     "grab_cup_look_back_m": 0.05,
+    # A plain cup (no blue handle) is grabbed as a can when no wider than the can
+    # (shelf_grab.CAN_WIDTH_M 0.066) plus grab_cup_as_can_extra_m (m); a wider one gets no grab
+    "grab_cup_as_can_extra_m": 0.01,
     # The food container (strategies/container.py): the brim from grab_container's YOLO at the look,
     # the wrist camera grab_container_look_back_m (m, level) out from the brim's centre and
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
@@ -754,6 +757,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         bad = _problems(self.fpm_cfg)
         if bad:
             raise ValueError("fridge_peering_mode parameters: " + "; ".join(bad))
+        shelf_grab.set_cup_as_can_extra(self.fpm_cfg["grab_cup_as_can_extra_m"])
         # the feed's render worker: one for the node, started now in the background (shelf_io)
         self.fpm_renderer = FeedRenderer(
             bool(self.fpm_cfg["feed_draw_worker"]) and self.fpm_cfg["ui_overlay_hz"] > 0,

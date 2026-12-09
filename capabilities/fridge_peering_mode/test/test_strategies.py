@@ -12,9 +12,11 @@ import test_lookat  # noqa: F401 -- stubs rammp_arm and capability_engine when n
 from fridge_peering_mode import shelf_grab as sg
 from fridge_peering_mode import strategies as st
 from test_shelf_view import CAN, FOOD1
-from test_shelf_view import CUP as PLAIN_CUP
+from test_shelf_view import CUP as SV_CUP
 
-CUP = replace(PLAIN_CUP, handle=True)  # the drinking cup: the blue handle seen beside it
+CUP = replace(SV_CUP, handle=True)  # the drinking cup: the blue handle seen beside it
+PLAIN_CUP = replace(SV_CUP, handle=False)  # no blue handle, 6 cm across: fits as a can
+WIDE_MUG = replace(PLAIN_CUP, size=(0.09, 0.09, 0.1))  # no blue handle, 9 cm across
 
 
 class Fake:
@@ -37,7 +39,32 @@ def test_a_route_with_no_strategy_module_yet_has_none(monkeypatch):
     monkeypatch.setitem(st.MODULES, sg.CUP, "not_written_yet")
     assert st.strategy_for(CUP) is None
     assert st.strategy_for(types.SimpleNamespace(cls="jar")) is None  # no route at all
-    assert st.strategy_for(PLAIN_CUP) is None  # a cup without the blue handle: no grab
+    assert st.strategy_for(WIDE_MUG) is None  # a wide cup without the blue handle: no grab
+
+
+def test_a_plain_cup_the_cans_size_is_grabbed_as_a_can():
+    from fridge_peering_mode.strategies.can import CanStrategy
+    from fridge_peering_mode.strategies.cup import CupStrategy
+
+    assert sg.route_of(PLAIN_CUP) == sg.CAN and sg.shown_name(PLAIN_CUP) == "cup"
+    assert isinstance(st.strategy_for(PLAIN_CUP), CanStrategy)
+    assert sg.route_of(WIDE_MUG) is None and sg.shown_name(WIDE_MUG) == "cup"
+    assert st.strategy_for(WIDE_MUG) is None
+    assert "9.0 cm wide" in sg.cup_as_can_why(WIDE_MUG) and sg.cup_as_can_why(PLAIN_CUP) == ""
+    wide_drinking_cup = replace(WIDE_MUG, handle=True)  # the blue handle: the cup's own grab
+    assert sg.route_of(wide_drinking_cup) == sg.CUP
+    assert isinstance(st.strategy_for(wide_drinking_cup), CupStrategy)
+    assert sg.shown_name(wide_drinking_cup) == "cup: blue handle"
+
+
+@pytest.mark.parametrize("width, extra, route", [
+    (0.066 + 0.0099, 0.01, sg.CAN), (0.066 + 0.0101, 0.01, None), (0.0705, 0.0, None),
+])  # fmt: skip
+def test_the_cup_as_can_limit_is_the_cans_width_plus_the_parameter(monkeypatch, width, extra,
+                                                                   route):  # fmt: skip
+    monkeypatch.setattr(sg, "CUP_AS_CAN_EXTRA_M", extra)
+    assert sg.route_of(replace(PLAIN_CUP, size=(width, width, 0.1))) == route
+    assert sg.problems({**sg.PARAMS, "grab_cup_as_can_extra_m": 0.03}) != []
 
 
 def test_the_registry_makes_the_routes_module_with_its_deps(monkeypatch):

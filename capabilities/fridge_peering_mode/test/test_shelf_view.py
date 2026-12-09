@@ -196,8 +196,8 @@ def test_the_choosing_screen():
     assert io.screens[0][1].phase == sv.SCANNING
 
 
-def test_a_plain_cup_shows_no_grab_button_and_a_grab_press_is_ignored():
-    plain = replace(CUP, handle=False)
+def test_a_wide_plain_cup_shows_no_grab_button_and_a_grab_press_is_ignored():
+    plain = replace(CUP, handle=False, size=(0.09, 0.09, 0.1))  # wider than the can's grab
     views = FakeViews(items=[FOOD1, CAN, FOOD2, plain])
     io = FakeIo(buttons=[(0.5, sv.GRAB), (1.0, sv.EXIT)])
     run(views=views, io=io)
@@ -205,6 +205,8 @@ def test_a_plain_cup_shows_no_grab_button_and_a_grab_press_is_ignored():
     assert s.selected == "cup_1" and s.buttons == (sv.EXIT,)
     assert not [c for c in views.calls if c[0] == "grab"]
     assert sv.grabbable(CUP) and sv.grabbable(CAN) and not sv.grabbable(plain)
+    assert sv.grabbable(replace(CUP, handle=False))  # 6 cm across: grabbed as a can
+    assert any("cup_1: no grab: a plain cup 9.0 cm wide" in m for m in io.logs)
 
 
 def test_left_right_does_not_move_the_arm_and_no_auto_repeat():
