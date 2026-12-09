@@ -845,21 +845,41 @@ class ApproachViews:
         # to the jog's start by a joint line (checked), unless already there
         from . import twitch as tw
 
-        qs = q0 + _wrapped(np.asarray(DIRECT_START_Q, dtype=float) - q0)
-        change = float(np.max(np.abs(qs - q0)))
-        if change > math.radians(2.0):
-            pts = tw.min_jerk(q0, qs, max(1.0, 1.875 * change / CARRY_JOINT_SPEED_RAD_S))
+        def joint_line(label):
+            q = np.asarray(arm.raw_joints(), dtype=float)
+            qs = q + _wrapped(np.asarray(DIRECT_START_Q, dtype=float) - q)
+            change = float(np.max(np.abs(qs - q)))
+            if change <= math.radians(2.0):
+                return ""
+            pts = tw.min_jerk(q, qs, max(1.0, 1.875 * change / CARRY_JOINT_SPEED_RAD_S))
             line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
             got = self.guard.measure(line.q)
             if not got.ok:
-                why = f"direct: to the jog's start: {got.why}"
-                log.warning(why)
-                self._refused(why)
-                return None
-            with self._labelled("line", "direct: to the jog's start"):
-                v._execute(line, "direct: to the jog's start", speed_scale=1.0)
-            q0 = np.asarray(arm.raw_joints(), dtype=float)
-            T0 = lv.cameras(q0[None])[0] @ T_cam_G
+                return got.why
+            with self._labelled("line", label):
+                v._execute(line, label, speed_scale=1.0)
+            return ""
+
+        # run 6: the joint line from the look-at passed the user's forearm; then via home (as the
+        # jog came back), then cuRobo's plan (it has the seat and the person)
+        why = joint_line("direct: to the jog's start")
+        if why:
+            log.info(f"direct: to the jog's start from here: {why}; via home")
+            v.home()
+            why = joint_line("direct: home to the jog's start")
+        if why:
+            log.info(f"direct: home to the jog's start by a joint line: {why}; cuRobo's plan")
+            try:
+                ok = arm.go_to_joint_config(list(DIRECT_START_Q))
+                why = "" if ok is not False else f"cuRobo: {getattr(arm, 'last_error', '')}"
+            except EngineError as exc:
+                why = f"cuRobo: {exc}"
+        if why:
+            log.warning(f"direct: no way to the jog's start: {why}")
+            self._refused(f"direct: no way to the jog's start: {why}")
+            return None
+        q0 = np.asarray(arm.raw_joints(), dtype=float)
+        T0 = lv.cameras(q0[None])[0] @ T_cam_G
         x_pre = max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M)
         p_pre = np.array([x_pre, p_t[1], p_t[2]])
         legs = [  # as the jog went: forward at its height, then across and down, then in
