@@ -323,6 +323,9 @@ PARAMS = {
     # approach_trim_margin_m and approach_height_offset_m shape the stick-driven allocation the
     # retreat uses
     "approach_enabled": False,
+    # cup_handoff: Grab on a cup ends shelf view with the arm where it is, for the drinking
+    # task's own handle pick-up (rammp-drinking pick_up_drink) launched by the user
+    "cup_handoff": True,
     "approach_chair": False,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,

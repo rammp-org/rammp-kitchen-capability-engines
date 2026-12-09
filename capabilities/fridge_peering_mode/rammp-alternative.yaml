@@ -192,6 +192,7 @@ params:
   door_slab_m: 0.0445
   door_pin_behind_face_m: 0.019
   approach_enabled: false
+  cup_handoff: true
   approach_chair: false
   approach_speed_mps: 0.1
   approach_accel_mps2: 0.3

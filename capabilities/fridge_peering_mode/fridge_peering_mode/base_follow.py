@@ -652,6 +652,21 @@ class ApproachViews:
         self.grab_note = ""
         self._v.grab_why = ""
         self._relooked = False
+        if item.cls == "cup" and self._cfg.get("cup_handoff", True):
+            # demo 12-08 (Alex): the cup is picked by its handle with the drinking task's own
+            # pick-up (rammp-drinking pick_up_drink), launched by the user from the arm's pose
+            # here; shelf view moves nothing more and hands the joystick back
+            self._log.info(
+                f"approach: {item.item_id} is a cup: shelf view ends with the arm where it is "
+                f"(cup_handoff); run the drinking task's pick-up on it"
+            )
+            return {
+                "home_after": True,
+                "carried": True,
+                "executed": False,
+                "route": "cup_handoff",
+                "handoff": "rammp_drinking pick_up_drink",
+            }
         return self._session(item)
 
     def _relook(self, why: str) -> bool:
