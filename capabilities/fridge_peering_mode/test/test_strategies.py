@@ -79,3 +79,28 @@ def test_the_env_defaults_to_no_wrist_no_row_and_the_camera_at_the_tool():
     assert env.above is None and env.scene_offset is None and env.chair_b == 0.0
     assert np.array_equal(env.T_cam_tool, np.eye(4))
     assert env.wrist.latest() is None
+
+
+def test_the_can_skips_142s_ik_search_only_standing_on_its_pre_grasp(monkeypatch):
+    """1e7e3cf (Alex, snorlax 12-09: "why does the IK take so long?"): the route ends on #142's
+    first stand-off, so the grasp takes the arm's own joints as the pre-grasp (presolve_here);
+    anywhere else #142's own search runs. The row above comes from the env."""
+    from fridge_peering_mode import routes
+    from fridge_peering_mode.strategies import can as can_mod
+
+    p, R = np.array([0.7, 0.0, 0.2]), np.eye(3)
+    monkeypatch.setattr(sg, "can_pre_pose", lambda item, front, cfg: (p, R))
+    monkeypatch.setattr(sg, "above_note", lambda *a: "")
+    asked = []
+    monkeypatch.setattr(
+        sg, "grab_selected", lambda item, **kw: asked.append(kw) or {"executed": True}
+    )
+    s = can_mod.make(execute=True)
+    assert isinstance(s, st.GraspStrategy) and s.route == sg.CAN
+    for dx in (0.0, 0.03):
+        T = st.pose(p + [dx, 0.0, 0.0], R)
+        monkeypatch.setattr(routes, "tool_pose", lambda arm, T=T: T)
+        s.grasp(CAN, {}, {}, None, None, lambda m: None, st.GrabEnv(above=0.31))
+    here, away = asked
+    assert getattr(here["presolve"], "here", False) and away["presolve"] is None
+    assert here["above"] == away["above"] == 0.31

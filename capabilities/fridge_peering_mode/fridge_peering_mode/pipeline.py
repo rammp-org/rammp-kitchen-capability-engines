@@ -18,10 +18,12 @@ strategy (strategies/), run by base_follow.ApproachViews.grab with approach_dire
               way back if it stops after moving). GrabRefused: back along the route at the joint
               pace of every way back (LINE_JOINT_RAD_S, not the exit's slow-down: nothing is held
               and the route was just run; snorlax 12-09 took 26 s), the user chooses again.
-              GrabFailed: the grab's own path reversed, then the route (ApproachViews._grab_stopped).
-    4 back    the moment the gripper closes the back-off guide shows (io.show_backoff(remaining_m)
-              when the UI has it), and once the grasp returns the stick drives the chair as in
-              normal operation (ApproachViews._wheels_back) until the held item and the fingertips
+              GrabFailed: the grab's own path reversed, then the route
+              (ApproachViews._grab_stopped).
+    4 back    the moment the gripper closes the back-off guide shows (io.show_backoff(remaining_m,
+              fridge_m) when the UI has it, drive_guide.py), and once the grasp returns the
+              stick drives the chair as in normal operation (ApproachViews._wheels_back) until
+              the held item and the fingertips
               are approach_retreat_clear_m out of the fridge; meanwhile the carry's level way home
               is found in a thread (ApproachViews._carry_plan) and run as soon as the chair is out,
               the stick still driving (ApproachViews._carry). Without the chair: the arm straight

@@ -135,7 +135,7 @@ PARAMS = {
     "grab_container_clear_min_m": 0.005,
     "grab_container_empty_grip": 0.97,
     "grab_pre_j2_max_deg": 20.0,
-    "grab_ik_timeout_s": 10.0,
+    "grab_ik_timeout_s": 30.0,  # its first solve after a restart took over 10 (12-09 run 23)
     "grab_refine_tol_m": 0.05,
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,

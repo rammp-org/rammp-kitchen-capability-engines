@@ -414,6 +414,7 @@ def yaw_order(R_now, R_home, step: int = 15) -> list:
     """The turns about the vertical (deg, multiples of `step`) to try, the one that brings the
     tool nearest home's own orientation first (its wrist nearest home's, which the robot has
     taken past the user), then outward from it."""
+
     def off(y):
         Rz = Rotation.from_euler("z", math.radians(y)).as_matrix()
         return Rotation.from_matrix(np.asarray(R_home).T @ Rz @ np.asarray(R_now)).magnitude()
@@ -656,9 +657,13 @@ def refusal_note(why: str) -> str:
         return "Can't reach without coming too close to you"
     if "door" in why:
         # Alex 12-09: "the door was in the way of something ... so opaque": what, and by how much
-        m = re.search(r"(-?\d+(?:\.\d+)?) cm\)? ?(?:from |\()?arm_(\w+?)_link vs fridge_peering_door", why)
+        m = re.search(
+            r"(-?\d+(?:\.\d+)?) cm\)? ?(?:from |\()?arm_(\w+?)_link vs fridge_peering_door", why
+        )
         if m is None:
-            m = re.search(r"min clearance (-?\d+(?:\.\d+)?) cm \(arm_(\w+?)_link vs fridge_peering_door", why)
+            m = re.search(
+                r"min clearance (-?\d+(?:\.\d+)?) cm \(arm_(\w+?)_link vs fridge_peering_door", why
+            )
         if m is None:
             return "Can't reach past the fridge's door. Open the door wider or drive a little right"
         cm, link = float(m.group(1)), m.group(2)
@@ -882,9 +887,9 @@ class ApproachViews:
 
     def _direct_drive(self, item, fwd, q0, need):
         """(the drive-in's ChairDrive, how it ended) for the direct route: the chair in by `need`
-        (+ routes.DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it, fenced as the
-        session's drive-in (chair_room's margin, the ride check's contact). (None, why) when the
-        chair can't go far enough, nothing moved."""
+        (+ routes.DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it,
+        fenced as the session's drive-in (chair_room's margin, the ride check's contact). (None,
+        why) when the chair can't go far enough, nothing moved."""
         v, log = self._v, self._log
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
         b_goal = need + routes.DIRECT_DRIVE_EXTRA_M
@@ -893,7 +898,9 @@ class ApproachViews:
             forearm_goal_m=self.guard.forearm_goal_m,
         )  # fmt: skip
         try:
-            ride = ap.ride_check(q0, b_goal + cf.MARGIN_COLLISION_M, check.clearance, self.min_clear)
+            ride = ap.ride_check(
+                q0, b_goal + cf.MARGIN_COLLISION_M, check.clearance, self.min_clear
+            )
         finally:
             check.close()
         b_contact = ride.b_max if ride.why else math.inf
@@ -1205,7 +1212,8 @@ class ApproachViews:
                     centred_since = None
                 arm_done = not th.is_alive()
                 if arm_done and (
-                    "exc" in err or (centred_since is not None and now - centred_since >= CARRY_CENTRED_S)
+                    "exc" in err
+                    or (centred_since is not None and now - centred_since >= CARRY_CENTRED_S)
                 ):
                     break
                 io.show(
@@ -1213,7 +1221,9 @@ class ApproachViews:
                         EXITING,
                         "Going home: drive now",
                         "Driving" if not arm_done else "Let go of the joystick",
-                        "Drive now. The arm is going home." if not arm_done else "Let go to finish.",
+                        "Drive now. The arm is going home."
+                        if not arm_done
+                        else "Let go to finish.",
                     )
                 )
                 time.sleep(dt)
@@ -1905,8 +1915,11 @@ class ApproachViews:
         v, log, arm = self._v, self._log, self._v._arm
         lv, home = getattr(v, "_level", None), getattr(v, "home_joints", None)
         if lv is None or home is None:
-            return None, "", 0.0, (
-                "no local IK to home (no arm chain or no home_joints_rad): the arm holds"
+            return (
+                None,
+                "",
+                0.0,
+                ("no local IK to home (no arm chain or no home_joints_rad): the arm holds"),
             )
         t0 = time.monotonic()
         T_cam_G = np.asarray(v._T_cam_G, dtype=float)
@@ -1936,7 +1949,9 @@ class ApproachViews:
             path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
-                return found(path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg")
+                return found(
+                    path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
+                )
             whys.append(f"home's joints, {yaw:+d} deg: {got.why}")
         goals = []
         for yaw in CARRY_YAWS_DEG:
@@ -1965,10 +1980,15 @@ class ApproachViews:
             if tilt_deg(line.q) > CARRY_TILT_DEG or not self.guard.measure(line.q, True).ok:
                 continue
             return found(line, f"carry: to home's tool point (joint line), turned {yaw:+d} deg")
-        return None, "", 0.0, (
-            f"no level way home passes the body check ({len(whys)} tried; "
-            + "; ".join(whys[:3])
-            + "): the arm holds"
+        return (
+            None,
+            "",
+            0.0,
+            (
+                f"no level way home passes the body check ({len(whys)} tried; "
+                + "; ".join(whys[:3])
+                + "): the arm holds"
+            ),
         )
 
     def _carry_run(self, item, planned) -> tuple[bool, str]:

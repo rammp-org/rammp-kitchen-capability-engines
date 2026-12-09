@@ -404,7 +404,9 @@ def test_the_gripper_closing_shows_the_back_off_and_the_stick_drives_until_the_c
     assert got["home_after"] and got["carried"]
     assert shown and shown[0][1] > 0.0  # at the close, before any driving
     assert min(m for _, m, _ in shown) == 0.0 or shown[-1][1] < shown[0][1]
-    assert all(m2 <= m1 + 1e-9 for (_, m1, _), (_, m2, _) in zip(shown[1:], shown[2:]))
+    assert all(
+        m2 <= m1 + 1e-9 for (_, m1, _), (_, m2, _) in zip(shown[1:], shown[2:], strict=False)
+    )
     # base_link's distance from the fridge front (the guide's map) grows as the chair backs
     fridge = [f for _, _, f in shown]
     assert None not in fridge and fridge[-1] > fridge[1] > 0.0

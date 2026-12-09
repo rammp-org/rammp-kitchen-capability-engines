@@ -303,7 +303,7 @@ A move whose start is inside cuRobo's joint-limit margin (START_IN_LIMIT_MARGIN)
 | `unwind_extra_rad` | `0.05`  |
 | `unwind_max_rad`   | `0.25`  |
 
-CuRobo plans every move round the fridge (obstacles.py): boxes on the held front for the body's carcass, open at the front, the cabinet round it and the open door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this far above the body (estimated), its face frame this far in front of the body (door slab + inset, estimated). The door: hinge on this side as seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far behind the slab's face (taped). The back wall is measured at the look-at (the deepest dense surface of the wrist depth inside the opening, outside the items' masks, on its near side) and logged beside the model's; more than 2 cm from it, the measured one (at most 8 cm from the model) is used for every box from then on (the aim, the line, the grab, the way back). Whichever wall is in use, the grab moves it back behind the selected item's back + 1 cm, at most 8 cm behind the model's; logged. It never moves the wall for the gripper: when a can's open gripper at the push's end (measured on its meshes along the fridge's normal) would come nearer the wall than 1.5 cm, the grasp is pulled back along the approach (`grab_can_depth_m` less, at least -0.01: the pads on the can's axis); nearer than that allows, refused; logged.
+CuRobo plans every move round the fridge (obstacles.py): boxes on the held front for the body's carcass, open at the front, the cabinet round it and the open door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this far above the body (estimated), its face frame this far in front of the body (door slab + inset, estimated). The door: hinge on this side as seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far behind the slab's face (taped). For the 12-09 demo the door is modelled folded flat back (`door_open_deg` 180; 95 was its measured opening), and `model_door` false leaves the door out of the model and `model_shelves` false leaves the measured shelves out (Alex: the rows refused grasps in free space). `approach_direct` (the grab pipeline, docs/grab-pipeline-spec.md): Grab sends the item's move out on the route planned and body-checked after the scan (routes.py), its strategy grasps (strategies/); false: the corridor approach below. The back wall is measured at the look-at (the deepest dense surface of the wrist depth inside the opening, outside the items' masks, on its near side) and logged beside the model's; more than 2 cm from it, the measured one (at most 8 cm from the model) is used for every box from then on (the aim, the line, the grab, the way back). Whichever wall is in use, the grab moves it back behind the selected item's back + 1 cm, at most 8 cm behind the model's; logged. It never moves the wall for the gripper: when a can's open gripper at the push's end (measured on its meshes along the fridge's normal) would come nearer the wall than 1.5 cm, the grasp is pulled back along the approach (`grab_can_depth_m` less, at least -0.01: the pads on the can's axis); nearer than that allows, refused; logged.
 
 | Name                       | Default   |
 | -------------------------- | --------- |
@@ -315,7 +315,10 @@ CuRobo plans every move round the fridge (obstacles.py): boxes on the held front
 | `obstacle_cabinet_top_m`   | `0.06`    |
 | `obstacle_cabinet_front_m` | `0.0545`  |
 | `door_hinge_side`          | `"left"`  |
-| `door_open_deg`            | `95.0`    |
+| `door_open_deg`            | `180.0`   |
+| `approach_direct`          | `true`    |
+| `model_shelves`            | `false`   |
+| `model_door`               | `false`   |
 | `door_width_m`             | `0.4477`  |
 | `door_depth_m`             | `0.10668` |
 | `door_slab_m`              | `0.0445`  |
@@ -369,7 +372,7 @@ for the joystick's retreat: neither goes home. grab_mode "view": the camera stop
 
 Grab ready (`shelf_grab.can_reach`): the grasp point within `grab_reach_min_m` .. `grab_reach_max_m` (m, level) of the
 arm's base, and room over the item to lift it. A can: the tool `grab_can_depth_m` (m) along the approach (#142's,
-80 deg from vertical along the fridge's normal) and `grab_can_lateral_m` (m) to its left of the item's centre;
+80 deg from vertical along the fridge's normal) and `grab_can_lateral_m` (m) to its left of the item's centre (`grab_can_scene_offset_m`, in, left, up of the front in m, moves the can and the fridge's model together instead: Alex's float correction, 12-09 run 16);
 (+: past its axis) raised `grab_raise_m` (m, at most 0.02: enough to leave the shelf), refused with less room than
 that plus `grab_headroom_margin_m` (m) under the shelf over it, or a raise under `grab_min_raise_m` (m). The push in is
 guarded: the tool's force more than `grab_palm_contact_n` (N) off its start within the push's last 3 cm is the palm on
@@ -451,7 +454,7 @@ the shelves and no contact with the cup; the cuRobo plan and the lines against t
 | `grab_container_clear_min_m`     | `0.005`             |
 | `grab_container_empty_grip`      | `0.97`              |
 | `grab_pre_j2_max_deg`            | `20.0`              |
-| `grab_ik_timeout_s`              | `10.0`              |
+| `grab_ik_timeout_s`              | `30.0`              |
 | `grab_refine_tol_m`              | `0.05`              |
 | `grab_refine_debug_dir`          | `"/tmp/fpm_refine"` |
 | `grab_min_wrist_deg`             | `10.0`              |

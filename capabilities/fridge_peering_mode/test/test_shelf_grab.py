@@ -135,14 +135,20 @@ def test_too_close_is_refused_too():
     assert not ok and "further" in why
 
 
-def test_a_can_under_a_low_shelf_has_no_room_to_lift():
+def test_a_can_under_a_low_shelf_is_still_grabbed_its_raise_at_the_floor():
+    """d676464 (snorlax 12-09 run 2: -0.6 cm measured over a can with room over it): a can is
+    never refused for the room over it; its raise is at least CAN_RAISE_FLOOR_M. A container
+    still is."""
     above = (
         CAN.bottom + CAN.size[2] + 0.02 + 0.015
     )  # the shelf over it: 1.5 cm over its top, 2 cm thick: 0.5 cm to raise it (1 cm margin)
-    ok, why = sg.can_reach(CAN, FRONT, CFG, above=above)
-    assert not ok and "to lift it" in why
+    assert sg.can_reach(CAN, FRONT, CFG, above=above) == (True, "")
+    assert sg.can_raise(CAN, FRONT, CFG, above - 0.03) == pytest.approx(sg.CAN_RAISE_FLOOR_M)
     # 2 cm over it (chair 12-08, can_1): 1 cm, enough to slide it over the shelf's lip
     assert sg.can_reach(CAN, FRONT, CFG, above=above + 0.005)[0]
+    box = item("food container", size=(0.15, 0.15, 0.08))
+    ok, why = sg.can_reach(box, FRONT, CFG, above=box.bottom + 0.08 + 0.02 + 0.01)
+    assert not ok and "to lift it" in why
     # 1.5 cm whatever the room (Alex 12-08: a cm or so leaves the fridge)
     assert sg.can_raise(CAN, FRONT, CFG, above + 0.1) == pytest.approx(0.015)
     assert sg.can_raise(CAN, FRONT, CFG) == pytest.approx(0.015)
@@ -537,7 +543,7 @@ def test_shelf_view_grab_button_runs_the_grab_and_a_refusal_lets_the_user_choose
         return {"route": sg.route_of(it), "executed": kw["execute"]}
 
     monkeypatch.setattr(sg, "grab_selected", grab_selected)
-    v = tl.views(arm, grab_mode="grasp", row_gap_m=0.08)
+    v = tl.views(arm, grab_mode="grasp", row_gap_m=0.08, grab_shelf_thickness_m=0.02)
     io = FakeIo(buttons=[(1.0, sv.GRAB), (2.0, sv.GRAB)])
     out = sv.ShelfView(v, io, sv.Settings(redetect=False)).run()
     assert len(calls) == 2 and out["ended"] == "grab" and out["grab"]["executed"] is False
@@ -596,7 +602,8 @@ def test_the_cans_pre_grasp_is_presolved_with_our_j2_cap_and_answered_from_it():
     for (p, _), s_ in zip(targets, (0.08, 0.06, 0.04), strict=True):  # back along R's z
         assert p == pytest.approx(p_grasp - [0, 0, s_])
     assert consts["PRE_J2_MAX_DEG"] == 20.0 and consts["PRE_MAX_CHANGE_DEG"] == 100.0
-    assert timeout_s == 10.0 and urdf == "<robot/>" and np.allclose(q_now, 0)
+    assert timeout_s == CFG["grab_ik_timeout_s"] == 30.0  # 12-09 run 23: a restart's first solve
+    assert urdf == "<robot/>" and np.allclose(q_now, 0)
     assert answered == [(0.08, "no pre-grasp within 100 deg"), (0.06, ([0.1] * 7, 0.5))]
     assert not real  # nothing solved again in the node's process
     assert grasp.nearest_pre.__name__ == "<lambda>"  # put back
@@ -754,6 +761,84 @@ def test_a_can_too_near_a_side_wall_for_the_open_fingers_is_refused_at_grab_read
     assert not ok and why.startswith("the can is 9.7 cm from the fridge's left wall")
     assert sg.can_reach(item("can", lateral=inside - need - 0.001), near(0.1), CFG, 0.2)[0]
     assert sg.wall_room(CAN, FRONT, CFG) == ""
+
+
+# ------------------------------------------------------------------ the 12-09 hot patches
+
+
+def test_the_cans_float_correction_moves_the_can_and_the_fridge_together(monkeypatch):
+    """d9c1496 (snorlax 12-09 run 22): grab_can_scene_offset_m (in, left, up of the front) moves
+    the can and the fridge's model together, so the wall checks see the can where the gripper
+    goes; only for a can, and nothing when it is zero or unset."""
+    off = [0.01, -0.023, -0.021]
+    cfg = {**CFG, "grab_can_scene_offset_m": off}
+    d = sg.scene_offset(CAN, FRONT, cfg)
+    assert d == pytest.approx(off[0] * N + off[1] * A + off[2] * UP)
+    assert sg.scene_offset(FOOD, FRONT, cfg) is None
+    assert sg.scene_offset(CAN, FRONT, {**CFG, "grab_can_scene_offset_m": [0.0, 0.0, 0.0]}) is None
+    assert sg.scene_offset(CAN, FRONT, {k: v for k, v in CFG.items()
+                                        if k != "grab_can_scene_offset_m"}) is None  # fmt: skip
+    seen = []
+
+    def can_reach(item, front, cfg_, above=None):
+        seen.append((np.asarray(item.center), np.asarray(front["origin"])))
+        return False, "stop here"
+
+    monkeypatch.setattr(sg, "can_reach", can_reach)
+    with pytest.raises(sg.GrabRefused):
+        sg.grab_selected(CAN, front=FRONT, cfg=cfg, arm=None, ctx=Ctx(), log=lambda s: None,
+                         execute=False)  # fmt: skip
+    ((c, o),) = seen
+    assert c == pytest.approx(np.asarray(CAN.center) + d)
+    assert o == pytest.approx(FRONT["origin"] + d)  # the fridge with it: the can-to-wall unchanged
+
+
+def test_the_cans_side_wall_check_is_on_the_can_as_measured():
+    """0e368b2 (snorlax 12-09 run 20): grab_can_lateral_m corrects the camera's error, which the
+    wall measured by the same camera shares; the 2.3 cm offset alone took a can 12.5 cm from the
+    right wall to 10.2, refused. The wall check ignores it."""
+    inside = FRONT["width"] / 2 - CFG["obstacle_wall_m"]
+    need = sg.CAN_OPEN_REACH_M + sg.PRE_CLEAR_M
+    can = item("can", lateral=-(inside - need) + 0.005)  # 5 mm inside the limit
+    right = {**CFG, "grab_can_lateral_m": -0.023}  # the grasp 2.3 cm right of the can's centre
+    assert sg.wall_room(can, FRONT, right) == ""
+    moved = item("can", lateral=-(inside - need) + 0.005 - 0.023)  # the can itself there: refused
+    assert "right wall" in sg.wall_room(moved, FRONT, right)
+
+
+def test_model_shelves_false_leaves_the_shelves_out_and_the_grab_gets_no_row_above(monkeypatch):
+    """ddefda7 (Alex, snorlax 12-09): no shelves in the collision model; the measured rows refused
+    grasps in free space."""
+    from fridge_peering_mode import obstacles
+
+    on = sg.shelf_boxes(CAN, FRONT, {**CFG, "model_shelves": True}, above=0.2)
+    assert [b["name"].removeprefix(obstacles.PREFIX) for b in on] == ["shelf_under", "shelf_over"]
+    assert sg.shelf_boxes(CAN, FRONT, {**CFG, "model_shelves": False}, above=0.2) == []
+    aboves = []
+
+    def grab_selected(it, **kw):
+        aboves.append(kw["above"])
+        return {"route": sg.route_of(it), "executed": False}
+
+    monkeypatch.setattr(sg, "grab_selected", grab_selected)
+    monkeypatch.setattr(sg, "shelf_above", lambda *a: CAN.bottom + 0.3)  # a row 30 cm up
+    fake_libs(types.SimpleNamespace(q=np.zeros(7), events=[]))
+    for model in (True, False):
+        v = tl.views(tl.FakeArm(), **{**CFG, "row_gap_m": 0.08, "model_shelves": model})
+        v._grasp(CAN)
+    assert aboves == [pytest.approx(CAN.bottom + 0.3), None]
+
+
+def test_model_door_false_leaves_the_door_out_of_the_fridges_model():
+    """e04cd07 (Alex 12-09): the door ignored until collisions with it are seen to matter."""
+    from fridge_peering_mode import obstacles
+
+    def names(cfg):
+        return [b["name"] for b in obstacles.fridge_boxes(FRONT, {**CFG, **cfg})]
+
+    with_door = names({"model_door": True})
+    assert any(n.endswith("door") for n in with_door)
+    assert names({"model_door": False}) == [n for n in with_door if not n.endswith("door")]
 
 
 def test_pre_scene_gives_curobo_its_lowered_shelf_and_the_push_the_true_one():

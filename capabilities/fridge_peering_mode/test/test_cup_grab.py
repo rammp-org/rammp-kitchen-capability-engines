@@ -475,6 +475,29 @@ def test_the_chair_stops_where_the_cup_has_a_way_in(monkeypatch):
     assert seen == [0.31, 0.26, 0.21, 0.16]
 
 
+def test_stop_interrupts_the_cups_way_in_search(monkeypatch):
+    """abb25fc (snorlax 12-09): a Stop waited 34 s for chair_stop's search to end; every depth it
+    tries polls the checkpoint first."""
+    seen = []
+
+    class Stopped(Exception):
+        pass
+
+    def feasible(item, front, cfg, above, urdf=None, libs=None, log=None):
+        seen.append(front["origin"][0])
+        return False, "no way into the cup's handle: the door"
+
+    def checkpoint():
+        if len(seen) >= 2:
+            raise Stopped
+
+    monkeypatch.setattr(cg, "feasible", feasible)
+    with pytest.raises(Stopped):
+        cg.chair_stop(cup(), FRONT, CFG, None, N, 0.05, 0.31, log=lambda s: None,
+                      checkpoint=checkpoint)  # fmt: skip
+    assert len(seen) == 2  # of 6 depths and 2 x 2 shifted tries
+
+
 def test_no_way_in_at_any_depth_is_refused_with_how_far_to_move_the_cup(monkeypatch):
     def feasible(item, front, cfg, above, urdf=None, libs=None, log=None):
         lateral = float(to_front(front, np.asarray(item.center))[1])  # + left
@@ -495,7 +518,9 @@ def test_the_panel_names_the_real_reason():
         "no way into the cup's handle: arm shape 2: the way in: arm_forearm_link vs "
         "fridge_peering_door clearance -66.000 mm below 10.000 mm"
     )
-    assert bf.refusal_note(door) == "Can't reach past the fridge's door"
+    assert bf.refusal_note(door) == (
+        "Can't reach past the fridge's door. Open the door wider or drive a little right"
+    )
     user = "arm_bracelet_link 3.0 cm from the user's forearm (needs 5.0 cm: ...)"
     assert bf.refusal_note(user) == "Can't reach without passing over your arm"
     assert bf.refusal_note("2.0 cm from arm_forearm_link vs forearm/0") == (
