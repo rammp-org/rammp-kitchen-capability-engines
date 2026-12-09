@@ -24,9 +24,21 @@ TOP = 0.095  # the chair fridge's top shelf (front height): 0.285 m to the ceili
 FLOOR = -0.38  # its floor: 0.455 m to the top shelf's underside
 
 
-def cup(lateral=-0.06, depth=0.075, bottom=FLOOR, front=FRONT):
-    """The drinking cup (rammp-feeding's CAD) as the scan places it: 8.9 cm across, 20.5 cm to
-    its lid (the straw does not show in depth), on the floor where it is staged."""
+def cup(lateral=-0.06, depth=0.075, bottom=TOP, front=FRONT):
+    """The drinking cup in use (rammp-drinking docs/snorlax-site.md, 12-07) as the scan places
+    it: 8.9 cm across, 14.4 cm to its rim (the straw does not show in depth), on the top shelf
+    where it is staged."""
+    return item("cup", depth=depth, lateral=lateral, bottom=bottom, size=(0.089, 0.089, 0.144),
+                front=front)  # fmt: skip
+
+
+# rammp-feeding's CAD cup (the twin's): docs/shelf_view.md, "The cup"
+CAD = {"grab_cup_handle_above_bottom_m": 0.150, "grab_cup_height_m": 0.270,
+       "grab_cup_reach_min_m": 0.82}  # fmt: skip
+
+
+def cad_cup(lateral=-0.06, depth=0.075, bottom=FLOOR, front=FRONT):
+    """The CAD cup as the scan places it, on the floor where it is staged: 20.5 cm to its lid."""
     return item("cup", depth=depth, lateral=lateral, bottom=bottom, size=(0.089, 0.089, 0.205),
                 front=front)  # fmt: skip
 
@@ -76,23 +88,31 @@ def test_the_gripper_beside_the_handle_needs_room_from_the_doors_bins(lateral, d
         assert "move the cup" in why and "to the right" in why
 
 
-def test_the_cup_lifted_needs_0_30_m_to_the_shelf_over_it_so_not_the_top_shelf():
+def test_the_cup_lifted_needs_0_20_m_to_the_shelf_over_it():
     cfg = {**sg.PARAMS, **CFG}
-    assert cg.headroom_need(cfg) == pytest.approx(0.270 + 0.02 + 0.01)  # the CAD cup's straw
-    front = near(0.1)
+    assert cg.headroom_need(cfg) == pytest.approx(0.170 + 0.02 + 0.01)  # drinking's 0.170
+    front = near(0.2)
     c = cup(front=front)
     thick = cfg["grab_shelf_thickness_m"]
+    ok, why = sg.can_reach(c, front, cfg, above=TOP + 0.19 + thick)
+    assert not ok and why.startswith("no room over the cup on this shelf: 19 cm"), why
+    assert sg.can_reach(c, front, cfg, above=TOP + 0.201 + thick) == (True, "")
+    assert sg.can_reach(c, front, cfg, above=None) == (True, "")  # the ceiling: 0.285 m
+
+
+def test_the_cad_cup_needs_0_30_m_so_not_the_top_shelf():
+    cfg = {**sg.PARAMS, **CFG, **CAD}
+    assert cg.headroom_need(cfg) == pytest.approx(0.270 + 0.02 + 0.01)  # its straw's top
+    front = near(0.1)
+    ok, why = sg.can_reach(cad_cup(bottom=TOP, front=front), front, cfg, above=None)
+    assert not ok and "no room over the cup" in why  # the top shelf: 0.285 m to the ceiling
+    thick = cfg["grab_shelf_thickness_m"]
+    c = cad_cup(front=front)
     ok, why = sg.can_reach(c, front, cfg, above=FLOOR + 0.29 + thick)
     assert not ok and why.startswith("no room over the cup on this shelf: 29 cm"), why
     assert sg.can_reach(c, front, cfg, above=FLOOR + 0.301 + thick) == (True, "")
-    ok, why = sg.can_reach(cup(bottom=TOP, front=front), front, cfg, above=None)
-    assert not ok and "no room over the cup" in why  # the top shelf: 0.285 m to the ceiling
-    # the 12-07 measured cup (rammp-drinking docs/snorlax-site.md) fits there
-    small = {**cfg, "grab_cup_handle_above_bottom_m": 0.058, "grab_cup_height_m": 0.164,
-             "grab_cup_reach_min_m": 0.60}  # fmt: skip
-    c = item("cup", depth=0.075, lateral=-0.06, bottom=TOP, size=(0.089, 0.089, 0.144),
-             front=front)  # fmt: skip
-    assert sg.can_reach(c, front, small, above=None) == (True, "")
+    ok, why = sg.can_reach(cad_cup(front=near(0.2)), near(0.2), cfg)
+    assert not ok and "the grab needs 0.82 m" in why
 
 
 def test_grab_ready_for_the_cup_is_its_own_reach():
@@ -101,7 +121,7 @@ def test_grab_ready_for_the_cup_is_its_own_reach():
     ok, why = sg.can_reach(far, FRONT, cfg)
     assert not ok and "the grab reaches 0.90 m" in why
     ok, why = sg.can_reach(close, near(0.4), cfg)
-    assert not ok and "the grab needs 0.82 m" in why
+    assert not ok and "the grab needs 0.60 m" in why
 
 
 def test_the_cup_boxes_hold_the_cylinder():
@@ -356,7 +376,7 @@ def cup_libs(arm, lib):
 
 
 def run_cup(execute=True, seat_at=0.52, plan_ok=True, look_ok=True, psi=0.0):
-    front = near(0.1)
+    front = near(0.2)
     c = cup(front=front)
     arm = CupArm(seat_at, plan_ok)
     lib = fake_drinking(FakeHandle(*cg.nominal_handle(c, front, psi)))

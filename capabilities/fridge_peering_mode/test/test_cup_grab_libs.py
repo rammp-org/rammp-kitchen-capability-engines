@@ -31,8 +31,8 @@ if not (URDF and os.path.exists(URDF)):
 
 from fridge_peering_mode import cup_grab as cg  # noqa: E402
 from fridge_peering_mode import shelf_grab as sg  # noqa: E402
-from test_cup_grab import TOP, cup  # noqa: E402
-from test_shelf_grab import CFG, Ctx, World, fake_libs, item, near  # noqa: E402
+from test_cup_grab import CAD, FLOOR, TOP, cad_cup, cup  # noqa: E402
+from test_shelf_grab import CFG, Ctx, World, fake_libs, near  # noqa: E402
 
 from capability_engine import sim  # noqa: E402
 
@@ -189,8 +189,8 @@ def _grab(model, c, front, cfg, execute=True, fridge=True):
     return out, arm
 
 
-def test_the_staged_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
-    front = near(0.1)  # its grasp point 0.84 m from the arm (level)
+def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
+    front = near(0.2)
     c = cup(lateral=-0.06, front=front)
     out, arm = _grab(model, c, front, CFG)
     assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
@@ -205,26 +205,29 @@ def test_the_staged_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
     assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
 
 
-def test_the_chair_further_in_puts_the_forearm_in_the_door_refused_nothing_moved(model):
-    front = near(0.2)  # 0.75 m: under grab_cup_reach_min_m, which Grab ready keeps
-    c = cup(lateral=-0.06, front=front)
+def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model):
+    front = near(0.2)
+    c = cup(lateral=-0.06, bottom=FLOOR, front=front)
     with pytest.raises(sg.GrabRefused, match="no way into the cup's handle"):
         # no shape at pre is clear of both the user and the door: start from one clear of the user
-        _grab(model, c, front, {**CFG, "grab_cup_reach_min_m": 0.6}, fridge=False)
+        _grab(model, c, front, CFG, fridge=False)
 
 
-def test_the_top_shelf_has_no_room_for_the_cups_straw():
-    front = near(0.1)
-    ok, why = sg.can_reach(cup(bottom=TOP, front=front), front, {**sg.PARAMS, **CFG})
-    assert not ok and "no room over the cup" in why
-
-
-def test_the_12_07_measured_cup_on_the_top_shelf_is_grabbed(model):
-    """rammp-drinking docs/snorlax-site.md's cup: the window 0.058 m up, the straw's end 0.164."""
-    cfg = {**CFG, "grab_cup_handle_above_bottom_m": 0.058, "grab_cup_height_m": 0.164,
-           "grab_cup_reach_min_m": 0.60}  # fmt: skip
-    front = near(0.2)
-    c = item("cup", depth=0.075, lateral=-0.06, bottom=TOP, size=(0.089, 0.089, 0.144),
-             front=front)  # fmt: skip
-    out, _ = _grab(model, c, front, cfg)
+def test_the_cad_cup_on_the_floor_right_of_centre_door_95_is_grabbed(model):
+    front = near(0.1)  # its grasp point 0.84 m from the arm (level)
+    out, _ = _grab(model, cad_cup(front=front), front, {**CFG, **CAD})
     assert out["lifted"] and out["seat"]["kind"] == "seated"
+
+
+def test_the_cad_cup_with_the_chair_further_in_is_refused_nothing_moved(model):
+    front = near(0.2)  # 0.75 m: under the CAD cup's grab_cup_reach_min_m, which Grab ready keeps
+    with pytest.raises(sg.GrabRefused, match="no way into the cup's handle"):
+        _grab(model, cad_cup(front=front), front, {**CFG, **CAD, "grab_cup_reach_min_m": 0.6},
+              fridge=False)  # fmt: skip
+
+
+def test_the_cad_cup_has_no_room_on_the_top_shelf():
+    front = near(0.1)
+    cfg = {**sg.PARAMS, **CFG, **CAD}
+    ok, why = sg.can_reach(cad_cup(bottom=TOP, front=front), front, cfg)
+    assert not ok and "no room over the cup" in why

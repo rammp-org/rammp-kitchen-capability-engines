@@ -48,16 +48,15 @@ import numpy as np
 from .items import from_front, to_front
 from .obstacles import _box, front_axes
 
-# The drinking cup: rammp-feeding's CAD of it (sim/assets/cad, cup_body_upright,
-# cup_holder_upright, cup_straw_bracket_upright), measured from the meshes. Its heights are
-# parameters (grab_cup_handle_above_bottom_m, grab_cup_height_m) with these as defaults:
-# rammp-drinking docs/snorlax-site.md measured a cup with its window's centre at 0.058 and its
-# straw's end at 0.164 (12-07), and says the CAD is another cup; the twin uses the CAD.
-CUP_RADIUS_M = 0.0445  # its widest, under the lid (0.037 at its bottom)
-CUP_TOP_M = 0.270  # the bent straw's top over its bottom (its lid at 0.205)
-HANDLE_ABOVE_BOTTOM_M = 0.150  # the window's centre (the handle point drinking's finder reports)
+# The drinking cup in use, measured (rammp-drinking docs/snorlax-site.md, 2026-12-07). Its heights
+# are parameters (grab_cup_handle_above_bottom_m, grab_cup_height_m) with these as defaults.
+# rammp-feeding's CAD (sim/assets/cad cup_*_upright, the twin's) is another cup: its window's
+# centre 0.150, its lid 0.205, its straw's top 0.270 (docs/shelf_view.md, "The cup").
+CUP_RADIUS_M = 0.0445
+CUP_TOP_M = 0.170  # drinking.mug.height_m: the rim 0.144, the straw's end 0.164, plus 6 mm
+HANDLE_ABOVE_BOTTOM_M = 0.058  # the window's centre (the handle point drinking's finder reports)
 HANDLE_TO_AXIS_M = 0.0853  # drinking.mug.handle_to_axis_m [0, -0.0853, 0]: the axis to its right
-STRAW_OUT_M = 0.127  # the straw's end from the axis, away from the handle (the right)
+STRAW_OUT_M = 0.127  # the straw's end from the axis, away from the handle (0.123; the CAD 0.127)
 STRAW_THICK_M = 0.025  # the straw and its bracket across
 # a mask is the cup's handle only when its points' median is this far from the cup's axis (level)
 # and between its bottom and its top (+ HANDLE_RING_UP_M)

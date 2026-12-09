@@ -325,28 +325,43 @@ opened fingers stop. The motion is ours: a cuRobo plan to drinking's pre (14.5 c
 it: the shelf over it), the straight line into the window, the fingers opened to 0.0 (their outer faces lock on the
 window's posts), straight up `grab_cup_lift_m`. A cup with no handle seen is refused (no can grasp for a cup).
 
-**The cup's heights** (12-08 night, the twin): rammp-feeding's CAD of the cup (`sim/assets/cad`, `cup_body_upright`,
-`cup_holder_upright`, `cup_straw_bracket_upright`), measured from the meshes: radius 0.037 at the bottom to 0.0444
-under the lid, the lid at 0.205 m, the bent straw's top at 0.270 m and its end 0.127 m out from the axis (away from the
-handle), the window 0.098-0.206 m (its centre 0.150 m over the bottom) and 0.0853 m left of the axis, 107 x 64 mm, the
-holder's top bar to 0.217 m. These are the defaults (`grab_cup_handle_above_bottom_m` 0.150, `grab_cup_height_m`
-0.270). rammp-drinking's `docs/snorlax-site.md` measured the blue-handled cup in use on 12-07 at its window's centre
-0.058 m and its straw's end 0.164 m over the table, and says the CAD's 0.15 is another cup's; which one is in the
-fridge has to be checked on the cup itself. The grasp follows the handle as drinking's finder sees it either way;
-the heights set Grab ready's room over the cup, its grasp point before the look and the cup's box in the checks.
+**The cup's heights**: the cup in use as rammp-drinking's `docs/snorlax-site.md` measured it on 12-07 (the wrist
+camera's depth, over the table): the rim 0.144 m, the handle frame's top bar 0.111-0.128 m, the window's centre 0.058 m
+and 0.0853 m left of the axis, the window 107 x 64 mm, the bent straw's end 0.164 m and 0.123 m out from the axis. The
+defaults: `grab_cup_handle_above_bottom_m` 0.058, `grab_cup_height_m` 0.170 (drinking's own `drinking.mug.height_m`:
+the straw's end plus 6 mm). The grasp follows the handle as drinking's finder sees it; the heights set Grab ready's
+room over the cup, its grasp point before the look and the cup's box in the checks (its body to the scan's top, at
+least the top bar; the straw a box on to `grab_cup_height_m`, 0.127 m out on the side away from the handle). Each grab
+logs the window's height it measured over the scan's bottom next to the parameter.
 
-**Staging** (the CAD cup): the cup on the fridge's **floor**, its axis **at least 6 cm right of the fridge's centre**,
-its **handle pointing left** as the user sees it (the window facing the arm), turned at most 5 deg clockwise or 35 deg
-anticlockwise (seen from above) from that, the door open 95 deg; Grab ready from a level reach of 0.82 m
-(`grab_cup_reach_min_m`) to 0.90 m. **Not the top shelf**: 0.285 m to the ceiling, the cup lifted 2 cm with 1 cm to
-spare needs 0.30 m (the straw). With the straw taken out (0.235 m) or the door folded flat, more fits (below).
+**Staging** (Alex, 12-08 night): the cup on the **top shelf**, its axis **at least 3.5 cm right of the fridge's
+centre**, its **handle pointing left** as the user sees it (the window facing the arm), turned at most 5 deg clockwise
+or 35 deg anticlockwise (seen from above) from that, the door open 95 deg; at least 0.20 m from its shelf to the next
+one.
 
 Why, measured offline (gen_1_5, the 2F-85's and the arm's meshes in PyBullet, drinking's grasp poses; the chair's
-12-08 front, 0.45 x 0.84 m, the door hinged left, the top shelf 0.095 m over the front's centre, the floor 0.38 m
-under it; the cup's axis 12 cm behind the face; 1 cm from the fridge, no contact with the cup or its straw, 10 cm from
-the user's boxes; the reach is the grasp point's level distance from the arm's base):
+12-08 front, 0.45 x 0.84 m, the door hinged left, the top shelf 0.095 m over the front's centre (0.285 m to the
+ceiling), the floor 0.38 m under it; the drive-in 10-30 cm; 1 cm from the fridge, no contact with the cup, 10 cm from
+the user's boxes):
 
-| Case (CAD cup)                                    | Result                                                                                                   |
+| Case (the 12-07 cup)                                    | Result                                                                           |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| fridge floor, door 95 deg (every drive-in, depth, side) | refused: every arm shape clear of the user has the forearm 2-17 cm in the door   |
+| fridge floor, door folded flat (180 deg)                | fits with the cup at or right of centre; 6 cm left: the gripper in the left wall |
+| top shelf, door 95 deg, cup 6 cm right of centre        | fits: 35 mm from the door's bins at yaw 0                                        |
+| top shelf, door 95 deg, cup at the centre or left       | refused: the gripper beside the handle 23-76 mm into the door's bins             |
+| handle yaw (top shelf, 6 cm right, 20 cm drive-in)      | fits +35 to -5 deg; -10: 5 mm from the door; -15 and beyond: 3-11 cm into it     |
+| room from the cup's shelf to the next one               | 0.20 m: 0.170 lifted 2 cm with 1 cm to spare; the arm's top then 1.6 cm under it |
+
+**The CAD cup (an alternative, the twin's).** rammp-feeding's CAD (`sim/assets/cad`, `cup_body_upright`,
+`cup_holder_upright`, `cup_straw_bracket_upright`) is another cup (snorlax-site.md: the black tumbler's). Measured
+from the meshes: radius 0.037 at the bottom to 0.0444 under the lid, the lid 0.205 m, the straw's top 0.270 m and its
+end 0.127 m out, the window 0.098-0.206 m (its centre 0.150 m), 107 x 64 mm, 0.0853 m left of the axis, the top bar to
+0.217 m. For it set `grab_cup_handle_above_bottom_m` 0.150, `grab_cup_height_m` 0.270 and `grab_cup_reach_min_m` 0.82,
+and stage it on the **floor**, at least 6 cm right of centre, handle left, door 95 deg. The same checks (the reach is
+the grasp point's level distance from the arm's base; the straw a box):
+
+| Case (the CAD cup)                                | Result                                                                                                   |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | top shelf, any side or reach                      | refused: the straw lifted 2 cm is 5 mm into the ceiling; the arm is 13 mm under it                       |
 | floor, door 95 deg, 6-9 cm right, reach 0.83-0.95 | fits: 35 mm (6 cm right) and 65 mm (9 cm right) from the door                                            |
@@ -356,10 +371,7 @@ the user's boxes; the reach is the grasp point's level distance from the arm's b
 | handle yaw (floor, 6 cm right, reach 0.85)        | fits +35 to -5 deg; -10: 0 mm from the door; -15: 35 mm into it, -20: 70 mm                              |
 | room from the cup's shelf to the next one         | at least 0.30 m: the straw's top (0.270 m) lifted 2 cm with 1 cm to spare                                |
 
-The same checks on the 12-07 measured cup (window 0.058 m, straw's end 0.164 m; `grab_cup_handle_above_bottom_m`
-0.058, `grab_cup_height_m` 0.164, `grab_cup_reach_min_m` 0.60): the top shelf fits with the cup at least 3.5 cm right of
-centre (35 mm from the door's bins at 6 cm), yaw +35 to -5; the floor with the door at 95 deg is refused at every
-reach (the forearm 2-17 cm in the door); it needs 0.20 m to the next shelf. Not yet run: the twin, the arm.
+Not yet run: the twin, the arm.
 
 ### Retreat after the grab
 

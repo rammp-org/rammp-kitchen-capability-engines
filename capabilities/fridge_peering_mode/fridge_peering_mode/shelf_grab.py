@@ -143,10 +143,10 @@ PARAMS = {
     "grab_cup_lift_m": 0.02,
     "grab_cup_in_mps": 0.03,
     "grab_cup_turn_ok_deg": [-5.0, 35.0],
-    "grab_cup_reach_min_m": 0.82,
+    "grab_cup_reach_min_m": 0.60,
     "grab_cup_reach_max_m": 0.90,
-    "grab_cup_handle_above_bottom_m": 0.150,
-    "grab_cup_height_m": 0.270,
+    "grab_cup_handle_above_bottom_m": 0.058,
+    "grab_cup_height_m": 0.170,
 }
 GRAB_MODES = ("grasp", "view")
 # cuRobo's start-state test (MotionGen.check_start_state: the constraint rollout, activation

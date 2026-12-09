@@ -399,10 +399,11 @@ the expected box, .png and .json.
 A cup is the RAMMP drinking task's cup (the white tumbler with black straps, a blue handle and a bent straw), grasped by
 its handle with the drinking task's own code (`rammp_drinking` 40697ba, run as a library: `cup_grab.py`). Its model:
 the window's centre `grab_cup_handle_above_bottom_m` (m) over its bottom and its top, the straw's,
-`grab_cup_height_m` (m) over it; the defaults are rammp-feeding's CAD of the cup (0.150, 0.270; the 12-07 measurement
-in rammp-drinking `docs/snorlax-site.md` is 0.058, 0.164). Staging (CAD cup): the cup on the fridge's floor, at
-least 6 cm right of the fridge's centre, its handle pointing left as the user sees it (its window facing the arm), the
-door open 95 deg; not the top shelf (0.285 m to the ceiling, the cup lifted needs 0.30 m). At the last look one wrist SAM 3 Detect on drinking's handle prompts (`blue handle`, ...);
+`grab_cup_height_m` (m) over it; the defaults are the cup in use as rammp-drinking `docs/snorlax-site.md` measured it
+on 12-07 (0.058; 0.170, drinking's `drinking.mug.height_m`: the rim 0.144, the straw's end 0.164, plus 6 mm). Staging:
+the cup on the top shelf, its axis at least 3.5 cm right of the fridge's centre, its handle pointing left as the user
+sees it (its window facing the arm), the door open 95 deg. rammp-feeding's CAD cup (the twin's: 0.150, 0.270) needs
+the fridge's floor and `grab_cup_reach_min_m` 0.82 instead (`docs/shelf_view.md`, "The cup"). At the last look one wrist SAM 3 Detect on drinking's handle prompts (`blue handle`, ...);
 masks that are not 3-15 cm from the cup's axis are dropped (the blue bowl), the rest go to drinking's `handle.find`. The
 handle's window must be turned within `grab_cup_turn_ok_deg` (deg, + anticlockwise from above) of facing the arm and
 the cup to its right, else the grab is refused ("turn the cup so its handle points left"); no handle seen is refused
@@ -410,10 +411,9 @@ too (no can grasp for a cup). Drinking's grasp poses (Snorlax's site values): th
 plan to 14.5 cm in front of the window, the straight line into it at `grab_cup_in_mps` (m/s), the fingers opened to
 0.0 so their outer faces lock on the window's posts (drinking's seat bands judge where they stop: not seated, they
 close, back out and the grab fails), then straight up `grab_cup_lift_m` (m, at least `grab_raise_m`). Grab ready: its
-grasp point `grab_cup_reach_min_m` .. `grab_cup_reach_max_m` (m, level) from the arm's base (0.82: on the floor
-with the door at 95 deg, the chair further in puts the forearm in the door), the gripper beside the handle 1 cm clear
-of the open door's bins (or the left wall), and at least `grab_cup_height_m` + `grab_cup_lift_m` +
-`grab_headroom_margin_m` (0.30 m) from the cup's shelf to the next one. The cup's box in the checks: its axis from the
+grasp point `grab_cup_reach_min_m` .. `grab_cup_reach_max_m` (m, level) from the arm's base, the gripper beside the
+handle 1 cm clear of the open door's bins (or the left wall), and at least `grab_cup_height_m` + `grab_cup_lift_m` +
+`grab_headroom_margin_m` (0.20 m) from the cup's shelf to the next one. The cup's box in the checks: its axis from the
 handle seen, its bottom the scan's, its body to the scan's top and the straw on to `grab_cup_height_m`. The lines are checked at true size with 1 cm to the fridge and
 the shelves and no contact with the cup; the cuRobo plan and the lines against the user before anything moves.
 
@@ -450,10 +450,10 @@ the shelves and no contact with the cup; the cuRobo plan and the lines against t
 | `grab_cup_lift_m`                | `0.02`              |
 | `grab_cup_in_mps`                | `0.03`              |
 | `grab_cup_turn_ok_deg`           | `[-5.0, 35.0]`      |
-| `grab_cup_reach_min_m`           | `0.82`              |
+| `grab_cup_reach_min_m`           | `0.6`               |
 | `grab_cup_reach_max_m`           | `0.9`               |
-| `grab_cup_handle_above_bottom_m` | `0.15`              |
-| `grab_cup_height_m`              | `0.27`              |
+| `grab_cup_handle_above_bottom_m` | `0.058`             |
+| `grab_cup_height_m`              | `0.17`              |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.
