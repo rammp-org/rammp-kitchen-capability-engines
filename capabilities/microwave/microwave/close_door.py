@@ -16,7 +16,8 @@ door's height, how far it is open). The motion, all in arm_mount:
    The four lines run one after another on one joint-velocity impedance stream at 100 Hz (as the fridge's close_base,
    without the base). Only the seat watches the force; a seat that ends without meeting the door is a failure. No
    force ceiling of our own: the driver's contact detection (the task's joint thresholds) stops the arm on a hit.
-6. One cuRobo move back to the open's view pose.
+6. To the driver's 'home' preset (go_to_preset: cuRobo plans, the driver runs it), the shut door and the body in
+   cuRobo's world -- where the open and the other tasks end.
 
 Before anything moves, the whole plan is checked on the arm's own model (/arm/robot_description): the joint move's
 way by local IK from where the arm is (it keeps its shape), the lines by running the stream's own resolved-rate law
@@ -515,6 +516,21 @@ def reach(ai, fk, df, p, speed, start=None):
     return ai.go_to_joint_configs(over, label, gripper=GripperTarget(1.0, speed=dc.GRIPPER_ON_THE_MOVE_SPEED))
 
 
+def return_home(ai, df):
+    """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle and the body in
+    cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got there."""
+    from .open_door import HOME_PRESET  # (pybullet behind it: imported where it is used)
+
+    label = f"close: to '{HOME_PRESET}'"
+    named = [(name, *box) for name, box in zip(("door", "handle", "body"), boxes(df, 0.0), strict=True)]
+    with dc.door_in_curobo(ai, named, label) as inside:
+        home = bool(inside and ai.go_to_preset(HOME_PRESET))
+    if not home:
+        why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
+        say(f"{label}: did not get there ({why}) -- the door is shut, the arm holds")
+    return home
+
+
 def run(
     ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
 ):
@@ -582,10 +598,7 @@ def run(
             shut = " -- the door is shut" if legs["seat"].done else ""
             say(f"close: the {name} stopped ({last.why}){shut}; the arm holds where it is.")
             return False
-        from .open_door import VIEW_JOINTS_DEG  # (pybullet behind it: imported where it is used)
-
-        if not ai.go_to_joint_config(np.radians(VIEW_JOINTS_DEG), "close: to the view pose", speed_scale=speed):
-            say("close: did not reach the view pose after the close -- the door is shut.")
+        if not return_home(ai, df):
             return False
         ok = True
         return ok

@@ -107,7 +107,8 @@ with `push_open: false` ends holding the handle by design.
 
 `close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
-seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
+seat straight into the closed face that ends on force, then back off and to the driver's `home` preset (the
+shut door and the body in cuRobo's world). The lines are tracked on a joint-velocity impedance stream
 (as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
 (through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan

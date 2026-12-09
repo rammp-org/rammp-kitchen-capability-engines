@@ -267,3 +267,24 @@ def test_a_refusal_comes_back_from_the_plan_process(fk):
     df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
     with pytest.raises(cd.Refused, match="door too small"):
         cd.plan_apart(fk, df, VIEW)
+
+
+def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
+    calls = []
+    arm = SimpleNamespace(
+        set_obstacles=lambda boxes, **kw: calls.append(("world", [b["name"] for b in boxes])) or (True, ""),
+        go_to_preset=lambda name, *a, **kw: calls.append(("preset", name)) or True,
+    )
+    assert cd.return_home(arm, cd.door_frame(DOOR))
+    assert calls[1] == ("preset", "home") and calls[0] == (
+        "world",
+        ["door_model_door", "door_model_handle", "door_model_body"],
+    )
+    assert calls[-1] == ("world", [])  # the door out of cuRobo's world again
+
+
+def test_a_refused_return_home_says_so_and_holds(fk):
+    arm = SimpleNamespace(
+        set_obstacles=lambda boxes, **kw: (True, ""), go_to_preset=lambda *a, **kw: False, last_error="no plan"
+    )
+    assert not cd.return_home(arm, cd.door_frame(DOOR))
