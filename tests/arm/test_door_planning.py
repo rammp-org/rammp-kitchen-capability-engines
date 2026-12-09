@@ -352,7 +352,7 @@ class _Blender:
         return self.result
 
 
-def _push_blend_run(monkeypatch, blended, door_in_world=True, no_plan_to=()):
+def _push_blend_run(monkeypatch, blended, door_in_world=True, no_plan_to=(), **kw):
     """What _run_push_blended runs for two checked moves and the way home, when the planner's blend
     of them is `blended` and cuRobo can't plan from the joints `no_plan_to` are told apart by
     (first joint, deg): (what ran, how many legs the blend joined)."""
@@ -389,9 +389,10 @@ def _push_blend_run(monkeypatch, blended, door_in_world=True, no_plan_to=()):
         microwave_open, "HOME_JOINTS", np.radians([27.0, -115, 179, -125, 4, -68, 73])
     )
     arm = _Blender(blended)
-    microwave_open._run_push_blended(
-        arm, None, [("over", leg), ("down", leg)], ("over", "down"), {}, None, home=True
+    ok = microwave_open._run_push_blended(
+        arm, None, [("over", leg), ("down", leg)], ("over", "down"), {}, None, home=True, **kw
     )
+    assert ok is bool(ran)  # False only where nothing moved
     return ran, arm.legs
 
 
@@ -411,6 +412,14 @@ def test_home_isnt_in_the_blend_when_neither_way_there_can_be_planned(door_sim, 
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02]))
     view = round(microwave_open.VIEW_JOINTS_DEG[0])
     assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27), (view, 27)]) == (["blend"], 2)
+
+
+def test_nothing_runs_when_only_the_way_home_is_wanted_and_there_is_none(door_sim, monkeypatch):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
+    view = round(microwave_open.VIEW_JOINTS_DEG[0])
+    none = [(0, 27), (view, 27)]
+    assert _push_blend_run(monkeypatch, blended, no_plan_to=none, only_home=True) == ([], None)
+    assert _push_blend_run(monkeypatch, blended, only_home=True) == (["blend"], 3)
 
 
 def test_home_isnt_in_the_blend_without_the_door_in_curobos_world(door_sim, monkeypatch):
@@ -447,9 +456,14 @@ def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
     assert _push_blend_run(monkeypatch, blended)[0] == ["over", "down", "home"]
 
 
-def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door_sim, monkeypatch):
+@pytest.mark.parametrize("home_from_the_door", [True, False])
+def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(
+    door_sim, monkeypatch, home_from_the_door
+):
     """Off the handle and the push exactly, under the grasp's gains; the way in and the way back to
-    home a blend each without them, the door said to be open after the push."""
+    home a blend each without them, the door said to be open after the push. The way back is off
+    the door and straight home (12-08, the user); up and back over the door first only where
+    there is no way home from behind it."""
     ran = []
 
     class Arm:
@@ -467,8 +481,8 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door
     monkeypatch.setattr(
         microwave_open,
         "_run_push_blended",
-        lambda ai, P, plans, labels, speeds, held, home=False, ahead=None: ran.append(
-            (labels, speeds, held, home)
+        lambda ai, P, plans, labels, speeds, held, home=False, ahead=None, only_home=False: (
+            ran.append((labels, speeds, held, home)) or home_from_the_door or not only_home
         ),
     )
     monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
@@ -488,7 +502,8 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door
         (way_in, dict.fromkeys(way_in, over), None, False),  # position control, slower
         ("push open", push_speed, held),
         "opened",
-        (("back off the door", "back up", "back over the door"), {}, None, True),
+        (("back off the door",), {}, None, True),
+        *([] if home_from_the_door else [(microwave_open.PUSH_BLENDED[1], {}, None, True)]),
     ]
 
 
@@ -708,11 +723,14 @@ def test_the_push_open_goes_back_on_the_joints_it_came_by(door_sim, monkeypatch)
         np.testing.assert_array_equal(a.q[-1], b.q[0])
 
 
-def _after_swing(door_sim, monkeypatch, hand_off_m=0.01, side_m=0.0, end_off_deg=0.0, out_m=0.0):
+def _after_swing(
+    door_sim, monkeypatch, hand_off_m=0.01, side_m=0.0, end_off_deg=0.0, out_m=0.0, straight=True
+):
     """_push_plans_after_swing's (plans, the kept ones, the moves asked afresh) for plans made
     before the grasp with the hand `hand_off_m` from where the swing really ended, when cuRobo's
     new move off the handle goes `side_m` sideways on its way and ends `end_off_deg` off them;
-    `out_m`: how much further out from the door the hand really is than planned."""
+    `out_m`: how much further out from the door the hand really is than planned; `straight`:
+    whether cuRobo has a plan to the pose straight back from the real hand."""
     scene, rb = door_sim
     q = KINOVA_HOME
     pos, quat = sim.tool_pose(scene, rb, q)
@@ -728,8 +746,18 @@ def _after_swing(door_sim, monkeypatch, hand_off_m=0.01, side_m=0.0, end_off_deg
     back = np.linspace(0.0, microwave_open.PUSH_BACK_M, 5)
     side = np.array([0.0, side_m, side_m, 0.0, 0.0])  # 2 and 4 cm back: the fingers round the bar
     hand = [pos + out * b + np.array([0.0, sd, 0.0]) for b, sd in zip(back, side, strict=True)]
+    joint_moves = []
+
+    def free_move_problem(ai, start, goal, **kw):  # the first asked: onto the kept plans, `path`
+        joint_moves.append(1)
+        way = path if len(joint_moves) == 1 else np.linspace(start, goal, 3)
+        return Plan(True, "ok", q=way), ""
+
+    monkeypatch.setattr(dc, "free_move_problem", free_move_problem)
     monkeypatch.setattr(
-        dc, "free_move_problem", lambda ai, start, goal: (Plan(True, "ok", q=path), "")
+        dc,
+        "pose_plan_problem",
+        lambda ai, start, *a: (_ramp(start, 3), "") if straight else (None, "no plan"),
     )
     monkeypatch.setattr(  # the hand on the new move: straight back off the handle, but for `side_m`
         microwave_open.sim,
@@ -759,8 +787,25 @@ def test_a_swing_that_ended_elsewhere_has_the_whole_push_open_asked_again(door_s
     assert afresh and plans == kept
 
 
-def test_a_move_off_the_handle_that_goes_sideways_round_the_bar_isnt_kept(door_sim, monkeypatch):
-    plans, kept, afresh = _after_swing(door_sim, monkeypatch, side_m=0.02)
+@pytest.mark.parametrize("fault", [dict(side_m=0.02), dict(end_off_deg=1.0)])
+def test_a_move_onto_the_kept_plans_that_doesnt_pass_has_only_the_first_two_asked_again(
+    door_sim, monkeypatch, fault
+):
+    """Sideways round the bar, or ending off the kept plans (12-08: 6 of 10 opens, then all eight
+    moves asked again, 7 s holding the handle): straight back from the real hand instead, then
+    onto where the kept second move ends."""
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, **fault)
+    assert not afresh and len(plans) == len(kept)
+    (_, off), (label, up) = plans[:2]
+    assert label == kept[1][0] and off is not kept[0][1] and up is not kept[1][1]
+    np.testing.assert_array_equal(up.q[0], off.q[-1])
+    np.testing.assert_array_equal(up.q[-1], kept[1][1].q[-1])  # the kept ones go on from it
+
+
+def test_the_whole_push_open_is_asked_again_when_straight_back_cant_be_planned_either(
+    door_sim, monkeypatch
+):
+    plans, kept, afresh = _after_swing(door_sim, monkeypatch, side_m=0.02, straight=False)
     assert afresh and plans == kept
 
 
@@ -770,11 +815,6 @@ def test_plans_made_for_a_handle_further_in_arent_kept(door_sim, monkeypatch):
     assert afresh and plans == kept
     plans, kept, afresh = _after_swing(door_sim, monkeypatch, hand_off_m=0.0, out_m=-0.02)
     assert not afresh  # further in: the kept moves start further back from it
-
-
-def test_a_move_off_the_handle_that_ends_off_the_kept_plans_isnt_kept(door_sim, monkeypatch):
-    plans, kept, afresh = _after_swing(door_sim, monkeypatch, end_off_deg=1.0)
-    assert afresh and plans == kept
 
 
 def test_a_way_back_that_swings_a_joint_wide_is_asked_of_curobo(door_sim, monkeypatch):

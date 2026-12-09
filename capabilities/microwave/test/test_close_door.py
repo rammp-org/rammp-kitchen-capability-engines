@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from capability_engine.arm_messages import Plan
 
 from microwave import close_door as cd
 from microwave.kinematics import Chain
@@ -144,6 +145,69 @@ def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypa
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
     assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
     assert arm.calls == [("reach", "close: above the door", {"gripper": 1.0})]
+
+
+def _reach(fk, tmp_path, monkeypatch, answer):
+    """What cd.run's reach above the door asks of an arm with a planner, for a door open 90 deg: `answer(start,
+    goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own). The calls, in order."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
+    arm = FakeArm(fk)
+    arm.calls = []
+    plan = cd.plan(fk, cd.door_frame(DOOR), VIEW)
+    plan["way"] = cd.reach_above(fk, VIEW, plan["above"], plan["quat"])[0]
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": fk.pose(arm.q)[0], "gripper_pos": 1.0}
+    arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", *a)) or True
+    arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("knots", len(targets), kw)) or True
+    arm.set_obstacles = lambda boxes, **kw: arm.calls.append(("world", [b["name"] for b in boxes])) or (True, "")
+    arm.plan_to_joints = lambda goal, start: answer(np.asarray(start), np.asarray(goal), plan)
+
+    def execute(names, points, speed_scale=None, **kw):
+        arm.calls.append(("run", len(points), speed_scale, kw))
+        arm.q = np.asarray(points[-1][1], float)
+        return SimpleNamespace(error_code=0, error_string="")
+
+    arm.execute_joint_trajectory = execute
+    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    return arm.calls, plan
+
+
+def _as_plan(qs):
+    qs = np.asarray(qs, float)
+    return Plan(True, "ok", t=np.linspace(0.0, 2.0, len(qs)), q=qs, qd=np.zeros_like(qs))
+
+
+def _direct(start, goal, plan):
+    """Every joint straight to the goal together, as cuRobo plans with nothing in the way."""
+    return _as_plan(np.linspace(start, goal, 40))
+
+
+def test_the_reach_above_the_door_is_one_curobo_move_with_the_door_in_its_world(fk, tmp_path, monkeypatch):
+    """12-08 on the arm: three legs planned one by one at full speed and joined ran the hand at 0.17 then 0.47 m/s."""
+    calls, _ = _reach(fk, tmp_path, monkeypatch, _direct)
+    boxes = ["door_model_door", "door_model_handle", "door_model_body"]
+    assert calls[0] == ("world", boxes) and calls[-1] == ("world", [])  # cuRobo plans round them; cleared after
+    assert sorted(calls[1:-1], key=str) == [("gripper", 1.0), ("run", 40, 0.3, {})]
+
+
+def _through_the_door(start, goal, plan):
+    """A path that takes the hand down beside the door and on into its face before it ends above it."""
+    df = cd.door_frame(DOOR)
+    down, _ = cd.follow(fk_ := Chain(URDF.read_text()), plan["way"][-1], plan["above"], plan["pre"], plan["quat"])
+    face = plan["pre"] - np.r_[cd.outward(df, df["deg"]), 0.0] * (cd.HAND_HALF_M + cd.PRE_M)
+    into, _ = cd.follow(fk_, down[-1], plan["pre"], face, plan["quat"])
+    return _as_plan([start, *plan["way"], *down, *into, goal])
+
+
+@pytest.mark.parametrize("answer", [lambda *a: Plan(False, "PLANNING_FAILED"), _through_the_door])
+def test_the_reach_goes_through_the_checked_ways_points_where_curobo_has_no_clear_move(
+    fk, tmp_path, monkeypatch, answer
+):
+    monkeypatch.setattr(cd.dc, "FREE_MOVE_MAX_SWING_RAD", np.pi)  # the free move's own checks pass that path
+    calls, _ = _reach(fk, tmp_path, monkeypatch, answer)
+    assert [c[0] for c in calls] == ["world", "world", "knots"]  # nothing run of cuRobo's; the door out of its world
+    assert calls[-1] == ("knots", cd.APPROACH_KNOTS, {"gripper": 1.0})
 
 
 def test_the_plan_from_its_own_process_is_the_same_plan(fk):

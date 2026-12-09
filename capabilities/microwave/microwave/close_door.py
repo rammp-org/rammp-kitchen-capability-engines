@@ -3,9 +3,9 @@
 Where the door is comes from the door file the open saved (DOOR_FILE: the hinge, the closed door's face and normal, the
 door's height, how far it is open). The motion, all in arm_mount:
 
-1. Above: one cuRobo joint move to a point above the open door's outer side, the gripper closing on the way (a
-   narrower hand), the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point
-   ABOVE_TOP_M over the door's top.
+1. Above: one cuRobo joint move (reach: the open door in cuRobo's world) to a point above the open door's outer
+   side, the gripper closing on the way (a narrower hand), the hand pointing down (tipped so the wrist leans back
+   toward the arm), its lowest point ABOVE_TOP_M over the door's top.
 2. Down: a straight line down beside the door's outer face, PRE_M off it, between the hinge and the handle (the handle
    sticks out of that face, so the hand stays U_FROM_HANDLE_M inside it), to the push height.
 3. Sweep: a straight line from there to SEAT_FROM_M short of the closed door's front at that distance from the
@@ -73,7 +73,8 @@ PLAN_BUDGET_S = 30.0
 HAND_HALF_M = 0.05  # the hand's half width across the push (the gripper's base, the widest part)
 PRE_M = 0.03  # the way down passes this far off the door's outer face (beyond HAND_HALF_M)
 HANDLE_OUT_M = 0.05  # the handle sticks out this far from the door's face
-ABOVE_TOP_M = 0.05  # the hand's lowest point this far over the door's top above it
+ABOVE_TOP_M = 0.08  # the hand's lowest point this far over the door's top above it (12-08: at 0.05 cuRobo, the door in
+#   its world padded DOOR_BOX_PAD_M, found the hand there 1 cm inside it and had no move there)
 FINGER_BELOW_TOOL_M = 0.03  # the fingertips this far past the tool point
 SEAT_FROM_M = 0.04  # the sweep ends this far out from the closed door's face (the door may meet its frame early)
 EXT_M = 0.06  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
@@ -464,6 +465,45 @@ def stream_lines(arm, lines, clock=time):
 
 
 # -- the action -------------------------------------------------------------------------------------------------------
+def reach(ai, fk, df, p, speed):
+    """Above the door (plan `p`), the gripper closing on the way -- the narrowest hand, closed before the way down.
+    ONE cuRobo joint move to the checked way's last joints, with the open door, its handle and the body in cuRobo's
+    world so it plans round them, checked as a free move (dc.free_move_problem) and, on the arm's own model, for
+    ARM_CLEAR_M from them at every sample, then run exactly as planned at the free moves' speed. 12-08 on the arm,
+    through APPROACH_KNOTS points of the checked way instead -- three legs planned one by one at full speed, then
+    joined: J3 and J7 turned ~70 deg each on the first, the hand going 17 cm at 0.17 m/s, then 34 cm at up to 0.47.
+    Where cuRobo has no such move, or this arm interface can't ask for one, those points as before. Returns whether
+    the arm got there."""
+    label = "close: above the door"
+    if all(hasattr(ai, a) for a in ("set_obstacles", "plan_to_joints", "execute_joint_trajectory")):
+        obstacles = boxes(df, df["deg"])
+        named = [(name, *box) for name, box in zip(("door", "handle", "body"), obstacles, strict=True)]
+        with dc.door_in_curobo(ai, named, label) as inside:
+            pl, why = None, "" if inside else "the door is not in cuRobo's world"
+            if not why:
+                start = np.asarray(ai.joint_states().position, float)
+                pl, why = dc.free_move_problem(ai, start, p["knots"][-1], keep_shape=False)
+            if not why:
+                gap = min(clearance(_capsule_points(fk, q), obstacles) for q in np.asarray(pl.q, float))
+                if gap < ARM_CLEAR_M:
+                    why = f"cuRobo's path passes {100 * gap:.1f} cm from the door, its handle or the body"
+            if not why:
+                closed = dc.gripper_on_the_move(ai, 1.0, label)
+                try:
+                    ok = dc.run_checked_plan(ai, pl, label, dc.rammp_arm.GO_TO_SPEED_SCALE * speed)
+                except BaseException:
+                    with contextlib.suppress(BaseException):  # never left running; the move's error is the one raised
+                        closed()
+                    raise
+                closed()
+                return ok
+        say(f"  {label}: not as one move ({why}) -- through {APPROACH_KNOTS} points of the checked way")
+    over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
+    over.append(JointTarget(p["knots"][-1], speed_scale=speed))
+    # the gripper closes as the arm starts to move: the move returns once the arm is there and the fingers have stopped
+    return ai.go_to_joint_configs(over, label, gripper=1.0)
+
+
 def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, **settings):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
     scales the free moves (cuRobo's). `pushing()`: a context entered for the streamed lines, the close's contact with
@@ -499,11 +539,7 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
-        over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
-        over.append(JointTarget(p["knots"][-1], speed_scale=speed))
-        # the gripper closes (the narrowest hand) as the arm starts to move: the move returns once the arm is there
-        # and the fingers have stopped, so they are closed before the way down
-        if not ai.go_to_joint_configs(over, "close: above the door", gripper=1.0):
+        if not reach(ai, fk, df, p, speed):
             say("close: did not reach the point above the door -- stopping.")
             return False
         log.event("gripper", cmd=1.0, force=None, measured=float(ai.get_state()["gripper_pos"]))
