@@ -981,10 +981,10 @@ class _ArmMoves:
         """Snorlax 12-09: with the door open the front's lateral came out ~10 cm left, a cup 4.9 cm
         past the right wall and every grab refused. An item outside the interior (the walls
         obstacle_wall_m in from the front's width) proves the lateral wrong: the front slides
-        sideways (its width kept, at most SLIDE_MAX_M) until that side's outermost item is
-        SLIDE_GAP_M off its wall, the other side's at least SLIDE_MIN_GAP_M; the span centred when
-        both can't hold. The held front (shared by every user of it) is moved in place and the
-        items' laterals redone."""
+        sideways ... run 3: sliding it all took the open door along, onto the arm. Now only the
+        wall the item is past moves out (the front widens, at most SLIDE_MAX_M), until that item
+        is SLIDE_GAP_M off it; the other side (the door's hinge) stays where it was measured. The
+        held front (shared by every user of it) is changed in place, the items' laterals redone."""
         import dataclasses
 
         f = self._front
@@ -996,21 +996,19 @@ class _ArmMoves:
         hi, lo = max(lefts), min(rights)
         if lo >= -inside and hi <= inside:
             return found
-        if hi - lo > 2.0 * inside - 2.0 * SLIDE_MIN_GAP_M:
-            s = (hi + lo) / 2.0
-        elif lo < -inside:  # past the right wall: slide right (s < 0)
-            s = max(lo + inside - SLIDE_GAP_M, hi - inside + SLIDE_MIN_GAP_M)
-        else:  # past the left wall
-            s = min(hi - inside + SLIDE_GAP_M, lo + inside - SLIDE_MIN_GAP_M)
-        s = float(np.clip(s, -SLIDE_MAX_M, SLIDE_MAX_M))
+        # s: how far the violated wall moves out (+ left, - right); the origin moves half of it
+        right = min(0.0, max(lo + inside - SLIDE_GAP_M, -SLIDE_MAX_M))
+        left = max(0.0, min(hi - inside + SLIDE_GAP_M, SLIDE_MAX_M))
+        s = right + left
         a = itm.front_basis(f)[1][:, 1]
-        f["origin"] = np.asarray(f["origin"], dtype=float) + s * a
+        f["origin"] = np.asarray(f["origin"], dtype=float) + (s / 2.0) * a
+        f["width"] = float(f["width"]) + abs(right) + left
         self._log.warning(
             f"front: items reach {lo * 100:+.1f} to {hi * 100:+.1f} cm across, the interior "
-            f"+-{inside * 100:.1f}: the front slides {s * 100:+.1f} cm "
-            f"({'left' if s > 0 else 'right'}), its width kept"
+            f"+-{inside * 100:.1f}: the right wall out {-right * 100:.1f} cm, the left "
+            f"{left * 100:.1f} cm (the front now {f['width']:.2f} m wide; the door's side kept)"
         )
-        return [dataclasses.replace(i, lateral=float(i.lateral) - s) for i in found]
+        return [dataclasses.replace(i, lateral=float(i.lateral) - s / 2.0) for i in found]
 
     def _lookat_speed_scale(self) -> float:
         return max(0.01, rammp_arm.GO_TO_SPEED_SCALE * self.lookat_speed)

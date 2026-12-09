@@ -568,7 +568,19 @@ def refusal_note(why: str) -> str:
     if "person/" in why or "seat/" in why:
         return "Can't reach without coming too close to you"
     if "door" in why:
-        return "Can't reach past the fridge's door"
+        # Alex 12-09: "the door was in the way of something ... so opaque": what, and by how much
+        m = re.search(r"(-?\d+(?:\.\d+)?) cm\)? ?(?:from |\()?arm_(\w+?)_link vs fridge_peering_door", why)
+        if m is None:
+            m = re.search(r"min clearance (-?\d+(?:\.\d+)?) cm \(arm_(\w+?)_link vs fridge_peering_door", why)
+        if m is None:
+            return "Can't reach past the fridge's door. Open the door wider or drive a little right"
+        cm, link = float(m.group(1)), m.group(2)
+        part = "gripper" if "robotiq" in link else link.replace("_", " ")
+        gap = f"{-cm:.0f} cm into the door" if cm < 0 else f"within {cm:.0f} cm of the door"
+        return (
+            f"The fridge's door is in the way: the {part} would pass {gap}. Open the door wider "
+            f"or drive a little right"
+        )
     return ""
 
 
@@ -931,7 +943,64 @@ class ApproachViews:
                 f"body-checked, none is levelled; at home the {held.cls} is tilted "
                 f"{self._home_tilt()} from now"
             )
-        return self._v.home()
+        if self._base is None:
+            return self._v.home()
+        return self._home_driving()
+
+    def _home_driving(self) -> None:
+        """Alex 12-09: "as soon as I exit let me drive". The views' home in a thread while the
+        stick drives the chair as in ENABLED (forwarded in SHARED, as the carry does); returns once
+        the arm is home and the stick has been centred CARRY_CENTRED_S (shelf view's hand-back
+        then follows at once). The home's own error is raised after the chair has stopped."""
+        import threading
+
+        from .shelf_view import EXITING
+
+        v, io, base = self._v, self._io, self._base
+        err = {}
+
+        def move():
+            try:
+                v.home()
+            except BaseException as exc:  # noqa: BLE001 -- raised below, the chair stopped first
+                err["exc"] = exc
+
+        th = threading.Thread(target=move, name="home", daemon=True)
+        th.start()
+        dt, centred_since = 1.0 / BACK_RATE_HZ, None
+        centred_max = float(self._cfg["centred_max"])
+        try:
+            while True:
+                v._ctx.checkpoint()
+                why = self._lost()
+                if why:
+                    raise stopped(why)
+                sample, now = io.stick(), time.monotonic()
+                sx, sy = (0.0, 0.0) if sample is None else (float(sample[0]), float(sample[1]))
+                lin, ang = ap.stick_twist(sx, sy, base.profile())
+                base.drive(lin, ang)
+                if math.hypot(sx, sy) <= centred_max:
+                    centred_since = now if centred_since is None else centred_since
+                else:
+                    centred_since = None
+                arm_done = not th.is_alive()
+                if arm_done and (
+                    "exc" in err or (centred_since is not None and now - centred_since >= CARRY_CENTRED_S)
+                ):
+                    break
+                io.show(
+                    self._plain(
+                        EXITING,
+                        "Going home: drive now",
+                        "Driving" if not arm_done else "Let go of the joystick",
+                        "Drive now. The arm is going home." if not arm_done else "Let go to finish.",
+                    )
+                )
+                time.sleep(dt)
+        finally:
+            base.stop()
+        if "exc" in err:
+            raise err["exc"]
 
     def _home_tilt(self) -> str:
         lv, home = getattr(self._v, "_level", None), getattr(self._v, "home_joints", None)
