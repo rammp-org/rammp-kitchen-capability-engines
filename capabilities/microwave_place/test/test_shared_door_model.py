@@ -3,7 +3,7 @@
 import ast
 import json
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -17,6 +17,10 @@ COMMON = ROOT / "shared/door_common/door_common/common.py"
 
 
 class Refused(Exception):
+    pass
+
+
+class ArmRefused(Exception):
     pass
 
 
@@ -133,8 +137,11 @@ def test_door_obstacle_lifecycle(reply):
     ]
 
 
-def test_place_refusal_stops_before_planning():
+@pytest.mark.parametrize("reply", [(False, "duplicate"), ArmRefused("update unanswered")])
+def test_place_refusal_stops_before_planning(reply):
     scope = {
+        "ArmRefused": ArmRefused,
+        "ExitStack": ExitStack,
         "contextmanager": contextmanager,
         "time": SimpleNamespace(monotonic=lambda: 9.0),
         "OBSTACLE_CLEAR_S": 3.0,
@@ -146,14 +153,15 @@ def test_place_refusal_stops_before_planning():
     place = next(item for item in capability.body if isinstance(item, ast.FunctionDef) and item.name == "_place")
     motion = SimpleNamespace(Refused=Refused, Checker=Mock(), search_place=Mock())
     scope.update(np=np, place_motion=motion, door_common=SimpleNamespace(planner_obstacles=planner_obstacles))
+    function(NODE, "_place_obstacles", scope)
     exec(compile(ast.Module(body=[place], type_ignores=[]), str(NODE), "exec"), scope)
     arm = Mock()
     arm.raw_joints.return_value = [0] * 7
-    arm.set_obstacles.side_effect = [(False, "duplicate"), (True, "cleared")]
+    arm.set_obstacles.side_effect = [reply, (True, "cleared")]
     box = {"name": "microwave", "position": [0, 0, 1], "dims": [1, 1, 1]}
     node = SimpleNamespace(cfg={}, arm=arm, _oven_obstacles=Mock(return_value=(None, None, [box], [box], {}, "now")))
 
-    with pytest.raises(Refused, match="duplicate"):
+    with pytest.raises(Refused, match="update unanswered" if isinstance(reply, ArmRefused) else "duplicate"):
         scope["_place"](node, Mock(), True, Mock(), Mock())
 
     motion.Checker.assert_not_called()

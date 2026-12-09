@@ -37,11 +37,23 @@ How it works:
    60 deg in 15 deg steps about facing the camera, the rectangle on the ray through the mask's middle
    at the distance its image height gives). The best overlap must be at least 0.7. Nothing picks edges
    or sides: whatever stands in front of part of the opening only takes that part out of the mask.
+1. **The control panel's face, from depth.** The mask's outline gives the oven's turn and the frame's
+   depth poorly: the control panel, 3.8 cm right of the opening and 1.9 cm (`RECESS`) proud of the
+   frame, hides the opening's right side from the scene camera on the chair's right (on the robot's
+   frames of 2026-12-06 the mask alone was 2 to 6 deg off). Where depth sees the panel's face (at
+   least 150 points on one upright plane, 4.8 to 11 cm right of the fitted opening and within 12 deg
+   of its turn), that plane gives the turn and, `RECESS` behind it, the frame plane; only the
+   opening's place across and up is then fitted to the mask. Both fits leave the part of the opening
+   the panel's edge hides out of the projected rectangle. Without the face the mask's fit stands,
+   and the frame's depth (next step) decides whether it is good enough. `fit` reports `panel_points`
+   (`None`: not used) and `mask_yaw_deg`.
 1. **Depth checks the fit.** The camera must be in front of the opening; at least 90% of what is
    seen through it (the mask 1.5 cm in from its edge, at least 50 depth points) must lie between 1 cm
    and the oven's depth plus 3 cm behind the fitted plane; and when the frame around the opening has
    at least 50 depth points (a ring just outside the mask, leaving out points more than 5 cm in front
-   of the plane, such as the arm), their median must be within 1.5 cm of the plane.
+   of the plane, such as the arm), their median must be within 1.5 cm of the plane (with the panel's
+   face it was within 0.6 cm on every robot frame; a mask-only fit that is centimetres off, as seen
+   from far to the side, is refused here).
 1. **The point** follows from the dimensions: centred sideways, `DEPTH / 2` behind the frame plane,
    `FLOOR` above the opening's bottom edge.
 
@@ -80,26 +92,64 @@ The held tupperware (17 cm across) is planned as an 18 x 18 x 10 cm box, level, 
 `CONTAINER_REACH` (about 10.2 cm) ahead of the tool frame along the hand's level heading, at the tool's
 height. It is used only to place the target (the box's centre over the spot: `closer` back from the
 turntable's middle toward the opening, along the oven's axis) and the pre-insert pose (the whole box 3
-cm out of the oven's front; it moves with the spot); it is not collision-checked. The hand keeps the
-tilt it has at the start until the release.
+cm out of the oven's front; it moves with the spot). For the collision check the container is modelled
+at true size (`Held`: the body under the brim, the brim and the lid as cylinders, the brim at the tool's
+height), twice: level, and sagging 11.3 deg nose-down about the fingers' pads, as it settled in the
+MuJoCo twin when held by the brim alone (not measured on the robot). The hand keeps the tilt it has at
+the start until the release.
+
+**The slot.** The cavity is 17.5 cm from the glass to the ceiling. As `grab_container` leaves the hand
+(10 deg nose-down, fingers stacked), the gripper's hull reaches 7.3 cm above the tool frame; a level
+container hangs 5.9 cm under it and a sagging one 8.6 cm. So the tool must be 8.6 to 10.2 cm over the
+glass on the line in for both to clear: `above` is 0.09 (the upper finger 1.2 cm under the top of the
+mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
 
 1. **Locate** the opening (above). Nothing is checked before it: not the arm's state, the gripper or
    the tool frame.
-1. **Obstacles**: the microwave's body as one box, aligned with the oven, from the "microwave" mask's
-   depth: from its outer front (the control panel's face) back, spanning the 2nd to 98th percentile of
-   the mask's depth points at or behind that front and near the located opening (within 50 cm across
-   its middle, 70 cm behind its plane, 15 cm below and 50 cm above its bottom edge; at least 200
-   points). The shared `door_common` model adds the recorded open door and microwave body from
-   `door.json`. PyBullet and cuRobo use these models with the scene-derived box for the side shift and
-   cuRobo transit to the pre-insert pose. The solid body box is not used to collision-check the line
-   into the cavity; neither the shared model nor the scene box describes turntable/interior clearance.
-   From the line in on, nothing is collision-checked.
-1. **Search**: each of `side_shifts_cm` in turn (3, -3, 6, -6, 9, -9 cm), each with every offset of
-   `heading_offsets_deg` (default only 0). The side shift moves the hand straight and level to its
-   left (- = right), orientation kept. The hand's heading is the oven's axis turned by the offset (+ to
+1. **Dock check**: the located mouth's centre and the oven's inward heading, in `arm_mount`, against
+   `dock_depth_m` / `dock_lateral_m` / `dock_yaw_deg` (`dock_zone.py`, the same as `microwave_grab`).
+   Outside the zone nothing is planned and the arm holds still while the chair is **lined up live**
+   (`dock_guide.py`, `_line_up_dock`: `microwave_grab`'s loop, copied): every new fit updates one
+   instruction on the panel ("Move the chair to the right, about 60 cm", rounded to 5 cm above 20 cm;
+   "Turn the chair to the left, about 10 deg"; "Hold still, checking"), and once the mouth is inside the
+   zone and the chair has stopped, "Ready. Put the container in?" with a Put in button. Stopped is read
+   from `/base/odom` (a read-only subscription for the action), also during the final fit; with no
+   odometry after two seconds, or a stale reading, it is at least three consecutive fits over six seconds
+   that agree. Fit deadlines and how long a fit stays fresh follow the detector's observed period (2 to
+   3.5 s a fit on the robot); a frame the detector could not pair with its depth counts as a camera
+   fault only after three such windows. With the mouth more than 15 cm to the side the instructions
+   come in a fixed order, one per stop of the chair: "Move the chair back" until the mouth is
+   `dock_back_up_m` (0.17 m) beyond the zone's far depth, then the turn, then the sideways move, then
+   closer, because the open door and the held container cross if the chair goes straight across. The
+   place then continues on a fresh fit taken after the press (without a panel: as soon as it is ready),
+   and only if that fit is inside the zone and agrees with the one confirmed. A chair that starts
+   inside goes straight on. After `dock_line_up_s` (120 s) it refuses, recoverably, with the last
+   instruction; `dock_line_up_s: 0` refuses once with the instruction instead of lining up;
+   `dock_check: false` only records the dock (`state_dir/last_dock.json`).
+1. **Obstacles** (`cavity_model`, default): the whole oven from the cavity fit and its taped
+   dimensions (`collision_world.py`, from `microwave_grab`): the control panel right of the cavity, the
+   left wall, the ceiling, the back, the frame under the opening and the turntable glass, and the open
+   door as a slab at `door_open_deg` from the cavity's left edge. `door.json` gives the door's width and
+   height only: its recorded position is not used (on the robot on 2026-12-06 it was 17 cm off, with
+   the door recorded closed). These boxes are at true size on the arm model, for the check below.
+   cuRobo gets the oven's body as one box (its transit ends outside the mouth) and the door.
+   With `cavity_model: false` (the old path) the microwave's body is one box from the "microwave"
+   mask's depth: from its outer front (the control panel's face) back, spanning the 2nd to 98th
+   percentile of the mask's depth points at or behind that front and near the located opening (within
+   50 cm across its middle, 70 cm behind its plane, 15 cm below and 50 cm above its bottom edge; at
+   least 200 points), with the shared `door_common` model of the recorded open door and body from
+   `door.json`; only the side shift and the transit are checked against them, and nothing from the line
+   in on.
+1. **Search**: each stand-off of `insert_out_m` in turn, each of `side_shifts_cm` (3, -3, 6, -6, 9, -9
+   cm), each with every offset of `heading_offsets_deg` (default only 0). The side shift moves the hand straight and level to its
+   left (- = right), orientation kept; with `pitch_up_deg` the hand then pitches that far nose-up about the
+   tool frame and keeps that pitch through the transit, the line in and the lowering (the held container is
+   checked pitched with it: at 6 deg a container sagging 11 deg has its far edge 1.8 cm over the glass on
+   the line in instead of 0.4 cm; the release tilt is that much longer). The hand's heading is the oven's axis turned by the offset (+ to
    the left). The target puts the box's centre over the spot, the tool `above` over the glass; the
-   pre-insert pose is back along the heading until the whole box is 3 cm outside the outer front. The
-   first shift and heading that pass every stage win: the side shift (`clear_min` from the box, tilt),
+   pre-insert pose is back along the heading until the whole box is the stand-off outside the outer
+   front (negative: the box already that far in the mouth; a shorter stand-off keeps the arm less
+   folded when the chair is close). The first stand-off, shift and heading that pass every stage win: the side shift (`clear_min` from the box, tilt),
    IK at the target and at the pre-insert pose, the straight line in, cuRobo's level transit
    (`plan_to_pose`, `HOLD_LEVEL`) from the shifted pose to the pre-insert pose (refused if it swings
    any joint more than 120 deg in total: cuRobo's pose goal can end in another arm posture), and the
@@ -111,12 +161,19 @@ tilt it has at the start until the release.
    margin over `clear_min`, from each joint's radius; the samples skipped are clear by that bound); the
    tilt stays within `tilt_max_deg` of the start on the side shift, the transit, the line in and the
    line down; cuRobo's end is on the pre-insert pose and the line in stays on its line and ends on the
-   target (1 cm, 2 deg); the line down must reach 1 cm below where the box's bottom meets the glass.
-   From where the box's bottom meets the glass on the line down (where the model has the lowering
-   stop), the release is planned: the hand pitched `RELEASE_TILT_DEG` (10 deg) nose-down about the
+   target (1 cm, 2 deg). The line down ends at the release height: the container's base (5.9 cm under
+   the tool) `release_above_m` over the glass, the hand's underside 2 cm over it (with
+   `release_above_m` \< 0 it must instead reach 1 cm below where the box's bottom meets the glass, and
+   the contact stop ends it). From the line's end the release is planned: the hand pitched `RELEASE_TILT_DEG` (10 deg) nose-down about the
    tool frame, and from there the level line back out along the heading to above the pre-insert pose's
-   x, y at that height, the hand's orientation kept (only that it stays on its line is checked); none
-   of it is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
+   x, y at that height, the hand's orientation kept (only that it stays on its line is checked).
+   With `cavity_model`, **every leg is then checked at true size** (`check_route`, joint steps of at
+   most 1 deg): the side shift, the transit and the line in keep the arm, the gripper and the held
+   container (level and sagging) at least `clear_min` from the cavity's boxes and the door, except that
+   the sagging container is not held to the glass (it may brush it on the way in). On the lowering,
+   the release tilt and the back-out (fingers at `RELEASE_OPEN`, no container) nothing is held to the
+   cavity's floor; everything else still is. Without `cavity_model`
+   none of this is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
    the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
 1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
@@ -127,8 +184,17 @@ tilt it has at the start until the release.
    `insert_speed` peak nothing turns faster than about 37 deg/s. Only its end is checked: within 1 cm /
    2 deg of the target. The line down is the checked one when the arm is within `REUSE_TOL_DEG` (0.3
    deg) of it, otherwise planned again from where the arm is (its tilt checked). Then Walter's
-   lowering: settle in joint impedance for `settle_s`, down until the glass stops it (the lower finger
-   touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
+   lowering: settle in joint impedance for `settle_s`, then down the line to the release height and
+   hold there. Reaching the line's end without a contact is the normal case: in the twin (2026-12-07)
+   a sagging container's far edge is on the glass about 2 cm before, it levels as the hand comes down,
+   and nothing stalls the arm, so the contact stop never fired and the release was withheld. The
+   contact stop is kept as a guard: a contact ends the line early (hold `hold_press` below it) and the
+   container is let go there (the line is 2 cm long, inside the oven, over the glass: a stop on it is
+   the container on the glass; first executed twin place, 2026-12-07: stopped a third of the way down,
+   the container settled 8 mm and stayed upright). Only a hand that ends more than 1 cm above the
+   line's start lets nothing go (with `release_above_m` \< 0: more than `early_stop` above where the
+   box's bottom meets the glass). The
+   descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
    recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
@@ -278,41 +344,52 @@ make action CAP=microwave_place ACTION=take_out PARAMS='{"execute": true}'   # f
 
 All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 
-| Parameter                                                  | Default                                     | Meaning                                                                                                                                                                                     |
-| ---------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `allow_execute`                                            | false                                       | true lets `execute` goals move the arm (attended runs only)                                                                                                                                 |
-| `ui_test_mode`                                             | false                                       | only the `place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                                  |
-| `frames`                                                   | 3                                           | locate: this many consecutive detected frames must agree                                                                                                                                    |
-| `agree_m`, `agree_deg`                                     | 0.01, 2.0                                   | ... within this of their median                                                                                                                                                             |
-| `timeout_s`                                                | 20.0                                        | locate (with the "microwave" frame): give up after this                                                                                                                                     |
-| `microwave_prompt`                                         | "microwave"                                 | SAM3's prompt for the oven's outside                                                                                                                                                        |
-| `depth_topic`, `camera_info_topic`, `detections_topic`     | the scene camera's                          | locate's topics (the 3D detections are not used)                                                                                                                                            |
-| `above`                                                    | 0.075                                       | m, the tool over the glass at the end of the line in                                                                                                                                        |
-| `descent_m`                                                | 0.20                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                              |
-| `closer`                                                   | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                |
-| `side_shifts_cm`                                           | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                                                                                                |
-| `heading_offsets_deg`                                      | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                              |
-| `clear_min`                                                | 0.01                                        | m, every arm and gripper link from the microwave box (side shift, transit)                                                                                                                  |
-| `tilt_max_deg`                                             | 2.0                                         | the hand's tilt vs the start (side shift, transit, line in, line down)                                                                                                                      |
-| `insert_speed`                                             | 0.16                                        | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out                                                                                           |
-| `lower_speed`                                              | 0.12                                        | m/s, the lowering where the glass should be (contact tuned at it)                                                                                                                           |
-| `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                                                                                                        |
-| `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`          | joint impedance for the lowering, the gripper opening and the release tilt                                                                                                                  |
-| `tip_past_tool`                                            | 0.05955                                     | Closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck (which moves the tool frame) doesn't change it. Was `flange_to_tip` 0.17955 = 0.120 + this, without the puck |
-| `door_data_dir`                                            | `/microwave_data`                           | Shared with the microwave capability; contains its `door.json` record                                                                                                                       |
-| `use_door_model`                                           | true                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                   |
-| `state_dir`                                                | /config/microwave_place                     | plans and the descent recordings                                                                                                                                                            |
-| `take_approach_speed_scale`                                | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                          |
-| `wrist_topics`                                             | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                                                                                                    |
-| `container_prompt`, `rim_prompt`                           | the container with its blue sleeve; its rim | take_out: SAM3's prompts                                                                                                                                                                    |
-| `sam3_threshold`                                           | 0.5                                         | take_out: SAM3's score threshold                                                                                                                                                            |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 60.0                               | take_out: consecutive frames whose masks overlap this much, at most this long                                                                                                               |
-| `grasp_depth`, `grasp_up`                                  | -0.05, 0.035                                | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point                                                                                           |
-| `reach_in`                                                 | 0.25                                        | take_out: the pre-grasp pose this far back (m): the line in's length                                                                                                                        |
-| `grip_open`                                                | 0.0                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                           |
-| `impedance_in`, `impedance_speed`                          | 0.10, 0.08                                  | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                                                                                 |
-| `take_impedance_kq`, `take_impedance_zeta`                 | 400 x 4, 200 x 3; 0.7                       | take_out: that joint impedance (the driver caps kq at 400)                                                                                                                                  |
-| `take_lift`                                                | 0.03                                        | take_out: straight up this far (m) after the close                                                                                                                                          |
+| Parameter                                                           | Default                                     | Meaning                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allow_execute`                                                     | false                                       | true lets `execute` goals move the arm (attended runs only)                                                                                                                                                                       |
+| `ui_test_mode`                                                      | false                                       | only the `place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                                                                        |
+| `frames`                                                            | 3                                           | locate: this many consecutive detected frames must agree                                                                                                                                                                          |
+| `agree_m`, `agree_deg`                                              | 0.01, 2.0                                   | ... within this of their median                                                                                                                                                                                                   |
+| `timeout_s`                                                         | 20.0                                        | locate (with the "microwave" frame): give up after this                                                                                                                                                                           |
+| `microwave_prompt`                                                  | "microwave"                                 | SAM3's prompt for the oven's outside                                                                                                                                                                                              |
+| `depth_topic`, `camera_info_topic`, `detections_topic`              | the scene camera's                          | locate's topics (the 3D detections are not used)                                                                                                                                                                                  |
+| `above`                                                             | 0.09                                        | m, the tool over the glass at the end of the line in                                                                                                                                                                              |
+| `descent_m`                                                         | 0.20                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                                                                    |
+| `release_above_m`                                                   | 0.01                                        | m, the lowering ends with the container's base (5.9 cm under the tool) this far over the glass and lets go there; the contact stop only ends it early. \< 0: lower until the contact stop (`descent_m`)                           |
+| `pitch_up_deg`                                                      | 0.0                                         | deg, the hand pitched this far nose-up before the transit and until the release, so a sagging container clears the glass on the line in; 0: the hand as the grasp left it                                                         |
+| `closer`                                                            | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                                                      |
+| `side_shifts_cm`                                                    | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                                                                                                                                      |
+| `heading_offsets_deg`                                               | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                                                                    |
+| `insert_out_m`                                                      | 0.03                                        | m, the pre-insert pose's stand-offs: the box this far outside the outer front (- = in the mouth), tried in order, each with every side shift and heading                                                                          |
+| `clear_min`                                                         | 0.01                                        | m, every arm and gripper link from the microwave box (side shift, transit); with `cavity_model` every leg, and the held container                                                                                                 |
+| `tilt_max_deg`                                                      | 2.0                                         | the hand's tilt vs the start (side shift, transit, line in, line down)                                                                                                                                                            |
+| `insert_speed`                                                      | 0.16                                        | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out                                                                                                                                 |
+| `lower_speed`                                                       | 0.12                                        | m/s, the lowering where the glass should be (contact tuned at it)                                                                                                                                                                 |
+| `vz_stop`, `hold_press`, `settle_s`, `early_stop`                   | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                                                                                                                                              |
+| `impedance_kq`, `impedance_zeta`, `impedance_torque_limit`          | the driver's `rammp_arm.IMPEDANCE`          | joint impedance for the lowering, the gripper opening and the release tilt                                                                                                                                                        |
+| `tip_past_tool`                                                     | 0.05955                                     | Closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck (which moves the tool frame) doesn't change it. Was `flange_to_tip` 0.17955 = 0.120 + this, without the puck                                       |
+| `door_data_dir`                                                     | `/microwave_data`                           | Shared with the microwave capability; contains its `door.json` record                                                                                                                                                             |
+| `use_door_model`                                                    | true                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                                                         |
+| `cavity_model`                                                      | true                                        | the hollow cavity and the open door from the fit at true size, every leg checked with the held container (`collision_world`, `check_route`); false: the scene's microwave box and `door.json`'s door model, the first motion only |
+| `door_open_deg`                                                     | 90.0                                        | `cavity_model`: the door's opening angle (assumed, not observed)                                                                                                                                                                  |
+| `door_sweep_m`                                                      | 0.0                                         | `cavity_model`: cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only                                          |
+| `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | 0.127, 0.0254, 0.02                         | `cavity_model`: the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls                                                                                                    |
+| `dock_check`                                                        | true                                        | refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                                                    |
+| `dock_line_up_s`                                                    | 120.0                                       | s, the live line-up's time limit; 0: refuse once with how to move the chair                                                                                                                                                       |
+| `dock_back_up_m`                                                    | 0.17 (fragment; 0.0 in the node)            | m, the line-up backs the chair up this far beyond the zone's far depth before a sideways move of more than 15 cm; 0: largest miss first                                                                                           |
+| `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | 0.80 to 0.90, 0.30 to 0.40, -5 to 5         | the dock zone: the located mouth's centre x and y (m, `arm_mount`; + lateral = left of the arm) and the oven's inward heading (deg); the same numbers as `microwave_grab`                                                         |
+| `state_dir`                                                         | /config/microwave_place                     | plans and the descent recordings                                                                                                                                                                                                  |
+| `take_approach_speed_scale`                                         | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                                                                |
+| `wrist_topics`                                                      | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                                                                                                                                          |
+| `container_prompt`, `rim_prompt`                                    | the container with its blue sleeve; its rim | take_out: SAM3's prompts                                                                                                                                                                                                          |
+| `sam3_threshold`                                                    | 0.5                                         | take_out: SAM3's score threshold                                                                                                                                                                                                  |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`                       | 3, 0.85, 60.0                               | take_out: consecutive frames whose masks overlap this much, at most this long                                                                                                                                                     |
+| `grasp_depth`, `grasp_up`                                           | -0.05, 0.035                                | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point                                                                                                                                 |
+| `reach_in`                                                          | 0.25                                        | take_out: the pre-grasp pose this far back (m): the line in's length                                                                                                                                                              |
+| `grip_open`                                                         | 0.0                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                                                                 |
+| `impedance_in`, `impedance_speed`                                   | 0.10, 0.08                                  | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                                                                                                                       |
+| `take_impedance_kq`, `take_impedance_zeta`                          | 400 x 4, 200 x 3; 0.7                       | take_out: that joint impedance (the driver caps kq at 400)                                                                                                                                                                        |
+| `take_lift`                                                         | 0.03                                        | take_out: straight up this far (m) after the close                                                                                                                                                                                |
 
 ## SAM3 debug view
 

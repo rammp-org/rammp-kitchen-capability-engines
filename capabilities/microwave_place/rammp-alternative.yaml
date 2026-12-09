@@ -47,7 +47,7 @@ params:
   hold_press: 0.003
   # held in impedance at the start of the lowering this long (s); must end still
   settle_s: 0.2
-  # contact more than this (m) above where the box's bottom meets the glass = not the glass
+  # release_above_m < 0 only: contact more than this (m) above where the box's bottom meets the glass = not the glass
   early_stop: 0.03
   # joint impedance for the settle, lowering, hold, back-out and reset (one set: the stiffness never
   # changes mid-place). Default: the driver's documented starting point (rammp_arm.IMPEDANCE)
@@ -72,11 +72,21 @@ params:
   agree_deg: 2.0
   # SAM3's prompt for the whole oven (its outside, for the obstacles)
   microwave_prompt: microwave
-  # the tool this far (m) over the turntable glass at the end of the line in, then lowered from there
-  # (0.075: the box's bottom 2.5 cm over the glass, its top 5 cm under the ceiling)
-  above: 0.075
+  # the tool this far (m) over the turntable glass on the line in, then lowered from there. The slot is tight:
+  # the hand's upper finger reaches 7.3 cm above the tool frame under a 17.5 cm ceiling, a level container hangs
+  # 5.9 cm under the tool and a sagging one 8.6 cm. 0.09: the finger 1.2 cm under the top, the level container
+  # 3.1 cm and the sagging one 0.4 cm over the glass
+  above: 0.09
   # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to 2 cm over the glass)
   descent_m: 0.20
+  # the lowering ends with the container's base (5.9 cm under the tool) this far (m) over the glass and lets go
+  # there; the contact stop only ends it early. A sagging container's far edge is on the glass 1.5 to 2 cm before;
+  # the hand's underside stays 2 cm over the glass. < 0: lower until the contact stop instead (descent_m)
+  release_above_m: 0.01
+  # before the transit the hand pitches this far (deg) nose-up about the tool frame, and stays so until the release:
+  # a container sagging in the fingers (11 deg in the twin) then has its far edge 1.8 cm over the glass on the line
+  # in (at 6) instead of 0.4 cm. The release tilt takes it back out. 0: the hand as the grasp left it
+  pitch_up_deg: 0.0
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
   closer: 0.02
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
@@ -84,6 +94,33 @@ params:
   # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
   # (each with every heading); the first that passes wins
   side_shifts_cm: [3.0, -3.0, 6.0, -6.0, 9.0, -9.0]
+  # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
+  # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
+  insert_out_m: [0.03]
+  # the whole oven from the cavity fit (collision_world): the hollow cavity and the open door at true size on the
+  # arm model, every leg from the side shift to the back-out checked against them with the container in the hand;
+  # cuRobo gets the oven's body and the door. false: the scene's microwave box and door.json's door, first motion only
+  cavity_model: true
+  # ... the door's opening angle (deg): assumed, not observed
+  door_open_deg: 90.0
+  # ... cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps
+  # the forearm clear of the door on the line in; 0: the door only
+  door_sweep_m: 0.0
+  # where the chair must stand: the located mouth's centre x (depth) and y (lateral, + = left of the arm) and the
+  # oven's inward heading (yaw), in arm_mount: the dock shared with microwave_grab, the mouth left of the arm so
+  # the open door is out of its reach (2026-12-07, twin only). Outside it the place guides the chair there before
+  # anything is planned. dock_check false: recorded, never refused
+  dock_check: true
+  # the live line-up's time limit (s): the instruction on the panel follows the chair, then "Ready. Put the
+  # container in?"; 0: refuse once with how to move the chair
+  dock_line_up_s: 120.0
+  # the line-up with the mouth more than 15 cm to the side: first back the chair up until the mouth is this far
+  # (m) beyond the zone's far depth, then turn, then sideways, then closer, so the open door and the held
+  # container do not cross (microwave_grab's order, driven on eight routes in the twin); 0: largest miss first
+  dock_back_up_m: 0.17
+  dock_depth_m: [0.80, 0.90]
+  dock_lateral_m: [0.30, 0.40]
+  dock_yaw_deg: [-5.0, 5.0]
   # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
   clear_min: 0.01
   # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
@@ -189,6 +226,7 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info
   - /perception/object_detections_3d
+  - /base/odom
   - /wrist_camera/color/image_raw
   - /wrist_camera/depth/image_rect_raw
   - /wrist_camera/color/camera_info
