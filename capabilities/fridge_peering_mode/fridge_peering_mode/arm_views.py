@@ -1120,7 +1120,10 @@ class _ArmMoves:
         """grab_mode "grasp": the item grabbed by #142's / #146's code (shelf_grab.py). None when
         nothing moved (the user may choose again); a failure after the arm moved refuses the run,
         the arm holding."""
-        above = shelf_grab.shelf_above(item, self._rows, float(self._cfg["row_gap_m"]))
+        above = shelf_grab.shelf_above(
+            item, self._rows, float(self._cfg["row_gap_m"]),
+            float(self._cfg["grab_shelf_thickness_m"]),
+        )  # fmt: skip
         self._log.info(f"grab: {shelf_grab.above_note(item, self._front, self._cfg, above)}")
         try:
             return shelf_grab.grab_selected(

@@ -246,9 +246,20 @@ def heading(front) -> np.ndarray:
     return front_axes(front)[0]
 
 
-def shelf_above(item, rows, gap_m: float):
-    """The bottom (front height, m) of the nearest row over the item's, or None."""
-    over = [r.bottom for r in rows if r.bottom > item.bottom + gap_m]
+ROW_INSIDE_SLACK_M = 0.01  # a row over the item whose shelf cuts its top by more: mis-measured
+
+
+def shelf_above(item, rows, gap_m: float, shelf_t: float = 0.0):
+    """The bottom (front height, m) of the nearest row over the item's, or None. A row whose shelf
+    (`shelf_t` thick) would pass through the item's top is skipped: the item stands there, so that
+    row is mis-measured (snorlax 12-09: a row at 8.3 cm over a can's 7.1 cm top refused every
+    grasp the user's guided route had reached)."""
+    top = item.bottom + float(item.size[2])
+    over = [
+        r.bottom
+        for r in rows
+        if r.bottom > item.bottom + gap_m and r.bottom - shelf_t >= top - ROW_INSIDE_SLACK_M
+    ]
     return min(over) if over else None
 
 

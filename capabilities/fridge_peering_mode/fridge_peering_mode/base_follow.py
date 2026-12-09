@@ -2114,8 +2114,9 @@ class ApproachViews:
         from . import shelf_grab
 
         above = shelf_grab.shelf_above(
-            item, getattr(self._v, "_rows", []), float(self._cfg["row_gap_m"])
-        )
+            item, getattr(self._v, "_rows", []), float(self._cfg["row_gap_m"]),
+            float(self._cfg["grab_shelf_thickness_m"]),
+        )  # fmt: skip
         g = shelf_grab.grasp_point(item, self._v._front, self._cfg)
         return (np.asarray(item.center, dtype=float) if g is None else g), above
 
