@@ -124,9 +124,12 @@ PARAMS = {
     # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
     "ui_line_up": False,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
-    # lined up: the chair within these of the placement the open was tuned at (open_door.LINE_UP_REF). Provisional,
-    # from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it; one 3.5 cm
-    # closer was refused (hinge fit 23 cm). The envelope itself is not measured
+    # PoC (12-09): with ui_line_up, first, before the arm moves, the scene camera with a box on the floor to drive into
+    # (floor_box.py, from odom3d's microwave box); near it the arm takes the view pose and the wrist guide finishes
+    "ui_line_up_floor_box": False,
+    # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
+    # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
+    # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
     "line_up_along_m": 0.03,
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 6.0,
@@ -408,6 +411,8 @@ class Capability(CapabilityEngine):
                 open_door.LINE_UP = lambda: self._line_up(ctx, ui, label)
             try:
                 try:
+                    if line_up and self.cfg.get("ui_line_up_floor_box"):
+                        self._floor_box(ctx, ui)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
                         lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
@@ -458,6 +463,33 @@ class Capability(CapabilityEngine):
             del said[:-200]
         self.get_logger().info(text)
 
+    def _floor_box(self, ctx, ui):
+        """Before the arm moves (floor_box.run): the chair driven near the microwave on the scene camera. Nothing moves;
+        a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+        from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg = self.cfg
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        try:
+            floor_box.run(
+                self,
+                ctx,
+                ui,
+                self.create_action_tf_buffer(),
+                cfg,
+                tolerance,
+                cfg["line_up_timeout_s"],
+                self.get_logger().info,
+            )
+        except TimeoutError as error:
+            raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        finally:
+            ui.hide_overlay()
+
     def _line_up(self, ctx, ui, label):
         """At the view pose, before the open's looks (open_door.LINE_UP): the line-up guide on the UI (line_up.run)
         until Open is pressed. Then the open goes on as it would have."""
@@ -472,7 +504,7 @@ class Capability(CapabilityEngine):
                 ui,
                 dc.camera(),
                 shared_open.MAKE_DETECTOR(),
-                line_up.Front.from_det(open_door.LINE_UP_REF),
+                line_up.start_front(),
                 cfg["ui_line_up_style"],
                 tolerance,
                 cfg["line_up_timeout_s"],

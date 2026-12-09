@@ -972,15 +972,6 @@ def _fixed_view(ai, scene, rb, face, n, hand, remember):
 
 LINE_UP = None  # () -> None, set by the node for a UI open with ui_line_up: run at the view pose before the looks
 #   (line_up.py: the person lines the chair up, guided on the UI); None: straight on to the looks
-# The placement the open was tuned at, as one look saw it from the view pose: the 12-09 06:28 open on gen_1_5
-# (20261209_062851_look2_try1; the six 05:08-06:29 opens, the chair unmoved, all within 0.5 cm and 0.8 deg of
-# it, placements.jsonl). The line-up's target
-LINE_UP_REF = dict(
-    handle=(0.68727, -0.17884, 0.3232),
-    normal=(-0.99896, 0.04551, 0.0),
-    hinge=(0.7251, 0.13888, 0.31981),
-    door_z=(0.2359, 0.4488),
-)
 VIEW_STOP = None  # why the last open ended at the view pose (_view_step), or None: it went on past it
 
 

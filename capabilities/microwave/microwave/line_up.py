@@ -31,11 +31,13 @@ The arm holds still at the view pose all along; nothing here moves it or the cha
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 import threading
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -58,6 +60,7 @@ from ramms_ui_tools.parking import (
     Tolerance,
     turn_level,
 )
+from ramms_ui_tools.placement import GEN15_FOOTPRINT
 from ramms_ui_tools.render import Z_LAYER
 
 STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow")
@@ -65,9 +68,11 @@ TITLE = "Line up with the microwave"
 BUTTON_OPEN, BUTTON_ANYWAY = "Open the door", "Open anyway"
 # base_link <- arm_mount on gen_1_5 (TF, 2026-12-09); the node reads it from TF and falls back to this
 T_BASE_ARM_GEN15 = (0.077, 0.344, 0.502)
-# The chair's outline in base_link. ramms_ui_tools' stand-in for the Gen1.5 (base_link 0.49 m behind the drive axle):
-# its centre is where ParkModel measures the errors and where the chair turns on the spot. Not measured on gen_1_5
-FOOTPRINT = Footprint()
+# The chair's outline in base_link: ramms_ui_tools' Gen1.5 stand-in centred on the drive axle, where gen_1_5's
+# base_link likely is (rammp-deployments gen_1_5/transforms/world.yaml). Its centre is where ParkModel measures the
+# errors and where the chair turns on the spot. Not measured on gen_1_5
+FOOTPRINT = GEN15_FOOTPRINT
+START_PLACEMENT = "start_placement.json"  # the package's config: where the open + close worked (the target)
 DOOR_PAST_HANDLE_M = 0.03  # the door's free edge this far past the handle (as ui_view.door_line)
 HANDLE_HALF_M = 0.075  # the handle bar's half height, drawn
 LOCK_N = 3  # with odom: the face is fixed in odom at the median of this many looks, then moved by odom alone
@@ -203,6 +208,51 @@ def project(T_cam_X, K, pts) -> np.ndarray | None:
         return None
     uv = p[:, :2] / p[:, 2:3]
     return uv @ np.asarray(K)[:2, :2].T + np.asarray(K)[:2, 2]
+
+
+def start_placement() -> dict:
+    """config/start_placement.json (installed in the package's share, or next to the source)."""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        path = Path(get_package_share_directory("microwave")) / "config" / START_PLACEMENT
+    except Exception:  # noqa: BLE001 -- not installed (tests): the source tree's
+        path = Path(__file__).resolve().parents[1] / "config" / START_PLACEMENT
+    return json.loads(path.read_text())
+
+
+def start_front() -> Front:
+    """The front the open saw from the start placement (arm_mount): the line-up's target."""
+    m = start_placement()["measured_in_arm_base_m"]
+    return Front.from_det(
+        dict(handle=m["handle"], normal=m["door_outward_normal"], hinge=m["hinge_edge"], door_z=m["door_z"])
+    )
+
+
+def tf_fns(buffer):
+    """(tf, odom) on a tf2 buffer: tf(target, source, stamp=None) -> 4x4 or None (at `stamp`, else the newest; the
+    newest when TF has nothing at `stamp` yet), odom(stamp=None) -> base_link in odom as a Pose2D or None."""
+    from rclpy.time import Time
+    from scipy.spatial.transform import Rotation
+
+    def tf(target, source, stamp=None):
+        try:
+            t = buffer.lookup_transform(target, source, Time() if stamp is None else Time.from_msg(stamp)).transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions: none (or not yet at that stamp: the newest)
+            return None if stamp is None else tf(target, source)
+        T = np.eye(4)
+        T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
+        T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+        return T
+
+    def odom(stamp=None):
+        """base_link in odom at a camera frame's `stamp` (None: the newest)."""
+        T = tf("odom", "base_link", stamp)
+        if T is None:
+            return None
+        return Pose2D(float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+
+    return tf, odom
 
 
 # ---------------------------------------------------------------------------- the face in odom
@@ -692,28 +742,8 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
     `cam`: the open's WristCamera (grab(), tf_buffer, base_frame); `detector`: the open's HandleDetector."""
     from door_common import common as dc
     from ramms_ui_tools import ros as uiros
-    from rclpy.time import Time
-    from scipy.spatial.transform import Rotation
 
-    def tf(target, source, stamp=None):
-        try:
-            t = cam.tf_buffer.lookup_transform(target, source, Time() if stamp is None else Time.from_msg(stamp))
-            t = t.transform
-        except Exception:  # noqa: BLE001 -- tf2's exceptions: none (or not yet at that stamp: the newest)
-            if stamp is None:
-                return None
-            return tf(target, source)
-        T = np.eye(4)
-        T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
-        T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
-        return T
-
-    def odom(stamp=None):
-        """base_link in odom at the camera frame's `stamp` (None: the newest)."""
-        T = tf("odom", "base_link", stamp)
-        if T is None:
-            return None
-        return Pose2D(float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+    tf, odom = tf_fns(cam.tf_buffer)
 
     f = cam.grab()
     if f["base_T_cam"] is None:

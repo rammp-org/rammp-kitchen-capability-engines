@@ -86,6 +86,8 @@ params:
   # guided on the UI by the wrist camera (style: ghost_top, ghost, top, gauges or arrow), until they press Open the door.
   ui_line_up: false
   ui_line_up_style: ghost_top
+  # with ui_line_up: first the scene camera with a box on the floor to drive into (odom3d), then the wrist guide
+  ui_line_up_floor_box: false
   # Every run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a
   # second, the detections and TF (~75 MB a minute at 0.5); no more frames past bag_max_mb.
   record_bag: true
