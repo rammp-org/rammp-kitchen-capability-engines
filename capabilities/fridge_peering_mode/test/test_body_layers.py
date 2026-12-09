@@ -214,8 +214,14 @@ class _NoCuRobo:
 def test_the_twins_look_at_has_a_goal_clear_of_the_armrest_bracket(arm):
     """Twin 12-08, 20-chair-64df8af: all 13 look-at candidates refused, every local IK goal with
     J1 about 10 deg (home 27), half_arm_2 39.5 mm into the armrest bracket. With J1 held (and the
-    home and a5edf33 seeds) a goal clears it; the one chosen by at least 2 cm."""
+    home and a5edf33 seeds), the goals ranked by their distance to the user's forearm, a goal
+    clears the bracket by at least 2 cm and the forearm by approach_forearm_goal_min_m; one 1.9 cm
+    from the forearm (candidate 5, J1 held) is never tried."""
+    import types
+
+    import test_approach as ta
     import test_level as tl
+    from fridge_peering_mode import arm_views as av
     from fridge_peering_mode import level as lvl
     from fridge_peering_mode import move_guard as mg
 
@@ -229,24 +235,35 @@ def test_the_twins_look_at_has_a_goal_clear_of_the_armrest_bracket(arm):
 
     assert to_bracket(tl.A5_LOOKAT) == pytest.approx(0.080, abs=0.005)  # the reference
     log = _Log()
-    garm = mg.GuardedArm(
-        _NoCuRobo(), mg.MoveGuard(log, lambda q: bl.check_path(q, arm, forearm=fa))
-    )
+    guard = mg.MoveGuard(log, lambda q: bl.check_path(q, arm, forearm=fa), forearm=fa)
+    garm = mg.GuardedArm(_NoCuRobo(), guard)
     cands = tl.twin_candidates(lv)
     plain = [lv.goal(T, tl.HOME)[0] for T in cands]
     assert not any(q is not None and bl.check_path([q], arm, forearm=fa).ok for q in plain)
-    seeds = (("home", tl.HOME), ("the known look-at", tl.A5_LOOKAT))
-    chosen = None
-    passed = 0
-    for T in cands:
-        plan = lvl.plan_lookat(garm, lv, T, T, tl.HOME, (), 0.5, log, free_ik=False, seeds=seeds)
-        if plan.success:
-            passed += 1
-            chosen = chosen if chosen is not None else np.asarray(plan.q[-1])
-            assert bl.check_path(plan.q, arm, forearm=fa).ok
-    assert passed >= 1 and chosen is not None
+    # the look-at as arm_views runs it under the guard: every candidate's goals ranked together
+    v = object.__new__(av._ArmMoves)
+    v._arm, v._log, v._level, v.lookat_level = garm, log, lv, True
+    v._ctx = types.SimpleNamespace(checkpoint=lambda: None)
+    v._front, v._cfg, v._T_cam_G = ta.front(origin=tuple(tl.TWIN_TARGET)), ta.CFG, np.eye(4)
+    v.home_joints, v.lookat_seed = tl.HOME, tl.A5_LOOKAT
+    v.lookat_max_joint = np.radians(90.0)
+    v._lookat_speed_scale = lambda: 0.5
+    p0 = lv.cameras(tl.HOME)[0][:3, 3]
+    ps = [T[:3, 3] for T in cands]
+    assert np.allclose(ps[0], p0)
+    plan, p, why = v._lookat_plan_to(ps, tl.TWIN_TARGET, tl.HOME)
+    assert plan is not None, why
+    chosen = np.asarray(plan.q[-1])
+    assert bl.check_path(plan.q, arm, forearm=fa).ok
     assert to_bracket(chosen) >= 0.02
-    assert abs(chosen[0] - tl.HOME[0]) < np.radians(1.0)
+    d_goal = bl.check_path([chosen], arm, forearm=fa).forearm_m
+    assert d_goal >= bl.FOREARM_GOAL_MIN_M
+    assert any(f"chosen goal is {d_goal * 100:.1f} cm from the user's forearm" in m
+               for m in log.lines)  # fmt: skip
+    assert any("candidate 5: J1 held goal: 1.4 cm from the user's forearm" in m
+               for m in log.lines)  # fmt: skip
+    assert not any("move [preview] look-at: to the J1 held goal (forearm 1.4" in m
+                   for m in log.lines)  # fmt: skip
 
 
 def test_the_lines_ik_keeps_the_look_ats_branch(arm):

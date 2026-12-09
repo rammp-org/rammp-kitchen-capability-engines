@@ -28,6 +28,7 @@ image-down is world-down), signed.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -227,13 +228,17 @@ def make(arm, T_cam_G, tool_z: float, log):
         return None
 
 
-def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik=True, seeds=()):
+def plan_lookat(
+    arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik=True, seeds=(), goals=None,
+    curobo_ik=True,
+):  # fmt: skip
     """The look-at's plan to the camera at T_S_cam (the tool at T_S_G), from `start`. With a Level
     `lv`: to the joints of a local IK from start (plan_to_joints), else plan_to_pose; then
     levelled (logged). Without one: plan_to_pose, as it was. `free_ik` False (the approach's
     guarded session, move_guard): nothing moves unchecked (_guarded): goals on the start's branch
-    (Level.goals, `seeds` too), cuRobo's own IK only as one more goal, every trajectory checked
-    whole against the user before it is chosen, and run as checked."""
+    (Level.goals, `seeds` too; or `goals`, ranked already: rank_goals), cuRobo's own IK only as
+    one more goal (`curobo_ik`), every trajectory checked whole against the user before it is
+    chosen, and run as checked."""
     from types import SimpleNamespace
 
     from . import geometry as geo
@@ -248,7 +253,14 @@ def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik
     if lv is None:
         return by_pose() if free_ik else failed("no local IK (no arm chain)")
     if not free_ik:
-        return _guarded(arm, lv, T_S_cam, start, boxes, speed_scale, log, failed, by_pose, seeds)
+        if goals is None:
+            goals, whys = rank_goals(arm, lv, T_S_cam, start, seeds)
+        else:
+            whys = []
+        return _guarded(
+            arm, lv, start, boxes, speed_scale, log, failed, by_pose if curobo_ik else None,
+            goals, whys,
+        )  # fmt: skip
     q_goal, why = lv.goal(T_S_cam, start)
     plan = arm.plan_to_joints(q_goal, start) if q_goal is not None else None
     if plan is None or not plan.success:
@@ -263,35 +275,27 @@ def plan_lookat(arm, lv, T_S_cam, T_S_G, start, boxes, speed_scale, log, free_ik
 
 
 CUROBO_IK = "cuRobo's IK goal, checked"
+FOREARM_RANK_CAP_M = 0.10  # forearm distances past this rank alike (the rule's full clearance)
 
 
-def _guarded(arm, lv, T_S_cam, start, boxes, speed_scale, log, failed, by_pose, seeds):
-    """plan_lookat with free_ik False. Goals: Level.goals (J1 held from the start, from each of
-    `seeds`, then the plain local IK), each dropped when the arm there is too near the user (the
-    guard's silent clearance). Then, in order, the first trajectory whose whole path passes the
-    body check (arm.check_path, "preview": unwrapped, densified; logged): cuRobo's plan_to_joints
-    to each goal, levelled; cuRobo's own IK's plan (plan_to_pose, levelled: its goal from cuRobo,
-    its path checked like any other; twin c904d3b's look-at came from it and cleared the bracket
-    by 80 mm); a joint path to each goal (base_follow.joint_paths) clear of the fridge's `boxes`
-    (blocked). None: a failed plan, every reason in its message."""
-    from .base_follow import JOINT_PATH_SPEED_RAD_S, joint_paths
-    from .body_layers import densify
-    from .move_guard import MoveRefused
+@dataclass
+class Goal:
+    name: str
+    q: np.ndarray
+    forearm_m: float  # the goal's distance to the user's forearm (inf: none given)
+    travel: float  # its largest joint change from the start (rad)
 
-    check = getattr(arm, "check_path", None)
-    silent = getattr(arm, "clearance", None)
+    def key(self):
+        return (-min(self.forearm_m, FOREARM_RANK_CAP_M), self.travel)
+
+
+def rank_goals(arm, lv, T_S_cam, start, seeds=()) -> tuple[list, list]:
+    """([Goal], [why]): the look-at goals (Level.goals, or a stand-in Level's one goal) that may
+    be gone to from `start` (the guard's goal_check: clear of the user there, not too near the
+    forearm), best first: the furthest from the user's forearm (up to FOREARM_RANK_CAP_M), then
+    the least joint travel; why each other one was dropped."""
+    start = np.asarray(start, dtype=float)
     whys = []
-
-    def passes(path, label):
-        if check is None:
-            return True
-        try:
-            check(np.asarray(path.q, dtype=float), label, "preview")
-            return True
-        except MoveRefused as e:
-            whys.append(str(e))
-            return False
-
     if hasattr(lv, "goals"):
         found = lv.goals(T_S_cam, start, seeds)
     else:  # a Level with one goal (a stand-in)
@@ -299,45 +303,83 @@ def _guarded(arm, lv, T_S_cam, start, boxes, speed_scale, log, failed, by_pose, 
         found = [] if q is None else [("local IK", np.asarray(q, dtype=float))]
         if q is None:
             whys.append(f"no local IK goal ({why})")
-    goals = []
+    check = getattr(arm, "goal_check", None)
+    out = []
     for name, q in found:
-        got = silent([q]) if silent is not None else None
-        if got is not None and not got.ok:
-            whys.append(f"{name} goal: {got.why}")
-            continue
-        goals.append((name, q))
-    for name, q in goals:
-        plan = arm.plan_to_joints(q, start)
-        if not plan.success:
-            whys.append(f"{name} goal: no joint plan ({plan.message})")
-            continue
-        out = lv.level(plan, boxes, speed_scale)
-        log.info(f"look-at: {describe(out)}")
-        if passes(out.plan, f"look-at: to the {name} goal by cuRobo's plan_to_joints"):
-            log.info(f"look-at: to the {name} goal by cuRobo's plan_to_joints")
-            return out.plan
-    plan = by_pose() if check is not None else None  # its path is seen before it is chosen
+        fa = math.inf
+        if check is not None:
+            got, why = check(start, q)
+            if why:
+                whys.append(f"{name} goal: {why}")
+                continue
+            fa = float(getattr(got, "forearm_m", math.inf))
+        out.append(Goal(name, np.asarray(q, dtype=float), fa, float(np.max(np.abs(q - start)))))
+    out.sort(key=Goal.key)
+    return out, whys
+
+
+def goal_text(g: Goal) -> str:
+    fa = "no forearm given" if not math.isfinite(g.forearm_m) else f"{g.forearm_m * 100:.1f} cm"
+    return f"the {g.name} goal (forearm {fa}, largest joint turn {math.degrees(g.travel):.0f} deg)"
+
+
+def _guarded(arm, lv, start, boxes, speed_scale, log, failed, by_pose, goals, whys):
+    """plan_lookat with free_ik False. For each of `goals` (rank_goals: best first), the first
+    trajectory whose whole path passes the body check (arm.check_path, "preview": unwrapped,
+    densified; logged): cuRobo's plan_to_joints to it, levelled, else a joint path to it
+    (base_follow.joint_paths) clear of the fridge's `boxes` (blocked). Then (`by_pose` not None)
+    cuRobo's own IK's plan (plan_to_pose, levelled: its goal from cuRobo, its path checked like
+    any other, the forearm rule's goal minimum with it; twin c904d3b's look-at came from it). The
+    chosen goal's distance to the user's forearm is logged. None: a failed plan, every reason in
+    its message."""
+    from .base_follow import JOINT_PATH_SPEED_RAD_S, joint_paths
+    from .body_layers import densify
+    from .move_guard import MoveRefused
+
+    check = getattr(arm, "check_path", None)
+    whys = list(whys)
+
+    def passes(path, label):
+        if check is None:
+            return True
+        try:
+            got = check(np.asarray(path.q, dtype=float), label, "preview")
+        except MoveRefused as e:
+            whys.append(str(e))
+            return False
+        fa = getattr(got, "forearm_end_m", math.inf)
+        if math.isfinite(fa):
+            log.info(f"look-at: the chosen goal is {fa * 100:.1f} cm from the user's forearm")
+        return True
+
+    # timed so that, run at speed_scale, the largest joint goes at JOINT_PATH_SPEED_RAD_S
+    speed = JOINT_PATH_SPEED_RAD_S / max(float(speed_scale), 1e-3)
+    for g in goals:
+        plan = arm.plan_to_joints(g.q, start)
+        if plan.success:
+            out = lv.level(plan, boxes, speed_scale)
+            log.info(f"look-at: {describe(out)}")
+            if passes(out.plan, f"look-at: to {goal_text(g)} by cuRobo's plan_to_joints"):
+                return out.plan
+        else:
+            whys.append(f"{g.name} goal: no joint plan ({plan.message})")
+        for pname, path in joint_paths(start, g.q, speed):
+            hit = lv.blocked(densify(path.q), boxes)
+            if hit:
+                whys.append(f"{g.name} goal by {pname}: the tool reaches {hit}")
+                continue
+            if passes(path, f"look-at: to {goal_text(g)} by {pname}"):
+                return path
+    plan = by_pose() if by_pose is not None and check is not None else None
     if plan is None:
         pass
     elif plan.success:
         out = lv.level(plan, boxes, speed_scale)
         log.info(f"look-at: {describe(out)}")
         if passes(out.plan, f"look-at: by {CUROBO_IK}"):
-            log.info(f"look-at: by {CUROBO_IK}")
             return out.plan
     else:
         whys.append(f"cuRobo's IK: {plan.message}")
-    # timed so that, run at speed_scale, the largest joint goes at JOINT_PATH_SPEED_RAD_S
-    speed = JOINT_PATH_SPEED_RAD_S / max(float(speed_scale), 1e-3)
-    for name, q in goals:
-        for pname, path in joint_paths(start, q, speed):
-            hit = lv.blocked(densify(path.q), boxes)
-            if hit:
-                whys.append(f"{name} goal by {pname}: the tool reaches {hit}")
-                continue
-            if passes(path, f"look-at: to the {name} goal by {pname}"):
-                log.info(f"look-at: to the {name} goal by {pname}")
-                return path
     return failed(
         "no move to the look-at clears the user and the fridge: "
         + ("; ".join(whys) or "no local IK goal")

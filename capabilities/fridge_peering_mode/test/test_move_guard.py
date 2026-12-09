@@ -364,6 +364,65 @@ def test_a_move_over_the_forearm_is_refused_and_logged(fake_forearm):
     assert all("forearm " in m and "needs 4.7" in m for m in lines)
 
 
+def test_the_forearm_allowance_comes_from_the_start_and_a_goal_keeps_its_minimum():
+    # a goal 1.9 cm from the forearm (64df8af's look-at candidate 5) makes no allowance of its own
+    assert body_layers.forearm_need(0.052, 0.019) == pytest.approx(body_layers.FOREARM_GOAL_MIN_M)
+    assert body_layers.forearm_need(0.30, 0.019) == pytest.approx(body_layers.FOREARM_GOAL_MIN_M)
+    assert body_layers.forearm_need(0.30, 0.07) == pytest.approx(0.065)
+    assert body_layers.forearm_need(0.03, 0.028) == pytest.approx(0.025)  # from where it is
+    assert body_layers.forearm_need(0.30, 0.019, goal_m=0.0) == pytest.approx(0.014)
+    assert not body_layers.forearm_goal_ok(0.052, 0.019)
+    assert body_layers.forearm_goal_ok(0.052, 0.046) and body_layers.forearm_goal_ok(0.03, 0.026)
+
+
+def test_a_goal_near_the_forearm_is_refused_though_its_path_is_never_nearer(fake_forearm):
+    log = Log()
+    guard = mg.MoveGuard(log, forearm=fake_forearm)
+    guard._sim = object()
+    to_goal = np.zeros((5, 7))
+    to_goal[:, 1] = np.linspace(0.0, -0.033, 5)  # 5.2 cm closing steadily to 1.9 at its end
+    got = guard.measure(to_goal)
+    assert got.forearm_m == pytest.approx(got.forearm_end_m)  # never nearer than its end
+    with pytest.raises(mg.MoveRefused, match="a goal needs 4.5"):
+        guard.check(to_goal, "look-at: to candidate 5's goal", "preview")
+    _, why = guard.goal(to_goal[0], to_goal[-1])
+    assert "1.9 cm from the user's forearm (a goal needs 4.5" in why
+    # a goal at the minimum: its path may come to it
+    ok = to_goal.copy()
+    ok[:, 1] = np.linspace(0.0, -0.007, 5)  # 4.5 cm
+    assert guard.check(ok, "look-at: to a goal 4.5 cm off", "preview").ok
+    assert guard.goal(ok[0], ok[-1])[1] == ""
+    # from a start the user has accepted 1.9 cm off: a move that does not close in is sent
+    back = np.zeros((3, 7))
+    back[:, 1] = [-0.033, -0.031, -0.030]
+    assert guard.check(back, "approach: back toward the look-at", "back-out").ok
+    assert guard.goal(back[0], back[-1])[1] == ""
+
+
+class TwoGoals:
+    """A Level stand-in whose goals() offers goals at the given J2s (the fake forearm's distance:
+    5.2 cm + J2), each with a J1 travel."""
+
+    def __init__(self, goals):
+        self.g = goals
+
+    def goals(self, T_S_cam, q_start, seeds=()):
+        return [(n, np.asarray(q_start) + np.r_[t, j2, 0, 0, 0, 0, 0]) for n, j2, t in self.g]
+
+
+def test_look_at_goals_rank_by_forearm_clearance_then_travel(fake_forearm):
+    raw, log = FakeArm(), Log()
+    guard = mg.MoveGuard(log, forearm=fake_forearm)
+    guard._sim = object()
+    arm = mg.GuardedArm(raw, guard)
+    lv = TwoGoals([("near", -0.033, 0.0), ("4.7 cm", -0.005, 0.0), ("6.2 cm", 0.01, 0.3),
+                   ("12 cm, far", 0.068, 0.5), ("15 cm, near", 0.098, 0.1)])  # fmt: skip
+    goals, whys = lvl.rank_goals(arm, lv, np.eye(4), raw.q)
+    assert [g.name for g in goals] == ["15 cm, near", "12 cm, far", "6.2 cm", "4.7 cm"]
+    assert len(whys) == 1 and whys[0].startswith("near goal: 1.9 cm")
+    assert goals[2].forearm_m == pytest.approx(0.062)
+
+
 def test_joint_paths_end_where_asked_and_move_first_joints_first():
     q0 = np.radians([29.9, -112.1, 202.4, -125.0, -20.0, -75.5, 110.7])
     q1 = np.radians([8.5, -45.0, 172.8, -128.1, -26.1, 3.8, 108.2])
@@ -502,7 +561,7 @@ def test_the_guarded_look_at_takes_a_checked_joint_path_when_curobo_has_no_plan(
     got = lvl.plan_lookat(arm, LocalGoal(0.05), np.eye(4), np.eye(4), raw.q, (), 0.5, log,
                           free_ik=False)  # fmt: skip
     assert got.success and np.allclose(got.q[-1], np.r_[0.0, 0.05, 0, 0, 0, 0, 0])
-    assert any("move [preview] look-at: to the local IK goal by a joint line" in m
+    assert any("move [preview] look-at: to the local IK goal (" in m and ") by a joint line" in m
                for _, m in log.lines)  # fmt: skip
     # every way to it within 10 cm of the person: refused, nothing sent
     got = lvl.plan_lookat(arm, LocalGoal(0.25), np.eye(4), np.eye(4), raw.q, (), 0.5, log,

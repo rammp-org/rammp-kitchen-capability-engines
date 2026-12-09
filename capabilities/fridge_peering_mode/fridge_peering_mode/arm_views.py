@@ -766,31 +766,40 @@ class _ArmMoves:
     def _lookat_plan_to(self, cands, target, start):
         """(plan, camera position, '') to the first candidate camera position that cuRobo plans to
         with no joint turning more than lookat_max_joint_deg, or (None, None, why the first
-        failed)."""
+        failed). Guarded (the approach): every candidate's goals ranked together first
+        (_lookat_attempts), and tried best first."""
         up = itm.front_basis(self._front)[1][:, 2]
         first_why = ""
         q0 = np.asarray(start, dtype=float)
+        lv = self._level if self.lookat_level else None
+        poses_k = []
         for k, p in enumerate(cands):
-            self._ctx.checkpoint()
             try:
                 R = poses.look_at(p, target, up)
             except ValueError as exc:
                 first_why = first_why or str(exc)
                 continue
-            T = geo.make_transform(R, p) @ self._T_cam_G
+            poses_k.append((k, p, geo.make_transform(R, p)))
+        if self.guarded and lv is not None:
+            attempts = self._lookat_attempts(lv, poses_k, start)
+        else:
+            attempts = [(k, p, T, None, True) for k, p, T in poses_k]
+        for k, p, T_cam, goals, curobo_ik in attempts:
+            self._ctx.checkpoint()
             t0 = time.monotonic()
-            lv = self._level if self.lookat_level else None
             plan = lvl.plan_lookat(
                 self._arm,
                 lv,
-                geo.make_transform(R, p),
-                T,
+                T_cam,
+                T_cam @ self._T_cam_G,
                 start,
                 fridge_boxes(self._front, self._cfg) if lv is not None else (),
                 self._lookat_speed_scale(),
                 self._log,
                 free_ik=not self.guarded,
                 seeds=(("home", self.home_joints), ("the known look-at", self.lookat_seed)),
+                goals=goals,
+                curobo_ik=curobo_ik,
             )
             dt = time.monotonic() - t0
             shift = float(np.linalg.norm(np.asarray(p) - np.asarray(cands[0])))
@@ -815,6 +824,25 @@ class _ArmMoves:
             )
             return plan, p, ""
         return None, None, first_why or "no candidate"
+
+    def _lookat_attempts(self, lv, poses_k, start) -> list:
+        """The guarded look-at's tries, in order: every candidate's local IK goals that the guard
+        lets it go to (level.rank_goals), ranked together (the furthest from the user's forearm
+        up to 10 cm, then the least joint travel: 64df8af's candidate 5, 1.9 cm from it, never
+        before one at 4-6), one goal each; then cuRobo's own IK at each candidate, in order (its
+        path checked). [(k, p, T_cam, [Goal] or [], curobo_ik)]."""
+        seeds = (("home", self.home_joints), ("the known look-at", self.lookat_seed))
+        ranked = []
+        for k, p, T in poses_k:
+            goals, whys = lvl.rank_goals(self._arm, lv, T, start, seeds)
+            ranked += [(g, k, p, T) for g in goals]
+            for why in whys:
+                self._log.info(f"look-at candidate {k}: {why}: dropped")
+        ranked.sort(key=lambda r: r[0].key())
+        for g, k, _, _ in ranked[:5]:
+            self._log.info(f"look-at: ranked: candidate {k}, {lvl.goal_text(g)}")
+        out = [(k, p, T, [g], False) for g, k, p, T in ranked]
+        return out + [(k, p, T, [], True) for k, p, T in poses_k]
 
     def _scan_lookat(self) -> list:
         """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from

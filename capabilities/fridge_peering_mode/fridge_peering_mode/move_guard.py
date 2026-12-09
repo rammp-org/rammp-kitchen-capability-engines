@@ -6,7 +6,8 @@ planned by cuRobo's own IK from a folded arm came "really close to Chris's space
                 free-spinning joints the short way from point to point, as the driver turns
                 them), at least PERSON_CLEAR_M from the person's boxes, SEAT_CLEAR_M from the
                 padded seat and body_layers.forearm_need from the user's forearm
-                (approach_forearm_box_m); refused (MoveRefused, nothing sent; last_refused why)
+                (approach_forearm_box_m; an end nearer than approach_forearm_goal_min_m only
+                back toward where it started); refused (MoveRefused, nothing sent; last_refused why)
                 otherwise. Every move is logged once: its kind (line, aim, plan, back-out, stream,
                 ...), label, start and end joints (rad), its points and its least distances to the
                 person and the user's forearm. A stream's joints are not known before it runs
@@ -54,9 +55,14 @@ def joints_text(q) -> str:
 
 
 class MoveGuard:
-    def __init__(self, log, measure=None, person_m=None, seat_m=None, forearm=()):
+    def __init__(
+        self, log, measure=None, person_m=None, seat_m=None, forearm=(), forearm_goal_m=None
+    ):
         self._log = log
         self.forearm = tuple(forearm)  # body_layers.forearm_boxes
+        self.forearm_goal_m = (  # approach_forearm_goal_min_m: no goal nearer the forearm
+            body_layers.FOREARM_GOAL_MIN_M if forearm_goal_m is None else float(forearm_goal_m)
+        )
         self.person_m = body_layers.PERSON_CLEAR_M if person_m is None else float(person_m)
         self.seat_m = body_layers.SEAT_CLEAR_M if seat_m is None else float(seat_m)
         self._measure = measure
@@ -74,7 +80,12 @@ class MoveGuard:
 
             self._sim = sim.make_sim()
         return body_layers.check_path(
-            q, self._sim, self.person_m, self.seat_m, forearm=self.forearm
+            q,
+            self._sim,
+            self.person_m,
+            self.seat_m,
+            forearm=self.forearm,
+            forearm_goal_m=self.forearm_goal_m,
         )
 
     def measure(self, q_path):
@@ -83,6 +94,23 @@ class MoveGuard:
         q = np.atleast_2d(np.asarray(q_path, dtype=float))
         with self._lock:
             return self._check(q)
+
+    def goal(self, q_start, q_goal) -> tuple:
+        """(the goal's PathCheck, '' or why it may not be gone to from q_start): the goal alone
+        clear of the user, and no nearer the forearm than forearm_goal_m (or the start's distance
+        less the slack: body_layers.forearm_goal_ok). Not logged."""
+        got = self.measure([q_goal])
+        if not got.ok:
+            return got, got.why
+        d_goal = getattr(got, "forearm_m", math.inf)
+        if math.isfinite(d_goal):
+            d0 = getattr(self.measure([q_start]), "forearm_m", math.inf)
+            if not body_layers.forearm_goal_ok(d0, d_goal, self.forearm_goal_m):
+                return got, (
+                    f"{d_goal * 100:.1f} cm from the user's forearm (a goal needs "
+                    f"{self.forearm_goal_m * 100:.1f}; the start is {d0 * 100:.1f})"
+                )
+        return got, ""
 
     def check(self, q_path, label: str, kind: str, seconds: float | None = None):
         """Check the whole path; MoveRefused when it comes too close. Logged either way. A "stream"
@@ -97,7 +125,8 @@ class MoveGuard:
             ""
             if not math.isfinite(fa)
             else f"; forearm {fa * 100:.1f} cm ({got.forearm_at}, needs "
-            f"{got.forearm_need * 100:.1f})"
+            f"{got.forearm_need * 100:.1f}; the end "
+            f"{getattr(got, 'forearm_end_m', math.inf) * 100:.1f})"
         )
         line = (
             f"move [{kind}] {label}: {len(q)} points{dur}, start {joints_text(q[0])}, end "
@@ -171,8 +200,8 @@ class GuardedArm:
     def check_path(self, q_path, label: str, kind: str = "stream"):
         return self.guard.check(q_path, label, kind)
 
-    def clearance(self, q_path):
-        return self.guard.measure(q_path)
+    def goal_check(self, q_start, q_goal):
+        return self.guard.goal(q_start, q_goal)
 
     @staticmethod
     def _key(q):

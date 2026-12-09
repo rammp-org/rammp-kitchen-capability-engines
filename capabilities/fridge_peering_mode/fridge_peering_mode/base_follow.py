@@ -627,7 +627,11 @@ class ApproachViews:
         # through one guard (move_guard): checked against the chair and its user, and logged
         from .move_guard import GuardedArm, MoveGuard
 
-        self.guard = MoveGuard(log, forearm=self.forearm)
+        self.guard = MoveGuard(
+            log,
+            forearm=self.forearm,
+            forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
+        )
         if not isinstance(views._arm, GuardedArm):
             views._arm = GuardedArm(views._arm, self.guard)
 
