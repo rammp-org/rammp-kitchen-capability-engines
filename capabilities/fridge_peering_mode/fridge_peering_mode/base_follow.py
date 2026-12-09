@@ -936,41 +936,71 @@ class ApproachViews:
             log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
         lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
         arm.gripper(0.0)
-        # run 6, Alex hand-guided the arm (float) from the look-at to the can: that path replayed
-        # (its joints, as one checked trajectory) up to DIRECT_PATH_STANDOFF_M short of the grasp
-        # point along x, then straight in to it, the last knot's orientation held
+        # Alex 12-09: the hand-guided path (run 6) is the route, its wrist twisted: the tool follows
+        # its positions to DIRECT_PATH_STANDOFF_M short of the grasp point along x, then straight
+        # in, the orientation turning from the look-at's to level (the first jog's, its pitch
+        # flattened) over the first third and held; every 5 mm the chain's local IK, knot to knot
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
-        path_q = path_q + _wrapped(path_q[0] - q0) - (path_q[0] - q0)  # on q0's turns
         tools = lv.cameras(path_q) @ T_cam_G
-        n = len(path_q)  # all of it (run 7)
-        p_out = tools[int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)) - 1][:3, 3]
-        qs = np.vstack([q0, path_q[:n]])
-        u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
-        replay = timed_path(qs, u, max(1.0, 1.875 * float(u[-1]) / CARRY_JOINT_SPEED_RAD_S))
-        log.info(
-            f"direct: the guided path to knot {n} of {len(path_q)} (the tool to "
-            f"{np.round(tools[n - 1][:3, 3], 3).tolist()}), then straight in"
+        m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
+        pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3], p_t])
+        R_j = (lv.cameras(np.asarray([DIRECT_START_Q], dtype=float)) @ T_cam_G)[0][:3, :3]
+        z, z_h = R_j[:, 2], np.array([R_j[0, 2], R_j[1, 2], 0.0])
+        z_h /= np.linalg.norm(z_h)
+        axis = np.cross(z, z_h)
+        ang = math.asin(min(1.0, float(np.linalg.norm(axis))))
+        R_lvl = (
+            Rotation.from_rotvec(axis / np.linalg.norm(axis) * ang).as_matrix() @ R_j
+            if ang > 1e-6
+            else R_j
         )
-        got = self.guard.measure(replay.q) if replay is not None else None
-        if got is not None and not got.ok:
-            why = f"direct: the guided path: {got.why}"
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        s_all = np.r_[0.0, np.cumsum(seg)]
+        total = float(s_all[-1])
+        n_k = max(2, int(math.ceil(total / CARRY_KNOT_M)))
+        from scipy.spatial.transform import Slerp
+
+        turn = Slerp([0.0, 1.0], Rotation.from_matrix([T_look[:3, :3], R_lvl]))
+        T_G_cam = geo.invert_transform(T_cam_G)
+        knots, q, why = [(0.0, q0.copy())], q0.copy(), ""
+        for k in range(1, n_k + 1):
+            sk = total * k / n_k
+            p_k = np.array([np.interp(sk, s_all, pts[:, j]) for j in range(3)])
+            R_k = turn(min(1.0, sk / max(1e-6, total / 3.0))).as_matrix()
+            got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, q)
+            if got_q is None:
+                why = f"no local IK {sk / total:.0%} of the way ({gwhy})"
+                break
+            got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
+            jump = np.abs(got_q - q)
+            if math.degrees(float(jump.max())) > CARRY_KNOT_JUMP_DEG:
+                why = (
+                    f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
+                    f"{sk / total:.0%} of the way"
+                )
+                break
+            knots.append((sk, got_q))
+            q = got_q
+        log.info(
+            f"direct: the guided route, level: {total * 100:.0f} cm through {m} of the path's "
+            f"{len(path_q)} knots to the grasp point" + (f": {why}" if why else "")
+        )
+        if why:
+            self._refused(f"direct: the guided route: {why}")
+            return None
+        got = self.guard.measure(np.array([k[1] for k in knots]))
+        if not got.ok:
+            why = f"direct: the guided route: {got.why}"
             log.warning(why)
             self._refused(why)
             return None
-        if replay is not None:
-            with self._labelled("line", "direct: the guided path"):
-                v._execute(replay, "direct: the guided path", speed_scale=1.0)
+        replay = line_joint_path(knots, q0, DIRECT_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+        with self._labelled("line", "direct: the guided route, level"):
+            v._execute(replay, "direct: the guided route, level", speed_scale=1.0)
         q1 = np.asarray(arm.raw_joints(), dtype=float)
         T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the lines' orientation, held
-        p_pre = p_out.copy()
-        delta = p_t - np.asarray(DIRECT_PATH_CAN, dtype=float)
-        log.info(
-            f"direct: at the guided path's end; the can {np.round(delta * 100, 1).tolist()} cm from "
-            f"where it was guided"
-        )
+        p_pre = tools[m - 1][:3, 3].copy()
         legs = []
-        if float(np.linalg.norm(delta)) > DIRECT_CORRECT_M:
-            legs = [("direct: to the can", T0[:3, 3] + delta, DIRECT_IN_SPEED_MPS)]
 
         def leg(label, p_goal, speed):
             q = np.asarray(arm.raw_joints(), dtype=float)
