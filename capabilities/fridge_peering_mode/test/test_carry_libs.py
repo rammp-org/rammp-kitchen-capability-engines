@@ -11,11 +11,14 @@ from contextlib import nullcontext
 import numpy as np
 import pytest
 
-sim = pytest.importorskip("capability_engine.sim")
-pytest.importorskip("pybullet")
+# the URDF first: without it this file is skipped before capability_engine is imported, which
+# would otherwise bind the repo's capability_engine/ directory as a namespace package and break the
+# other test modules' capability_engine stubs (conftest)
 URDF = os.environ.get("FPM_GRAB_URDF", "")
 if not (URDF and os.path.exists(URDF)):
     pytest.skip("needs FPM_GRAB_URDF (gen_1_5's URDF)", allow_module_level=True)
+sim = pytest.importorskip("capability_engine.sim")
+pytest.importorskip("pybullet")
 
 from fridge_peering_mode import base_follow as bf  # noqa: E402
 from fridge_peering_mode import body_layers as bl  # noqa: E402
