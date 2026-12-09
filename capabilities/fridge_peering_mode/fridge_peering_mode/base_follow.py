@@ -1039,6 +1039,47 @@ class ApproachViews:
         if why:
             self._refused(f"direct: the guided route: {why}")
             return None
+        # Alex 12-09 ("why does the IK take so long? just use stream velocity"): the route goes on
+        # to #142's own pre-grasp (its first stand-off, can_pre_pose), the chain's local IK every
+        # 5 mm, the orientation turned to #142's; from there #142's grab skips its pre-grasp IK
+        # search (shelf_grab.presolve_here). No leg (no IK, a flip): #142's search, as before
+        T_pre = None
+        try:
+            pre_S, R_pre_S = shelf_grab.can_pre_pose(item, v._front, self._cfg)
+            pre_S = pre_S - b * fwd  # the chair driven in: the fridge b nearer
+            T_pre = T_B_S @ geo.make_transform(R_pre_S, pre_S)
+        except Exception as exc:  # noqa: BLE001 -- #142's search instead
+            log.warning(f"direct: no pre-grasp pose for the route's end ({exc!r})")
+        if T_pre is not None:
+            T_last = lv.cameras(q[None])[0] @ T_cam_G
+            L = float(np.linalg.norm(T_pre[:3, 3] - T_last[:3, 3]))
+            n_l = max(2, int(math.ceil(L / CARRY_KNOT_M)))
+            slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T_last[:3, :3], T_pre[:3, :3]]))
+            leg, qq, lwhy = [], q.copy(), ""
+            for k in range(1, n_l + 1):
+                f = k / n_l
+                p_k = T_last[:3, 3] + f * (T_pre[:3, 3] - T_last[:3, 3])
+                got_q, gwhy = lv.goal(geo.make_transform(slerp(f).as_matrix(), p_k) @ T_G_cam, qq)
+                if got_q is None:
+                    lwhy = f"no local IK {f:.0%} of the way ({gwhy})"
+                    break
+                got_q = qq + _wrapped(np.asarray(got_q, dtype=float) - qq)
+                jump = float(np.max(np.abs(got_q - qq)))
+                if math.degrees(jump) > DIRECT_KNOT_JUMP_DEG:
+                    lwhy = f"a joint jumps {math.degrees(jump):.0f} deg {f:.0%} of the way"
+                    break
+                leg.append((total + L * f, got_q))
+                qq = got_q
+            ang = math.degrees(
+                Rotation.from_matrix(T_last[:3, :3].T @ T_pre[:3, :3]).magnitude()
+            )
+            if lwhy:
+                log.warning(f"direct: no leg to #142's pre-grasp ({lwhy}): #142's own search")
+                T_pre = None
+            else:
+                log.info(f"direct: the route goes on {L * 100:.1f} cm to #142's pre-grasp, the "
+                         f"gripper turning {ang:.0f} deg")  # fmt: skip
+                knots += leg
         got = self.guard.measure(np.array([k[1] for k in knots]))
         if not got.ok:
             why = f"direct: the guided route: {got.why}"
@@ -1059,6 +1100,16 @@ class ApproachViews:
             v._execute(replay, "direct: the guided route, level", speed_scale=1.0)
         q1 = np.asarray(arm.raw_joints(), dtype=float)
         T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the lines' orientation, held
+        if T_pre is not None:
+            e_p = float(np.linalg.norm(T0[:3, 3] - T_pre[:3, 3]))
+            e_r = math.degrees(Rotation.from_matrix(T0[:3, :3].T @ T_pre[:3, :3]).magnitude())
+            if e_p < 0.01 and e_r < 3.0:
+                v.presolve_once = shelf_grab.presolve_here()
+                log.info(f"direct: at #142's pre-grasp ({e_p * 1000:.0f} mm, {e_r:.1f} deg): "
+                         "its pre-grasp IK search skipped")  # fmt: skip
+            else:
+                log.warning(f"direct: {e_p * 1000:.0f} mm, {e_r:.1f} deg from #142's pre-grasp: "
+                            "its own search")  # fmt: skip
         p_pre = tools[m - 1][:3, 3].copy()
         # the hand-over: #142's grasp from here (the last look, the planned pre-grasp, the push to
         # the palm's touch, the close 65% up, the raise), as after the drive-in
@@ -1072,6 +1123,7 @@ class ApproachViews:
         try:
             got = self._grab_here(item, fwd, b, grec, refine_ok=False)
         except EngineError as exc:
+            v.presolve_once = None
             if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
                 [(r[0], r[1]) for r in grec.rec]
             ):
@@ -1081,6 +1133,7 @@ class ApproachViews:
             chair_back()
             self._io.warn(f"direct: the grab of {item.item_id} stopped: backed out to the look")
             return {"ended": "exit", "why": "grab_failed"}
+        v.presolve_once = None
         if got is None:
             log.warning(f"direct: the grab of {item.item_id} was refused: back along the route")
             if b:

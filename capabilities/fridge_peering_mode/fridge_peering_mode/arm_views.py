@@ -1194,6 +1194,7 @@ class _ArmMoves:
                 above=above,
                 base_ok=self._base_ok,
                 look=getattr(self._scanner, "segment", None),  # the cup's handle
+                presolve=getattr(self, "presolve_once", None),
             )
         except shelf_grab.GrabRefused as exc:
             self.grab_why = str(exc)

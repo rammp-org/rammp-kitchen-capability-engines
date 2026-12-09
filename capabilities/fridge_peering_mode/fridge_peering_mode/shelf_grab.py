@@ -949,7 +949,10 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
             consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS}
             scene = pre_scene(item, front, cfg, above)
             fracs = height_fracs(float(cfg["grab_can_height_frac"]))
-            fracs = gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log)
+            if getattr(presolve, "here", False):  # the arm stands at the pre-grasp: this height
+                fracs = fracs[:1]
+            else:
+                fracs = gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log)
             for k, frac in enumerate(fracs):
                 centre = can_centre(item, front, {**cfg, "grab_can_height_frac": frac})
                 _, p_grasp, _, R = grasp.can_targets(centre, yaw)
@@ -1043,6 +1046,57 @@ def pre_targets(grasp, p_grasp, R) -> list:
     quat = Rotation.from_matrix(R).as_quat()
     p_grasp = np.asarray(p_grasp, dtype=float)
     return [(p_grasp - s * R[:, 2], quat) for s in grasp.HYBRID_STANDOFFS_M]
+
+
+def can_pre_pose(item, front, cfg):
+    """(pre-grasp position, tool rotation) in arm.frame where #142's can grab starts its push:
+    its first (longest) stand-off from the grasp point at grab_can_height_frac, the scene moved
+    by grab_can_scene_offset_m as grab_selected moves it. The direct route ends here."""
+    grasp = _libs()[0]
+    d = scene_offset(item, front, cfg)
+    if d is not None:
+        from dataclasses import replace as _replace
+
+        item = _replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
+        front = {**front, "origin": np.asarray(front["origin"], dtype=float) + d}
+    n = heading(front)
+    yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
+    with constants(
+        grasp,
+        CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),
+        CAN_LATERAL_M=float(cfg["grab_can_lateral_m"]),
+    ):
+        _, p_grasp, _, R = grasp.can_targets(can_centre(item, front, cfg), yaw)
+    pre, _quat = pre_targets(grasp, p_grasp, R)[0]
+    return np.asarray(pre, dtype=float), np.asarray(R, dtype=float)
+
+
+def presolve_here():
+    """A presolve (presolve_pres' signature) for an arm already standing at #142's first
+    stand-off (the direct route ends on it, can_pre_pose): no IK search and no child process
+    (Alex 12-09: "why does the IK take so long?": 2 s idle, over 10 s on snorlax at load 20). The
+    arm's own joints are the pre-grasp; the push and raise are followed from them here
+    (pre_grasp.wrist) for the wrist policy and the body check."""
+
+    def run(urdf, targets, q_now, consts, checkpoint, timeout_s, p_grasp=None, raise_m=0.0,
+            min_elbow=0.0, scene=None):  # fmt: skip
+        import time as _time
+
+        from grab_container import grasp, route_check, stream
+
+        from . import pre_grasp
+
+        t0 = _time.monotonic()
+        model = route_check.ToolModel(urdf)
+        pre, quat = targets[0]
+        w = pre_grasp.wrist(grasp, route_check, stream, model, np.asarray(q_now, dtype=float),
+                            pre, quat, np.asarray(p_grasp, dtype=float), float(raise_m),
+                            float(min_elbow), lambda qs: "")  # fmt: skip
+        first = ([float(v) for v in q_now], 0.0, w)
+        return [first] + ["not needed"] * (len(targets) - 1), _time.monotonic() - t0
+
+    run.here = True
+    return run
 
 
 def presolve_pres(
