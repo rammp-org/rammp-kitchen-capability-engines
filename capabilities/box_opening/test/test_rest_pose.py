@@ -637,7 +637,9 @@ def test_home_arm_goes_to_the_robots_own_rest_pose(monkeypatch, tmp_path):
 
 def test_a_run_takes_the_robots_rest_pose_before_its_first_move_and_stops_on_one_it_refuses(monkeypatch, tmp_path):
     """press_demo's own start (the run open_box flies): the pose is in force before the rest goals are set
-    and before home_first is asked for anything; a refused one ends the run with nothing moved."""
+    and before home_first is asked for anything; a refused one ends the run with nothing moved. (2026-12-07:
+    the run's runner is press_demo.GoRunner since 6a7daf6, a Runner whose first motion may wait for a line-up's
+    go: that is the one stood in for here, where the run makes it.)"""
     _cli(monkeypatch)
     called = []
     monkeypatch.setattr(press_demo, "home_first", lambda *a, **k: called.append("home_first") or True)
@@ -646,7 +648,7 @@ def test_a_run_takes_the_robots_rest_pose_before_its_first_move_and_stops_on_one
     def far_enough(client):
         raise RuntimeError("far enough: the pose is in force")
 
-    monkeypatch.setattr(press_demo, "Runner", far_enough)
+    monkeypatch.setattr(press_demo, "GoRunner", far_enough)
     argv = ["press_demo", "--container", CONTAINER, "--bench-world", FLATBOT_WORLD, "--body-layers", ""]
     monkeypatch.setattr(
         sys, "argv", [*argv, "--rest-pose", _presets(tmp_path), "--rest-pose-digest", rest.digest(POSE)]

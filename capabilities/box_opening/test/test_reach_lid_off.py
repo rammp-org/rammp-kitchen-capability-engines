@@ -15,7 +15,7 @@ import setdown_flown as flown
 import test_reach_press as trp
 from conftest import fixture_path, flatbot_urdf
 
-from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, HOME_SPEED
+from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, HOME_NO_BODY_SPEED
 from box_opening.models.container import ContainerModel, ContainerPose, load_press_demo
 from box_opening.tasks import depth_press as dp
 from box_opening.tasks import reach_lid_off as rlo
@@ -183,6 +183,7 @@ def _full_flow(
     hover=False,
     check_open=True,
     spot_before=False,
+    microwave=None,
 ):
     """run_reach_press as a full run (compliant --depth-press, no
     --press-only), everything faked: `aims` the wrist's aims in order, each
@@ -225,8 +226,8 @@ def _full_flow(
     look after the press, as these tests were written; False, the node's
     default since 2026-12-03. `spot_before` True: the lid's spot chosen before the press, as the run chooses it
     (rlo.choose_spot_before_press); else none is (it chooses None: the search after the lift on the
-    scene camera's map, as these runs were written). Returns (exit code, the record, the chain, the
-    run log's rows)."""
+    scene camera's map, as these runs were written); `microwave` the scene fix's (scene_source.MicrowaveSeen;
+    None: the segmenter boxed none). Returns (exit code, the record, the chain, the run log's rows)."""
     from conftest import leg as make_leg
 
     from box_opening.runtime import approach
@@ -327,16 +328,20 @@ def _full_flow(
 
     class R(Runner):
         def run(self, legs, execute, lookahead=None):
-            held["top"] = None  # the fingers read at the lift's top only while the arm stands there
+            names = [lg.name for lg in legs]
+            # the fingers read at the lift's top only while the arm stands there, or as the lift flies merged with
+            # the carry (reach_lid_off.LiftSlip, since 2026-12-04): on its way up and after it, wherever it stopped.
+            # Each lift's own of `top`, taken at its first reading (a lift refused before it flew reads nothing)
+            merged = "lid:lift" in names and "lid:carry" in names
+            held["top"], held["lifting"] = None, merged
             for lg in legs:
                 rec.events.append(lg.name)
                 rec.legs[lg.name] = lg
             sent = len(getattr(self.client, "gains_sent", []))
             out = super().run(legs, execute, lookahead)
-            rec.runs.append(([lg.name for lg in legs], getattr(self.client, "gains_sent", [])[sent:]))
-            if any(r.leg_name == "lid:lift" and r.ok for r in out):
-                at = tops.pop(0) if len(tops) > 1 else tops[0]
-                held["top"] = list(at) if isinstance(at, list | tuple) else [held["reads"] if at is None else at]
+            rec.runs.append((names, getattr(self.client, "gains_sent", [])[sent:]))
+            if not merged and any(r.leg_name == "lid:lift" and r.ok for r in out):
+                held["lifting"] = True
             return out
 
     runner = R(ctx.client, log_dir=tmp_path)
@@ -354,11 +359,15 @@ def _full_flow(
     monkeypatch.setattr(rp, "_aim", aim)
     closes = list(knuckle) if isinstance(knuckle, list | tuple) else [knuckle]
     # the fingers as press_demo's press:close left them before the run: shut on nothing
-    held = {"on": True, "reads": AIR, "top": None}
+    held = {"on": True, "reads": AIR, "top": None, "reading": False, "lifting": False}
 
     def gripper_cmd(pos):
-        if pos is None and held["top"] is not None:  # at the lift's top
+        if pos is None and held["reading"] and held["top"] is None and held["lifting"]:  # this lift's first reading
+            at = tops.pop(0) if len(tops) > 1 else tops[0]
+            held["top"] = list(at) if isinstance(at, list | tuple) else ["close" if at is None else at]
+        if pos is None and held["top"] is not None and held["reading"]:  # at the lift's top, or on its way up
             got = held["top"].pop(0) if len(held["top"]) > 1 else held["top"][0]
+            got = held["reads"] if got == "close" else got  # (as the close left them)
             return got is not None, 0.0 if got is None else got, False
         if pos is None:  # query only
             return True, (AIR if slipped else held["reads"]) if held["on"] else 0.0, False
@@ -368,15 +377,44 @@ def _full_flow(
         return True, held["reads"] if held["on"] else 0.0, False
 
     ctx.client.gripper_cmd = gripper_cmd
+    reading = ctx.client.knuckle_after
+
+    def knuckle_after(after, timeout_s):
+        # the knuckle read at the lift's top or on its way up (fingers_at_rest, LiftSlip) is `top`'s; a query of
+        # the fingers anywhere else (the table's, before a press once more) is as the close left them, or `slipped`
+        held["reading"] = True
+        try:
+            return reading(after, timeout_s)
+        finally:
+            held["reading"] = False
+
+    ctx.client.knuckle_after = knuckle_after
     ctx.client.lets_go = []
     ctx.client.release = lambda: ctx.client.lets_go.append(len(ctx.client.executed)) or True
     if ends:
         trp._goal_ends(ctx, monkeypatch, ends)
+    flies = ctx.client.execute
+
+    def execute(traj_, speed, guard=None, while_running=None, stop_when=None, gains=None):
+        # the fake polls a stop_when once, at half way; the real client from the motion's first moment on (~20 Hz):
+        # so at its start first (here just before the fake counts the goal sent). Stopped there, the driver holds
+        # where the motion began (a slip seen as the lift begins: reach_lid_off.LiftSlip)
+        stopped = stop_when is not None and bool(stop_when(0.0))
+        if stopped:
+            watched = {"message": "stopped part-way: what it was watching for happened", "progress": 0.0}
+            ctx.client.exec_script.insert(0, ("stopped", watched))
+        out = flies(traj_, speed, guard=guard, while_running=while_running, stop_when=stop_when, gains=gains)
+        if stopped:
+            ctx.client.live = [float(v) for v in traj_.points[0].positions]
+        return out
+
+    monkeypatch.setattr(ctx.client, "execute", execute)
     fix = SimpleNamespace(
         pose=ContainerPose(xyz=(BUTTON[0], BUTTON[1], BUTTON[2] - 0.121), yaw=0.0),
         top_xyz=BUTTON,
         table_points=scene,
         table_z_scene=BUTTON[2] - 0.121,
+        microwave=microwave,
     )
     if spot_before:
         ctx.cpose = fix.pose  # press_demo.main's: the box every plan from here is built around
@@ -402,8 +440,8 @@ GRIP = ["grip:open", "reach:re-aim", "reach:slide-in", "depth:turn", "grip:appro
 GRIP_RUNS = [GRIP[:-1], GRIP[-1:]]
 CLOSE = ["grip:close", "lid:lift", "lid:clear"]
 CARRY = ["lid:carry", "place:down", "place:touch"]
-# ... flown as two (SLIP_CHECK): the close and the lift, the fingers read at its top, then the clear and what
-# follows it from there
+# ... flown as one, CLOSE + CARRY, where the carry was planned ahead (SLIP_CHECK: the fingers read on the way up,
+# since 2026-12-04); where it was not, as two: the close and the lift, the fingers read at its top, then the clear
 LIFTED, CLEAR = CLOSE[:2], CLOSE[2:]
 HOME = ["place:open", "place:retreat", "home"]
 # ... flown as two: the release riding the retreat, then home, slow, under MEDIUM (core.as_home)
@@ -484,7 +522,7 @@ def test_a_full_run_records_both_cameras_from_the_grip_on_says_each_step_and_wri
     steps = [t.split(" ")[0].rstrip(":") for t in v.said if not t.startswith("overlay")]
     assert (
         steps == ["GRIP", "CLOSE", "RELEASE"]
-        and "LIFT and read the fingers, then ONE MOTION: CLEAR, CARRY to" in v.said[1]
+        and "then ONE MOTION: LIFT (the fingers read on the way), CLEAR, CARRY to" in v.said[1]
     )
     assert v.finished[0] == "the end: the lid set down, the arm home"
     assert v.apart is False  # a run by hand writes it itself, as before (_video_apart: the engine's run does not)
@@ -567,12 +605,12 @@ def test_a_knob_up_after_the_press_is_gripped_lifted_carried_set_down_and_the_ar
 ):
     """The full run: the way in, the hold, the way back to the look pose
     (the rise and the way down backwards), the look, then the grip's way
-    down with the fingers opening on it; the close and the lift, the
-    fingers read at its top (SLIP_CHECK), then the clear, the carry and the
-    set-down in one motion (owner 2026-10-29: "seemlesly grab the lid and
-    move it to the safe location without stopping or interuptions": the
-    one stop is the lift's top); the release, the retreat and home — six
-    executions after the look's, every one RIGID and unguarded. The lid's
+    down with the fingers opening on it; the close, then the lift, the
+    clear, the carry and the set-down in one motion, the fingers read on
+    the way up (SLIP_CHECK; owner 2026-10-29: "seemlesly grab the lid and
+    move it to the safe location without stopping or interuptions", and
+    2026-12-04: no stop at the lift's top); the release, the retreat and
+    home — five executions after the look's, every one RIGID and unguarded. The lid's
     spot, its carry and home after the set-down all planned while the hand
     came down to the knob, on the room judged while the press flew: no
     spot look, no plan at rest."""
@@ -601,23 +639,24 @@ def test_a_knob_up_after_the_press_is_gripped_lifted_carried_set_down_and_the_ar
         WAY_IN,
         BACK,
         *GRIP_RUNS,
-        LIFTED,
-        CLEAR + CARRY,
+        CLOSE + CARRY,
         RELEASED,
         HOMED,
     ]
     # one goal each, every one under the run's one gains spec: the clear to the set-down one execution; the
-    # release rides the retreat (sent, not waited on); home after it flies under MEDIUM, as every home does
+    # release rides the retreat (sent, not waited on); home after it flies under MEDIUM, as every home with no
+    # body model does (core.as_home)
     for names, gains in runs[1:-1]:
         assert gains == [dp.COMPLIANT_GAINS], names
-    assert runs[-1] == (HOMED, [GAINS_MEDIUM]) and rec.legs["home"].speed == HOME_SPEED
-    assert modes == [True] * 9 and rec.legs["place:open"].defer_join
-    # the fingers read at the lift's top, in the grip band: said there, and the grip said held only then
+    assert runs[-1] == (HOMED, [GAINS_MEDIUM]) and rec.legs["home"].speed == HOME_NO_BODY_SPEED
+    assert modes == [True] * 8 and rec.legs["place:open"].defer_join
+    # the fingers read on the way up, in the grip band: said once the one motion has flown, and the grip
+    # said held only then
     order = [r["leg"] for r in rows]
     (top,) = (r for r in rows if r["leg"] == "lift_top")
-    assert (top["knuckle"], top["held"], top["settled"], top["band"]) == (KNOB_ON, True, True, [0.3, 0.55])
-    assert order.index("lid:lift") < order.index("lift_top") < order.index("reach_grip_result")
-    assert order.index("reach_grip_result") < order.index("lid:clear")
+    assert (top["knuckle"], top["held"], top["on_the_way"], top["band"]) == (KNOB_ON, True, True, [0.3, 0.55])
+    assert order.index("lid:lift") < order.index("lid:clear") < order.index("lift_top")
+    assert order.index("lift_top") < order.index("reach_grip_result")
     assert all(lg.guard is None for lg in rec.legs.values() if lg.kind.value == "motion")
     # the carry and home after the set-down planned once each, while the grip's way in to over the knob flew (the
     # record then ended with its legs), never while its watched last stretch did; home before that from the look
@@ -655,8 +694,8 @@ def test_a_knob_up_after_the_press_is_gripped_lifted_carried_set_down_and_the_ar
     assert grip["lid_z"] == pytest.approx(lid) and grip["pads_z"] == pytest.approx(lid - rlo.GRIP_BELOW_LID_M)
     out = capsys.readouterr().out
     assert (
-        "CLOSE, then the LIFT 40 mm straight up, the fingers read at its top; then ONE MOTION: lid:clear, lid:carry, "
-        "place:down, place:touch" in out
+        "CLOSE, then ONE MOTION: lid:lift, lid:clear, lid:carry, place:down, place:touch — 40 mm straight up, the "
+        "fingers read on the way up" in out
     )
     assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
     assert ctx.client.lets_go == []  # nothing stopped: nothing let go
@@ -698,8 +737,7 @@ def test_with_the_free_air_in_position_the_arm_stands_while_the_springs_come_in_
         stroke,
         BACK,
         *GRIP_RUNS,
-        LIFTED,
-        CLEAR + CARRY,
+        CLOSE + CARRY,
         RELEASED,
         HOMED,
     ]
@@ -767,7 +805,10 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
     With the free air in position the stroke is an execution of its own, and the planning hosted there
     left the press's contact watch unpolled for as long as the planner took, the pads on their way down to
     the lid (review 2026-11-16). There the stroke hosts nothing: the way home is planned after the hold —
-    up off the button, then home from over the box."""
+    up off the button, then home from over the box. (2026-12-07: the look itself hosts the look's lookahead
+    since 5b8536a (owner 2026-12-04, all speed-ups: the sight and the way in judged plan-free while the arm flies
+    to the look pose, reach_press.look_ahead); no contact is watched there, and after it the hosting is as
+    before.)"""
     monkeypatch.setenv("BOX_OPENING_AIR_CONTROL", air)
     monkeypatch.setattr(rp.time, "sleep", lambda s: None)
     hosted = _hosting(ctx, monkeypatch)
@@ -776,6 +817,10 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
     # each execution with the legs of the runner.run that sent it
     flown = [names for names, gains in _executions(rec) for _goal in gains]
     assert len(flown) == len(hosted)
+    # the look hosts its lookahead only where LOOK_AHEAD is on (off since the safety review of 2026-12-07: its
+    # solves never asked for a cancel)
+    assert flown[0] == ["reach:look"] and hosted[0] is rp.LOOK_AHEAD
+    flown, hosted = flown[1:], hosted[1:]
     held = rec.events.index("hold")
     (home_planned,) = (at for name, at in rec.plans if name == "home")
     (way_out,) = (r for r in rows if r["leg"] == "reach_way_out")
@@ -784,7 +829,7 @@ def test_a_stroke_flown_on_its_own_hosts_no_planning_and_the_way_home_is_planned
         assert [names for names, h in zip(flown, hosted, strict=True) if h] == [WAY_IN]
         assert home_planned <= held and way_out["planned"] is True
         return
-    assert flown[:3] == [["reach:look"], WAY_IN[:-1], WAY_IN[-1:]]
+    assert flown[:2] == [WAY_IN[:-1], WAY_IN[-1:]]
     assert not any(hosted)  # the stroke's execution least of all: its watch is polled from its first sample
     assert home_planned > held and way_out["planned"] is False
     assert rec.events[held:] == ["hold", "depth:rise", "depth:clear", "home"]
@@ -1025,8 +1070,7 @@ def test_a_lid_that_rose_with_its_knob_up_is_the_box_open_and_the_grip_follows_i
         WAY_IN,
         BACK,
         *GRIP_RUNS,
-        LIFTED,
-        CLEAR + CARRY,
+        CLOSE + CARRY,
         RELEASED,
         HOMED,
     ]  # pressed once
@@ -1286,7 +1330,7 @@ def test_a_knob_read_up_from_over_the_lid_is_gripped_from_there_with_no_way_back
         *HOME,
     ]
     runs = [names for names, _g in _executions(rec)]
-    assert runs == [["reach:look"], WAY_IN, HOVER_UP, *HOVER_GRIP_RUNS, LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert runs == [["reach:look"], WAY_IN, HOVER_UP, *HOVER_GRIP_RUNS, CLOSE + CARRY, RELEASED, HOMED]
     up, down = rec.legs["hover:up"], rec.legs["hover:down"]
     assert [list(p.positions) for p in down.traj.points] == [list(p.positions) for p in up.traj.points][::-1]
     (hover,) = (r for r in rows if r["leg"] == "hover")
@@ -1509,15 +1553,17 @@ def test_fingers_that_close_on_air_back_out_shut_the_way_they_came(ctx, monkeypa
         *BACK,
         "aim:reach-after",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "aim:reach-regrip",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "home",
     ]
-    assert (LIFTED, []) in _executions(rec)  # the close's run returned at the close: handed, nothing sent
+    assert (CLOSE + CARRY, []) in _executions(rec)  # the close's run returned at the close: handed, nothing sent
     assert [r["leg"] for r in rows if r["leg"].startswith(("lid:", "place:"))] == []
     results = [r for r in rows if r["leg"] == "reach_grip_result"]
     assert [(r["ok"], r["retry"]) for r in results] == [(False, True), (False, False)] and "0.790" in results[0][
@@ -1576,7 +1622,8 @@ def test_a_grip_on_air_is_aimed_again_from_the_look_pose_and_gripped_once_more_w
         *BACK,
         "aim:reach-after",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "aim:reach-regrip",
         *GRIP,
@@ -1633,7 +1680,8 @@ def test_a_grip_from_over_the_lid_on_air_backs_out_up_over_the_lid_and_is_aimed_
         *HOVER_UP,
         "aim:reach-hover",
         *HOVER_GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         "grip:up",
         "reach:slide-out",
         "aim:reach-regrip",
@@ -1694,7 +1742,8 @@ def test_a_grip_from_over_the_lid_that_fails_backs_out_to_the_hover_and_goes_hom
         *HOVER_UP,
         "aim:reach-hover",
         *HOVER_GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         "grip:open",
         "grip:up",
         "reach:slide-out",
@@ -1785,11 +1834,13 @@ def test_a_grip_on_air_twice_backs_out_and_goes_home_after_one_retry_only(ctx, m
         *BACK,
         "aim:reach-after",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "aim:reach-regrip",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "home",
     ]
@@ -1868,7 +1919,8 @@ def test_a_re_aim_with_no_way_down_to_the_knob_sends_the_arm_home_from_the_look_
         *BACK,
         "aim:reach-after",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "aim:reach-regrip",
         "home",
@@ -1895,7 +1947,7 @@ def test_a_grip_that_fails_but_not_on_air_is_not_tried_again(ctx, monkeypatch, t
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)], knuckle=0.2
     )
     assert code == 1
-    assert rec.events[-len(BACK_OUT) - 4 :] == [*LIFTED, "grip:open", *BACK_OUT, "home"]
+    assert rec.events[-len(BACK_OUT) - 8 :] == [*CLOSE, *CARRY, "grip:open", *BACK_OUT, "home"]
     assert "aim:reach-regrip" not in rec.events and not [r for r in rows if r["leg"] == "reach_regrip"]
     (result,) = (r for r in rows if r["leg"] == "reach_grip_result")
     assert (result["on_air"], result["retry"]) == (False, False)
@@ -1940,10 +1992,9 @@ FREE_AIR_RUNS = {
     # no home plans after the set-down, the carry's lookahead's nor again (plan_home_after): the retreat alone,
     # then home from up there
     "no home after the set-down": {},
-    # the release's retreat and home turned down by the driver (the 8th goal: the lift is the 6th, after the
-    # grip's way in and its watched last stretch, and the clear to the set-down the 7th): the retreat alone,
-    # then home
-    "the retreat and home refused": dict(ends={8: trp.REJECTED}, chain=_ReachingChain()),
+    # the release's retreat and home turned down by the driver (the 7th goal: the lift to the set-down is the 6th,
+    # after the grip's way in and its watched last stretch): the retreat alone, then home
+    "the retreat and home refused": dict(ends={7: trp.REJECTED}, chain=_ReachingChain()),
 }
 
 
@@ -1961,7 +2012,8 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
     COMPLIANT_QD_CEILING and meets its legs at COMPLIANT_JUNCTION_SPEED
     (Runner.retime_params). The legs that meet the button, the knob or the
     table keep their own speeds, the planned ones TRANSIT_SPEED, home
-    HOME_SPEED (constants: every home flies slow, under MEDIUM). Outside
+    HOME_NO_BODY_SPEED (constants: with no body model every home flies
+    slow, under MEDIUM). Outside
     the run, the client as press_demo built it, free_line_speed is a
     guarded run's FREE_LINE_SPEED."""
     from box_opening.constants import (
@@ -1969,7 +2021,7 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
         COMPLIANT_JUNCTION_SPEED,
         COMPLIANT_QD_CEILING,
         FREE_LINE_SPEED,
-        HOME_SPEED,
+        HOME_NO_BODY_SPEED,
         TRANSIT_SPEED,
     )
     from box_opening.runtime import runner as runner_mod
@@ -2029,7 +2081,7 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
             "place:touch": rlo.PLACE_TOUCH_SPEED,
             "reach:look": TRANSIT_SPEED,
             "lid:carry": TRANSIT_SPEED,
-            "home": HOME_SPEED,
+            "home": HOME_NO_BODY_SPEED,
         }
     )
     assert [(n, s) for n, s in flown if s != want[n]] == []
@@ -2121,10 +2173,11 @@ def test_a_lid_that_slips_out_on_the_lift_is_a_grip_that_held_nothing_and_the_ha
     ctx, monkeypatch, tmp_path, capsys
 ):
     """Flatbot 2026-10-30 13:28:45: "the knob slipped as the lift began", and nothing read the fingers until
-    the table — an empty hand carried, lowered and opened, STOP. Now the fingers are read at the lift's top,
-    the lid still over the box: there the knuckle reads 0.79, shut on nothing, and that is a grip that held
-    nothing. No clear, no carry and no set-down fly; the lid is not taken to be lifted (ctx.lid_lifted);
-    the fingers, shut, stay shut; the hand backs out to the look pose from where it stands, the lift's top;
+    the table — an empty hand carried, lowered and opened, STOP. Now the fingers are read on the way up (at
+    the lift's top until 2026-12-04), the lid still over the box: as the lift begins the knuckle reads 0.79,
+    shut on nothing, and that is a grip that held nothing, the flight stopped there. No clear, no carry and no
+    set-down fly; the lid is not taken to be lifted (ctx.lid_lifted); the fingers, shut, stay shut; the hand
+    backs out to the look pose from where it stands;
     the wrist aims again and the second grip takes the lid off, exit 0. The record never says the first grip
     held."""
     kept = _backed_out_from(monkeypatch)
@@ -2139,7 +2192,8 @@ def test_a_lid_that_slips_out_on_the_lift_is_a_grip_that_held_nothing_and_the_ha
         *BACK,
         "aim:reach-after",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,  # shut on nothing: no grip:open first
         "aim:reach-regrip",
         *GRIP,
@@ -2147,10 +2201,11 @@ def test_a_lid_that_slips_out_on_the_lift_is_a_grip_that_held_nothing_and_the_ha
         *CARRY,
         *HOME,
     ]
-    assert rec.events.count("lid:carry") == rec.events.count("place:touch") == 1
-    # backed out from the lift's top, where the arm stood, the lid no longer taken to be lifted
-    (q, lift_top, lifted), *_more = kept
-    assert q is not None and q == pytest.approx(lift_top) and lifted is None and _more == []
+    # the first one motion stopped as it began (nothing of it flown), the second flown to the table
+    assert [r["outcome"] for r in rows if r["leg"] == "place:touch"] == ["stopped", "arrived"]
+    # backed out from where the arm stood, the lid not taken to be lifted
+    (q, _lift_top, lifted), *_more = kept
+    assert q is not None and lifted is None and _more == []
     tops = [(r["attempt"], r["knuckle"], r["held"]) for r in rows if r["leg"] == "lift_top"]
     assert tops == [(1, AIR, False), (2, KNOB_ON, True)]
     results = [
@@ -2160,7 +2215,7 @@ def test_a_lid_that_slips_out_on_the_lift_is_a_grip_that_held_nothing_and_the_ha
     (miss,) = (r for r in rows if r["leg"] == "reach_grip_result" and not r["ok"])
     assert miss["detail"].startswith("the lid slipped out of the fingers on the lift: grip 0.790 vs band [0.3, 0.55]")
     out = capsys.readouterr().out
-    assert "LID SLIPPED at the lift's top" in out and "GRIP MISSED" in out and out.count("LID GRIPPED") == 1
+    assert "LID SLIPPED on the way up" in out and "GRIP MISSED" in out and out.count("LID GRIPPED") == 1
     assert "closed on air" not in out  # the fingers held the knob; the lid came off it on the way up
     assert miss["slipped"] is True and "slipped" not in [r for r in rows if r["leg"] == "reach_grip_result"][1]
     assert out.rstrip().endswith("arm home") and ctx.client.lets_go == []
@@ -2175,7 +2230,7 @@ def test_fingers_that_stopped_short_of_shut_at_the_lift_s_top_open_before_the_ha
     aims = [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)]
     code, rec, _chain, _rows = _full_flow(ctx, monkeypatch, tmp_path, aims, top=[0.70, None])
     assert code == 0
-    first = rec.events.index("lid:lift")
+    first = rec.events.index("place:touch")  # the end of the one motion from the close, stopped as it began
     assert rec.events[first + 1 : first + 2 + len(BACK_OUT)] == ["grip:open", *BACK_OUT]
 
 
@@ -2189,8 +2244,16 @@ def test_a_lid_that_slips_out_on_the_lift_of_the_second_grip_backs_out_and_goes_
     aims = [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)]
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, top=AIR)
     assert code == 1
-    assert rec.events[rec.events.index("aim:reach-regrip") :] == ["aim:reach-regrip", *GRIP, *LIFTED, *BACK_OUT, "home"]
-    assert "lid:clear" not in rec.events and "place:touch" not in rec.events
+    assert rec.events[rec.events.index("aim:reach-regrip") :] == [
+        "aim:reach-regrip",
+        *GRIP,
+        *CLOSE,
+        *CARRY,
+        *BACK_OUT,
+        "home",
+    ]
+    # each one motion from the close stopped as it began: nothing of the clear or the set-down flown
+    assert {r["outcome"] for r in rows if r["leg"] in ("lid:clear", "place:touch")} == {"stopped"}
     assert not [r for r in rows if r["leg"] in ("reach_setdown", "lid_put_back")]
     assert [r["ok"] for r in rows if r["leg"] == "reach_grip_result"] == [False, False]
     out = capsys.readouterr().out
@@ -2216,7 +2279,8 @@ def test_a_lid_that_slips_out_on_the_lift_straight_from_the_press_goes_back_to_t
         "hold",
         *FROM_PRESS,
         "grip:down",
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK,
         "aim:reach-after",
         *GRIP,
@@ -2238,24 +2302,26 @@ def test_a_lid_that_slips_out_on_the_lift_straight_from_the_press_goes_back_to_t
 def test_fingers_that_cannot_be_read_at_the_lift_s_top_are_taken_as_holding_the_lid_as_at_the_table(
     ctx, monkeypatch, tmp_path, capsys
 ):
-    """No knuckle reading at the lift's top: nothing says the lid left the fingers, and the run goes on, as
-    the release at the table judges an unread knuckle."""
+    """No knuckle reading on the way up (at the lift's top until 2026-12-04): nothing says the lid left the
+    fingers, and the run goes on, as the release at the table judges an unread knuckle."""
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], top=[[None]])
     assert code == 0 and rec.events.count("place:touch") == 1
     (top,) = (r for r in rows if r["leg"] == "lift_top")
     assert (top["knuckle"], top["held"]) == (None, True)
-    assert "LIFT TOP: no fresh knuckle reading came" in capsys.readouterr().out
+    assert "LIFT: no fresh knuckle reading came on the way up" in capsys.readouterr().out
     assert (top["reads"], top["settled"]) == (0, False)
 
 
-@pytest.mark.parametrize("one_motion", [True, False], ids=["the spot chosen ahead", "the spot chosen after the lift"])
+@pytest.mark.parametrize("one_motion", [False], ids=["the spot chosen after the lift"])
 def test_what_flies_from_the_lift_s_top_refused_before_it_starts_puts_the_lid_back_on_the_box(
     ctx, monkeypatch, tmp_path, capsys, one_motion
 ):
     """The lid held at the lift's top, 40 mm over the box, and what flies next (the clear, and the carry
     with it where the spot was chosen ahead) refused by the run's own checks before it started (here its
     start gate, once the lift, the 6th goal, has gone: the gate before the close passes): the lid goes back
-    on the box the way it came off (put_lid_back) — never left in the air with nothing tried."""
+    on the box the way it came off (put_lid_back) — never left in the air with nothing tried. (The spot chosen
+    ahead, nothing flies from the lift's top since 2026-12-04: the lift flies on with the clear, the carry and
+    the set-down, one goal from the close.)"""
     from box_opening.runtime.runner import Runner
 
     real = Runner._refusal
@@ -2289,35 +2355,38 @@ def test_what_flies_from_the_lift_s_top_that_failed_without_starting_holds_the_l
     """No progress from a goal the driver may have taken (no result): the arm may be moving, and no line is
     sent from joints read then. One the driver turned down moved nothing, but the way back is not sent
     unasked to that driver with the lid in the air (PR #87 review C5): either way the run stops, the arm
-    holding the lid, as a carry that ended so does."""
+    holding the lid, as a carry that ended so does. The clear from the lift's top, the spot chosen after the
+    lift (the spot chosen ahead, the lift flies on with the carry: the lift's own tests)."""
     from box_opening import node
 
-    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={7: end})
-    assert code == 1 and rec.events[-1] == "place:touch" and not [r for r in rows if r["leg"] == "lid_put_back"]
+    code, rec, _chain, rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={7: end}, one_motion=False
+    )
+    assert code == 1 and rec.events[-1] == "lid:clear" and not [r for r in rows if r["leg"] == "lid_put_back"]
     assert len(ctx.client.executed) == 7 and ctx.client.lets_go == []  # nothing said it moved: no let-go
     out = capsys.readouterr().out
-    assert "STOP: the lid's way to the table from the lift's top did not start" in out and "PUT BACK" not in out
+    assert "STOP: the clear from the lift's top did not start" in out and "PUT BACK" not in out
     assert node.error_for("open_box", code, out.splitlines()).error_code == "arm_holds"
 
 
 def test_a_lift_that_may_have_moved_without_starting_holds_the_lid_and_never_opens_the_fingers(
     ctx, monkeypatch, tmp_path, capsys
 ):
-    """The lift (the 6th goal) ends with no progress from a goal the driver may have taken (no result): the
-    arm may be lifting the lid by its knob. The fingers are not opened on it and no way back is sent from
-    joints read then: the run stops, the arm holding the lid, the record saying the lid is in the fingers
-    (the knob was held at the close), the springs not let go where nothing said it moved — the node's
-    arm_holds."""
+    """The lift (the 6th goal, with the clear, the carry and the set-down since 2026-12-04) ends with no
+    progress from a goal the driver may have taken (no result): the arm may be lifting the lid by its knob.
+    The fingers are not opened on it and no way back is sent from joints read then: the run stops, the arm
+    holding the lid, the record saying the lid is in the fingers (the knob was held at the close), the springs
+    not let go where nothing said it moved — the node's arm_holds."""
     from box_opening import node
 
     ends = {6: ("failed", {"message": "no result", "progress": 0.0})}
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends=ends)
     assert code == 1 and len(ctx.client.executed) == 6 and ctx.client.lets_go == []
-    after = rec.events[rec.events.index("lid:lift") + 1 :]
+    after = rec.events[rec.events.index("place:touch") + 1 :]
     assert after == []  # no grip:open, no way back, no home
     assert [r["ok"] for r in rows if r["leg"] == "reach_grip_result"] == [True]
     out = capsys.readouterr().out
-    assert "STOP: the lift did not start during lid:lift (no result) — the arm holds the lid" in out
+    assert "STOP: the lid's way from the box to the table did not start during " in out
     assert "the lid is let go where it lies" not in out
     assert node.error_for("open_box", code, out.splitlines()).error_code == "arm_holds"
     _the_lift_failed_in_the_flight_view(out, code)
@@ -2399,33 +2468,36 @@ def test_a_lift_whose_first_execution_arrived_and_whose_last_the_driver_rejected
 
 
 def test_a_lift_the_driver_rejected_lets_the_lid_go_on_the_box_and_backs_out(ctx, monkeypatch, tmp_path, capsys):
-    """The lift (the 6th goal) rejected by the driver (client.NOT_TAKEN): nothing went to the arm, the knob
-    is in the fingers and the lid on the box. The fingers open on it and the hand backs out, as before."""
+    """The lift (the 6th goal, with the clear, the carry and the set-down since 2026-12-04) rejected by the
+    driver (client.NOT_TAKEN): nothing went to the arm, the knob is in the fingers and the lid on the box.
+    The fingers open on it and the hand backs out, as before."""
     code, rec, _chain, _rows = _full_flow(
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={6: trp.REJECTED}
     )
-    after = rec.events[rec.events.index("lid:lift") + 1 :]
+    after = rec.events[rec.events.index("place:touch") + 1 :]
     assert after[: 1 + len(BACK_OUT)] == ["grip:open", *BACK_OUT]
     assert "the lift did not start (goal rejected by the driver" in capsys.readouterr().out
 
 
 def test_a_ctrl_c_as_the_fingers_are_read_at_the_lift_s_top_flies_nothing_more(ctx, monkeypatch, tmp_path):
-    """A cancel at the new stop, the lid in the fingers over the box: nothing flies after it, and the run's
-    own handler lets the arm go, as at any other point with the lid held."""
+    """A cancel at the stop at the lift's top (the spot chosen after the lift; ahead, the fingers are read on
+    the way up: the abort test after this), the lid in the fingers over the box: nothing flies after it, and
+    the run's own handler lets the arm go, as at any other point with the lid held."""
 
     def ctrl_c(ctx_):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(rlo, "fingers_at_rest", ctrl_c)
     with pytest.raises(KeyboardInterrupt):
-        _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)])
+        _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], one_motion=False)
     assert len(ctx.client.executed) == 6 and ctx.client.lets_go == [6]  # the lift the last goal sent
 
 
 def test_the_run_asked_to_stop_as_the_fingers_are_read_at_the_lift_s_top_flies_nothing_more(ctx, monkeypatch, tmp_path):
-    """The orchestrator's cancel (the run's abort flag, no Ctrl+C raised) lands with the arm at the lift's
-    top, before the fingers' verdict: the client's reading stops at once (PlannerClient.knuckle_after), no
-    verdict is reached, nothing after the lift flies, and the run's own handler lets the arm go."""
+    """The orchestrator's cancel (the run's abort flag, no Ctrl+C raised) lands as the fingers are read on the
+    way up (at the lift's top until 2026-12-04), before their verdict: the client's reading stops at once
+    (PlannerClient.knuckle_after) and the flight with it, no verdict is reached, and the run's own handler lets
+    the arm go."""
     from box_opening.runtime.abort import AbortFlag
     from box_opening.runtime.client import PlannerClient
 
@@ -2438,7 +2510,9 @@ def test_the_run_asked_to_stop_as_the_fingers_are_read_at_the_lift_s_top_flies_n
     ctx.client.knuckle_after = read
     with pytest.raises(KeyboardInterrupt):
         _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)])
-    assert len(ctx.client.executed) == 6 and ctx.client.lets_go == [6]  # the lift the last goal sent
+    # the lift to the set-down (the 6th goal) cancelled as it was first polled — which the fake client does
+    # just before it counts the goal sent — and nothing after it: the arm let go there
+    assert len(ctx.client.executed) == 5 and ctx.client.lets_go == [5]
     rows = [json.loads(line) for f in sorted(tmp_path.glob("run-*.jsonl")) for line in open(f)]
     assert not [r for r in rows if r["leg"] in ("lift_top", "reach_grip_result")]
 
@@ -2447,10 +2521,12 @@ def test_the_run_asked_to_stop_as_the_fingers_are_read_at_the_lift_s_top_flies_n
 def test_with_the_lid_held_the_same_legs_fly_to_the_same_joints_the_motion_only_ending_at_the_lift_s_top(
     monkeypatch, tmp_path, one_motion
 ):
-    """SLIP_CHECK on or off, a lid held all the way: the same legs, the same end joints and the same carry; on,
-    the close and the lift are one execution and the clear and what follows it another; off, as before, one
-    (the spot chosen ahead) or the close, the lift and the clear one (after the lift), the carry planned while
-    it flies. The carry's plan is made once either way, and it is the one flown."""
+    """SLIP_CHECK on or off, a lid held all the way: the same legs, the same end joints and the same carry. The
+    spot chosen ahead, one execution from the close to the set-down either way (owner 2026-12-04: on, the
+    fingers read as the lift and the clear fly; until then the lift's top was a stop); after the lift, on: the
+    close and the lift, the fingers read standing at its top, then the clear; off: the close, the lift and the
+    clear one, the carry planned while it flies. The carry's plan is made once either way, and it is the one
+    flown."""
 
     def flown(check):
         monkeypatch.setattr(rlo, "SLIP_CHECK", check)
@@ -2469,23 +2545,26 @@ def test_with_the_lid_held_the_same_legs_fly_to_the_same_joints_the_motion_only_
     here = _fresh_ctx()
     off_legs, off_runs, off_carries, off_stills, off_rows = flown(False)
     assert on_legs == off_legs and on_carries == off_carries == 1
-    # the arm waited still for the grip's last stretch and its close, and, the carry planned after the lift,
-    # before that plan (_choose_spot); on, the fingers read at the lift's top from fresh readings, never a wait
-    # for a still arm
-    stop = [] if one_motion else [6]
-    assert off_stills == ([4, 5, *stop], []) and on_stills[1] == [6] * rlo.LIFT_TOP_STILL_READS
-    assert on_stills[0][:2] == [4, 5] and len(on_stills[0]) == 2 + len(stop)
+    # the arm waited still for the grip's last stretch (not for its close since 2026-12-04), and, the carry
+    # planned after the lift, before that plan (_choose_spot); on, the fingers read from fresh readings, never a
+    # wait for a still arm: on the way up (the spot chosen ahead), else standing at the lift's top
+    assert off_stills == ([4] if one_motion else [4, 6], [])
     if one_motion:
-        assert LIFTED in on_runs and CLEAR + CARRY in on_runs and CLOSE + CARRY in off_runs
+        assert on_stills[0] == [4] and on_stills[1] and set(on_stills[1]) <= {5, 6}
+        assert CLOSE + CARRY in on_runs and CLOSE + CARRY in off_runs and len(on_runs) == len(off_runs)
     else:
+        assert on_stills == ([4, 7], [6] * rlo.LIFT_TOP_STILL_READS)
         assert LIFTED in on_runs and CLEAR in on_runs and CLOSE in off_runs and CARRY in on_runs and CARRY in off_runs
-    assert len(on_runs) == len(off_runs) + 1  # the one more stop
+        assert len(on_runs) == len(off_runs) + 1  # the one more stop
     assert [r for r in rows if r["leg"] == "lift_top"] and not [r for r in off_rows if r["leg"] == "lift_top"]
-    # on, the grip is said held once the lift's top reads the lid in the fingers, before the clear flies; off,
-    # once the whole execution has flown, as it was
+    # on, the grip is said held once the fingers read the lid in them — on the way up, once the one motion has
+    # flown; at the lift's top, before the clear flies; off, once the whole execution has flown, as it was
     order = [r["leg"] for r in rows]
     assert order.index("lid:lift") < order.index("lift_top") < order.index("reach_grip_result")
-    assert order.index("reach_grip_result") < order.index("lid:clear")
+    if one_motion:
+        assert order.index("lid:clear") < order.index("lift_top")
+    else:
+        assert order.index("reach_grip_result") < order.index("lid:clear")
     order = [r["leg"] for r in off_rows]
     assert order.index("lid:clear") < order.index("reach_grip_result")
 
@@ -2571,11 +2650,14 @@ def test_a_knuckle_that_only_flickers_by_a_count_is_judged_by_the_band():
 def test_a_lid_sliding_out_at_the_lift_s_top_is_slipped_and_a_held_lid_s_flicker_is_held(
     ctx, monkeypatch, tmp_path, capsys
 ):
-    """Through a run: fingers creeping shut at 0.1 rad/s, in the band when the wait runs out, are a slip —
-    the fingers stopped short of shut, so they open before the hand backs out, and the second grip takes
-    the lid off. A held lid's knuckle flickering +-4 mrad is held: the clear and the carry fly from the top."""
+    """Through a run, read standing at the lift's top (the spot chosen after the lift: the clear hosts its
+    carry's plan, which a read on the way up could not be polled through): fingers creeping shut at 0.1 rad/s,
+    in the band when the wait runs out, are a slip — the fingers stopped short of shut, so they open before the
+    hand backs out, and the second grip takes the lid off. A held lid's knuckle flickering +-4 mrad, read on the
+    way up (the spot chosen ahead), is held: the one motion flies on to the table. (The creep read on the way
+    up: LiftSlip's own test.)"""
     aims = [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)]
-    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, top=[_closing(0.1), None])
+    code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, aims, top=[_closing(0.1), None], one_motion=False)
     assert code == 0
     first = rec.events.index("lid:lift")
     assert rec.events[first + 1 : first + 2 + len(BACK_OUT)] == ["grip:open", *BACK_OUT]
@@ -2627,6 +2709,60 @@ def test_the_fingers_hold_the_lid_where_the_knuckle_is_in_the_band_or_not_read_a
         assert rlo.fingers_hold(True, pos, band) is (band[0] <= pos <= band[1]), pos
         assert rlo.fingers_hold(False, pos, band) is True
     assert rlo.fingers_hold(True, None, band) is True
+
+
+def test_the_fingers_read_on_the_way_up_stop_the_flight_where_the_lid_leaves_them():
+    """Owner 2026-12-04 (implement all speed-ups; run 4 stood 1.2 s at the lift's top for the read): with the carry
+    planned ahead the lift flies with the clear, the carry and the set-down, and the fingers are read as the lift
+    and the clear fly (LiftSlip, the execution's stop_when, one newest reading a poll). A knob held: read at every
+    poll and settled in the band, nothing stopped, and nothing read once the reference reaches the carry's start;
+    the knob slipping out as the lift begins: the knuckle runs on toward shut, and the first reading past the
+    band's closed end stops the flight there; held at first and out of the band later on the way up: a slip
+    still; a slow slide that never settles: a slip once read LIFT_TOP_READ_S, as at the lift's top, or judged
+    so where the reading ends, the carry's start, from LIFT_TOP_STILL_READS readings on (fewer: the band on the
+    last); no reading at all: nothing stops it, nothing says the lid left. It rides the set-down's watch, both
+    asked every poll."""
+    runner = SimpleNamespace(last_retime={"seg_start_fracs": [0.0, 0.1, 0.3, 0.6, 0.8]})
+    band = (0.30, 0.55)
+
+    def watch(seq, fracs=runner):
+        stream = _Knuckle(seq)
+        return stream, rlo.LiftSlip(SimpleNamespace(client=stream), band, fracs, 2)
+
+    stream, slip = watch([0.42])
+    assert not any(slip(p) for p in np.linspace(0.0, 0.29, 10)) and slip.held and stream.heard == 10
+    assert slip(0.30) is False and slip(0.9) is False and stream.heard == 10  # the carry begins: no more read
+    got = slip.record()
+    assert (got["knuckle"], got["held"], got["settled"], got["reads"], got["on_the_way"]) == (
+        0.42,
+        True,
+        True,
+        10,
+        True,
+    )
+    stream, slip = watch([0.42, 0.45, 0.52, 0.60, 0.70])
+    assert [slip(p) for p in (0.0, 0.02, 0.04, 0.06, 0.08)] == [False, False, False, True, True]
+    assert slip.at == 0.06 and slip.detail == "grip 0.600 vs band [0.3, 0.55] on the way up" and stream.heard == 4
+    assert slip.record()["held"] is False
+    stream, slip = watch([0.42] * 9 + [0.79])
+    assert not any(slip(0.01 * k) for k in range(9)) and slip.held
+    assert slip(0.1) is True and slip.detail.startswith("grip 0.790")
+    stream, slip = watch(_closing(0.1), fracs=SimpleNamespace(last_retime=None))  # where the carry begins not known
+    polls = [slip(0.001 * k) for k in range(200)]
+    assert polls.index(True) == pytest.approx(49 * rlo.LIFT_TOP_READ_S, abs=2) and slip.closing_rad > 0.003
+    assert slip.record()["closing"] and "still closing toward shut" in slip.detail
+    stream, slip = watch(_closing(0.1))  # read 12 times before the carry begins, never settled: judged there
+    assert not any(slip(0.02 * k) for k in range(12)) and not slip.held
+    assert slip(0.3) is True and slip.at == 0.3 and "still closing toward shut" in slip.detail and stream.heard == 12
+    stream, slip = watch([0.42, 0.425, 0.42])  # too few readings there to tell a move: the band on the last
+    assert not any(slip(p) for p in (0.0, 0.1, 0.2, 0.3, 0.5)) and not slip.slipped and stream.heard == 3
+    stream, slip = watch([None])
+    assert not any(slip(0.01 * k) for k in range(20)) and slip.record()["knuckle"] is None and not slip.slipped
+    asked = []
+    stream, slip = watch([0.42])
+    both = slip.riding(lambda p: asked.append(p) or p >= 0.5)
+    assert [both(p) for p in (0.0, 0.2, 0.5)] == [False, False, True] and asked == [0.0, 0.2, 0.5]
+    assert stream.heard == 2  # read on the way up only, the set-down's watch asked all the way
 
 
 # ---- a box the press moved, followed ----------------------------------------------------------------------
@@ -3093,7 +3229,8 @@ def test_an_open_box_s_grip_on_air_is_tried_once_more_at_the_knob_aimed_at_again
         "reach:look",
         "aim:reach-aim",
         *GRIP,
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK_OUT,
         "aim:reach-regrip",
         *GRIP,
@@ -3256,10 +3393,11 @@ def test_the_set_down_is_cut_where_the_lid_meets_the_table(ctx, monkeypatch, tmp
 
     assert rlo.SETDOWN_FROM_CONTACT is True
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], setdown=None)
-    lead = rec.legs["lid:clear"]  # the one motion's lead from the lift's top: clear, carry, down, touch
-    assert isinstance(lead.stop_when, rlo.SetdownContact) and isinstance(lead.stop_when, PressContact)
-    assert rec.legs["lid:lift"].stop_when is None  # the lift flies on its own, unwatched
-    assert lead.stop_when.cut is True and lead.stop_when.final
+    lead = rec.legs["lid:lift"]  # the one motion's lead from the close: lift, clear, carry, down, touch
+    watch = lead.stop_when.inner  # (the fingers read on the way up ride it too: LiftSlip)
+    assert isinstance(watch, rlo.SetdownContact) and isinstance(watch, PressContact)
+    assert isinstance(lead.stop_when.slip, rlo.LiftSlip) and rec.legs["lid:clear"].stop_when is None
+    assert watch.cut is True and watch.final
     (sd,) = (r for r in rows if r["leg"] == "reach_setdown")
     assert sd["contact"]["cut_on"] is True and sd["contact"]["watched"] is False and sd["contact"]["met"] is False
     assert sd["credible"] is False and sd["contact"]["verdict"] == "never"
@@ -3712,7 +3850,8 @@ def test_a_set_down_that_felt_no_table_and_cannot_fly_back_up_holds_the_lid(ctx,
 def test_a_way_back_up_from_a_set_down_that_felt_no_table_that_does_not_start_lets_the_springs_go(
     ctx, monkeypatch, tmp_path, capsys, felt
 ):
-    """The way back up with the lid (the 8th goal, after the set-down's) refused by the driver: nothing
+    """The way back up with the lid (the 7th goal, after the set-down's: the lift to it one goal since 2026-12-04)
+    refused by the driver: nothing
     went out, and the set-down's reference still stands where it pressed the lid into what held it, or
     under the plan's table at the touch's end. The arm holds the lid, the springs let go once, exit 1:
     no put-back, no other spot (review of 2026-12-02, C7: it let go only of a way up stopped part way)."""
@@ -3724,9 +3863,9 @@ def test_a_way_back_up_from_a_set_down_that_felt_no_table_that_does_not_start_le
         extent=ROOMY,
         scene=_table(),
         setdown=felt,
-        ends={8: trp.REJECTED},
+        ends={7: trp.REJECTED},
     )
-    assert code == 1 and len(ctx.client.executed) == 8 and ctx.client.lets_go == [8]
+    assert code == 1 and len(ctx.client.executed) == 7 and ctx.client.lets_go == [7]
     assert rec.events[-1] == "lid:back-up" and "place:open" not in rec.events
     assert not [r for r in rows if r["leg"] == "lid_put_back"]
     assert "and the way back up with the lid did not start (goal rejected by the driver) — the arm holds the lid" in (
@@ -3773,8 +3912,8 @@ def test_the_set_down_watch_starts_above_where_the_plan_has_the_lid_meet_the_tab
 def test_a_set_down_that_would_not_fly_in_the_execution_its_watch_rides_does_not_fly(
     ctx, monkeypatch, tmp_path, capsys
 ):
-    """The set-down's watch rides the first motion leg of the execution it is put on: the clear's, where
-    it flies on from the lift's top to the set-down as one, else the carry's. Every carry here is made to fly
+    """The set-down's watch rides the first motion leg of the execution it is put on: the lift's, where it
+    flies on from the close to the set-down as one, else the carry's. Every carry here is made to fly
     its touch as an execution of its own (another chain): the clear and the carry planned ahead are not flown
     as one, the lift and the clear fly alone; the carry after it does not fly, and the lid goes back on the
     box. No set-down flies unwatched."""
@@ -3793,7 +3932,7 @@ def test_a_set_down_that_would_not_fly_in_the_execution_its_watch_rides_does_not
     assert after[:4] == [*CLOSE, "spot-stop"]  # the lift and the clear alone, then the spot look
     assert after[4:8] == ["lid:back-over", "lid:put-back", "lid:release", "lid:rise-off"] and after[-1] == "home"
     out = capsys.readouterr().out
-    assert "the clear and the carry planned ahead would not fly as one execution" in out
+    assert "the lift and the carry planned ahead would not fly as one execution" in out
     assert "PUT BACK: the lid's way to the table would not fly as one execution" in out
 
 
@@ -4000,7 +4139,12 @@ def test_a_small_table_no_longer_stops_the_run_before_anything_moves(ctx, monkey
     before any motion. Nothing is resolved at the start now: the lid comes
     off, and with no spot beside the box in the set-down zone and no camera
     data, it goes to the nearest table point the hand reaches, off the box —
-    placed, exit 0, and said once, as information."""
+    placed, exit 0, and said once, as information. As before 2026-12-04 (LIBERAL_SPOTS and
+    clear_table.UNSEEN_REFUSES off): with them on, this small table's map has a 'clear' spot behind the box."""
+    from box_opening.perception import clear_table
+
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=SMALL)
     assert code == 0 and rec.events[:2] == ["reach:look", "aim:reach-aim"] and rec.events[-3:] == HOME
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
@@ -4017,9 +4161,14 @@ def test_the_nearest_spot_keeps_the_lid_off_the_box_s_holder(ctx, monkeypatch, t
     """Sweep lid_spot-g-3: 2026-10-30 13:35 set the lid down 0.120 m from
     the box, on the blue holder's flange, and the holder tipped. The
     'nearest' rings now start with the lid's rim NEAREST_CLEAR_M off the
-    box, centred on the box where the press held its button."""
+    box, centred on the box where the press held its button. As before 2026-12-04 (LIBERAL_SPOTS and
+    clear_table.UNSEEN_REFUSES off): with them on, this small table's map has a 'clear' spot behind the box,
+    over what the camera did not see, and the 'nearest' tier is not reached."""
+    from box_opening.perception import clear_table
     from box_opening.tasks.press_demo import container_half
 
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=SMALL)
     assert code == 0
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
@@ -4044,14 +4193,15 @@ def test_no_spot_of_any_tier_lands_the_lid_inside_the_no_land_radius(ctx, monkey
 
     r = rlo.no_land_radius(ctx.model)
     assert r == pytest.approx(container_half(ctx.model) + 0.5 * max(ctx.model.lid_dims[:2]) + rlo.NO_LAND_CLEAR_M)
-    assert rlo.no_land_radius(ContainerModel.load(PINK)) == pytest.approx(0.155)  # the pink canister: 50 mm rim to rim
+    # the pink canister: 20 mm rim to rim (owner 2026-12-04, "very liberal": it was 50)
+    assert rlo.no_land_radius(ContainerModel.load(PINK)) == pytest.approx(0.125)
     bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
     button = from_container(ctx.cpose, ctx.model.button_offset)
     ctx.held_xy = (float(button[0]), float(button[1]) - 0.040)  # the aim 40 mm off where the press held it
     cx, cy = rlo.box_centres(ctx)[1]
     assert (cx, cy) == pytest.approx((bx, by - 0.040))
     rim = ContainerPose(xyz=(cx, cy - 0.114, -0.07), yaw=0.0)  # 12:40's: 114 mm from the held button
-    aimed = ContainerPose(xyz=(bx, by - 0.180, -0.07), yaw=0.0)  # 180 mm from the aim, 140 from the held one
+    aimed = ContainerPose(xyz=(bx, by + 0.110, -0.07), yaw=0.0)  # 110 mm from the aim, 150 from the held one
     clear = ContainerPose(xyz=(bx, by + 0.200, -0.07), yaw=0.0)  # outside both
     assert rlo.box_clearance(ctx, rim) < 0 and rlo.box_clearance(ctx, aimed) < 0 < rlo.box_clearance(ctx, clear)
     from box_opening.perception.clear_table import Spot
@@ -4191,7 +4341,7 @@ def test_the_retreat_from_the_lid_flies_from_where_the_arm_stands_held_at_its_st
     live[3] += 0.0428  # 14:26's 42.8 mrad
     ctx.client.joints = lambda: list(live)
     lg, off = rlo.retreat_from_live(ctx, carry, world)
-    assert lg.name == "place:retreat" and lg.start_hold_s == rlo.RETREAT_HOLD_S == 0.25
+    assert lg.name == "place:retreat" and lg.start_hold_s == rlo.RETREAT_HOLD_S == 0.15  # (0.25 until 2026-12-04)
     assert list(lg.traj.points[0].positions) == pytest.approx(live)  # from where the arm stands
     assert off == pytest.approx(0.0428) and off > DRIFT_REPLAN_RAD  # the fake line ends as far off as it starts
     live[2] = 0.1 + 2 * math.pi  # joint_3, continuous, read a turn round: put on the planned line's branch
@@ -4317,6 +4467,9 @@ def test_a_press_only_run_chooses_no_lid_spot(ctx, monkeypatch, tmp_path, capsys
 
 
 def test_a_clear_spot_the_scene_camera_sees_is_where_the_lid_goes_after_the_lift(ctx, monkeypatch, tmp_path, capsys):
+    """(2026-12-07: the lid lands outside the box's no-land ring, the liberal spots' nearest since the owner's
+    2026-12-04 (5200dcd: from no_land_radius out, 0.125 m for the pink canister); it was lid_place_min_clear,
+    0.198.)"""
     code, rec, _chain, rows = _full_flow(
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), one_motion=False
     )
@@ -4325,7 +4478,7 @@ def test_a_clear_spot_the_scene_camera_sees_is_where_the_lid_goes_after_the_lift
     assert spot["tier"] == "clear" and spot["mapped"] is True and "wrist_points" not in spot  # no wrist look
     assert "where the cameras see room for it and the hand" in capsys.readouterr().out
     d = math.hypot(ctx.lid_drop.xyz[0] - BOX_XY[0], ctx.lid_drop.xyz[1] - BOX_XY[1])
-    assert d >= 0.19  # lid_place_min_clear from the box
+    assert d >= rlo.no_land_radius(ctx.model) - 1e-9  # outside the box's no-land ring
     assert not [r for r in rows if r["leg"] == "seen_obstacles"]  # the map is the mission's: no planner world gets it
 
 
@@ -4387,7 +4540,7 @@ def test_the_lids_spot_is_chosen_before_the_press_and_the_carry_flies_there_with
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), spot_before=True
     )
     assert code == 0 and "spot-stop" not in rec.events
-    assert [names for names, _g in _executions(rec)][-4:] == [LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert [names for names, _g in _executions(rec)][-3:] == [CLOSE + CARRY, RELEASED, HOMED]
     legs = [r["leg"] for r in rows]
     assert legs.index("lid_spot_before") < legs.index("reach:look")  # chosen before anything moved
     (before,) = (r for r in rows if r["leg"] == "lid_spot_before")
@@ -4423,38 +4576,29 @@ def test_the_lids_spot_is_chosen_before_the_press_and_the_carry_flies_there_with
     assert (err.error_code, err.recoverable) == ("no_spot", True)
 
 
-def test_the_hand_heads_its_wrist_camera_toward_the_box_from_the_grip_to_the_set_down(ctx):
-    """Owner 2026-12-03: through the grip, the lift, the carry and the set-down the hand's turn keeps its
-    wrist camera on the box's side, heading from where the lid is set down to the box's centre: it trails
-    the lid and never leads into table the scene camera did not map. The set-down comes down so turned at
-    every spot (toward_bowl, press_demo.place_quat); the grip, the press's leaning stroke, turns that far
-    about the knob (carry_turn, turned_about) — its lean kept, the fingers' closing axis level, the pads as
-    far from the knob's axis as they were — so the camera heads at the grip as at the set-down. And on the
-    carry the camera's room is asked where it really is (camera_on_path), not as the disc a hand that may
-    turn any way sweeps: run 20261203-204746 refused every carry with that disc, over the box's middle,
-    100 mm from a 0.6 m cabinet."""
+def test_the_hand_heads_its_wrist_camera_toward_the_box_at_the_set_down(ctx):
+    """Owner 2026-12-03: at the set-down the hand's turn has its wrist camera on the box's side, heading from
+    where the lid is set down to the box's centre: it never leads into table the scene camera did not map.
+    The set-down comes down so turned at every spot (toward_bowl, press_demo.place_quat); the grip closes at
+    the hand's own attitude and the hand turns on the carry, as far as carry_turn says (owner 2026-12-04:
+    the on-flatbot test of the grip and the carry). And on the carry the camera's room is asked where it
+    really is (camera_on_path), not as the disc a hand that may turn any way sweeps: run 20261203-204746
+    refused every carry with that disc, over the box's middle, 100 mm from a 0.6 m cabinet."""
+    from box_opening.geometry import yaw_about_world_z
     from box_opening.perception import clear_table
-    from box_opening.perception.d405 import quat_to_mat
     from box_opening.tasks import press_demo as pd
 
     ctx.model = ContainerModel.load(PINK)
     box = (0.62, -0.08)
     ctx.cpose = ContainerPose(xyz=(*box, 0.16), yaw=0.0)
     stroke = rp.reach_quat(ctx.model, box, 30.0)
-    t0 = [0.57, -0.07, 0.40]  # the tool over the knob, the hand leaning back toward the arm
-    pads = np.asarray(dp.DOWN_CONTACT_TOOL, float)
     for spot in [(0.63, -0.30), (0.85, -0.10), (0.45, -0.12), (0.62, 0.15), (0.40, -0.30)]:
         toward = math.atan2(box[1] - spot[1], box[0] - spot[0])
         d = rlo.toward_bowl(ctx, ContainerPose(xyz=(*spot, 0.16), yaw=0.0))
         assert abs(math.remainder(rlo.camera_heading(pd.place_quat(ctx.model, d)) - toward, 2 * math.pi)) < 1e-9
-        turn = rlo.carry_turn(ctx, stroke, d)
-        quat, t = rlo.turned_about(stroke, t0, box, turn)
-        R = np.asarray(quat_to_mat(*quat), float)
-        assert abs(math.remainder(rlo.camera_heading(quat) - toward, 2 * math.pi)) < 1e-9
-        assert dp._lean_deg(quat) == pytest.approx(dp._lean_deg(stroke), abs=1e-6) and abs(R[2, 0]) < 1e-9
-        was = np.asarray(t0) + np.asarray(quat_to_mat(*stroke), float) @ pads - [*box, 0.0]
-        now = np.asarray(t) + R @ pads - [*box, 0.0]
-        assert np.hypot(*now[:2]) == pytest.approx(np.hypot(*was[:2])) and now[2] == pytest.approx(was[2])
+        # the carry's turn: the gripping hand turned that far about the vertical heads its camera so
+        turned = yaw_about_world_z(list(stroke), rlo.carry_turn(ctx, stroke, d))
+        assert abs(math.remainder(rlo.camera_heading(turned) - toward, 2 * math.pi)) < 1e-9
     # a LeanSpot's hand faces the spot from the arm whatever its yaw: left as it is
     lean = rlo.LeanSpot(xyz=(0.63, -0.30, 0.16), yaw=0.0, lean_deg=20.0)
     assert rlo.toward_bowl(ctx, lean) is lean
@@ -4488,7 +4632,7 @@ def test_nothing_clear_the_scene_camera_sees_still_sets_the_lid_down_at_the_most
 
     monkeypatch.setattr(rlo, "lid_spots", short)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY)
-    assert code == 0 and [names for names, _g in _executions(rec)][-4:] == [LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert code == 0 and [names for names, _g in _executions(rec)][-3:] == [CLOSE + CARRY, RELEASED, HOMED]
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
     assert spot["tier"] == "most room" and spot["xyz"][:2] == pytest.approx([BOX_XY[0] - 0.10, BOX_XY[1] - 0.20])
     out = capsys.readouterr().out
@@ -4513,7 +4657,7 @@ def test_a_spot_home_does_not_plan_from_after_the_set_down_is_passed_over(ctx, m
 
     monkeypatch.setattr(rlo, "plan_home_after", home_after)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY)
-    assert code == 0 and [names for names, _g in _executions(rec)][-4:] == [LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert code == 0 and [names for names, _g in _executions(rec)][-3:] == [CLOSE + CARRY, RELEASED, HOMED]
     assert len(asked) == 2 and not rlo._same_spot(asked[0], asked[1])
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
     assert "home after the set-down" in spot["refused"]
@@ -4524,32 +4668,35 @@ def test_a_spot_home_does_not_plan_from_after_the_set_down_is_passed_over(ctx, m
 def test_what_flies_from_the_lift_s_top_stopped_part_way_holds_the_lid_and_lets_go(
     ctx, monkeypatch, tmp_path, capsys, one_motion
 ):
-    """The clear (and the carry and the set-down with it, the spot chosen ahead) is one goal from the lift's
-    top, the 7th: after the grip's way in, its watched last stretch and the lift. Stopped part way by the
-    driver, the arm holds the lid where it stopped and the springs let go (rp.let_go) once it has: exit 1,
-    nothing more sent — no put-back, no release, no home."""
+    """The clear is one goal from the lift's top, the 7th: after the grip's way in, its watched last stretch and
+    the lift (the spot chosen after the lift); the spot chosen ahead, the lift, the clear, the carry and the
+    set-down are one goal from the close, the 6th (since 2026-12-04: the fingers read on the way up). Stopped
+    part way by the driver, the arm holds the lid where it stopped and the springs let go (rp.let_go) once it
+    has: exit 1, nothing more sent — no put-back, no release, no home."""
+    goal = 6 if one_motion else 7
     code, rec, _chain, rows = _full_flow(
-        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={7: trp.STOPPED}, one_motion=one_motion
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={goal: trp.STOPPED}, one_motion=one_motion
     )
-    assert code == 1 and len(ctx.client.executed) == 7 and ctx.client.lets_go == [7]
+    assert code == 1 and len(ctx.client.executed) == goal and ctx.client.lets_go == [goal]
     assert not [r for r in rows if r["leg"] == "lid_put_back"] and "place:open" not in rec.events
-    way = "lid's way to the table" if one_motion else "clear"
-    assert "STOP: the %s from the lift's top stopped during" % way in capsys.readouterr().out
+    said = "the lid's way from the box to the table" if one_motion else "the clear from the lift's top"
+    assert "STOP: %s stopped during" % said in capsys.readouterr().out
 
 
 def test_a_lift_stopped_part_way_says_the_lid_is_in_the_fingers_and_lets_go(ctx, monkeypatch, tmp_path, capsys):
-    """The lift (the 6th goal) stopped part way by the driver: the fingers are never read at a top, but the
-    knob was held at the close, and the record says the lid is in the fingers before the STOP, as it did
-    with the close and all after it one execution — so the node's result says the lid is still in them and
-    the world state is told the gripper holds it. The springs let go; nothing more flies."""
+    """The lift to the set-down (the 6th goal: one since 2026-12-04) stopped part way by the driver, before the
+    fingers' verdict on the way up: the knob was held at the close, and the record says the lid is in the
+    fingers before the STOP, as it did with the close and all after it one execution — so the node's result
+    says the lid is still in them and the world state is told the gripper holds it. The springs let go;
+    nothing more flies."""
     from box_opening import node
 
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends={6: trp.STOPPED})
     assert code == 1 and len(ctx.client.executed) == 6 and ctx.client.lets_go == [6]
-    assert "lid:clear" not in rec.events and not [r for r in rows if r["leg"] == "lift_top"]
+    assert not [r for r in rows if r["leg"] in ("lift_top", "reach_setdown")]
     assert [r["ok"] for r in rows if r["leg"] == "reach_grip_result"] == [True]
     out = capsys.readouterr().out
-    assert out.index("LID GRIPPED") < out.index("STOP: the lift stopped during lid:lift")
+    assert out.index("LID GRIPPED") < out.index("STOP: the lid's way from the box to the table stopped during ")
     track = node.Tracker("open_box")
     for row in rows:
         track.add(row)
@@ -4800,7 +4947,8 @@ def test_the_client_starts_every_failure_before_the_driver_takes_a_goal_and_none
 
     from box_opening.runtime import client
 
-    src = inspect.getsource(client.PlannerClient.execute)
+    # (the goal is sent by _execute_one since 2026-12-07: execute wraps it for the driver's contact thresholds)
+    src = inspect.getsource(client.PlannerClient._execute_one)
     before, after = src.split("send.get_result_async()", 1)
     said = re.compile(r'info\["message"\] = \(?\s*"([^"]*)"')
     assert len(said.findall(before)) == 6 and all(m.startswith(client.NOT_TAKEN) for m in said.findall(before))
@@ -4921,8 +5069,12 @@ def test_the_hands_turn_to_each_spot_is_counted_from_where_the_arm_holds_the_lid
     hand turning ~1 deg. Joint_7 turned on 1.4 rad, the hand faces 80 deg
     otherwise: the spot still comes down with the wrist camera toward the
     box (owner 2026-12-03; it was the quarter turn nearest where the hand
-    faced), the turn to it said from where the hand faces."""
-    from box_opening.geometry import ang_diff
+    faced), the turn to it said from where the hand faces. (2026-12-07: under
+    the strict spot rules it was written for. The owner's liberal spots of
+    2026-12-04 (5200dcd) offer first a spot beside the box, nearer, where the
+    hand turns its wrist camera toward the box: there the turn said is that
+    spot's own, from where the hand faces.)"""
+    from box_opening.geometry import ang_diff, yaw_about_world_z
     from box_opening.perception import clear_table
     from box_opening.runtime.kinematics import mat_to_quat_xyzw
     from box_opening.tasks import press_demo
@@ -4938,6 +5090,16 @@ def test_the_hands_turn_to_each_spot_is_counted_from_where_the_arm_holds_the_lid
 
     grip = clear_table.hand_yaw(rp.reach_quat(ctx.model, BUTTON_1202[:2], 0.0))
     assert abs(math.degrees(ang_diff(facing(AT_1202_SPOT_LOOK), grip))) < 1.0
+    liberal, said = next(rlo.spot_candidates(ctx, tmap, TABLE_1202, AT_1202_SPOT_LOOK, seeds=(home,)))[::2]
+    own = ang_diff(
+        clear_table.hand_yaw(yaw_about_world_z(ctx.model.press_quat(liberal.xyz), liberal.yaw)),
+        facing(AT_1202_SPOT_LOOK),
+    )
+    assert liberal.yaw == pytest.approx(rlo.toward_bowl(ctx, liberal).yaw)
+    assert "the hand turns %+.0f deg)" % math.degrees(own) in said
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
+    monkeypatch.setattr(rlo, "NO_LAND_CLEAR_M", rlo.NEAREST_CLEAR_M)
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
     drop, tier, says = next(rlo.spot_candidates(ctx, tmap, TABLE_1202, AT_1202_SPOT_LOOK, seeds=(home,)))
     turn = math.degrees(ang_diff(pressing, facing(AT_1202_SPOT_LOOK)))
     assert tier == "clear" and drop.yaw == pytest.approx(rlo.toward_bowl(ctx, drop).yaw) and abs(turn) < 2.0
@@ -5139,30 +5301,27 @@ def test_a_spot_is_the_carry_planned_ahead_s_own_within_a_centimetre_and_the_sam
     assert rlo._spot_key(a) == rlo._spot_key(ContainerPose(xyz=(0.60001, -0.32, 0.3), yaw=2 * math.pi))
 
 
-def test_the_fingers_close_on_the_knob_once_the_arm_stands_still(ctx, monkeypatch, tmp_path):
-    """16:23 2026-10-28: grip:close went out about 30 ms after the way down
-    to the knob "arrived" — its trajectory's clock run out, the arm 2.3 mm
-    off its end. The close now goes out once the arm stands still
-    (Leg.send_when_still): after the way down and the open that rode it,
-    before the fingers move, noted 'still' before grip:close. The watched
-    last stretch down (grip_down) starts from rest so too, noted 'still'
-    before grip:down — the open that rode the way in joined before it
-    (review of 2026-12-02: the fingers open before the hand comes down
-    round the knob). The fingers read at the lift's top wait for no still
-    arm: each reading is the next /joint_states message, the knuckle in
-    every one (fingers_at_rest). Nothing else waits so: home flies in the
-    run's own mode, impedance (core.as_home), so no mode change waits for
-    it."""
+def test_the_fingers_close_on_the_knob_as_the_way_down_ends_and_are_read_on_the_way_up(ctx, monkeypatch, tmp_path):
+    """16:23 2026-10-28: grip:close went out about 30 ms after the way down to the knob "arrived", the arm 2.3 mm
+    off its end, and from then until 2026-12-04 it went out only once the arm stood still (Leg.send_when_still).
+    Owner 2026-12-04 (implement all speed-ups: no standing wait longer than needed): the close goes out as the way
+    down ends — the pads take ~0.3 s from the pre-shape to the knob, longer than the hand's last millimetres of
+    settling — blocking and judged by the grip band as before. The watched last stretch down (grip_down) still
+    starts from rest, noted 'still' before grip:down — the open that rode the way in joined before it (review of
+    2026-12-02). And with the carry planned ahead, the fingers are read as the lift and the clear fly (LiftSlip:
+    the knuckle in every /joint_states message), not standing at the lift's top (LIFT_TOP_STILL_READS there,
+    until then). Nothing else waits so: home flies in the run's own mode, impedance (core.as_home)."""
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)])
     assert code == 0
-    assert [name for name, lg in rec.legs.items() if lg.send_when_still] == ["grip:close"]
-    # after the look, the way in, the way back and the way in to over the knob; then after its last stretch;
-    # at the lift's top, no wait for the arm: LIFT_TOP_STILL_READS fresh readings that agree, no more
-    assert ctx.client.stills == [4, 5] and ctx.client.reads == [6] * rlo.LIFT_TOP_STILL_READS
+    assert [name for name, lg in rec.legs.items() if lg.send_when_still] == []
+    # after the look, the way in, the way back and the way in to over the knob, before its last stretch: no more;
+    # the knuckle read as the close, the lift and all after it went out (the 6th goal) and flew, no more
+    assert ctx.client.stills == [4] and ctx.client.reads and set(ctx.client.reads) <= {5, 6}
+    assert len(ctx.client.reads) < rlo.LIFT_TOP_STILL_READS
     legs = [r["leg"] for r in rows]
     stills = [i for i, name in enumerate(legs) if name == "still"]
-    assert [rows[i]["before"] for i in stills] == ["grip:down", "grip:close"]
-    assert legs.index("grip:open") < stills[0] < legs.index("grip:down") < stills[1] < legs.index("grip:close")
+    assert [rows[i]["before"] for i in stills] == ["grip:down"]
+    assert legs.index("grip:open") < stills[0] < legs.index("grip:down") < legs.index("grip:close")
 
 
 # ---- flatbot's URDF: the five boxes of the owner's brief ------------------------
@@ -5239,7 +5398,9 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     reaches straight down. All of it as well from the posture the look
     takes for the quickest walks where one is quicker (rp.quickest_look,
     run_reach_press's proof; at one of the five): every leg after the look
-    starts from it."""
+    starts from it. (2026-12-07: that posture timed with the eases of
+    2026-12-03, test_reach_press._eases_of_1203: under the owner's faster ones
+    of 2026-12-04 none saves LOOK_POSTURE_GAIN_S at that box.)"""
     from box_opening.runtime.runner import Runner
     from box_opening.tasks import press_demo
 
@@ -5249,6 +5410,7 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     ctx.worlds.table_top_z = LID - 0.10  # the scene camera's table (press_demo.adopt_scene_table)
     if shortest_walk:
         monkeypatch.setattr(rp, "LOOK_POSTURE_BUDGET_S", math.inf)  # every proof, however loaded the machine
+        trp._eases_of_1203(monkeypatch)  # (2026-12-07: the walks timed as they were, for (0.668, -0.33)'s elbow)
     plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True, shortest_walk=shortest_walk)
     assert why is None and plan.tilt_deg == 30
     assert plan.look_leg.goal_joints == pytest.approx(plan.look_joints, abs=1e-9)
@@ -5349,6 +5511,163 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
 
     assert t_clear[2] >= planned_top_z(ctx.model, ctx.cpose) + rp.HOME_CLEAR_M
     assert math.hypot(*t_clear[:2]) < math.hypot(*t_lift[:2])  # back toward the arm
+
+
+def test_on_flatbot_the_grip_closes_at_the_hands_own_yaw_and_the_hand_turns_toward_the_box_on_the_carry(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-04: "instead of turning the gripper towards the box set down angle BEFORE the lid is
+    grasped, turn the gripper AS the lid is being set down". #95 turned the hand about the knob before the
+    close (GRIP_TURN_TRIES) wherever a spot was chosen before the press and a body model asked the turn. Flatbot's
+    own kinematics and body model, a spot chosen beside the box (ctx.lid_spot): the grip from the look pose
+    (solve_grip_way) and the grip the spot's carry is planned from (lift_before_press) close at the press
+    stroke's own attitude; the carry from the clear's end turns the hand from there to the set-down's, its wrist
+    camera toward the box (toward_bowl), its last pose and the set-down's way down so turned; and the carry's
+    path is asked of the hand's body where the turning hand really is (hand_way_refusal, every state from the
+    grip's heading to the set-down's). With the least turn off (CARRY_TURN_LEAST, 2026-12-07): the full turn
+    toward the box's centre, as before (the least turn's own test: ..._the_least_that_keeps_its_wrist_camera_...)."""
+    from box_opening.runtime.kinematics import mat_to_quat_xyzw
+
+    monkeypatch.setattr(rlo, "CARRY_TURN_LEAST", False)
+    chain, cfg, home = trp._on_flatbot(ctx, monkeypatch)
+    _body_on(chain, tmp_path, monkeypatch)
+    assert rlo.camera_on_path()  # (what #95's turn about the knob needed, with a spot chosen)
+    box = FLATBOT_BOXES[1]
+    button = (box[0], box[1], LID)
+    table_z = LID - 0.10
+    ctx.cpose = rp.cpose_for_button(button, 0.0, ctx.model.button_offset)
+    ctx.worlds.table_top_z = table_z
+    plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True)
+    assert why is None
+    way, why, _kind = rp.solve_way_in(ctx, cfg, button, plan.tilt_deg, plan.look_leg.goal_joints)
+    assert way is not None, why
+
+    def heading(q):
+        return rlo.camera_heading(mat_to_quat_xyzw(np.asarray(chain.fk([float(v) for v in q])[0], float)))
+
+    stroke = rlo.camera_heading(way.stroke.quat)
+    monkeypatch.setattr(rp, "_plan_motion", _plan_by_ik(chain, home))
+    plain, q_grip, why = rlo.lift_before_press(ctx, cfg, way.stroke, LID)
+    assert plain is not None, why
+    assert heading(q_grip) == pytest.approx(stroke, abs=1e-4)  # the grip: no turn about the knob
+    q_end = [float(v) for v in plain.legs[-1].goal_joints]
+    _bare(monkeypatch, ctx)  # (no room judged: the tier beside the box)
+    tmap = _standing_ring(box, 0.45, 0.55)  # a low rim round it all: the carry's path is asked of what stands
+    drop, tier, says = next(rlo.spot_candidates(ctx, tmap, table_z, q_end, seeds=(home,)))
+    toward = math.atan2(box[1] - drop.xyz[1], box[0] - drop.xyz[0])
+    turn = rlo.carry_turn(ctx, way.stroke.quat, drop)
+    assert abs(math.degrees(turn)) > 20.0, (tier, says, math.degrees(turn))  # a turn worth the name
+    ctx.lid_spot = rlo.PressSpot(drop, tier, says, tmap, table_z, turn=turn)
+    # the grip from the look pose, a spot chosen: at the stroke's attitude, as the press came down
+    q_held = _held_at_bottom(chain, way.stroke, LID, cfg)
+    back, kind, why = rlo.way_back_legs(ctx, way, q_held)
+    assert kind is None, why
+    lid_z = rlo.grip_lid_z(LID, dp._pads_z(chain, q_held))
+    grip, why = rlo.solve_grip_way(ctx, cfg, button, plan.tilt_deg, back[-1].goal_joints, lid_z)
+    assert grip is not None, why
+    assert grip.stroke.quat == pytest.approx(list(grip.down.quat))
+    assert heading(grip.stroke.legs[-1][1][-1]) == pytest.approx(rlo.camera_heading(grip.down.quat), abs=1e-4)
+    # the carry turns the hand: its path asked where the turning hand is
+    asked = []
+    hand_way = rlo.hand_way_refusal
+
+    def spy(ctx_, tmap_, pts, z):
+        asked.append([heading(q) for q in rlo._path_states(pts)])
+        return hand_way(ctx_, tmap_, pts, z)
+
+    monkeypatch.setattr(rlo, "hand_way_refusal", spy)
+    got, kept, after, why = rlo._carry_before_press(ctx, cfg, way.stroke, drop, tmap, table_z, (plain, q_grip))
+    assert why is None and got == pytest.approx(turn) and kept is not None and after  # (kept for after the press)
+    way_ = rlo.LaterWay.over(ctx, tmap, table_z, table_z, q_end, q_grip=q_grip)
+    asked.clear()
+    carry, why = rlo.plan_carry(ctx, cfg, q_end, drop, way=way_, first=True)
+    assert carry is not None, why
+    pts = [list(p.positions) for p in carry.legs[0].traj.points]
+    assert heading(pts[0]) == pytest.approx(stroke, abs=1e-4)  # from the grip's attitude ...
+    for lg in carry.legs:  # ... to the set-down's: the carry's last pose, the way down and the touch
+        assert math.remainder(heading(lg.goal_joints) - toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert abs(math.remainder(rlo.camera_heading(carry.quat) - toward, 2 * math.pi)) < 1e-6
+    states = asked[-1]  # (the path flown: the planner's, else the walk asked after it)
+    assert states[0] == pytest.approx(stroke, abs=1e-4)
+    assert math.remainder(states[-1] - toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert len(states) > 2  # every state between, as the arm flies them
+
+
+def test_the_spot_before_the_press_is_planned_from_where_the_hold_is_likeliest():
+    """Owner 2026-12-04 (implement all speed-ups): the carry and home planned before the press fly after it only
+    from a grip near the one they were planned from, and the press holds where the pads meet the button. Run 4
+    (12-04 21:31:31): the cameras' top 0.2463 over their table at 0.1495; the pink canister 121 mm tall, the pads
+    meeting its top FINGERS_PAST_MODEL_M past the point the heights go by: the hold expected at 0.2905 (it held
+    them at 0.2850, the hand leaning 5 deg); the cameras' top alone would have put the grip 42.7 mm under the one
+    that went. Where the cameras' top stands higher than the model's, theirs."""
+    ctx_ = SimpleNamespace(model=ContainerModel.load(PINK))
+    stroke = SimpleNamespace(quat=list(trp.DOWN_QUAT))
+    assert rlo.expected_hold_z(ctx_, stroke, 0.2463, 0.1495) == pytest.approx(0.1495 + 0.121 + 0.020)
+    assert rlo.expected_hold_z(ctx_, stroke, 0.3000, 0.1495) == pytest.approx(0.3000 + 0.020)
+    assert rlo.GRIP_AT_EXPECTED_HOLD and rlo.FINGERS_PAST_MODEL_M == pytest.approx(0.020)
+
+
+def test_on_flatbot_the_carry_and_home_planned_before_the_press_fly_from_a_grip_near_theirs_and_are_planned_again(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-04 (implement all speed-ups; run 4 stood 2.2 s at the rise's top while the planner planned
+    again the carry and home choose_spot_before_press had planned). Flatbot's kinematics, a spot beside the box
+    chosen before the press from a grip at the lid L (_carry_before_press: its carry and home kept on
+    ctx.lid_spot). The grip after the press 5 mm higher ends its lift within DRIFT_REPLAN_RAD of where that carry
+    was planned to start: the carry and home fly as planned (CarrySearch, nothing planned) — the carry's path bent
+    onto where the lift now ends and ending where it was planned to, its set-down solved again from there (the
+    touch SETDOWN_PAST_M under where the lid now meets the table), home after it the one planned (5 mm: 19 mrad
+    there). The same grip past a gate narrower than that: planned again, said why (15 mm higher this spot is
+    out of the hand's reach from where that lift ends, and nothing is planned at all)."""
+    from box_opening.geometry import ang_diff
+
+    chain, cfg, home = trp._on_flatbot(ctx, monkeypatch)
+    box = FLATBOT_BOXES[1]
+    button = (box[0], box[1], LID)
+    table_z = LID - 0.10
+    ctx.cpose = rp.cpose_for_button(button, 0.0, ctx.model.button_offset)
+    ctx.worlds.table_top_z = table_z
+    plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True)
+    assert why is None
+    planned, plan_ik = [], _plan_by_ik(chain, home)
+
+    def plan_motion(ctx_, state, name, target, world, speed):
+        planned.append(name)
+        return plan_ik(ctx_, state, name, target, world, speed)
+
+    monkeypatch.setattr(rp, "_plan_motion", plan_motion)
+    plain, q_grip, why = rlo.lift_before_press(ctx, cfg, plan.stroke, LID)
+    assert plain is not None, why
+    q_end = [float(v) for v in plain.legs[-1].goal_joints]
+    tmap = _bare(monkeypatch, ctx)
+    drop, tier, says = next(rlo.spot_candidates(ctx, tmap, table_z, q_end, seeds=(home,)))
+    turn, carry, after, why = rlo._carry_before_press(ctx, cfg, plan.stroke, drop, tmap, table_z, (plain, q_grip))
+    assert why is None and carry is not None and after[0].name == "place:retreat" and len(after) > 1
+    ctx.lid_spot = rlo.PressSpot(drop, tier, says, tmap, table_z, turn=turn, carry=carry, home=after, q_grip=q_grip)
+    eyes = (None, SimpleNamespace(table_z=table_z), SimpleNamespace(top_xyz=None, table_z_scene=None), None)
+    for gate, flies in ((rlo.DRIFT_REPLAN_RAD, True), (0.01, False)):
+        monkeypatch.setattr(rlo, "DRIFT_REPLAN_RAD", gate)
+        dz = 0.005
+        lift, q_g, why = rlo.lift_before_press(ctx, cfg, plan.stroke, LID + dz)
+        assert lift is not None, why
+        q_now = [float(v) for v in lift.legs[-1].goal_joints]
+        off = max(abs(ang_diff(a, b)) for a, b in zip(q_now, q_end, strict=True))
+        planned.clear()
+        got = rlo.CarrySearch(ctx, cfg, eyes, q_now, home=True, q_grip=q_g).start().finish()
+        assert got.carry is not None and got.reused is not None and got.reused["flown"] is flies, (dz, off, got.reused)
+        if not flies:
+            assert off > rlo.DRIFT_REPLAN_RAD and "rad from where the lift now ends" in got.reused["why"]
+            assert planned[:1] == ["lid:carry"]  # planned again, as before
+            continue
+        assert off <= rlo.DRIFT_REPLAN_RAD and got.reused["off_rad"] == pytest.approx(off, abs=1e-3)
+        assert planned == [] and got.plan_s == 0.0 and got.home is not None and got.reused["home"]
+        pts = [list(p.positions) for p in got.carry.legs[0].traj.points]
+        assert pts[0] == pytest.approx(q_now) and pts[-1] == pytest.approx(carry.legs[0].goal_joints)
+        assert [lg.name for lg in got.carry.legs] == ["lid:carry", "place:down", "place:touch"]
+        _quat, contact, _hover = rlo.setdown_poses(ctx, got.drop, held=q_now, q_grip=q_g)
+        z = [float(chain.fk(lg.goal_joints)[1][2]) for lg in got.carry.legs[1:]]
+        assert z == pytest.approx([contact[2] + rlo.SETDOWN_SLOW_M, contact[2] - rlo.SETDOWN_PAST_M], abs=1e-3)
+        assert got.home[0].name == "place:retreat" and got.home[1:] == after[1:]
 
 
 @pytest.mark.parametrize("box", FLATBOT_BOXES, ids=["%.3f,%.2f" % b for b in FLATBOT_BOXES])
@@ -5590,16 +5909,27 @@ def test_the_grips_close_up_is_kept_with_where_the_knob_sits_and_whether_it_held
     ]
 
 
-def test_each_grip_close_is_recorded_once_the_arm_stands_still(ctx, monkeypatch, tmp_path):
-    """The full run's close rides the runner's wait for the arm to stand
-    still (Leg.when_still), and the record says which attempt and whether
-    it held: here a close on air, then the grip once more that held."""
+def test_each_grip_close_is_recorded_as_it_goes_out_nothing_waiting_for_it(ctx, monkeypatch, tmp_path):
+    """The full run's close-up is taken as the close goes out (owner 2026-12-04: diagnostics, nothing stops for
+    it; until then it rode the runner's wait for a still arm, Leg.when_still), and the record says which attempt
+    and whether it held: here a close on air, then the grip once more that held."""
+    shots = []
+    real = rlo._GripShot
+
+    def shot(watcher, model, attempt):
+        shots.append((attempt, len(ctx.client.stills)))
+        return real(watcher, model, attempt)
+
+    monkeypatch.setattr(rlo, "_GripShot", shot)
     code, rec, _chain, rows = _full_flow(
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0), (REGRIP, 9.0)], knuckle=[AIR, KNOB_ON]
     )
-    assert code == 0 and rec.legs["grip:close"].when_still is not None
+    assert code == 0 and rec.legs["grip:close"].when_still is None and not rec.legs["grip:close"].send_when_still
     looks = [(r["attempt"], r["held"], r["why"]) for r in rows if r["leg"] == "grip_close_look"]
     assert looks == [(1, False, "no wrist frame"), (2, True, "no wrist frame")]
+    # one shot a close, taken with no wait for the arm: the only waits are each watched way down's, before it
+    stills = [r["before"] for r in rows if r["leg"] == "still"]
+    assert [a for a, _n in shots] == [1, 2] and stills == ["grip:down", "grip:down"]
 
 
 # ---- the grip straight from the press ---------------------------------------------------
@@ -5646,7 +5976,7 @@ def test_the_grip_straight_from_the_press_takes_the_lid_off_with_no_way_back_and
         *HOME,
     ]
     runs = [names for names, _g in _executions(rec)]
-    assert runs == [["reach:look"], WAY_IN, FROM_PRESS, ["grip:down"], LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert runs == [["reach:look"], WAY_IN, FROM_PRESS, ["grip:down"], CLOSE + CARRY, RELEASED, HOMED]
     planned = {name: at for name, at in rec.plans}
     # the lookahead split over the rise and its top (grip_ahead_rise, grip_ahead_down): the lift and the
     # first spot while the hand rose; the carry and home with the arm at the rise's top, after the rise's
@@ -5684,6 +6014,51 @@ def test_the_grip_straight_from_the_press_takes_the_lid_off_with_no_way_back_and
     assert result["ok"] is True and result["attempt"] == 0
     out = capsys.readouterr().out
     assert "GRIP STRAIGHT FROM THE PRESS" in out and out.rstrip().endswith("arm home")
+
+
+def test_the_grip_from_the_press_comes_down_at_the_grips_speed_then_slowly_in_one_execution_watched_all_the_way(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-04 (implement all speed-ups; run 4 flew all 43 mm of it at TOUCH_SPEED): the grip straight
+    from the press's way down split where its closed pads come down to GRIP_SLOW_OVER_LID_M over the knob's base
+    (split_way_down) — 'grip:approach' at the grip's own speed to there, then 'grip:down' at TOUCH_SPEED — and
+    flown as ONE execution from rest, the same watch on the whole of it: armed GRIP_TOUCH_ARM_M below where the
+    descent starts, ending at the grip's end. A way down that starts at or below that height: all of it slow."""
+    from box_opening.runtime import approach
+    from box_opening.runtime.runner import Runner
+    from box_opening.tasks.press_contact import pads_z
+
+    class Chain:  # the pads at joint_2's value, give or take the tool's own reach
+        def fk(self, q):
+            return np.eye(3), np.array([0.5, 0.0, float(q[1])])
+
+    chain = Chain()
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    cfg = load_press_demo(PINK)
+    reach = pads_z(chain, [0.0] * 7)
+    lid = 0.30
+    down = [[0.0, z - reach, 0.0, 0.0, 0.0, 0.0, 0.0] for z in np.linspace(lid + 0.041, lid - 0.002, 44)]
+    fast, slow = rlo.split_way_down(chain, down, lid + rlo.GRIP_SLOW_OVER_LID_M)
+    assert fast[0] == down[0] and fast[-1] == slow[0] and slow[-1] == down[-1] and len(fast) + len(slow) == 45
+    assert pads_z(chain, slow[0]) <= lid + rlo.GRIP_SLOW_OVER_LID_M < pads_z(chain, fast[-2])
+    assert rlo.split_way_down(chain, slow, lid + rlo.GRIP_SLOW_OVER_LID_M) == (None, slow)  # starts there: all slow
+    ctx.client.live = list(fast[0])
+    runner = Runner(ctx.client, log_dir=tmp_path)
+    res, touch = rlo.grip_down(
+        ctx, runner, chain, slow, list(trp.DOWN_QUAT), rlo._full_world(ctx), 0, fast=(fast, cfg.grip_speed)
+    )
+    assert all(r.ok for r in res) and len(ctx.client.executed) == 1 and ctx.client.exec_starts == [fast[0]]
+    assert ctx.client.stills == [0]  # from rest, as before
+    assert touch.arm_z == pytest.approx(lid + 0.041 - rlo.GRIP_TOUCH_ARM_M) and touch.end_z == pytest.approx(
+        lid - 0.002
+    )
+    rows = [json.loads(line) for f in sorted(tmp_path.glob("run-*.jsonl")) for line in open(f)]
+    names = [r["leg"] for r in rows if r.get("kind") == "motion"]
+    assert names == ["grip:approach", "grip:down"]  # one execution, a row each
+    speeds = {r["leg"]: r["speed"] for r in rows if r.get("kind") == "motion"}
+    assert speeds == {"grip:approach": cfg.grip_speed, "grip:down": dp.TOUCH_SPEED}
+    (watched,) = (r for r in rows if r["leg"] == "grip_watch")
+    assert watched["fast_mm"] == pytest.approx(1000 * (lid + 0.041 - pads_z(chain, slow[0])), abs=0.1)
 
 
 def test_the_grip_from_the_press_is_up_and_down_the_strokes_line(ctx, monkeypatch):
@@ -5914,7 +6289,9 @@ def _meets(ctx, monkeypatch, above):
     """Each grip's watched way down (grip_down) meeting something `above` in turn — how far over its planned
     end (m), None: nothing — and cut there: the watch says so at its first poll and the fake client ends that
     goal "stopped", as the real one does once the reference reaches the cut. The set-down's watches as they
-    are. Returns the watches made, in order."""
+    are. Returns the watches made, in order. (2026-12-07: _full_flow polls a stop_when at the motion's first
+    sample too since 0ff866c, as the real client does; a real grip watch is armed GRIP_TOUCH_ARM_M below where
+    the descent starts and meets nothing there, so neither does this one: it meets at its first poll after.)"""
     from box_opening.tasks import press_contact
 
     made, left = [], list(above)
@@ -5929,6 +6306,8 @@ def _meets(ctx, monkeypatch, above):
         def __call__(self, progress):
             if self.final or self.meet is None:
                 return super().__call__(progress)
+            if progress <= 0.0:
+                return False  # (not yet armed: the descent's first sample)
             if self.contact is None:
                 self.contact, self.how, self.detected_t = (0.4, self.end_z + self.meet, 0.004), "fast", 0.45
                 self.stop_z, self.f_stop, self.stopped_frac = self.contact[1], progress, progress
@@ -6112,7 +6491,7 @@ def test_the_grip_from_the_look_pose_flies_its_last_stretch_on_its_own_to_the_sa
         ), name
     runs_off, runs_on = [n for n, _g in _executions(off)], [n for n, _g in _executions(on)]
     assert GRIP in runs_off and GRIP not in runs_on and GRIP[:-1] in runs_on and ["grip:down"] in runs_on
-    assert LIFTED in runs_off and CLEAR + CARRY in runs_off and LIFTED in runs_on and CLEAR + CARRY in runs_on
+    assert CLOSE + CARRY in runs_off and CLOSE + CARRY in runs_on
     assert len(sent_on) == len(sent_off) + 1  # one more goal: the last stretch's own
     watch = on.legs["grip:down"].stop_when
     i = next(n for n, s in enumerate(sent_on) if s[0] is watch)
@@ -6204,15 +6583,15 @@ def _pushed_at_the_close(ctx, monkeypatch, by=0.05):
     the joints it stands at then."""
     from box_opening.runtime.runner import Runner
 
-    real, at = Runner.wait_still, []
+    real, at = Runner._run_gripper, []
 
-    def wait_still(self, before):
-        if before == "grip:close" and not at:
+    def close(self, leg):  # as the close goes out (no wait for a still arm before it since 2026-12-04)
+        if leg.name == "grip:close" and not at:
             ctx.client.live[3] += by
             at.append(list(ctx.client.live))
-        return real(self, before)
+        return real(self, leg)
 
-    monkeypatch.setattr(Runner, "wait_still", wait_still)
+    monkeypatch.setattr(Runner, "_run_gripper", close)
     return at
 
 
@@ -6227,7 +6606,7 @@ def test_a_lift_planned_ahead_that_no_longer_starts_where_the_arm_stands_after_t
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)])
     assert code == 0
     closed = rec.events.index("grip:close")
-    assert rec.events[closed:] == [*LIFTED, "lid:lift", "lid:clear", "spot-stop", *CARRY, *HOME]
+    assert rec.events[closed:] == [*CLOSE, *CARRY, "lid:lift", "lid:clear", "spot-stop", *CARRY, *HOME]
     assert rec.legs["lid:lift"].traj.points[0].positions == pytest.approx(at[0])  # from where the arm stands
     assert rec.events.count("grip:close") == 1  # closed once: the knob still held
     assert [r["ok"] for r in rows if r["leg"] == "reach_grip_result"] == [True]
@@ -6250,8 +6629,9 @@ def test_a_lid_that_slips_out_on_a_lift_planned_again_after_the_close_is_read_at
     assert code == 0
     closed = rec.events.index("grip:close")
     opened = ["grip:open"] if top < AIR else []
-    assert rec.events[closed : closed + 3] == [*LIFTED, "lid:lift"]  # refused, then planned again
-    assert rec.events[closed + 3 : closed + 3 + len(opened) + len(BACK_OUT) + 1] == [
+    # the one motion from the close refused at the lift, then the lift planned again, alone
+    assert rec.events[closed : closed + 7] == [*CLOSE, *CARRY, "lid:lift"]
+    assert rec.events[closed + 7 : closed + 7 + len(opened) + len(BACK_OUT) + 1] == [
         *opened,
         *BACK_OUT,
         "aim:reach-regrip",
@@ -6639,18 +7019,19 @@ def test_the_watch_row_says_where_the_wait_for_rest_before_the_way_down_timed_ou
 
 def test_with_grip_touch_off_every_grip_flies_as_before_it_was_watched(ctx, monkeypatch, tmp_path):
     """GRIP_TOUCH off, the owner's way back in one line: the grip straight from the press comes down unwatched,
-    hosting the carry and home; no wait for the arm to stand still before it, no watch notes."""
+    hosting the carry and home; no wait for the arm to stand still before it (nor, since 2026-12-04, before
+    the close), no watch notes."""
     monkeypatch.setattr(rlo, "GRIP_TOUCH", False)
     sent = _goals(ctx, monkeypatch)
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], from_press=True)
     assert code == 0
     runs = [names for names, _g in _executions(rec)]
-    assert runs == [["reach:look"], WAY_IN, FROM_PRESS, ["grip:down"], LIFTED, CLEAR + CARRY, RELEASED, HOMED]
+    assert runs == [["reach:look"], WAY_IN, FROM_PRESS, ["grip:down"], CLOSE + CARRY, RELEASED, HOMED]
     down = rec.legs["grip:down"]
     assert down.stop_when is None
     assert [s[1] for s in sent if s[2] == pytest.approx(down.traj.points[0].positions)][-1] is True  # it hosts
     assert not [r for r in rows if r["leg"] in ("grip_watch", "grip_touch")]
-    assert [r["before"] for r in rows if r["leg"] == "still"] == ["grip:close"]
+    assert [r["before"] for r in rows if r["leg"] == "still"] == []
 
 
 def test_a_hand_that_did_not_rise_clear_of_the_knob_does_not_come_down_on_it(ctx, monkeypatch, tmp_path, capsys):
@@ -6688,7 +7069,8 @@ def test_a_grip_from_the_press_on_air_goes_back_to_the_look_pose_and_grips_from_
         "hold",
         *FROM_PRESS,
         "grip:down",
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK,
         "aim:reach-after",
         *GRIP,
@@ -6719,7 +7101,8 @@ def test_a_knob_not_up_after_the_grip_from_the_press_is_pressed_once_more_from_t
         *press,
         *FROM_PRESS,
         "grip:down",
-        *LIFTED,
+        *CLOSE,
+        *CARRY,
         *BACK,
         "aim:reach-after",
         "aim:reach-after",
@@ -6770,7 +7153,7 @@ def test_check_open_off_takes_the_box_for_open_after_the_press_and_on_looks_and_
     )
     assert code == 0
     press = [*WAY_IN, "hold"]
-    missed = [*FROM_PRESS, "grip:down", *LIFTED, *BACK]
+    missed = [*FROM_PRESS, "grip:down", *CLOSE, *CARRY, *BACK]
     lid_off = [*GRIP, *CLOSE, *CARRY, *HOME]
     out = capsys.readouterr().out
     if check_open:
@@ -7335,11 +7718,13 @@ def test_run_1s_spot_in_front_of_the_tables_edge_is_no_longer_a_spot(monkeypatch
     lid_r = 0.5 * m.lid_dims[0]
     old = ContainerPose(xyz=(*flown.RUN1_SPOT, flown.RUN1_TABLE_Z), yaw=0.0)
     assert "past where it may on the table the cameras measured (x 0.64..1.15" in rlo.spot_off_table(ctx, tmap, old)
-    ctx.worlds.table_extent = None  # ... and by the map alone
-    assert "did not see" in rlo.spot_off_table(ctx, tmap, old)
+    ctx.worlds.table_extent = None  # ... and by the map alone: past where it saw the table end (2026-12-04: an
+    # unseen cell refuses nothing, clear_table.UNSEEN_REFUSES)
+    assert "past where it may on the table the cameras measured" in rlo.spot_off_table(ctx, tmap, old)
     ctx.worlds.table_extent = flown.RUN1_EXTENT
     x0, x1, y0, y1 = rlo.spot_zone(m, ctx.cpose, ctx.worlds, tmap)
-    assert x0 >= 0.64 + lid_r + 0.03 - 0.02 and x1 == pytest.approx(flown.RUN1_BOX_XY[0])  # it was 0.28..0.65
+    # it was 0.28..0.65; behind the box too since 2026-12-04 (LIBERAL_SPOTS), as far as the measured table
+    assert x0 >= 0.64 + lid_r + 0.03 - 0.02 and x1 > flown.RUN1_BOX_XY[0]
     passed = rlo.SpotsPassed()
     offered = list(
         rlo.spot_candidates(ctx, tmap, flown.RUN1_TABLE_Z, flown.RUN1_Q_CLEAR, reach=lambda *a: None, passed=passed)
@@ -7408,14 +7793,17 @@ def test_a_box_inside_the_bench_s_reach_band_is_searched_round_as_before():
     bare = _standing_ring((0.45, -0.25), 5.0, 6.0)
     x0, x1, y0, y1 = rlo.spot_zone(m, cpose, SimpleNamespace(table_extent=None), bare)
     reach = pd.lid_place_min_clear(m) + 0.20
-    assert (x0, x1) == pytest.approx(pd.DROP_X_M) and y1 == pytest.approx(-0.25 + reach)
+    # behind the box too since 2026-12-04 (LIBERAL_SPOTS: as far as its reach ring; it was DROP_X_M's 0.65)
+    assert (x0, x1) == pytest.approx((pd.DROP_X_M[0], 0.45 + reach)) and y1 == pytest.approx(-0.25 + reach)
     assert ((x0 - pd.DROP_X_M[0]) / 0.02) % 1.0 == pytest.approx(0.0, abs=1e-6)
     assert (((y0 - (-0.25 - pd.CLEAR_SPOTS_Y_M)) / 0.02 + 0.5) % 1.0) - 0.5 == pytest.approx(0.0, abs=1e-6)
     # a box past the band: as far out as the box itself, on the table the fix measured
     far = ContainerPose(xyz=(0.78, -0.13, 0.0), yaw=0.0)
     bare = _standing_ring((0.78, -0.13), 5.0, 6.0)
     zone = rlo.spot_zone(m, far, SimpleNamespace(table_extent=(0.64, 1.15, -0.64, 0.21)), bare)
-    assert zone[0] >= 0.64 + 0.0525 + 0.03 - 0.02 and zone[1] == pytest.approx(0.78) and zone[3] <= 0.21 - 0.0825
+    assert (
+        zone[0] >= 0.64 + 0.0525 + 0.03 - 0.02 and zone[1] == pytest.approx(1.15 - 0.0825) and zone[3] <= 0.21 - 0.0825
+    )
 
 
 def test_the_table_the_set_down_goes_by_is_the_cameras_moved_by_where_the_fingers_hold_the_lid(monkeypatch, capsys):
@@ -8183,7 +8571,7 @@ def test_the_set_down_hosts_no_planning_home_is_planned_before_it_or_while_the_r
     flown_ = [tuple(names) for names, gains in _executions(rec) for _goal in gains]
     assert len(flown_) == len(hosted)
     by = dict(zip(flown_, hosted, strict=True))
-    setdown = tuple(CLEAR + CARRY) if one_motion else tuple(CARRY)
+    setdown = tuple(CLOSE + CARRY) if one_motion else tuple(CARRY)
     assert setdown in by and by[setdown] is False  # the watch is polled from the execution's first sample
     home_planned = [at for name, at in rec.plans if name == "home"][-1]
     if one_motion:
@@ -9005,7 +9393,9 @@ def test_past_every_tier_the_whole_measured_table_is_gone_through_nearest_the_ha
         isinstance(d, rlo.LeanSpot) and d.lean_deg == rlo.SETDOWN_LEAN_DEG for d in leaning
     )
     assert "past every spot straight down: the hand leaning 20 deg" in wide[48][2] and passed.tilted > 0
-    # a table with no more places than a pass asks the reach of: every one of them that passes, in order
+    # a table with no more places than a pass asks the reach of: every one of them that passes, in order — its
+    # room asked as before 2026-12-04, unseen cells refusing (clear_table.UNSEEN_REFUSES): the 'tight' count
+    monkeypatch.setattr(rlo.clear_table, "UNSEEN_REFUSES", True)
     small = _standing_ring((bx, by), 5.0, 6.0)
     X, Y = small.centres()
     seen = (np.abs(X - (bx + 0.35)) < 0.18) & (np.abs(Y - by) < 0.18)  # a patch of table 0.36 m across
@@ -9999,8 +10389,15 @@ def test_on_run_1s_map_the_carry_to_every_further_spot_is_the_walk_where_the_joi
     the cameras' top, 23 mm under the lid's top as the fingers took it: since 2026-11-30 they go by that
     (box_top_z), and the canister alone no longer refuses it. And the
     further spots are fewer than they were: three of the six the first version offered had the leaning
-    hand come down within a finger of what stands 55-65 mm tall beside them."""
+    hand come down within a finger of what stands 55-65 mm tall beside them. Replayed under the strict spot
+    rules it was written for (the liberal ones of 2026-12-04 offer this map 19 more, nearer, spots: another test's)."""
     from conftest import leg as make_leg
+
+    from box_opening.perception import clear_table
+
+    monkeypatch.setattr(rlo, "LIBERAL_SPOTS", False)
+    monkeypatch.setattr(rlo, "NO_LAND_CLEAR_M", rlo.NEAREST_CLEAR_M)
+    monkeypatch.setattr(clear_table, "UNSEEN_REFUSES", True)
 
     from box_opening.runtime import approach
     from box_opening.runtime.kinematics import ArmChain
@@ -11107,3 +11504,643 @@ def test_after_a_look_again_the_aims_go_by_the_look_agains_lid_not_the_first_loo
         ("reach-aim", again[2], again[:2], {}),
         ("reach-recheck", again[2], again[:2], {}),
     ]
+
+
+# ---- 2026-12-04: liberal spots, the microwave's top ---------------------------------------------------------
+
+
+def test_a_spot_right_beside_the_box_is_taken_over_the_counters_depth_holes(ctx, monkeypatch):
+    """Owner 2026-12-04: "we need to be very liberal with where we can place the lid. it can be placed right next
+    to, behind, or to the side of the box, as long as the arm doesn't collide with anything." Runs
+    20261204-212019 and -212440 ended before the press with every spot near the box "on N cm2 the cameras did not
+    see": the white glossy counter's depth holes. A hole beside the box (on its left, seen from the arm) refuses
+    nothing now (clear_table.UNSEEN_REFUSES off): the first spot offered is the nearest the box on that side, over
+    the hole, outside the 20 mm no-land ring, with room for the hand from the box. Where unseen cells refuse, as
+    before, no spot over the hole is offered."""
+    from box_opening.perception import clear_table as ct
+    from box_opening.runtime import approach
+
+    monkeypatch.setattr(approach, "_chain", lambda: _Chain())
+    ctx.model = ContainerModel.load(PINK)
+    bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
+    n, cell = 70, 0.02
+    x0, y0 = bx - n * cell / 2, by - n * cell / 2
+    X, Y = np.meshgrid(x0 + (np.arange(n) + 0.5) * cell, y0 + (np.arange(n) + 0.5) * cell, indexing="ij")
+    tall = np.where(np.hypot(X - bx, Y - by) <= 0.0525, 0.121, np.nan)  # the box
+    hole = np.hypot(X - bx, Y - (by + 0.20)) < 0.08  # beside it, on its left: no depth
+    tmap = ct.TableMap(x0, y0, cell, tall, ~hole, np.zeros((n, n), bool), (bx, by))
+
+    def first():
+        return next(rlo.spot_candidates(ctx, tmap, -0.07, [0.0] * 7, reach=lambda *a: None))
+
+    drop, tier, _says = first()
+    lid_r = 0.5 * max(ctx.model.lid_dims[:2])
+    under = np.hypot(X - drop.xyz[0], Y - drop.xyz[1]) < lid_r
+    assert tier == "clear" and rlo.SIDES[rlo.spot_side(ctx.cpose, drop.xyz)] == "beside the box"
+    assert (under & hole).sum() >= 3  # over the hole
+    assert 0.0 < rlo.box_clearance(ctx, drop) and math.hypot(drop.xyz[0] - bx, drop.xyz[1] - by) < 0.25
+    monkeypatch.setattr(ct, "UNSEEN_REFUSES", True)  # as before 2026-12-04: no spot over the hole
+    drop, _tier, _says = first()
+    assert not (np.hypot(X - drop.xyz[0], Y - drop.xyz[1]) < lid_r + 0.015)[hole].any()
+
+
+def _microwave_seen(front_x=0.60, y0=-1.20, y1=-0.90, rise=0.26, table_z=TABLE_Z):
+    """A MicrowaveSeen as the scene fix keeps it: a microwave whose front stands at `front_x` from y `y0` to `y1`,
+    its top `rise` over the counter, outlined (its mask's columns) by a scene camera 0.21 m over the counter in
+    front of it, looking along +x (the demo kitchen's, under the top)."""
+    from box_opening.perception.scene_source import MicrowaveSeen
+
+    cam = np.array([0.20, 0.5 * (y0 + y1), table_z + 0.21])
+    R = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])  # columns: image right, down, forward
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, cam
+    k = np.array([[300.0, 0.0, 320.0], [0.0, 300.0, 200.0], [0.0, 0.0, 1.0]])
+
+    def pixel(p):
+        c = R.T @ (np.asarray(p, float) - cam)
+        return k[0, 0] * c[0] / c[2] + k[0, 2], k[1, 1] * c[1] / c[2] + k[1, 2]
+
+    cols = []
+    for y in np.linspace(y1, y0, 40):
+        u, vb = pixel((front_x, y, table_z))
+        _u, vt = pixel((front_x, y, table_z + rise))
+        cols.append((u, vt, vb))
+    return MicrowaveSeen(np.array(cols), k, T, np.zeros((0, 3), np.float32), True, 0.9, (0.0, 0.0, 640.0, 400.0))
+
+
+def test_where_the_counter_has_no_spot_the_lid_goes_on_top_of_the_microwave(ctx, monkeypatch, tmp_path, capsys):
+    """Owner 2026-12-04: "if it fails to find a spot for the lid, we need to just make it set the lid on top of
+    the microwave. the microwave will ALWAYS be to the right of the box and will always be open. the scene camera
+    will always see it too." No spot on the counter has a carry that plans (here: none offered at all): the top of
+    the microwave the scene segmenter boxed, found from its outline over the counter the camera measured
+    (clear_table.microwave_top), is the lid's spot, chosen before the press; the carry goes there, and the set-down
+    goes by the top's height as a counter spot's goes by the table (chosen_spot: the top as far over the table the
+    set-down goes by as the cameras put it)."""
+    monkeypatch.setattr(rlo, "spot_candidates", lambda *a, **k: iter(()))
+    monkeypatch.setattr(rlo, "wider_candidates", lambda *a, **k: iter(()))
+    code, rec, _chain, rows = _full_flow(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        [(BUTTON, 0.4), (UP, 9.0)],
+        extent=ROOMY,
+        scene=_table(),
+        spot_before=True,
+        microwave=_microwave_seen(),
+    )
+    out = capsys.readouterr().out
+    assert code == 0, out[-2000:]
+    (before,) = (r for r in rows if r["leg"] == "lid_spot_before")
+    (spot,) = (r for r in rows if r["leg"] == "lid_spot")
+    top_z = TABLE_Z + 0.26
+    assert before["why"] is None and before["tier"] == "the microwave"
+    assert before["xyz"][2] == pytest.approx(top_z, abs=0.005) and spot["xyz"] == pytest.approx(before["xyz"], abs=1e-3)
+    x, y = before["xyz"][:2]
+    lid_r = 0.5 * max(ctx.model.lid_dims[:2])
+    assert x >= 0.60 + lid_r + 0.04 - 0.005 and -1.20 + lid_r < y < -0.90 - lid_r  # on its top, behind its front
+    assert (
+        "LID SPOT: none on the counter — on top of the microwave at [%.2f, %.2f], its top at %.3f"
+        % (
+            x,
+            y,
+            before["xyz"][2],
+        )
+        in out
+    )
+    _kind, hover, _quat = rec.legs["lid:carry"].target
+    assert hover[2] > top_z + ctx.model.lid_dims[2]  # the carry comes over the top, not into it
+    assert [r for r in rows if r["leg"] == "spot_map"]  # the map it judged, kept for a replay
+
+
+def test_with_no_microwave_seen_and_no_spot_on_the_counter_the_run_ends_before_the_press(
+    ctx, monkeypatch, tmp_path, capsys
+):
+    """The fallback's own end: no spot on the counter and no microwave boxed by the scene segmenter — the run ends
+    before the arm reaches out (no_spot), nothing pressed, the line saying why for both."""
+    from box_opening import node
+
+    monkeypatch.setattr(rlo, "spot_candidates", lambda *a, **k: iter(()))
+    monkeypatch.setattr(rlo, "wider_candidates", lambda *a, **k: iter(()))
+    sent = len(ctx.client.executed)
+    code, rec, _chain, rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), spot_before=True
+    )
+    assert code == 1 and rec.events == [] and len(ctx.client.executed) == sent and ctx.lid_spot is None
+    (before,) = (r for r in rows if r["leg"] == "lid_spot_before")
+    assert before["xyz"] is None and before["why"].endswith(
+        "on top of the microwave: the scene segmenter boxed no microwave"
+    )
+    out = capsys.readouterr().out
+    assert "STOP: no spot for the lid on the table the scene camera measured (" in out
+    assert "on top of the microwave: the scene segmenter boxed no microwave" in out
+    err = node.error_for("open_box", code, out.splitlines())
+    assert (err.error_code, err.recoverable) == ("no_spot", True)
+
+
+# ---- 2026-12-07: the least turn on the carry (item 20) ---------------------------------------------------------
+
+
+def test_the_least_turn_keeps_the_wrist_camera_within_the_cone_of_the_box_nearest_the_hands_own_heading(ctx):
+    """THE LEAST TURN ON THE CARRY: the set-down's yaw that heads the wrist camera nearest the hand's own heading at
+    the grip within CARRY_TURN_CONE_DEG of the box's centre — the grip's own where it is inside that cone (no turn),
+    else the cone's edge on the grip's side; the cone the camera's body's own half-angle (atan 50/85)."""
+    from box_opening.tasks import press_demo as pd
+
+    assert rlo.CARRY_TURN_LEAST and rlo.CARRY_TURN_CONE_DEG == pytest.approx(math.degrees(math.atan2(0.05, 0.085)))
+    ctx.model = ContainerModel.load(PINK)
+    box = (0.62, -0.08)
+    ctx.cpose = ContainerPose(xyz=(*box, 0.16), yaw=0.0)
+    cone = math.radians(rlo.CARRY_TURN_CONE_DEG)
+    for spot in [(0.63, -0.30), (0.85, -0.10), (0.45, -0.12), (0.62, 0.15)]:
+        d = rlo.toward_bowl(ctx, ContainerPose(xyz=(*spot, 0.16), yaw=0.0))
+        toward = math.atan2(box[1] - spot[1], box[0] - spot[0])
+        for off_deg in (-170.0, -90.0, -31.0, -10.0, 0.0, 25.0, 60.0, 179.0):
+            grip = toward + math.radians(off_deg)
+            yaw, full = rlo.least_turn_yaw(ctx, grip, d)
+            assert full == pytest.approx(d.yaw)  # the full turn: toward_bowl's
+            got = rlo.camera_heading(pd.place_quat(ctx.model, ContainerPose(xyz=d.xyz, yaw=yaw)))
+            off = math.remainder(got - toward, 2 * math.pi)
+            assert abs(off) <= cone + 1e-9
+            if abs(math.radians(off_deg)) <= cone:
+                assert math.remainder(got - grip, 2 * math.pi) == pytest.approx(0.0, abs=1e-9)  # no turn at all
+            else:  # the cone's edge on the grip's side: the least turn there
+                assert off == pytest.approx(math.copysign(cone, math.remainder(math.radians(off_deg), 2 * math.pi)))
+
+
+def _flatbot_spot_beside(ctx, monkeypatch, tmp_path):
+    """The on-flatbot test's setup (..._turns_toward_the_box_on_the_carry): flatbot's kinematics and body model, a
+    spot beside the box from where the lift before the press ends. Returns a namespace of it."""
+    from box_opening.runtime.kinematics import mat_to_quat_xyzw
+
+    chain, cfg, home = trp._on_flatbot(ctx, monkeypatch)
+    _body_on(chain, tmp_path, monkeypatch)
+    box = FLATBOT_BOXES[1]
+    button = (box[0], box[1], LID)
+    table_z = LID - 0.10
+    ctx.cpose = rp.cpose_for_button(button, 0.0, ctx.model.button_offset)
+    ctx.worlds.table_top_z = table_z
+    plan, why = rp.plan_reach(ctx, cfg, button, home, depth=True)
+    assert why is None
+    way, why, _kind = rp.solve_way_in(ctx, cfg, button, plan.tilt_deg, plan.look_leg.goal_joints)
+    assert way is not None, why
+
+    def heading(q):
+        return rlo.camera_heading(mat_to_quat_xyzw(np.asarray(chain.fk([float(v) for v in q])[0], float)))
+
+    monkeypatch.setattr(rp, "_plan_motion", _plan_by_ik(chain, home))
+    plain, q_grip, why = rlo.lift_before_press(ctx, cfg, way.stroke, LID)
+    assert plain is not None, why
+    q_end = [float(v) for v in plain.legs[-1].goal_joints]
+    _bare(monkeypatch, ctx)
+    tmap = _standing_ring(box, 0.45, 0.55)
+    drop, tier, says = next(rlo.spot_candidates(ctx, tmap, table_z, q_end, seeds=(home,)))
+    toward = math.atan2(box[1] - drop.xyz[1], box[0] - drop.xyz[0])
+    stroke = rlo.camera_heading(way.stroke.quat)
+    later = rlo.LaterWay.over(ctx, tmap, table_z, table_z, q_end, q_grip=q_grip)
+    return SimpleNamespace(
+        chain=chain, cfg=cfg, home=home, way=way, plain=plain, q_grip=q_grip, q_end=q_end, tmap=tmap,
+        table_z=table_z, drop=drop, tier=tier, says=says, toward=toward, stroke=stroke, heading=heading, later=later,
+    )  # fmt: skip
+
+
+def test_on_flatbot_the_carry_turns_the_hand_the_least_that_keeps_its_wrist_camera_toward_the_box(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-07 (item 20; 2026-10-29 12:02: a 91 deg turn, 6.0 s of a 7.8 s carry). Flatbot, the spot beside
+    the box the full-turn test sets down at: the carry from the grip sets the lid down with the wrist camera at the
+    heading nearest the grip's within the cone of the box (the cone's edge on the grip's side), every pose of its way
+    down so turned, its path asked of the turning hand where it really is; the turn on it much less than the full
+    one; Carry.turn says so, and the spot before the press keeps it (its turn, its row)."""
+    s = _flatbot_spot_beside(ctx, monkeypatch, tmp_path)
+    full = math.remainder(s.toward - s.stroke, 2 * math.pi)
+    assert abs(math.degrees(full)) > 40.0  # a turn the cone saves something of
+    carry, why = rlo.plan_carry(ctx, s.cfg, s.q_end, s.drop, way=s.later, first=True)
+    assert carry is not None, why
+    cone = math.radians(rlo.CARRY_TURN_CONE_DEG)
+    edge = s.toward - math.copysign(cone, full)  # the cone's edge nearest the grip's heading
+    for lg in carry.legs:
+        assert math.remainder(s.heading(lg.goal_joints) - edge, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    turn = carry.turn
+    assert turn["least"] is True and turn["why"] is None and turn["cone_deg"] == pytest.approx(30.5, abs=0.1)
+    assert turn["full_deg"] == pytest.approx(math.degrees(full), abs=0.5)
+    assert turn["turn_deg"] == pytest.approx(math.degrees(full) - math.copysign(rlo.CARRY_TURN_CONE_DEG, full), abs=0.5)
+    assert carry.drop.yaw != pytest.approx(s.drop.yaw)  # the spot as set down: the least turn's yaw
+    # before the press: that turn, kept with the carry for after it
+    got, kept, after, why = rlo._carry_before_press(
+        ctx, s.cfg, s.way.stroke, s.drop, s.tmap, s.table_z, (s.plain, s.q_grip)
+    )
+    assert why is None and kept is not None and kept.turn["least"]
+    assert math.degrees(got) == pytest.approx(turn["turn_deg"], abs=0.5)
+
+
+@pytest.mark.parametrize("refuse", ["room", "unseen", "reach", "planner", "path"])
+def test_on_flatbot_where_the_least_turn_is_refused_the_carry_turns_all_the_way_as_before(
+    ctx, monkeypatch, tmp_path, refuse
+):
+    """Each of the least turn's checks refusing it, the full turn, planned as before (the camera heading at the box's
+    centre at the set-down), Carry.turn saying why not the least: the room at the spot turned the least
+    (clear_table.clearance), the camera over cells the cameras did not see (camera_unseen), the hand's reach
+    there (drop_reachable), the planner refusing its carry, and the checks along the flown path (LaterWay.path,
+    the hand turning less ending nearer what stands)."""
+    from box_opening.perception import clear_table
+
+    s = _flatbot_spot_beside(ctx, monkeypatch, tmp_path)
+    full_yaw = s.drop.yaw
+
+    def lesser(yaw):
+        return abs(math.remainder(float(yaw) - float(full_yaw), 2 * math.pi)) > 1e-3
+
+    if refuse == "room":
+        real = clear_table.clearance
+
+        def clearance(tmap, xy, quat, lid_r, tips_h, near_m=0.25):
+            got = real(tmap, xy, quat, lid_r, tips_h, near_m)
+            # the hand turned other than all the way: 5 mm nearer what stands than the wrist camera may come
+            off = abs(math.remainder(rlo.camera_heading(quat) - s.toward, 2 * math.pi)) > 1e-3
+            return (-0.005, "the wrist camera") if off else got
+
+        monkeypatch.setattr(clear_table, "clearance", clearance)
+        said = "nearer what stands"
+    elif refuse == "unseen":
+        monkeypatch.setattr(rlo, "camera_unseen", lambda tmap, xy, quat: 4)
+        said = "the cameras did not see"
+    elif refuse == "reach":
+        reach = rlo.drop_reachable
+        monkeypatch.setattr(
+            rlo,
+            "drop_reachable",
+            lambda ctx_, d, q, *a, **k: "no straight-down hand reaches it"
+            if lesser(d.yaw)
+            else reach(ctx_, d, q, *a, **k),
+        )
+        said = "no straight-down hand reaches it"
+    elif refuse == "planner":
+        plan = rp._plan_motion
+
+        def plan_motion(ctx_, state, name, target, world, speed):
+            if name == "lid:carry" and target[0] == "pose":
+                off = abs(math.remainder(rlo.camera_heading(target[2]) - s.toward, 2 * math.pi)) > 1e-3
+                if off:
+                    raise RuntimeError("planning failed for lid:carry: MotionGenStatus.IK_FAIL")
+            return plan(ctx_, state, name, target, world, speed)
+
+        monkeypatch.setattr(rp, "_plan_motion", plan_motion)
+        said = "IK_FAIL"
+    else:
+        real_path = s.later.path
+
+        def path(pts):
+            off = abs(math.remainder(s.heading(pts[-1]) - s.toward, 2 * math.pi)) > 5e-3
+            return "the wrist camera would pass 3 mm inside what it must keep" if off else real_path(pts)
+
+        s.later.path = path
+        said = "the wrist camera would pass 3 mm inside"
+    carry, why = rlo.plan_carry(ctx, s.cfg, s.q_end, s.drop, way=s.later, first=True)
+    assert carry is not None, why
+    for lg in carry.legs:  # the full turn, as before: the camera heading at the box's centre
+        assert math.remainder(s.heading(lg.goal_joints) - s.toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert carry.turn["least"] is False and said in carry.turn["why"]
+    assert carry.turn["turn_deg"] == carry.turn["full_deg"] and carry.drop.yaw == pytest.approx(full_yaw)
+
+
+def test_with_the_least_turn_off_or_from_one_spot_to_the_next_the_carry_turns_all_the_way(ctx, monkeypatch, tmp_path):
+    """CARRY_TURN_LEAST off: the full turn, Carry.turn saying it is off; a carry from where a set-down left the lid
+    (`held`: one spot to the next) is not asked it at all (Carry.turn None), as before."""
+    s = _flatbot_spot_beside(ctx, monkeypatch, tmp_path)
+    monkeypatch.setattr(rlo, "CARRY_TURN_LEAST", False)
+    carry, why = rlo.plan_carry(ctx, s.cfg, s.q_end, s.drop, way=s.later, first=True)
+    assert carry is not None, why
+    assert math.remainder(s.heading(carry.legs[0].goal_joints) - s.toward, 2 * math.pi) == pytest.approx(0.0, abs=5e-3)
+    assert carry.turn is None
+    monkeypatch.setattr(rlo, "CARRY_TURN_LEAST", True)
+    asked = []
+    monkeypatch.setattr(rlo, "lesser_turn", lambda *a: asked.append(a) or (None, {}))
+    rlo.plan_carry(ctx, s.cfg, s.q_end, s.drop, held=s.q_end, over_box=True, way=s.later)
+    assert asked == []
+
+
+def test_the_carry_planned_before_the_press_keeps_its_least_turn_and_is_planned_again_where_the_box_moved_off_it(
+    ctx, monkeypatch, tmp_path
+):
+    """reuse_carry of a carry planned before the press with the least turn: flown as planned, its spot's yaw the
+    least turn's and its Carry.turn kept; where the box now stands so that the camera at that set-down is outside
+    the cone of it, not flown (planned again: CarrySearch), said why."""
+    s = _flatbot_spot_beside(ctx, monkeypatch, tmp_path)
+    planned, why = rlo.plan_carry(ctx, s.cfg, s.q_end, s.drop, way=s.later, first=True)
+    assert planned is not None and planned.turn["least"], why
+    got, off, why = rlo.reuse_carry(ctx, s.cfg, planned, s.q_end, s.drop, s.later, q_grip=s.q_grip)
+    assert got is not None, why
+    assert got.drop.yaw == pytest.approx(planned.drop.yaw) and got.turn == planned.turn and got.quat == planned.quat
+    # the box 8 cm round it: the planned camera heading now 40 deg and more off the box's centre
+    bx, by = float(ctx.cpose.xyz[0]), float(ctx.cpose.xyz[1])
+    dx, dy = bx - s.drop.xyz[0], by - s.drop.xyz[1]
+    side = math.copysign(1.0, planned.turn["turn_deg"] - planned.turn["full_deg"])
+    ctx.cpose = ContainerPose(xyz=(bx + side * 0.4 * dy, by - side * 0.4 * dx, ctx.cpose.xyz[2]), yaw=ctx.cpose.yaw)
+    off_box = abs(math.remainder(rlo.camera_heading(planned.quat) - rlo.bowl_heading(ctx, s.drop.xyz[:2]), 2 * math.pi))
+    assert math.degrees(off_box) > rlo.CARRY_TURN_CONE_DEG + 0.5
+    got, off, why = rlo.reuse_carry(ctx, s.cfg, planned, s.q_end, s.drop, s.later, q_grip=s.q_grip)
+    assert got is None and "off the box as it stands now" in why
+
+
+def test_on_run_1s_map_the_least_turn_is_asked_at_every_spot_and_says_what_it_saves(monkeypatch, capsys):
+    """Replay, 2026-11-17 16:40's map and the joints its carry began at (flatbot's bare arm: no chair or user, no
+    counter keep-out): for each spot the tiers offer, the full turn and the least, and whether the least passes the
+    checks at the spot (lesser_turn: the table under the lid and the hand, the room, the camera over cells the
+    cameras saw, the reach). Printed for the report; every least turn within the cone."""
+    from box_opening.runtime import approach
+    from box_opening.runtime.kinematics import ArmChain
+
+    chain = ArmChain(root="arm_mount", path=flatbot_urdf())
+    ctx, tmap = _run1(monkeypatch, chain)
+    monkeypatch.setattr(approach, "body_check", lambda: None, raising=False)
+    # the spots as the tiers offer them (their reach not asked here: lesser_turn asks the least turn's own)
+    offered = list(
+        rlo.spot_candidates(
+            ctx, tmap, flown.RUN1_TABLE_Z, flown.RUN1_Q_CLEAR, reach=lambda *a: None, passed=rlo.SpotsPassed()
+        )
+    )
+    assert offered
+    lines = []
+    for d, tier, _says in offered[:8]:
+        if rlo._spot_lean(d):
+            continue
+        got, said = rlo.lesser_turn(ctx, flown.RUN1_Q_CLEAR, d, tmap)
+        lines.append(
+            "[%.2f, %.2f] %s: full %+.0f deg, least %s"
+            % (d.xyz[0], d.xyz[1], tier, said["full_deg"], "%+.0f" % said["turn_deg"] if got else said["why"])
+        )
+        if got is not None:
+            assert abs(said["turn_deg"]) <= abs(said["full_deg"]) + 1e-6
+    with capsys.disabled():
+        sys.stdout.write("\nrun 1's map, the least turn at each spot offered:\n  %s\n" % "\n  ".join(lines))
+
+
+# ---- 2026-12-07: the grip in one move (item 26) ----------------------------------------------------------------
+
+
+class _ScaledPadsArm(_PadsArm):
+    """_PadsArm with its joints K times the pads' metres (a 2 mm step K x 2 mrad: about a real arm's joint arc per
+    millimetre at the tool; the re-timer's v_floor is in rad/s)."""
+
+    K = 3.0
+
+    def fk(self, q):
+        return np.eye(3), np.asarray([float(v) / self.K for v in q[:3]], float) - np.asarray(
+            dp.DOWN_CONTACT_TOOL, float
+        )
+
+    def straight_line(self, q0, xyz, quat, max_step_rad=None):
+        a = np.asarray([float(v) for v in q0], float)
+        b = a.copy()
+        b[:3] = self.K * (np.asarray(xyz, float) + np.asarray(dp.DOWN_CONTACT_TOOL, float))
+        n = max(1, int(math.ceil(float(np.abs(b - a).max()) / (0.002 * self.K))))
+        return [list(a + (b - a) * (k / n)) for k in range(n + 1)], None
+
+
+def _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=None, plans_left=False, first_poll=0.0, lid_at=None):
+    """_grip_from_hold on _ScaledPadsArm (its first three joints the closed pads, K x), the hold's pads at z 0.40 on
+    the stroke's line, a spot chosen before the press, the real Runner; the client polls the execution's stop_when
+    at 400 points of its time from `first_poll` on (none before: what the execution hosts runs first),
+    keeping each as feedback, the arm measured on the reference — held at `lid_at` (pads z) where it would come lower
+    (the open fingertips on the lid). The knuckle reads open `opens_after` polls after the open went out (None:
+    never), shut before. The lookahead's CarrySearch has carry and home `plans_left` to plan, or none; the close and
+    what follows it, and the way back to the look pose, are stand-ins.
+    Returns (code, the rig: what they got and its record, rows)."""
+    from collections import deque
+
+    from box_opening.runtime import approach
+    from box_opening.runtime.runner import Runner
+    from box_opening.runtime.stamps import secs
+
+    arm = _ScaledPadsArm()
+    K = arm.K
+    monkeypatch.setattr(approach, "_chain", lambda: arm)
+    monkeypatch.setattr(dp, "line_refusal", lambda chain, pts: None)
+    ctx.model = ContainerModel.load(PINK)
+    ctx.client.compliant = True
+    ctx.lid_spot = object()  # chosen before the press
+    cfg = load_press_demo(PINK)
+    tool = np.asarray(dp.DOWN_CONTACT_TOOL, float)
+    held = [K * 0.6, K * -0.2, K * 0.40, 0.0, 0.0, 0.0, 0.0]
+    way = SimpleNamespace(
+        stroke=SimpleNamespace(q0=[K * 0.6, K * -0.2, K * 0.45, 0.0, 0.0, 0.0, 0.0], quat=list(trp.DOWN_QUAT)),
+        plan=SimpleNamespace(tilt_deg=0.0),
+    )
+    seen = {"touch_xyz": [0.6, -0.2, 0.40], "held_joints": list(held)}
+    open_cmd = rlo.grip_open_cmd(ctx.model)
+    rig = SimpleNamespace(polls=0, open_at=None, holds=[], got={}, back=[], finished=0, executions=[])
+    sent = ctx.client.gripper_send
+
+    def gripper_send(position):
+        if rig.open_at is None and float(position) == pytest.approx(open_cmd):
+            rig.open_at = rig.polls
+        return sent(position)
+
+    def knuckle_after(after, timeout_s):
+        is_open = opens_after is not None and rig.open_at is not None and rig.polls - rig.open_at >= opens_after
+        return (open_cmd if is_open else AIR), float(rig.polls)
+
+    def execute(traj_, speed, guard=None, while_running=None, stop_when=None, gains=None):
+        ctx.client.executed.append((len(traj_.points), speed))
+        ctx.client.exec_starts.append(list(traj_.points[0].positions))
+        T = secs(traj_.points[-1].time_from_start)
+        t = np.array([secs(p.time_from_start) for p in traj_.points])
+        Q = np.array([list(p.positions) for p in traj_.points])
+        info = {"message": "", "progress": 0.0, "sent_at": 0.0, "sent_traj": traj_, "feedback_q": deque()}
+        ctx.client.last_execution = info
+        rig.executions.append(info)
+        if while_running is not None:
+            info["while_running"] = while_running()
+        for k in range(401):
+            f = k / 400.0
+            if f < first_poll:
+                continue
+            q = np.array([np.interp(f * T, t, Q[:, j]) for j in range(Q.shape[1])])
+            if lid_at is not None and q[2] < K * lid_at:
+                q[2] = K * lid_at  # the pads stand on the lid
+            info["feedback_q"].append((f * T, f, list(q), None))
+            info["progress"] = f
+            ctx.client.live = list(q)
+            rig.polls += 1
+            if stop_when is not None and stop_when(f):
+                info["message"] = "stopped part-way: what it was watching for happened"
+                return "stopped", info
+        ctx.client.live = list(Q[-1]) if lid_at is None else [*Q[-1][:2], max(Q[-1][2], K * lid_at), *Q[-1][3:]]
+        info["progress"] = 1.0
+        return "arrived", info
+
+    monkeypatch.setattr(ctx.client, "gripper_send", gripper_send)
+    monkeypatch.setattr(ctx.client, "knuckle_after", knuckle_after)
+    monkeypatch.setattr(ctx.client, "execute", execute)
+    monkeypatch.setattr(ctx.client, "hold", lambda q: rig.holds.append(list(q)) or True, raising=False)
+    ctx.client.live = list(held)
+
+    def finish():
+        rig.finished += 1
+        return "AHEAD"
+
+    search = SimpleNamespace(plans_left=lambda: plans_left, finish=finish)
+    monkeypatch.setattr(rlo, "grip_ahead_rise", lambda *a, **k: ("LIFT", None, search))
+
+    def close_and_carry(ctx_, cfg_, runner_, eyes, ahead, quat, attempt, room, back_out, miss, **k):
+        rig.got.update(ahead=ahead, quat=quat, at=list(ctx.client.live))
+        return 0
+
+    monkeypatch.setattr(rlo, "_close_and_carry", close_and_carry)
+    monkeypatch.setattr(rlo, "_way_back", lambda ctx_, cfg_, runner_, way_, q, press: rig.back.append(list(q)))
+    runner = Runner(ctx.client, log_dir=tmp_path)
+    code = rlo._grip_from_hold(ctx, cfg, runner, None, way, seen, None)
+    rows = [json.loads(line) for f in sorted(tmp_path.glob("run-*.jsonl")) for line in open(f)]
+    rig.tool, rig.held_z, rig.open_cmd, rig.K = tool, 0.40, open_cmd, K
+    return code, rig, rows
+
+
+def _pads_along(info):
+    """The sent trajectory's (times, pads' heights) of an execution the rig flew (_ScaledPadsArm: joint 3 / K)."""
+    from box_opening.runtime.stamps import secs
+
+    pts = info["sent_traj"].points
+    K = _ScaledPadsArm.K
+    return np.array([secs(p.time_from_start) for p in pts]), np.array([float(p.positions[2]) / K for p in pts])
+
+
+ONE_MOVE_TESTS = (
+    "test_the_grip_from_the_press_rises_over_a_slow_apex_and_comes_down_in_one_execution_the_fingers_read_open",
+    "test_fingers_not_read_open_by_the_gate_stop_the_one_move_there_held_and_the_way_down_flies_from_rest",
+    "test_a_carry_still_to_plan_or_a_gate_first_asked_past_its_point_stop_the_one_move_and_go_on_as_before",
+    "test_the_watch_still_stops_the_one_moves_way_down_on_the_lid",
+    "test_with_the_one_move_off_the_grip_from_the_press_stands_at_the_rises_top_as_before",
+)
+
+
+@pytest.fixture(autouse=True)
+def _the_one_move_on_for_its_own_tests(request, monkeypatch):
+    """GRIP_ONE_MOVE is off by default since the safety review of 2026-12-07; its own tests fly it."""
+    if request.node.name.split("[")[0] in ONE_MOVE_TESTS:
+        monkeypatch.setattr(rlo, "GRIP_ONE_MOVE", True)
+
+
+def test_the_grip_from_the_press_rises_over_a_slow_apex_and_comes_down_in_one_execution_the_fingers_read_open(
+    ctx, monkeypatch, tmp_path
+):
+    """Owner 2026-12-07 (item 26): the rise and the way down ONE execution with no stand at the top — no wait for the
+    arm to stand still, no second goal — the heights kept: up GRIP_RISE_M, the open sent once the pads are
+    GRIP_OPEN_ABOVE_HELD_M over the hold, down the stroke's line to the grip's end; the stretch from where the open
+    goes out to where the gate judges takes GRIP_OPEN_S at least; the gate passed with the fingers read open there;
+    the way down's watch armed on the last stretch below it only; the close next, with the carry kept from before
+    the press (nothing planned at the top)."""
+    code, rig, rows = _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=40)
+    assert code == 0 and len(rig.executions) == 1 and ctx.client.stills == [] and rig.holds == [] and rig.back == []
+    assert rig.got["ahead"] == ("LIFT", None, "AHEAD") and rig.finished == 1  # the carry kept: finish plans nothing
+    t, z = _pads_along(rig.executions[0])
+    up = z - rig.held_z
+    assert up.max() == pytest.approx(rlo.GRIP_RISE_M, abs=1e-6)  # the rise's height kept
+    assert z[-1] == pytest.approx(rlo.grip_lid_z(None, rig.held_z) - rlo.GRIP_BELOW_LID_M, abs=1e-6)
+    apex = int(np.argmax(z))
+    assert 0 < apex < len(z) - 1 and (np.diff(z[: apex + 1]) > 0).all() and (np.diff(z[apex:]) < 0).all()
+    (one,) = (r for r in rows if r["leg"] == "grip_one_move")
+    assert one["flown"] is True and one["passed"] is True and one["read_open"] is True and one["stopped"] is False
+    assert one["window_s"] >= rlo.GRIP_OPEN_S and one["decide_mm"] >= 1000 * (rlo.GRIP_GATE_ABOVE_HELD_M + 0.002)
+    t_up = np.interp(rlo.GRIP_OPEN_ABOVE_HELD_M + rlo.GRIP_OPEN_LAG_M, up[: apex + 1], t[: apex + 1])
+    t_dec = one["decide"] * t[-1]
+    assert t_dec - t_up >= rlo.GRIP_OPEN_S - 0.02  # (the samples' own between the two)
+    assert np.interp(t_dec, t, z) - rig.held_z >= rlo.GRIP_GATE_ABOVE_HELD_M  # judged over the gate
+    (opened,) = (r for r in rows if r["leg"] == "grip_open")
+    assert opened["under_rise"] is True and opened["pads_z"] >= rig.held_z + rlo.GRIP_OPEN_ABOVE_HELD_M
+    (watch,) = (r for r in rows if r["leg"] == "grip_watch")
+    assert watch["one_move"] is True and watch["met"] is False and watch["still_timed_out"] is None
+    names = [r["leg"] for r in rows if r.get("kind") == "motion"]
+    assert names == ["grip:over"]
+
+
+def test_fingers_not_read_open_by_the_gate_stop_the_one_move_there_held_and_the_way_down_flies_from_rest(
+    ctx, monkeypatch, tmp_path
+):
+    """The fingers never read open: the motion stopped where the gate judges, over the gate (the hand never below
+    GRIP_GATE_ABOVE_HELD_M over the hold with them not open), held at rest at the reference there, then today's
+    way: the open joined, a wait for rest, the way down from there — fast, then slow, watched — and the close."""
+    code, rig, rows = _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=None)
+    assert code == 0 and len(rig.executions) == 2 and rig.back == []
+    (one,) = (r for r in rows if r["leg"] == "grip_one_move")
+    assert one["stopped"] is True and "not open" in one["why"] and one["at"] >= one["decide"]
+    (held,) = rig.holds
+    assert held[2] / rig.K - rig.held_z >= rlo.GRIP_GATE_ABOVE_HELD_M  # stopped over the gate
+    measured = [q[2] / rig.K for _t, _f, q, _k in rig.executions[0]["feedback_q"]]
+    assert min(measured[len(measured) // 2 :]) - rig.held_z >= rlo.GRIP_GATE_ABOVE_HELD_M
+    assert ctx.client.stills == [1]  # then from rest, as before
+    assert ctx.client.exec_starts[1] == pytest.approx(held)
+    names = [r["leg"] for r in rows if r.get("kind") == "motion"]
+    assert names == ["grip:over", "grip:approach", "grip:down"]
+    (watch,) = (r for r in rows if r["leg"] == "grip_watch")
+    assert watch.get("one_move") is None and watch["met"] is False
+    assert rig.got["ahead"] == ("LIFT", None, "AHEAD")
+
+
+@pytest.mark.parametrize("why", ["plans left", "polled late"])
+def test_a_carry_still_to_plan_or_a_gate_first_asked_past_its_point_stop_the_one_move_and_go_on_as_before(
+    ctx, monkeypatch, tmp_path, why
+):
+    """The carry and home still to be planned at the top (none kept from before the press flies from here): the
+    one move stops at its gate, they are planned with the arm standing there (CarrySearch.finish), then the way down
+    from rest. The gate first asked past its point (what the execution hosted planned that long): stopped at once
+    there, and on as before."""
+    kw = {"plans_left": True} if why == "plans left" else {"first_poll": 0.95}
+    code, rig, rows = _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=1, **kw)
+    (one,) = (r for r in rows if r["leg"] == "grip_one_move")
+    assert one["stopped"] is True and rig.holds
+    if why == "plans left":
+        assert "still to be planned" in one["why"] and rig.finished == 1 and ctx.client.stills == [1]
+        assert code == 0 and len(rig.executions) == 2
+    else:
+        # stopped at once, near the knob: no rise was measured (nothing polled on the way up), so no way down from
+        # there — back to the look pose, the look to judge the knob, as a hand that did not rise clear goes
+        assert "first asked at 95%" in one["why"] and one["first"] == pytest.approx(0.95)
+        assert code == rlo._MISSED and rig.back and len(rig.executions) == 1
+
+
+def test_the_watch_still_stops_the_one_moves_way_down_on_the_lid(ctx, monkeypatch, tmp_path):
+    """The open fingertips meet the lid 12 mm over the way down's end: the one move's watch (the way down's, armed
+    on its last stretch) sees the pads stop and the motion is cut there; the hand comes back up touch_rise_m from it
+    before the close (_grip_at_touch), the carry planned from the way down's end not flown (planned from where the
+    hand is)."""
+    end = rlo.grip_lid_z(None, 0.40) - rlo.GRIP_BELOW_LID_M
+    code, rig, rows = _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=40, lid_at=end + 0.012)
+    assert code == 0
+    (one,) = (r for r in rows if r["leg"] == "grip_one_move")
+    assert one["passed"] is True
+    (watch,) = (r for r in rows if r["leg"] == "grip_watch")
+    assert watch["one_move"] is True and watch["met"] is True
+    (touched,) = (r for r in rows if r["leg"] == "grip_touch")
+    assert touched["met_z"] == pytest.approx(end + 0.012, abs=0.004)
+    names = [r["leg"] for r in rows if r.get("kind") == "motion"]
+    assert names == ["grip:over", "grip:settle"] and rig.got["ahead"] is None
+
+
+@pytest.mark.parametrize("off", ["switch", "no spot before", "grip touch"])
+def test_with_the_one_move_off_the_grip_from_the_press_stands_at_the_rises_top_as_before(
+    ctx, monkeypatch, tmp_path, off
+):
+    """GRIP_ONE_MOVE off, no spot chosen before the press, or GRIP_TOUCH off: the rise, the stand at its top, and the
+    way down its own execution, as before (8d470b2)."""
+    if off == "switch":
+        monkeypatch.setattr(rlo, "GRIP_ONE_MOVE", False)
+    elif off == "grip touch":
+        monkeypatch.setattr(rlo, "GRIP_TOUCH", False)
+    real = rlo._grip_from_hold
+
+    def no_spot(ctx_, *a):
+        ctx_.lid_spot = None
+        return real(ctx_, *a)
+
+    if off == "no spot before":  # (the rig chooses one: taken away as the grip begins)
+        monkeypatch.setattr(rlo, "_grip_from_hold", no_spot)
+    code, rig, rows = _one_move_rig(ctx, monkeypatch, tmp_path, opens_after=1)
+    # the way down from rest (GRIP_TOUCH off: unwatched, no wait for rest, as before)
+    assert code == 0 and len(rig.executions) == 2 and ctx.client.stills == ([] if off == "grip touch" else [1])
+    names = [r["leg"] for r in rows if r.get("kind") == "motion"]
+    assert names[0] == "grip:rise" and "grip:over" not in names
+    ones = [r for r in rows if r["leg"] == "grip_one_move"]
+    if off == "switch":
+        assert ones == []
+    else:
+        assert ones[0]["flown"] is False and ones[0]["why"]

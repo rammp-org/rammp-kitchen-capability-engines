@@ -94,12 +94,47 @@ NOT_TAKEN = (
 CONTACT_RESIDUAL_TOPIC = "/contact_monitor/residual"
 EE_STATE_TOPIC = "/ee_state"
 CONTACT_THRESHOLDS_SERVICE = "/set_contact_thresholds"
+# The arm driver's own speed scale on /diagnostics (kinova_gen3_ros2 speed_scale_param.cpp, driver #114): a status
+# "<node>: Speed scale", "arm motions at 0.50x", whose value `global_speed_scale` is the live parameter of that name,
+# in [0.01, 1.0]. It slows every motion the driver plays, and anyone may set it at any time with no token: on
+# 2026-12-04 21:15:40 UTC it went to 0.50 (the arm control panel's slider defaults to 50 %) and every run after it
+# flew at half its plan, the record silent on why (speed-arm-capabilities.md). press_demo.driver_speed says it
+SPEED_SCALE_STATUS = "Speed scale"
+SPEED_SCALE_KEY = "global_speed_scale"
+
+
+def speed_scale_from(msg):
+    """The driver's speed scale a DiagnosticArray `msg` says (its SPEED_SCALE_STATUS's SPEED_SCALE_KEY), or None
+    where it says none: no such status in it (another node's), or a value that is no number in (0, 1]."""
+    for st in getattr(msg, "status", ()):
+        if not str(getattr(st, "name", "")).endswith(SPEED_SCALE_STATUS):
+            continue
+        for kv in getattr(st, "values", ()):
+            if str(kv.key) != SPEED_SCALE_KEY:
+                continue
+            try:
+                scale = float(kv.value)
+            except (TypeError, ValueError):
+                return None
+            return scale if 0.0 < scale <= 1.0 else None
+    return None
+
 
 # ExecuteJointTrajectory.Goal.control_mode / .preemption (rammp_arm_interfaces)
 POSITION = 0
 IMPEDANCE = 1
 QUEUE = 0
 LATEST_WINS = 1  # replaces the goal running, and any queued behind it, at once (release and hold only)
+# A stroke its stop_when stops where it asks to be held (its stop_hold: the press's touch, press_contact.PressContact)
+# is stopped by that hold, sent LATEST_WINS at once in place of the goal (the driver swaps it in on its next 1 ms
+# tick; the stroke ends PREEMPTED), where until 2026-12-07 it was cancelled, the cancel's result waited for, and the
+# hold sent after (depth_press.compliant_hold). The cancel left the driver on the stroke's last reference with its
+# velocity feed-forward on: the damper pushing on down at the stroke's speed on pads the button holds, until the
+# hold came. On the 8 presses since 2026-12-03 the result came 5-18 ms after the ceiling was read and the hold
+# 7-50 ms after that (the flight files' ended_s, the console's CONTACT line). Item 21 of 2026-12-07: a faster stop
+# at the touch. Where the driver does not take the hold (its gates, its answer) the stroke is cancelled as before,
+# said in the record (info["stop"]). Off: the cancel, as flown to 2026-12-05
+STOP_BY_HOLD = True
 # ImpedanceGains.profile: the driver's named joint-impedance tunings,
 # GAINS_SOFT / GAINS_MEDIUM / GAINS_STIFF (constants.py, with their Kq), or
 # GAINS_CUSTOM with the spec's own kq / zeta / torque_limit (GAINS_RIGID)
@@ -283,6 +318,8 @@ class PlannerClient:
         # what the driver's diagnostics say of its link to the arm and its e-stop (driver.
         # driver_health_from): why a goal it refuses was refused, and readiness's check
         self._driver_health = None
+        # ... and of its own speed scale (driver_speed_scale): the newest heard, None until one is
+        self._speed_scale = None
         try:
             from diagnostic_msgs.msg import DiagnosticArray
 
@@ -412,6 +449,7 @@ class PlannerClient:
         sent = getattr(self, "_sent_at", None)
         if sent is not None:
             sent.append(time.monotonic())
+        self._n_sent = getattr(self, "_n_sent", 0) + 1  # how many have gone (hold: a stop's hold still standing)
 
     # A guarded leg polls wrist_efforts() and trips on deviation from a
     # baseline. If the /joint_states subscription STALLS, self._eff keeps
@@ -649,6 +687,9 @@ class PlannerClient:
         try:
             if any(str(st.name).endswith(driver.DIAG_NAMES) for st in msg.status):
                 self._driver_health = driver.driver_health_from(msg, getattr(self, "_driver_health", None))
+            scale = speed_scale_from(msg)
+            if scale is not None:
+                self._speed_scale = scale
         except Exception:  # noqa: BLE001
             pass
 
@@ -688,6 +729,15 @@ class PlannerClient:
                 would_trips=c.get("would_trips"),
             )
         return out or None
+
+    def ee_newest_t(self):
+        """When the newest /ee_state was heard (time.monotonic()), None before one was: whether the driver's
+        estimate is new since a reading (depth_press.StrokeForce.read_between)."""
+        w = getattr(self, "_wrench", None)
+        try:
+            return w[-1][0] if w else None
+        except IndexError:  # emptied between the two looks: nothing heard
+            return None
 
     def ee_force(self, since=None, span_s=None, until=None):
         """The driver's estimate of the force the world puts on the tool (/ee_state, arm_mount,
@@ -739,6 +789,50 @@ class PlannerClient:
             self._contact_profile = name
         return bool(got.accepted), str(got.message or "")
 
+    def driver_enforces(self):
+        """Whether the driver's contact monitor stops the arm (its diagnostics' "Contact detection" says
+        enforce): False where it observes (gen_1_5 today), is off, or has said nothing."""
+        c = (getattr(self, "_driver_health", None) or {}).get("contact") or {}
+        return c.get("detection") == "enforce"
+
+    def _touch_thresholds_ask(self, thresholds, timeout_s=0.2):
+        """Ask the driver for the custom contact thresholds `thresholds` (N·m, 7; driver.touch_thresholds)
+        without waiting for its answer: (the call's future, None), or (None, why not). This client's profile
+        is "custom" from then on (set_contact_profile sets any named one again)."""
+        try:
+            from rammp_arm_interfaces.srv import SetContactThresholds
+        except ImportError:
+            return None, "these interfaces have no SetContactThresholds (rammp_arm_interfaces < 2.0)"
+        if getattr(self, "_set_thresholds", None) is None:
+            self._set_thresholds = self.node.create_client(SetContactThresholds, CONTACT_THRESHOLDS_SERVICE)
+        if not self._set_thresholds.wait_for_service(timeout_sec=timeout_s):
+            return None, "%s does not answer" % CONTACT_THRESHOLDS_SERVICE
+        req = SetContactThresholds.Request()
+        req.profile = driver.CONTACT_PROFILE_CUSTOM
+        req.custom = [float(v) for v in thresholds]
+        self._contact_profile = "custom"
+        return self._set_thresholds.call_async(req), None
+
+    def clear_contact_latch(self, timeout_s=1.0):
+        """Clear the driver's latched contact stop (driver.CLEAR_FAULTS_SERVICE): (cleared, the driver's
+        words or why not). Only after a stop the run asked for (execute's touch under its own thresholds)."""
+        try:
+            from std_srvs.srv import Trigger
+        except ImportError:
+            return False, "no std_srvs here"
+        if getattr(self, "_clear_faults", None) is None:
+            self._clear_faults = self.node.create_client(Trigger, driver.CLEAR_FAULTS_SERVICE)
+        if not self._clear_faults.wait_for_service(timeout_sec=timeout_s):
+            return False, "%s does not answer" % driver.CLEAR_FAULTS_SERVICE
+        got = spin_until_done(self.node, self._clear_faults.call_async(Trigger.Request()), timeout_s)
+        if got is None:
+            return False, "%s did not answer in %.1f s" % (driver.CLEAR_FAULTS_SERVICE, timeout_s)
+        if got.success:
+            c = (getattr(self, "_driver_health", None) or {}).get("contact")
+            if c is not None and c.get("phase") == "latched":
+                c["phase"] = "cleared"  # its diagnostics (~1 s behind) still say latched: no refusal on that
+        return bool(got.success), str(got.message or "")
+
     def driver_health(self, timeout_s=0.0):
         """What the driver's diagnostics said last of its link to the arm and its e-stop
         (driver.driver_health_from), waiting up to `timeout_s` for the link's word: each status
@@ -748,6 +842,16 @@ class PlannerClient:
         while not (getattr(self, "_driver_health", None) or {}).get("link_state") and time.monotonic() - t0 < timeout_s:
             rclpy.spin_once(self.node, timeout_sec=0.1)
         return getattr(self, "_driver_health", None)
+
+    def driver_speed_scale(self, timeout_s=0.0):
+        """The arm driver's applied speed scale as its diagnostics last said it (speed_scale_from), waiting up to
+        `timeout_s` for its first word (once a second, in a message of its own); None where none came. Every
+        trajectory the driver plays runs at it (the smaller of a goal's own speed_scale, which box opening leaves
+        at 1.0, and this)."""
+        t0 = time.monotonic()
+        while getattr(self, "_speed_scale", None) is None and time.monotonic() - t0 < timeout_s:
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+        return getattr(self, "_speed_scale", None)
 
     def tf_ready(self, target, source, timeout_s=2.0):
         """True once TF can give `target` <- `source` (the latest): the arm's
@@ -1112,6 +1216,9 @@ class PlannerClient:
     # way down (0.09-0.16 s for those two boxes, timed offline on flatbot's
     # URDF), then 48 ms from the plan's note to the look (16:23). So the hold
     # never holds the look back; a 0.75 s one would keep it waiting ~0.5 s.
+    # The next goal must not reach the driver before the hold is over: the
+    # v2.0.0 driver refuses a goal queued behind a running one (#84), where
+    # the driver this was written for promoted it (constants.AIR_SWITCH_S)
     PRIME_TIMES_S = (0.02, 0.05)
 
     def prime_compliant(self, q=None):
@@ -1123,15 +1230,20 @@ class PlannerClient:
         A goal in another control_mode than the one the driver runs waits
         mode_settle_s (0.25 s) before it is submitted, and on entry the mode
         fades its spring, its damper and its M·qdd feedforward in over
-        gain_ramp_s (0.5 s), whether or not a trajectory runs
-        (kinova-gen3-driver supervisor.cpp, joint_impedance_mode.cpp on_enter
-        and compute). Flatbot 2026-10-27 16:23: the look, that run's first
-        compliant goal, took 1.857 s against its 1.60 s preview, and no
-        compliant leg after it ran more than 3 ms over its own (15:34's
-        position look: 1.451 s against 1.45). Sent while the reach is
-        planned, the hold has paid both by the time the look goes out. After
-        it the mode holds its last point; a look sent while it still runs is
-        queued behind it (QUEUE) and promoted gaplessly.
+        gain_ramp_s (0.5 s then; 0.1 s in the v2.0.0 driver the arm runs since
+        2026-12-03, the fade from the switch on, inside the settle), whether
+        or not a trajectory runs (kinova-gen3-driver supervisor.cpp,
+        joint_impedance_mode.cpp on_enter and compute). Flatbot 2026-10-27
+        16:23: the look, that run's first compliant goal, took 1.857 s
+        against its 1.60 s preview, and no compliant leg after it ran more
+        than 3 ms over its own (15:34's position look: 1.451 s against 1.45).
+        Sent while the reach is planned, the hold has paid both by the time
+        the look goes out. After it the mode holds its last point. A goal
+        sent while the hold still runs is refused by the v2.0.0 driver
+        ("queueing is disabled", #84; the driver of 10-27 queued it and
+        promoted it gaplessly): the next goal goes out once the hold is over,
+        ~0.3 s after it was sent (the look ~0.5 s after it, the stroke after
+        the free air in position constants.AIR_SWITCH_S after it).
 
         Sent only by an armed, compliant client with no abort requested,
         under its compliant_gains, from a fresh /joint_states sample
@@ -1256,11 +1368,15 @@ class PlannerClient:
         Sent as release is (_send_hold: LATEST_WINS, the last goal's own gains, the start gate from a
         fresh /joint_states sample: `q` within START_GATE_RAD of it), only by an armed client after an
         IMPEDANCE goal, never to a driver that halted, nor with an abort requested (the run lets go
-        then)."""
+        then). Where the stroke's own stop already holds the arm at `q` (execute's hold in place of the
+        cancel, STOP_BY_HOLD) and no goal went out since, nothing is sent: True."""
         if not self._armed or getattr(self, "_last_mode", None) != IMPEDANCE:
             return False
         if getattr(self, "halted", None) or (self._abort is not None and self._abort.requested):
             return False
+        held = getattr(self, "_held_at_stop", None)
+        if held is not None and held[1] == getattr(self, "_n_sent", 0) and np.allclose(held[0], q, rtol=0.0, atol=1e-9):
+            return True  # the stroke's stop already holds the arm there (execute, STOP_BY_HOLD): nothing sent since
         try:
             live = self._fresh_joints(max_age=self.GUARD_STALE_S)
             if live is None:
@@ -1309,6 +1425,139 @@ class PlannerClient:
         if send is None or not send.accepted:
             return None, ": the driver did not take the hold"
         return send, None
+
+    def _stop_by_hold(self, stop_when, send, result_future, info):
+        """The stroke `send` stopped by a hold where its `stop_when` asks to be held (its stop_hold), sent
+        LATEST_WINS in place of it (STOP_BY_HOLD's note), the stroke's own end then waited for (10 s).
+        info["stop"] says how and when (s after the goal went out). Returns True: held, the stroke ended
+        (PREEMPTED, or SUCCESSFUL as the hold went in); "ended": it ended otherwise (its result says how);
+        False: held, and neither its end nor a cancel after it confirmed; None: no hold went out (none asked,
+        STOP_BY_HOLD off, no fresh joints, the driver's gates or answer), the caller cancels as before."""
+        t0 = float(info["sent_at"])
+        stop = info["stop"] = {"asked_s": round(time.monotonic() - t0, 4)}
+        try:
+            q = getattr(stop_when, "stop_hold", None)
+        except Exception as e:  # noqa: BLE001 -- a watch that cannot say where: cancelled as before
+            q, stop["why"] = None, "its watch gave no hold (%s)" % e
+        if not STOP_BY_HOLD or q is None:
+            stop.setdefault("why", "no hold asked" if STOP_BY_HOLD else "STOP_BY_HOLD off")
+            return None
+        live = self._fresh_joints(max_age=self.GUARD_STALE_S)
+        try:
+            hsend, why = (None, ": no fresh /joint_states") if live is None else self._send_hold(q, live)
+        except Exception as e:  # noqa: BLE001 -- said; cancelled as before
+            hsend, why = None, " (%s)" % e
+        if hsend is None:
+            stop["why"] = "the hold was not taken%s" % why
+            log.info("[client] the stroke's stop: the hold was not taken%s — cancelled as before" % why)
+            return None
+        stop.update(by="hold", taken_s=round(time.monotonic() - t0, 4))
+        self._hold_goal, self._released = hsend, False
+        self._held_at_stop = ([float(v) for v in q], getattr(self, "_n_sent", 0))
+        wrapped = spin_until_done(self.node, result_future, 10.0)
+        if wrapped is None:
+            # the stroke never said it ended: cancelled too, as a stop always was
+            stop["cancelled_too"] = True
+            ok = self._stop_confirmed(send, result_future)
+            stop["ended_s"] = round(time.monotonic() - t0, 4)
+            return True if ok else False
+        stop["ended_s"] = round(time.monotonic() - t0, 4)
+        code = getattr(getattr(wrapped, "result", None), "error_code", None)
+        stop["result"] = driver.RESULT_NAMES.get(code, code)
+        return True if code in (driver.PREEMPTED, driver.SUCCESSFUL) else "ended"
+
+    def _touch_for(self, stop_when):
+        """What execute asks of the driver's contact monitor for one goal watched by `stop_when`: None where
+        nothing (no driver_thresholds on it, a client not compliant or not armed, a monitor that does not
+        enforce: exactly as before); else the touch's state — its thresholds, the profile to put back after
+        (this run's for the execution, or DEFAULT), and why not, where its service does not answer (then
+        nothing is asked: as before)."""
+        th = getattr(stop_when, "driver_thresholds", None) if stop_when is not None else None
+        if th is None or not self._armed or not bool(getattr(self, "compliant", False)) or not self.driver_enforces():
+            return None
+        prev = getattr(self, "_contact_profile", None)
+        touch = {
+            "thresholds_nm": [float(v) for v in th],
+            "restore": prev if prev in driver.CONTACT_PROFILES else "default",
+        }
+        touch.update(fut=None, asked_s=None, in_force_s=None, why=None)
+        try:
+            from rammp_arm_interfaces.srv import SetContactThresholds
+        except ImportError:
+            touch["why"] = "these interfaces have no SetContactThresholds (rammp_arm_interfaces < 2.0)"
+            return touch
+        if getattr(self, "_set_thresholds", None) is None:
+            self._set_thresholds = self.node.create_client(SetContactThresholds, CONTACT_THRESHOLDS_SERVICE)
+        if not self._set_thresholds.wait_for_service(timeout_sec=0.2):  # now, not in flight
+            touch["why"] = "%s does not answer" % CONTACT_THRESHOLDS_SERVICE
+        return touch
+
+    def _touch_poll(self, touch, stop_when, info):
+        """In flight: the touch's thresholds asked once its watch says its slow part has begun (its
+        driver_thresholds_now), never waited on; their answer read when it comes (in_force_s, or why not)."""
+        if touch.get("why") is not None:
+            return
+        t0 = float(info.get("sent_at") or time.monotonic())
+        if touch["fut"] is None:
+            if getattr(stop_when, "driver_thresholds_now", False):
+                fut, why = self._touch_thresholds_ask(touch["thresholds_nm"], timeout_s=0.0)
+                touch.update(fut=fut, why=why, asked_s=round(time.monotonic() - t0, 4))
+            return
+        if touch["in_force_s"] is None and touch["fut"].done():
+            got = touch["fut"].result()
+            if got is not None and got.accepted:
+                touch["in_force_s"] = round(time.monotonic() - t0, 4)
+            else:
+                touch["why"] = "the driver refused them: %s" % ("no answer" if got is None else got.message)
+                log.info("[client] the touch's contact thresholds: %s — the stroke is watched as before" % touch["why"])
+
+    def _touch_restore(self, touch):
+        """The run's contact profile for the execution put back after the touch's own thresholds were asked
+        (touch["restore"]): said where the driver does not take it (the runner's next execution sets its
+        own again, and the run's end DEFAULT)."""
+        try:
+            got = self.set_contact_profile(touch["restore"])
+        except Exception as e:  # noqa: BLE001 -- said; never what stops the run
+            got = (False, str(e))
+        touch["restored"] = touch["restore"] if got is None or got[0] else None
+        if got is not None and not got[0]:
+            log.info("[client] the driver's contact profile %s was not put back (%s)" % (touch["restore"], got[1]))
+
+    def _taken_as_touch(self, stop_when, info, touch):
+        """A CONTACT_STOP under the touch's own thresholds (execute): the touch, not a halt. The driver's
+        latch cleared (clear_contact_latch), the watch told where it stopped (its driver_stopped: judged as a
+        stop at its force ceiling), and held there at once where it asks (its stop_hold, as STOP_BY_HOLD's).
+        Returns "stopped"; "halted" where the latch was not cleared (latched, as any contact stop was)."""
+        t0 = float(info["sent_at"])
+        c = (getattr(self, "_driver_health", None) or {}).get("contact") or {}
+        joint = "joint %s" % c["last_trip_joint"] if c.get("last_trip_joint") else ""
+        ok, said = self.clear_contact_latch()
+        stop = info["stop"] = {"by": "driver", "ended_s": round(time.monotonic() - t0, 4), "cleared": ok}
+        if not ok:
+            info["message"] += (
+                " — the driver's contact monitor stopped the stroke at the touch and its latch was not cleared (%s): "
+                "clear the arm, then /clear_faults" % said
+            )
+            self.halted = info["message"]
+            return "halted"
+        taker = getattr(stop_when, "driver_stopped", None)
+        stop["taken"] = bool(taker(info["progress"], why=joint)) if taker is not None else False
+        q = getattr(stop_when, "stop_hold", None) if STOP_BY_HOLD else None
+        live = self._fresh_joints(max_age=self.GUARD_STALE_S) if q is not None else None
+        if q is not None and live is not None:
+            try:
+                hsend, why = self._send_hold(q, live)
+            except Exception as e:  # noqa: BLE001 -- the hold after it (depth_press.compliant_hold) tries again
+                hsend, why = None, " (%s)" % e
+            if hsend is not None:
+                self._hold_goal, self._released = hsend, False
+                self._held_at_stop = ([float(v) for v in q], getattr(self, "_n_sent", 0))
+                stop["taken_s"] = round(time.monotonic() - t0, 4)
+            else:
+                stop["why"] = "the hold was not taken%s" % why  # compliant_hold sends it again
+        info["message"] = "the driver's contact monitor stopped it at the touch%s" % (" (%s)" % joint if joint else "")
+        log.info("[client] %s; its latch cleared" % info["message"])
+        return "stopped"
 
     # The driver sends a feedback every sampler tick, 1 kHz by code, its
     # `actual` the measured joints (kinova-gen3-driver 94736cd
@@ -1373,7 +1622,34 @@ class PlannerClient:
         gripper's knuckle then — None before one was heard). The same
         info is self.last_execution from the call's start: a Ctrl+C raises
         through here, once the cancel and the release are out, with
-        nothing returned."""
+        nothing returned.
+
+        The touch (a stop_when that is press_contact.PressContact's, the press's): where it asks to be held
+        where it stops (its stop_hold), the stop is that hold, sent LATEST_WINS in place of the goal
+        (STOP_BY_HOLD), the cancel only where the driver does not take it; info["stop"] says which and when.
+        Where it asks for every sample (its every_sample), info["feedback_now"] is the newest heard. And where
+        it carries the driver's contact thresholds (its driver_thresholds) and the driver ENFORCES its contact
+        monitor (its diagnostics say so): they are asked once its slow part begins (its
+        driver_thresholds_now), the run's profile put back after the execution, and a CONTACT_STOP while they
+        stand is the touch (_taken_as_touch: the latch cleared, the watch told, "stopped"), not a halt; one
+        whose latch is not cleared halts as before. Observing, the driver is asked nothing: as before."""
+        touch = self._touch_for(stop_when)
+        self._touch = touch
+        try:
+            outcome, info = self._execute_one(traj, speed, guard, while_running, stop_when, gains)
+            if outcome == "contact_stop":
+                outcome = self._taken_as_touch(stop_when, info, touch)
+        finally:
+            self._touch = None
+            if touch is not None and touch.get("fut") is not None:
+                self._touch_restore(touch)
+        if touch is not None:  # what was asked of the driver's monitor, and what came of it
+            info["driver_touch"] = {k: v for k, v in touch.items() if k != "fut" and v is not None}
+        return outcome, info
+
+    def _execute_one(self, traj, speed, guard, while_running, stop_when, gains):
+        """execute()'s one goal: the outcome, or 'contact_stop' where the driver's contact monitor stopped it
+        under the touch's own thresholds (self._touch in force), for execute to take as the touch."""
         info = {"message": "", "progress": 0.0, "torque_peak": None, "gains": None}
         self.last_execution = info
         if self._abort is not None and self._abort.requested:
@@ -1416,10 +1692,14 @@ class PlannerClient:
         self._note_sent(goal)
         # what flew, at the price of a count and an append a feedback
         kept, every, heard = deque(maxlen=self.FEEDBACK_KEEP), self.FEEDBACK_EVERY, 0
+        # every sample, the newest only, for a stop_when that reads each (the touch's force ceiling)
+        now_too = bool(getattr(stop_when, "every_sample", False))
 
         def _fb(msg):
             nonlocal heard
             info["progress"] = float(msg.feedback.fraction_complete)
+            if now_too:
+                info["feedback_now"] = (time.monotonic(), info["progress"], list(msg.feedback.actual.positions))
             if heard % every == 0:
                 # the knuckle beside the arm's joints: when a lid slips out of the fingers
                 # (10-30 13:28) is otherwise read only at the close and at the table
@@ -1533,11 +1813,18 @@ class PlannerClient:
                     # a stop_when's own time (an in-flight confirm runs the
                     # wrist's depth fix here)
                     if stop_when is not None and stop_when(info["progress"]):
-                        if not self._stop_confirmed(send, result_future):
+                        held = self._stop_by_hold(stop_when, send, result_future, info) if compliant else None
+                        if held == "ended":
+                            break  # the goal ended otherwise as the hold went in: its result says how
+                        if held is False or (held is None and not self._stop_confirmed(send, result_future)):
                             info["message"] = "stop_when: the driver did not confirm the stop — check the arm"
                             return "failed", info
+                        if held is None and "stop" in info:
+                            info["stop"].update(by="cancel", ended_s=round(time.monotonic() - info["sent_at"], 4))
                         stopped = True
                         break
+                    if getattr(self, "_touch", None) is not None:
+                        self._touch_poll(self._touch, stop_when, info)
                     if time.monotonic() - t0 > 240:
                         spin_until_done(self.node, send.cancel_goal_async(), 3.0)
                         info["message"] = "execution watchdog timeout (240 s)"
@@ -1586,6 +1873,11 @@ class PlannerClient:
                 info["message"] = "arrived (compliant: the guard would have stopped it at %.1f Nm)" % info["would_trip"]
             return "arrived", info
         info["message"] = driver.result_message(result.error_code, result.error_string)
+        touch = getattr(self, "_touch", None)
+        if result.error_code == driver.CONTACT_STOP and touch is not None:
+            self._touch_poll(touch, stop_when, info)  # its answer may have come with the stop
+            if touch.get("in_force_s") is not None:
+                return "contact_stop", info  # under the touch's own thresholds: execute takes it as the touch
         if result.error_code in driver.LOST_CONTROL:
             # the e-stop, control lost, or the driver's contact stop: the arm is not the run's to
             # move (REVIEW_RULES C5). Latched: every goal after this one is refused before it is sent

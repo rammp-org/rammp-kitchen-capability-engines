@@ -280,3 +280,24 @@ def test_the_line_ups_wrist_turns_and_the_way_ins_free_air_flown_alone_are_free_
         ["reach:look", "reach:re-aim"],  # a mix the run does not fly: not vouched for
     ):
         assert contact_profile_for(names) == "loose", names
+
+
+def test_the_touchs_thresholds_are_the_torques_its_force_puts_on_each_joint_within_the_drivers_ceilings():
+    """2026-12-07, item 21: the driver's contact thresholds for the press's touch (driver.touch_thresholds): a
+    force straight up on the pads shows on each joint as J^T f, |J_z| x F; each threshold that. A joint the
+    press turns by less than CONTACT_WATCH_MIN_NM watches nothing of it (its ceiling). None where no joint
+    watches, or where the force turns a joint past the driver's ceiling for it (the driver refuses those, and
+    one at the ceiling would stop short of the force)."""
+    import numpy as np
+
+    from box_opening.runtime import driver
+
+    J = np.zeros((3, 7))
+    J[2] = [0.0, -0.6, 0.1, 0.35, 0.0, -0.5, 0.0]  # m/rad, at 12 N: 7.2, 1.2, 4.2, 6.0 N·m on joints 2, 3, 4, 6
+    th = driver.touch_thresholds(J, 12.0)
+    assert th == pytest.approx([30.0, 7.2, 22.0, 4.2, 7.0, 6.0, 7.0])
+    assert driver.touch_thresholds(J, 12.0, watch_min=8.0) is None  # no joint turned that much
+    J[2, 5] = -0.9  # joint 6 turned 10.8 N·m, past its 7
+    assert driver.touch_thresholds(J, 12.0) is None
+    assert driver.touch_thresholds(np.zeros((3, 7)), 12.0) is None
+    assert driver.touch_thresholds(np.zeros((3, 6)), 12.0) is None

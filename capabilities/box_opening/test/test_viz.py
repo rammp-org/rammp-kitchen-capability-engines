@@ -196,7 +196,7 @@ def test_the_status_mirrors_the_console_lines_that_say_a_phase():
     assert viz.said("[press_demo] LID GRIPPED — 0.390 in the grip band")[0] == "LID GRIPPED"
     for quiet in (
         "[press_demo] the button stands 11 mm above its lid",
-        "[runner] SLOW MODE: every motion dilated",
+        "[runner] SLOW MODE: every motion's speeds and accelerations capped at 0.50 of full",
         "[viz] (the markers failed: x)",
         "fix: top [0.4, 0.1, 0.2] yaw 0.0",
         "[press_demo] backing out the way the hand came down: grip:up, reach:slide-out",

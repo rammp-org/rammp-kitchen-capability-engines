@@ -915,3 +915,30 @@ def test_a_frame_older_than_the_last_judged_is_not_judged(ctx, monkeypatch):
     note = dict(runner.notes)["sight"]
     assert not note["followed"] and note["why"].startswith("1 frame(s)"), note
     assert eyes[1].n > 2 and _aim_kept(chain, way, button)
+
+
+def test_a_sight_decided_at_the_look_pose_before_the_way_in_flies_as_the_one_decided_in_the_flight(ctx, monkeypatch):
+    """The 12-04 speed-ups (owner 2026-12-04: implement all speed-ups): the look pose decides the sight BEFORE the way
+    in (reach_press._sight_at_look), and where it plans no way in is solved there, its own (_sight_way_in) being
+    one execution from where the arm stands. fly_press_way_in flies that choice exactly as it flew the sight it
+    decided itself: the free air to the sight, the sight, the level line and the stroke, point for point; and once
+    (the choice is spent)."""
+    button = NEAR
+    true = (button[0] + 0.012, button[1])
+    chain, cfg, way, legs = _way(ctx, monkeypatch, button)
+    eyes = _eyes(ctx, monkeypatch, chain, true, button[2])
+    at_look = list(ctx.client.live)
+    today = _Runner(ctx)
+    _fly(ctx, cfg, way, legs, button, eyes, today)
+    ctx.client.live = list(at_look)
+    runner = _Runner(ctx)
+    choice = rp._sight_at_look(ctx, cfg, runner, eyes, way.plan.tilt_deg, button, None)
+    assert choice.sight is not None and not choice.ahead and runner.stills == ["the sight's plan"]
+    first = rp._sight_way_in(choice.sight)
+    first.sight = choice
+    whole = rp.way_in_legs(ctx, cfg, first)
+    assert rp._not_one_execution(ctx, whole) is None and whole[0].traj.points[0].positions == pytest.approx(at_look)
+    assert [lg.name for lg in whole][-2:] == ["depth:approach", "depth:press"]
+    rp.fly_press_way_in(ctx, cfg, runner, first, whole, button[2], eyes)
+    assert first.sight is None and _same(runner.runs, today.runs)
+    assert dict(runner.notes)["sight"]["followed"] and first.sighted == pytest.approx(true, abs=0.002)

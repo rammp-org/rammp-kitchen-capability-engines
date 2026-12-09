@@ -13,6 +13,7 @@ every goal, and the driver's result codes, gripper units and middleware
 are translated in one place.
 """
 
+import numpy as np
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 # REQUIRED_RMW re-exported: both containers of the arm module build on rammp-base, which selects Cyclone
@@ -36,6 +37,7 @@ RESULT_NAMES = {
     -11: "CONTACT_STOP",  # rammp_arm_interfaces 2.0 (#23): the driver's contact monitor stopped the arm
 }
 SUCCESSFUL = 0
+PREEMPTED = -6  # a goal LATEST_WINS replaced (the touch's hold: client.STOP_BY_HOLD)
 NOT_AUTHORIZED = -8
 HALTED = -9
 CONTACT_STOP = -11
@@ -219,6 +221,41 @@ def contact_profile_for(names):
 
     air_group = len(names) >= 2 and all_of(WAY_IN_AIR_LEGS)
     return "default" if names and (all_of(FREE_AIR_LEGS) or air_group) else "loose"
+
+
+# The driver's contact monitor as the touch's own stop (2026-12-07, item 21: a faster stop at the touch). Its
+# momentum observer's residual r (N·m a joint, 1 kHz, 5 ms debounce) is the torque the world puts on each joint: a
+# force f on the pads shows as J^T f. Where its diagnostics say it ENFORCES (contact_detection: enforce; gen_1_5 is
+# "observe" today, a team-wide setting box opening never changes), the press's stroke flies its slow part under
+# thresholds of the torques its force ceiling puts on each joint there (touch_thresholds), and the driver stops it
+# in its own loop where the force reaches that, ahead of what this node hears of it (/ee_state at ~45 Hz, the
+# feedback the client keeps). PROFILE_CUSTOM's number (SetContactThresholds) and the ceilings it may not pass, a
+# joint (the driver's, speed-arm-capabilities.md section 1)
+CONTACT_PROFILE_CUSTOM = 3
+CONTACT_CEILING_NM = (30.0, 30.0, 22.0, 22.0, 7.0, 7.0, 7.0)
+# A joint the press's force turns by less than this watches nothing of it: its threshold is its ceiling. The
+# residual's peaks with nothing pressed, on the executions of 2026-12-03..05 flown on the springs (the way in, the
+# look, the grip's way down: client.contact_window, the record's driver_contact), stood 0.2-1.9 N·m on every joint
+# but arm_joint_2's 0.8-4.2, which the hand's weight the driver's model leaves out (~4.5 N at the pads) puts there
+# and its 12 N torque (6-8 N·m) stands well over
+CONTACT_WATCH_MIN_NM = 3.0
+# A stop under them is a contact stop, latched until this service (std_srvs Trigger) clears it
+CLEAR_FAULTS_SERVICE = "/clear_faults"
+
+
+def touch_thresholds(J, force_n, ceiling=CONTACT_CEILING_NM, watch_min=CONTACT_WATCH_MIN_NM):
+    """The driver's contact thresholds (N·m, joints 1..7) under which it stops a stroke whose pads, with the
+    pads' translation Jacobian `J` (3 x 7, m/rad, world axes), are pushed straight up `force_n` N: |J^T f| a
+    joint; a joint turned by less than `watch_min` gets its `ceiling` (it watches nothing of the press). None
+    where no joint watches, or where the force turns a joint past its ceiling (the driver refuses a threshold
+    there, and one at the ceiling would stop the stroke short of the force: its stop is then no touch)."""
+    J = np.asarray(J, float)
+    tau = np.abs(J[2, :] * float(force_n))
+    if tau.shape[0] != len(ceiling) or not np.isfinite(tau).all() or not (tau >= watch_min).any():
+        return None
+    if any(t > c for t, c in zip(tau, ceiling, strict=True)):
+        return None
+    return [round(float(t), 3) if t >= watch_min else float(c) for t, c in zip(tau, ceiling, strict=True)]
 
 
 def setpoint_position(knuckle_rad):

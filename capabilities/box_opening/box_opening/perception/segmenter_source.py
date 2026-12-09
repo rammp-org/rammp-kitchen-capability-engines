@@ -76,6 +76,8 @@ import math
 import time
 from typing import NamedTuple
 
+import numpy as np
+
 from box_opening.perception.scene_source import frame_edges
 
 SEGMENTER_TOPIC = "/perception/object_detections"
@@ -124,6 +126,67 @@ ONE_MIN_FRAMES = 3
 SEEN_KEEP = 64  # frames of that window kept (15 Hz over 2 s is 30)
 
 _LATEST = object()  # state()/describe(): read the rung's newest frame
+
+# What else of the segmenter's frames the rung keeps, besides the container's classes: the newest box and mask
+# of each of these classes (SegmenterRung.kept), for where the lid goes when the counter has no spot — the top of
+# the microwave (owner 2026-12-04: "the scene camera will always see it"; scene_source.microwave_seen,
+# clear_table.microwave_top). Its best-scored object in the newest message holding one.
+KEEP_CLASSES = ("microwave",)
+
+
+class Kept(NamedTuple):
+    """An object of KEEP_CLASSES in a segmenter message: its class, score, box (x0, y0, x1, y1), its mask
+    ((h, w) bool, from the label image; None where it sent none), the label image's (w, h) and when it came."""
+
+    cls: str
+    score: float
+    box: tuple
+    mask: object
+    wh: tuple
+    recv_s: float
+    stamp_ns: object
+
+
+def _label_image(li):
+    """The label image (mono16) as an (h, w) uint16 array, or None where it is empty or unreadable."""
+    if li is None or not int(li.width) or not int(li.height) or getattr(li, "data", None) is None:
+        return None
+    w, h = int(li.width), int(li.height)
+    if str(getattr(li, "encoding", "mono16")) not in ("mono16", "16UC1"):
+        return None
+    a = np.frombuffer(bytes(li.data), dtype=">u2" if int(getattr(li, "is_bigendian", 0)) else "<u2")
+    step = int(getattr(li, "step", 2 * w) or 2 * w) // 2
+    if a.size < step * h:
+        return None
+    return a[: step * h].reshape(h, step)[:, :w]
+
+
+def kept_of(msg, classes, now_s):
+    """{class: Kept} of `msg`'s VISIBLE objects of `classes`, the best scored of each, with its mask."""
+    best = {}
+    for o in msg.objects:
+        cls = str(o.perception_class)
+        if cls not in classes or int(o.state) != STATE_VISIBLE:
+            continue
+        box = tuple(float(v) for v in o.box)
+        score = float(o.score)
+        if len(box) != 4 or not all(math.isfinite(v) for v in box) or box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        if not 0.0 <= score <= 1.0 or (cls in best and best[cls][1] >= score):
+            continue
+        best[cls] = (o, score, box)
+    if not best:
+        return {}
+    labels = _label_image(getattr(msg, "label_image", None))
+    out = {}
+    for cls, (o, score, box) in best.items():
+        mid = int(getattr(o, "mask_id", 0) or 0)
+        mask = None if labels is None or not mid else labels == mid
+        if mask is not None and not mask.any():
+            mask = None
+        wh = (0, 0) if labels is None else (labels.shape[1], labels.shape[0])
+        out[cls] = Kept(cls, score, box, mask, wh, float(now_s), stamp_ns(msg.header.stamp))
+    return out
 
 
 def stamp_ns(stamp):
@@ -358,6 +421,7 @@ class SegmenterRung:
         self._lone = None  # (id, when first, frames, when last): the row of frames that held that one alone
         self._seen = ()  # ((recv_s, containers), ...) of the newest frames, replaced whole (containers_seen)
         self.latest = None  # SegFrame, replaced whole by the callback (one attribute store)
+        self.kept = {}  # {class: Kept} of KEEP_CLASSES, the newest of each, replaced whole (kept_of)
         self.count = 0
         self.available = False
         self.why = None
@@ -399,6 +463,13 @@ class SegmenterRung:
             self.cb_error = repr(e)
             return
         self.take(frame)
+        try:
+            got = kept_of(msg, KEEP_CLASSES, frame.recv_s)
+        except Exception as e:  # noqa: BLE001 -- the microwave is a fallback's: never the box's frame
+            self.cb_error = repr(e)
+            return
+        if got:
+            self.kept = {**self.kept, **got}  # one attribute store
 
     def take(self, frame):
         """`frame` is the newest (the callback's own second half; a test hands it frames it made)."""

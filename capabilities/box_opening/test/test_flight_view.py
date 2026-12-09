@@ -1127,6 +1127,21 @@ def test_a_carry_that_stops_on_the_way_to_another_spot_is_the_runs_failure_not_t
     ]
 
 
+def test_a_run_cut_on_its_way_home_after_the_lid_was_let_go_does_not_say_the_lid_is_in_the_hand():
+    """2026-12-04 21:32: the set-down let the lid go at the touch's end, and the engine's budget stopped the way
+    home 5 s later, the arm holding where it stood: the result said "lid: in the hand" after "let go". The arm
+    holds; the lid is where the set-down let it go."""
+    let_go = [
+        (
+            42,
+            P + "SET-DOWN LET GO at the touch's end: no table felt (the touch ended 8 mm under where the plan has it)",
+        ),
+        (42, P + "RELEASE as the retreat starts (place:retreat), then HOME, slow, in MEDIUM impedance: home"),
+    ]
+    out = _view(FOUND + PRESSED + CARRIED + let_go, 130, timed_out=True, held=True)
+    assert "lid: in the hand" not in out[-1] and "lid: on the table" in out[-1]
+
+
 def test_a_run_cut_between_two_spots_says_the_cut_and_where_the_lid_was():
     """Between two spots no step of this view is in flight: the last line written is the spot left
     behind. A run the engine's budget cuts there (or a cancel) ended with the lid in the air, and the
@@ -1399,3 +1414,18 @@ def test_the_knob_read_from_over_the_lid_is_the_check_and_the_grip_comes_down_fr
         "note no look from over the lid: the lens 0 mm back: the line up there (a joint limit 68 mm down the line)",
         "4 CHECK ok knob is up: the box is open 7.0 s",
     ]
+
+
+def test_the_arms_speed_turned_down_on_its_driver_is_said_to_the_person_watching():
+    """Item 19 of 2026-12-07: the run's WARNING that the arm driver plays every motion below its full speed (its
+    global_speed_scale, the arm control panel's slider) is a note on the console: the arm will move slowly."""
+    warn = (
+        P
+        + "WARNING: the arm driver plays every motion at 0.50 of its speed at the run's start (its global_speed_scale: "
+        "the arm control panel's Speed scale, or a parameter set); with this run's own speed scale 1.00 the arm "
+        "flies at 0.50x. Not refused: set it back to 1.0 on the panel for a run at full speed"
+    )
+    out = _view([(0, warn)], 0)
+    note = "the arm's speed is turned down to 50 % on its driver's panel: it will move slowly"
+    assert out[1] == "%13s%-5s %s" % ("", "note", note)  # (under the find's start)
+    assert not [line for line in _view([], 0) if "speed" in line]  # (no such line: nothing said)

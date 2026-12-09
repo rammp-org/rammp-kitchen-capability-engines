@@ -124,10 +124,17 @@ open_box:
                                   # closed on something too wide (the box
                                   # itself reads ~0.09); 0.8 = air
   lift_m: 0.15                    # slow pull height before the carry
-  lift_speed: 0.35                # visibly gentle pull, 2.3x faster than the
+  lift_speed: 0.55                # visibly gentle pull, 2.3x faster than the
                                   # 0.15 it shipped at (speed pass 2026-08-28).
                                   # Unguarded, so runner._refusal exempts
-                                  # "lift" alongside "retreat".
+                                  # "lift" alongside "retreat". 0.35 -> 0.55
+                                  # (owner 2026-12-04: implement all
+                                  # speed-ups; the lift and its knuckle read
+                                  # were ~1.2 s of run 4's full-speed time):
+                                  # a free-air pull in the joint impedance,
+                                  # its wrist under COMPLIANT_QD_CEILING.
+                                  # The lid put back on the box flies at it
+                                  # too, easing into where the knob was held.
   grip_hop_m: 0.05                # how far ABOVE the lid plane the press
                                   # retreat stops before the fingers open and
                                   # re-descend. Was staging_m (0.12), making a

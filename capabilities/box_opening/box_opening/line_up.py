@@ -19,6 +19,10 @@ where the box was last seen and what the boundary says of that place, is a `sour
     source.standing                                      a kind that is what watches' own state whatever
                                                          the other camera sees (the wrist's camera at
                                                          fault, the watch fallen silent), else ""
+    source.driver_scale                                  (where it has one) the arm driver's speed scale as
+                                                         the run last said it (None: not said): below
+                                                         1.0 the panel says the arm will move slowly
+                                                         (LineUp's `say_speed`, ui_text.slow_arm)
 
 It ends one of five ways: GO (Open pressed on a fresh "Ready. Open the container?"), CANCELLED (the
 panel's Cancel, or the orchestrator's), TIMED_OUT (the time for lining up ran out: the panel says to press
@@ -36,11 +40,13 @@ only where Open would be (a fresh "Ready"); an n is Cancel's, read at every tick
 MockApproach is the mock's source: a box that comes into reach as a user driving up to a table brings it,
 so the UI's side of a line-up can be rehearsed with no arm and no camera.
 
-BoxSource is a real run's: two child processes for as long as the panel is up, neither of which can move
-the arm. tasks/box_watch follows the container (the scene camera's sightings, as a run's own look gates
-them), and tasks/reach_probe says what the boundary makes of where it stands (the run's own proof, on the
-robot's URDF and chair model). Their lines are read on threads of their own, so a tick never waits on
-either.
+BoxSource is a real run's: a watch that follows the container (the scene camera's sightings, as a run's own
+look gates them) and tasks/reach_probe, a child process for as long as the panel is up that cannot move the
+arm, which says what the boundary makes of where it stands (the run's own proof, on the robot's URDF and chair
+model). Since 2026-12-04 the engine's watch is the run itself in every line-up (node.Capability._lined_up_run;
+tasks/box_watch, a child that says the same lines, is a tool's), and where it plans while its person holds still
+(press_demo.PlannedLineUp) it is the run that is asked whether the box's place plans: its plans, made for the go
+to fly. Their lines are read on threads of their own, so a tick never waits on either.
 """
 
 import json
@@ -51,7 +57,7 @@ import threading
 import time
 from collections import deque
 
-from box_opening import guide
+from box_opening import guide, ui_text
 from box_opening.reach_zone import Zone
 
 GO, CANCELLED, TIMED_OUT, GONE, UNABLE = "go", "cancelled", "timed_out", "gone", "unable"
@@ -113,7 +119,10 @@ class LineUp:
     flicker for both: guide.HOLD_AFTER_MOVE_S). `answers`: an Answers, for the y or n of a person with no
     panel (None: the panel alone). `again`: what it says last where the time runs out (None: the panel's
     words); `again_unseen`: ... where the container was never seen in that time (None: the panel's).
-    `on_unasked()`: called for a y that came with nothing asked, which is no yes."""
+    `on_unasked()`: called for a y that came with nothing asked, which is no yes. `say_speed`: while the source's
+    `driver_scale` (the arm driver's speed scale, as the run says it) is below 1.0, every panel says under its words
+    that the arm will move slowly (ui_text.slow_arm; node.DRIVER_SPEED_FOLLOWED): a word, never a refusal, no state
+    of its own, and nothing it says holds back the question."""
 
     def __init__(
         self,
@@ -129,8 +138,10 @@ class LineUp:
         again=None,
         on_unasked=None,
         again_unseen=None,
+        say_speed=False,
     ):
         self._ctx = ctx
+        self._say_speed = bool(say_speed)
         self._live = live
         self._source = source
         self._clock = clock
@@ -191,7 +202,7 @@ class LineUp:
                 self._told_hint = None if say.hint is None else say.hint[0]
                 if self._on_say is not None:
                     self._on_say(say)
-        panel = say.panel()
+        panel = say.panel(ui_text.slow_arm(getattr(self._source, "driver_scale", None)) if self._say_speed else "")
         if self._tried_at is None or now - self._tried_at >= REFRESH_S:
             due = True
         elif self._sent is None or panel == self._sent:
@@ -348,6 +359,14 @@ SILENT = "the watch has said nothing for %.0f s"
 # how the wrist's own watch begins every word on having no container that is its camera's and not the
 # selection's (tasks/survey.watch_front): what a line-up reads as the WRIST camera's word
 WRIST_SAYS = "wrist camera:"
+# A run that plans while its person holds still (press_demo.PlannedLineUp; its robot line says "plans") is the
+# one asked whether the box's place plans (owner 2026-12-04: "implement all changes and fixes"): where the box
+# stands inside the boundary and holds still (guide.still) the run is asked for the plans its go will fly, and
+# its answer, {"planned": {"xyz", "ok", "why", "s"}}, is the proof the guide's READY waits for. reach_probe then
+# fills the boundary only. Run 4 of 2026-12-04 said "Hold still, checking" 10 s while the probe proved the place,
+# and its run proved it again after the Open (4.8 s) and chose the lid's spot (2.7 s) before anything moved
+PLAN_AGAIN_S = 1.0  # a request the run answered with no plan (its find had no fix) is asked again no sooner
+PLAN_WAIT_S = 30.0  # ... and one it has not answered in this long is asked again (a line lost on its pipe)
 
 
 class Child:
@@ -479,6 +498,14 @@ class BoxSource:
       the watch fallen SILENT (SILENT_S since its last camera word): what watches is not working, from
         then on, until it speaks again.
 
+    A run that says with which robot it is that it plans while its person holds still ("plans": the scene
+    camera's line-up, press_demo.PlannedLineUp) is the one asked whether the box's place plans, not the probe:
+    where the boundary has the box inside, no proof speaks for its place and it holds still (guide.still), the
+    run is sent {"plan": {"box": [x, y, lid z], "table_z": z}} (_ask_plan), and its answer, the plans its go
+    will fly made or refused for that place, is the place's proof (_answered). The probe fills the boundary
+    alone then. Run 4 of 2026-12-04 said "Hold still, checking" for 10 s while the probe proved the place, and
+    its run proved it again after the Open (4.8 s) and chose the lid's spot (2.7 s) before it moved.
+
     close() ends the children that are this source's own, the probe by its own quit so that it keeps its
     grid; it can take PROBE_QUIT_S, so what must not wait is done before it."""
 
@@ -525,15 +552,33 @@ class BoxSource:
         self.why_gone = ""  # where it is the probe that ended (gone): that, and the end of its log
         self.unable = ""  # what the watch said that no waiting cures (guide.ARM_NOT_AT_REST): the line-up ends
         self.viewed = False  # the run said its wrist stands at the line-up's view: it has turned
+        self.run_plans = False  # the watch is a run that plans while its person holds still (its robot line says)
+        self._asked = None  # the request for its plans in flight: ((x, y, lid z), when it was sent)
+        self._again_at = None  # ... and, after one answered with no plan, when it may be asked again
+        self._track = []  # (t, x, y) of the sightings handed on, for whether the box holds still (guide.still)
+        self.driver_scale = None  # the arm driver's speed scale as the run last said it ({"speed"}), None: not said
 
     def _hear(self):
         """What the children have said since the last tick. True where there is a new sighting."""
         new = False
         for t, msg in self.watch.messages():
-            if "robot" in msg and self.probe is None:
-                self._robot = msg["robot"]
-                if not self._lazy_probe:
-                    self._start_probe()
+            if "robot" in msg:
+                self.run_plans = bool(msg.get("plans"))
+                if self.probe is None:
+                    self._robot = msg["robot"]
+                    if not self._lazy_probe:
+                        self._start_probe()
+            elif "planned" in msg:
+                self._answered(t, msg["planned"] if isinstance(msg["planned"], dict) else {})
+            elif "speed" in msg:
+                # the arm driver's speed scale, said by the run as it starts and wherever it changes (press_demo.
+                # LineUpWatch.speed); a word that is no scale in (0, 1] is not taken
+                try:
+                    scale = float(msg["speed"])
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 < scale <= 1.0:
+                    self.driver_scale = scale
             elif "fix" in msg:
                 f = msg["fix"]
                 by_wrist = f.get("by") == "wrist"
@@ -593,25 +638,57 @@ class BoxSource:
                     self._refute()
                 elif "proof" in msg:
                     p = msg["proof"]
-                    self._proof = (tuple(float(v) for v in p["xyz"]), bool(p["ok"]))
-                    if not p["ok"] and self._log is not None:
-                        # why the run's own proof refuses the place: the panel only shows the way to another
-                        self._log(
-                            "no press plans for the box at [%.3f, %.3f, %.3f] (proven from %s): %s"
-                            % (
-                                *self._proof[0],
-                                "the view's joints" if p.get("q_from") else "rest",
-                                str(p.get("why", ""))[:200],
-                            )
-                        )
-                    zone = self._zone
-                    if not p["ok"] and zone is not None and zone.serves(p["xyz"][2]) and zone.index(p["xyz"]):
-                        # the grid has this cell working and the run's proof for the box itself does not plan
-                        # there: for this line-up the cell does not work, and the user is shown the way to one
-                        # that does (a cell is asked at its centre and its bucket's height, the box where it is)
-                        self._refuted.add((zone.lid_z, *zone.index(p["xyz"])))
-                        self._refute()
+                    self._proven(p, "proven from %s" % ("the view's joints" if p.get("q_from") else "rest"))
         return new
+
+    def _proven(self, p, by):
+        """A proof for the box's own place ({"xyz", "ok", "why"}: reach_probe's, or the run's own plans: _answered),
+        the newest: where it does not plan, the place's cell does not work for this line-up either. `by`: whose,
+        for the log."""
+        self._proof = (tuple(float(v) for v in p["xyz"]), bool(p["ok"]))
+        if not p["ok"] and self._log is not None:
+            # why the run's own proof refuses the place: the panel only shows the way to another
+            self._log(
+                "no press plans for the box at [%.3f, %.3f, %.3f] (%s): %s"
+                % (*self._proof[0], by, str(p.get("why", ""))[:200])
+            )
+        zone = self._zone
+        if not p["ok"] and zone is not None and zone.serves(p["xyz"][2]) and zone.index(p["xyz"]):
+            # the grid has this cell working and the run's proof for the box itself does not plan
+            # there: for this line-up the cell does not work, and the user is shown the way to one
+            # that does (a cell is asked at its centre and its bucket's height, the box where it is)
+            self._refuted.add((zone.lid_z, *zone.index(p["xyz"])))
+            self._refute()
+
+    def _answered(self, t, p):
+        """The run's answer to the request for its plans: made, the place proven (what READY waits for); refused for
+        the place, which then works no more for this line-up (as one reach_probe's proof refuses); or none made (its
+        find had no fix), asked again after PLAN_AGAIN_S."""
+        self._asked = None
+        if p.get("ok") is None or not p.get("xyz"):
+            self._again_at = t + PLAN_AGAIN_S
+            if self._log is not None:
+                self._log("the run made no plan for the box (%s): asked again" % str(p.get("why", ""))[:200])
+            return
+        self._proven(dict(p, ok=bool(p["ok"])), "the run's own plan")
+
+    def _ask_plan(self, now, fix, z, table_z, reach, rough):
+        """The run that plans while its person holds still (`run_plans`), asked for its plans for the box where it
+        stands, where the boundary has it inside, no proof speaks for it yet, and it holds still (guide.still): once
+        for a place, while that request is in flight (PLAN_WAIT_S at most), and never sooner than PLAN_AGAIN_S
+        after one it answered with no plan. A request for another place replaces it: the run takes the newest."""
+        if rough or reach is None or not reach.inside or reach.planned is not None:
+            return
+        if not guide.still(self._track, now) or (self._again_at is not None and now < self._again_at):
+            return
+        place = (float(fix.xy[0]), float(fix.xy[1]), float(z))
+        if self._asked is not None:
+            (ax, ay, az), when = self._asked
+            same = math.hypot(ax - place[0], ay - place[1]) <= PROOF_NEAR_M and abs(az - place[2]) <= PROOF_NEAR_M
+            if same and now - when < PLAN_WAIT_S:
+                return
+        self.watch.send({"plan": {"box": [round(v, 4) for v in place], "table_z": table_z}})
+        self._asked = (place, now)
 
     def _start_probe(self):
         """reach_probe, on the robot the watch named: at the watch's first word, or at the first sighting
@@ -703,6 +780,10 @@ class BoxSource:
             # (a state of the watch's own: the other camera's sightings are not handed on while it stands)
             return None, None
         fix, z, table_z, rough = self._fix
+        if new:
+            self._track.append((fix.t, float(fix.xy[0]), float(fix.xy[1])))
+            while self._track and fix.t - self._track[0][0] > guide.STEADY_S + 0.5:
+                self._track.pop(0)
         reach = None
         if self._zone is not None and self._zone.serves(z):
             reach = self._zone.reach(fix.xy, None if rough else self._planned(fix.xy, z))
@@ -713,12 +794,15 @@ class BoxSource:
             # deployment's bound is told to come closer all the same, not to hold still for it
             reach = self._too_far(fix.xy)
         if new and self.probe is not None:
-            # the place is proven only where the boundary has it inside and no proof speaks for it yet
-            prove = reach is not None and reach.inside and reach.planned is None
+            # the place is proven only where the boundary has it inside and no proof speaks for it yet; by the run
+            # itself where it plans while its person holds still (_ask_plan), the probe then filling the boundary
+            prove = not self.run_plans and reach is not None and reach.inside and reach.planned is None
             line = {"box": [fix.xy[0], fix.xy[1], z], "table_z": table_z, "prove": prove}
             if self._q_from is not None:
                 line["q_from"] = self._q_from
             self.probe.send(line)
+        if self.run_plans:
+            self._ask_plan(now, fix, z, table_z, reach, rough)
         return (fix if new else None), reach
 
     def gone(self):

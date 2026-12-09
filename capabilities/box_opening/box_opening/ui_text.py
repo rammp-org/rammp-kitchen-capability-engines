@@ -12,6 +12,13 @@ from .guide import K_FAULT, K_NOT_CHOSEN, K_SEVERAL
 TITLE = "Opening the container"
 
 DONE = "The container is open. The lid is on the table beside it."
+# said on the run's panel as the lid is let go on the table, while the arm goes back to rest (node.SAY_OPEN_AT_LID_DOWN,
+# the brief of 2026-12-07, item 22): not the end of the action, whose Done (or failure) comes once the arm is home
+OPEN_GOING_HOME = "The container is open. The arm is going back to rest."
+# said under the line-up's words while the arm driver plays every motion below its full speed (its global_speed_scale:
+# the arm control panel's slider, 50 % by default; node.DRIVER_SPEED_FOLLOWED, the brief of 2026-12-07, item 19). A
+# word, not a refusal: box opening never sets the driver's scale
+SLOW_ARM = "The arm's speed is turned down to {pct} %. It will move slowly."
 # a run that ended its own way (exit 0) with no lid set down and let go in its rows: said, never hidden
 DONE_NO_LID = "The run finished, but the lid may not be off. Check the container."
 STOPPED = "Stopped. The arm is holding still where it was."
@@ -120,6 +127,16 @@ NOT_ALLOWED = (
     "Opening the container is switched off on this robot: it runs only when someone is at the emergency stop. "
     "Nothing moved."
 )
+
+
+def slow_arm(scale):
+    """SLOW_ARM for the driver's speed scale `scale` (0-1), or "" where it is not heard (None) or is full speed (as it
+    is said, to the nearest per cent)."""
+    try:
+        pct = round(100.0 * float(scale))
+    except (TypeError, ValueError):
+        return ""
+    return SLOW_ARM.format(pct=pct) if 0 < pct < 100 else ""
 
 
 def done(result):

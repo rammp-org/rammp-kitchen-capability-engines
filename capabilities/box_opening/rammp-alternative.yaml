@@ -49,7 +49,10 @@ params:
   # debug: each executed run also keeps what its cameras saw (~10 MB a run,
   # the newest 20 kept), and its record's flight files and room maps
   mission_frames: false
-  # every motion slowed to this fraction of its speed (0 < x <= 1)
+  # every motion slowed to this fraction of its speed (0 < x <= 1): each re-timed motion's top speeds and
+  # its accelerations times this (since 2026-12-04; a stretch of every motion's time before, which slowed
+  # its accelerations by the square). 1.0 is the run at its own speed (owner 2026-12-04). The arm driver's
+  # own global_speed_scale (its panel's slider) multiplies whatever this sets
   speed_scale: 1.0
   # the cuRobo planner config whose layers (the chair and its user) and robot spheres every
   # plan-free line and planner goal is held out of (the volume above); unreadable, a run stops
@@ -108,12 +111,20 @@ params:
   # (docs/interface.md, "The planner's world"): one box through /rammp_curobo/update_scene, cleared when
   # the plans are made. false (the default): box opening sends the planner nothing
   planner_table_box: false
-  # how the arm flies the free air before the press: "impedance" (the default: every leg in the driver's
-  # joint impedance, one motion to under the button, as flown 2026-11-12) or "position" (the look and the
-  # way in's free-air lines in position control and slower, about a second's stand while the springs come
-  # in, then the press on them as ever: the arm follows its path closely, and does not give way to what it
-  # meets in the air). "position" is not flown yet. Any other value is refused before anything runs
+  # how the arm flies the free air: "impedance" (the default: every leg in the driver's joint impedance, the
+  # home and the wrist's looks at their flown pace, as flown 2026-11-12 to 12-04) or "position" (the looks, the
+  # free-air lines and the home in position control, at 0.8 of the joint limits and the home at the limit where
+  # body_layers is set, about half a second's stand while the springs come in before the press, then the
+  # press, the grip's contact and the set-down on them as ever: the arm follows its path closely, and does not
+  # give way to what it meets in the air). "position" is not flown yet: a deployment sets it for attended runs,
+  # and it becomes the default once it has flown. Any other value is refused before anything runs
   air_control: impedance
+  # the look's aim taken while the arm flies to the look pose (docs/interface.md, "The aim in flight"):
+  # "off" (the default: none taken in flight), "shadow" (taken and recorded beside the aim from the look pose,
+  # which decides as before; the run record's aim_moving rows say how far apart the two are) or "on" (the one
+  # taken in flight decides where it proves itself, else the aim from the look pose as before). For attended
+  # runs: set "shadow" from the TUI, then "on" once its rows agree. Not flown
+  aim_moving: "off"
   # the UI bridge's node: the base class's panel calls (ctx.update_user_panel) go to its
   # request_user_input, with the token each execution's goal carries
   ui_bridge_node_name: ui_bridge_node

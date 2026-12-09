@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 from conftest import fixture_path, flatbot_urdf
 
-from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, GAINS_STIFF, IMPEDANCE_KQ
+from box_opening.constants import FINGERS_PAST_MODEL_M, GAINS_MEDIUM, GAINS_STIFF, IMPEDANCE_KQ, JOINT_VMAX
 from box_opening.models.container import ContainerModel, load_press_demo
 from box_opening.perception.d405 import quat_to_mat
+from box_opening.runtime import driver as driver_mod
 from box_opening.tasks import depth_press as dp
 from box_opening.tasks import reach_press as rp
 
@@ -2584,6 +2585,13 @@ def _flies_on(ctx, button, hz=90.0, driver=DRIVER_TRUE):
     c = ctx.client
     c.push_starts, c.sent, c.ends, c.releases, c.wrench, c.carried = [], [], [], [], [], []
     c.holds, c.hold_ok = [], True
+    # (2026-12-07, item 21) how the client keeps the feedback: every `keep_every`-th sample heard kept (the real
+    # client's FEEDBACK_EVERY), each one handed as feedback_now; the reference running on `stop_lag_s` past a stop
+    # (the stop's time: the button carries what it does there, in .carried); and the driver's own contact monitor,
+    # where `enforce`, stopping the stroke under its thresholds where the button carries `trip_n` (its CONTACT_STOP
+    # taken as the touch: the watch's driver_stopped, as client.execute does)
+    c.keep_every, c.stop_lag_s, c.enforce, c.trip_n, c.driver_stops = 1, 0.0, False, None, []
+    c.driver_enforces = lambda: c.enforce
 
     def stand(q_ref):
         c.live = _wrapped(button.stand(q_ref))
@@ -2641,19 +2649,38 @@ def _flies_on(ctx, button, hz=90.0, driver=DRIVER_TRUE):
             button.settles.append(button.f.copy())
             c.ends.append(None if button.ref is None else button.ref.copy())
             return outcome, info
-        t = 50.0
+        t, k = 50.0, 0
         while True:
             frac = min(1.0, (t - 50.0) / T)
             stand(at(frac))
             hear()
             c.wrench.append((t, button.f.copy()))
             c.carried.append(float(button.f[2]))
-            info["feedback_q"].append((t, frac, list(c.live), None))
+            info["feedback_now"] = (t, frac, list(c.live))
+            if k % c.keep_every == 0 or frac >= 1.0:
+                info["feedback_q"].append((t, frac, list(c.live), None))
+            k += 1
             info["progress"] = frac
-            if stop_when(frac) or frac >= 1.0:
+            tripped = (
+                c.enforce
+                and frac < 1.0
+                and getattr(stop_when, "driver_thresholds_now", False)
+                and float(button.f[2]) >= c.trip_n
+            )
+            if tripped:
+                c.driver_stops.append(stop_when.driver_stopped(frac, why="joint 2"))
+                info["stop"] = {"by": "driver"}
+            if tripped or stop_when(frac) or frac >= 1.0:
+                outcome = "stopped" if frac < 1.0 or tripped else "arrived"
+                t_end = t + c.stop_lag_s
+                while frac < 1.0 and t + 1.0 / hz <= t_end + 1e-12:
+                    t += 1.0 / hz  # the reference runs on for the stop's time, then stands
+                    frac = min(1.0, (t - 50.0) / T)
+                    stand(at(frac))
+                    c.carried.append(float(button.f[2]))
                 button.settles.append(button.f.copy())
                 c.ends.append(button.ref.copy())
-                return ("stopped" if frac < 1.0 else "arrived"), info
+                return outcome, info
             t += 1.0 / hz
 
     def settled(*a, **k):
@@ -2733,7 +2760,12 @@ def _gen3_press(ctx, monkeypatch, tmp_path, gen3, above, **kw):
     runner.run's leg names, seen)."""
     import json
 
+    client = kw.pop("client", None) or {}
+    time_scale = kw.pop("time_scale", 1.0)
     cfg, top, pressed, runner_, flown = _on_gen3(ctx, monkeypatch, tmp_path, gen3, above, **kw)
+    runner_.time_scale = time_scale  # the run's speed_scale (cli_common.apply_speed_scale)
+    for name, value in client.items():  # the harness client's own (_flies_on: keep_every, stop_lag_s, enforce, trip_n)
+        setattr(ctx.client, name, value)
     seen = {}
     result = dp.press_compliant(ctx, cfg, runner_, dp.DOWN_CONTACT_TOOL, seen, gen3[2], top)
     rows = [json.loads(line) for line in open(next(tmp_path.glob("run-*.jsonl")))]
@@ -2754,11 +2786,12 @@ def test_with_the_touch_off_the_press_pushes_what_bc3c880_did_past_10_n_and_side
     toward that reference. The button 20 mm over the cameras' top holds the pads 32 mm above the stroke's
     modelled bottom, 18 mm above the reference the cut left on its straight part, unbent: on this arm's
     springs, held where they met it, the pads push ~52 N down there and ~25 N sideways (~59 N and ~29 N since the
-    stroke's planned end was capped at 15 N, not 10: owner 2026-12-04)."""
+    stroke's planned end was capped at 15 N, not 10: owner 2026-12-04; ~60 N since the faster compliant eases of
+    that day (be46069: the stroke re-timed on them))."""
     result, pressed, note, flown, _seen = _gen3_press(ctx, monkeypatch, tmp_path, gen3, 0.02, by_force=False)
     assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and "push" not in note
     f = _the_force(gen3[0], pressed)
-    assert f[2] == pytest.approx(59.4, abs=0.5) and f[2] > dp.COMPLIANT_PRESS_MAX_N
+    assert f[2] == pytest.approx(60.0, abs=0.5) and f[2] > dp.COMPLIANT_PRESS_MAX_N
     assert np.hypot(f[0], f[1]) == pytest.approx(28.7, abs=0.5)
     assert result.press_n == pytest.approx(f[2], abs=0.05)
     assert note["contact"]["past_mm"] > 0.0 and note["contact"]["cut"]
@@ -4141,7 +4174,7 @@ def test_on_flatbot_a_bent_press_pushes_straight_down_where_a_straight_one_shove
     assert (
         "PRESS (compliant): straight down 72 mm to the button's bottom, its reference on 15 mm below it and 5 mm "
         "aside, where the springs push ~17 N straight down on the pads held there (1166 N/m at the pads); held "
-        "0.3 s"
+        "0.15 s"
     ) in dp.press_text(stroke, cfg)
 
 
@@ -5093,3 +5126,327 @@ def test_a_way_out_whose_home_does_not_plan_from_a_clear_takes_the_next_or_none(
         "50 mm back: home refused (MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION); "
         "150 mm back: home refused (MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION)"
     )
+
+
+# THE BUTTON'S LEARNED TOP (owner 2026-12-07): run 4 of 2026-12-04's table and cameras' top (the scene camera's), and
+# the button's top over that camera's table as the presses since 2026-12-03 met it (20:47, run 4, 12-05 23:42: the
+# run records' contact less FINGERS_PAST_MODEL_M and the table the run went by)
+LEARN_TABLE, LEARN_CAMERAS_TOP = 0.1495, 0.2463
+LEARN_TOPS = (0.1097, 0.1143, 0.1041)
+
+
+def _learning(ctx, monkeypatch, tmp_path):
+    from box_opening.runtime import approach
+
+    monkeypatch.setenv("BOX_OPENING_STATE", str(tmp_path))
+    monkeypatch.setenv("BOX_OPENING_LEARN", "1")
+    ctx.model, ctx.config_path = ContainerModel.load(PINK), PINK
+    arm = _Arm()
+    monkeypatch.setattr(approach, "_chain", lambda: arm)  # watch_press's
+    runner = SimpleNamespace(note=lambda kind, **kw: None)
+    q0 = [0.6, -0.4, LEARN_TABLE + 0.25] + TURNED_DOWN
+
+    def band(fix):
+        """The press's top for the scene camera's lid on `fix`'s table, and the stroke onto it from q0."""
+        top = rp.press_top(ctx, runner, SimpleNamespace(), fix, (0.6, -0.4, LEARN_CAMERAS_TOP), [LEARN_CAMERAS_TOP])
+        stroke, why = dp.compliant_stroke(arm, load_press_demo(PINK), q0, TURNED_DOWN, top[2], **dp.low_top_kw(ctx))
+        assert why is None
+        assert float(dp._pads(arm, stroke.legs[0][1][-1])[2]) == pytest.approx(stroke.slow_z)  # where it slows
+        return top[2], stroke
+
+    return band
+
+
+def test_the_press_slows_over_the_button_its_own_presses_found_from_the_third_on(ctx, monkeypatch, tmp_path):
+    """Owner 2026-12-07: the robot learns, from its own presses, how high the button stands over the table. Each press
+    met inside its band is kept for its container over the table it went by; with fewer than LEARNED_MIN the stroke
+    slows TOUCH_SLOW_M over the press's top exactly as before (P3: the container's own top on the measured table),
+    with three or more it slows where the real pads stand LEARNED_MARGIN_M over the highest of them on today's table:
+    6.7 mm lower here. The contact band still judges by the press's top; the watch's slow rule starts where the stroke
+    slows. A refused press, or one that met nothing, teaches nothing; the wrist camera's table is a pool of its own."""
+    from box_opening.tasks import press_learn
+
+    band = _learning(ctx, monkeypatch, tmp_path)
+    scene = SimpleNamespace(table_z_scene=LEARN_TABLE)
+    for n, over in enumerate(LEARN_TOPS):
+        top, stroke = band(scene)
+        assert top == pytest.approx(LEARN_TABLE + 0.121) and ctx.press_learned["n"] == n
+        assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M) and not stroke.learned  # today's band exactly
+        met = dict(met=True, verdict=None, z=LEARN_TABLE + over + FINGERS_PAST_MODEL_M)
+        assert dp.learn_from_press(ctx, met, TURNED_DOWN) == pytest.approx(1000 * over)
+    assert dp.learn_from_press(ctx, dict(met=True, verdict="early", z=0.40), TURNED_DOWN) is None
+    assert dp.learn_from_press(ctx, dict(met=False), TURNED_DOWN) is None
+    assert [p.name for p in (tmp_path / "learned").iterdir()] == ["ankou_pink.json"]  # written whole, nothing left
+    top, stroke = band(scene)
+    assert ctx.press_learned["n"] == 3 and ctx.press_learned["table_by"] == "scene" and stroke.learned
+    high = max(LEARN_TOPS)
+    assert stroke.slow_z == pytest.approx(LEARN_TABLE + high + FINGERS_PAST_MODEL_M + press_learn.LEARNED_MARGIN_M)
+    assert top + dp.TOUCH_SLOW_M - stroke.slow_z == pytest.approx(0.121 - high)
+    contact = dp.watch_press(ctx, [SimpleNamespace()], stroke, top)
+    assert contact.slow_z == pytest.approx(stroke.slow_z) and contact.top_z == pytest.approx(top)
+    assert dp.slow_said(ctx, stroke, top)["by"] == "learned"
+    # the wrist camera's table: none of its own learned, today's band
+    top, stroke = band(SimpleNamespace(table_z_scene=LEARN_TABLE, source="wrist"))
+    assert ctx.press_learned["n"] == 0 and not stroke.learned
+    assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M)
+
+
+def test_a_learned_file_absent_unreadable_or_unwritable_leaves_todays_band_and_stops_nothing(
+    ctx, monkeypatch, tmp_path
+):
+    """No file, one that is not JSON, one that holds nothing a press could have kept: the stroke slows TOUCH_SLOW_M
+    over the press's top, as before, nothing raised. A folder it cannot write: the press is not kept, and nothing
+    raised either."""
+    band = _learning(ctx, monkeypatch, tmp_path)
+    scene = SimpleNamespace(table_z_scene=LEARN_TABLE)
+    learned = tmp_path / "learned"
+    for text in (None, "{not json", '{"presses": [5, {"top_over_table_m": "x", "table_by": "scene"}, {}]}'):
+        if text is not None:
+            learned.mkdir(exist_ok=True)
+            (learned / "ankou_pink.json").write_text(text)
+        top, stroke = band(scene)
+        assert ctx.press_learned["n"] == 0 and dp.learned_top_of(ctx) is None and not stroke.learned
+        assert stroke.slow_z == pytest.approx(top + dp.TOUCH_SLOW_M)
+    (learned / "ankou_pink.json").unlink()
+    learned.rmdir()
+    learned.write_text("")  # a file where the folder goes: nothing can be written under it
+    met = dict(met=True, verdict=None, z=LEARN_TABLE + 0.11 + FINGERS_PAST_MODEL_M)
+    assert dp.learn_from_press(ctx, met, TURNED_DOWN) is None
+
+
+# ---- a faster stop at the touch (2026-12-07, item 21) ----------------------------------------------------------
+#
+# The real client keeps every client.FEEDBACK_EVERY-th sample it hears; the harness's client below hears at 900 Hz
+# and keeps every 10th (keep_every), as the real one would at the driver's 1 kHz less what it does not hear.
+
+
+@pytest.mark.parametrize("every", [True, False])
+def test_the_touchs_force_is_read_on_every_sample_heard_and_stops_the_stroke_there(
+    ctx, monkeypatch, tmp_path, today, every
+):
+    """The touch's force ceiling read on each sample heard, not only the kept ones (press_contact.
+    CEILING_EVERY_SAMPLE): the stroke stops at the first sample whose force reads 12 N, between two kept ones,
+    one 900 Hz sample past it at most; the kept samples feed the rules and the free-air band as before. Off, only
+    the kept samples are read, and the stroke runs on to the next kept one: up to 10 samples further, the button
+    carrying more. Either way it is the touch, held there, PRESSED."""
+    from box_opening.tasks import press_contact as pc
+
+    monkeypatch.setattr(pc, "CEILING_EVERY_SAMPLE", every)
+    _r, _p, note, flown, _s = _gen3_press(
+        ctx, monkeypatch, tmp_path, today, TODAY_ABOVE, hz=900.0, client={"keep_every": 10}
+    )
+    c, met = ctx.client, note["contact"]
+    stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.STROKE_STOP_MARGIN_N
+    assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and note["touch"]["held"]
+    assert met["ceiling"]["stopped"].startswith(("the springs read ", "the driver read "))
+    if every:
+        assert met["ceiling"]["between_read"] > 0 and met["ceiling"]["between_stopped"]
+        # stopped at the first sample whose force read 12 N (the harness's driver reads the button exactly)
+        assert all(n < stop_n for n in c.carried[:-1]) and c.carried[-1] >= stop_n - 0.3
+        assert (len(c.carried) - 1) % 10 != 0  # between two kept ones
+    else:
+        assert met["ceiling"]["between_read"] == 0 and not met["ceiling"]["between_stopped"]
+        assert (len(c.carried) - 1) % 10 == 0  # at a kept sample
+    assert max(c.carried) <= dp.COMPLIANT_PRESS_MAX_N
+
+
+def test_the_touchs_ceiling_read_between_kept_samples_stops_no_later_than_the_kept_alone(
+    ctx, monkeypatch, tmp_path, today
+):
+    """The same press read on every sample and on the kept only: the first stops no later, the button carrying
+    no more."""
+    from box_opening.tasks import press_contact as pc
+
+    def press(every, where):
+        where.mkdir()
+        monkeypatch.setattr(pc, "CEILING_EVERY_SAMPLE", every)
+        _gen3_press(ctx, monkeypatch, where, today, TODAY_ABOVE, hz=900.0, client={"keep_every": 10})
+        return len(ctx.client.carried), max(ctx.client.carried)
+
+    n_every, f_every = press(True, tmp_path / "every")
+    n_kept, f_kept = press(False, tmp_path / "kept")
+    assert n_every <= n_kept and f_every <= f_kept
+    assert n_kept - n_every < 10  # at most the kept samples' spacing sooner
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_the_drivers_contact_stop_on_the_stroke_is_the_touch_where_it_enforces_and_observing_nothing_changes(
+    ctx, monkeypatch, tmp_path, today, capsys, enforce
+):
+    """The driver's own contact monitor where its diagnostics say it ENFORCES (depth_press.DRIVER_TOUCH): the
+    stroke's slow part flies under thresholds of the torques the touch's 12 N puts on each joint
+    (touch_thresholds_of), and its CONTACT_STOP there is the touch (PressContact.driver_stopped, as
+    client.execute takes it): held there, PRESSED, and the run goes on (the rise), never a halt. Here the springs
+    and the driver's estimate read 0.3 of what the button carries, so the watch's own ceiling never reads 12 N:
+    enforcing, the driver stops it at 12 N; observing (gen_1_5 today) nothing is asked of the driver, and the
+    stroke stops at the depth backstop, exactly as it does today (test_a_force_that_never_reads_its_ceiling...)."""
+    monkeypatch.setattr(dp, "DRIVER_TOUCH", True)  # (off by default since the safety review of 2026-12-07)
+    real = dp.springs_pull
+    monkeypatch.setattr(dp, "springs_pull", lambda *a, **k: 0.3 * real(*a, **k))
+    asked = []
+    real_of = dp.touch_thresholds_of
+
+    def thresholds_of(*a):
+        asked.append(real_of(*a))
+        return asked[-1]
+
+    monkeypatch.setattr(dp, "touch_thresholds_of", thresholds_of)
+    stop_n = dp.COMPLIANT_PRESS_MAX_N - dp.STROKE_STOP_MARGIN_N
+    result, _p, note, flown, _s = _gen3_press(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        today,
+        TODAY_ABOVE,
+        driver=(0.3, (0.0, 0.0, 0.0)),
+        hz=900.0,
+        client={"enforce": enforce, "trip_n": stop_n},
+    )
+    c, met = ctx.client, note["contact"]
+    assert flown == [["depth:approach", "depth:press"], ["depth:rise"]] and result.free
+    ((executed, _stills, q),) = c.holds
+    assert executed == 1 and q == pytest.approx(list(c.ends[0]), abs=1e-7)  # held where it stopped
+    out = capsys.readouterr().out
+    if enforce:
+        (th,) = asked
+        assert len(th) == 7 and all(0.0 < v <= cap for v, cap in zip(th, driver_mod.CONTACT_CEILING_NM, strict=True))
+        assert c.driver_stops == [True] and met["driver_stop"] == "the driver's contact monitor stopped it (joint 2)"
+        assert met["ceiling"]["stopped"] == met["driver_stop"] and note["touch"]["held"]
+        assert note["touch"]["by"] == met["driver_stop"] and result.press_n == pytest.approx(stop_n)
+        assert stop_n <= max(c.carried) <= stop_n + 0.3 and not met["backstop"]["stopped"]
+        assert "PRESSED at the touch, ~12 N (the driver's contact monitor stopped it (joint 2))" in out
+    else:
+        assert asked == [] and c.driver_stops == [] and "driver_stop" not in met
+        assert met["ceiling"]["stopped"] is None and met["backstop"]["stopped"] and note["backstop"]["held"]
+        assert " at the depth backstop, its force never at the ceiling" in out
+
+
+# ---- the stroke at its proven speed (2026-12-07, owner: reliability) ---------------------------------------------
+#
+# 12-05 23:42's press (run-20261205-234237), the stiffest recorded: the arm where its stroke stopped at the touch (the
+# flight's last feedback), 2201 N/m straight down at the pads there (2339 at its stroke's modelled bottom).
+RUN1205_MET = [-0.573447, -0.151641, -2.001523, -1.320714, -0.147485, -1.437554, 1.817647]
+# the stop's time measured on the 8 presses since 12-03 (the force crossing the ceiling to the reference standing:
+# the kept samples' spacing before the stop, then the cancel's result): 24-66 ms; the proof takes it doubled
+STOP_MEASURED_S = 0.066
+
+
+@pytest.fixture(scope="module")
+def run1205():
+    """(flatbot's arm (its URDF, rooted at arm_mount: the same Gen3 as gen_1_5's, the same stiffness at the pads on
+    these joints), its joints turned down 60 mm over where 12-05's pads met the button, the hand's attitude): the
+    press harness's arm on 12-05's geometry. A button TODAY_ABOVE over the cameras' top is met where 12-05's was."""
+    from box_opening.runtime.kinematics import ArmChain, mat_to_quat_xyzw
+
+    chain = ArmChain(path=flatbot_urdf(), root="arm_mount")
+    R, t = chain.fk(RUN1205_MET)
+    quat = [float(v) for v in mat_to_quat_xyzw(np.asarray(R, float))]
+    q0 = chain.nearest_solution(RUN1205_MET, list(np.asarray(t, float) + [0.0, 0.0, 0.06]), quat)
+    assert q0 is not None
+    assert dp.fingertip_stiffness_z(chain, RUN1205_MET) == pytest.approx(2201.0, abs=5.0)
+    return chain, [float(v) for v in q0], quat
+
+
+# 12-05's force on the button rose 15.8 N/s as its reference came down 14.2 mm/s at the pads (its springs' reading over
+# the 5 kept samples before the stop, replayed from its flight file): 1113 N per metre of the reference, the arm's
+# springs and the button's give in series. The stiffest rise on record (12-03's 580-690, run 4's 730)
+RUN1205_RISE_N_PER_M = 15.8 / 0.0142
+
+
+@pytest.mark.parametrize("capped", [True, False])
+def test_at_full_scale_the_stroke_at_its_proven_speed_stays_under_15_n_with_the_stops_time_doubled(
+    ctx, monkeypatch, tmp_path, run1205, capped
+):
+    """Owner 2026-12-07: reliability. On 12-05's pose, the stiffest recorded, its button on an elastic stop whose give
+    with the arm's springs makes the force rise as 12-05's did (RUN1205_RISE_N_PER_M), at speed_scale 1.0, the
+    reference running on past the stop for twice the stop's measured time (2 x 66 ms): with the stroke at its proven
+    speed (STROKE_PROVEN_SCALE: as it flew at 0.5) the button carries no more than 14.3 N, 0.7 N under the owner's 15;
+    without the cap, at full speed, more than 15."""
+    chain = run1205[0]
+    k_arm = float(np.linalg.pinv(dp.fingertip_compliance(chain, RUN1205_MET))[2, 2])  # the arm's springs, pads held
+    assert k_arm > RUN1205_RISE_N_PER_M
+    k_button = 1.0 / (1.0 / RUN1205_RISE_N_PER_M - 1.0 / k_arm)
+    if not capped:
+        monkeypatch.setattr(dp, "STROKE_PROVEN_SCALE", 1.0e9)  # a cap that never binds
+    _gen3_press(
+        ctx,
+        monkeypatch,
+        tmp_path,
+        run1205,
+        TODAY_ABOVE,
+        k=k_button,
+        hz=900.0,
+        time_scale=1.0,
+        client={"stop_lag_s": 2.0 * STOP_MEASURED_S},
+    )
+    peak = max(ctx.client.carried)
+    if capped:
+        assert peak <= 14.3 < dp.COMPLIANT_PRESS_MAX_N
+    else:
+        assert peak > dp.COMPLIANT_PRESS_MAX_N
+
+
+def _stroke_timed(ctx, run1205, time_scale, monkeypatch, tmp_path, capped=True):
+    """12-05's stroke (compliant_stroke onto the button where its pads met it) as its legs fly (compliant_line), one
+    execution re-timed as a compliant runner times it at `time_scale`: (positions, times, which leg each sample is
+    in: 0 the approach, 1 the press)."""
+    from box_opening.runtime import approach
+    from box_opening.runtime.retime import retime_group
+    from box_opening.runtime.runner import Runner, _step_caps
+
+    chain, q0, quat = run1205
+    monkeypatch.setattr(approach, "_chain", lambda: chain)
+    if not capped:
+        monkeypatch.setattr(dp, "STROKE_PROVEN_SCALE", 1.0e9)  # a cap that never binds
+    top = float(_pads_at(chain, q0)[2]) - PUSH_DROP_M
+    stroke, why = dp.compliant_stroke(chain, load_press_demo(PINK), q0, quat, top)
+    assert why is None
+    legs = [dp.compliant_line(ctx, name, pts, quat, speed, ("full", "x")) for name, pts, speed in stroke.legs]
+    assert [lg.name for lg in legs] == ["depth:approach", "depth:press"]
+    ctx.client.compliant = True
+    runner = Runner(ctx.client, log_dir=tmp_path, side_files=False)
+    from dataclasses import replace
+
+    traj, info = retime_group(
+        [lg.traj for lg in legs],
+        [lg.speed for lg in legs],
+        JOINT_VMAX,
+        replace(runner.retime_params(legs[0]), time_scale=time_scale),
+        folds=[lg.fold for lg in legs],
+        step_caps=_step_caps(legs),
+    )
+    t = np.array([p.time_from_start.sec + 1e-9 * p.time_from_start.nanosec for p in traj.points])
+    q = np.array([list(p.positions) for p in traj.points])
+    start = info["seg_start_fracs"][1] * t[-1]
+    return q, t, (t >= start - 1e-9).astype(int)
+
+
+def _peak_pads_speed(chain, q, t, mask):
+    """The reference's pads' peak speed (m/s) over the intervals ending on samples in `mask`."""
+    p = np.array([_pads_at(chain, x) for x in q])
+    v = np.linalg.norm(np.diff(p, axis=0), axis=1) / np.diff(t)
+    return float(v[mask[1:]].max())
+
+
+def test_the_strokes_slow_part_flies_no_faster_at_full_scale_than_at_half(ctx, monkeypatch, tmp_path, run1205):
+    """STROKE_PROVEN_SCALE: depth:press's peak path speed at speed_scale 1.0 is the one it flies at 0.5 (its
+    acceleration into the band never carrying it past it at the band's start: the re-timer's ease-in honours the
+    cap on every sample of the leg); depth:approach cruises at no more than half its full-scale speed, its cruise
+    at 0.5. Without the cap the press at 1.0 flies twice as fast."""
+    chain = run1205[0]
+    q1, t1, leg1 = _stroke_timed(ctx, run1205, 1.0, monkeypatch, tmp_path)
+    q5, t5, leg5 = _stroke_timed(ctx, run1205, 0.5, monkeypatch, tmp_path)
+    qf, tf, legf = _stroke_timed(ctx, run1205, 1.0, monkeypatch, tmp_path, capped=False)
+    press_full, press_half = (_peak_pads_speed(chain, q, t, leg == 1) for q, t, leg in ((q1, t1, leg1), (q5, t5, leg5)))
+    assert press_full == pytest.approx(press_half, rel=0.02)
+    assert _peak_pads_speed(chain, qf, tf, legf == 1) == pytest.approx(2.0 * press_half, rel=0.05)
+    approach_free = _peak_pads_speed(chain, qf, tf, legf == 0)
+    assert _peak_pads_speed(chain, q1, t1, leg1 == 0) <= 0.5 * approach_free * 1.02
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.25])
+def test_at_half_scale_or_under_the_strokes_profile_is_unchanged_by_its_cap(ctx, monkeypatch, tmp_path, run1205, scale):
+    """At the run's scale STROKE_PROVEN_SCALE or under, the cap never binds: the same samples at the same times."""
+    q, t, _leg = _stroke_timed(ctx, run1205, scale, monkeypatch, tmp_path)
+    qn, tn, _legn = _stroke_timed(ctx, run1205, scale, monkeypatch, tmp_path, capped=False)
+    assert np.array_equal(q, qn) and np.allclose(t, tn, rtol=0.0, atol=1e-9)

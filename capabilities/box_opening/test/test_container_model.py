@@ -57,6 +57,21 @@ def _cfg_variant(tmp_path, old, new):
     return str(p)
 
 
+def test_the_lift_is_no_contact_leg_and_flies_up_to_a_transit(tmp_path):
+    """Owner 2026-12-04 (all speed-ups): the pink canister's lift 0.35 -> 0.55, past the contact legs' (0, 0.5]:
+    an unguarded pull up in free air with the lid in the fingers. A lift faster than a transit is refused; the
+    contact legs keep their band."""
+    from box_opening.models.container import load_press_demo
+
+    pink = load_press_demo("capabilities/box_opening/config/containers/ankou_pink.yaml")
+    assert pink.lift_speed == pytest.approx(0.55) and pink.grip_speed <= 0.5 and pink.setdown_speed <= 0.5
+    assert load_press_demo(_cfg_variant(tmp_path, "lift_speed: 0.35", "lift_speed: 1.0")).lift_speed == 1.0
+    with pytest.raises(ValueError, match="lift_speed"):
+        load_press_demo(_cfg_variant(tmp_path, "lift_speed: 0.35", "lift_speed: 1.2"))
+    with pytest.raises(ValueError, match="grip_speed"):
+        load_press_demo(_cfg_variant(tmp_path, "grip_speed: 0.35", "grip_speed: 0.55"))
+
+
 def test_loader_validates_staging_against_real_container_geometry(tmp_path):
     from box_opening.models.container import load_press_demo
 

@@ -9,19 +9,23 @@ Ctx.last_pose / last_world track the most recent commanded tool pose and
 the world it was planned against.
 """
 
+import os
 import time
 from dataclasses import dataclass
 
 from box_opening import LOGGER as log
 from box_opening.constants import (
+    AIR_CONTROL_ENV,
     CONTACT_SPEED,
     GAINS_SOFT,
     GRIPPER_CMD_OPEN,
-    HOME_GAINS,
+    HOME_NO_BODY_GAINS,
+    HOME_NO_BODY_SPEED,
     HOME_SPEED,
     IMPEDANCE_NAMES,
-    LOOK_ACCEL,
-    LOOK_DECEL,
+    LOOK_FLOWN_ACCEL,
+    LOOK_FLOWN_DECEL,
+    LOOK_FLOWN_SPEED,
     LOOK_SPEED,
     PLANNER_LIMIT_MARGIN_RAD,
     SANITY_MARGIN_RAD,
@@ -291,20 +295,38 @@ def _refuse_goal_inside(name, target, start_joints, end=None):
 
 
 def as_home(leg):
-    """`leg`, planned to a home, flown as every home flies (constants
-    .HOME_SPEED, HOME_GAINS): cruising at HOME_SPEED, in the driver's joint
-    impedance under MEDIUM whatever the run's own mode (Leg.compliant;
-    runner._mode puts the client in it). Returns it."""
-    leg.speed, leg.compliant, leg.gains = HOME_SPEED, True, HOME_GAINS
+    """`leg`, planned to a home, flown as every home flies (constants.HOME_SPEED), in a control mode of its own
+    whatever the run's (Leg.compliant; runner._mode puts the client in it): where the run holds the chair and
+    user's body model (runtime/approach.body_model; the planner plans round that same chair and user then),
+    cruising at HOME_SPEED in POSITION control on the position profile; with none, as every home flew from
+    2026-11-02 to 12-04 (HOME_NO_BODY_SPEED, HOME_NO_BODY_GAINS): slow, in the driver's joint impedance under
+    MEDIUM. Returns it."""
+    from box_opening.runtime.approach import body_model
+
+    # ... and only where the run flies its free air in position at all (air_control "position",
+    # constants.AIR_CONTROL_ENV): a deployment that keeps "impedance" keeps every leg as flown, its homes among
+    # them (review of rammp-deployments #283, 2026-12-07: the manifest's "impedance" said every leg in the
+    # driver's impedance, and the home flew in position at full speed in both modes)
+    in_position = str(os.environ.get(AIR_CONTROL_ENV, "")).strip().lower() == "position"
+    if body_model() is not None and in_position:
+        leg.speed, leg.compliant, leg.gains = HOME_SPEED, False, None
+    else:
+        leg.speed, leg.compliant, leg.gains = HOME_NO_BODY_SPEED, True, HOME_NO_BODY_GAINS
     return leg
 
 
 def as_look(leg):
-    """`leg`, planned to a view, flown as a look flies (constants.LOOK_SPEED, LOOK_ACCEL, LOOK_DECEL):
-    slow, easing gently out of rest and into it, in the run's own control mode and under its own gains
-    (gentle is slow, not loose). It turns the hand where the user sits, to see and not to arrive.
-    Returns it."""
-    leg.speed, leg.ease = LOOK_SPEED, (LOOK_ACCEL, LOOK_DECEL)
+    """`leg`, planned to a view, flown as a look flies (constants.LOOK_SPEED): in POSITION control whatever the
+    run's own mode (Leg.compliant; runner._mode puts the client in it), cruising at LOOK_SPEED and easing out of
+    rest and into it on the position profile (no Leg.ease of its own): the hand where its reference is, never
+    catching it up at the end (the snap of 2026-11-12). It turns the hand where the user sits, to see and not to
+    arrive. Returns it."""
+    if str(os.environ.get(AIR_CONTROL_ENV, "")).strip().lower() != "position":
+        # air_control "impedance": as every look flew to 2026-12-04 (constants.LOOK_FLOWN_*), in the run's own
+        # mode under its own gains (review of #139, 2026-12-08)
+        leg.speed, leg.ease = LOOK_FLOWN_SPEED, (LOOK_FLOWN_ACCEL, LOOK_FLOWN_DECEL)
+        return leg
+    leg.speed, leg.compliant, leg.gains, leg.ease = LOOK_SPEED, False, None, None
     return leg
 
 

@@ -29,12 +29,16 @@ The profile, along the path's joint-space arc length:
     cruise fraction does not scale: what a compliant arm's wrist follows
     (runtime/runner.py Runner.retime_params).
 
+The operator's slow mode (RetimeParams.time_scale) is a top-speed cap: every
+speed bound and every acceleration bound times it, and one profile made under
+them (since 2026-12-04; a uniform dilation of the full-speed profile before).
+
 Guarded strokes are NOT re-timed here: their fast-then-slow warp and the
 guard's rebaseline/arm fractions are tuned to contact and stay in warp.py.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -74,15 +78,37 @@ class RetimeParams:
     # cuRobo's float32 output carries one-ulp near-duplicates (2e-7 rad)
     # that would otherwise become nanosecond intervals on the wire
     min_ds: float = 2e-4
-    # uniform time dilation applied AFTER profiling (1.0 = as profiled): the
-    # operator's whole-run slow mode (--speed-scale), not a per-leg speed.
-    # Positions are untouched; the intervals stretch by 1/time_scale, so the
-    # velocities annotating them scale by time_scale and the accelerations
-    # by time_scale**2 (driver.dilate's rule). The driver's quintic fits
-    # through all three: full-speed velocities on stretched intervals made
-    # its reference wobble and run backwards, for 20-255 ms of a run at 0.5
-    # and over a third of it at 0.3 and below (review 2026-10-27)
+    # the operator's whole-run slow mode (--speed-scale; 1.0 and above: as
+    # profiled), not a per-leg speed: a TOP-SPEED CAP, not a time dilation
+    # (owner 2026-12-04: implement all speed-ups). Below 1.0 every speed
+    # bound the profile is made under — each joint's cap (vmax_margin x its
+    # limit, which each leg's cruise fraction scales), qd_ceiling, a leg's
+    # step cap, the speed near the user, v_floor — is multiplied by it, and
+    # every acceleration bound — accel, decel, corner_accel, amax — by it
+    # too, NOT by its square, and ONE profile is made under them
+    # (_top_speed_cap): the velocities annotating its samples are its own
+    # speeds on its own times, the accelerations differences of those, so
+    # the driver's quintic fits through all three (full-speed velocities on
+    # stretched intervals made its reference wobble and run backwards, for
+    # 20-255 ms of a run at 0.5 and over a third of it at 0.3 and below:
+    # review 2026-10-27). It was a uniform dilation of the full-speed
+    # profile, which eased at time_scale**2: at 0.5 a compliant run's 3.0 /
+    # 1.5 rad/s^2 were 0.75 / 0.375 and every ramp took twice full speed's
+    # time; 2026-12-04 21:31 flew at 0.5 (and the driver's own 0.5) and took
+    # 83.5 s. A slowed profile is never faster than full speed anywhere, and
+    # never slower than that dilation: the dilation's cruise, its ramps no
+    # longer than full speed's (speed and acceleration both times time_scale)
     time_scale: float = 1.0
+    # ... where `dilate`, the uniform dilation AFTER profiling instead, as
+    # before 2026-12-04: positions untouched, the intervals stretched by
+    # 1/time_scale, the velocities annotating them times time_scale and the
+    # accelerations times its square (driver.dilate's rule). A group a
+    # guarded stroke rides at its tail (Runner._run_motion): its guard arms a
+    # settle past the junction that is wall time at full speed, stretched by
+    # the same 1/time_scale, so it arms at the same point of the path however
+    # slowly the run is watched (bench 2026-09-21: slow mode armed the
+    # chained press 87 mm above the button, where full speed armed it at 70)
+    dilate: bool = False
     # an ABSOLUTE per-joint speed ceiling, rad/s (None: none), no margin
     # applied: it bounds what a leg's cruise fraction of vmax leaves and is
     # never scaled by it, so a slow leg it does not bind keeps its speed.
@@ -229,6 +255,27 @@ def joint_caps(positions, vmax, params, steps=None):
     return cap, ds
 
 
+# Leg.step_cap's other form, (CRUISE_CAP, fraction): the leg cruises at no more than `fraction` x the per-joint
+# velocity cap of FULL speed, whatever the run's time_scale (cruise_caps) — an absolute ceiling, where every other
+# bound is scaled by it. The press stroke's (depth_press.STROKE_PROVEN_SCALE, 2026-12-07)
+CRUISE_CAP = "cruise"
+
+
+def cruise_caps(positions, seg, step_caps, vmax, margin):
+    """Per-sample path-speed cap from each leg's absolute cruise cap (Leg.step_cap (CRUISE_CAP, fraction)): on a
+    sample of a leg so capped, fraction x velocity_caps at the FULL-speed `vmax` (never scaled by time_scale); inf on
+    every other sample; None where no leg has one."""
+    if step_caps is None or not any(c is not None and c[0] == CRUISE_CAP for c in step_caps):
+        return None
+    full, _ds = velocity_caps(positions, vmax, margin)
+    cap = np.full(len(positions), np.inf)
+    for i in range(len(positions)):
+        c = step_caps[seg[i]]
+        if c is not None and c[0] == CRUISE_CAP:
+            cap[i] = float(c[1]) * full[i]
+    return cap
+
+
 def capped_steps(positions, seg, step_caps):
     """Per-sample path-speed cap from each leg's step cap (Leg.step_cap, one
     per leg, None: none): on an interval of a leg so capped, (step_rad, qd),
@@ -237,7 +284,7 @@ def capped_steps(positions, seg, step_caps):
     looser gate let it through (kinematics.EXIT_MAX_STEP_RAD). inf on every
     other interval; None where no leg has one. An interval belongs to the
     leg of the sample it ends at, as concat_paths gives a junction's."""
-    if step_caps is None or all(c is None for c in step_caps):
+    if step_caps is None or all(c is None or c[0] == CRUISE_CAP for c in step_caps):
         return None
     dq = np.diff(positions, axis=0)
     ds = np.linalg.norm(dq, axis=1)
@@ -245,7 +292,7 @@ def capped_steps(positions, seg, step_caps):
     cap_int = np.full(len(ds), np.inf)
     for i in range(len(ds)):
         c = step_caps[seg[i + 1]]
-        if c is not None and big[i] > float(c[0]):
+        if c is not None and c[0] != CRUISE_CAP and big[i] > float(c[0]):
             cap_int[i] = float(c[1]) * ds[i] / big[i]
     cap = np.empty(len(positions))
     cap[0], cap[-1] = cap_int[0], cap_int[-1]
@@ -371,6 +418,30 @@ def _time_scale(params):
     return max(float(params.time_scale), 1e-3)
 
 
+def _top_speed_cap(params, vmax, steps):
+    """The bounds a slowed profile is made under (RetimeParams.time_scale
+    below 1.0, not `dilate`): (params, vmax, steps) with every speed bound
+    and every acceleration bound times time_scale, and time_scale itself
+    1.0 — nothing stretched after. As given at full speed, and where the
+    slowing is a dilation; above 1.0 as profiled (a cap never speeds up)."""
+    ts = _time_scale(params)
+    if params.dilate or ts == 1.0:
+        return params, vmax, steps
+    if ts > 1.0:
+        return replace(params, time_scale=1.0), vmax, steps
+    capped = replace(
+        params,
+        accel=params.accel * ts,
+        decel=params.decel * ts,
+        corner_accel=params.corner_accel * ts,
+        amax=params.amax * ts,
+        v_floor=params.v_floor * ts,
+        qd_ceiling=None if params.qd_ceiling is None else tuple(float(c) * ts for c in params.qd_ceiling),
+        time_scale=1.0,
+    )
+    return capped, [float(v) * ts for v in vmax], None if steps is None else np.asarray(steps, dtype=float) * ts
+
+
 def times_from_profile(v, ds, params, cap=None):
     dt = ds / np.maximum(0.5 * (v[:-1] + v[1:]), params.v_floor)
     # an interval between two rest samples (a 2-point path, the two sides
@@ -463,7 +534,11 @@ def retime_group(trajs, speeds, vmax, params=RetimeParams(), folds=None, step_ca
     none): a callable of the joined path's positions (n, 7) giving each
     sample's path-speed cap (rad/s, inf: none; or None) — the speed near the
     user (runtime/body Body.near_user_caps), lowered on top of the others as
-    step_caps' are, never scaled by a cruise fraction.
+    step_caps' are, never scaled by a cruise fraction. params.time_scale
+    below 1.0 caps every speed and acceleration bound, step_caps' and
+    speed_cap's too (RetimeParams.time_scale), or dilates the full-speed
+    profile where params.dilate. A leg's absolute cruise cap (step_caps'
+    (CRUISE_CAP, fraction): cruise_caps) is never scaled by time_scale.
     (trajectory, info) with info = {duration_s, junction_speeds (rad/s at
     each chained junction), stops (junctions taken at rest), n_points,
     capped_samples (how many samples speed_cap held below the arm's own
@@ -484,15 +559,26 @@ def retime_group(trajs, speeds, vmax, params=RetimeParams(), folds=None, step_ca
             near = np.asarray(near, dtype=float)
             capped = int((near < velocity_caps(positions, vmax, params.vmax_margin)[0]).sum())
             steps = near if steps is None else np.minimum(steps, near)
-    v, ds = speed_profile(positions, cruise, vmax, params, fold=fold, steps=steps)
-    cap, _ = joint_caps(positions, vmax, params, steps)
-    t = times_from_profile(v, ds, params, cap)
+    # an absolute cruise cap (CRUISE_CAP), of the full-speed bounds: never scaled by time_scale
+    absolute = cruise_caps(positions, seg, step_caps, vmax, params.vmax_margin)
+    # slowed, every bound scaled first (a top-speed cap); dilated, as profiled and stretched below
+    prof, vmax, steps = _top_speed_cap(params, vmax, steps)
+    if absolute is not None:
+        if params.dilate:
+            # a dilated profile is made at full speed and stretched by 1/time_scale: its cap is scaled up to match
+            absolute = absolute / _time_scale(params)
+        steps = absolute if steps is None else np.minimum(steps, absolute)
+    v, ds = speed_profile(positions, cruise, vmax, prof, fold=fold, steps=steps)
+    cap, _ = joint_caps(positions, vmax, prof, steps)
+    t = times_from_profile(v, ds, prof, cap)
     junctions = [k for k in range(1, len(seg)) if seg[k] != seg[k - 1]]
     jspeeds = [float(v[k - 1]) for k in junctions]
     info = {
         "duration_s": float(t[-1]),
         "junction_speeds": jspeeds,
-        "stops": int(sum(1 for s in jspeeds if s < params.v_floor * 2)),
+        # (under a cap, v_floor came down with every other speed: a slowed run counts as stops the
+        # junctions full speed does, its junctions no slower than time_scale x full speed's)
+        "stops": int(sum(1 for s in jspeeds if s < prof.v_floor * 2)),
         "n_points": int(len(positions)),
         "capped_samples": capped,
         # where each input leg begins as a TIME fraction of the result. A
@@ -501,12 +587,12 @@ def retime_group(trajs, speeds, vmax, params=RetimeParams(), folds=None, step_ca
         # dynamics (runner._run_motion).
         "seg_start_fracs": _segment_start_fracs(seg, t, len(trajs)),
     }
-    # v is the FULL-speed profile and t is stretched by 1/time_scale, so
-    # the wire velocities shrink by the same factor; to_message
-    # differentiates them over t, so the accelerations shrink by its
-    # square. Only this copy is scaled: the report stays on the profile,
-    # and slow mode counts the same junctions as stops as full speed does.
-    return to_message(trajs[0].joint_names, positions, t, v * _time_scale(params)), info
+    # Under a top-speed cap v is the profile flown and t its own times (prof's time_scale is 1.0). Dilated,
+    # v is the FULL-speed profile and t is stretched by 1/time_scale, so the wire velocities shrink by the
+    # same factor; to_message differentiates them over t, so the accelerations shrink by its square. Only
+    # this copy is scaled: the report stays on the profile, and slow mode counts the same junctions as stops
+    # as full speed does.
+    return to_message(trajs[0].joint_names, positions, t, v * _time_scale(prof)), info
 
 
 def hold_at_start(traj, hold_s):

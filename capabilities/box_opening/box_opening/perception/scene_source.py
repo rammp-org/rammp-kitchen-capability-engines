@@ -117,12 +117,76 @@ class SceneFix:
     # placed roughly from the part in view (rough_from_cut_box). Only the wrist's aim from the look
     # pose, which takes a prior this far off, says where its button is
     rough: bool = False
+    # the microwave the segmenter boxed in this look (microwave_seen), or None: where the lid goes when the
+    # counter has no spot (reach_lid_off.microwave_spot)
+    microwave: object = None
 
     @property
     def height_m(self):
         """The lid's top over the table it stands on, as this fix measured both: the box's height this run (nan
         with no table read; a rough fix's top is its own, but its place is not a measure of anything)."""
         return float(self.top_xyz[2]) - float(self.table_z_scene)
+
+
+@dataclass(frozen=True)
+class MicrowaveSeen:
+    """The microwave as one look saw it (microwave_seen): its outline, each image column it covers as (u, its
+    highest pixel's v, its lowest's) — the columns the frame cuts at its foot left out — the colour camera's
+    intrinsics `k` and its place `T_base_color` then, the depth's points under it (base frame, float32), whether
+    the outline is its mask's (else its box's), its score and box, and how old the detection was (s)."""
+
+    outline: object
+    k: object
+    T_base_color: object
+    points: object
+    masked: bool
+    score: float
+    box: tuple
+    age_s: float = 0.0
+
+
+MICROWAVE_POINTS = 4000  # the depth's points under the microwave kept, at most (only a camera over its top asks)
+
+
+def microwave_seen(kept, k, T_base_color, image_hw, pts_base, uv, now_s=None):
+    """The MicrowaveSeen of the segmenter's kept microwave (segmenter_source.Kept, or None) in the look whose
+    cloud is `pts_base` at colour pixels `uv` (camera at `T_base_color`, intrinsics `k`, image (h, w)), or None:
+    none kept, or every column of it cut at its foot by the frame."""
+    if kept is None:
+        return None
+    h, w = int(image_hw[0]), int(image_hw[1])
+    mask = kept.mask if kept.mask is not None and tuple(kept.mask.shape) == (h, w) else None
+    x0, y0, x1, y1 = (float(v) for v in kept.box)
+    if mask is not None:
+        cols = np.nonzero(mask.any(axis=0))[0][::2]
+        top = np.array([np.argmax(mask[:, u]) for u in cols], float)
+        bottom = np.array([h - 1 - np.argmax(mask[::-1, u]) for u in cols], float)
+    else:
+        cols = np.arange(int(math.ceil(max(x0, 0.0))), int(min(x1, w - 1)) + 1, 2)
+        top, bottom = np.full(len(cols), max(y0, 0.0)), np.full(len(cols), min(y1, h - 1.0))
+    keep = bottom < h - 2  # the frame cuts its foot there: no front from that column
+    outline = np.stack([cols.astype(float), top, bottom], -1)[keep]
+    if not len(outline):
+        return None
+    ui, vi = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+    inside = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+    if mask is not None:
+        inside[inside] = mask[vi[inside], ui[inside]]
+    else:
+        inside &= (uv[:, 0] >= x0) & (uv[:, 0] <= x1) & (uv[:, 1] >= y0) & (uv[:, 1] <= y1)
+    pts = np.asarray(pts_base)[inside]
+    if len(pts) > MICROWAVE_POINTS:
+        pts = pts[:: int(math.ceil(len(pts) / MICROWAVE_POINTS))]
+    return MicrowaveSeen(
+        outline=outline,
+        k=np.asarray(k, float),
+        T_base_color=np.asarray(T_base_color, float),
+        points=pts.astype(np.float32),
+        masked=mask is not None,
+        score=float(kept.score),
+        box=(x0, y0, x1, y1),
+        age_s=0.0 if now_s is None else max(0.0, float(now_s) - float(kept.recv_s)),
+    )
 
 
 def robust_yaw(xy):
@@ -1434,6 +1498,18 @@ class SceneLocator:
             )
         return "no TF from the scene camera's link to its colour frame"
 
+    def _microwave(self, seg, g, T_base_color, pts_base, uv):
+        """The microwave the segmenter kept (microwave_seen) in this look's cloud, or None: none kept, or it
+        could not be read (said; it is only the lid's last resort, never the box's fix)."""
+        try:
+            kept = (getattr(seg, "kept", None) or {}).get("microwave")
+            if kept is None:
+                return None
+            return microwave_seen(kept, g.k, T_base_color, g.color.shape[:2], pts_base, uv, now_s=time.monotonic())
+        except Exception as e:  # noqa: BLE001 - the lid's last resort, never the box's fix
+            log.info("[scene] the microwave the segmenter boxed could not be read (%s)" % e)
+            return None
+
     def _seg_args(self, now):
         """(now, frame_id, (w, h), stamp ns) of the grabber's own newest colour
         frame: what a segmenter message must match (SegmenterRung.state)."""
@@ -1790,6 +1866,7 @@ class SceneLocator:
                     n_sightings=min(len(rough), VOTE_N),
                     sources=tuple(r[0].source for r in rough[-VOTE_N:]),
                     rough=True,
+                    microwave=self._microwave(seg, g, T_base_color, pts_base, uv),
                 )
         if found is None:
             if g.missing():
@@ -1866,4 +1943,5 @@ class SceneLocator:
             source=newest.source,
             n_sightings=len(pair),
             sources=tuple(s.source for s in pair),
+            microwave=self._microwave(seg, g, T_base_color, pts_base, uv),
         )

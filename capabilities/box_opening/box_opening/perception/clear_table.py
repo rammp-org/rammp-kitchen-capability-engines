@@ -69,6 +69,16 @@ MIN_SEEN_POINTS = 2
 # lid hid from the wrist's look, refused every spot on that side as "past the table's edge"; the real edges of
 # that map all ran out to unseen cells. A sink is far wider than this.
 SHADOW_EROSIONS = 2
+# Whether a cell the cameras did not see refuses a spot: the lid over it (clearance, off_table), the hand's
+# parts over it (clearance's and off_table's HAND_PARTS) and a place of the whole table on it (table_places).
+# False since the owner's 2026-12-04 ("we need to be very liberal with where we can place the lid ... as long
+# as the arm doesn't collide with anything"): the demo kitchen's counter is white and glossy, seen at a grazing
+# angle, 66-77 % of it with depth and black holes beside the box. Runs 20261204-212019 and -212440 ended before
+# the press with 370 and 244 spots "not on the table the cameras measured" (the first "[0.60, -0.02], the lid
+# would lie on 16 cm2 the cameras did not see"). A hole in the counter's depth is no drop and no thing: a drop
+# the cameras saw is `off`, a thing is `tall`, and both still refuse; where the cameras measured the counter
+# to end still bounds every spot (off_table: the fix's extent, else table_bounds). True: as before.
+UNSEEN_REFUSES = False
 
 # What comes down with the lid, in the HAND frame (x the fingers' closing
 # axis, y toward the wrist camera): each part a rectangle, the lowest it
@@ -305,7 +315,8 @@ def clearance(tmap, xy, quat, lid_r, tips_h, near_m=0.25):
     tall, seen, off = np.nan_to_num(tmap.tall[win], nan=-1.0), tmap.seen[win], tmap.off[win]
     half = 0.5 * c
     best, what = near_m, None
-    lid = (tall > 0.0) | ~seen | off
+    unseen = ~seen if UNSEEN_REFUSES else np.zeros_like(seen)
+    lid = (tall > 0.0) | unseen | off
     if lid.any():
         d = float(np.min(np.hypot(_to_square(dx, half), _to_square(dy, half))[lid])) - float(lid_r) - LID_CLEAR_M
         if d < best:
@@ -313,7 +324,7 @@ def clearance(tmap, xy, quat, lid_r, tips_h, near_m=0.25):
     ax, ay = _hand_axes(quat)
     hx, hy = dx * ax[0] + dy * ax[1], dx * ay[0] + dy * ay[1]
     for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
-        hits = (tall > float(tips_h) + bottom - UP_SLACK_M) | ~seen
+        hits = (tall > float(tips_h) + bottom - UP_SLACK_M) | unseen
         if not hits.any():
             continue
         gx = np.maximum(np.maximum(xa - hx, hx - xb) - half, 0.0)
@@ -328,9 +339,10 @@ def _carry_parts(lid_r, tips_h, lid_h, camera=True):
     """carry_clearance's parts: (name, the disc's radius, its bottom over the table) — the lid's, then
     HAND_PARTS' each turned every way. `camera` False: the wrist camera left out — its caller asks it at
     its real place along the real path (reach_lid_off.camera_on_path: the body model's own spheres of it),
-    and the disc of a hand that may turn any way is no measure of a hand whose turn is held (owner
-    2026-12-03: the wrist camera toward the bowl; run 20261203-204746 refused every carry with that disc
-    100 mm from a 0.6 m cabinet beside the box, the camera over the box's middle)."""
+    and the disc of a hand that may turn any way is no measure of a hand whose turn is known all along that
+    path (owner 2026-12-03: the wrist camera toward the bowl at the set-down, the hand turning to it on the
+    carry since 2026-12-04; run 20261203-204746 refused every carry with that disc 100 mm from a 0.6 m
+    cabinet beside the box, the camera over the box's middle)."""
     parts = [("the lid", float(lid_r) + LID_CLEAR_M, float(tips_h) - float(lid_h))]
     for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
         if camera or name != CAMERA_PART:
@@ -390,12 +402,16 @@ def off_table(tmap, xy, quat, lid_r, tips_h, extent=None, hand_xy=None):
     where it would (the comment above): the lid's disc (`lid_r`) at `xy`, the hand at `quat` with
     its tool over `hand_xy` (None: over `xy`; a leaning hand stands a little back from the lid's
     middle), the fingertips `tips_h` above the table; `extent` (x0, x1, y0, y1) the table as the
-    fix measured it, or None. `tmap` None: no map, and that is why."""
+    fix measured it, or None. `tmap` None: no map, and that is why. Cells the cameras did not see
+    refuse nothing where UNSEEN_REFUSES is off; then, with no `extent`, how far the map saw the table
+    (table_bounds) bounds the lid and the hand as a measured extent does."""
     sx, sy = float(xy[0]), float(xy[1])
     px, py = (sx, sy) if hand_xy is None else (float(hand_xy[0]), float(hand_xy[1]))
     if tmap is None:
         return "no camera's map shows the table there"
     ax, ay = _hand_axes(quat)
+    if extent is None and not UNSEEN_REFUSES:
+        extent = table_bounds(tmap)
     if extent is not None:
         x0, x1, y0, y1 = (float(v) for v in extent)
         inset = float(lid_r) + TABLE_EDGE_M
@@ -435,7 +451,7 @@ def off_table(tmap, xy, quat, lid_r, tips_h, extent=None, hand_xy=None):
         return "the lid would lie past the end of the cameras' map of the table"
     under = np.hypot(_to_square(X - sx, half), _to_square(Y - sy, half)) < reach
     for bad, what in (
-        (~seen, "on %d cm2 the cameras did not see"),
+        (~seen if UNSEEN_REFUSES else np.zeros_like(seen), "on %d cm2 the cameras did not see"),
         (off, "past the table's edge (%d cm2 of what the cameras saw under it is below the table)"),
         (tall > 0.0, "on what stands there (%d cm2 of it)"),
     ):
@@ -446,7 +462,7 @@ def off_table(tmap, xy, quat, lid_r, tips_h, extent=None, hand_xy=None):
     hx, hy = dx * ax[0] + dy * ax[1], dx * ay[0] + dy * ay[1]
     for name, (xa, xb), (ya, yb), bottom, _need in HAND_PARTS:
         over = (np.maximum(xa - hx, hx - xb) < half) & (np.maximum(ya - hy, hy - yb) < half)
-        if (over & (~seen | off)).any():
+        if (over & ((~seen if UNSEEN_REFUSES else False) | off)).any():
             return "%s would come down past the table the cameras measured (unseen, or past its edge)" % name
         hit = over & (tall > float(tips_h) + bottom - UP_SLACK_M)
         if hit.any():
@@ -519,7 +535,7 @@ def table_places(tmap, step, inset, within=None):
     c = tmap.cell
     every = max(1, int(round(float(step) / c)))
     nx, ny = tmap.tall.shape
-    bare = tmap.seen & ~tmap.off & ~np.isfinite(tmap.tall)
+    bare = (tmap.seen | (not UNSEEN_REFUSES)) & ~tmap.off & ~np.isfinite(tmap.tall)
     out = []
     for i in range(0, nx, every):
         x = tmap.x0 + (i + 0.5) * c
@@ -572,8 +588,9 @@ def clearance_batch(tmap, xys, quats, lid_r, tips_h, near_m=0.25, batch=None):
         # as clearance's meshgrid: tmap.x0 + (i + 0.5) * c - sx, cell by cell
         dx = ((tmap.x0 + (ii + 0.5) * c) - sx[:, None])[:, :, None]
         dy = ((tmap.y0 + (jj + 0.5) * c) - sy[:, None])[:, None, :]
+        unseen = ~seen if UNSEEN_REFUSES else np.zeros_like(seen)
         lid_d = np.where(
-            ok & ((tall > 0.0) | ~seen | off), np.hypot(_to_square(dx, half), _to_square(dy, half)), np.inf
+            ok & ((tall > 0.0) | unseen | off), np.hypot(_to_square(dx, half), _to_square(dy, half)), np.inf
         )
         lid_min = lid_d.reshape(len(sx), -1).min(axis=1)
         axes = [_hand_axes(quats[k]) for k in part]
@@ -584,7 +601,7 @@ def clearance_batch(tmap, xys, quats, lid_r, tips_h, near_m=0.25, batch=None):
         hx, hy = dx * ax0 + dy * ax1, dx * ay0 + dy * ay1
         parts = []
         for name, (xa, xb), (ya, yb), bottom, need in HAND_PARTS:
-            hits = ok & ((tall > float(tips_h) + bottom - UP_SLACK_M) | ~seen)
+            hits = ok & ((tall > float(tips_h) + bottom - UP_SLACK_M) | unseen)
             gx = np.maximum(np.maximum(xa - hx, hx - xb) - half, 0.0)
             gy = np.maximum(np.maximum(ya - hy, hy - yb) - half, 0.0)
             d = np.where(hits, np.hypot(gx, gy), np.inf).reshape(len(sx), -1).min(axis=1)
@@ -855,6 +872,212 @@ def _clear_spots(
                 -1000 * nearest.room_m,
             )
     return picked, why
+
+
+# ---- the microwave's top: where the lid goes when the counter has no spot ----------------------------
+
+# THE MICROWAVE'S TOP (owner 2026-12-04: "if it fails to find a spot for the lid, we need to just make it set
+# the lid on top of the microwave. the microwave will ALWAYS be to the right of the box and will always be open.
+# the scene camera will always see it too"). Found each run, never placed by hand: from the scene segmenter's
+# microwave (its mask, else its box: scene_source.MicrowaveSeen, the outline of it each image column holds) and
+# the counter the scene camera's depth measured (its height). Not from the depth ON the microwave: its glossy
+# white face and dark window gave the 2026-12-04 frames no face at all — the window's points ran metres past
+# it along the camera's rays, and points at the counter's height lay all over the face.
+#  - its FRONT: where each column's lowest outline pixel's ray meets the counter (the microwave stands on it):
+#    the line through those points (fit in xy), facing the camera;
+#  - its TOP's height: where each column's highest outline pixel's ray meets the vertical plane over that line,
+#    the median over the columns — where the camera stands under the top (it sees the front's top edge: the
+#    demo kitchen's camera, 0.21 m over the counter, under a top ~0.27 m over it). A camera over the top sees
+#    the top itself: then its height is the highest of the depth's points under the outline (TOP_HEIGHT_PCT of
+#    them), and how far back it runs is where those level ones lie;
+#  - its width: where along the front the columns' points lie (TOP_SPAN_PCT; the frame may cut it);
+#  - from below, nothing of how far back the top runs is seen, and it is taken to run back as far as one lid
+#    needs (top_depth_needed): the lid's spot is the nearest place on it, and whatever the counter map saw
+#    standing taller there (the wall behind) still refuses it (top_map). A box with no mask outlines the
+#    microwave by its box's rows: its front and top as the box's bottom and top rows see them, the top a
+#    little high where the box's top row is the near corner's (said: MicrowaveTop.masked).
+# The spot (top_spots): on the top, the lid's rim TOP_FRONT_CLEAR_M behind the front (the open door hangs off
+# it; the front's fit errs a cell) and TOP_SIDE_CLEAR_M inside its sides and its back, nearest the arm first.
+TOP_MIN_COLUMNS = 8  # image columns of the outline whose rays meet the counter in front of the camera
+TOP_SPAN_PCT = (5.0, 95.0)
+TOP_STANDS_M = 0.03  # a top this far over the counter at least, or it is not one
+TOP_HEIGHT_PCT = 90.0
+TOP_LEVEL_M = 0.02  # a depth point this near the top's height, behind the front, is the top seen from above
+TOP_ABOVE_M = 0.04  # what the map has standing this far over the top stands on it (the face's speckle is less)
+TOP_FRONT_CLEAR_M = 0.04
+TOP_SIDE_CLEAR_M = 0.03
+
+
+@dataclass(frozen=True)
+class MicrowaveTop:
+    """The microwave's top (microwave_top): its height `z` in the base frame and `rise` over the counter, its
+    front edge from `front` (x, y) along `along` (a unit vector in xy) for `span` (s0, s1), and back from it along
+    `back` (unit, away from the camera) for `depth`; `depth_seen` False where the camera, below the top, saw none
+    of it and `depth` is the least one lid needs (top_depth_needed); `columns` the image columns it was found
+    from, `masked` whether those were the segmenter's mask (else its box)."""
+
+    z: float
+    rise: float
+    front: tuple
+    along: tuple
+    back: tuple
+    span: tuple
+    depth: float
+    depth_seen: bool
+    columns: int
+    masked: bool = True
+
+    def local(self, x, y):
+        """(along the front, back from it) of base-frame (x, y), arrays alike."""
+        dx, dy = np.asarray(x, float) - self.front[0], np.asarray(y, float) - self.front[1]
+        return dx * self.along[0] + dy * self.along[1], dx * self.back[0] + dy * self.back[1]
+
+    def at(self, s, t):
+        """The base-frame (x, y) `s` along the front and `t` back from it."""
+        return (
+            float(self.front[0] + s * self.along[0] + t * self.back[0]),
+            float(self.front[1] + s * self.along[1] + t * self.back[1]),
+        )
+
+    def inside(self, x, y, inset=0.0):
+        s, t = self.local(x, y)
+        return (s >= self.span[0] + inset) & (s <= self.span[1] - inset) & (t >= inset) & (t <= self.depth - inset)
+
+    def centre(self):
+        return self.at(0.5 * (self.span[0] + self.span[1]), 0.5 * self.depth)
+
+    def says(self):
+        a, b = self.at(self.span[0], 0.0), self.at(self.span[1], 0.0)
+        return "its top %.3f (%.0f mm over the counter), its front from [%.2f, %.2f] to [%.2f, %.2f], %s %.0f mm%s" % (
+            self.z,
+            1000 * self.rise,
+            a[0],
+            a[1],
+            b[0],
+            b[1],
+            "seen back" if self.depth_seen else "unseen from below: taken back",  # (top_depth_needed)
+            1000 * self.depth,
+            "" if self.masked else " (outlined by its box: no mask came)",
+        )
+
+
+def top_depth_needed(lid_r):
+    """How far back from its front a top must run for the lid's spot nearest the front (top_spots' insets)."""
+    return 2.0 * float(lid_r) + TOP_FRONT_CLEAR_M + TOP_SIDE_CLEAR_M
+
+
+def _ray(k, R, u, v):
+    """The base-frame direction of colour pixel (u, v) (arrays alike: (n, 3))."""
+    k = np.asarray(k, float)
+    d = np.stack([(np.asarray(u, float) - k[0, 2]) / k[0, 0], (np.asarray(v, float) - k[1, 2]) / k[1, 1]], -1)
+    d = np.concatenate([d, np.ones((len(d), 1))], -1)
+    return d @ np.asarray(R, float).T
+
+
+def microwave_top(outline, k, T_base_color, table_z, lid_r, points=None, masked=True, why=None):
+    """The MicrowaveTop the scene camera at `T_base_color` (4x4, its colour frame in the base frame; `k` its
+    intrinsics) shows: `outline` (n, 3), each image column the microwave's detection covers as (u, its highest
+    pixel's v, its lowest's), on the counter at `table_z`; `points` (m, 3) the depth's points under it (base
+    frame), asked only of a camera over the top; `masked` False: the outline is its box's. None, said in `why`
+    (a list), where too few columns meet the counter, or its top stands no higher than TOP_STANDS_M."""
+    T = np.asarray(T_base_color, float)
+    R, cam = T[:3, :3], T[:3, 3]
+    cols = np.asarray(outline, float).reshape(-1, 3)
+    low, high = _ray(k, R, cols[:, 0], cols[:, 2]), _ray(k, R, cols[:, 0], cols[:, 1])
+    down = low[:, 2] < -1e-6
+    s = np.where(down, (float(table_z) - cam[2]) / np.where(down, low[:, 2], -1.0), np.nan)
+    feet = cam[:2] + s[:, None] * low[:, :2]
+    ok = down & np.isfinite(feet).all(axis=1)
+    if ok.sum() < TOP_MIN_COLUMNS:
+        if why is not None:
+            why.append("%d of its %d image columns meet the counter in front of the camera" % (ok.sum(), len(cols)))
+        return None
+    feet, high = feet[ok], high[ok]
+    p0 = feet.mean(axis=0)
+    _w, vec = np.linalg.eigh(np.cov((feet - p0).T))
+    along = vec[:, 1]
+    n = np.array([-along[1], along[0]])
+    if n @ (cam[:2] - p0) < 0.0:
+        n = -n  # toward the camera: the front
+    # each column's top: its highest pixel's ray where it meets the plane over the front line
+    reach = ((feet - cam[:2]) @ n) / np.where(np.abs(high[:, :2] @ n) > 1e-9, high[:, :2] @ n, np.nan)
+    z = float(np.nanmedian(cam[2] + reach * high[:, 2]))
+    depth, seen = None, False
+    if points is not None and len(points) and float(cam[2]) > z:
+        pts = np.asarray(points, float).reshape(-1, 3)
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if len(pts):
+            z = float(np.percentile(pts[:, 2], TOP_HEIGHT_PCT))
+            behind = -((pts[:, :2] - p0) @ n)
+            level = behind[(np.abs(pts[:, 2] - z) < TOP_LEVEL_M) & (behind > 0.0)]
+            if len(level) >= MIN_THING_CELLS:
+                depth, seen = float(np.percentile(level, 95.0)), True
+    if not math.isfinite(z) or z - float(table_z) < TOP_STANDS_M:
+        if why is not None:
+            why.append("its top reads %.0f mm over the counter" % (1000 * (z - float(table_z))))
+        return None
+    span = tuple(float(v) for v in np.percentile((feet - p0) @ along, TOP_SPAN_PCT))
+    return MicrowaveTop(
+        z=z,
+        rise=z - float(table_z),
+        front=(float(p0[0]), float(p0[1])),
+        along=(float(along[0]), float(along[1])),
+        back=(float(-n[0]), float(-n[1])),
+        span=span,
+        depth=top_depth_needed(lid_r) if depth is None else depth,
+        depth_seen=seen,
+        columns=int(ok.sum()),
+        masked=bool(masked),
+    )
+
+
+def top_map(tmap, top):
+    """`tmap` (the counter's map) as a TableMap of the microwave's `top`: heights over the top, every cell
+    known — on the top (a cell whose square may reach it: top_spots' margins hold a cell), nothing stands but
+    what the counter map has TOP_ABOVE_M taller than it; off the top, a drop (`off`), but for what stands taller
+    than the top there (the wall behind it). What off_table,
+    clearance and the hand's set-down are asked of a spot on the top, as of one on the counter."""
+    X, Y = tmap.centres()
+    over = tmap.tall - float(top.rise)
+    above = np.isfinite(over) & (over > TOP_ABOVE_M)
+    on = top.inside(X, Y, inset=-0.5 * math.sqrt(2.0) * tmap.cell)  # a cell any of whose square may be on it
+    return replace(
+        tmap,
+        tall=np.where(above, over, np.nan),
+        seen=np.ones_like(tmap.seen),
+        off=~on & ~above,
+    )
+
+
+def with_footprint(tmap, top):
+    """`tmap` (the counter's) with the microwave standing where its `top` says: from its front back to the map's
+    end, across its span, `top.rise` tall (or what the map has taller). The scene camera sees no depth on its
+    glossy face, and nothing behind it: with unseen cells no longer refusing a spot (UNSEEN_REFUSES), the
+    microwave would be free counter to the spot search (2026-12-04 run 212019's frame replayed: a "clear" spot
+    at [0.51, -0.52] over the microwave's front corner, every cell under it unseen). What it hides behind it is
+    no counter a lid may be let go on."""
+    if tmap is None:
+        return None
+    X, Y = tmap.centres()
+    s, t = top.local(X, Y)
+    half = 0.5 * math.sqrt(2.0) * tmap.cell
+    on = (s >= top.span[0] - half) & (s <= top.span[1] + half) & (t >= -half)
+    tall = np.where(on, np.fmax(tmap.tall, float(top.rise)), tmap.tall)
+    return replace(tmap, tall=tall, seen=tmap.seen | on, off=tmap.off & ~on)
+
+
+def top_spots(top, lid_r, near_xy, step=SPOT_STEP_M):
+    """[(x, y)]: the lid's spots on the microwave's `top`, `step` apart, the lid's rim TOP_FRONT_CLEAR_M behind
+    its front and TOP_SIDE_CLEAR_M inside its sides and back, the nearest `near_xy` (where the hand holds the
+    lid) first. [] where the top is too small for the lid."""
+    r = float(lid_r)
+    s0, s1 = top.span[0] + r + TOP_SIDE_CLEAR_M, top.span[1] - r - TOP_SIDE_CLEAR_M
+    t0, t1 = r + TOP_FRONT_CLEAR_M, top.depth - r - TOP_SIDE_CLEAR_M
+    if s1 < s0 - 1e-9 or t1 < t0 - 1e-9:
+        return []
+    out = [top.at(s, t) for s in np.arange(s0, s1 + 1e-9, step) for t in np.arange(t0, t1 + 1e-9, step)]
+    out.sort(key=lambda p: math.hypot(p[0] - float(near_xy[0]), p[1] - float(near_xy[1])))
+    return out
 
 
 # WRIST_NEAREST_M (constants; read here and by wrist_finder under this module's name): nearer the wrist lens

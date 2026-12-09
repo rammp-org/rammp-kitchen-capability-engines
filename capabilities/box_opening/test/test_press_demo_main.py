@@ -523,6 +523,402 @@ def test_after_a_go_from_a_line_up_whose_wrist_looked_the_first_scene_look_is_sh
             assert LOCATES[0] == press_demo.SCENE_FIRST_LOCATE_S == 15.0, (answer, argv)
 
 
+class _Engine:
+    """The engine's side of a line-up whose run plans while its person holds still, scripted on what the run says
+    (`printed`: every write to its stdout): it asks for a plan for `box` once the run has said three sightings,
+    and says go once the run has said its plan is made and three sightings after that (the person's Open)."""
+
+    def __init__(self, printed, box):
+        self.printed, self.box, self.stop, self.asked = printed, list(box), False, False
+
+    def said(self):
+        return [json.loads(t[3:]) for t in list(self.printed) if t.startswith("@@ ")]
+
+    @property
+    def go(self):
+        said = self.said()
+        made = [i for i, m in enumerate(said) if (m.get("planned") or {}).get("ok")]
+        return bool(made) and sum(1 for m in said[made[0] :] if "fix" in m) >= 3
+
+    def heard(self):
+        return self.go or self.stop
+
+    def again(self):
+        pass
+
+    def take_plan(self):
+        if self.asked or sum(1 for m in self.said() if "fix" in m) < 3:
+            return None
+        self.asked = True
+        return {"box": self.box, "table_z": 0.0}
+
+
+def _planning_run(monkeypatch, tmp_path, off=(0.0, 0.0, 0.0), reach=None):
+    """main with --line-up --guide (the scene camera's line-up: the run plans while its person holds still) against
+    _Engine. Each of the scene camera's looks sights the box: the find's at its fix, the line-up's own `off` from it
+    (the box moved after its plan was made). The reach-out stands in for run_reach_press: each call is a plan made
+    (the reach proven, the lid's spot chosen), then its first motion (runner.run: the look), then the run's end;
+    `reach`, in its place where given. Returns (exit code, rows, what happened in order)."""
+    from types import SimpleNamespace
+
+    from box_opening.tasks import press_demo, reach_press
+
+    printed, events = [], []
+    real_write = sys.stdout.write
+    monkeypatch.setattr(sys.stdout, "write", lambda text: (printed.append(text), real_write(text))[1])
+    engine = _Engine(printed, (BOX_XY[0], BOX_XY[1], 0.0))
+    monkeypatch.setattr(press_demo, "LineUpEar", lambda *a, **k: engine)
+    monkeypatch.setattr(press_demo, "LINE_UP_LOOK_S", 0.01)  # the line-up's looks here answer at once
+
+    def reach_out(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
+        events.append(("planned", engine.go))
+        runner.run([], execute=True)  # the look: the run's first motion toward the box
+        events.append(("flew", engine.go))
+        return 0
+
+    def tweak(monkeypatch, Locator):
+        real = Locator.locate
+
+        def locate(self, timeout):
+            fix = real(self, timeout)
+            own = timeout == press_demo.LINE_UP_LOOK_S  # the line-up's own look, not the find's
+            if fix is not None and getattr(self, "on_sighting", None) is not None:
+                top = [v + (d if own else 0.0) for v, d in zip(fix.top_xyz, off, strict=True)]
+                self.on_sighting(SimpleNamespace(top=top, table_z=fix.table_z_scene, lift="side", score=0.9), 0.02)
+            return None if own else fix
+
+        monkeypatch.setattr(Locator, "locate", locate)
+        monkeypatch.setattr(Locator, "on_sighting", None, raising=False)
+        monkeypatch.setattr(reach_press, "run_reach_press", reach or reach_out)  # (after run_main's own stand-in)
+
+    code, _client, rows = run_main(monkeypatch, tmp_path, ["--execute", "--line-up", "--guide"], _refused, tweak=tweak)
+    return code, rows, events
+
+
+def test_a_go_after_a_ready_line_up_flies_the_plan_made_while_the_person_held_still(monkeypatch, tmp_path):
+    """S1 of 2026-12-04 (owner: "implement all changes and fixes"): the line-up's Ready means the run is ready to
+    fly. Run 4 of that day stood 10.5 s between Open and its first motion (its process, its find, the reach proven
+    4.8 s, the lid's spot 2.7 s) after a line-up that had proven the same place. Here the run makes its plan while
+    the person holds still, at the engine's request, says so, and its first motion waits for the go; the go flies
+    that plan: no second find, no second reach proof or spot choice, and nothing moved before the go."""
+    from box_opening.tasks import press_demo
+
+    code, rows, events = _planning_run(monkeypatch, tmp_path)
+    assert code == 0
+    assert events == [("planned", False), ("flew", True)]  # one plan, made before the go; the look only after it
+    finds = [r for r in rows if r["leg"] == "scene_fix"]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert len(finds) == 1 and finds[0]["t"] <= go["t"]  # found before the go, and never again
+    assert go["planned"] is True and go["off_mm"] <= 1000 * press_demo.PLANNED_NEAR_M
+
+
+def test_a_box_that_moved_after_its_plan_is_found_and_planned_again_at_the_go(monkeypatch, tmp_path):
+    """The plan made while the person held still is for where the box stood then. Where it stands farther than
+    PLANNED_NEAR_M from there as the go comes (the chair crept), that plan is not flown: the go is given, and the
+    run finds the box and plans again from it, as every run did until 2026-12-04."""
+    from box_opening.tasks import press_demo
+
+    code, rows, events = _planning_run(monkeypatch, tmp_path, off=(0.03, 0.0, 0.0))
+    assert code == 0
+    # the first plan never flew: the second, made after the go, did
+    assert events == [("planned", False), ("planned", True), ("flew", True)]
+    finds = [r for r in rows if r["leg"] == "scene_fix"]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert len(finds) == 2 and finds[0]["t"] <= go["t"] <= finds[1]["t"]
+    assert go["planned"] is False and go["off_mm"] == pytest.approx(30.0, abs=1.0)
+    assert go["off_mm"] > 1000 * press_demo.PLANNED_NEAR_M
+
+
+def test_a_plan_older_than_its_bound_at_the_go_is_made_again_before_the_arm_moves(monkeypatch, tmp_path):
+    """Review of #139 (2026-12-08): Open flew a plan of any age where the box had not moved, and a line-up may
+    wait minutes. Older than PLAN_MAX_AGE_S at the go, the plan in hand is not flown: the go is given, and the run
+    finds the box and plans again, as for a box that moved. Its go row says the plan did not fly."""
+    from box_opening.tasks import press_demo
+
+    monkeypatch.setattr(press_demo, "PLAN_MAX_AGE_S", -1.0)  # every plan is too old by the go
+    code, rows, events = _planning_run(monkeypatch, tmp_path)
+    assert code == 0
+    assert events == [("planned", False), ("planned", True), ("flew", True)]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert go["planned"] is False and go["off_mm"] <= 1000 * press_demo.PLANNED_NEAR_M  # (the box had not moved)
+
+
+@pytest.mark.parametrize(
+    "off, flies", [((0.0, 0.0, 0.0), True), ((0.03, 0.0, 0.0), False)], ids=["flies", "re-planned"]
+)
+def test_the_drivers_switch_to_its_impedance_is_sent_at_the_go_and_only_where_the_plan_flies(
+    monkeypatch, tmp_path, off, flies
+):
+    """Review of #139 (2026-12-08): with air_control impedance the hold that puts the driver in its joint impedance
+    went out while the reach was planned, which is now before the person's Open. It is held back (the runner's
+    prime_at_go) and sent at the go where the plan in hand flies, the switch stood out before the first motion
+    (AIR_SWITCH_S, its row air_switch); where the plan is made again, that plan's own prime does it, not this."""
+    from box_opening.tasks import press_demo
+
+    monkeypatch.setattr(press_demo, "AIR_SWITCH_S", 0.05)
+    primes, plans = [], []
+
+    def reach(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
+        plans.append(runner.before_motion is not None)  # whether a go is awaited as this plan is made
+        if runner.before_motion is not None:
+            runner.prime_at_go = lambda: (primes.append(len(plans)), True)[1]
+        runner.run([], execute=True)
+        return 0
+
+    code, rows, _events = _planning_run(monkeypatch, tmp_path, off=off, reach=reach)
+    assert code == 0
+    switched = [r for r in rows if r["leg"] == "air_switch"]
+    if flies:
+        # one plan, made before the go; its prime sent at the go, once, and the switch stood out
+        assert plans == [True] and primes == [1]
+        (row,) = switched
+        assert row["at_go"] is True and row["primed"] is True and 0.0 <= row["stood_s"] <= 0.05
+    else:
+        # the first plan's prime is never sent; the second is made after the go and primes as it always did
+        assert plans == [True, False] and primes == [] and switched == []
+
+
+def test_a_run_stopped_while_it_plans_before_its_go_says_its_line_up_is_over_nothing_pressed(
+    monkeypatch, tmp_path, capsys
+):
+    """A stop the engine sends while the run still makes its plan is heard once the plan is made; a plan that
+    outlasts the engine's wait for that (node.LINE_UP_END_S) is ended by its Ctrl+C, as a cancel is, and the engine
+    reads a run stopped late as an arm left part-turned unless the run said its line-up was over. Nothing of it
+    moved after its line-up's start: it says so, in the line-up's own words."""
+
+    def stopped(*a, **k):
+        raise KeyboardInterrupt
+
+    code, _rows, _events = _planning_run(monkeypatch, tmp_path, reach=stopped)
+    assert code == 130 and "LINE-UP: ended without a go (Ctrl+C); nothing was pressed" in capsys.readouterr().out
+
+
+def test_the_lid_spot_chosen_before_the_go_is_judged_on_the_time_the_run_will_have_at_the_go(monkeypatch):
+    """The lid's spot is chosen as the plan is made, while the person holds still, and its search stops where the
+    run's time is short (reach_lid_off.RunClock). A run whose budget starts again at each go (by hand, or the UI's
+    whose orchestrator keeps its clock alive) had it counted from its own start then: a line-up of more than 37 s
+    left the plan no spot at all. It is read as it will stand at the go, were the go now, while the plan is made,
+    and put back after; under the orchestrator's 120 s, the line-up inside the run's time, it stands."""
+    import os
+    import time
+    from types import SimpleNamespace
+
+    from box_opening.tasks import press_demo
+    from box_opening.tasks import reach_lid_off as rlo
+
+    planned = press_demo.PlannedLineUp(SimpleNamespace(ear=None), SimpleNamespace(before_motion=None))
+    started = time.monotonic() - 60.0  # the run began a minute ago: its line-up took that
+    handed = json.dumps({"s": 90.0, "from": round(started, 3), "go": True})
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, handed)
+    assert rlo.RunClock().left_s() == pytest.approx(30.0, abs=1.0)  # less than a spot's search leaves room for
+    planned.budget_from_now()
+    assert rlo.RunClock().left_s() == pytest.approx(90.0, abs=1.0)  # whole, as at a go now
+    planned.budget_back()
+    assert os.environ[rlo.RUN_BUDGET_ENV] == handed
+    timed = json.dumps({"s": 90.0, "from": round(started, 3), "go": False})
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, timed)
+    planned.budget_from_now()
+    assert os.environ[rlo.RUN_BUDGET_ENV] == timed
+
+
+def test_a_driver_that_plays_below_full_speed_is_said_as_a_warning_and_kept_in_the_record(capsys):
+    """S3 of 2026-12-04: the arm driver's global_speed_scale (its "Speed scale" on /diagnostics) went to 0.50 at
+    21:15:40 UTC, and four runs flew at a quarter of their plan with nothing of it in their own words. The run reads
+    it as it starts (and again at a line-up's go): kept in the record, a WARNING below 1.0, never a refusal."""
+    from types import SimpleNamespace
+
+    from box_opening.runtime import client as cl
+    from box_opening.tasks import press_demo
+
+    def status(name, **values):
+        return SimpleNamespace(name=name, values=[SimpleNamespace(key=k, value=v) for k, v in values.items()])
+
+    said = [status("kinova_gen3_node: Arm link", link_state="running")]
+    said.append(status("kinova_gen3_node: Speed scale", global_speed_scale="0.50", **{"applies to": "trajectories"}))
+    assert cl.speed_scale_from(SimpleNamespace(status=said)) == 0.5
+    assert cl.speed_scale_from(SimpleNamespace(status=said[:1])) is None  # (another status: no word on it)
+    assert cl.speed_scale_from(SimpleNamespace(status=[status("x: Speed scale", global_speed_scale="half")])) is None
+
+    class Client:
+        def __init__(self, scale):
+            self.scale = scale
+
+        def driver_speed_scale(self, timeout_s=0.0):
+            return self.scale
+
+    class Notes:
+        time_scale = 0.5  # the run's own speed_scale
+
+        def __init__(self):
+            self.notes = []
+
+        def note(self, kind, **fields):
+            self.notes.append((kind, fields))
+
+    runner = Notes()
+    # (a run by hand: no budget handed. Since 2026-12-07 (item 19) each row says what became of the run's budget)
+    handed = {"budget": "as handed", "why": "no budget handed: nothing times this run"}
+    assert press_demo.driver_speed(Client(0.5), runner) == 0.5
+    out = capsys.readouterr().out
+    assert "WARNING: the arm driver plays every motion at 0.50 of its speed" in out and "flies at 0.25x" in out
+    assert runner.notes == [("driver_speed", dict(handed, scale=0.5, when="at the run's start"))]
+    assert press_demo.driver_speed(Client(0.5), runner, said=0.5, when="at the go") == 0.5  # said already: not again
+    assert press_demo.driver_speed(Client(1.0), runner) == 1.0 and "WARNING" not in capsys.readouterr().out
+    full = {"budget": "as handed", "why": "full speed"}
+    assert runner.notes[1:] == [("driver_speed", dict(full, scale=1.0, when="at the run's start"))]
+    # unheard: nothing said, and at the run's start a row that says so (its budget as handed); later, nothing
+    assert press_demo.driver_speed(Client(None), runner, wait_s=1.2) is None
+    assert runner.notes[2:] == [
+        (
+            "driver_speed",
+            {
+                "scale": None,
+                "when": "at the run's start",
+                "budget": "as handed",
+                "why": "the driver's speed scale was not heard in 1.2 s",
+            },
+        )
+    ]
+    assert (
+        press_demo.driver_speed(Client(None), runner, said=0.5, when="before home") is None and len(runner.notes) == 3
+    )
+
+
+def _speed_client(scale):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale)
+
+
+class _Notes:
+    time_scale = 1.0
+
+    def __init__(self):
+        self.notes = []
+
+    def note(self, kind, **fields):
+        self.notes.append((kind, fields))
+
+
+def test_the_runs_own_budget_follows_the_drivers_speed_as_the_engine_counts_it(monkeypatch, capsys):
+    """Item 19 of 2026-12-07: a run the orchestrator does not bind whole is handed its budget with how it follows the
+    driver's speed (node.budget_env's "driver"); as the run hears the driver at 0.5 its own budget (the one
+    reach_lid_off.RunClock reads) is the engine's for 0.5: RUN_BUDGET_S at full speed over the run's speed times the
+    driver's, the smallest scale heard counting and the budget never shrinking. A timed run, or an engine that does
+    not count it: the budget as handed, and the row says why."""
+    import os
+
+    from box_opening import node
+    from box_opening.tasks import press_demo
+    from box_opening.tasks import reach_lid_off as rlo
+
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 1.0), False, speed_scale=1.0)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    runner = _Notes()
+    assert press_demo.driver_speed(_speed_client(0.5), runner) == 0.5
+    told = json.loads(os.environ[rlo.RUN_BUDGET_ENV])
+    assert told["s"] == node.run_budget_s(False, 0.0, 1.0, 0.5) == 2 * node.RUN_BUDGET_S and told["go"] is True
+    assert rlo.RunClock().s == 2 * node.RUN_BUDGET_S  # the run's own clock reads it
+    assert runner.notes[-1][1] == {"scale": 0.5, "when": "at the run's start", "budget": "scaled", "budget_s": 180.0}
+    assert "the run's budget follows the arm driver's speed: 180 s" in capsys.readouterr().out
+    # the same scale again (said at the go, after a line-up's stand-in was put back): nothing more
+    assert press_demo.driver_speed(_speed_client(0.5), runner, said=0.5, when="at the go") == 0.5
+    assert len(runner.notes) == 1
+    # back up to 0.8 mid-run: said, the budget kept (the smaller scale counts)
+    press_demo.driver_speed(_speed_client(0.8), runner, said=0.5, when="before home")
+    assert runner.notes[-1][1]["budget"] == "as handed" and json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == 180.0
+    # down to 0.2 mid-run: the slowest counted (SLOWEST_BUDGET_SCALE), as the engine's
+    press_demo.driver_speed(_speed_client(0.2), runner, said=0.8, when="before lid:carry")
+    assert runner.notes[-1][1]["budget_s"] == node.run_budget_s(False, 0.0, 1.0, 0.2) == 360.0
+    # with the run's own speed scale 0.5 too: the product, as the engine's
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 0.5), False, speed_scale=0.5)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.8) == {"budget": "scaled", "budget_s": node.run_budget_s(False, 0, 0.5, 0.8)}
+    # a timed run (the orchestrator's 120 s): as handed, and why
+    env = node.budget_env({}, node.run_budget_s(True, 0.0, 1.0), True, speed_scale=1.0)
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert "driver" not in json.loads(env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.5) == {
+        "budget": "as handed",
+        "why": "the orchestrator's 120 s bind this run: its time cannot grow",
+    }
+    assert json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == node.RUN_BUDGET_S
+    # the switch off: the engine hands no "driver", and the run's budget is as handed
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    env = node.budget_env({}, node.run_budget_s(False, 0.0, 1.0, 0.5), False, speed_scale=1.0)
+    told = json.loads(env[rlo.RUN_BUDGET_ENV])
+    assert "driver" not in told and told["s"] == node.RUN_BUDGET_S
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, env[rlo.RUN_BUDGET_ENV])
+    assert press_demo.budget_follows(0.5)["budget"] == "as handed"
+    assert json.loads(os.environ[rlo.RUN_BUDGET_ENV])["s"] == node.RUN_BUDGET_S
+    # what cannot be read: as handed, and why
+    monkeypatch.setenv(rlo.RUN_BUDGET_ENV, json.dumps({"s": 90.0, "from": 0.0, "go": True, "driver": {"full_s": 9}}))
+    said = press_demo.budget_follows(0.5)
+    assert said["budget"] == "as handed" and said["why"].startswith("the budget handed cannot be read")
+
+
+def test_the_drivers_speed_is_read_again_before_each_motion_and_said_where_it_changed(monkeypatch):
+    """A teammate may lower the driver's slider while the arm flies: the run reads the client's newest word before
+    each motion it flies (no wait) and says it where it changed, so that the engine's budget (its rows) and the
+    run's own follow the smallest. A plan that does not fly reads nothing; box opening never sets the scale."""
+    from types import SimpleNamespace
+
+    from box_opening.runtime.runner import Runner
+    from box_opening.tasks import press_demo
+
+    monkeypatch.delenv("BOX_OPENING_RUN_BUDGET", raising=False)
+    scale = [1.0]
+    client = SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale[0])
+    flown = []
+    monkeypatch.setattr(Runner, "run", lambda self, legs, execute, *a, **k: flown.append([leg.name for leg in legs]))
+    runner = press_demo.GoRunner.__new__(press_demo.GoRunner)
+    notes = []
+    runner.note = lambda kind, **fields: notes.append(fields)
+    runner.time_scale = 1.0
+    runner.speed_client, runner.speed_said = client, 1.0
+    runner.run([SimpleNamespace(name="reach:look")], True)
+    assert notes == []  # unchanged since the start
+    scale[0] = 0.5
+    runner.run([SimpleNamespace(name="lid:carry")], False)
+    assert notes == []  # (not flown: not read)
+    runner.run([SimpleNamespace(name="lid:carry")], True)
+    assert [(n["scale"], n["when"]) for n in notes] == [(0.5, "before lid:carry")] and runner.speed_said == 0.5
+    runner.run([SimpleNamespace(name="home")], True)
+    assert len(notes) == 1 and flown == [["reach:look"], ["lid:carry"], ["lid:carry"], ["home"]]
+    # nothing of box opening sets a parameter of another node (the driver's global_speed_scale is a teammate's)
+    from pathlib import Path
+
+    for f in Path(press_demo.__file__).resolve().parents[1].rglob("*.py"):
+        assert "SetParameters" not in f.read_text(), f
+
+
+def test_the_line_up_watch_tells_the_engine_the_drivers_speed_where_it_changed():
+    """The line-up's panel says the arm will move slowly (line_up.BoxSource, ui_text.slow_arm): the run's watch says
+    the driver's scale to the engine ({"speed"}) as it begins and on each look where it changed; a client that
+    cannot say it says nothing."""
+    import io
+    import threading
+    from types import SimpleNamespace
+
+    from box_opening.tasks import press_demo
+
+    scale = [0.5]
+    watch = press_demo.LineUpWatch.__new__(press_demo.LineUpWatch)
+    watch.ctx = SimpleNamespace(client=SimpleNamespace(driver_speed_scale=lambda timeout_s=0.0: scale[0]))
+    watch.out, watch._lock, watch.refused, watch.speed_said = io.StringIO(), threading.Lock(), {}, None
+    watch.speed()
+    watch.speed()  # unchanged: not again
+    scale[0] = 1.0
+    watch.speed()
+    scale[0] = None
+    watch.speed()  # not heard: nothing
+    lines = watch.out.getvalue().splitlines()
+    assert [json.loads(ln[len(press_demo.LINE_UP_MARK) :]) for ln in lines] == [{"speed": 0.5}, {"speed": 1.0}]
+    watch.ctx = SimpleNamespace(client=SimpleNamespace())  # an older client: nothing, never a raise
+    watch.speed()
+    assert watch.out.getvalue().splitlines() == lines
+
+
 def _answers(codes):
     """The reach-out's answers in turn (reach_press.run_reach_press's: NO_WAY_IN, 0, 1), and what the run knew
     of the scene each time it was asked."""
@@ -721,7 +1117,10 @@ def test_after_a_yes_a_fresh_find_that_sees_no_container_is_guided_again_not_end
     """Every find of a guided run is the same find: the one after a line-up's yes (--line-up), and the one
     after a guidance's yes, where the box the watch held is not found by the run's own look. Each ended NO
     BOX. Each is guided again, and nothing moves toward a box but on another yes; a stop then ends the run
-    as a line-up's stop does."""
+    as a line-up's stop does. (2026-12-07: a line-up the scene camera watches now plans while its person holds
+    still (PlannedLineUp, 6a7daf6, owner 2026-12-04: Ready = ready to fly). Its find before the go that sees no
+    container ends nothing either: the engine is told there is no plan and its own watch guides; a go that comes
+    with no plan in hand is the old line-up's yes, and the find after it is guided again as before.)"""
     from box_opening.runtime.abort import EXIT_NOT_LINED_UP
     from box_opening.tasks import press_demo
     from box_opening.tasks.reach_press import NO_WAY_IN
@@ -739,14 +1138,58 @@ def test_after_a_yes_a_fresh_find_that_sees_no_container_is_guided_again_not_end
     assert [(c["n"], c["what"], c["place"] is None) for c in calls] == [(1, None, False), (2, "unseen", True)]
     assert [r.get("what") for r in rows if r["leg"] == "reach_refused"] == ["unseen"]  # (NO_WAY_IN's is its own)
     assert "NO BOX" not in capsys.readouterr().out
-    # after a line-up before the run: the same
+    # after a line-up before the run whose go came with no plan in hand: the same
     calls.clear(), REACH_OUTS.clear()
-    _lining_up(monkeypatch, (True, True, True))
     calls = _guided_by(monkeypatch, EXIT_NOT_LINED_UP)
+    printed = _printed(monkeypatch)
+    monkeypatch.setattr(press_demo, "LineUpEar", lambda *a, **k: _Ear(printed, go=True))
+    monkeypatch.setattr(press_demo, "LINE_UP_LOOK_S", 0.01)
     argv = ["--execute", "--line-up", "--guide"]
-    code, _c, _rows = run_main(monkeypatch, tmp_path / "lined up", argv, _refused, found=False)
+    code, _c, rows = run_main(monkeypatch, tmp_path / "lined up", argv, _refused, found=False)
     assert code == EXIT_NOT_LINED_UP and not REACH_OUTS and homes == []
     assert [(c["n"], c["what"]) for c in calls] == [(1, "unseen")]
+    (go,) = (r for r in rows if r["leg"] == "line_up" and r.get("stage") == "go")
+    assert go["planned"] is False
+    # ... and before the go, asked for a plan where the find has no box: no plan said, nothing ended, guided by the
+    # engine's own watch; its stop then ends the line-up, nothing pressed
+    calls.clear(), printed.clear()
+    monkeypatch.setattr(press_demo, "LineUpEar", lambda *a, **k: _Ear(printed, go=False))
+    code, _c, _rows = run_main(monkeypatch, tmp_path / "planning", argv, _refused, found=False)
+    assert code == EXIT_NOT_LINED_UP and not REACH_OUTS and homes == [] and calls == []
+    said = [json.loads(t[3:]) for t in printed if t.startswith("@@ ")]
+    assert [m["planned"]["ok"] for m in said if "planned" in m] == [None]
+    assert "NO BOX" not in capsys.readouterr().out
+
+
+def _printed(monkeypatch):
+    """Every write to the run's stdout, kept (what it says to the engine among them)."""
+    printed, real_write = [], sys.stdout.write
+    monkeypatch.setattr(sys.stdout, "write", lambda text: (printed.append(text), real_write(text))[1])
+    return printed
+
+
+class _Ear:
+    """The engine's side of a line-up whose run plans while its person holds still: `go` at once, with no plan
+    asked for; else a plan asked for once, and a stop once the run has answered it."""
+
+    def __init__(self, printed, go):
+        self.printed, self.go, self._asked = printed, go, False
+
+    @property
+    def stop(self):
+        return not self.go and any(t.startswith("@@ ") and '"planned"' in t for t in self.printed)
+
+    def heard(self):
+        return self.go or self.stop
+
+    def again(self):
+        pass
+
+    def take_plan(self):
+        if self.go or self._asked:
+            return None
+        self._asked = True
+        return {"box": [BOX_XY[0], BOX_XY[1], 0.0], "table_z": 0.0}
 
 
 def test_a_run_by_hand_whose_cameras_see_no_container_ends_no_box_as_it_always_has(monkeypatch, tmp_path, capsys):

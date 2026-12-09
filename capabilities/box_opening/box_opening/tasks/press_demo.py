@@ -56,11 +56,14 @@ sent to the driver: the client is not armed.
 """
 
 import argparse
+import json
 import math
 import os
+import statistics
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +73,7 @@ import rclpy
 from box_opening import LOGGER as log
 from box_opening import guide
 from box_opening.constants import (
+    AIR_SWITCH_S,
     COMPLIANT_DEFAULT,
     GRIPPER_CMD_CLOSED,
     HOME,
@@ -1521,7 +1525,9 @@ LINE_UP_PLACE_S = guide.LOST_S
 
 class LineUpEar:
     """What the engine says on stdin while the user lines up, heard on a thread of its own: `go`, or `stop`
-    (said, or the pipe closed: an engine that is gone has not said go).
+    (said, or the pipe closed: an engine that is gone has not said go). And, to a run that plans while its
+    person holds still (PlannedLineUp), the engine's request for a plan for the box where it stands,
+    {"plan": {"box": [x, y, lid z], "table_z": z}}: the newest is kept until it is taken (take_plan).
 
     One ear serves the whole run: a run may be lined up more than once (before its first move with
     --line-up, and again wherever no press plans from where the chair stands, --guide), and each round is
@@ -1532,6 +1538,8 @@ class LineUpEar:
         import threading
 
         self.go = self.stop = False
+        self._plan = None  # the engine's newest request for a plan, until taken
+        self._lock = threading.Lock()
         self._closed = False  # the pipe ended: nothing more will ever be heard
         self._stream = sys.stdin if stream is None else stream
         threading.Thread(target=self._listen, name="line-up-ear", daemon=True).start()
@@ -1549,6 +1557,9 @@ class LineUpEar:
                     self.go = True
                 elif isinstance(msg, dict) and msg.get("stop"):
                     self.stop = True
+                elif isinstance(msg, dict) and isinstance(msg.get("plan"), dict):
+                    with self._lock:
+                        self._plan = msg["plan"]
         except (OSError, ValueError):
             pass
         self._closed = True
@@ -1558,9 +1569,17 @@ class LineUpEar:
     def again(self):
         """The next round: neither a go nor a stop heard yet, unless the engine is gone."""
         self.go, self.stop = False, self._closed
+        with self._lock:
+            self._plan = None
 
     def heard(self):
         return self.go or self.stop
+
+    def take_plan(self):
+        """The engine's newest request for a plan, the once (None: none since the last taken)."""
+        with self._lock:
+            plan, self._plan = self._plan, None
+        return plan
 
 
 def wrist_looks_from(live, rest, rest_tol):
@@ -1598,38 +1617,90 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
     the run goes on from there, the wrist where it looked. On a stop the wrist is turned back to rest, as
     gently, and nothing was pressed (went False: main's EXIT_NOT_LINED_UP).
     A turn stopped part way, out or back: the arm holds where it stopped, the wrist turned, and the run ends
-    here with the exit that says so (EXIT_LINE_UP_HOLDS), as a wrist look stopped part way ends a run."""
-    import json
+    here with the exit that says so (EXIT_LINE_UP_HOLDS), as a wrist look stopped part way ends a run.
 
-    from box_opening.tasks import box_watch
-    from box_opening.tasks import survey as sv
+    Its parts are LineUpWatch's, which a run that plans while its person holds still steps through too
+    (PlannedLineUp)."""
+    watch = LineUpWatch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=ear, out=out)
+    try:
+        watch.begin()
+        watch.watch()
+    finally:
+        watch.close()
+    went, turned, held = watch.end(rest_any=rest_any)
+    if went:
+        # the go's row: reach_lid_off.RunClock counts a by-hand run's time from the newest of them
+        runner.note("line_up", stage="go", wrist=turned, held=held)
+    return went, turned, held
 
-    out = sys.stdout if out is None else out
-    held_at = [None]  # when the wrist's own watch last said a fix: its camera held the container then
-    refused = {}  # the newest find this watch would not say, as its "none" reads -> what that is of (judge)
 
-    def say(msg):
+# The scene camera's sightings a watch keeps (LineUpWatch.seen): where the box stands as a go comes, read off those
+# of the guide's STEADY_S before the newest, which itself is no older than the guide's FRESH_PRESS_S (the oldest
+# sighting the engine takes an Open on) -- this long in all
+LINE_UP_SEEN_S = guide.FRESH_PRESS_S + guide.STEADY_S
+
+
+class LineUpWatch:
+    """line_up_watch's watch, in its parts: begin() (which robot this is; an arm off rest brought there; with the
+    wrist look, the fingers closed and the wrist turned to its view), look() (one of the scene camera's looks, its
+    sightings said as they are made), watch() (looks until the engine answers), close() (the scene camera unhooked,
+    the box its segmenter followed forgotten) and end() (the go's or the stop's row, a turned wrist back at rest).
+    A run that plans while its person holds still steps through the same parts (PlannedLineUp), its looks on a
+    thread of their own. `plans`: this run answers the engine's requests for a plan for the box where it stands,
+    said with which robot this is (the engine then asks the run, and no longer reach_probe, whether a place plans:
+    line_up.BoxSource)."""
+
+    def __init__(self, node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=None, out=None, plans=False):
+        self.node, self.ctx, self.cfg, self.runner, self.watcher = node, ctx, cfg, runner, watcher
+        self.args, self.locator, self.rest_tol, self.plans = args, locator, rest_tol, bool(plans)
+        self.out = sys.stdout if out is None else out
+        self.ear = LineUpEar() if ear is None else ear
+        self.rest = rest_joints(cfg)
+        self.held_at = None  # when the wrist's own watch last said a fix: its camera held the container then
+        self.refused = {}  # the newest find this watch would not say, as its "none" reads -> what that is of (judge)
+        # the scene camera's newest sighting (xyz, rough), when, and when last asked for (scene_place)
+        self.placed = [None, 0.0, 0.0]
+        self.quiet = False  # a look of the judge's own: its sightings are kept, not said
+        self.seen = deque()  # (when it showed it, xyz) of each sighting that is not rough, for LINE_UP_SEEN_S
+        self.turned = False  # the wrist turned to its view and watched
+        self.not_at_rest = False  # the arm stands off rest and its move there was refused, nothing moved
+        self.last_none = 0.0  # when a look's word on having no container was last said
+        self.judge = self._judge if getattr(args, "instance_id", None) else None
+        self._lock = threading.Lock()  # one line at a time on stdout (a planning run says from two threads)
+        self.speed_said = None  # the arm driver's speed scale as last said to the engine (speed)
+
+    def say(self, msg):
         if msg.get("fix", {}).get("by") == "wrist":
-            held_at[0] = time.monotonic()
-        if "none" in msg and "kind" not in msg and msg["none"] in refused:
+            self.held_at = time.monotonic()
+        if "none" in msg and "kind" not in msg and msg["none"] in self.refused:
             # what the "none" is of, where this watch knows it better than its words tell (guide.K_*): the
             # engine says a state no moving of the chair cures as what it is, and ends on it (line_up.BoxSource)
-            msg = dict(msg, kind=refused[msg["none"]])
-        out.write(LINE_UP_MARK + json.dumps(msg) + "\n")
-        out.flush()
+            msg = dict(msg, kind=self.refused[msg["none"]])
+        with self._lock:
+            self.out.write(LINE_UP_MARK + json.dumps(msg) + "\n")
+            self.out.flush()
 
-    ear = LineUpEar() if ear is None else ear
-    rest = rest_joints(cfg)
-    # which robot this is, for the engine's reach_probe: the URDF this run's own kinematics were read from
-    urdf = cli_common.arm_urdf_file()
-    say({"robot": {"urdf": str(urdf) if urdf.is_file() else None, "root": ctx.worlds.base_frame}})
+    def speed(self):
+        """The arm driver's speed scale said to the engine ({"speed": scale}) where it is heard and changed since it was
+        last said: the line-up's panel says the arm will move slowly while it is below 1.0 (line_up.BoxSource,
+        ui_text.slow_arm; the brief of 2026-12-07, item 19). The client's newest word, no wait; never raises."""
+        try:
+            scale = self.ctx.client.driver_speed_scale()
+        except Exception:  # noqa: BLE001 - a client without it (a test's, an older build): nothing is said
+            return
+        if isinstance(scale, int | float) and not isinstance(scale, bool) and scale != self.speed_said:
+            self.speed_said = scale
+            self.say({"speed": round(float(scale), 3)})
 
-    def scene_look():
-        """The scene camera's own look: (its fix or None, why it has none where it says)."""
+    def scene_look(self):
+        """The scene camera's own look: (its fix or None, why it has none where it says); the driver's speed said
+        first where it changed (speed: every line-up's looks come here, the wrist's watch_front's too)."""
+        self.speed()
+        locator = self.locator
         fix = None if locator is None else locator.locate(LINE_UP_LOOK_S)
         return fix, (str(locator.last_why) if locator is not None and fix is None and locator.last_why else None)
 
-    def scene_kind(why):
+    def scene_kind(self, why):
         """What the scene camera's word on having no container is of (guide.K_*): its words' own
         (guide.kind_of: streams or TF missing, the segmenter down by its own state, a selected id that is
         merely absent from its frames, which is a container not in view), but for a look that the segmenter,
@@ -1641,97 +1712,108 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
         if kind != guide.K_FAULT or SEG_LATE not in why:
             return kind
         try:
-            state = (locator.look_record() or {})["segmenter"]["state"]
+            state = (self.locator.look_record() or {})["segmenter"]["state"]
         except Exception:  # noqa: BLE001 - a record that cannot be read says nothing: the look's words do
             return kind
         return guide.K_UNSEEN if state in SEG_DELIVERS else kind
 
-    placed = [None, 0.0, 0.0]  # the scene camera's newest sighting (xyz, rough), when, and when last asked for
-    quiet = [False]  # a look of the judge's own: its sightings are kept, not said
+    def _told(self, sighting, age_s):
+        """A sighting the scene camera made (its locator's on_sighting): kept, and said unless the look is quiet."""
+        from box_opening.tasks import box_watch
 
-    if locator is not None:
+        line = box_watch.fix_line(sighting, age_s)
+        if line is None:
+            return
+        now = time.monotonic()
+        self.placed[0], self.placed[1] = (tuple(line["fix"]["xyz"]), bool(line["fix"]["rough"])), now
+        if not line["fix"]["rough"]:
+            self.seen.append((now - float(line["fix"]["age_s"]), tuple(line["fix"]["xyz"])))
+            while self.seen and now - self.seen[0][0] > LINE_UP_SEEN_S:
+                self.seen.popleft()
+        if not self.quiet:
+            self.say(line)
 
-        def told(sighting, age_s):
-            line = box_watch.fix_line(sighting, age_s)
-            if line is not None:
-                placed[0], placed[1] = (tuple(line["fix"]["xyz"]), bool(line["fix"]["rough"])), time.monotonic()
-                if not quiet[0]:
-                    say(line)
-
-        locator.on_sighting = told
-
-    def scene_place():
+    def scene_place(self):
         """Where the scene camera itself has the selected container now, as a fix selection_tie reads
         (top_xyz, rough), or None: its newest sighting no older than LINE_UP_PLACE_S, looked for once more
         (a look of LINE_UP_LOOK_S whose sightings are kept and not said: the wrist's find is what is being
         said) where that has aged, at most once in LINE_UP_PLACE_S."""
+        locator, placed = self.locator, self.placed
         if locator is None:
             return None
         now = time.monotonic()
         if (placed[0] is None or now - placed[1] > LINE_UP_PLACE_S) and now - placed[2] >= LINE_UP_PLACE_S:
-            placed[2], quiet[0] = now, True
+            placed[2], self.quiet = now, True
             try:
                 locator.locate(LINE_UP_LOOK_S)
             finally:
-                quiet[0] = False
+                self.quiet = False
         if placed[0] is None or time.monotonic() - placed[1] > LINE_UP_PLACE_S:
             return None
         return SimpleNamespace(top_xyz=placed[0][0], rough=placed[0][1])
 
-    selected = getattr(args, "instance_id", None) or None
-    judge = None
-    if selected:
+    def _judge(self, fix, find):
+        """Why the run after the go would not take this find for the selected container, or None: nothing
+        ties any find to it (selection_look: the id is in none of the scene camera's detections), or
+        something does and what stands here is not it (tie_refusal, alone_refusal: wrist_first's own
+        tests). What that is of goes with it (`refused`, for say). The wrist HAS a lid in view here, so
+        none of them is a container the arm cannot see: one that nothing ties to the selection, or that
+        stands off the scene camera's line to the selected one, is something in view that cannot be
+        tied (guide.K_NOT_CHOSEN); a second top beside it is two that could be it (K_SEVERAL). As
+        first written a find off the line was K_UNSEEN: with the scene camera's mount off, as on
+        2026-11-17, "The arm cannot see the container" for the whole wait with a lid in every frame
+        (review of 2026-11-19, the second).
+        The tie is by where the scene camera itself has the selected container now (scene_place: the
+        run after the go ties by its own fix too), else by the instance's box in its image. Only the
+        first has a range, and only with a range does the one-container rule apply
+        (SELECTED_WIDE_DEG): a cone with no depth would have this watch say, and ask Ready for, any
+        lone top across the table, which the run would then refuse (review of 2026-11-20)."""
+        selected, ctx = self.args.instance_id, self.ctx
+        tie, alone = selection_look(
+            self.locator, self.scene_place(), ctx.model, selected, getattr(self.args, "wrist_alone", False)
+        )
+        if tie is not None:
+            why = tie_refusal(tie, find, fix.top_xyz)[0]
+            kind = guide.K_UNSEEN if why is None else guide.kind_of(why)  # (its words: tie_refusal)
+            if kind == guide.K_NOT_CHOSEN:
+                # The scene camera HOLDS the selected container here, and the lid the wrist has stands
+                # off its line to it: another thing (a bowl nearer the arm, a second container), and the
+                # chosen one is not in the wrist's view: a container the arm cannot see, which moving the
+                # chair cures and which never ends a guidance. As K_NOT_CHOSEN (the round before, for a
+                # scene mount that is off) it ended a healthy guided approach in 10 s with "Choose it
+                # again", which could not help (review of 2026-11-20). The price: with the scene mount
+                # off, the cannot-see sentence for the whole wait, a lid in every frame
+                kind = guide.K_UNSEEN
+        elif alone:
+            why, kind = alone_refusal(alone, find, fix.top_xyz, ctx.model), guide.K_SEVERAL
+        else:
+            why, kind = UNTIED % selected, guide.K_NOT_CHOSEN
+        if why is not None:
+            self.refused.clear()
+            self.refused[str(why)[:300]] = kind  # (as watch_front cuts it for its "none")
+        return why
 
-        def judge(fix, find):
-            """Why the run after the go would not take this find for the selected container, or None: nothing
-            ties any find to it (selection_look: the id is in none of the scene camera's detections), or
-            something does and what stands here is not it (tie_refusal, alone_refusal: wrist_first's own
-            tests). What that is of goes with it (`refused`, for say). The wrist HAS a lid in view here, so
-            none of them is a container the arm cannot see: one that nothing ties to the selection, or that
-            stands off the scene camera's line to the selected one, is something in view that cannot be
-            tied (guide.K_NOT_CHOSEN); a second top beside it is two that could be it (K_SEVERAL). As
-            first written a find off the line was K_UNSEEN: with the scene camera's mount off, as on
-            2026-11-17, "The arm cannot see the container" for the whole wait with a lid in every frame
-            (review of 2026-11-19, the second).
-            The tie is by where the scene camera itself has the selected container now (scene_place: the
-            run after the go ties by its own fix too), else by the instance's box in its image. Only the
-            first has a range, and only with a range does the one-container rule apply
-            (SELECTED_WIDE_DEG): a cone with no depth would have this watch say, and ask Ready for, any
-            lone top across the table, which the run would then refuse (review of 2026-11-20)."""
-            tie, alone = selection_look(
-                locator, scene_place(), ctx.model, selected, getattr(args, "wrist_alone", False)
-            )
-            if tie is not None:
-                why = tie_refusal(tie, find, fix.top_xyz)[0]
-                kind = guide.K_UNSEEN if why is None else guide.kind_of(why)  # (its words: tie_refusal)
-                if kind == guide.K_NOT_CHOSEN:
-                    # The scene camera HOLDS the selected container here, and the lid the wrist has stands
-                    # off its line to it: another thing (a bowl nearer the arm, a second container), and the
-                    # chosen one is not in the wrist's view: a container the arm cannot see, which moving the
-                    # chair cures and which never ends a guidance. As K_NOT_CHOSEN (the round before, for a
-                    # scene mount that is off) it ended a healthy guided approach in 10 s with "Choose it
-                    # again", which could not help (review of 2026-11-20). The price: with the scene mount
-                    # off, the cannot-see sentence for the whole wait, a lid in every frame
-                    kind = guide.K_UNSEEN
-            elif alone:
-                why, kind = alone_refusal(alone, find, fix.top_xyz, ctx.model), guide.K_SEVERAL
-            else:
-                why, kind = UNTIED % selected, guide.K_NOT_CHOSEN
-            if why is not None:
-                refused.clear()
-                refused[str(why)[:300]] = kind  # (as watch_front cuts it for its "none")
-            return why
+    def begin(self):
+        """Which robot this is (and, `plans`, that this run answers the engine's requests for plans), the scene
+        camera's sightings said from here on, an arm off rest brought there, and with the wrist look the fingers
+        closed and the wrist turned to its view (line_up_watch's note)."""
+        from box_opening.tasks import survey as sv
 
-    asked = bool(getattr(args, "wrist_first", False)) and bool(args.execute)
-    live = ctx.client.joints()
-    wrist = asked and wrist_looks_from(live, rest, rest_tol)
-    # wrist_first or not, an arm off rest goes there before the line-up watches (below): without the wrist's
-    # look (the scene camera alone locates the container, owner 2026-12-03) an arm left out over the table
-    # may hide the container from the scene camera, and until then it went home only after the user's yes
-    off_rest = bool(args.execute) and not (wrist if asked else rest_distance(live, rest) <= rest_tol)
-    not_at_rest = False
-    turned = False
-    try:
+        ctx, args, runner, rest = self.ctx, self.args, self.runner, self.rest
+        # which robot this is, for the engine's reach_probe: the URDF this run's own kinematics were read from
+        urdf = cli_common.arm_urdf_file()
+        robot = {"robot": {"urdf": str(urdf) if urdf.is_file() else None, "root": ctx.worlds.base_frame}}
+        self.say(dict(robot, plans=True) if self.plans else robot)
+        self.speed()  # (the panel's first words say it where it is turned down)
+        if self.locator is not None:
+            self.locator.on_sighting = self._told
+        asked = bool(getattr(args, "wrist_first", False)) and bool(args.execute)
+        live = ctx.client.joints()
+        wrist = asked and wrist_looks_from(live, rest, self.rest_tol)
+        # wrist_first or not, an arm off rest goes there before the line-up watches (below): without the wrist's
+        # look (the scene camera alone locates the container, owner 2026-12-03) an arm left out over the table
+        # may hide the container from the scene camera, and until then it went home only after the user's yes
+        off_rest = bool(args.execute) and not (wrist if asked else rest_distance(live, rest) <= self.rest_tol)
         if off_rest:
             # The owner, 2026-12-04: "Automatically move the arm to start pose if not there already". Until then
             # an arm off rest only had the engine say to home it, and the goal ended not_home with nothing
@@ -1739,10 +1821,10 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
             # there as for an arm at rest. A home refused with nothing moved ends the line-up as before
             log.info("[press_demo] LINE-UP: the arm is not at its rest pose — going there first")
             try:
-                homed = home_first(ctx, runner, args.execute, rest, tol=rest_tol)
+                homed = home_first(ctx, runner, args.execute, rest, tol=self.rest_tol)
             except (StepOutStopped, HomeFirstHolds):
                 sys.exit(1)  # said by home_first (STOP ... the arm holds where it stands): it has moved
-            wrist, not_at_rest = asked and homed, not homed
+            wrist, self.not_at_rest = asked and homed, not homed
         if wrist:
             _ok, finger_pos, _s = ctx.client.gripper_cmd(None)  # a query: nothing moves
             if not fingers.already_closed(finger_pos) and not runner.start_gripper(
@@ -1757,20 +1839,20 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
             )
             stood = list(ctx.client.joints())
             state, why = sv.watch_front(
-                node,
+                self.node,
                 ctx,
                 runner,
-                watcher,
+                self.watcher,
                 args.execute,
-                say,
-                ear.heard,
+                self.say,
+                self.ear.heard,
                 rest=rest,
                 camera_cfg_name=ctx.worlds.wrist_camera_config,
-                also=scene_look,
-                judge=judge,
+                also=self.scene_look,
+                judge=self.judge,
             )
-            turned = state == "watched"
-            if state == "stopped" and rest_distance(ctx.client.joints(), stood) <= rest_tol:
+            self.turned = state == "watched"
+            if state == "stopped" and rest_distance(ctx.client.joints(), stood) <= self.rest_tol:
                 # "stopped" is also the turn the client would not send at all (no fresh joint states, the
                 # driver's action not there, its gate): the arm stands where it stood, nothing holds
                 # part-turned, and the line-up goes on by the scene camera as for any look that did not start
@@ -1781,64 +1863,562 @@ def line_up_watch(node, ctx, cfg, runner, watcher, args, locator, rest_tol, ear=
             if state != "watched":
                 log.info("[press_demo] LINE-UP: the wrist does not look (%s): the scene camera alone" % why)
                 # (no camera's word on a container: the scene camera's own looks follow, and say what they see)
-                say({"none": "wrist camera: %s" % str(why)[:260], "kind": guide.K_UNSEEN})
-        elif not_at_rest:
+                self.say({"none": "wrist camera: %s" % str(why)[:260], "kind": guide.K_UNSEEN})
+        elif self.not_at_rest:
             log.info("[press_demo] LINE-UP: the arm is not at rest: the wrist does not look before the go")
-        last_none = 0.0
-        while not ear.heard():  # the scene camera alone
-            # this watch only sleeps and reads, so a Ctrl+C that did not arrive as an exception (it came out
-            # as another error under the planner's wait, taken for a refusal) would never end it
-            if getattr(getattr(ctx.client, "_abort", None), "requested", False):
-                raise KeyboardInterrupt
-            t_look = time.monotonic()
-            fix, why = scene_look()
-            if (why is not None or not_at_rest) and time.monotonic() - last_none >= sv.LINE_UP_NONE_S:
-                last_none = time.monotonic()
-                if why is not None:
-                    say({"none": why[:300], "kind": scene_kind(why)})
-                if not_at_rest:  # said last: the engine's end reason is the last word it heard
-                    say({"none": LINE_UP_NOT_AT_REST})
-            # a pass with no fix lasts the look's period: with no scene camera, or one whose look answers at
-            # once (no segmenter to read), the rest of it is slept out, and the loop never spins beside the
-            # arm's driver. A look that ends early with its fix is followed by the next at once, as ever.
-            left = LINE_UP_LOOK_S - (time.monotonic() - t_look)
-            if fix is None and left > 0.0:
-                time.sleep(left)
-    finally:
-        if locator is not None:
-            locator.on_sighting = None
-            # A scene fix made here left the segmenter rung following the selected container by where its
-            # box was in the image then (SegmenterRung.follow). The scene camera rides the chair, which has
-            # moved since: in the run that box may be another container's. Forgotten, so the run's first
-            # look starts as a fresh run's does, the chair parked.
-            # ... and so may the one container read for a selected id the frames no longer held (its alias):
-            # forgotten with it, to be established again from where the chair stands now
-            seg = getattr(locator, "seg", None)
-            if seg is not None:
-                forget = getattr(seg, "forget", None)
-                if callable(forget):
-                    forget()
-                else:
-                    seg.near = None
-    if ear.go:
-        held = turned and held_at[0] is not None and time.monotonic() - held_at[0] <= LINE_UP_HELD_S
-        log.info("[press_demo] LINE-UP: go — the run starts")
-        runner.note("line_up", stage="go", wrist=turned, held=held)
-        return True, turned, held
-    runner.note("line_up", stage="stop", wrist=turned)
-    back = turned
-    if not turned and rest_any and args.execute:
-        live = ctx.client.joints()
-        back = rest_distance(live, rest) > rest_tol and wrist_looks_from(live, rest, rest_tol)
-    if back:
-        state, why = sv.rest_wrist(ctx, runner, args.execute, rest=rest)
-        if state != "flown":
-            log.info("[press_demo] STOP: the line-up ended and the wrist did not turn back (%s) — the arm holds" % why)
-            sys.exit(EXIT_LINE_UP_HOLDS)
-    log.info(
-        "[press_demo] LINE-UP: ended without a go; nothing was pressed%s" % (", the wrist back at rest" if back else "")
+
+    def abort_check(self):
+        """A Ctrl+C asked for, as an exception: this watch only sleeps and reads, so a Ctrl+C that did not arrive
+        as an exception (it came out as another error under the planner's wait, taken for a refusal) would never
+        end it."""
+        if getattr(getattr(self.ctx.client, "_abort", None), "requested", False):
+            raise KeyboardInterrupt
+
+    def look(self):
+        """One of the scene camera's looks (its sightings said as they are made: _told), and its word on why it has
+        none said no oftener than survey.LINE_UP_NONE_S, an arm not at rest said last (the engine's end reason is
+        the last word it heard). Returns its fix, or None."""
+        from box_opening.tasks import survey as sv
+
+        t_look = time.monotonic()
+        fix, why = self.scene_look()
+        if (why is not None or self.not_at_rest) and time.monotonic() - self.last_none >= sv.LINE_UP_NONE_S:
+            self.last_none = time.monotonic()
+            if why is not None:
+                self.say({"none": why[:300], "kind": self.scene_kind(why)})
+            if self.not_at_rest:
+                self.say({"none": LINE_UP_NOT_AT_REST})
+        # a pass with no fix lasts the look's period: with no scene camera, or one whose look answers at
+        # once (no segmenter to read), the rest of it is slept out, and the loop never spins beside the
+        # arm's driver. A look that ends early with its fix is followed by the next at once, as ever.
+        left = LINE_UP_LOOK_S - (time.monotonic() - t_look)
+        if fix is None and left > 0.0:
+            time.sleep(left)
+        return fix
+
+    def watch(self):
+        """The scene camera's looks until the engine answers: its go, or its stop."""
+        while not self.ear.heard():
+            self.abort_check()
+            self.look()
+
+    def close(self):
+        """The scene camera no longer told of here, and the box its segmenter followed forgotten."""
+        locator = self.locator
+        if locator is None:
+            return
+        locator.on_sighting = None
+        # A scene fix made here left the segmenter rung following the selected container by where its
+        # box was in the image then (SegmenterRung.follow). The scene camera rides the chair, which has
+        # moved since: in the run that box may be another container's. Forgotten, so the run's first
+        # look starts as a fresh run's does, the chair parked.
+        # ... and so may the one container read for a selected id the frames no longer held (its alias):
+        # forgotten with it, to be established again from where the chair stands now
+        seg = getattr(locator, "seg", None)
+        if seg is not None:
+            forget = getattr(seg, "forget", None)
+            if callable(forget):
+                forget()
+            else:
+                seg.near = None
+
+    def end(self, rest_any=False, said="LINE-UP: go — the run starts"):
+        """How the watch ended (line_up_watch's answer): on the engine's go, `said`, the run's word on it (its row is
+        the caller's: line_up_watch, PlannedLineUp.go); on a stop, its row, and a wrist that looked (with
+        `rest_any`, whoever turned it) turned back to rest first."""
+        from box_opening.tasks import survey as sv
+
+        args = self.args
+        if self.ear.go:
+            held = self.turned and self.held_at is not None and time.monotonic() - self.held_at <= LINE_UP_HELD_S
+            log.info("[press_demo] %s" % said)
+            return True, self.turned, held
+        self.runner.note("line_up", stage="stop", wrist=self.turned)
+        back = self.turned
+        if not self.turned and rest_any and args.execute:
+            live = self.ctx.client.joints()
+            back = rest_distance(live, self.rest) > self.rest_tol and wrist_looks_from(live, self.rest, self.rest_tol)
+        if back:
+            state, why = sv.rest_wrist(self.ctx, self.runner, args.execute, rest=self.rest)
+            if state != "flown":
+                log.info(
+                    "[press_demo] STOP: the line-up ended and the wrist did not turn back (%s) — the arm holds" % why
+                )
+                sys.exit(EXIT_LINE_UP_HOLDS)
+        log.info(
+            "[press_demo] LINE-UP: ended without a go; nothing was pressed%s"
+            % (", the wrist back at rest" if back else "")
+        )
+        return False, False, False
+
+
+# A RUN READY TO FLY AT ITS PERSON'S YES (owner 2026-12-04: "implement all changes and fixes", the speed work's S1).
+# Run 4 of 2026-12-04 stood 10.5 s between Open and its first motion at full speed (the run's process 1.5 s, its
+# scene look 1.6, the reach's proof 4.8, the lid's spot 2.7), after a line-up that had said "Hold still, checking"
+# for 10 s while reach_probe proved that same place. A run whose line-up the scene camera alone watches now makes
+# its plans while the person holds still, as their "Ready" is earned, and flies them at the Open (PlannedLineUp).
+# Where the box stands at the go, against where it was planned: the box's own place by the scene camera's
+# sightings of the guide's STEADY_S before the newest (each coordinate's median: one frame's jitter is no move),
+# no farther than this, across or up. The engine's (line_up.PROOF_NEAR_M) and the guide's "still" (STEADY_M): what
+# the engine took for the place its Ready was asked on is what the run flies
+PLANNED_NEAR_M = guide.STEADY_M
+# how often a planning run's own thread reads the engine's word (its go, a stop, another request) while it waits
+PLAN_POLL_S = 0.05
+# a plan in hand flies at the go only this fresh (s): a line-up may wait minutes for its Open (ui_line_up_s 300),
+# and what the scene camera's map showed standing on the table when the lid's spot was chosen may have changed
+# though the box did not move. Older: the go is given, and the run finds and plans again (review of #139,
+# 2026-12-08: "Open flies a plan of any age")
+PLAN_MAX_AGE_S = 30.0
+# the scene camera's looks of a planning run's watch, on their thread, are told to end and waited for this long:
+# one look (LINE_UP_LOOK_S) and what its last frames take to judge, several times over
+EYES_STOP_S = 2.0
+# the run's words at the go that flies its plan: the engine's flight view is shown that plan's lines from here, as
+# though made after the go (node.PlanLines, which holds them until it reads these words: test_node holds the two
+# equal)
+LINE_UP_FLIES = "LINE-UP: go — the arm flies what it planned while the person held still"
+
+
+class Replan(BaseException):
+    """The plan made while the person held still is not the one to fly (PlannedLineUp.gate), raised from the run's
+    first motion: the engine asks for a plan for another place (`asked`, its request: the box was moved and holds
+    still again), or the go came with the box elsewhere (None: the go is given, and the run finds the box and
+    plans again after it, as every run did until 2026-12-04). A BaseException, as a stop's SystemExit is: nothing
+    on its way out of the reach (reach_press) is to take it for one of its own failures."""
+
+    def __init__(self, asked=None):
+        super().__init__(asked)
+        self.asked = asked
+
+
+class GoRunner(Runner):
+    """The run's Runner. `before_motion`: called with the legs of the next motion it is asked to fly, before them,
+    the once (PlannedLineUp.gate: the first motion of a plan made while the person held still waits for their go;
+    it returns to let them fly, or raises). None: the Runner it always was."""
+
+    before_motion = None
+    # the driver's switch to its joint impedance, held back to the go where a plan is made before it
+    # (reach_press.run_reach_press; PlannedLineUp.go calls it once the plan in hand flies). None: nothing held back
+    prime_at_go = None
+    # the arm driver's speed scale, read again before each motion it flies (the client's newest word, no wait) and
+    # said where it changed since it was last said (driver_speed, the brief of 2026-12-07, item 19: the engine's
+    # budget and the run's own follow the smallest): `speed_client` the run's client (None: not read), `speed_said`
+    speed_client = None
+    speed_said = None
+
+    def run(self, legs, execute, *args, **kwargs):
+        wait, self.before_motion = self.before_motion, None
+        if wait is not None and execute:
+            wait(legs)
+        if execute and self.speed_client is not None:
+            self.speed_check("before %s" % (getattr(legs[0], "name", "a motion") if legs else "a motion"))
+        return super().run(legs, execute, *args, **kwargs)
+
+    def speed_check(self, when):
+        heard = driver_speed(self.speed_client, self, said=self.speed_said, when=when)
+        if heard is not None:
+            self.speed_said = heard
+
+
+def plans_before_go(args, locator):
+    """Whether this run makes its plans while its person holds still (PlannedLineUp): lined up before its first
+    move (--line-up) under the engine's guidance (--guide: a place no press plans for is the engine's to guide the
+    chair away from, not the run's end), armed, and watched by the scene camera (none with --wrist-first: its
+    wrist's find is made after the go, its views flown then, as before)."""
+    return (
+        bool(getattr(args, "line_up", False))
+        and bool(getattr(args, "guide", False))
+        and bool(getattr(args, "execute", False))
+        and not getattr(args, "wrist_first", False)
+        and locator is not None
     )
-    return False, False, False
+
+
+def shut_fingers(ctx, runner, execute):
+    """The fingers shut for the press, sent now: they ride the look (they sit in the bottom rows of the wrist
+    camera's frame, the box in its middle — no occlusion, capture 20260901-130610), and the reach-out joins the
+    close before the arm moves toward the box (reach_press._reach_press). No closed fingers = no press: an open
+    aperture strikes the lid and can still read "pressed", so a refused close ends the run (home, exit 1)."""
+    _ok, finger_pos, _s = ctx.client.gripper_cmd(None)  # a query: nothing moves
+    if fingers.already_closed(finger_pos):
+        # already shut (the last run left them so): a close would not move them, and "never moved" is a failed
+        # close (runtime/fingers)
+        log.info("[press_demo] the fingers are already closed (%.3f)" % finger_pos)
+    elif not runner.start_gripper("press:close", GRIPPER_CMD_CLOSED, execute):
+        try_home(ctx, runner, execute, "press:close refused or failed — the fingers are not closed")
+        sys.exit(1)
+
+
+class PlannedLineUp:
+    """The line-up of a run that makes its plans while its person holds still (plans_before_go). The run is the
+    line-up's eyes (`watch`, a LineUpWatch: the scene camera's looks on a thread of their own). Where the engine
+    asks for a plan for the box where it stands (inside the boundary and still: line_up.BoxSource) the run makes
+    the plan its go would have made -- main's find and run_reach_press: the reach proven and its look planned, the
+    lid's spot chosen with its carry and home, every check and refusal of theirs as it is -- and says so
+    ({"planned": ...}): that is what the line-up's Ready waits for. Its first motion waits for the go (gate, as
+    GoRunner.before_motion), and the go flies that plan where the box stands within PLANNED_NEAR_M of where it was
+    planned; elsewhere the run finds the box and plans again after the go, as every run did until then (Replan).
+    A plan refused for the place (no press plans from where the chair stands) is said refused and the run watches
+    on: the engine holds the place refused and guides the person away from it, as it did on reach_probe's word.
+    A stop (or the pipe closed) ends the run, nothing pressed (EXIT_NOT_LINED_UP); any other end of a plan (no spot
+    for the lid, a reach the run refuses outright) ends it as it would have after the go, before the Open. Before
+    the go nothing moves but the line-up's own move to rest (LineUpWatch.begin) and the driver's switch into its
+    impedance while the reach is planned (client.prime_compliant: a hold where the arm stands); the fingers close
+    at the go."""
+
+    def __init__(self, watch, runner, client=None, said_scale=None):
+        self.watch, self.ear, self.runner = watch, watch.ear, runner
+        self._client = client  # the run's, whose driver's speed is said again at the go where it changed (driver_speed)
+        self.place = None  # the lid's top the plan in hand was made for (its find's), None where none is
+        self.went = False  # the engine's go came: from here the run is its own, as after any line-up
+        self.begun = False  # its start is done (an arm off rest at rest): until the go nothing of it moves
+        self._eyes = None  # the scene camera's looks, on their thread, while they run
+        self._eyes_stop = threading.Event()
+        self._budget = None  # the run's budget as the engine handed it, while another stands in (budget_from_now)
+        self._t_plan = None  # when the plan in hand began
+        self._t_ready = time.monotonic()  # when the plan in hand was made (gate; PLAN_MAX_AGE_S)
+        self._said_scale = said_scale  # the driver's speed scale as said at the run's start (driver_speed)
+
+    # -- the scene camera's eyes, on their own thread --------------------------------------------------------
+    def eyes_on(self):
+        """The scene camera's looks, one after another on a thread of their own, until eyes_off (none once the go
+        came: the run is its own then)."""
+        if self.went or (self._eyes is not None and self._eyes.is_alive()):
+            return
+        self._eyes_stop.clear()
+        self._eyes = threading.Thread(target=self._looking, name="line-up-eyes", daemon=True)
+        self._eyes.start()
+
+    def _looking(self):
+        try:
+            while not self._eyes_stop.is_set():
+                self.watch.look()
+        except Exception as e:  # noqa: BLE001 - said; the engine hears the watch fall silent (line_up.SILENT_S)
+            log.info("[press_demo] LINE-UP: the scene camera's watch ended (%s: %s)" % (type(e).__name__, e))
+
+    def eyes_off(self):
+        """The looks told to end, and waited for: the find's own look and its reads of the locator are then the
+        run's alone."""
+        eyes, self._eyes = self._eyes, None
+        if eyes is None:
+            return
+        self._eyes_stop.set()
+        eyes.join(EYES_STOP_S)
+        if eyes.is_alive():
+            log.info("[press_demo] LINE-UP: the scene camera's watch did not end in %.0f s" % EYES_STOP_S)
+
+    # -- the line-up ---------------------------------------------------------------------------------------
+    def begin(self):
+        """The watch's start (which robot this is, and that this run plans; an arm off rest brought there) and its
+        eyes."""
+        self.watch.begin()
+        self.begun = True
+        self.eyes_on()
+
+    def asked(self):
+        """The engine's next request for a plan ({"box": [x, y, lid z], "table_z": z}), the scene camera watching
+        meanwhile; None where its go came first, with no plan in hand (the run then finds and plans after it, as
+        any lined-up run did: go). A stop ends the run here (ended)."""
+        self.eyes_on()
+        while True:
+            self.watch.abort_check()
+            if self.ear.stop:
+                self.ended()
+            if self.ear.go:
+                self.go(None)
+                return None
+            asked = self.ear.take_plan()
+            if asked is not None:
+                return asked
+            time.sleep(PLAN_POLL_S)
+
+    def planning(self, asked):
+        """A plan begins for the place the engine asked for (its request): the scene camera's looks paused (the
+        find looks itself, and reads its locator), the engine told (its flight view is shown the plan's lines only
+        at the go that flies it: node.PlanLines), and the run's budget read as it will stand at the go
+        (budget_from_now)."""
+        self.eyes_off()
+        self.place, self._t_plan = None, time.monotonic()
+        box = [round(float(v), 4) for v in (asked.get("box") or ())[:3]]
+        self.watch.say({"planning": {"box": box}})
+        log.info(
+            "[press_demo] LINE-UP: the box holds still where the arm opens it%s — finding it, proving the reach and "
+            "choosing the lid's spot now, while the person holds still: the arm flies them at their go"
+            % (" (the engine has it at [%.3f, %.3f, %.3f])" % tuple(box) if len(box) == 3 else "")
+        )
+        self.budget_from_now()
+
+    def reach(self, scene_fix):
+        """The find made (`scene_fix`): its plan is made from here (run_reach_press), the scene camera watching on,
+        and its first motion waits for the go (gate)."""
+        self.place = tuple(float(v) for v in scene_fix.top_xyz)
+        self.eyes_on()
+        self.runner.before_motion = self.gate
+
+    def answer(self, ok, why="", place=None):
+        """The engine told how the plan for the place in hand ended: made (`ok` True: the run flies it at the go),
+        refused for that place (False: it marks the place and guides the person away), or none made (None: the
+        find had no fix; asked again)."""
+        at = self.place if place is None else place
+        took = None if self._t_plan is None else round(time.monotonic() - self._t_plan, 2)
+        xyz = None if at is None else [round(float(v), 4) for v in at[:3]]
+        self.watch.say({"planned": {"xyz": xyz, "ok": ok, "why": str(why or "")[:300], "s": took}})
+        if ok is not True:
+            self.place = None
+            self.runner.before_motion = None
+            self.budget_back()
+
+    def gate(self, legs):
+        """GoRunner.before_motion of the plan in hand: its first motion waits here for the go. The engine is told the
+        plan is made (its Ready waits for that) and the run's budget is put back as the engine handed it. On the go:
+        where the box stands within PLANNED_NEAR_M of where it was planned, the fingers close and the plan flies
+        (this returns); elsewhere the go is given, and the run finds and plans again from it (Replan). The engine's
+        request for a plan at another place (the box moved and holds still again) is a Replan too, before any go;
+        one for the same place is answered as before. A stop ends the run (ended)."""
+        self.budget_back()
+        self._t_ready = time.monotonic()  # the plan in hand is this old at the go (PLAN_MAX_AGE_S)
+        log.info(
+            "[press_demo] LINE-UP: planned in %.1f s for the box at [%.3f, %.3f, %.3f] — ready: the arm flies at the "
+            "person's go" % ((time.monotonic() - (self._t_plan or time.monotonic())), *self.place)
+        )
+        self.answer(True)
+        self.eyes_on()
+        while True:
+            self.watch.abort_check()
+            if self.ear.stop:
+                self.ended()
+            if self.ear.go:
+                self.eyes_off()  # (their last sightings are what the box's place is read off)
+                off = self.off_planned()
+                age = time.monotonic() - self._t_ready
+                self.go(off, age_s=age)
+                if off is not None and off <= PLANNED_NEAR_M and age <= PLAN_MAX_AGE_S:
+                    return
+                raise Replan(None)
+            asked = self.ear.take_plan()
+            if asked is not None:
+                box = [float(v) for v in (asked.get("box") or ())[:3]]
+                if len(box) == 3 and self._near(box, self.place):
+                    self.answer(True)  # (the same place, asked again: the plan in hand speaks for it)
+                    continue
+                raise Replan(asked)
+            time.sleep(PLAN_POLL_S)
+
+    @staticmethod
+    def _near(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1]) <= PLANNED_NEAR_M and abs(a[2] - b[2]) <= PLANNED_NEAR_M
+
+    def off_planned(self):
+        """How far (m) the box stands now from where the plan in hand was made for: the scene camera's sightings of
+        the guide's STEADY_S before its newest (each coordinate's median), the larger of across and up. None where
+        no plan is in hand, or the box was not seen within the guide's FRESH_PRESS_S."""
+        if self.place is None:
+            return None
+        seen = list(self.watch.seen)
+        if not seen:
+            return None
+        newest = max(t for t, _xyz in seen)
+        if time.monotonic() - newest > guide.FRESH_PRESS_S:
+            return None
+        mid = [
+            statistics.median(c) for c in zip(*(xyz for t, xyz in seen if newest - t <= guide.STEADY_S), strict=True)
+        ]
+        px, py, pz = self.place
+        return max(math.hypot(mid[0] - px, mid[1] - py), abs(mid[2] - pz))
+
+    def go(self, off, age_s=0.0):
+        """The engine's go: the line-up over (its watch closed; its row says whether the plan in hand flies, and how
+        far the box stood from where it was planned), the driver's speed said again where it changed since the
+        start (driver_speed), and the fingers closed as at every run's start."""
+        self.eyes_off()
+        self.watch.close()
+        self.budget_back()
+        self.went = True
+        fresh = float(age_s) <= PLAN_MAX_AGE_S
+        flies = self.place is not None and off is not None and off <= PLANNED_NEAR_M and fresh
+        if self.place is not None and not fresh:
+            said = (
+                "LINE-UP: go — the plan in hand is %.0f s old (more than %.0f): the run finds the box and plans again"
+                % (age_s, PLAN_MAX_AGE_S)
+            )
+        elif flies:
+            said = "%s (the box %.0f mm from where it was planned)" % (LINE_UP_FLIES, 1000 * off)
+        elif self.place is None:
+            said = "LINE-UP: go — no plan in hand: the run finds the box and plans now"
+        elif off is None:
+            said = (
+                "LINE-UP: go — the scene camera has not seen the box in the last %.0f s: the run finds it and plans "
+                "again" % guide.FRESH_PRESS_S
+            )
+        else:
+            said = (
+                "LINE-UP: go — the box stands %.0f mm from where it was planned (more than %.0f): the run finds it and "
+                "plans again" % (1000 * off, 1000 * PLANNED_NEAR_M)
+            )
+        fields = {"planned": flies}
+        if self.place is not None and off is not None:
+            fields["off_mm"] = round(1000 * off, 1)
+        self.watch.end(said=said)
+        # the go's row (reach_lid_off.RunClock counts a by-hand run's time from the newest): whether its plan flies
+        self.runner.note("line_up", stage="go", wrist=False, held=False, **fields)
+        if self._client is not None:
+            said = getattr(self.runner, "speed_said", None)
+            heard = driver_speed(self._client, self.runner, said=said or self._said_scale, when="at the go")
+            if heard is not None and hasattr(self.runner, "speed_said"):
+                self.runner.speed_said = heard
+        prime, self.runner.prime_at_go = getattr(self.runner, "prime_at_go", None), None
+        primed_at = None
+        if not flies:
+            self.place = None
+        elif prime is not None and prime():
+            # (held back while the person lined up: reach_press.run_reach_press)
+            primed_at = time.monotonic()
+            log.info("[press_demo] the driver enters its joint impedance now, at the go")
+        shut_fingers(self.watch.ctx, self.runner, self.watch.args.execute)
+        if primed_at is not None:
+            # the plan's first motion goes out as this returns, and the driver refuses a goal sent while the hold
+            # that switches it still runs (~0.3 s: client.prime_compliant, constants.AIR_SWITCH_S). What the
+            # fingers' close has not already taken of it is stood out here, as before the stroke after free air in
+            # position (reach_press.fly_way_in); said in the run's record (review of #139, 2026-12-08)
+            stood = max(0.0, AIR_SWITCH_S - (time.monotonic() - primed_at))
+            if stood > 0.0:
+                time.sleep(stood)
+            self.runner.note("air_switch", primed=True, at_go=True, wait_s=AIR_SWITCH_S, stood_s=round(stood, 3))
+
+    def ended(self):
+        """The engine's stop (or its pipe closed): the line-up over with no go, nothing pressed; the run ends."""
+        self.close()
+        self.watch.end()
+        sys.exit(EXIT_NOT_LINED_UP)
+
+    def close(self):
+        """Whatever way the run leaves the line-up: the eyes ended, the scene camera unhooked, the budget as the engine
+        handed it, no motion waiting for a go."""
+        self.eyes_off()
+        self.watch.close()
+        self.budget_back()
+        self.runner.before_motion = None
+
+    # -- the run's budget, as it will stand at the go -------------------------------------------------------
+    def budget_from_now(self):
+        """The run's budget (RUN_BUDGET_ENV, as the engine handed it) read, by what the plan chooses before the go
+        (the lid's spot: reach_lid_off.RunClock, whose spot search stops where too little is left), as it will stand
+        at the go, were the go now. Where its seconds start again whole at each go ("go" true: a goal sent by hand,
+        or the UI's whose orchestrator keeps its clock alive: the minutes a person takes are none of the run's) they
+        are whole from now: read from the run's start, as they would be, a line-up longer than 37 s (90 s less the
+        spot's 53) left the plan no spot at all. Under the orchestrator's 120 s ("go" false) they run from the
+        goal's start as they always did, the line-up inside them, and stand. Put back as the plan is made (gate),
+        refused (answer) or given up (close)."""
+        from box_opening.tasks.reach_lid_off import RUN_BUDGET_ENV
+
+        raw = os.environ.get(RUN_BUDGET_ENV)
+        if raw is None or self._budget is not None:
+            return
+        try:
+            told = json.loads(raw)
+            whole, s = told.get("go") is True, float(told["s"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return  # (what cannot be read is RunClock's to say, as it is)
+        if not whole:
+            return
+        self._budget = raw
+        os.environ[RUN_BUDGET_ENV] = json.dumps({"s": s, "from": round(time.monotonic(), 3), "go": False})
+
+    def budget_back(self):
+        if self._budget is not None:
+            from box_opening.tasks.reach_lid_off import RUN_BUDGET_ENV
+
+            os.environ[RUN_BUDGET_ENV], self._budget = self._budget, None
+
+
+# The arm driver's own speed scale (its live global_speed_scale, on /diagnostics as "Speed scale": client.
+# driver_speed_scale): every motion of a run plays at it, times the run's own speed_scale. 2026-12-04 21:15:40 UTC it
+# was lowered to 0.50 (the arm control panel's slider, whose page default is 50 %, or a `ros2 param set`: the driver
+# does not log who) and stayed there; the four runs after it flew at 0.25x of their plan without a word of it in their
+# own logs (speed-arm-capabilities.md, 2026-12-04). Said at the run's start, again at a line-up's go, and before any
+# motion where it changed meanwhile (GoRunner.speed_check, the brief of 2026-12-07, item 19): a WARNING below 1.0, and
+# in the record. Nothing is refused for it (the brief of 2026-12-04, S3), and nothing here ever sets it (a teammate
+# may have lowered it on purpose). Where the engine hands a budget that follows it (node.DRIVER_SPEED_FOLLOWED: the
+# "driver" field of the run's budget), the run's own count of its time grows as the engine's does (budget_follows)
+DRIVER_SPEED_WAIT_S = 1.2  # its diagnostics come once a second each: one period and a little, where none was heard yet
+DRIVER_SPEED_START = "at the run's start"
+
+
+def budget_follows(scale):
+    """The run's own budget (RUN_BUDGET_ENV, which reach_lid_off.RunClock reads) made to count the arm driver's speed
+    scale `scale` as the engine's count of it does (node.run_budget_s), where the engine says how (its "driver"
+    field: the seconds at full speed, the run's own speed scale, the slowest counted, the driver's scale counted so
+    far) and `scale` is smaller than what it counts: the smallest heard counts, and the budget never shrinks.
+    Returns the record's word on it: {"budget": "scaled", "budget_s": s} or {"budget": "as handed", "why": ...}.
+    A RunClock made before this keeps what it read (the smaller budget: it starts fewer further spots, never more)."""
+    from box_opening.tasks.reach_lid_off import RUN_BUDGET_ENV
+
+    raw = os.environ.get(RUN_BUDGET_ENV)
+    if raw is None:
+        return {"budget": "as handed", "why": "no budget handed: nothing times this run"}
+    try:
+        told = json.loads(raw)
+        how = told.get("driver")
+        if how is None:
+            why = (
+                "the orchestrator's 120 s bind this run: its time cannot grow"
+                if told.get("go") is False
+                else "the engine does not count the driver's speed in it (its switch off, or an older engine)"
+            )
+            return {"budget": "as handed", "why": why}
+        full, speed, floor = float(how["full_s"]), float(how["speed"]), float(how["floor"])
+        counted = float(how.get("scale", 1.0))
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        return {"budget": "as handed", "why": "the budget handed cannot be read (%s)" % e}
+    if not 0.0 < float(scale) < counted:
+        return {"budget": "as handed", "why": "it counts the driver at %.2f already" % counted}
+    s = full / max(speed * float(scale), floor)
+    told["s"] = round(max(s, float(told.get("s", 0.0))), 1)
+    told["driver"] = dict(how, scale=round(float(scale), 4))
+    os.environ[RUN_BUDGET_ENV] = json.dumps(told)
+    return {"budget": "scaled", "budget_s": told["s"]}
+
+
+def driver_speed(client, runner, said=None, when=DRIVER_SPEED_START, wait_s=0.0):
+    """The arm driver's applied speed scale (client.driver_speed_scale, waiting up to `wait_s` for its first word),
+    said and noted ('driver_speed') where it is heard and is not `said` (what was said of it already), or where the
+    run's budget grows by it (budget_follows): a WARNING in the run's words where it is below 1.0. Not heard at the
+    run's start: noted so, the budget as handed. Returns it (None: not heard). Never raises: a word, not a check."""
+    try:
+        scale = client.driver_speed_scale(timeout_s=wait_s)
+    except Exception:  # noqa: BLE001 - a client without it (a test's, an older build): nothing is heard
+        return None
+    if scale is None:
+        if said is None and when == DRIVER_SPEED_START:
+            runner.note(
+                "driver_speed",
+                scale=None,
+                when=when,
+                budget="as handed",
+                why="the driver's speed scale was not heard in %.1f s" % wait_s,
+            )
+        return None
+    budget = budget_follows(scale) if scale < 1.0 else {"budget": "as handed", "why": "full speed"}
+    if scale == said and budget["budget"] != "scaled":
+        return scale
+    runner.note("driver_speed", scale=round(float(scale), 3), when=when, **budget)
+    if scale < 1.0 and scale != said:
+        log.info(
+            "[press_demo] WARNING: the arm driver plays every motion at %.2f of its speed %s (its global_speed_scale: "
+            "the arm control panel's Speed scale, or a parameter set); with this run's own speed scale %.2f the arm "
+            "flies at %.2fx. Not refused: set it back to 1.0 on the panel for a run at full speed"
+            % (
+                scale,
+                when,
+                float(getattr(runner, "time_scale", 1.0)),
+                scale * float(getattr(runner, "time_scale", 1.0)),
+            )
+        )
+    if budget["budget"] == "scaled":
+        log.info(
+            "[press_demo] the run's budget follows the arm driver's speed: %.0f s, as the engine counts it"
+            % budget["budget_s"]
+        )
+    return scale
 
 
 def far_tops(find, model):
@@ -1937,6 +2517,7 @@ def forget_scene(ctx, worlds, watcher):
     # (... and the lower camera's top the press stroke reaches on down to, which reach_press sets at its aim:
     # left, the next place's proof planned its stroke down to this place's lid. Review of 2026-12-02)
     ctx.press_low_top_z = None
+    ctx.press_learned = None  # (... and the button's learned top it slowed over: reach_press.learned_over)
     ctx.home_ahead = None
     worlds.table_top_z = None  # the world file's own again, where it names a table; else none until measured
     worlds.table_extent = None
@@ -2989,8 +3570,10 @@ def main():
         help="for the engine's line-up (line_up.BoxSource): before the run, say where the container is as the "
         'user drives up, a line each on stdout, and wait for a line on stdin: {"go": true} and the run goes '
         'on, {"stop": true} (or the pipe closed) and it ends with nothing pressed. With --wrist-first and the '
-        "arm at rest the wrist turns to look, gently, and turns back on a stop; else only the scene camera looks "
-        "and nothing moves before the go",
+        "arm at rest the wrist turns to look, gently, and turns back on a stop; else only the scene camera looks, "
+        'and with --guide the run makes its plans where the engine asks ({"plan": ...}: the find, the reach '
+        'proven, the lid\'s spot chosen; answered {"planned": ...}) and flies them at the go. Nothing moves before '
+        "the go but an arm off rest brought there",
     )
     ap.add_argument(
         "--guide",
@@ -3072,7 +3655,7 @@ def main():
     # the goals the body check lets through: the rest this run starts and ends at (the built-in HOME
     # stands inside some chair models' armrest; every goal the run chooses is held to it)
     set_rest_goals([list(HOME), rest_joints(cfg)])
-    runner = Runner(client)
+    runner = GoRunner(client)  # (its first motion may wait for a line-up's go: PlannedLineUp)
     cli_common.apply_speed_scale(runner, args)
     # PERCEPTION ON ITS OWN THREAD. The cameras and the scene camera's
     # detector rungs live on a second node spun by a background executor, so
@@ -3090,6 +3673,7 @@ def main():
 
     pthread = threading.Thread(target=pexec.spin, name="perception", daemon=True)
     ctx = None  # the finally below runs even if startup fails before Ctx
+    planned = None  # the line-up of a run that plans while its person holds still (PlannedLineUp), where it is one
     pthread.start()
     try:
         # what the perception sees and decides, drawn for Foxglove on a thread
@@ -3176,6 +3760,11 @@ def main():
             )
         if args.detect_only:
             sys.exit(0 if scene_detect_report(locator) else 2)
+        # the arm driver's own speed scale, which every motion of the run plays at (driver_speed): said and kept
+        said_scale = driver_speed(client, runner, wait_s=DRIVER_SPEED_WAIT_S) if args.execute else None
+        if args.execute:
+            # ... and read again before each motion, said where it changed (GoRunner.speed_check)
+            runner.speed_client, runner.speed_said = client, said_scale
         # THE FIRST MOTION: the arm to its exact rest pose, when it is not
         # already there (home_first) — every run starts from the same place.
         # A compliant run starts from the spring's hold it finds within
@@ -3189,7 +3778,18 @@ def main():
         # the engine's answers on stdin, heard for the whole run: its go or stop to the line-up before the
         # run (--line-up), and to each one in the middle of it (--guide)
         ear = LineUpEar() if (getattr(args, "line_up", False) or args.guide) else None
-        if getattr(args, "line_up", False):
+        if getattr(args, "line_up", False) and plans_before_go(args, locator):
+            # THE LINE-UP OF A RUN READY TO FLY AT ITS YES (2026-12-04): the run is the line-up's eyes, it makes
+            # its plans below while the person holds still (each where the engine asks for one), and its first
+            # motion waits for their Open (PlannedLineUp). An arm off rest is brought there as the line-up begins
+            planned = PlannedLineUp(
+                LineUpWatch(node, ctx, cfg, runner, watcher, args, locator, start_tol, ear=ear, plans=True),
+                runner,
+                client=client,
+                said_scale=said_scale,
+            )
+            planned.begin()
+        elif getattr(args, "line_up", False):
             # THE LINE-UP (--line-up; owner 2026-11-16): the user is told which way to drive until the
             # container is where the arm opens it, and nothing of the run starts but on their Open
             # (a wrist turn of its own that stopped part way ends the run in there: EXIT_LINE_UP_HOLDS)
@@ -3199,8 +3799,8 @@ def main():
             if not went:
                 sys.exit(EXIT_NOT_LINED_UP)
         # (a line-up that turned the wrist started from rest, or from rest but for its wrist, and the run's own
-        # look goes on from its view)
-        if not wrist_turned:
+        # look goes on from its view; one whose run plans before its go brought an arm off rest there first)
+        if not wrist_turned and planned is None:
             try:
                 homed = home_first(ctx, runner, args.execute, rest_joints(cfg), tol=start_tol)
             except (StepOutStopped, HomeFirstHolds):
@@ -3221,25 +3821,10 @@ def main():
                     sys.exit(1)
             detect_only_report(node, watcher, ctx, cfg, runner, args.execute)
             sys.exit(0)
-        # The fingers shut NOW and ride the look (they sit in the bottom rows
-        # of the wrist camera's frame, the box in its middle — no occlusion,
-        # capture 20260901-130610); the reach-out joins the close before the
-        # arm moves toward the box (reach_press._reach_press). No closed
-        # fingers = no press: an open aperture strikes the lid and can still
-        # read "pressed", so a refused close ends the run here.
-        _ok, finger_pos, _s = client.gripper_cmd(None)  # a query: nothing moves
-        if fingers.already_closed(finger_pos):
-            # already shut (the last run left them so): a close would not
-            # move them, and "never moved" is a failed close (runtime/fingers)
-            log.info("[press_demo] the fingers are already closed (%.3f)" % finger_pos)
-        elif not runner.start_gripper("press:close", GRIPPER_CMD_CLOSED, args.execute):
-            try_home(
-                ctx,
-                runner,
-                args.execute,
-                "press:close refused or failed — the fingers are not closed",
-            )
-            sys.exit(1)
+        # The fingers shut NOW and ride the look (shut_fingers); a run that plans while its person holds
+        # still shuts them at the go (PlannedLineUp.go): nothing of it moves before the Open but its line-up's own
+        if planned is None:
+            shut_fingers(ctx, runner, args.execute)
 
         # THE SCENE CAMERA FINDS THE BOX. It sees the workspace in front of
         # the chair from where it stands, so the box is found before the arm
@@ -3258,9 +3843,20 @@ def main():
         # container at all (owner 2026-11-19): the engine has the user move the chair (guide_chair), and
         # everything the cameras measured before the move is measured again
         guided = 0  # line-ups in the middle of this run
+        asked = None  # the engine's request for a plan, handed on by a plan given up for it (Replan)
         while True:
+            # BEFORE THE GO of a run that plans while its person holds still (PlannedLineUp): each round waits for
+            # the engine's request for a plan (the box inside the boundary and still), and finds and plans for it
+            pre_go = planned is not None and not planned.went
+            if pre_go and asked is None:
+                asked = planned.asked()  # None: the go came first, with no plan in hand (found and planned now)
+                pre_go = not planned.went
+            if pre_go:
+                planned.planning(asked)
+            asked = None
             t_scene = time.monotonic()
-            scene_fix = locator.locate(SCENE_LINED_UP_LOCATE_S if wrist_held else SCENE_FIRST_LOCATE_S)
+            # (the short look before the go too: the scene camera is watching the box as the request comes)
+            scene_fix = locator.locate(SCENE_LINED_UP_LOCATE_S if (wrist_held or pre_go) else SCENE_FIRST_LOCATE_S)
             viz_hook("scene", locator, scene_fix)  # what it judged, drawn off this thread (perception/viz)
             # the scene camera's own fix, as its look returned it: what the wrist's find is measured against
             # where it is taken for the same container (camera_check.adopt, below)
@@ -3289,6 +3885,14 @@ def main():
             ctx.wrist_seen = ctx.side_seen = None  # (... and each wrist look, what it saw where it found none)
             ctx.scene_top_z = ctx.no_way_in_at = None  # (... and what the round before left of its lid and its refusal)
             ctx.press_low_top_z = None  # (... and of the lower camera's top its stroke reached down to: reach_press)
+            ctx.press_learned = None  # (... and the button's learned top it slowed over)
+            if pre_go and scene_fix is None:
+                # no fix to plan on, before the go: the engine is told so and asks again; the person is guided by
+                # its own watch meanwhile, never from here
+                why = "the scene camera fixed no box in %.0f s (%s)" % (SCENE_LINED_UP_LOCATE_S, locator.last_why)
+                log.info("[press_demo] LINE-UP: no plan: %s" % why)
+                planned.answer(None, why)
+                continue
             if getattr(args, "wrist_first", False):
                 # THE WRIST CAMERA FINDS THE BOX (--wrist-first; owner, 2026-11-11: "having the wrist
                 # cam just find the box ... the arm would just need to angle itself so it can see the
@@ -3421,6 +4025,7 @@ def main():
                     " ".join("%s %.2f" % (k[:-2], v) for k, v in locator.last_timing.items()),
                     time.monotonic() - t_main,
                 )
+                + (" at the person's go" if pre_go else "")
             )
             runner.note(
                 "scene_fix",
@@ -3453,11 +4058,35 @@ def main():
 
             ctx.cpose = scene_fix.pose  # the box every world and plan from here is built around
             watcher.roi = None  # the scene bbox never applied to the wrist frame
-            code = run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, reach_locator)
+            if pre_go:
+                planned.reach(scene_fix)  # its first motion waits for the go (PlannedLineUp.gate)
+            try:
+                code = run_reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, reach_locator)
+            except Replan as again:
+                # the plan made while the person held still is not the one to fly: the box moved and holds still
+                # elsewhere (the engine's new request, planned for before the go), or the go came with it
+                # elsewhere (found and planned again now, as every run was until 2026-12-04). What the cameras
+                # measured from where the chair stood is measured again, as after any move of the chair
+                forget_scene(ctx, worlds, watcher)
+                asked = again.asked
+                continue
+            finally:
+                runner.before_motion = None  # (a plan that ended before its first motion leaves nothing waiting)
             if code != NO_WAY_IN:
                 sys.exit(code)
             if not args.guide:  # (the reach-out answers NO_WAY_IN only to a guided run: a failure, as it was)
                 sys.exit(1)
+            if pre_go and not planned.went:
+                # NO PRESS PLANS FOR THE BOX WHERE IT STANDS, found before the go: the engine is told (it holds the
+                # place refused and guides the person away from it: its Ready is never asked there) and the run
+                # watches on, nothing moved, the cameras' measures of here forgotten for the next place
+                planned.answer(
+                    False,
+                    getattr(ctx, "no_way_in", "") or "no press plans from where the chair stands",
+                    place=getattr(ctx, "no_way_in_at", None) or scene_fix.top_xyz,
+                )
+                forget_scene(ctx, worlds, watcher)
+                continue
             # NO PRESS PLANS FROM WHERE THE CHAIR STANDS (reach_press.no_way_in, only with --guide): nothing
             # was pressed, and the arm rests but for a wrist the look turned. The chair is moved, and the
             # run goes round again from the find
@@ -3479,6 +4108,11 @@ def main():
                 ear,
             )
     except KeyboardInterrupt:
+        if planned is not None and planned.begun and not planned.went:
+            # stopped as it planned or waited for its go (the engine's Ctrl+C: a cancel, or a stop its plan outlasted
+            # LINE_UP_END_S): nothing moved after its line-up's start, and that is said in the line-up's own words,
+            # never read as an arm left part-turned
+            log.info("[press_demo] LINE-UP: ended without a go (Ctrl+C); nothing was pressed")
         sys.exit(130)  # the abort path already reported what was confirmed
     except ArmHalted as e:
         # the driver halted a goal (the e-stop) or took control away: the run ended where it was,
@@ -3490,6 +4124,11 @@ def main():
         sys.exit(EXIT_HALTED)
     finally:
         ending = sys.exc_info()[1]  # how the run ended, for its record
+        if planned is not None:
+            try:
+                planned.close()  # (its eyes ended before the perception they read is stopped)
+            except Exception as e:  # noqa: BLE001 - the run's own end below must still come
+                log.info("[press_demo] the line-up's watch did not close (%s: %s)" % (type(e).__name__, e))
         # a run unwinding from a Ctrl+C (the engine's cancel: the 130 above)
         ctrl_c = isinstance(ending, KeyboardInterrupt) or isinstance(
             getattr(ending, "__context__", None), KeyboardInterrupt

@@ -116,11 +116,43 @@ def test_speed_profile_respects_caps_everywhere():
     assert np.all(v <= cap + 1e-9) and v[0] == 0.0 and v[-1] == 0.0
 
 
-def test_time_scale_is_a_uniform_dilation_after_profiling():
+def test_time_scale_is_a_uniform_dilation_after_profiling_where_asked():
+    """RetimeParams.dilate: a group a guarded stroke rides at its tail is slowed as every motion was before
+    2026-12-04, its full-speed profile stretched (its guard's settle is stretched with it)."""
     src = _traj(_line([0] * 7, [0.6, 0.2, 0, 0, 0, 0, 0], 50))
     fast, i1 = retime_group([src], [0.75], JOINT_VMAX, RetimeParams())
-    slow, i2 = retime_group([src], [0.75], JOINT_VMAX, RetimeParams(time_scale=0.25))
+    slow, i2 = retime_group([src], [0.75], JOINT_VMAX, RetimeParams(time_scale=0.25, dilate=True))
     assert i2["duration_s"] == pytest.approx(4 * (i1["duration_s"] - 0.02) + 0.02, rel=1e-6)
+    assert check_like_executor(slow, JOINT_VMAX) == []
+
+
+@pytest.mark.parametrize("ts", [0.5, 0.25])
+def test_slow_mode_is_a_top_speed_cap_not_a_time_dilation(ts):
+    """Owner 2026-12-04 (all speed-ups): --speed-scale caps a motion's top speed and its accelerations by ts,
+    not ts**2 as a stretch of its time did (at 0.5 a compliant run eased at 0.75 / 0.375 rad/s^2 for its 3.0 /
+    1.5). A long line cruises at ts x its full-speed top speed and eases at ts x its accelerations: its ramps
+    take as long as full speed's, so the line takes less than 1/ts as long, and more than full speed's.
+    Positions untouched, the velocities on the wire those it flies (the driver's quintic fits through them)."""
+    src = _traj(_line([0] * 7, [1.2, 0.4, 0, 0, 0, 0, 0], 120))
+    fast, i1 = retime_group([src], [0.75], JOINT_VMAX, RetimeParams())
+    slow, i2 = retime_group([src], [0.75], JOINT_VMAX, RetimeParams(time_scale=ts))
+    dilated = (i1["duration_s"] - 0.02) / ts + 0.02
+    assert i1["duration_s"] < i2["duration_s"] < dilated - 0.1
+    q, v, t = _arrays(slow)
+    q1, v1, t1 = _arrays(fast)
+    assert np.array_equal(q, q1)  # positions untouched
+    speed, speed1 = np.linalg.norm(v, axis=1), np.linalg.norm(v1, axis=1)
+    assert speed.max() == pytest.approx(ts * speed1.max(), rel=1e-6)  # the top speed, capped by ts
+    a = np.asarray([p.accelerations for p in slow.points])
+    a1 = np.asarray([p.accelerations for p in fast.points])
+    # the accelerations by ts, where a dilation scaled them by ts**2
+    assert 0.9 * ts * np.abs(a1).max() <= np.abs(a).max() <= ts * np.abs(a1).max() * (1 + 1e-6)
+    # ramps as long as full speed's: up to cruise in the same time
+    up, up1 = t[int(np.argmax(speed > 0.99 * speed.max()))], t1[int(np.argmax(speed1 > 0.99 * speed1.max()))]
+    assert up == pytest.approx(up1, rel=0.1)
+    flown = np.linalg.norm(q[2:] - q[:-2], axis=1) / (t[2:] - t[:-2])
+    moving = flown > 1e-3
+    assert np.median(np.linalg.norm(v[1:-1], axis=1)[moving] / flown[moving]) == pytest.approx(1.0, abs=0.02)
     assert check_like_executor(slow, JOINT_VMAX) == []
 
 
@@ -152,12 +184,16 @@ def _runs_backwards(msg, nsub=48):
 
 @pytest.mark.parametrize("ts", [0.5, 0.25, 0.2])
 def test_slow_mode_scales_the_velocities_and_accelerations_too(ts):
-    """--speed-scale stretches the intervals by 1/ts; the velocities
-    annotating them must shrink by ts and the accelerations by ts**2
-    (driver.dilate's rule). The driver's quintic fits through all three:
-    handed full-speed velocities, 2x / 4x / 5x the speed flown at 0.5 /
-    0.25 / 0.2, its reference wobbled through every interval and ran
-    backwards, and check_like_executor passed it (review 2026-10-27)."""
+    """--speed-scale: the velocities annotating the samples must be the
+    speed they are flown at, and the accelerations differences of those.
+    The driver's quintic fits through all three: handed full-speed
+    velocities, 2x / 4x / 5x the speed flown at 0.5 / 0.25 / 0.2, its
+    reference wobbled through every interval and ran backwards, and
+    check_like_executor passed it (review 2026-10-27). Slowed as a top-speed
+    cap (since 2026-12-04) the profile is made under bounds times ts, its
+    corner taken no faster than at full speed and no slower than ts times
+    that; dilated (RetimeParams.dilate, a guarded tail's group) it is the
+    full-speed message stretched, as before."""
     from jtc_model import peak_accel
 
     legs = _corner_legs()
@@ -169,19 +205,27 @@ def test_slow_mode_scales_the_velocities_and_accelerations_too(ts):
     moving = flown > 1e-3
     ratio = np.linalg.norm(v[1:-1], axis=1)[moving] / flown[moving]
     assert np.median(ratio) == pytest.approx(1.0, abs=0.02)
-    # an exact dilation of the full-speed message (first_dt cancels)
+    # one profile under bounds times ts: no joint faster than ts x full speed's fastest, no sharper kick
+    # than ts x full speed's, no step back
     _q1, v1, _t1 = _arrays(fast)
-    a1 = np.asarray([p.accelerations for p in fast.points])
-    a = np.asarray([p.accelerations for p in slow.points])
-    assert np.allclose(v, v1 * ts, rtol=1e-9, atol=1e-12)
-    assert np.allclose(a, a1 * ts**2, rtol=1e-9, atol=1e-12)
-    # so the spline is the full-speed one, slowed: no sharper kick, no step back
-    assert peak_accel(slow)[0] <= peak_accel(fast)[0] * ts**2 * (1 + 1e-6)
+    assert np.abs(v).max() <= ts * np.abs(v1).max() * (1 + 1e-9)
+    assert peak_accel(slow)[0] <= peak_accel(fast)[0] * ts * (1 + 1e-6)
     assert _runs_backwards(slow) == 0
-    # the report stays on the profile: slow mode miscounts no junction as a stop
-    assert i2["junction_speeds"] == i1["junction_speeds"]
+    # the corner no faster than at full speed, no slower than ts x it: not counted a stop either way
+    assert ts * i1["junction_speeds"][0] <= i2["junction_speeds"][0] <= i1["junction_speeds"][0]
     assert i2["stops"] == i1["stops"] == 0
     assert check_like_executor(slow, JOINT_VMAX) == []
+    # dilated: an exact dilation of the full-speed message (first_dt cancels)
+    dil, i3 = retime_group(legs, [0.75, 0.75], JOINT_VMAX, RetimeParams(time_scale=ts, dilate=True))
+    _q3, v3, _t3 = _arrays(dil)
+    a1 = np.asarray([p.accelerations for p in fast.points])
+    a3 = np.asarray([p.accelerations for p in dil.points])
+    assert np.allclose(v3, v1 * ts, rtol=1e-9, atol=1e-12)
+    assert np.allclose(a3, a1 * ts**2, rtol=1e-9, atol=1e-12)
+    assert peak_accel(dil)[0] <= peak_accel(fast)[0] * ts**2 * (1 + 1e-6)
+    assert _runs_backwards(dil) == 0
+    # the report stays on the profile: slow mode miscounts no junction as a stop
+    assert i3["junction_speeds"] == i1["junction_speeds"] and i3["stops"] == 0
 
 
 def test_full_speed_message_is_the_profile_bit_for_bit():
@@ -514,6 +558,34 @@ def test_lines_that_cruise_faster_under_the_junction_ceiling_meet_as_the_slower_
     assert info["duration_s"] < 0.85 * was["duration_s"] and info["stops"] == was["stops"] == 0
     assert np.array_equal(_arrays(held)[0], _arrays(loose)[0])  # positions never touched
     assert check_like_executor(held, JOINT_VMAX) == []
+
+
+def test_the_speed_ups_of_2026_12_04_go_as_far_as_the_arm_was_measured_to_follow():
+    """Owner 2026-12-04 (all speed-ups). The compliant ease raised as far as the logged runs say the arm follows in
+    its joint impedance: arm_joint_2 followed asks of up to 3.5 rad/s^2 (11-12) and fell behind at 4.2 (10-28);
+    every arrival at 1.5 ended up to 29 mrad past its end, in proportion to the deceleration, and the next leg of
+    an arm 40 mrad (DRIFT_REPLAN_RAD) from where it was planned is planned again or refused. The free-air lines
+    cruise at 0.8, joints 1-4 under the 1.255 rad/s the look's arm_joint_2 followed at TRANSIT_SPEED, their
+    junctions still held at 0.3. In position the free air before the press flies the lines' own cruise on the
+    position profile."""
+    from box_opening.constants import (
+        AIR_ACCEL,
+        AIR_DECEL,
+        AIR_LINE_SPEED,
+        AIR_LOOK_SPEED,
+        COMPLIANT_ACCEL,
+        COMPLIANT_DECEL,
+        COMPLIANT_FREE_LINE_SPEED,
+        COMPLIANT_JUNCTION_SPEED,
+        DRIFT_REPLAN_RAD,
+    )
+
+    assert (COMPLIANT_ACCEL, COMPLIANT_DECEL) == (3.5, 1.75)  # 3.0 / 1.5 until 2026-12-04
+    assert COMPLIANT_ACCEL <= 3.5 < 4.2 and 29.0 * COMPLIANT_DECEL / 1.5 < 1000.0 * DRIFT_REPLAN_RAD
+    assert COMPLIANT_FREE_LINE_SPEED == 0.8 and COMPLIANT_FREE_LINE_SPEED * 0.9 * JOINT_VMAX[1] < 1.255
+    assert COMPLIANT_JUNCTION_SPEED == 0.3
+    assert AIR_LOOK_SPEED == AIR_LINE_SPEED == COMPLIANT_FREE_LINE_SPEED
+    assert (AIR_ACCEL, AIR_DECEL) == (RetimeParams().accel, RetimeParams().decel)
 
 
 # -- the fold (RetimeParams.fold_deg, fold_chord): a compliant way in's slide in or turn into its approach --

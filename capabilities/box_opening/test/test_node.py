@@ -242,6 +242,13 @@ if os.environ.get("WAIT"):
     except KeyboardInterrupt:
         sys.stdout.write("[press_demo] stopped by Ctrl+C\\n")
         sys.exit(130)
+# what it writes after the wait (ROWS_AFTER, SAY_AFTER): the way home after a set-down, say
+with open(runs / "run-20261030-140000.jsonl", "a") as f:
+    for row in json.loads(os.environ.get("ROWS_AFTER", "[]")):
+        f.write(json.dumps(row) + "\\n")
+for line in json.loads(os.environ.get("SAY_AFTER", "[]")):
+    sys.stdout.write(line + "\\n")
+sys.stdout.flush()
 code = int(os.environ["EXIT"])
 if code < 0:  # killed by that signal, as the node's kill ends a run that does not stop
     os.kill(os.getpid(), -code)
@@ -1910,10 +1917,10 @@ def test_with_no_ui_an_n_is_cancel_and_nobody_answering_ends_it_recoverable_and_
 def test_with_line_up_on_the_arm_never_flies_for_a_goal_nobody_says_yes_to(engine, monkeypatch, wrist_first, token):
     """The rule, on the real node: with line_up on the arm never flies without the person's yes. A goal with
     no UI (it came with no token: sent by hand; or with one while the UI bridge is not there) is asked on
-    the console, and where no y comes the run is never told to go: with the wrist look it is told to stop
-    (its wrist back to rest), without it no run is started at all. It ends not_lined_up, recoverable. A goal
-    with the orchestrator's token has what its 120 s leave, as a goal on the UI; one without waits
-    CONSOLE_LINE_UP_S."""
+    the console, and where no y comes the run, the line-up's own eyes with or without the wrist look (since
+    2026-12-04: until then a line-up without it started no run at all), is never told to go: it is told to
+    stop (a wrist that looked turns back to rest). It ends not_lined_up, recoverable. A goal with the
+    orchestrator's token has what its 120 s leave, as a goal on the UI; one without waits CONSOLE_LINE_UP_S."""
     given(monkeypatch, FULL_RUN)
     engine.set_parameters([Parameter("line_up", value=True), Parameter("wrist_first", value=wrist_first)])
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, watch=None, refused=(): InPlace())
@@ -1945,11 +1952,8 @@ def test_with_line_up_on_the_arm_never_flies_for_a_goal_nobody_says_yes_to(engin
     asked = [m for p, _pct, m, _pausable in ctx.said if p == "line_up"]
     assert "Ready. Open the container?" in asked and "Opening the container" not in asked  # asked, never answered
     assert ctx.panels == [] and ctx.world == [] and ctx.objects == {}
-    if wrist_first:
-        (run,) = runs
-        assert told == [{"stop": True}] and not any("LINE-UP: go" in ln for ln in run.lines)
-    else:
-        assert runs == [] and told == []
+    (run,) = runs
+    assert told == [{"stop": True}] and not any("LINE-UP: go" in ln for ln in run.lines)
 
 
 def test_a_ui_that_goes_while_lining_up_is_no_open_and_the_run_is_never_told_to_go(engine, monkeypatch):
@@ -1998,18 +2002,30 @@ class InPlace:
         self.closed_at = time.monotonic()
 
 
-def test_a_real_run_lines_up_first_and_starts_only_on_open_its_source_closed(engine, monkeypatch):
-    """line_up on a real node: the run's command line starts after Open, never before, and what followed the
-    box is closed first. The selection is the one the goal came with."""
+def test_a_real_run_lines_up_as_its_own_eyes_and_goes_on_only_at_open_its_source_closed_first(engine, monkeypatch):
+    """line_up on a real node, without the wrist look too: the run itself is the line-up's eyes, its command line
+    started with --line-up as the goal comes, and it goes on only at Open, told to go after what followed the box
+    is closed. Until 2026-12-04 such a line-up watched with box_watch and the run started only at Open, to find
+    the box and prove its reach again (run 4 of that day: 10.5 s from Open to its first motion). The selection
+    is the one the goal came with."""
     import threading
 
     given(monkeypatch, FULL_RUN)
     engine.set_parameters([Parameter("line_up", value=True)])
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    source, made, started = InPlace(), [], []
+    source, made, runs, told, real_run = InPlace(), [], [], [], node.Run
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, **kw: (made.append(instance_id), source)[1])
-    real_argv = engine._argv
-    monkeypatch.setattr(engine, "_argv", lambda *a: (started.append((time.monotonic(), a)), real_argv(*a))[1])
+
+    class Recorded(real_run):
+        def __init__(self, argv, env, log, talk=False):
+            runs.append((time.monotonic(), list(argv)))
+            super().__init__(argv, env, log, talk=talk)
+
+        def send(self, msg):
+            told.append((time.monotonic(), msg))
+            super().send(msg)
+
+    monkeypatch.setattr(node, "Run", Recorded)
     engine.instance_id = "food_container_1"
     ctx = FakeCtx()
     t0 = time.monotonic()
@@ -2017,51 +2033,57 @@ def test_a_real_run_lines_up_first_and_starts_only_on_open_its_source_closed(eng
     threading.Timer(1.0, setattr, args=(engine, "instance_id", "")).start()  # a hibernate mid line-up
     out = engine.execute("open_box", {}, ctx)
     assert out["lid_off"] and made == ["food_container_1"]
-    ((run_at, args),) = started
-    assert run_at - t0 >= 2.0 and source.closed_at is not None and source.closed_at <= run_at
-    assert args == ("open_box", "food_container_1")  # the selection as the goal came, not as it is now
+    ((run_at, argv),) = runs  # one process, from the goal's start
+    assert run_at - t0 < 1.0 and "--line-up" in argv and "--wrist-first" not in argv
+    assert argv[argv.index("--instance-id") + 1] == "food_container_1"  # the selection as the goal came
+    ((go_at, go),) = told
+    assert go == {"go": True} and go_at - t0 >= 2.0 and source.closed_at is not None and source.closed_at <= go_at
     phases = [p for p, *_ in ctx.said]
     assert phases[0] == "line_up" and "line_up" not in phases[phases.index("locate") :]
     assert ctx.objects == {"food_container_1": {"opened": True}}
 
 
-def test_a_real_run_cancelled_or_out_of_time_while_lining_up_never_starts(engine, monkeypatch):
+def test_a_real_run_cancelled_or_out_of_time_while_lining_up_never_goes_on(engine, monkeypatch):
+    """The run that is the line-up's eyes has no go but at Open: cancelled, it is stopped its own way (its Ctrl+C);
+    out of time, it is told to stop, and the error says why the watch last saw no box."""
     import threading
 
     given(monkeypatch, FULL_RUN)
     engine.set_parameters([Parameter("line_up", value=True)])
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    source, started = InPlace(), []
+    source = InPlace()
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, **kw: source)
-    monkeypatch.setattr(engine, "_argv", lambda *a: started.append(a) or [])
     monkeypatch.setattr(engine, "_cancel_from_ui", lambda: None)
+    told, real_send = [], node.Run.send
+    monkeypatch.setattr(node.Run, "send", lambda run, msg: (told.append(msg), real_send(run, msg)))
     ctx = FakeCtx()
     threading.Timer(0.5, ctx.events.append, args=(CANCEL_PRESS,)).start()
     with pytest.raises(Cancelled):
         engine.execute("open_box", {}, ctx)
-    assert started == [] and source.closed_at is not None and ctx.world == []
+    assert told == [] and source.closed_at is not None and ctx.world == []  # its Ctrl+C, never a go
     # out of time, with the watch's last word on why it saw no box in the error
     monkeypatch.setattr(node, "LINE_UP_S", 0.4)
     monkeypatch.setattr(node.line_up, "LINGER_S", 0.2)
     source.why_none = "scene segmenter: saw no food container in 5 frames"
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, FakeCtx())
-    assert e.value.error_code == "not_lined_up" and e.value.recoverable and started == []
+    assert e.value.error_code == "not_lined_up" and e.value.recoverable and told == [{"stop": True}]
     assert "saw no food container" in str(e.value)
 
 
 def test_a_line_up_that_cannot_start_starts_no_run(engine, monkeypatch):
-    """line_up asked for and its source not there (its command line missing): no run without its Open."""
+    """line_up asked for and the run that is its eyes not there to start (its command line missing): the line-up
+    cannot start, line_up_unavailable, nothing moved."""
     given(monkeypatch, FULL_RUN)
     engine.set_parameters([Parameter("line_up", value=True)])
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    monkeypatch.setattr(node, "executable", lambda name: "/nonexistent/" + name)
     started = []
-    monkeypatch.setattr(engine, "_argv", lambda *a: started.append(a) or [])
+    monkeypatch.setattr(engine, "_argv", lambda *a: started.append(a) or ["/nonexistent/press_demo"])
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, FakeCtx())
-    assert e.value.error_code == "line_up_unavailable" and not e.value.recoverable and started == []
-    assert "nothing moved" in str(e.value)
+    assert e.value.error_code == "line_up_unavailable" and not e.value.recoverable
+    assert started == [("open_box", "")] and engine._run is None
+    assert "could not start" in str(e.value) and "nothing moved" in str(e.value)
 
 
 def test_a_reach_probe_that_died_ends_the_line_up_at_once_with_what_it_said(engine, monkeypatch):
@@ -2077,15 +2099,17 @@ def test_a_reach_probe_that_died_ends_the_line_up_at_once_with_what_it_said(engi
         def gone(self):
             return True
 
-    source, started = ProbeDied(), []
+    source = ProbeDied()
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, **kw: source)
-    monkeypatch.setattr(engine, "_argv", lambda *a: started.append(a) or [])
+    told, real_send = [], node.Run.send
+    monkeypatch.setattr(node.Run, "send", lambda run, msg: (told.append(msg), real_send(run, msg)))
     t0 = time.monotonic()
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, FakeCtx())
-    assert e.value.error_code == "line_up_unavailable" and not e.value.recoverable and started == []
+    assert e.value.error_code == "line_up_unavailable" and not e.value.recoverable
+    assert told == [{"stop": True}]  # the run that watched is told to stop, never to go
     assert "reach_probe" in str(e.value) and "ValueError: no chain" in str(e.value)
-    assert time.monotonic() - t0 < 2.0 and source.closed_at is not None
+    assert time.monotonic() - t0 < 5.0 and source.closed_at is not None
 
 
 @pytest.mark.parametrize("probe", ["missing", "dies"])
@@ -2115,7 +2139,7 @@ def test_with_the_wrist_look_a_reach_probe_that_cannot_start_or_dies_ends_the_li
     assert "nothing was pressed" in str(e.value)
 
 
-def test_the_line_ups_children_are_the_watch_and_the_probe_on_this_goals_params(engine, monkeypatch):
+def test_the_line_ups_probe_is_on_this_goals_params_and_its_watch_the_run(engine, monkeypatch):
     monkeypatch.setattr(node, "executable", lambda name: "/lib/" + name)
     made = []
 
@@ -2132,15 +2156,10 @@ def test_the_line_ups_children_are_the_watch_and_the_probe_on_this_goals_params(
         f.write("/**:\n  ros__parameters:\n    presets.home: %r\n" % pose)
     engine.set_parameters([Parameter("rest_pose", value=presets)])
     env = engine._env()
-    engine._box_source(env, "food_container_2")
+    run = object()  # the run itself, started with --line-up (_lined_up_run): the line-up's eyes
+    engine._box_source(env, "food_container_2", watch=run)
     ((watch, probe, env_, far_m),) = made
-    assert watch[0] == "/lib/box_watch" and watch[-2:] == ["--instance-id", "food_container_2"]
-    assert watch[1:5] == [
-        "--container",
-        node.config_path("ankou_pink.yaml", "containers"),
-        "--bench-world",
-        node.config_path("world_flatbot.yaml"),
-    ]
+    assert watch is run  # (no box_watch of the line-up's own since 2026-12-04)
     pink = node.config_path("ankou_pink.yaml", "containers")
     argv = probe("/state/arm.urdf", "arm_mount")
     assert argv[:6] == ["/lib/reach_probe", "--serve", "--urdf", "/state/arm.urdf", "--container", pink]
@@ -2161,11 +2180,66 @@ def test_the_line_ups_children_are_the_watch_and_the_probe_on_this_goals_params(
     ]
     assert argv[14:] == ["--far-m", "0.8"]
     assert env_ is env and far_m == 0.8
-    engine._box_source(env, "")
-    assert "--instance-id" not in made[-1][0]
     engine.set_parameters([Parameter("line_up_far_m", value=0.0)])  # no bound: none said
-    engine._box_source(env, "")
+    engine._box_source(env, "", watch=run)
     assert made[-1][3] is None and "--far-m" not in made[-1][1]("/state/arm.urdf", "arm_mount")
+
+
+def test_a_plans_lines_reach_the_flight_view_at_the_go_that_flies_it_and_a_plan_given_up_never():
+    """PlanLines: a run that plans while its person holds still writes its find, its reach and its lid's spot before
+    the go. Read as they came, the goal's flight view said "FIND ok" and "LOOK ... moving to look at the button"
+    while the arm stood at rest and the person held still. It reads them at the go that flies that plan, as if made
+    then, and those of a plan refused or given up never. Every line is logged as it comes, whatever the view."""
+    from box_opening.tasks import press_demo
+
+    assert node.LINE_UP_FLIES == press_demo.LINE_UP_FLIES  # the run's word for it and the engine's are one
+
+    class View:
+        def __init__(self):
+            self.fed = []
+
+        def feed(self, text):
+            self.fed.append(text)
+
+    logged, view = [], View()
+    lines = node.PlanLines(lambda level, text: logged.append(text), view)
+    lines(logging.INFO, "[press_demo] LINE-UP: the arm is not at its rest pose — going there first")
+    lines.heard({"planning": {"box": [0.65, 0.0, 0.3]}})
+    lines(logging.INFO, "[press_demo] SCENE: box at [0.650, 0.000] ... — reaching out at the person's go")
+    lines(logging.INFO, "[press_demo] NO WAY IN: no reach-out press plans (30 deg: ...); nothing moved")
+    lines.heard({"planned": {"xyz": [0.65, 0.0, 0.3], "ok": False}})  # refused: never the view's
+    lines.heard({"planning": {"box": [0.6, 0.0, 0.3]}})
+    lines(logging.INFO, "[press_demo] SCENE: box at [0.600, 0.000] ... — reaching out at the person's go")
+    lines(logging.INFO, "[press_demo] REACH-OUT: hand tilted 30 deg; looking from 0.15 m back toward the arm")
+    lines.heard({"planned": {"xyz": [0.6, 0.0, 0.3], "ok": True}})
+    assert view.fed == logged[:1]  # held: the person holds still, nothing flies yet
+    lines(logging.INFO, "[press_demo] %s (the box 3 mm from where it was planned)" % node.LINE_UP_FLIES)
+    lines(logging.INFO, "leg                kind        speed world")
+    assert len(logged) == 7 and view.fed == logged[:1] + logged[3:]  # the flown plan's, at its go; then as they come
+    # a go that finds the box elsewhere: that plan's lines are dropped, the run's word on it read at once
+    lines.heard({"planning": {"box": [0.63, 0.0, 0.3]}})
+    lines(logging.INFO, "[press_demo] SCENE: box at [0.630, 0.000] ... — reaching out at the person's go")
+    lines(logging.INFO, "[press_demo] LINE-UP: go — the box stands 30 mm from where it was planned (more than 15)")
+    assert view.fed[-1] == logged[-1] and logged[-2] not in view.fed
+
+
+def test_what_a_run_wrote_before_its_line_ups_go_says_nothing_after_it():
+    """Tracker.from_go: a run that plans while its person holds still writes rows before the go -- its find, a place
+    it refused then (a guided reach_refused, which until a yes means the arm goes to rest for the chair's move) --
+    that are the line-up's. Read after the go, that refusal made the way home "going to rest". From the go on they
+    say nothing, and the go's own row says what the arm does: it reaches out with the plan it made."""
+    track = node.Tracker("open_box", "c1")
+    t0 = time.time() - 10.0
+    track.from_go(t0 + 1.0)
+    assert track.add({"leg": "reach_refused", "kind": "note", "guided": True, "why": "no press", "t": t0}) is None
+    assert track.add({"leg": "scene_fix", "kind": "note", "origin_xyz": [0.6, 0.0, 0.2], "t": t0 + 0.5}) is None
+    go = {"leg": "line_up", "kind": "note", "stage": "go", "wrist": False, "held": False, "planned": True}
+    assert track.add(dict(go, t=t0 + 1.1)) == ("locate", 0.0, "reaching for the container")
+    assert track.add({"leg": "reach:look", "kind": "motion", "ok": True, "t": t0 + 3.0})[0] == "look"
+    assert track.add({"leg": "home", "kind": "motion", "ok": True, "t": t0 + 9.0}) == ("home", 1.0, "going home")
+    # (a go with no plan to fly says the run looks for the box; one of the wrist look's says nothing new)
+    assert track.add(dict(go, planned=False, t=t0 + 9.1)) == ("locate", 1.0, "looking for the container")
+    assert track.add({"leg": "line_up", "kind": "note", "stage": "go", "wrist": True, "t": t0 + 9.2}) is None
 
 
 # -- the line-up with the wrist look: the run's own process watches, and goes on at Open ---------------
@@ -2616,30 +2690,27 @@ def test_a_run_that_ends_of_itself_while_lining_up_fails_with_what_it_said(engin
     assert time.monotonic() - t0 < 5.0  # seen at once, not after the line-up's 40 s
 
 
-def test_without_the_wrist_look_the_scene_watch_lines_up_and_the_run_starts_after(engine, monkeypatch):
-    """line_up with wrist_first off: box_watch (the scene camera alone) is the watch, a child of the line-up's
-    own, and the run's command line has no --line-up."""
-    engine.set_parameters([Parameter("line_up", value=True)])
-    monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    monkeypatch.setattr(node, "executable", lambda name: "/lib/" + name)
-    made = []
-
-    class Source:
-        def __init__(self, watch, probe, env, far_m=None, log=None, refused=()):
-            made.append(watch)
-
-    monkeypatch.setattr(node.line_up, "BoxSource", Source)
-    engine._box_source(engine._env(), "c1")
-    assert made[0][0] == "/lib/box_watch"
-    assert "--line-up" not in engine._argv("open_box", "c1")
-
-
 def test_how_the_free_air_flies_is_the_deployments_and_as_flown_by_default(engine):
-    from box_opening.constants import AIR_CONTROL_ENV
+    """The free air flies as the deployment says: in the driver's impedance, as flown, unless it says position
+    (owner 2026-12-04, all speed-ups; the default again "impedance" since the review of #139, 2026-12-08, until
+    position has flown): in the node and in the package's deployment fragment."""
+    import yaml
 
-    assert node.PARAMS["air_control"] == "impedance" and engine._env()[AIR_CONTROL_ENV] == "impedance"
+    from box_opening.constants import AIR_CONTROL_ENV, AIR_SWITCH_S
+    from box_opening.runtime.client import PlannerClient
+
+    fragment = yaml.safe_load(open(FRAGMENT_MOCK.with_name("rammp-alternative.yaml")))["params"]
+    assert node.PARAMS["air_control"] == fragment["air_control"] == "impedance"
+    assert engine._env()[AIR_CONTROL_ENV] == "impedance"
+    # the stand at the stroke's start: the v2.0.0 driver's switch (mode_settle_s 0.25 s) and its spring's fade-in
+    # (gain_ramp_s 0.1 s) with 0.1 s to spare, prime_compliant's hold over (it runs after the switch) with as much;
+    # 0.8 was written for a 0.5 s fade-in
+    assert 0.25 + 0.1 + 0.1 <= AIR_SWITCH_S + 1e-9 and AIR_SWITCH_S < 0.5
+    assert 0.25 + PlannerClient.PRIME_TIMES_S[-1] + 0.1 <= AIR_SWITCH_S
     engine.set_parameters([Parameter("air_control", value="position")])
     assert engine._env()[AIR_CONTROL_ENV] == "position"
+    engine.set_parameters([Parameter("air_control", value="")])
+    assert engine._env()[AIR_CONTROL_ENV] == "impedance"  # unset: the default
 
 
 class Lines:
@@ -2671,7 +2742,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
         [
             Parameter("line_up", value=True),
             Parameter("line_up_far_m", value=0.8),
-            Parameter("air_control", value="position"),
+            Parameter("air_control", value="impedance"),
             Parameter("wrist_first", value=True),
         ]
     )
@@ -2680,7 +2751,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     with pytest.raises(EngineError):  # line_up on and nobody to say yes here: not lined up, and its line is said
         engine.execute("open_box", {}, FakeCtx())
     (line,) = (ln for ln in log.said if ln.startswith("open_box goal:"))
-    for setting in ("line_up=true", "ui=none", "line_up_far_m=0.8", "air_control=position", "wrist_first=true"):
+    for setting in ("line_up=true", "ui=none", "line_up_far_m=0.8", "air_control=impedance", "wrist_first=true"):
         assert setting in line
     assert "orchestrated=false" in line  # no token came with it: sent by hand, nothing cancels it at 120 s
     log.said.clear()
@@ -2705,7 +2776,7 @@ def test_an_air_control_that_is_neither_impedance_nor_position_is_refused_before
     assert e.value.error_code == "bad_config" and not e.value.recoverable
     assert "'postion'" in str(e.value) and "impedance" in str(e.value) and "position" in str(e.value)
     assert ctx.said == [] and not any(ln.startswith("ARGV ") for ln in lines)  # no run was started
-    for value in ("position", "impedance", ""):  # unset is impedance, as flown
+    for value in ("position", "impedance", ""):  # unset is the default, position (since 2026-12-04)
         engine.set_parameters([Parameter("air_control", value=value)])
         assert engine.execute("open_box", {}, FakeCtx())["executed"]
 
@@ -2744,13 +2815,15 @@ def test_the_check_of_the_scene_camera_against_the_wrists_is_the_deployments_and
 
 
 def test_a_runs_budget_is_what_its_line_up_left(engine, monkeypatch):
-    """The orchestrator's 120 s cover the line-up and the run: a run started late is stopped its own way
-    that much sooner, and the longest run logged still fits after the longest line-up."""
+    """The orchestrator's 120 s cover the line-up and the run: the run that is its line-up's eyes has its budget
+    from the goal's start, the line-up inside it, so one let go late is stopped its own way that much sooner, and
+    the longest run logged still fits after the longest line-up."""
     assert node.LINE_UP_S + node.RUN_LONGEST_S <= node.RUN_BUDGET_S
     given(monkeypatch, FULL_RUN[:3], wait=True)
     engine.set_parameters([Parameter("line_up", value=True)])
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    monkeypatch.setattr(engine, "_line_up", lambda ctx, source, ask: node.RUN_BUDGET_S - 0.5)
+    monkeypatch.setattr(node, "RUN_BUDGET_S", 2.0)
+    monkeypatch.setattr(engine, "_line_up", lambda ctx, source, ask, **kw: time.sleep(1.5) or 1.5)
     t0 = time.monotonic()
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, FakeCtx())
@@ -2799,13 +2872,8 @@ def test_the_run_is_told_the_time_it_has_as_it_is_started(engine, monkeypatch, t
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
     told = run_once()
     assert (told["s"], told["go"]) == (node.RUN_BUDGET_S, False)
-    # ... and a line-up made before the run was started took its 20 s of it
+    # a line-up: the run is started before it (its eyes), and the line-up is inside its budget
     engine.set_parameters([Parameter("line_up", value=True)])
-    monkeypatch.setattr(engine, "_line_up", lambda ctx, source, ask: 20.0)
-    told = run_once()
-    assert (told["s"], told["go"]) == (node.RUN_BUDGET_S - 20.0, False)
-    # with the wrist look the run is started before its line-up, which is inside its budget
-    engine.set_parameters([Parameter("wrist_first", value=True)])
     monkeypatch.setattr(engine, "_run_lines_up", lambda ctx, env, run_, *a, **k: run_.send({"go": True}))
     told = run_once()
     assert (told["s"], told["go"]) == (node.RUN_BUDGET_S, False)
@@ -2813,6 +2881,11 @@ def test_the_run_is_told_the_time_it_has_as_it_is_started(engine, monkeypatch, t
     monkeypatch.setattr(engine, "_ui_live", lambda: False)
     told = run_once()
     assert (told["s"], told["go"]) == (node.RUN_BUDGET_S, True)
+    # ... as long again as its motions are slowed, as _follow counts it (until 2026-12-04 a lined-up run was told
+    # RUN_BUDGET_S whatever its speed, and chose its lid's spots on 90 s of the 180 it had at 0.5)
+    engine.set_parameters([Parameter("speed_scale", value=0.5)])
+    told = run_once()
+    assert (told["s"], told["go"]) == (node.RUN_BUDGET_S / 0.5, True)
 
 
 # -- no press from where the chair stands: the run is guided, never just ended (2026-11-17, run 2) -----------
@@ -3307,7 +3380,7 @@ def test_a_goal_sent_by_hand_waits_for_its_person_and_the_wait_is_no_part_of_the
     check(True)  # lined up before it, the run itself watching
     engine.set_parameters([Parameter("wrist_first", value=False)])
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, watch=None, refused=(): InPlace())
-    check(True)  # ... and with the scene camera's watch, the run started after
+    check(True)  # ... and without the wrist look (the run its eyes all the same, its source stood in for)
     # under the orchestrator's 120 s the budget is the goal's, the line-up inside it, as it was
     _forget_run_logs(tmp_path)
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
@@ -4585,7 +4658,7 @@ def test_a_real_runs_budget_starts_at_the_persons_yes_under_such_an_orchestrator
     check()  # lined up before it, the run itself watching
     engine.set_parameters([Parameter("wrist_first", value=False)])
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, watch=None, refused=(): InPlace())
-    check()  # ... and with the scene camera's watch, the run started after
+    check()  # ... and without the wrist look (the run its eyes all the same, its source stood in for)
 
 
 def test_the_orchestrator_is_told_while_a_real_run_flies_in_silence_and_while_its_wrist_turns_back(
@@ -4939,3 +5012,207 @@ def test_a_killed_run_says_no_arm_state_on_its_notice(engine, monkeypatch):
     (notice,) = _notices(ctx)
     said = ui_text.failure("stopped", "", killed=True)
     assert notice["message"] == node.wrap(said) and ui_text.CHECK_ARM in said and "holding still" not in said
+
+
+def test_a_run_not_bound_by_the_orchestrator_has_its_budget_scaled_by_its_speed():
+    """2026-12-04 21:30 (speed_scale 0.5): the run's 90 s ran out on its way home after the lid was down. A run
+    the orchestrator's 120 s does not bind whole (kept alive, or sent by hand) has RUN_BUDGET_S at full speed and
+    proportionally more when slowed, down to SLOWEST_BUDGET_SCALE; a timed one is as before."""
+    from box_opening import node as bn
+
+    assert bn.run_budget_s(True, 20.0, 0.5) == bn.RUN_BUDGET_S - 20.0
+    assert bn.run_budget_s(False, 20.0, 1.0) == bn.RUN_BUDGET_S
+    assert bn.run_budget_s(False, 0.0, 0.5) == 2 * bn.RUN_BUDGET_S
+    assert bn.run_budget_s(False, 0.0, 0.1) == bn.RUN_BUDGET_S / bn.SLOWEST_BUDGET_SCALE
+
+
+# -- the arm driver's speed turned down (the brief of 2026-12-07, item 19) ----------------------------------------
+DRIVER_HALF = {"leg": "driver_speed", "kind": "note", "scale": 0.5, "when": "at the run's start"}
+
+
+def test_the_budget_of_a_run_not_bound_by_the_orchestrator_follows_the_drivers_speed_too(monkeypatch):
+    """The driver's global_speed_scale multiplies the run's own: at 0.5 (the slider's default) the run flies at half
+    its plan and needs twice its time. A timed goal is as before; the slowest counted is SLOWEST_BUDGET_SCALE in
+    all; not heard (None) is today's; the switch off is today's."""
+    assert node.run_budget_s(False, 0.0, 1.0, 0.5) == 2 * node.RUN_BUDGET_S
+    assert node.run_budget_s(False, 0.0, 0.5, 0.5) == node.RUN_BUDGET_S / node.SLOWEST_BUDGET_SCALE
+    assert node.run_budget_s(False, 0.0, 1.0, 0.1) == node.RUN_BUDGET_S / node.SLOWEST_BUDGET_SCALE
+    assert node.run_budget_s(True, 20.0, 1.0, 0.5) == node.RUN_BUDGET_S - 20.0
+    assert node.run_budget_s(False, 0.0, 0.5, None) == node.run_budget_s(False, 0.0, 0.5) == 2 * node.RUN_BUDGET_S
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    assert node.run_budget_s(False, 0.0, 1.0, 0.5) == node.RUN_BUDGET_S
+
+
+def test_the_runs_driver_speed_rows_are_counted_whenever_written_the_smallest_counting():
+    track = node.Tracker("open_box")
+    track.from_go(time.time() + 100.0)  # (rows of before a line-up's yes count too)
+    assert track.driver_scale is None
+    assert track.add(dict(DRIVER_HALF, t=time.time())) is None and track.driver_scale == 0.5
+    track.add({"leg": "driver_speed", "kind": "note", "scale": 0.8})
+    track.add({"leg": "driver_speed", "kind": "note", "scale": None, "budget": "as handed"})
+    track.add({"leg": "driver_speed", "kind": "note", "scale": True})
+    assert track.driver_scale == 0.5
+    track.add({"leg": "driver_speed", "kind": "note", "scale": 0.3})
+    assert track.driver_scale == 0.3
+
+
+def _slow_run(engine, monkeypatch, rows):
+    """A run that takes 3 s, of a budget of 2 s at full speed (RUN_BUDGET_S), whose `rows` may say the driver plays
+    it at half speed."""
+    monkeypatch.setattr(node, "RUN_BUDGET_S", 2.0)
+    given(monkeypatch, list(rows) + FULL_RUN, wait=True)
+    monkeypatch.setenv("WAIT_S", "3.0")
+    t0 = time.monotonic()
+    try:
+        return engine.execute("open_box", {}, FakeCtx())
+    finally:
+        assert time.monotonic() - t0 < 6.0
+
+
+def test_a_run_the_driver_slows_is_given_the_time_it_needs_and_is_not_cut(engine, monkeypatch):
+    """2026-12-04 the driver stood at 0.5 and a run ran out of its 90 s on its way home. The run's row says the
+    driver's scale and the engine's budget grows by it (4 s here): the 3 s run ends its own way."""
+    out = _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert out["lid_off"] and out["duration_s"] >= 3.0
+
+
+def test_a_slowed_run_is_cut_at_its_budget_as_before_where_not_heard_timed_or_switched_off(engine, monkeypatch):
+    # not heard: the budget as it was
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [])
+    assert e.value.error_code == "timeout" and "longer than 2 s" in str(e.value)
+    # the orchestrator's 120 s bind it (a timed goal): its budget cannot grow
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert e.value.error_code == "timeout"
+    # the switch off: as at 8d470b2
+    monkeypatch.setattr(engine, "_ui_live", lambda: False)
+    monkeypatch.setattr(node, "DRIVER_SPEED_FOLLOWED", False)
+    with pytest.raises(EngineError) as e:
+        _slow_run(engine, monkeypatch, [DRIVER_HALF])
+    assert e.value.error_code == "timeout" and "longer than 2 s" in str(e.value)
+
+
+# -- "Done" when the lid is down (the brief of 2026-12-07, item 22) -----------------------------------------------
+SET_DOWN_SAID = [
+    "[press_demo] SET-DOWN CONTACT: the lid met the table +4 mm from where the plan put it; the touch stopped there, "
+    "12 mm short of its planned end, and lets go",
+    "[press_demo] RELEASE as the retreat starts (place:retreat), then HOME, slow, in MEDIUM impedance: home",
+]
+HOME_SAID = (
+    "[press_demo] DONE — box open, lid on the table at [0.60, -0.07], let go where the arm felt it meet the table"
+)
+HOME_FAILED = "[press_demo] STOP: the way home stopped during home (aborted) — the arm holds where it stopped"
+
+
+def _lid_down_then(monkeypatch, rows_after, say_after, code=0, wait_s="1.5"):
+    """A run that sets the lid down and lets it go (its rows to the retreat and the fingers' open, written as the
+    real run writes them before home flies; its SET-DOWN and RELEASE lines), flies home for `wait_s`, then writes
+    the rest of `rows_after` and says `say_after` and exits `code`. The panel's early words go by those rows, not
+    the RELEASE line, which is printed before the open is sent (safety review 2026-12-07, finding 4)."""
+    given(monkeypatch, FULL_RUN[:14], SET_DOWN_SAID, code=code, wait=True)
+    monkeypatch.setenv("WAIT_S", wait_s)
+    rows_after = [r for r in rows_after if r not in FULL_RUN[12:14]]
+    monkeypatch.setenv("ROWS_AFTER", json.dumps(rows_after))
+    monkeypatch.setenv("SAY_AFTER", json.dumps(say_after))
+
+
+def test_the_tracker_says_the_container_open_once_as_the_lid_is_let_go_and_the_way_home_after_it():
+    track = node.Tracker("open_box")
+    for row in FULL_RUN[:12]:
+        track.add(row)
+    assert track.open_said(False) is None  # (the rows: no release yet; the lines have not said it)
+    assert track.open_said(True, slipped=True) is None  # the lid slipped on the way: not a lid let go on the table
+    said = track.open_said(True)
+    assert said == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME) and track.open_said(True) is None
+    retreat, release, home = FULL_RUN[12:]
+    assert track.add(retreat) == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME)
+    assert track.add(release) == ("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME)
+    assert track.add(dict(retreat, ok=False)) == ("home", node.OPEN_SAID_PCT, "letting go of the lid: stopped")
+    assert track.add(home) == ("home", 1.0, "going home")
+    # with no lines, the rows say it (place:open, after the retreat); never of another action
+    track = node.Tracker("open_box")
+    for row in FULL_RUN[:14]:
+        track.add(row)
+    assert track.open_said(False) == said
+    assert node.Tracker("close_box").open_said(True) is None
+
+
+def test_the_panel_says_the_container_is_open_as_the_lid_is_let_go_and_the_action_ends_when_the_arm_is_home(
+    engine, monkeypatch
+):
+    """Item 22: the run said the lid met the table and let it go; the panel says the container is open and that the
+    arm is going back to rest, near its end, Stop still on it, for the way home; the action ends when the run does,
+    with its Done."""
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID])
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    seen = _panels_as_sent(ctx)
+    t0 = time.monotonic()
+    out = engine.execute("open_box", {}, ctx)
+    assert out["lid_off"] and time.monotonic() - t0 >= 1.5  # (the way home flown whole)
+    said = [(p, pct, m) for p, pct, m, _pausable in ctx.said]
+    early = said.index(("home", node.OPEN_SAID_PCT, ui_text.OPEN_GOING_HOME))
+    assert said[-1] == ("home", 1.0, "going home") and early < len(said) - 1
+    assert "letting go of the lid" not in [m for _p, _pct, m in said[early:]]
+    shown = [(m, b) for _t, m, b in seen]
+    assert (node.wrap(ui_text.OPEN_GOING_HOME), ["cancel"]) in shown  # Stop still there: the arm is moving
+    (notice,) = _notices(ctx)
+    assert notice["message"] == node.wrap(ui_text.DONE) and shown.index((notice["message"], ["done"])) > shown.index(
+        (node.wrap(ui_text.OPEN_GOING_HOME), ["cancel"])
+    )
+
+
+def test_a_way_home_that_fails_after_the_early_words_is_said_as_that_failure(engine, monkeypatch):
+    home = dict(FULL_RUN[14], ok=False, outcome="aborted")
+    _lid_down_then(monkeypatch, FULL_RUN[12:14] + [home], [HOME_FAILED], code=1)
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    with pytest.raises(EngineError) as e:
+        engine.execute("open_box", {}, ctx)
+    assert e.value.error_code == "arm_holds" and not e.value.recoverable
+    messages = [p["message"] for p in ctx.panels]
+    assert node.wrap(ui_text.OPEN_GOING_HOME) in messages
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: failed" and "holding still where" in notice["message"]
+    assert ctx.said[-1][:3] == ("home", 1.0, "going home: stopped")
+
+
+def test_a_cancel_after_the_early_words_is_a_cancel(engine, monkeypatch):
+    import threading
+
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID], wait_s="20")
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+
+    def cancel_once_said():
+        t0 = time.monotonic()
+        # (once the panel with the early words is SENT: the progress says them a tick before the panel goes out)
+        shown = node.wrap(ui_text.OPEN_GOING_HOME)
+        while time.monotonic() - t0 < 10.0 and shown not in [p["message"] for p in list(ctx.panels)]:
+            time.sleep(0.02)
+        ctx.events.append({"type": "button", "button_id": "cancel"})  # Stop on the panel
+
+    threading.Thread(target=cancel_once_said, daemon=True).start()
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        engine.execute("open_box", {}, ctx)
+    assert time.monotonic() - t0 < 10.0
+    messages = [p["message"] for p in ctx.panels]
+    early = messages.index(node.wrap(ui_text.OPEN_GOING_HOME))
+    assert node.wrap(node.PANEL_CANCELLED) in messages[early:]
+    (notice,) = _notices(ctx)
+    assert notice["title"] == "Opening the container: stopped"  # (the end is the cancel's, not the early words)
+
+
+def test_with_the_switch_off_the_panel_goes_home_as_before(engine, monkeypatch):
+    monkeypatch.setattr(node, "SAY_OPEN_AT_LID_DOWN", False)
+    _lid_down_then(monkeypatch, FULL_RUN[12:], [HOME_SAID])
+    monkeypatch.setattr(engine, "_ui_live", lambda: True)
+    ctx = FakeCtx()
+    out = engine.execute("open_box", {}, ctx)
+    assert out["lid_off"]
+    messages = [m for _p, _pct, m, _pausable in ctx.said]
+    assert ui_text.OPEN_GOING_HOME not in messages and "letting go of the lid" in messages
+    assert node.wrap(ui_text.OPEN_GOING_HOME) not in [p["message"] for p in ctx.panels]

@@ -1665,11 +1665,17 @@ def test_a_compliant_run_retimes_gentler_and_under_the_wrist_ceiling_in_preview_
     assert (_wrist_peaks(flown) <= np.asarray(COMPLIANT_QD_CEILING[4:]) * (1 + 1e-6)).all()
     row = [line for line in table.splitlines() if line.startswith("home")][0]
     assert float(row.split()[5]) == pytest.approx(want, abs=0.006)
-    # slow mode dilates the compliant profile as it dilates any other
+    # slow mode caps the compliant profile as it caps any other (RetimeParams.time_scale, since 2026-12-04): its
+    # speeds, the wrist's ceiling among them, and its accelerations halved, quicker than the stretch it was
+    from dataclasses import replace
+
     r.time_scale = 0.5
     c.live = [0.0] * 7
     r.run([_wrist_home()], execute=True)
-    assert _flown_s(c.flown[-1][0]) == pytest.approx(2 * (want - 0.02) + 0.02, rel=1e-6)
+    slowed = retime_group([home.traj], [1.0], JOINT_VMAX, replace(gentle, time_scale=0.5))[1]["duration_s"]
+    assert _flown_s(c.flown[-1][0]) == pytest.approx(slowed, abs=1e-9)
+    assert want < slowed < 2 * (want - 0.02) + 0.02 - 0.05
+    assert (_wrist_peaks(c.flown[-1][0]) <= 0.5 * np.asarray(COMPLIANT_QD_CEILING[4:]) * (1 + 1e-6)).all()
     # the run over, its flag put back: the same runner flies the position profile again
     r.time_scale = 1.0
     c.compliant = False

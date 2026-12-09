@@ -646,3 +646,31 @@ def test_a_row_does_not_reach_across_a_time_nothing_of_the_kind_was_seen_in():
         _feed(rung, one, 10.0 + 0.6 * i)
         _feed(rung, [], 10.3 + 0.6 * i)
     assert rung.alias == "food_container_5"
+
+
+def test_the_microwave_is_kept_with_its_mask_beside_the_containers_frames():
+    """Owner 2026-12-04: where the counter has no spot the lid goes on top of the microwave, "the scene camera
+    will always see it". The segmenter's frames are read for the container's classes only (frame_of); its
+    best-scored microwave of a message is kept beside them with its mask, the pixels of the label image that
+    hold its mask_id (kept_of: SegmenterRung.kept), or with no mask where the message sent none."""
+    import numpy as np
+
+    labels = np.zeros((4, 6), np.uint16)
+    labels[1:3, 2:5] = 7
+    mw = _obj(cls="microwave", score=0.6, box=(2.0, 1.0, 5.0, 3.0), instance_id="microwave_1")
+    mw.mask_id = 7
+    weaker = _obj(cls="microwave", score=0.3, box=(0.0, 0.0, 1.0, 1.0), instance_id="microwave_2")
+    weaker.mask_id = 0
+    m = _msg([_obj(), mw, weaker], wh=(6, 4))
+    m.label_image.data, m.label_image.encoding, m.label_image.is_bigendian, m.label_image.step = (
+        labels.astype("<u2").tobytes(),
+        "mono16",
+        0,
+        12,
+    )
+    got = sg.kept_of(m, sg.KEEP_CLASSES, now_s=3.0)
+    assert set(got) == {"microwave"} and got["microwave"].score == 0.6 and got["microwave"].wh == (6, 4)
+    assert (got["microwave"].mask == (labels == 7)).all()
+    assert all(o[0] != "microwave" for o in sg.frame_of(m, FOOD, now_s=3.0).objects)  # never the container's
+    del m.label_image.data  # no masks sent: the box alone
+    assert sg.kept_of(m, sg.KEEP_CLASSES, now_s=3.0)["microwave"].mask is None

@@ -1007,6 +1007,51 @@ def test_the_boundary_judges_the_box_and_its_own_place_is_proven_where_it_is_ins
     assert reach.inside and reach.planned is None and probe.sent[-1]["prove"] is True
 
 
+def test_a_run_that_plans_is_asked_for_its_plans_once_the_box_holds_still_and_its_answer_is_the_proof():
+    """S1/S2 of 2026-12-04: where the watch is a run that plans while its person holds still (its robot line says
+    "plans": press_demo.PlannedLineUp), it is the run that is asked whether the box's place plans, not reach_probe:
+    once the boundary has the box inside and it has held still for the guide's STEADY_S (not sooner), the run is
+    sent the request, once for that place, and its answer is the place's proof -- made, and READY is the guide's to
+    ask at once; refused, and its cell works no more for this line-up. The probe only fills the boundary."""
+    FakeChild.made = []
+    source = BoxSource(["run"], lambda urdf, root: ["reach_probe", urdf, root], {}, spawn=FakeChild)
+    run = source.watch
+    run.says(0.0, {"robot": {"urdf": "/state/arm.urdf", "root": "arm_mount"}, "plans": True})
+    assert source.look(0.0) == (None, None) and source.run_plans
+    probe = source.probe
+    probe.says(0.0, {"zone": _band_zone().to_dict()})
+
+    def holds(xyz, t0, t1):
+        """The box seen at `xyz` every 0.2 s from `t0`: when the run was first sent a request, or None by `t1`."""
+        t, sent = t0, len(run.sent)
+        while t < t1:
+            run.says(t, _fix(xyz, age_s=0.0))
+            _fix_, reach = source.look(t + 0.01)
+            if len(run.sent) > sent:
+                return t, reach
+            t += 0.2
+        return None, reach
+
+    asked_at, reach = holds((0.65, 0.0, 0.315), 0.1, 3.0)
+    assert reach.inside and reach.planned is None  # inside, not yet planned: "Hold still, checking"
+    assert asked_at == pytest.approx(0.1 + guide.STEADY_S * 0.8, abs=0.11)  # once it held still, not before
+    assert run.sent == [{"plan": {"box": [0.65, 0.0, 0.315], "table_z": 0.22}}]
+    assert probe.sent and all(line["prove"] is False for line in probe.sent)  # the probe proves nothing here
+    assert holds((0.651, 0.0, 0.315), asked_at + 0.2, asked_at + 2.0)[0] is None  # asked once for that place
+    # made: the place is proven, and the guide may ask its question
+    run.says(3.0, {"planned": {"xyz": [0.65, 0.0, 0.315], "ok": True, "why": "", "s": 7.5}})
+    run.says(3.0, _fix((0.65, 0.001, 0.315), age_s=0.0))
+    _fix_, reach = source.look(3.01)
+    assert reach.inside and reach.planned is True
+    # the chair moved 5 cm and holds still there: asked for that place; refused, its cell no longer works
+    asked_at, reach = holds((0.70, 0.0, 0.315), 3.2, 6.0)
+    assert asked_at is not None and run.sent[-1] == {"plan": {"box": [0.7, 0.0, 0.315], "table_z": 0.22}}
+    run.says(6.0, {"planned": {"xyz": [0.70, 0.0, 0.315], "ok": False, "why": "no reach-out press plans"}})
+    run.says(6.0, _fix((0.70, 0.0, 0.315), age_s=0.0))
+    _fix_, reach = source.look(6.01)
+    assert not reach.inside and reach.planned is False
+
+
 def test_a_place_the_run_itself_refused_does_not_work_for_its_line_up_whatever_the_probe_proves():
     """A line-up in the middle of a run (run 2 of 2026-11-17: the box 0.79 m out, well inside the grid, and
     no press planned). The box still stands where the run found no press as the line-up begins. The grid
@@ -1486,3 +1531,65 @@ def test_a_probe_told_to_quit_keeps_its_grid_and_one_that_does_not_end_is_ended_
         assert kept.read_text() == "the grid" and 0.4 <= took < line_up.PROBE_QUIT_S
     else:
         assert not kept.exists() and line_up.PROBE_QUIT_S <= took < line_up.PROBE_QUIT_S + line_up.STOP_WAIT_S
+
+
+# -- the arm's speed turned down on its driver (the brief of 2026-12-07, item 19) ---------------------------------
+class Slowed(MockApproach):
+    """The mock's box, from a source whose run says the arm driver's speed scale (`driver_scale`)."""
+
+    def __init__(self, scale, **kw):
+        super().__init__(**kw)
+        self.driver_scale = scale
+
+
+def _slowed(scale, say_speed=True):
+    clock = Clock()
+    ctx = Ctx(clock, [(5.0, OPEN_PRESS)])
+    said = []
+    lining = LineUp(
+        ctx,
+        lambda: True,
+        Slowed(scale, pace_s=0.0),
+        40.0,
+        on_say=said.append,
+        clock=clock,
+        sleep=clock.sleep,
+        say_speed=say_speed,
+    )
+    return lining.run(), ctx, said
+
+
+def test_the_line_ups_panel_says_the_arms_speed_is_turned_down_and_still_asks_and_goes():
+    """The driver's global_speed_scale at 0.5 (the arm control panel's slider, 50 % by default): every panel of the
+    line-up says, under its own words, that the arm will move slowly; nothing else of it changes (the question, its
+    buttons, the go). At 1.0 (or not heard) the panels are exactly as before, and so with the switch off."""
+    from box_opening import ui_text
+
+    note = "The arm's speed is turned down to 50 %. It will move slowly."
+    assert ui_text.slow_arm(0.5) == note
+    assert ui_text.slow_arm(1.0) == ui_text.slow_arm(None) == ui_text.slow_arm("half") == ""
+    outcome, ctx, said = _slowed(0.5)
+    assert outcome == GO
+    assert ctx.messages() == [m + " " + note for m in ("Hold still, checking", guide.ASK, "Opening the container")]
+    asked = [p for _t, p in ctx.panels if p["message"].startswith(guide.ASK)]
+    assert [b["button_id"] for b in asked[0]["buttons"]] == ["open", "cancel"]
+    assert [s.message for s in said] == ["Hold still, checking", guide.ASK, "Opening the container"]  # (the words)
+    plain = ["Hold still, checking", guide.ASK, "Opening the container"]
+    for scale, on in ((1.0, True), (None, True), (0.5, False)):
+        outcome, ctx, _said = _slowed(scale, say_speed=on)
+        assert outcome == GO and ctx.messages() == plain
+
+
+def test_the_runs_word_on_the_drivers_speed_is_the_sources_and_no_other_word_is_taken():
+    source, watch, _probe = _source()
+    assert source.driver_scale is None
+    watch.says(1.0, {"speed": 0.5})
+    source.look(1.1)
+    assert source.driver_scale == 0.5
+    for bad in (0.0, 1.5, "half", None):
+        watch.says(2.0, {"speed": bad})
+        source.look(2.1)
+        assert source.driver_scale == 0.5
+    watch.says(3.0, {"speed": 1.0})
+    source.look(3.1)
+    assert source.driver_scale == 1.0
