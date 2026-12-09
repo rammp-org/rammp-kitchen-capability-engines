@@ -65,3 +65,16 @@ def test_pace_of_the_config_defaults_to_todays_speed_and_never_below_it():
     assert routes.Pace.of({"approach_route_fast_mps": 0.05}, guard).v_fast == 0.12
     pace = routes.Pace.of({"approach_route_fast_mps": 0.15}, guard)
     assert pace.v_fast == 0.15 and pace.clearance(np.zeros(7)) == 1.0
+
+
+@pytest.mark.parametrize(
+    "joint_speed", [bf.CARRY_JOINT_SPEED_RAD_S, bf.CARRY_JOINT_SPEED_CLOSED_RAD_S]
+)
+def test_the_carry_is_paced_knot_by_knot_under_both_its_limits(joint_speed):
+    q = knots(80, 0.03)
+    s = np.r_[0.0, np.cumsum(np.full(79, 0.01))]  # 1 cm of tool a knot: 0.10 m/s -> 0.1 s
+    path = bf.paced_joint_path(list(zip(s, q, strict=True)), q[0], bf.CARRY_SPEED_MPS, joint_speed)
+    rate = np.max(np.abs(np.diff(path.q, axis=0)) / np.diff(path.t)[:, None])
+    assert rate <= min(joint_speed, 0.03 / 0.1) * 1.001
+    tool = np.interp(path.t, path.t, np.interp(path.q[:, 1], q[:, 1], s))
+    assert np.max(np.diff(tool) / np.diff(path.t)) <= bf.CARRY_SPEED_MPS * 1.001
