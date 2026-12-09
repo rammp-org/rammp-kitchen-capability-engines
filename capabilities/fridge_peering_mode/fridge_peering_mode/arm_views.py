@@ -563,6 +563,9 @@ class Scanner:
         return out[0], out[1], "", still
 
 
+MODEL_DIR = "/tmp/fpm_model"  # the scan's model, for debugging (_dump_model)
+
+
 def itm_stamp_ns(stamp) -> int:
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
@@ -772,9 +775,62 @@ class _ArmMoves:
 
     # ------------------------------------------------------------------ the scan
 
+    def _dump_model(self, found) -> None:
+        """Alex 12-09 ("visualize the can and fridge model ... I suspect its very different from
+        the real one"): the front, the fridge's boxes, the items, each can's grasp point and the
+        scan's colour still with its camera pose, to MODEL_DIR/<stamp>.json / .png."""
+        import json
+        import os
+
+        import cv2
+
+        from . import shelf_grab
+        from .obstacles import fridge_boxes
+        from .shelf_io import image_array
+
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        stem = os.path.join(MODEL_DIR, time.strftime("%Y%m%d-%H%M%S"))
+        cfg = self._cfg
+        out = {
+            "front": self._front,
+            "cfg": {k: cfg[k] for k in cfg if k.startswith(("obstacle_", "door_", "grab_can_"))},
+            "boxes": fridge_boxes(self._front, cfg),
+            "items": [i.to_dict() for i in found],
+            "cans": {
+                i.item_id: {
+                    "centre": shelf_grab.can_centre(i, self._front, cfg),
+                    "point": shelf_grab.can_point(i, self._front, cfg),
+                }
+                for i in found
+                if shelf_grab.route_of(i) == shelf_grab.CAN
+            },
+        }
+        still = self.stills[-1] if self.stills else None
+        if still is not None:
+            img, bgr = image_array(still.image)
+            if img is not None:
+                cv2.imwrite(stem + ".png", img if bgr else img[:, :, ::-1])
+            out["still"] = {"T_cam_S": still.T_cam_S, "K": still.K, "width": still.width,
+                            "height": still.height}  # fmt: skip
+
+        def plain(o):
+            try:
+                return np.asarray(o, dtype=float).tolist()
+            except (TypeError, ValueError):
+                return str(o)
+
+        with open(stem + ".json", "w") as fh:
+            json.dump(out, fh, default=plain, indent=1)
+        self._log.info(f"scan: the model recorded to {stem}.json")
+
     def scan(self) -> list:
         if self.scan_mode == "lookat":
-            return self._slide_front(self._scan_lookat())
+            found = self._slide_front(self._scan_lookat())
+            try:
+                self._dump_model(found)
+            except Exception as exc:  # noqa: BLE001 -- a debug record only
+                self._log.warning(f"scan: the model's record failed: {exc!r}")
+            return found
         self.setup()
         self._push_world("scan")
         hfov, vfov = self._fov()
