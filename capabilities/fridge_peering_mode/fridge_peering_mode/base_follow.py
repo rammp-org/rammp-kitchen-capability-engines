@@ -189,6 +189,10 @@ DIRECT_PATH_CAN = (1.043, -0.006, 0.306)
 DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
 DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
 DIRECT_CORRECT_M = 0.015
+# Alex 12-09 ("we already have the implementation to drive closer during the grab"): a grasp point
+# past the guided route's reach by more than this: the chair drives in (the session's drive-in:
+# the arm held, the fences, auto_grab) by the excess (plus the extra), then the route
+DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.01
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -945,6 +949,27 @@ class ApproachViews:
         # flattened) between DIRECT_LEVEL_FROM and _TO of the way and held; every 5 mm the chain's local IK, knot to knot
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
         tools = lv.cameras(path_q) @ T_cam_G
+        # past the guided route's reach: the chair drives in by the excess first (the drive-in)
+        T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
+        fwd = ap.forward_in(T_base_S[:3, :3].T)
+        fwd_B = T_B_S[:3, :3] @ fwd
+        reach_x = float(tools[-1, 0, 3]) + DIRECT_PATH_STANDOFF_M
+        excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
+        f2, b = None, 0.0
+        if excess > DIRECT_DRIVE_MIN_M and self._base is not None and self.p.base_enabled:
+            f2, out = self._direct_drive(item, fwd, q0, excess)
+            if f2 is None:
+                self._refused(out)
+                return None
+            b = f2.chair_progress()
+            if out != GRAB:
+                if abs(b) > self.p.base_home_tol:
+                    self._io.info("direct: the chair backs out on the stick, the arm still")
+                    self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
+                return {"ended": "exit", "why": "approach_exit"} if out == EXIT else {"ended": "back"}
+            p_t = p_t - b * fwd_B
+            log.info(f"direct: the chair drove {b * 100:.1f} cm in: the grasp point now "
+                     f"{np.round(p_t, 3).tolist()}")  # fmt: skip
         # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
         # shelf in float: the can taken at its foot twisted and fell). The route ends
         # DIRECT_PATH_STANDOFF_M short of the grasp point; #142's grasp (65% up) takes it from there
@@ -1034,11 +1059,15 @@ class ApproachViews:
         p_pre = tools[m - 1][:3, 3].copy()
         # the hand-over: #142's grasp from here (the last look, the planned pre-grasp, the push to
         # the palm's touch, the close 65% up, the raise), as after the drive-in
-        T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
-        fwd = ap.forward_in(T_base_S[:3, :3].T)
         grec = JointRecorder(arm, log)
+
+        def chair_back():
+            if f2 is not None and abs(f2.chair_progress()) > self.p.base_home_tol:
+                self._io.info("direct: the chair backs out on the stick, the arm still")
+                self._wheels_back(f2, item, lambda b, _: b <= self.p.base_home_tol, home=True)
+
         try:
-            got = self._grab_here(item, fwd, 0.0, grec, refine_ok=False)
+            got = self._grab_here(item, fwd, b, grec, refine_ok=False)
         except EngineError as exc:
             if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
                 [(r[0], r[1]) for r in grec.rec]
@@ -1046,11 +1075,15 @@ class ApproachViews:
                 raise
             self._grab_stopped(item, grec, exc)
             self._back_to_look(replay)
+            chair_back()
             self._io.warn(f"direct: the grab of {item.item_id} stopped: backed out to the look")
             return {"ended": "exit", "why": "grab_failed"}
         if got is None:
             log.warning(f"direct: the grab of {item.item_id} was refused: back along the route")
+            if b:
+                v._front = ap.shifted_front(v._front, b * fwd)  # where it was, the chair at 0
             self._back_to_look(replay)
+            chair_back()
             return {"ended": "back"}
         got = dict(got)
         if got.get("executed") is not False:
@@ -1067,13 +1100,51 @@ class ApproachViews:
             if path_out is not None:
                 with self._labelled("line", "direct: straight out"):
                     v._execute(path_out, "direct: straight out", speed_scale=1.0)
+                chair_back()  # the fridge's front nearer by b: out of it before the carry
                 carried = self._carry(item)
             else:
                 log.warning(f"direct: no straight way out ({why or 'the body check'}): #142's way back")
                 self._retreat_arm(item, got, grec, replay)
+                chair_back()
             got.update(home_after=True, carried=carried, route_in="direct")
             self._held = None if carried else item
         return got
+
+    def _direct_drive(self, item, fwd, q0, need):
+        """(the drive-in's ChairDrive, how it ended) for the direct route: the chair in by `need`
+        (+ DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it, fenced as the
+        session's drive-in (chair_room's margin, the ride check's contact). (None, why) when the
+        chair can't go far enough, nothing moved."""
+        v, log = self._v, self._log
+        room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
+        b_goal = need + DIRECT_DRIVE_EXTRA_M
+        check = SimCorridor(
+            v._front, self._cfg, fwd, q0, self.min_clear, self.forearm,
+            forearm_goal_m=self.guard.forearm_goal_m,
+        )  # fmt: skip
+        try:
+            ride = ap.ride_check(q0, b_goal + cf.MARGIN_COLLISION_M, check.clearance, self.min_clear)
+        finally:
+            check.close()
+        b_contact = ride.b_max if ride.why else math.inf
+        stop = min(b_goal, room, b_contact - cf.MARGIN_COLLISION_M)
+        log.info(
+            f"direct: the can is {need * 100:.0f} cm past the guided route's reach: the chair "
+            f"drives in, stopping at {stop * 100:.0f} cm (room {room * 100:.0f} cm"
+            f"{': ' + room_why if room_why else ''}; the held arm clear to "
+            f"{ride.b_max * 100:.0f} cm{': ' + ride.why if ride.why else ''})"
+        )
+        if stop < need:
+            why = room_why if stop == room else (ride.why or "the grab window")
+            return None, (
+                f"direct: the can is {need * 100:.0f} cm past the guided reach and the chair can "
+                f"drive only {max(stop, 0.0) * 100:.0f} cm in ({why})"
+            )
+        d = ap.ChairDrive(
+            self._odom_now()[0], b_contact, stop, self.p.grab_ready, b_need=need,
+            limits=self.p.drive_limits, auto_grab=self.p.auto_grab, grab_range=self.p.grab_range,
+        )  # fmt: skip
+        return d, self.drive_in(d, item)
 
     def _back_out_direct(self, leg, T0):
         """After a refused or missed direct reach: straight back along the arm's x to where the
