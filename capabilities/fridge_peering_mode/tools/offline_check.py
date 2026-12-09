@@ -16,8 +16,15 @@ bugs show up before the MuJoCo twin. rclpy, tf2_ros, the messages and capability
            camera_info. A fridge (front plane x = 0.60 m in arm_mount) with an opaque shelf,
            2 food containers and a can on it, a cup below it (its top seen cut over the shelf from
            the upper scan view), and a can in the door's bin in front of the front plane.
-  SAM 3    Detect on the next wrist frame: a mask per visible item of a prompted class.
-  odom3d   the fridge's 3D box in the scene camera's optical frame, 10 Hz, a little noise.
+  SAM 3    Detect on the next wrist frame: a mask per visible item of a prompted class. On the
+           scene camera (the run's front): "refrigerator" (the body, its items and the open door,
+           0.9), "refrigerator door" (0.8: under the fridge's mask it owns no pixels, as SAM 3's
+           label image paints it) and "refrigerator interior" (0.95).
+  scene    the scene camera, 30 Hz: colour, registered depth, camera_info, ray-cast with the
+           cabinet's face frame 55 mm in front of the body and the door open on the left (both
+           only seen by it).
+  odom3d   the fridge's 3D box in the scene camera's optical frame and its 2D box, 10 Hz, a
+           little noise.
   MIB      acquire / release, MibStatus every 500 ms, DriveCommand SHARED / DISABLE / ENABLE.
   ctx      progress, checkpoint (cancel flag), panels (a notice's Done is tapped at once), UI
            events, the overlay feed. A pilot thread publishes the joystick at 30 Hz.
@@ -604,6 +611,8 @@ FAST = {
     "exit_hold_s": 0.6,
     "progress_period_s": 1.0,
     "front_hold_wait_s": 2.0,
+    "fridge_width_m": 0.45,  # the fake fridge's body (FRIDGE_W x FRIDGE_H)
+    "fridge_height_m": 0.50,
 }
 # checks 1-10 are of the multi-view scan and an executed grab; check 11 is the look-at default
 # grab_mode "view": checks 1-10 grab by the camera stop (shelf_grab's routines are not here)
@@ -1034,6 +1043,86 @@ _z = np.array([1.0, 0.0, -0.5]) / np.linalg.norm([1.0, 0.0, -0.5])
 _x = np.array([0.0, -1.0, 0.0])
 T_S_SCENE = geo.make_transform(np.column_stack([_x, np.cross(_z, _x), _z]), (-0.1, -0.2, 1.1))
 FRIDGE_BOX_C = np.array([FRONT_X + FRIDGE_D / 2, 0.0, sum(FRIDGE_Z) / 2])
+SW, SH, SF = 320, 240, 200.0  # the scene camera's image and focal length
+SCENE_K = [SF, 0, SW / 2, 0, SF, SH / 2, 0, 0, 1]
+FACE_X = FRONT_X - 0.055  # the cabinet's face frame (the depth cross-check's plane)
+FACE_FRAME = [
+    ((FACE_X, hw + 0.03, z0 - 0.05), (FACE_X + 0.02, hw + 0.08, z1 + 0.11)),
+    ((FACE_X, -hw - 0.08, z0 - 0.05), (FACE_X + 0.02, -hw - 0.03, z1 + 0.11)),
+    ((FACE_X, -hw - 0.08, z1 + 0.06), (FACE_X + 0.02, hw + 0.08, z1 + 0.11)),
+    ((FACE_X, -hw - 0.08, z0 - 0.05), (FACE_X + 0.02, hw + 0.08, z0 - 0.03)),
+]
+OPEN_DOOR = ((FRONT_X - 0.45, hw + 0.01, z0), (FRONT_X - 0.03, hw + 0.11, z1))  # with its bins
+
+
+def cast(T_S_cam, boxes, w, h, f):
+    """(depth m, index into boxes, -1 for none, points in S) from a camera at T_S_cam."""
+    v, u = np.mgrid[0:h, 0:w]
+    D = np.stack([(u - w / 2) / f, (v - h / 2) / f, np.ones((h, w))], -1) @ T_S_cam[:3, :3].T
+    o = T_S_cam[:3, 3]
+    best, idx = np.full((h, w), np.inf), np.full((h, w), -1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for k, (lo, hi) in enumerate(boxes):
+            lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+            t1, t2 = (lo - o) / D, (hi - o) / D
+            tmin = np.nanmax(np.minimum(t1, t2), axis=-1)
+            tmax = np.nanmin(np.maximum(t1, t2), axis=-1)
+            hit = (tmax >= tmin) & (tmin > 1e-6) & (tmin < best)
+            best[hit], idx[hit] = tmin[hit], k
+    depth = np.where(np.isfinite(best), best, 0.0)
+    return depth, idx, o + D * depth[..., None]
+
+
+def scene_box_2d(lo, hi):
+    """A 3D box's corners on the scene image: (x0, y0, x1, y1)."""
+    c = np.array(
+        [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+    )
+    p = (c - T_S_SCENE[:3, 3]) @ T_S_SCENE[:3, :3]
+    u, v = SF * p[:, 0] / p[:, 2] + SW / 2, SF * p[:, 1] / p[:, 2] + SH / 2
+    return [float(u.min()), float(v.min()), float(u.max()), float(v.max())]
+
+
+class SceneCam:
+    """The scene camera at 30 Hz: colour, registered depth (16UC1 mm), camera_info."""
+
+    def __init__(self, world, face_frame=True, door=True):
+        self.w = world
+        items = [box(c, sz) for _, _, c, sz in ITEMS]
+        extra = (FACE_FRAME if face_frame else []) + ([OPEN_DOOR] if door else [])
+        self.boxes = items + STRUCTURE + extra
+        self.n_items, self.n_body = len(items), len(items) + len(STRUCTURE)
+        self.door_k = len(self.boxes) - 1 if door else None
+        depth, self.idx, self.pts = cast(T_S_SCENE, self.boxes, SW, SH, SF)
+        self.depth = np.round(depth * 1000.0).astype(np.uint16)
+        self.rgb = COLOURS[np.clip(self.idx, -1, len(COLOURS) - 2) + 1]
+
+    def tick(self):
+        t_ns = time.monotonic_ns()
+        stamp = Time(nanoseconds=t_ns).to_msg()
+        hd = Header(stamp=stamp, frame_id=SCENE_CAM)
+        self.w.publish(
+            P["scene_camera_info_topic"],
+            CameraInfo(header=hd, k=list(SCENE_K), width=SW, height=SH),
+        )
+        self.w.publish(P["scene_depth_topic"], scene_image(self.depth, "16UC1", stamp))
+        self.w.publish(P["scene_color_topic"], scene_image(self.rgb, "rgb8", stamp))
+
+    def masks(self, door_found=True):
+        """{role: (mask, score)} as SAM 3 would find them."""
+        body = (self.idx >= 0) & (self.idx < self.n_body)
+        door = self.idx == self.door_k if self.door_k is not None else np.zeros_like(body)
+        inside = body & (self.pts[..., 0] > FRONT_X + 0.02)
+        out = {"fridge": (body | door, 0.9), "interior": (inside, 0.95)}
+        if door_found and door.any():
+            out["door"] = (door, 0.8)
+        return out
+
+
+def scene_image(arr, encoding, stamp):
+    m = image_msg(arr, encoding, stamp)
+    m.header.frame_id = SCENE_CAM
+    return m
 
 
 class Future:
@@ -1111,6 +1200,8 @@ class FakeSam:
         self.delay, self.color_gap = 0.05, False
 
     def detect(self, req):
+        if req.image_topic == P["scene_color_topic"]:  # the run's front: counted apart
+            return self._scene(req)
         if self.color_gap:  # the twin's: SAM 3's frame and one either side never reach the node
             self.w.camera.drop_color = 3
             self.w.camera.next_frame()
@@ -1141,6 +1232,56 @@ class FakeSam:
         li = image_msg(out, "mono16", stamp)
         dets = ObjectDetections(
             header=Header(stamp=stamp, frame_id=CAM_FRAME), objects=objs, label_image=li
+        )
+        return Detect.Response(success=True, message="", detections=dets)
+
+    def _scene(self, req):
+        sc, pub = self.w.scene, self.w.subs.get(P["scene_color_topic"])
+        got = threading.Event()
+        frames = []
+
+        def on(msg):  # SAM 3's own subscription: the next frame
+            frames.append(msg)
+            got.set()
+
+        self.w.sub(P["scene_color_topic"], on, None)
+        ok = got.wait(2.0)
+        self.w.subs[P["scene_color_topic"]].remove(on)
+        if not ok:
+            return Detect.Response(success=False, message="no image on the scene camera")
+        stamp = frames[0].header.stamp
+        time.sleep(self.delay)
+        self.scene_calls = getattr(self, "scene_calls", 0) + 1
+        roles = {
+            P["front_fridge_prompt"]: "fridge",
+            P["front_door_prompt"]: "door",
+            P["front_interior_prompt"]: "interior",
+        }
+        found = sc.masks(self.w.sam_door_found)
+        asked = [(p, roles[p]) for p in req.prompts if roles.get(p) in found]
+        labels, objs = np.zeros((SH, SW), np.uint16), []
+        order = sorted(range(len(asked)), key=lambda k: found[asked[k][1]][1])
+        for k in order:  # lowest score first: the higher score owns the overlap
+            labels[found[asked[k][1]][0]] = k + 1
+        for k, (prompt, role) in enumerate(asked):
+            m, score = found[role]
+            ys, xs = np.nonzero(m)
+            objs.append(
+                DetectedObject(
+                    mask_id=k + 1,
+                    perception_class=prompt,
+                    score=score,
+                    box=[
+                        float(xs.min()),
+                        float(ys.min()),
+                        float(xs.max() + 1),
+                        float(ys.max() + 1),
+                    ],
+                )
+            )
+        li = scene_image(labels, "mono16", stamp)
+        dets = ObjectDetections(
+            header=Header(stamp=stamp, frame_id=SCENE_CAM), objects=objs, label_image=li
         )
         return Detect.Response(success=True, message="", detections=dets)
 
@@ -1292,7 +1433,9 @@ class Pub:
 
 
 class World:
-    def __init__(self, overrides=None, unreachable=(), sam_empty=False):
+    def __init__(
+        self, overrides=None, unreachable=(), sam_empty=False, door_found=True, face_frame=True
+    ):
         global W
         W = self
         self.overrides = {**BASE, **(overrides or {})}
@@ -1304,6 +1447,7 @@ class World:
         self.tf, self.pilot, self.mib = FakeTF(self), Pilot(self), FakeMib(self)
         self.chair, self.streams = FakeChair(self), []
         self.camera, self.sam = Camera(self), FakeSam(self, sam_empty)
+        self.scene, self.sam_door_found = SceneCam(self, face_frame), door_found
         self.rng = np.random.default_rng(7)
         self.engine, self.hidden = None, set()  # hidden: labels taken out of the fridge
 
@@ -1354,6 +1498,8 @@ class World:
         q = geo.matrix_to_quat(T[:3, :3])
         o.pose.orientation.x, o.pose.orientation.y, o.pose.orientation.z, o.pose.orientation.w = q
         o.size.x, o.size.y, o.size.z = FRIDGE_D, FRIDGE_W, FRIDGE_H
+        lo, hi = box(c, (FRIDGE_D, FRIDGE_W, FRIDGE_H))
+        o.box = scene_box_2d(lo, hi)
         self.publish(
             P["front_detections_topic"],
             ObjectDetections(
@@ -1366,6 +1512,7 @@ class World:
             (CAMERA_HZ, self.camera.tick, "camera"),
             (MIB_HZ, self.mib.tick, "mib"),
             (10, self.odom3d, "odom3d"),
+            (30, self.scene.tick, "scene"),
             (30, self.pilot.tick, "pilot"),
             (50, self.chair.tick, "chair"),
         ):
@@ -2670,6 +2817,59 @@ def c12_arm(w, L, out, seen):
     )
 
 
+# 14 (extra) the fridge front: measured, cross-checked, refused -----------------------------------
+
+
+def c14():
+    L = "14 front"
+    w = World()
+
+    def script(w):
+        w.choosing(what="the first row")
+        w.ctx.button("exit")
+
+    out, exc, sx = session(w, script)
+    if common(w, f"{L} measured", out, exc, sx, "exit"):
+        f, m = out["front"], out["front"]["measured"]
+        check(
+            f"{L}: SAM 3's front, cross-checked, within 15 mm of the true front (odom3d's box "
+            f"would be {m.get('odom3d_toward_robot_mm')} mm toward the robot)",
+            f["source"] == "sam3_checked"
+            and abs(f["origin"][0] - FRONT_X) < 0.015
+            and abs(f["origin"][1]) < 0.03
+            and m["gap_mm"] < 30
+            and m["door"] == "open"
+            and m["lateral_from"] == "interior"
+            and f["width"] == 0.45,
+            f"origin {f['origin']}, {m}",
+        )
+        check(f"{L}: one SAM 3 Detect on the scene camera", w.sam.scene_calls == 1)
+    for label, kw, want in (
+        ("the door not found (the open door taken for the front)", {"door_found": False}, "apart"),
+        ("no face frame (no depth plane, or 55 mm off)", {"face_frame": False}, "frames|apart"),
+    ):
+        w = World(**kw)
+        out, exc, sx = session(w, lambda w: None)
+        check(
+            f"{L} refused, {label}: front_unsure, nothing moved, the base IDLE",
+            isinstance(exc, EngineError)
+            and exc.error_code == "front_unsure"
+            and re.search(want, str(exc))
+            and not w.arm.moved()
+            and w.mib.state == FakeMib.IDLE,
+            f"{exc!r}"[:240],
+        )
+    w = World({"front_source": "odom3d_unsafe"})
+    out, exc, sx = session(w, script)
+    if common(w, f"{L} odom3d_unsafe", out, exc, sx, "exit"):
+        check(
+            f"{L}: odom3d_unsafe runs on odom3d's box, warned, no scene Detect",
+            out["front"]["source"] == "odom3d_unsafe"
+            and w.log.has("odom3d_unsafe")
+            and not getattr(w.sam, "scene_calls", 0),
+        )
+
+
 if __name__ == "__main__":
     print(f"offline_check: {CAP}; shrunk params: {FAST}; every arm move {MOVE_S} s")
     for R in (np.eye(3), LEVEL, rot_z(37) @ LEVEL):  # the fakes' own quaternions round-trip
@@ -2686,6 +2886,7 @@ if __name__ == "__main__":
         ("12", lambda h=h: c12(h))
         for h in ("arm", "stop", "grab", "refine", "exit", "back", "planned")
     ]
+    runs += [("14", c14)]
     for n, fn in runs:
         if not only or n in only:
             fn()
