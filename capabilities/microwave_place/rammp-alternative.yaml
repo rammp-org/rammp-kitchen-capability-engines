@@ -39,6 +39,15 @@ params:
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  # TEMPLATE: a place from the UI first shows a line-up guide (line_up.py) on the scene camera's feed until the person
+  # presses Place it. Off by default; with it on, leave dock_line_up_s 0
+  ui_line_up: false
+  ui_line_up_style: ghost_top
+  line_up_along_m: 0.05
+  line_up_across_m: 0.08
+  line_up_yaw_deg: 6.0
+  line_up_timeout_s: 300.0
+  scene_color_topic: /scene_camera/color/image_raw
   # Test the touchscreen route without planning or commanding hardware. Keep false for placement runs.
   ui_test_mode: false
   # closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck does not change it
@@ -228,6 +237,8 @@ subscribes:
   - /tf_static
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info
+  # the line-up guide's feed (ui_line_up)
+  - /scene_camera/color/image_raw
   - /perception/object_detections_3d
   - /base/odom
   - /wrist_camera/color/image_raw

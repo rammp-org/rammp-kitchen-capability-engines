@@ -106,6 +106,18 @@ FRIDGE_DOOR_GAP = (
 # ROS parameter -> default.
 PARAMS = {
     "allow_execute": False,
+    # TEMPLATE: a place from the UI first shows a line-up guide on the camera overlay (line_up.py, the microwave open's
+    # and the fridge's guide): the person drives the chair until the oven's opening sits where the user's parking of
+    # 2026-12-09 had it (line_up.REF_FIT), then presses Place it (or Place anyway). Off by default; needs ramms_ui_tools
+    # in the image. With it on, leave dock_line_up_s 0 (the dock zone's own live line-up). Bounds: loose, as the
+    # microwave open's guide found on the chair (12-09); not measured for the place
+    "ui_line_up": False,
+    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    "line_up_along_m": 0.05,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 6.0,
+    "line_up_timeout_s": 300.0,
+    "scene_color_topic": "/scene_camera/color/image_raw",
     # Routes the touchscreen's place action to a test-only result without planning or commanding hardware.
     "ui_test_mode": False,
     # in mock mode: the mock cycles through MOCK_FAILURE_CYCLE[action_id] (place/take_out), holding each entry for
@@ -615,6 +627,14 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: {FRIDGE_DOOR_GAP}."
             ui.refuse(ui_text.fridge_unmodeled(title))
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
+        if (
+            action_id == "place"
+            and self.cfg.get("ui_line_up", False)
+            and not self.mock
+            and not test_place_route
+            and ui.connected is not False  # no one could press Place it
+        ):
+            self._line_up(run_ctx, ui)  # once per press, before the place's own locate
         while True:
             ctx.checkpoint()
             run_ctx.phase, run_ctx.dock_press = "", None
@@ -650,6 +670,32 @@ class Capability(CapabilityEngine):
             done_message = UI_TEST_DONE if result.get("ui_test_only") else UI_DONE[ui_id]
             ui.done(done_message, mock=bool(result.get("mock")))
             return result
+
+    def _line_up(self, ctx, ui):
+        """Before the place: the line-up guide on the UI (line_up.run) until Place it (or Place anyway) is pressed.
+        Refused (recoverable: the UI offers the place again), nothing moved, if no one presses within
+        line_up_timeout_s or the scene camera has no camera_info / TF."""
+        from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        c = self.cfg
+        tolerance = line_up.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        try:
+            line_up.run(
+                self,
+                ctx,
+                ui,
+                (c["depth_topic"], c["camera_info_topic"], c["detections_topic"]),
+                c["scene_color_topic"],
+                line_up.Front.from_fit(line_up.REF_FIT),
+                c["ui_line_up_style"],
+                tolerance,
+                c["line_up_timeout_s"],
+                self.get_logger().info,
+            )
+        except (TimeoutError, RuntimeError) as error:
+            raise EngineError("refused", f"{error} -- nothing moved.", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
 
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
