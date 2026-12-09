@@ -13,15 +13,15 @@ import time
 import types
 from pathlib import Path
 
+import fridge_peering_mode  # noqa: F401 -- sets OPENBLAS_NUM_THREADS
 import numpy as np
 import pytest
 import test_lookat  # noqa: F401
-import fridge_peering_mode  # noqa: F401 -- sets OPENBLAS_NUM_THREADS
 from fridge_peering_mode import cup_grab, forked, routes
 from fridge_peering_mode.strategies import can as can_strat
 from fridge_peering_mode.strategies import container as container_strat
 from fridge_peering_mode.strategies import cup as cup_strat
-from test_pipeline import CAN, LV, Q0, Strategy, pre_look_past, prepared, rig
+from test_pipeline import CAN, LV, Q0, pre_look_past, prepared, rig
 
 CAP = Path(__file__).resolve().parents[1]
 

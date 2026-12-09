@@ -50,7 +50,6 @@ import numpy as np
 from ramms_ui_tools import Overlay, style
 from ramms_ui_tools.guides import MessagePill
 from ramms_ui_tools.parking import (
-    CHAIR,
     MAP_PX,
     Face,
     Footprint,
@@ -61,6 +60,10 @@ from ramms_ui_tools.parking import (
     metres_step,
 )
 from ramms_ui_tools.render import Z_BANDS, Z_LAYER
+
+# gen_1_5 chair outline in base_link (drive-axle centered, footrests included: front 0.61 m,
+# back -0.59 m, +/-0.34 m wide; parking.CHAIR defaults to flatbot's front=1.10 m).
+GEN15_FOOTPRINT = Footprint(back=-0.59, front=0.61, right=-0.34, left=0.34)
 
 FORWARD, BACK, THERE = "forward", "back", "there"
 DRIVE, BACKOFF = "drive", "backoff"
@@ -214,7 +217,7 @@ class DriveGuide:
     goal: Pose2D | None = None  # where the chair should end, in base_link now (the map)
     face: Face | None = None  # the fridge's front, in base_link now (the map)
     span: float = MIN_SPAN_M
-    footprint: Footprint = CHAIR
+    footprint: Footprint = GEN15_FOOTPRINT
     cm: int = 0  # the cue's live distance, whole cm (sticky by CM_HYST)
     stopped: bool = False  # the chair has stopped (STOP_M over STOP_S)
 
@@ -318,7 +321,7 @@ class Guides:
         tolerance_m: float = TOLERANCE_M,
         fridge_width_m: float = FRIDGE_WIDTH_M,
         fridge_depth_m: float = FRIDGE_DEPTH_M,
-        footprint: Footprint = CHAIR,
+        footprint: Footprint = GEN15_FOOTPRINT,
         clock=time.monotonic,
     ):
         if not tolerance_m > 0.0:

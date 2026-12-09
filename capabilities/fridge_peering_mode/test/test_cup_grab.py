@@ -119,9 +119,10 @@ def test_the_cad_cup_needs_0_30_m_so_not_the_top_shelf():
 
 def test_grab_ready_for_the_cup_is_its_own_reach():
     cfg = {**sg.PARAMS, **CFG}
-    far, close = cup(front=FRONT), cup(front=near(0.4))
-    ok, why = sg.can_reach(far, FRONT, cfg)
-    assert not ok and "the grab reaches 0.90 m" in why
+    far_front = near(-0.2)
+    far, close = cup(front=far_front), cup(front=near(0.4))
+    ok, why = sg.can_reach(far, far_front, cfg)
+    assert not ok and "the grab reaches 1.10 m" in why
     ok, why = sg.can_reach(close, near(0.4), cfg)
     assert not ok and "the grab needs 0.60 m" in why
 

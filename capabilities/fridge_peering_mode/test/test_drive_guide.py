@@ -123,3 +123,10 @@ def test_every_state_draws_at_small_sizes():
 def test_a_bad_tolerance_is_refused():
     with pytest.raises(ValueError):
         dg.Guides(tolerance_m=0.0)
+
+
+def test_default_footprint_is_gen15():
+    g = dg.drive(1.2, 1.45)
+    assert g.footprint == dg.GEN15_FOOTPRINT
+    assert g.footprint.front == pytest.approx(0.61)
+    assert g.footprint.back == pytest.approx(-0.59)

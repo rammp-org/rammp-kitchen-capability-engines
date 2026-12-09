@@ -543,7 +543,7 @@ PARAMS = {
     "grab_cup_lift_m": 0.02,
     "grab_cup_turn_ok_deg": [-5.0, 35.0],
     "grab_cup_reach_min_m": 0.60,
-    "grab_cup_reach_max_m": 0.90,
+    "grab_cup_reach_max_m": 1.10,
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
     # The cup's float-demo correction (tools/float_offset.py): up, left, out of the handle's
