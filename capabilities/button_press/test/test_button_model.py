@@ -61,3 +61,47 @@ def test_closer_than_the_depth_camera_reads_is_too_close(monkeypatch):
     fit, why = look(monkeypatch, truth(0.18), z=0.18)
     assert fit is None
     assert why.startswith("TOO CLOSE")
+
+
+# ---- scene_button: the target's dome in a scene camera frame ---------------------------------------------------
+
+SCENE_K = (283.8, 283.7, 316.8, 196.5)  # gen_1_5's scene camera, 640x400
+# the camera 0.5 m up, looking along the base's x: image right = -y, image down = -z
+T_SCENE = np.array([[0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]])
+N_FRONT = np.array([-1.0, 0.0, 0.0])  # the microwave's front faces the arm, 0.9 m away
+START = np.array([0.9, -0.10, 0.45])
+
+
+def scene_px(p):
+    c = T_SCENE[:3, :3].T @ (np.asarray(p) - T_SCENE[:3, 3])
+    return np.array([SCENE_K[0] * c[0] / c[2] + SCENE_K[2], SCENE_K[1] * c[1] / c[2] + SCENE_K[3]])
+
+
+def scene_look(monkeypatch, guess, scale=1.0, shift_m=0.0):
+    """scene_button for start_30s. The frame is black with START's pixel white; the model answers the five domes
+    where they are in the crop it is handed (found from the white pixel), spread `scale` times, moved shift_m."""
+    domes = START + PITCH_MM / 1000 * (dp.LAYOUT - dp.LAYOUT[4]) @ np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    px = np.array([scene_px(p) for p in domes + [0.0, shift_m, 0.0]])
+    bgr = np.zeros((400, 640, 3), np.uint8)
+    u0, v0 = np.round(scene_px(START)).astype(int)
+    bgr[v0, u0] = 255
+
+    def model(crop, engine_dir):
+        v, u = np.unravel_index(crop[..., 0].argmax(), crop.shape[:2])
+        return [u, v] + (px - px[4]) * scale * bm.SCENE_ZOOM + (px[4] - scene_px(START)) * bm.SCENE_ZOOM, 0.9
+
+    monkeypatch.setattr(bm, "keypoints", model)
+    return bm.scene_button(bgr, SCENE_K, T_SCENE, np.asarray(guess), N_FRONT, "start_30s")
+
+
+def test_the_scene_button_is_the_models_pixel_on_the_finders_front_plane(monkeypatch):
+    p = scene_look(monkeypatch, START + [0.0, 0.04, -0.03])  # the finder's estimate, 5 cm off on the front
+    assert np.linalg.norm(p - START) < 0.004  # a scene pixel is 3 mm there
+
+
+def test_a_scene_block_of_the_wrong_size_is_not_the_buttons(monkeypatch):
+    assert scene_look(monkeypatch, START, scale=2.0) is None
+
+
+def test_a_scene_button_far_from_the_finders_is_not_taken(monkeypatch):
+    assert scene_look(monkeypatch, START, shift_m=0.2) is None

@@ -48,6 +48,22 @@ if the fingertips stop off the button's centre, set `prepress_aim_mm` to the cor
 mm, seen from the front) and run again. `check_fingertip` still refuses any spot whose fingertip is less
 than 1 cm in front of the fitted plane.
 
+### Pitched press (gen_1_5, 2026-12-08)
+
+The motions are not built straight in any more: `motion_frame` tilts the panel frame
+`PRESS_PITCH_DOWN_DEG` (15) about the panel's x axis, so staging, the pre-press spot, the press stroke
+and the back-out all run along an axis that points out of the panel and up. The tool looks down at the
+buttons and presses diagonally down into the panel, the top edge of the closed fingertips leading. The
+collision boxes and `check_fingertip` keep the measured panel frame. Why: with the chair docked at the
+microwave the straight press has no IK closer than about 0.90 m from the button (base x). At 30 deg the
+arm reached it from 0.85 m and pressed START once, then missed it twice; 15 deg has not pressed yet
+(one try, no IK for staging with the button at 0.78 m).
+
+`prepress_aim_mm` defaults to `[7, -11]` for it: the closed 2F-85 has a gap between its fingertips, so a
+centred press pushes nothing (7 mm right puts the left fingertip on the button), and 11 mm down puts
+the fingertips' top edge on the button's centre line. The touch comes 29-31 mm into the stroke on this
+arm (20 modelled), so `CONTACT_MAX_TOUCH_M` is 4 cm.
+
 ## Scene camera far stage
 
 The first look (`far: scene`, the default) uses the fixed **scene camera** (Orbbec Gemini 336L,
@@ -59,6 +75,16 @@ offset from the front's bottom-right corner. From ~1.2 m it is good to a few cm:
 cuRobo takes the arm straight to the pre-press pose + `SCENE_STAGE_OUT_M` (15 cm), the wrist-turn
 limit lifted for that one move, and the wrist camera's dome detection there plans the press, exactly
 as before.
+
+Since 2026-12-08 the button model also looks at each scene frame (`button_model.scene_button`): it runs
+on a crop round the finder's button, enlarged twice, and its pixel for the target goes onto the finder's
+front plane. When it finds the button in every fitted frame that replaces the stored offset; one miss
+keeps the stored offset for all. On gen_1_5 the two agree within a pixel, and the scene estimate was
+still 4-8 cm to the side of the wrist camera's: the two cameras' mounts disagree. Until the scene
+camera is calibrated `SCENE_TO_WRIST_M` (-5.5 cm y, -2.3 cm z, base frame, from three runs) is added to
+the model's estimate, which then is not pulled toward the arm (`SCENE_NORMAL_CORRECTION_M`, 9 cm:
+gen_1_5's depth is right within about 1 cm); staging stands 9 cm further out in its place. With it
+the wrist look found the button 2.3-2.6 cm from the scene estimate, about 12 cm before.
 
 - **Needs** the `scene_camera` node and its tf (`base_link -> scene_camera_*`), which box-opening's
   launch publishes from its `config/camera_scene.yaml`. This package reads that tf as published and

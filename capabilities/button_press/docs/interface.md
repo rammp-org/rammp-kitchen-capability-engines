@@ -153,7 +153,7 @@ params file.
 | `scene_ns`            | `/scene_camera`                | Scene camera namespace                                                                                                                             |
 | `scene_depth_topic`   | `depth/image_rect_raw`         | Scene depth under `scene_ns`                                                                                                                       |
 | `detections`          | `true`                         | Narrow the scene search to the segmenter's microwave box                                                                                           |
-| `prepress_aim_mm`     | `[0.0, 0.0]`                   | The pre-press spot this far off the button's detected centre, x right / y up (mm): the per-rig sideways correction                                 |
+| `prepress_aim_mm`     | `[7.0, -11.0]`                 | The pre-press spot this far off the button's detected centre, x right / y up (mm): gen_1_5's, one fingertip's top edge on the button (README)      |
 | `log_dir`             | `/button_press_data`           | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
 | `button_engine_dir`   | `/config/button_press/engines` | The button model's TensorRT engine is built into and read from here (`build_button_engine`); none there or `""` = the weights on torch             |
 | `record_bag`          | `true`                         | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |

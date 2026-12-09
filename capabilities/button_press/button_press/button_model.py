@@ -32,6 +32,12 @@ CONF = 0.5
 DOME_R_M = 0.006  # the size every keypoint gets in the layout fit: the model gives centres, not sizes
 DEPTH_HALF_PX = 12  # depth around a keypoint: the panel beside the chrome dome
 MAX_NAME_MISS = 0.3  # of the dome spacing: the layout fit and the model must name the same domes
+# The scene camera's look (scene_button): the buttons are ~10 px apart there, so the model runs on a crop
+# round the scene finder's estimate, enlarged this many times.
+SCENE_ZOOM = 2
+DOME_PITCH_M = 0.0193  # the top row's dome spacing on the panel (dome_pattern)
+SCENE_MAX_MOVE_M = 0.15  # the model's button further than this from the finder's: not the buttons
+SCENE_SPACING_BAND = (0.6, 1.6)  # the top row's spacing over what the finder's range gives: else not them
 
 _MODELS = {}  # loaded models by engine_dir, kept for the node's life
 LOCK = threading.Lock()  # held while a model loads: the node's load at start, or the first look
@@ -138,6 +144,43 @@ def detect(bgr, depth_m, fx, engine_dir=ENGINE_DIR):
     if not dp.MIN_RANGE_M <= fit.z <= dp.MAX_RANGE_M:
         return None, f"{'TOO CLOSE' if fit.z < dp.MIN_RANGE_M else 'TOO FAR'}: domes at {fit.z * 100:.1f} cm"
     return fit, ""
+
+
+def scene_button(bgr, K, T_base_cam, guess, n, target, engine_dir=ENGINE_DIR):
+    """`target`'s dome in a scene camera frame, in the base frame, or None.
+
+    `guess` is the scene finder's button and `n` its front normal (base frame). The model runs on a crop round the
+    guess; the target's pixel goes onto the finder's front plane (the plane through `guess` with normal `n`): the
+    scene camera's depth on the chrome domes is not used. None when the model finds no button block, or one of the
+    wrong size or too far from the guess.
+    """
+    import cv2
+
+    fx, fy, cx, cy = K
+    T = np.asarray(T_base_cam, dtype=float)
+    Rc, t = T[:3, :3], T[:3, 3]
+    g = Rc.T @ (np.asarray(guess, dtype=float) - t)  # the guess in the camera frame
+    if g[2] <= 0.1:
+        return None
+    w, h = IMGSZ[1] // SCENE_ZOOM, IMGSZ[0] // SCENE_ZOOM
+    x0 = int(np.clip(fx * g[0] / g[2] + cx - w / 2, 0, bgr.shape[1] - w))
+    y0 = int(np.clip(fy * g[1] / g[2] + cy - h / 2, 0, bgr.shape[0] - h))
+    crop = cv2.resize(bgr[y0 : y0 + h, x0 : x0 + w], None, fx=SCENE_ZOOM, fy=SCENE_ZOOM, interpolation=cv2.INTER_CUBIC)
+    found = keypoints(crop, engine_dir)
+    if found is None:
+        return None
+    kp = found[0] / SCENE_ZOOM + [x0, y0]
+    # the top row's ends are two spacings apart
+    spacing = float(np.hypot(*(kp[2] - kp[0]))) / 2.0 / (fx * DOME_PITCH_M / g[2])
+    if not SCENE_SPACING_BAND[0] <= spacing <= SCENE_SPACING_BAND[1]:
+        return None
+    u, v = kp[dp.NAMES.index(target)]
+    ray = Rc @ np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
+    along = float(ray @ n)
+    if abs(along) < 1e-6:
+        return None
+    p = t + ray * (float((np.asarray(guess) - t) @ n) / along)
+    return p if np.linalg.norm(p - guess) <= SCENE_MAX_MOVE_M else None
 
 
 def main():
