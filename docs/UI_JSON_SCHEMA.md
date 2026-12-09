@@ -117,6 +117,20 @@ does **not** end the goal — the user may tap several different objects in a
 row while deciding — it's just feedback; call `update_user_panel()` again with
 a new `selected_instance_id` if you want the highlight to follow the tap.
 
+```json
+{"type": "image_tapped", "stream_id": "engine/overlay", "tap_point": [232.6, 300.1], "image_size": [640, 360]}
+```
+
+The user tapped the camera overlay's image away from every object in
+`objects` (or there were none): use it when they point at a place that has no
+box. `tap_point` is `[x, y]` in pixels of the frame that was streamed, origin
+at the top-left corner, and `image_size` is that frame's `[width, height]`.
+`stream_id` says which image: `"engine/overlay"` is your own overlay feed
+(`publish_overlay_image()`), `"camera/scene/color"` the scene camera when the
+user switched the overlay to it. The overlay has to be showing
+(`set_overlay_visible(True)`), and the goal stays open, as for an object tap.
+Needs a ui_bridge image with rammp-org/rammp-UI-bridge#27.
+
 Only one event is held at a time; `poll_ui_event()` consumes it. A later event
 overwrites an unread earlier one rather than queuing.
 
