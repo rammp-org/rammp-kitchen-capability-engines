@@ -32,13 +32,13 @@ branches from it, works in its own git worktree, and never moves the robot.
    (the guided route and its variants per shelf row and lateral bin), body-checked once and
    cached at scan time or at node start. If no cached route reaches the item's pre-look pose, step
    2's drive prompt runs before anything moves.
-2. **Warm the item strategy while moving.** As soon as the move starts, the item's grasp strategy
+1. **Warm the item strategy while moving.** As soon as the move starts, the item's grasp strategy
    prepares in parallel: models loaded, wrist frames segmented as the camera approaches, the
    pre-grasp solved. If the pre-look pose can't be reached from where the chair is, the user drives
    (forward or back) with a guide on the feed: how far, which way, and where the chair should end
    relative to the fridge (ramms_ui_tools `parking` / `guides`; the existing `ChairDrive` and its
    fences do the stopping).
-3. **The item's strategy picks it up.** Each strategy turns a detection into a grasp point plus a
+1. **The item's strategy picks it up.** Each strategy turns a detection into a grasp point plus a
    per-item offset learned from a float demonstration (see "Float offsets"):
    - **Can** (have it): the can's mask/box centre at `grab_can_height_frac`, plus
      `grab_can_scene_offset_m`; #142's push, close, raise.
@@ -49,7 +49,7 @@ branches from it, works in its own git worktree, and never moves the robot.
      the `grabber` class; ultralytics on the Jetson GPU, see `grab_container/docs/interface.md`)
      finds the brim; take the brim point closest to the gripper, plus a float-demo offset;
      grab_container's own grasp from there.
-4. **Back off with the user driving.** The moment the gripper closes on the item, hand the stick
+1. **Back off with the user driving.** The moment the gripper closes on the item, hand the stick
    to the user (SHARED base, as the carry already does) and show on the feed how far they still
    have to back up before the arm homes; home starts by itself once the chair is far enough out
    (the fridge front clear of the arm's way home).
@@ -69,12 +69,12 @@ branches from it, works in its own git worktree, and never moves the robot.
 
 ## Workstreams
 
-| WS | Owner | Branch / worktree | Scope |
-| -- | ----- | ----------------- | ----- |
-| A  | UI agent | `feature/11-grab-pipeline-ui`, `~/code-stuff/fpm-ui` | Adopt ramms-demo-ui-tools; tap a mask to select; correct labels; the drive and back-off guides |
-| B  | pipeline agent | `feature/11-grab-pipeline-core`, `~/code-stuff/fpm-core` | Steps 1, 2 and 4, the strategy interface, the can on it; carry and back-out speed |
-| C  | cup agent | `feature/11-grab-pipeline-cup`, `~/code-stuff/fpm-cup2` | The cup strategy and the float-offset tool |
-| D  | container agent | `feature/11-grab-pipeline-container`, `~/code-stuff/fpm-container` | The container strategy on the YOLO brim detector |
+| WS  | Owner           | Branch / worktree                                                  | Scope                                                                                          |
+| --- | --------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| A   | UI agent        | `feature/11-grab-pipeline-ui`, `~/code-stuff/fpm-ui`               | Adopt ramms-demo-ui-tools; tap a mask to select; correct labels; the drive and back-off guides |
+| B   | pipeline agent  | `feature/11-grab-pipeline-core`, `~/code-stuff/fpm-core`           | Steps 1, 2 and 4, the strategy interface, the can on it; carry and back-out speed              |
+| C   | cup agent       | `feature/11-grab-pipeline-cup`, `~/code-stuff/fpm-cup2`            | The cup strategy and the float-offset tool                                                     |
+| D   | container agent | `feature/11-grab-pipeline-container`, `~/code-stuff/fpm-container` | The container strategy on the YOLO brim detector                                               |
 
 ### The strategy interface (B owns it; C and D build against it)
 
@@ -94,6 +94,7 @@ class GraspStrategy(Protocol):
 B wires the registry and the can (`strategies/can.py`, today's `_direct` split up).
 
 ### A: UI
+
 - Bring the shelf view feed onto `ramms_ui_tools` (`rammp-org/ramms-demo-ui-tools`, main): its
   style guide (`docs/STYLE_GUIDE.md`, Lexend, the colour roles), `boxes` for labels, `progress`,
   `guides`, and its feed process (`feedproc.FeedProcess`, `tune_malloc`): the feed's draw is
@@ -108,6 +109,7 @@ B wires the registry and the can (`strategies/can.py`, today's `_direct` split u
   (`show_drive(target_m, now_m)`, `show_backoff(remaining_m)`).
 
 ### B: pipeline core
+
 - Step 1: the route cache, the instant start, the in-front pose per item; measure press-to-motion.
 - Step 2: warm the strategy in a thread during the move; the drive prompt via A's widget.
 - Step 4: back-off on the stick right after close, then home; fix the level carry's J4-limit
@@ -117,12 +119,14 @@ B wires the registry and the can (`strategies/can.py`, today's `_direct` split u
   Stop in the cup's search, `model_shelves`/`model_door`.
 
 ### C: cup
+
 - `strategies/cup.py` on `cup_grab`'s handle finder; the offset in the handle's frame.
 - `tools/float_offset.py`: bag or live `/joint_states` + the planned pose -> the offset, for any
   item.
 - Fold in `feature/11-shelf-view-cup-drinking` (25a672c, drinking's own pick steps) if it fits.
 
 ### D: container
+
 - How fridge_peering_mode runs the brim detector: a call into grab_container's node (service or
   action) is preferred over shipping ultralytics/CUDA in this image; justify the choice.
 - Brim point closest to the gripper; grasp from it with grab_container's own grasp code; the offset.
