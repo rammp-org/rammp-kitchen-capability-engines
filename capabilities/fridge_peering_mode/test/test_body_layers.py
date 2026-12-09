@@ -335,7 +335,9 @@ def test_the_twins_can_has_a_line_from_the_least_shifted_look_at(arm):
     from capability_engine import sim
 
     scene, rb = arm
-    cfg = dict(node.PARAMS)
+    # the twin's door of 12-08: modelled and open 95 deg (node.PARAMS since has it folded flat,
+    # 4fe80c3, and left out, e04cd07; this test is about the line past it)
+    cfg = dict(node.PARAMS, model_door=True, door_open_deg=95.0)
     front = ta.front(origin=(0.97, 0.0, 0.27))
     lv = lvl.Level(tl.URDF, tl.T_EE_CAM)
     fa = bl.forearm_boxes(FOREARM)
