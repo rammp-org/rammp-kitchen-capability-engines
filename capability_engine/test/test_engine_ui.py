@@ -71,3 +71,29 @@ def test_an_update_made_while_the_goal_is_accepted_reaches_the_bridge(engine):
     engine._ui_update_client.call_async.assert_called_once()
     sent = engine._ui_update_client.call_async.call_args[0][0]
     assert json.loads(json.loads(sent.request_json)["panel_json"]) == {"message": "second"}
+
+
+def _feedback(payload):
+    return SimpleNamespace(feedback=SimpleNamespace(feedback_json=json.dumps(payload)))
+
+
+def test_a_tap_on_the_image_away_from_every_object_reaches_poll_ui_event(engine):
+    run = _Run("act", None)
+    engine._ui_on_feedback(
+        run,
+        _feedback(
+            {
+                "event_type": "image_tapped",
+                "stream_id": "engine/overlay",
+                "tap_point": [232.6, 300.1],
+                "image_size": [640, 360],
+            }
+        ),
+    )
+    assert engine._ui_poll_event(SimpleNamespace(_run=run)) == {
+        "type": "image_tapped",
+        "stream_id": "engine/overlay",
+        "tap_point": [232.6, 300.1],
+        "image_size": [640, 360],
+    }
+    assert engine._ui_poll_event(SimpleNamespace(_run=run)) is None

@@ -83,8 +83,11 @@ the run starts with the first two steps below and finds the container itself.
      - **Push.** A streamed straight line into the grasp (`ee_twist`), no turn, the 12 N force stop on: the one leg
        that can touch what cuRobo's world lacks (the container, the counter, a fork holder).
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
-       planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), its force stop at 20 N (the
-       held container's weight and the chair's shake read 11-13 N). A stop holds the grip where it stopped.
+       planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), at 3 cm/s on average (5 s,
+       twice the streamed route's raise), its force stop at 20 N (the held container's weight and the chair's shake
+       read 11-13 N). A stop holds the grip where it stopped. `stream_speed_scale` scales it too: the node refuses
+       to start with a scale that takes any streamed move over 5 cm/s (`STREAM_MAX_MPS`; the approach at 3x, 6 cm/s,
+       tripped the tracking stop), so at most 1.66.
 1. **Return:** once the container is raised, back to the driver's `home` preset
    (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
    lifted the container at, so the container stays as level as it was on the
@@ -348,7 +351,7 @@ passes them as a params file.
 | `free_space_own_red_m`         | `0.1443`                               | Not-clear table this close to it is the container's own footprint (m)                                                                                 |
 | `free_space_edge_band_m`       | `0.06`                                 | Unseen table this far inside the table box's near side counts as over the edge (m)                                                                    |
 | `free_space_edge_end_m`        | `0.12`                                 | ... except this close to that side's ends: a cabinet or a post beside the table (m)                                                                   |
-| `stream_speed_scale`           | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average) and the approach's turning rate (0.15 rad/s) x this, in (0, 2.5\]              |
+| `stream_speed_scale`           | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average; hybrid 3) and the approach's turning rate (0.15 rad/s) x this, in (0, 1.66\]   |
 | `detect_frames`                | `5`                                    | New frames whose brim edges must agree                                                                                                                |
 | `grasp_source`                 | `"ring"`                               | `ring`: the ring detector; `gpd` (opt-in): GPD in the gripper's plane, the ring detector when it finds no grasp. A goal's `grasp_source` overrides it |
 | `gpd_threads`                  | `4`                                    | GPD's CPU threads, for the 1-3 s it runs at the view                                                                                                  |

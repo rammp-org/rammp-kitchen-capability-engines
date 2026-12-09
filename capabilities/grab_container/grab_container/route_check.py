@@ -93,6 +93,25 @@ class ToolModel:
                 rotation = rotation @ Rotation.from_rotvec(axis * q[index]).as_matrix()
         return position, Rotation.from_matrix(rotation), np.cross(axes, position - origins).T, axes.T
 
+    def fk_many(self, q):
+        """fk for many joint vectors at once: q (n, 7) -> tool positions (n, 3), tool rotation matrices (n, 3, 3),
+        and the linear and angular Jacobians (n, 3, 7) each. The same chain as fk, one numpy pass per joint."""
+        q = np.atleast_2d(np.asarray(q, dtype=float))
+        n = len(q)
+        position = np.zeros((n, 3))
+        rotation = np.broadcast_to(np.eye(3), (n, 3, 3)).copy()
+        origins = np.empty((n, 7, 3))
+        axes = np.empty((n, 7, 3))
+        for xyz, fixed, index, axis in self.chain:
+            position = position + rotation @ xyz
+            rotation = rotation @ fixed
+            if index is not None:
+                origins[:, index] = position
+                axes[:, index] = rotation @ axis
+                rotation = rotation @ _axis_rotations(axis, q[:, index])
+        linear = np.cross(axes, position[:, None, :] - origins)
+        return position, rotation, linear.transpose(0, 2, 1), axes.transpose(0, 2, 1)
+
     def follow(self, start, path, goal_rotation, checkpoint, *, posture_pull=0.0, speed=None, rot_speed=None):
         """The joint path following `path` from `start` with the local IK, timed as the stream will run it
         (stream.move_duration at `speed` / `rot_speed`; None: grasp's approach speeds), so the planner's velocity
@@ -154,6 +173,14 @@ class ToolModel:
 
     def within_limits(self, q):
         return bool(np.all(q >= self.lower) and np.all(q <= self.upper))
+
+
+def _axis_rotations(axis, angles):
+    """Rotation matrices (n, 3, 3) about the unit `axis` by each of `angles` (Rodrigues' formula)."""
+    x, y, z = axis
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    s, c = np.sin(angles)[:, None, None], np.cos(angles)[:, None, None]
+    return np.eye(3) + s * k + (1.0 - c) * (k @ k)
 
 
 def _left(deadline):

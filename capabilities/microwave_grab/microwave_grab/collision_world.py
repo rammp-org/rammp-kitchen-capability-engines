@@ -50,8 +50,10 @@ def door_box(oven, door, angle_deg, position_tol, yaw_tol_deg, opening, outer, r
     """Keep saved door dimensions, registering its inner edge to the live cavity left/front edge.
 
     A left-hinged door opens outward at the configured angle (90 degrees by
-    default). The angle is assumed, not newly observed. Saved coordinates
-    supply dimensions only; placement and heading come from the live cavity.
+    default). The angle is assumed, not newly observed: the saved
+    door_open_deg is not read (the opener's last write may be stale). Saved
+    coordinates supply dimensions only; placement and heading come from the
+    live cavity.
     """
     opening_width, opening_height = opening
     n = _vector(door["closed_normal"], "closed_normal")
@@ -75,9 +77,6 @@ def door_box(oven, door, angle_deg, position_tol, yaw_tol_deg, opening, outer, r
     # Use the saved relative span only to size the door. Its absolute hinge,
     # normal and heights are not registration constraints on the live cavity.
     face = grasp - n * face_off
-    saved_angle = float(door["door_open_deg"])
-    if not np.isfinite(saved_angle) or abs(saved_angle - angle_deg) > 10:
-        raise InvalidGeometry("saved door opening does not match configured angle; finish opening/re-detect")
     span = hinge - face
     along = span - n * float(span @ n)
     width = float(np.linalg.norm(along[:2])) + past
@@ -120,15 +119,25 @@ def read_door(path):
 CLEAR_S = 3.0
 
 
+def install_obstacles(arm, obstacles):
+    """Install the scene or report the planner's refusal to the action."""
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    try:
+        ok, message = arm.set_obstacles(obstacles)
+    except ArmRefused as error:
+        raise InvalidGeometry(f"could not set microwave planner obstacles: {error}") from error
+    if not ok:
+        raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
+    return message
+
+
 @contextmanager
 def loaded_obstacles(arm, boxes, log):
     """Install microwave boxes for a block and attempt cleanup even if the update is unanswered."""
     outgoing = [{**box, "name": f"microwave_grab_{box['name']}"} for box in boxes]
     try:
-        ok, message = arm.set_obstacles(outgoing)
-        if not ok:
-            raise InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
-        yield message
+        yield install_obstacles(arm, outgoing)
     finally:
         try:
             ok, message = arm.set_obstacles([], even_if_cancelled=True, deadline=time.monotonic() + CLEAR_S)
@@ -203,13 +212,24 @@ def check_local_path(
 # without changing the planner's config); the true-size cavity goes to the PyBullet check of every in-cavity path.
 
 # The container holder's flat brim (BasicRAMMPContainerHolder.STL: a 3.8 mm flange 57.2-61.0 mm over its base, out to
-# r 83.8 mm, the wall under it at r <= 60.3 mm): its mid-plane over the glass the holder stands on, and its thickness.
-BRIM_ABOVE_GLASS = 0.059
+# r 83.8 mm, the wall under it at r <= 60.3 mm).
 BRIM_THICKNESS = 0.0038
+BRIM_DIAMETER = 0.1676
 THICK = (
     0.06  # every cavity box grown outward (into the shell, the counter) to at least this, so pre-shrinking leaves a box
 )
 GRIPPER_PREFIX = "arm_robotiq_85_"
+
+
+def minimum_withdrawal(oven, brim_point, heading, mouth_clearance):
+    """Bound the distance needed to bring the far edge of the holder past the mouth."""
+    outward_progress = float(np.dot(heading, oven.n))
+    if outward_progress <= 0.0:
+        raise InvalidGeometry("the grasp heading does not withdraw through the microwave opening")
+    # The detector point may be anywhere on the brim. The farthest part of
+    # the holder can therefore be a full diameter further into the oven.
+    inward = float(np.dot(brim_point - oven.b0, oven.n)) + BRIM_DIAMETER
+    return max(0.0, inward + mouth_clearance) / outward_progress
 
 
 def cavity_boxes(oven, opening, depth, recess, floor, outer, wall, comp_down=0.0, comp_up=0.0, thick=THICK):
