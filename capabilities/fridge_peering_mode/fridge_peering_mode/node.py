@@ -322,6 +322,8 @@ PARAMS = {
     # snorlax 12-09 (Alex): no shelves in the collision model; just grab the items (the
     # measured rows refused grasps in free space)
     "model_shelves": False,
+    # Alex 12-09: the door's model ignored until collisions with it are seen to be a problem
+    "model_door": False,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,

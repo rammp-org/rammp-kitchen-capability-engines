@@ -90,6 +90,8 @@ def fridge_boxes(front, cfg) -> list:
         slab("cabinet_top", -proud, depth, -out_a, out_a, hh + top, hh + top + cw),
         slab("cabinet_floor", -proud, depth, -out_a, out_a, -hh - cw, -hh),
     ]
+    if not cfg.get("model_door", True):  # Alex 12-09: ignored until it is seen to matter
+        return out
     return out + door_boxes(front, cfg)
 
 
