@@ -26,6 +26,8 @@ container:
   # kept on the host, across container restarts.
   volumes:
     - /tmp/microwave_data:/microwave_data
+    # The robot's config, for the arm driver's own arm_presets.yaml (arm_presets below).
+    - ./config/robots/current:/config/robot:ro
   # The GPU, through JetPack's NVIDIA runtime, not --gpus (10-29 on snorlax: "invoking the NVIDIA Container Runtime
   # Hook directly ... is not supported"). It was for the YOLO handle detector, gone 11-09; nothing needs it now.
   runtime: nvidia
@@ -60,6 +62,9 @@ params:
   # when SAM 3 gives no mask) or depth (the vertical bar standing out of the door plane, alone).
   handle_source: sam3
   sam3_service: /perception/sam3/detect
+  # The robot's arm presets (the arm driver's file): its presets.home is where the open's way back from
+  # the door ends, in one blended motion. Not there: it ends over the door and go_to_preset goes home.
+  arm_presets: /config/robot/arm_presets.yaml
   # The view pose in front of the box: camera distances out from its front face and heights above
   # its middle (m), tried in order. Per camera and setup.
   view_dists: [0.30, 0.25, 0.35, 0.40]

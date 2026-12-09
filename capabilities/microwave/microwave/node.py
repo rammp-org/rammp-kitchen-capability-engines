@@ -16,7 +16,10 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
+import math
+
 import rammp_arm
+import yaml
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
@@ -86,6 +89,10 @@ PARAMS = {
     # plane, alone (12-08 on gen_1_5: it took the cabinet's side panel beside the microwave for the handle)
     "handle_source": "sam3",
     "sam3_service": "/perception/sam3/detect",
+    # the robot's arm presets, the arm driver's own file (ROS params format): its presets.home is where the open's
+    # way back from the door ends, in the same blended motion (open_door.HOME_JOINTS). Not there, or with no
+    # presets.home of seven angles: the way back ends over the door and the driver's go_to_preset goes home from it
+    "arm_presets": "/config/robot/arm_presets.yaml",
     # the view pose in front of the box (open_door.VIEW_*): camera distances out from its front face, offsets along it
     # away from the user (+y) and heights above its middle (m), every combination tried, sides first. Per setup.
     "view_dists": list(open_door.VIEW_DISTS),
@@ -125,6 +132,17 @@ PARAMS = {
     # the tool along the door's normal is 5.0 N.m on J6 and 6.7 on J4; its 25 N stop (force_stop_n) 6.2 and 8.4
     "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
 }
+
+
+def home_joints(path):
+    """The driver's `home` preset (rad) from the robot's arm presets file `path` (ROS params format, presets.home), or
+    None where the file isn't there or doesn't give seven angles."""
+    try:
+        with open(path) as f:
+            q = [float(v) for v in yaml.safe_load(f)["/**"]["ros__parameters"]["presets.home"]]
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError):
+        return None
+    return q if len(q) == 7 and all(math.isfinite(v) for v in q) else None
 
 
 # The UI actions (one press each, no settings): what they run.
@@ -275,6 +293,12 @@ class Capability(CapabilityEngine):
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
         shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
+        open_door.HOME_JOINTS = home_joints(self.cfg["arm_presets"])
+        self.get_logger().info(
+            f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home"
+            if open_door.HOME_JOINTS is not None
+            else f"no presets.home in {self.cfg['arm_presets']}: the open goes home from over the door (go_to_preset)"
+        )
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], SAM3_ELSE_DEPTH=True)

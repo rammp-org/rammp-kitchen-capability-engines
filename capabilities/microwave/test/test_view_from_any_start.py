@@ -215,7 +215,13 @@ def test_run_goes_home_only_after_a_finished_push_open(
     Log.tmp = tmp_path
     monkeypatch.setattr(od, "RunLog", Log)
     monkeypatch.setattr(od, "open_task", lambda *a, **k: True)
-    monkeypatch.setattr(od, "push_open", lambda *a, **k: opened)
+
+    def push_open(ai, execute, on_release=None, on_pushed=None):
+        if opened and execute:
+            on_pushed()  # the door is pushed open: said before the way back
+        return opened
+
+    monkeypatch.setattr(od, "push_open", push_open)
     monkeypatch.setattr(od, "_save_plan", lambda *a, **k: None)
     monkeypatch.setattr(od, "say", lambda *a, **k: None)
     monkeypatch.setattr(od, "RETURNED_HOME", True)  # a run before this one got home

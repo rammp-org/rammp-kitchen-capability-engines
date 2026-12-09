@@ -5,6 +5,7 @@ CI starts capabilities in mock mode only, so nothing else runs this planning cod
 real recorded door file (10-24).
 """
 
+import contextlib
 import json
 import os
 import signal
@@ -340,58 +341,113 @@ def test_the_door_seen_before_is_reused_from_the_fixed_view_the_open_ends_at(doo
 
 
 class _Blender:
-    """An arm whose blend() answers `result`."""
+    """An arm whose blend() answers `result`; `legs`: how many it was last asked to join."""
 
     def __init__(self, result):
-        self.result = result
+        self.result, self.legs = result, None
 
     def blend(self, legs, radius, **kw):
+        self.legs = len(legs)
         return self.result
 
 
-def _push_blend_run(monkeypatch, blended):
-    """What _run_push_blended runs for two checked moves and the return to the view pose, when the
-    planner's blend of them is `blended`."""
+def _push_blend_run(monkeypatch, blended, door_in_world=True, no_plan_to=()):
+    """What _run_push_blended runs for two checked moves and the way home, when the planner's blend
+    of them is `blended` and cuRobo can't plan from the joints `no_plan_to` are told apart by
+    (first joint, deg): (what ran, how many legs the blend joined)."""
     ran = []
     leg = Plan(True, "ok", q=np.zeros((2, 7)))
     moves = [("over", None, None, 0, True), ("down", None, None, 0, True)]
+
+    @contextlib.contextmanager
+    def door_in_curobo(ai, boxes, label):
+        yield door_in_world
+
     monkeypatch.setattr(microwave_open, "_push_moves", lambda P: moves)
     monkeypatch.setattr(microwave_open, "_settled_off", lambda ai, q: 0.0)
     monkeypatch.setattr(microwave_open, "_run_push_exact", lambda ai, P, lb, *a: ran.append(lb))
-    monkeypatch.setattr(dc, "free_move_problem", lambda *a, **kw: (leg, ""))
-    monkeypatch.setattr(dc, "run_checked_plan", lambda *a: ran.append("blend") or True)
-    monkeypatch.setattr(dc, "checked_curobo_move", lambda *a, **kw: ran.append("view") or True)
-    microwave_open._run_push_blended(
-        _Blender(blended),
-        None,
-        [("over", leg), ("down", leg)],
-        ("over", "down"),
-        {},
-        None,
-        end=np.zeros(7),
-        end_label="to the view pose",
+    monkeypatch.setattr(microwave_open, "_door_boxes", lambda: [])
+    monkeypatch.setattr(dc, "door_in_curobo", door_in_curobo)
+
+    def free_move_problem(ai, start, goal, **kw):
+        way = (round(float(np.degrees(start[0]))), round(float(np.degrees(goal[0]))))
+        return (
+            (None, "no plan")
+            if way in no_plan_to
+            else (Plan(True, "ok", q=np.array([start, goal])), "")
+        )
+
+    monkeypatch.setattr(dc, "free_move_problem", free_move_problem)
+    monkeypatch.setattr(
+        dc,
+        "run_checked_plan",
+        lambda ai, pl, label, *a: ran.append("home" if label.endswith(": to 'home'") else "blend")
+        or True,
     )
-    return ran
+    monkeypatch.setattr(
+        microwave_open, "HOME_JOINTS", np.radians([27.0, -115, 179, -125, 4, -68, 73])
+    )
+    arm = _Blender(blended)
+    microwave_open._run_push_blended(
+        arm, None, [("over", leg), ("down", leg)], ("over", "down"), {}, None, home=True
+    )
+    return ran, arm.legs
 
 
-def test_the_push_opens_blend_runs_as_one_motion_to_the_view_pose(door_sim, monkeypatch):
+def test_the_way_back_from_the_door_runs_on_home_as_one_motion(door_sim, monkeypatch):
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
-    assert _push_blend_run(monkeypatch, blended) == ["blend"]
+    assert _push_blend_run(monkeypatch, blended) == (["blend"], 3)
 
 
-def test_a_refused_blend_runs_move_by_move_and_still_ends_at_the_view_pose(door_sim, monkeypatch):
-    assert _push_blend_run(monkeypatch, Plan(False, "no")) == ["over", "down", "view"]
+def test_the_way_home_goes_by_the_view_pose_where_it_cant_be_planned_straight(
+    door_sim, monkeypatch
+):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02, 0.02]))
+    assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27)]) == (["blend"], 4)
+
+
+def test_home_isnt_in_the_blend_when_neither_way_there_can_be_planned(door_sim, monkeypatch):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02]))
+    assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27), (21, 27)]) == (["blend"], 2)
+
+
+def test_home_isnt_in_the_blend_without_the_door_in_curobos_world(door_sim, monkeypatch):
+    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02]))
+    assert _push_blend_run(monkeypatch, blended, door_in_world=False) == (["blend"], 2)
+
+
+def test_a_refused_blend_runs_move_by_move_and_on_home(door_sim, monkeypatch):
+    assert _push_blend_run(monkeypatch, Plan(False, "no"))[0] == ["over", "down", "home"]
+
+
+def test_a_refused_blend_leaves_home_to_the_preset_with_the_arm_off_its_way_there(
+    door_sim, monkeypatch
+):
+    ran = []
+    monkeypatch.setattr(microwave_open, "_run_push_exact", lambda ai, P, lb, *a: ran.append(lb))
+    monkeypatch.setattr(microwave_open, "_push_moves", lambda P: [("over", None, None, 0, True)])
+    monkeypatch.setattr(
+        microwave_open, "_way_home", lambda ai, q: ([Plan(True, "ok", q=np.zeros((2, 7)))], "")
+    )
+    monkeypatch.setattr(microwave_open, "_settled_off", lambda ai, q: 5.0)
+    monkeypatch.setattr(dc, "run_checked_plan", lambda *a: ran.append("ran a plan") or True)
+    monkeypatch.setattr(microwave_open, "HOME_JOINTS", np.zeros(7))
+    leg = Plan(True, "ok", q=np.zeros((2, 7)))
+    microwave_open._run_push_blended(
+        _Blender(None), None, [("over", leg)], ("over",), {}, None, home=True
+    )
+    assert ran == ["over"]
 
 
 def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
     monkeypatch.setattr(dc, "FREE_MOVE_MIN_Z", 10.0)  # every sample is under it
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
-    assert _push_blend_run(monkeypatch, blended) == ["over", "down", "view"]
+    assert _push_blend_run(monkeypatch, blended)[0] == ["over", "down", "home"]
 
 
-def test_the_push_runs_from_rest_after_the_blend_over_the_door(door_sim, monkeypatch):
-    """The planner refuses a blend that stops before the push when 'down' is the shorter leg: the
-    push isn't in it."""
+def test_the_push_open_stops_only_where_the_arm_turns_back(door_sim, monkeypatch):
+    """Off the handle exactly; then to the push's end and back from the door to home, a blend each,
+    the door said to be open between them."""
     ran = []
 
     class Arm:
@@ -404,26 +460,34 @@ def test_the_push_runs_from_rest_after_the_blend_over_the_door(door_sim, monkeyp
     monkeypatch.setattr(
         microwave_open,
         "_run_push_exact",
-        lambda ai, P, lb, pl, speed, held: ran.append((lb, speed)),
+        lambda ai, P, lb, pl, speed, held: ran.append((lb, speed, held)),
     )
     monkeypatch.setattr(
         microwave_open,
         "_run_push_blended",
-        lambda ai, P, plans, labels, *a, **kw: ran.append(labels),
+        lambda ai, P, plans, labels, speeds, held, home=False: ran.append(
+            (labels, speeds, held, home)
+        ),
     )
     monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
     monkeypatch.setattr(dc, "gripper_on_the_move", lambda *a, **kw: lambda: None)
-    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group]
-    labels += ["back off the handle", "up and back", "push open", "back off the door"]
-    microwave_open._run_push_plans(Arm(), None, [(lb, None) for lb in labels], None, None)
+    monkeypatch.setattr(open_door, "GRASPED_GAINS", {"kq": (400.0,) * 7, "zeta": 1.0})
+    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group] + ["back off the handle"]
+    microwave_open._run_push_plans(
+        Arm(), None, [(lb, None) for lb in labels], {}, None, lambda: ran.append("opened")
+    )
     push_speed = microwave_open.rammp_arm.GO_TO_SPEED_SCALE * microwave_open.PUSH_OPEN_SPEED_SCALE
+    held = {"kq": (400.0,) * 7, "zeta": microwave_open.PUSH_ZETA}
     assert ran == [
-        ("back off the handle", None),
-        ("up and back", None),
-        ("over the door", "down inside the door"),
-        ("push open", push_speed),
-        ("back off the door", None),
-        ("back up", "back over the door"),
+        ("back off the handle", None, held),
+        (
+            ("up and back", "over the door", "down inside the door", "push open"),
+            {"push open": push_speed},
+            held,
+            False,
+        ),
+        "opened",
+        (("back off the door", "back up", "back over the door"), {}, held, True),
     ]
 
 
