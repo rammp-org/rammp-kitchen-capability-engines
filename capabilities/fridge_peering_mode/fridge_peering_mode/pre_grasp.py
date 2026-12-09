@@ -5,12 +5,12 @@ all seeds in one batch).
 For each of #142's pre-grasp stand-offs: every IK solution its nearest_pre would consider (the same
 seeds round the arm's joints, J2 at most PRE_J2_MAX_DEG, within PRE_MAX_CHANGE_DEG), nearest first,
 kept only when cuRobo would take it as a goal: the arm's and the open gripper's collision spheres
-(cuRobo's own, SPHERES) at least `clear_m` (cuRobo's collision_activation_distance) off cuRobo's
-boxes (the fridge, the cabinet, the door and the shelves as pushed, shelf_grab.shelf_boxes moved
-grab_curobo_shelf_clear_m). Then #142's push and raise as joint paths (route_check's local IK, as
-streamed), their spheres clear of the true-size boxes, and the wrist and elbow along them. The
-twin's GRAPH_FAILs on goals #142's IK chose blind (cp2 right_wall 65 mm, cp3 41 mm, cp4
-shelf_under 10 mm) are these spheres' distance less 0.03.
+(cuRobo's own, SPHERES) at least `clear_m` (shelf_grab.PRE_CLEAR_M: cuRobo's own goal test, its
+world_padding, + 10 mm) off cuRobo's boxes (the fridge, the cabinet, the door and the shelves as
+pushed, shelf_grab.shelf_boxes moved grab_curobo_shelf_clear_m). Then #142's push and raise as
+joint paths (route_check's local IK, as streamed), their spheres clear of the true-size boxes, and
+the wrist and elbow along them. The twin's GRAPH_FAILs on goals #142's IK chose blind: cp2
+right_wall 65 mm, cp3 41 mm, cp4 shelf_under 10 mm.
 
 Pure but for its imports of grab_container (PR #142): main() is the child's entry.
 """
@@ -392,7 +392,7 @@ def solve(urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None)
         for q, change in near:
             c = clearance(spheres, q, scene["goal_boxes"])
             if c[0] < clear:
-                worst = worst or f"{c[1]} {c[0] * 1000:.0f} mm (cuRobo needs {clear * 1000:.0f})"
+                worst = worst or f"{c[1]} {c[0] * 1000:.0f} mm (needs {clear * 1000:.0f})"
                 continue
             w = wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min_elbow,
                       path_ok)  # fmt: skip

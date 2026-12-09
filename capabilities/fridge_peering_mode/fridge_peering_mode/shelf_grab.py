@@ -89,9 +89,12 @@ CAN_HEIGHT_FRAC_MAX = 0.7  # height_fracs
 CAN_HEIGHT_FRAC_STEP = 0.05
 CAN_STANDOFF_M = 0.08  # grab_container grasp.HYBRID_STANDOFF_M: the streamed push
 # The can's pre-grasp as cuRobo takes a goal (pre_grasp.py): its spheres at least PRE_CLEAR_M off
-# its boxes (RAMMP-CuRobo gen3.yaml collision_activation_distance: the twin's "goal collides"
-# depths are the spheres' distance less this), up to PRE_KEEP candidates per stand-off, at most
-# PRE_PLANS cuRobo plans tried before the grab gives up
+# its boxes, up to PRE_KEEP candidates per stand-off, at most PRE_PLANS cuRobo plans tried before
+# the grab gives up. cuRobo's own goal test is its start test (the constraint rollout, activation
+# distance 0: CUROBO_PADDING_M, 20 mm); PRE_CLEAR_M keeps 10 mm over it, so a pre-grasp is never on
+# cuRobo's threshold (twin 12-08, 185af02: 60 % up, the stand-offs' spheres 27, 24, 20 mm off the
+# lowered shelf; the same for every IK solution of a stand-off: the gripper's spheres, fixed on the
+# tool pose, are the nearest)
 PRE_CLEAR_M = 0.03
 PRE_KEEP = 3
 PRE_PLANS = 3
@@ -243,6 +246,12 @@ def headroom(item, front, cfg, above=None) -> float:
 BACK_WALL_MARGIN_M = 0.005  # an item's far side this close to the back wall's inner face: move it
 BACK_WALL_GAP_M = 0.01  # the moved back wall's inner face this far behind the item's far side
 BACK_WALL_MOVE_MAX_M = 0.08  # further than this: the item reads into the wall, refused
+# a can near the back wall: its grasp pulled back (grab_can_depth_m less) until the open gripper at
+# the push's end is PATH_CLEAR_M + CAN_WALL_SLACK_M off the wall's face (the slack: off the push
+# check's own threshold), at most to CAN_DEPTH_MIN_M, the pads on the can's axis (59059b8: twin
+# can-pick grabbed and brought home); nearer than that, refused
+CAN_WALL_SLACK_M = 0.005
+CAN_DEPTH_MIN_M = -0.01
 # how far the gripper at true size (pre_grasp.TRUE_SIZE: its meshes' hulls) reaches past the tool
 # point along the fridge's normal at the can's push end, when it can't be measured (gripper_ahead:
 # no robot model); gen_1_5 measured: 30.4 mm (the open fingertips, the approach tilted 10 deg)
@@ -275,11 +284,16 @@ def back_wall_fit(item, front, cfg, ahead=GRIPPER_AHEAD_M):
     """(cfg, note): the back wall in use (the model's, or the one measured at the scan:
     arm_views.apply_back_wall) can't be in front of the item: the item is there. When its inner
     face is in front of the item's back + BACK_WALL_GAP_M (its depth plus its box's depth along
-    n; chair 12-08: can_1 3.3 cm past the model's wall) or, for a can, in front of the gripper's
-    reach at the push's end + PATH_CLEAR_M (`ahead`: gripper_ahead), obstacle_body_depth_m is
-    moved back to the further of the two. note '' when it is not moved. GrabRefused when that
-    puts it more than BACK_WALL_MOVE_MAX_M behind the model's wall (back_wall_model_depth_m when
-    the measured one is in use)."""
+    n; chair 12-08: can_1 3.3 cm past the model's wall), obstacle_body_depth_m is moved back to
+    it. GrabRefused when that puts it more than BACK_WALL_MOVE_MAX_M behind the model's wall
+    (back_wall_model_depth_m when the measured one is in use).
+
+    The wall is not moved for the gripper: nothing says it is further back than that. A can's
+    grasp is pulled back instead (grab_can_depth_m less, along the approach) when the gripper's
+    reach at the push's end (`ahead`: gripper_ahead) is nearer the face than PATH_CLEAR_M +
+    CAN_WALL_SLACK_M; GrabRefused when that takes it past CAN_DEPTH_MIN_M (twin 12-08, 185af02:
+    the open fingertips at 0.327 m, the wall's face 0.328; moving the wall to reach + PATH_CLEAR_M
+    put every push on the check's threshold, "10 mm (needs 10)"). note '' when nothing changed."""
     from .items import to_front
 
     depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
@@ -287,26 +301,44 @@ def back_wall_fit(item, front, cfg, ahead=GRIPPER_AHEAD_M):
     inner = depth - wall
     centre_depth = float(to_front(front, np.asarray(item.center, dtype=float))[0])
     far = max(float(item.depth) + float(item.size[0]), centre_depth + 0.5 * float(item.size[0]))
-    need, reach = far + BACK_WALL_GAP_M, None
+    need = far + BACK_WALL_GAP_M
+    which = "measured" if cfg.get("back_wall_measured_m") is not None else "model's"
+    notes = []
+    if need > inner:
+        if need + wall - model > BACK_WALL_MOVE_MAX_M:
+            raise GrabRefused(
+                f"the {item.cls} reads {(far - inner) * 100:.1f} cm into the back wall (its far "
+                f"side {far:.3f} m in, the wall's face {inner:.3f} m, the model's "
+                f"{model - wall:.3f} m)"
+            )
+        notes.append(
+            f"the back wall moved {(need - inner) * 100:.1f} cm back for {item.item_id}: the "
+            f"{which} face {inner:.3f} m in was in front of the {item.cls}'s back {far:.3f} m; "
+            f"now {need:.3f} m ({(need + wall - model) * 100:+.1f} cm from the model's)"
+        )
+        cfg, inner = {**cfg, "obstacle_body_depth_m": need + wall}, need
     if route_of(item) == CAN:
         reach = float(to_front(front, can_point(item, front, cfg))[0]) + float(ahead)
-        need = max(need, reach + PATH_CLEAR_M)
-    if need <= inner:
-        return cfg, ""
-    if need + wall - model > BACK_WALL_MOVE_MAX_M:
-        raise GrabRefused(
-            f"the {item.cls} reads {(far - inner) * 100:.1f} cm into the back wall (its far side "
-            f"{far:.3f} m in, the wall's face {inner:.3f} m, the model's "
-            f"{model - wall:.3f} m)"
-        )
-    which = "measured" if cfg.get("back_wall_measured_m") is not None else "model's"
-    note = (
-        f"the back wall moved {(need - inner) * 100:.1f} cm back for {item.item_id}: the "
-        f"{which} face {inner:.3f} m in was in front of the {item.cls}'s back {far:.3f} m"
-        + ("" if reach is None else f" or the gripper's reach at the push's end {reach:.3f} m")
-        + f"; now {need:.3f} m ({(need + wall - model) * 100:+.1f} cm from the model's)"
-    )
-    return {**cfg, "obstacle_body_depth_m": need + wall}, note
+        keep = PATH_CLEAR_M + CAN_WALL_SLACK_M
+        if reach > inner - keep:
+            d0 = float(cfg["grab_can_depth_m"])
+            # the grasp moves along the approach, CAN_TILT_DEG from vertical: sin of it along n
+            d1 = d0 - (reach - (inner - keep)) / math.sin(math.radians(CAN_TILT_DEG))
+            if d1 < CAN_DEPTH_MIN_M - 1e-9:
+                raise GrabRefused(
+                    f"the {item.cls} is too near the back wall for the open gripper: at the push's "
+                    f"end it reaches {reach:.3f} m in, the wall's face {inner:.3f} m, and "
+                    f"{keep * 1000:.0f} mm off it needs the grasp {(d0 - d1) * 100:.1f} cm back "
+                    f"(grab_can_depth_m {d1:+.3f}, at least {CAN_DEPTH_MIN_M:+.3f})"
+                )
+            notes.append(
+                f"the grasp pulled {(d0 - d1) * 100:.1f} cm back for {item.item_id} "
+                f"(grab_can_depth_m {d0:+.3f} -> {d1:+.3f}): the open gripper reached "
+                f"{reach:.3f} m in at the push's end, the {which} wall's face {inner:.3f} m; now "
+                f"{keep * 1000:.0f} mm off it"
+            )
+            cfg = {**cfg, "grab_can_depth_m": d1}
+    return cfg, "; ".join(notes)
 
 
 def above_note(item, front, cfg, above) -> str:

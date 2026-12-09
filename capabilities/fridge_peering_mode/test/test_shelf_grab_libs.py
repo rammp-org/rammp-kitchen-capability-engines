@@ -398,6 +398,35 @@ def test_twin_cp4_can_gets_a_pre_grasp_cuRobo_takes(model, monkeypatch):
     assert pg.SPHERE_BUFFER_M == 0.005
 
 
+RUN27_FRONT = {**FRONT, "origin": np.array([0.689, 0.0, 0.270])}
+RUN27_AIM = [0.2685, -0.7892, 2.9153, -2.2646, -0.5980, 0.1819, 1.9179]
+
+
+def test_twin_run_27s_can_by_the_back_wall_gets_a_pre_grasp_with_margins(model, monkeypatch):
+    """Twin 12-08, 185af02, run 27: the chair 28.1 cm in, can_1's back 0.315 m in, the wall's face
+    0.328. 185af02 moved the wall to the open gripper's reach + 1 cm and every push was then
+    checked on its threshold, "10 mm (needs 10)", at 60, 65 and 70 %: refused. With the grasp 1.4
+    cm shallower and the wall where it is, 60 % is still under PRE_CLEAR_M at every stand-off (its
+    gripper spheres off the lowered shelf_under) and 65 % keeps a pre-grasp 35 mm clear of
+    cuRobo's boxes (15 over its own test), the push 15 mm off the wall."""
+    can = item("can", depth=0.249, lateral=-0.061, bottom=0.095, size=(0.066, 0.066, 0.115),
+               front=RUN27_FRONT)  # fmt: skip
+    cfg = {**CFG, "grab_can_height_frac": 0.6, "back_wall_measured_m": 0.328}
+    out, arm, logs, pushed, _ = _grab_from(
+        model, np.array(RUN27_AIM), can, monkeypatch, front=RUN27_FRONT, cfg=cfg
+    )
+    assert isinstance(out, dict), (out, logs)
+    assert any("the grasp pulled 1.4 cm back" in m for m in logs), logs
+    assert not any("the back wall moved" in m for m in logs), logs
+    assert any(m.startswith("grab: 60% up the can: no usable pre-grasp") for m in logs), logs
+    assert any("the can grasped 65% up" in m for m in logs), logs
+    fit, _ = sg.back_wall_fit(can, RUN27_FRONT, cfg, 0.0304)
+    scene = sg.pre_scene(can, RUN27_FRONT, fit, None)
+    c = _sphere_clearance(np.asarray(arm.planned[0]), scene["goal_boxes"])
+    assert c[0] >= sg.PRE_CLEAR_M + 0.005, c
+    assert pushed == ["push", "raise"]
+
+
 def test_a_refused_curobo_plan_moves_to_the_next_candidate(model, monkeypatch):
     """pick_pre: a candidate cuRobo won't plan to is passed over for the next."""
     can = twin_can([0.94, 0.12, 0.449], bottom=0.388)

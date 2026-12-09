@@ -798,35 +798,67 @@ def test_every_last_look_is_saved_with_its_detections_and_the_expected_box(tmp_p
     assert not arm_views._on_image((70.0, 5.0, 90.0, 20.0), still)  # off the 64-px-wide frame
 
 
-def test_the_back_wall_moves_behind_the_can_and_the_gripper_past_it_up_to_8_cm():
+def test_the_back_wall_moves_behind_the_can_up_to_8_cm_and_never_for_the_gripper():
     """The wall in use (the model's or the measured one) can't be in front of the can: it moves
-    back behind the can's back + 1 cm and the gripper's reach at the push's end (the tool point
-    +1.5 cm past the axis, `ahead` past that along the normal) + PATH_CLEAR_M; more than 8 cm
-    behind the model's, refused."""
+    back behind the can's back + 1 cm; more than 8 cm behind the model's, refused. It never moves
+    for the gripper: a can whose push would bring the open gripper nearer the wall than
+    PATH_CLEAR_M + CAN_WALL_SLACK_M has its grasp pulled back instead."""
     inner = CFG["obstacle_body_depth_m"] - CFG["obstacle_wall_m"]
     clear = item("can", depth=inner - 0.066 - 0.07)  # 7 cm off the wall: as it is
     assert sg.back_wall_fit(clear, FRONT, CFG) == (CFG, "")
-    end = 0.033 + 0.015 * math.sin(math.radians(sg.CAN_TILT_DEG))  # the push's end past the face
+    sin = math.sin(math.radians(sg.CAN_TILT_DEG))
+    end = 0.033 + 0.015 * sin  # the push's end past the face (the tool 1.5 cm past the axis)
     near_wall = item("can", depth=inner - 0.066 - 0.02)
-    cfg, _ = sg.back_wall_fit(near_wall, FRONT, CFG, ahead=0.051)
-    reach = inner - 0.086 + end + 0.051
-    assert cfg["obstacle_body_depth_m"] - CFG["obstacle_wall_m"] == pytest.approx(reach + 0.01)
+    cfg, note = sg.back_wall_fit(near_wall, FRONT, CFG, ahead=0.030)
+    assert cfg["obstacle_body_depth_m"] == CFG["obstacle_body_depth_m"]  # the wall stays
+    reach = inner - 0.086 + end + 0.030
+    keep = sg.PATH_CLEAR_M + sg.CAN_WALL_SLACK_M
+    pulled = (reach - (inner - keep)) / sin
+    assert cfg["grab_can_depth_m"] == pytest.approx(0.015 - pulled)
+    assert "the grasp pulled" in note and "15 mm off it" in note
+    from fridge_peering_mode.items import to_front
+
+    tip = float(to_front(FRONT, sg.can_point(near_wall, FRONT, cfg))[0]) + 0.030
+    assert inner - tip == pytest.approx(keep)
+    # more than CAN_DEPTH_MIN_M would take: refused, nothing moved
+    with pytest.raises(sg.GrabRefused, match="too near the back wall for the open gripper"):
+        sg.back_wall_fit(item("can", depth=inner - 0.066 - 0.005), FRONT, CFG, ahead=0.051)
     with pytest.raises(sg.GrabRefused, match="into the back wall"):
         sg.back_wall_fit(item("can", depth=inner + 0.02), FRONT, CFG)
     # a measured wall moves too, its cap from the model's
     measured = {**CFG, "back_wall_measured_m": inner + 0.05, "back_wall_model_depth_m": 0.3683,
                 "obstacle_body_depth_m": 0.3683 + 0.05}  # fmt: skip
-    deep = item("can", depth=inner - 0.03)  # the gripper's reach 7.9 cm past the model's face
-    cfg, note = sg.back_wall_fit(deep, FRONT, measured, ahead=0.051)
+    deep = item("can", depth=inner)  # its back 1.6 cm past the measured face
+    cfg, note = sg.back_wall_fit(deep, FRONT, measured, ahead=0.030)
     assert "measured face" in note and cfg["obstacle_body_depth_m"] - 0.3683 <= 0.08
     with pytest.raises(sg.GrabRefused):
         sg.back_wall_fit(item("can", depth=inner + 0.05), FRONT, measured, ahead=0.051)
+    # a container: the wall only
+    box = item("food container", depth=inner - 0.07, size=(0.1, 0.15, 0.08))
+    cfg, note = sg.back_wall_fit(box, FRONT, CFG, ahead=0.051)
+    assert "grab_can_depth_m" not in note and cfg["grab_can_depth_m"] == 0.015
+
+
+def test_the_twins_can_by_the_back_wall_is_grasped_shallower_not_the_wall_moved():
+    """Twin 12-08, 185af02 (run 27): can_1's back 0.315 m in, the wall's face 0.328 (measured, as
+    the model's), the open gripper 30.4 mm past the tool at the push's end: 0.327 m in, 1.2 mm off
+    the real wall. 185af02 moved the wall to 0.337 (reach + PATH_CLEAR_M), and every push then
+    checked at exactly 10 mm, "needs 10". Now the wall stays and the grasp is 1.4 cm shallower:
+    15 mm off it."""
+    front = {**FRONT, "origin": np.array([0.689, 0.0, 0.270])}
+    can = item("can", depth=0.249, lateral=-0.061, bottom=0.095, size=(0.066, 0.066, 0.115),
+               front=front)  # fmt: skip
+    cfg0 = {**CFG, "grab_can_height_frac": 0.6, "back_wall_measured_m": 0.328}
+    cfg, note = sg.back_wall_fit(can, front, cfg0, ahead=0.0304)
+    assert cfg["obstacle_body_depth_m"] == cfg0["obstacle_body_depth_m"]
+    assert cfg["grab_can_depth_m"] == pytest.approx(0.001, abs=0.001)
+    assert "1.4 cm back" in note and "the measured wall's face 0.328 m" in note, note
 
 
 def test_the_chairs_can_3_3_cm_past_the_models_wall_moves_it_back():
     """Chair 12-08, can_1's last look: its face 0.2949 m in, its back (66 mm) 0.361 m; the model's
-    wall face 0.328 m: 3.3 cm in front of the can. The wall goes behind the can's back and the
-    gripper's reach at the push's end, + 1 cm, and the note says so."""
+    wall face 0.328 m: 3.3 cm in front of the can. The wall goes behind the can's back + 1 cm,
+    the grasp pulled back to keep the open gripper 15 mm off it, and the note says both."""
     front = {**FRONT, "origin": np.array([0.630, 0.19, 0.27])}
     can = item("can", depth=0.2949, front=front, iid="can_1")
     cfg0 = {**CFG, "obstacle_wall_m": 0.0403}  # the model's face at 0.328
@@ -834,12 +866,11 @@ def test_the_chairs_can_3_3_cm_past_the_models_wall_moves_it_back():
     back = 0.2949 + 0.066
     assert back - inner == pytest.approx(0.033, abs=0.001)
     cfg, note = sg.back_wall_fit(can, front, cfg0, ahead=sg.GRIPPER_AHEAD_M)
-    end = 0.2949 + 0.033 + 0.015 * math.sin(math.radians(sg.CAN_TILT_DEG))
-    reach = end + sg.GRIPPER_AHEAD_M
     new = cfg["obstacle_body_depth_m"] - cfg0["obstacle_wall_m"]
-    assert new == pytest.approx(max(back, reach) + 0.01)
+    assert new == pytest.approx(back + 0.01)
     assert "model's face 0.328 m in was in front of the can's back 0.361 m" in note, note
-    assert "can_1" in note
+    assert "can_1" in note and "the grasp pulled" in note
+    assert sg.CAN_DEPTH_MIN_M <= cfg["grab_can_depth_m"] < 0.015
 
 
 class _Stream:
