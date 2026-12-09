@@ -62,6 +62,7 @@ def grabbable(item) -> bool:
     without the blue handle, wider than the can's grab): no Grab button, a Grab press ignored."""
     return ROUTES.get(item.cls) is None or route_of(item) is not None
 
+
 NOTHING = "Nothing to grab in the fridge"
 GRAB_PLANNED = "Grab planned (arm not moved in this test build)"
 LET_GO_TEXT = "Let go of the joystick to drive"
@@ -179,7 +180,11 @@ class ShelfView:
             if got is not None and self._redetected(*got):
                 return self._exit("nothing_left", NOTHING)
             button = io.button()
-            if button == GRAB and grabbable(self.shelf.selected) and (out := self._grab()) is not None:
+            if (
+                button == GRAB
+                and grabbable(self.shelf.selected)
+                and (out := self._grab()) is not None
+            ):
                 return out
             if button == EXIT:
                 return self._exit("exit_button")
