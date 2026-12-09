@@ -131,7 +131,8 @@ and the close's own push read 86-89 deg). Holding, the container is never tipped
 than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
 The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle). It
 pushes the shut door 16-19 cm in from the handle, 3 cm or more off it on the seat. The sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
-checked levelled path (one timed joint trajectory each, not planned again by cuRobo). It plans from where the arm is
+checked levelled path (one timed joint trajectory each, not planned again by cuRobo), checked against the
+chair's keep-out while planning, so a heading that grazes the armrest gives way to the next. It plans from where the arm is
 (never from the view pose) and ends level over where it started, not at home.
 
 Failures: `refused` (a check failed; the message says which and the arm holds), `stopped`

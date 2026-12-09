@@ -35,15 +35,16 @@ level on the way (the carry on the arm left it 10 deg off), and from there the h
 over and down, and the body and the wall during the sweep. A level hand can't push with the gripper: the container
 sticks out past it on every side but the wrist's. So the container pushes the door, and a heading passes only if the
 container, not the hand or its wrist camera, meets the door first (by HOLD_LEAD_M) at every angle the door passes
-through. The way above the door runs through more knots (HOLD_APPROACH_KNOTS), each move between two of them checked
-never to tip the container further than it was (or HOLD_TILT_TOL_DEG), and it runs exactly as checked (run_level: one
-timed joint trajectory, not cuRobo's one move nor its own way between the knots). With the hand level, the push's
-distance from the hinge is the container's (it sits up to 9 cm nearer the hinge than the tool on the open door), and
-the container keeps HOLD_HINGE_CLEAR_M from the hinge (pushed at its hinge end the door doesn't turn) and
-HOLD_HANDLE_CLEAR_M from the handle on the seat. The sweep and the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the
-end the arm goes back the way it came over (way_back, checked when planning and again from where the back-off ends, run
-as run_level runs it) to just over where it started, not home (the preset turns the fingers' line horizontal: the
-container on its side). It is planned from where the arm is, never from the view pose.
+through. The way above the door runs through more knots (HOLD_APPROACH_KNOTS), clear of the chair's keep-out as
+run_level checks it (the way back too), each move between two of them checked never to tip the container further than
+it was (or HOLD_TILT_TOL_DEG), and it runs exactly as checked (run_level: one timed joint trajectory, not cuRobo's one
+move nor its own way between the knots). With the hand level, the push's distance from the hinge is the container's (it
+sits up to 9 cm nearer the hinge than the tool on the open door), and the container keeps HOLD_HINGE_CLEAR_M from the
+hinge (pushed at its hinge end the door doesn't turn) and HOLD_HANDLE_CLEAR_M from the handle on the seat. The sweep
+and the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the end the arm goes back the way it came over (way_back,
+checked when planning and again from where the back-off ends, run as run_level runs it) to just over where it started,
+not home (the preset turns the fingers' line horizontal: the container on its side). It is planned from where the arm
+is, never from the view pose.
 """
 
 import contextlib
@@ -505,7 +506,7 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
     n_knots = HOLD_APPROACH_KNOTS if holding else APPROACH_KNOTS
     knots = [approach[round(k * (len(approach) - 1) / n_knots)] for k in range(1, n_knots + 1)]
     if holding:
-        why = _level_between(fk, [q0, *knots])
+        why = _level_between(fk, [q0, *knots]) or _chair_keep_out(fk, q0, knots)
         if why:
             return None, f"the way above the door: {why}"
         # the way back, from about where the back-off ends: BACK_OFF_M out from the seat's end on the closed door
@@ -518,6 +519,9 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
         back, why = way_back(fk, df, backed[-1], approach, above, pre, quat)
         if back is None:
             return None, why
+        why = _chair_keep_out(fk, backed[-1], back)
+        if why:
+            return None, f"the way back: {why}"
     return {
         "z": z,
         "u": u,
@@ -855,6 +859,21 @@ def reach(ai, fk, df, p, speed, start=None):
     return ai.go_to_joint_configs(over, label, gripper=GripperTarget(1.0, speed=dc.GRIPPER_ON_THE_MOVE_SPEED))
 
 
+def _cart_lengths(fk, path):
+    """The tool's straight-line distance (m) between consecutive joints of `path` (rammp_arm.joint_trajectory's)."""
+    return [float(np.linalg.norm(fk.pose(b)[0] - fk.pose(a)[0])) for a, b in itertools.pairwise(path)]
+
+
+def _chair_keep_out(fk, q0, knots):
+    """Why the level move from q0 through `knots`, timed as run_level times it, would come into the chair's keep-out
+    (dc.trajectory_keep_out, what run_level checks before it moves); "" when it doesn't, or no keep-out is on. In the
+    plan, so the search tries the next heading: 12-09 offline, half the holding plans at the first headings (-15,
+    0) took half_arm_2 within 1.3-1.5 cm of the armrest on the lift, under the 1.5 cm margin: run_level refused
+    them."""
+    path = [np.asarray(q0, float), *(np.asarray(k, float) for k in knots)]
+    return dc.trajectory_keep_out(path[0], path[1:], _cart_lengths(fk, path)) or ""
+
+
 def run_level(ai, fk, q0, knots, label, speed):
     """Holding: from joints `q0` through joint `knots` EXACTLY, the joints' straight line between each two (the way
     _level_between checked: the container never tips further), as one timed trajectory (rammp_arm.joint_trajectory,
@@ -865,7 +884,7 @@ def run_level(ai, fk, q0, knots, label, speed):
         say(f"  {label}: the arm is not where this way was planned from -- not moving.")
         return False
     path = [np.asarray(q0, float), *(np.asarray(k, float) for k in knots)]
-    lengths = [float(np.linalg.norm(fk.pose(b)[0] - fk.pose(a)[0])) for a, b in itertools.pairwise(path)]
+    lengths = _cart_lengths(fk, path)
     ko = dc.trajectory_keep_out(path[0], path[1:], lengths, speed)
     if ko is not None:
         say(f"  {label}: {ko} -- not moving.")

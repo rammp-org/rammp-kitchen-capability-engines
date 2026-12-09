@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from capability_engine import sim
 from capability_engine.arm_messages import GripperTarget, Plan
 
 from microwave import close_door as cd
@@ -395,6 +396,25 @@ def test_holding_pushes_the_shut_door_nearer_the_hinge_clear_of_the_handle(fk):
     # and nothing comes near the wall beside the microwave
     wall = [cd.wall_box(df)]
     assert min(cd._container_clearance(fk, q, wall) for q in [*down, *sweep, *seat]) > 0.10
+
+
+def test_holding_plans_a_way_over_clear_of_the_chair(fk, monkeypatch):
+    """The 12-08 door with its handle at (0.70, -0.05): the first heading's lift from the 12-09 carry takes half_arm_2
+    under the chair's 1.5 cm margin from the armrest, which run_level would refuse. With the keep-out on (as the
+    node runs), the plan, in its own process as the node plans, takes a heading whose way over clears it."""
+    dx, dy = np.r_[0.70, -0.05] - DOOR_1208["closed_handle"][:2]
+    door = {
+        k: [v[0] + dx, v[1] + dy, *v[2:]] if k in ("closed_handle", "hinge", "hinge_pivot") else v
+        for k, v in DOOR_1208.items()
+    }
+    df = cd.door_frame(door)
+    blind = cd.plan(fk, df, CARRY_1209, holding=True)  # no keep-out on: the chair isn't seen
+    monkeypatch.setattr(sim, "_KEEP_OUT", sim._KEEP_OUT)
+    sim.make_sim(str(URDF))  # as the other tests make it: the copy is one per process
+    cd.dc.enable_chair_collision()
+    assert "armrest" in cd._chair_keep_out(fk, CARRY_1209, blind["knots"])
+    p = cd.plan_apart(fk, df, CARRY_1209, holding=True)
+    assert p["toward"] != blind["toward"] and cd._chair_keep_out(fk, CARRY_1209, p["knots"]) == ""
 
 
 def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
