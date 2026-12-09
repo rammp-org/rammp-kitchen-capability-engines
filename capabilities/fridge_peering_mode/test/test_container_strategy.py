@@ -12,6 +12,7 @@ import types
 import numpy as np
 import pytest
 from fridge_peering_mode import shelf_grab as sg
+from fridge_peering_mode import strategies as strats
 from fridge_peering_mode.strategies import container as ct
 from test_shelf_grab import CFG, FRONT, item
 
@@ -170,11 +171,11 @@ def run(brim=None, why=None, fail=None, closes_to=0.93, cfg=None, execute=True, 
         arm.tool = np.asarray(tool, float)
     g, sc, st = libs(arm, fail)
     det = Detector(ring_at() if brim is None and why is None else brim, why)
-    s = ct.ContainerStrategy(det, libs=(g, sc, st), presolve=presolve)
+    s = ct.ContainerStrategy(det, libs=(g, sc, st), presolve=presolve, execute=execute)
     ctx = Ctx()
     lines = []
-    out = s.grasp(FOOD, FRONT, {**CFG_C, **(cfg or {})}, arm, ctx, lines.append, execute=execute,
-                  above=above)  # fmt: skip
+    out = s.grasp(FOOD, FRONT, {**CFG_C, **(cfg or {})}, arm, ctx, lines.append,
+                  strats.GrabEnv(above=above))  # fmt: skip
     return out, arm, g, det, ctx, lines
 
 
@@ -378,8 +379,8 @@ def test_the_look_is_grab_containers_view_at_our_distance_and_height():
     g, sc, st = libs(arm)
     T_cam_G = np.eye(4)
     T_cam_G[:3, 3] = [0.0, 0.06, -0.10]  # the tool 10 cm behind the camera, 6 cm below
-    s = ct.ContainerStrategy(Detector(), T_cam_G=T_cam_G, libs=(g, sc, st), presolve=None)
-    T = s.pre_look(FOOD, FRONT, CFG_C)
+    s = ct.ContainerStrategy(Detector(), libs=(g, sc, st), presolve=None)
+    T = s.pre_look(FOOD, FRONT, CFG_C, strats.GrabEnv(T_cam_tool=T_cam_G))
     c, back, up, (R, t) = sc.seen[0]
     np.testing.assert_allclose(c, ct.brim_centre_scan(FOOD, FRONT, CFG_C))
     assert (back, up) == (0.30, 0.15) and (sc.VIEW_BACK_M, sc.VIEW_UP_M) == (0.15, 0.25)
@@ -412,10 +413,37 @@ def test_a_shelf_right_over_the_brim_keeps_the_floor_and_says_so():
 
 
 def test_pre_look_without_the_camera_transform_says_so():
-    with pytest.raises(ValueError, match="T_cam_G"):
+    with pytest.raises(ValueError, match="T_cam_tool"):
         ct.ContainerStrategy(Detector(), libs=libs(Arm()), presolve=None).pre_look(
             FOOD, FRONT, CFG_C
         )
+
+
+def test_it_is_the_registrys_strategy_for_the_container():
+    s = strats.strategy_for(FOOD, execute=False, world=None, log=print)
+    assert isinstance(s, ct.ContainerStrategy) and isinstance(s, strats.GraspStrategy)
+    assert s.route == sg.TAKE_OUT and s.execute is False
+
+
+def test_no_detect_brim_on_grab_container_is_refused_at_once_nothing_moved():
+    """Today's grab_container: its engine rejects the detect_brim goal (an action_id it doesn't
+    have). The grab is refused with that reason, in well under the detector's timeout."""
+    import time
+
+    arm = Arm()
+    g, sc, st = libs(arm)
+    det = ct.GrabContainerBrim(action_type=Kind, client=Client(accepted=False))
+    s = ct.ContainerStrategy(det, libs=(g, sc, st), presolve=None)
+    t0 = time.monotonic()
+    with pytest.raises(sg.GrabRefused, match="grab_container has no detect_brim action yet"):
+        s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lambda m: None, strats.GrabEnv())
+    assert time.monotonic() - t0 < 1.0 and g.calls == []
+
+
+def test_without_an_engine_the_brim_is_refused_not_crashed():
+    det = ct.make().detector
+    with pytest.raises(ct.NoDetector, match="no engine"):
+        det.detect(0.0, lambda: None, lambda m: None)
 
 
 def test_warm_is_once_per_item():
@@ -499,7 +527,7 @@ def test_the_client_asks_detect_brim_for_the_yaw_and_reads_the_ring():
     "client, why",
     [
         (Client(up=False), "not up"),
-        (Client(Result(1, PAYLOAD), accepted=False), "busy"),
+        (Client(Result(1, PAYLOAD), accepted=False), "has no detect_brim action yet"),
         (Client(Result(2, {"why": "ring not seen stably (0/5 good frames)"}, "refused")),
          "ring not seen stably"),
         (Client(Result(2, {}, "refused")), "refused"),

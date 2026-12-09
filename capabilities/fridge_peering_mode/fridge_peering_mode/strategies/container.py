@@ -93,6 +93,17 @@ class BrimNotFound(Exception):
     """The detector found no brim it trusts: str() says why."""
 
 
+class NoDetector(BrimNotFound):
+    """grab_container can't be asked for the brim at all (its detect_brim action isn't there yet, or
+    no engine to call it from): str() says why. Refused as is, not as a brim out of view."""
+
+
+NO_DETECT_BRIM = (
+    "grab_container has no detect_brim action yet (its goal was refused; or grab_container is "
+    "busy with another action): the container can't be grabbed from the shelf view until it has"
+)
+
+
 @dataclass(frozen=True)
 class Brim:
     """grab_container's ring fit, in arm.frame: `edge` the outer edge facing the yaw it was asked
@@ -168,6 +179,8 @@ class GrabContainerBrim:
         """Nothing to load here: grab_container keeps its detector warm from its own start."""
 
     def _action(self):
+        if self._client is None and self._engine is None:
+            raise NoDetector("no engine to reach grab_container's detect_brim from")
         if self._type is None:
             from rammp_orchestrator_interfaces.action import ExecuteAction
 
@@ -190,10 +203,8 @@ class GrabContainerBrim:
         handle = _wait(
             client.send_goal_async(goal), checkpoint, deadline, "take the goal", self._timeout
         )
-        if not handle.accepted:
-            raise BrimNotFound(
-                "grab_container is busy with another action: Grab again when it ends"
-            )
+        if not handle.accepted:  # its engine rejects an action_id it doesn't have, and when busy
+            raise NoDetector(NO_DETECT_BRIM)
         try:
             got = _wait(
                 handle.get_result_async(), checkpoint, deadline, "find the brim", self._timeout
@@ -294,15 +305,17 @@ def tool_T_cam(T_cam_G) -> tuple:
 
 class ContainerStrategy:
     """docs/grab-pipeline-spec.md's GraspStrategy for the food container. `detector`: a
-    GrabContainerBrim (or a stand-in with detect(yaw_deg, checkpoint, log) -> Brim). `T_cam_G`:
-    arm_views' camera -> tool transform (the tool frame in the camera's), for pre_look. `libs`:
+    GrabContainerBrim (or a stand-in with detect(yaw_deg, checkpoint, log) -> Brim). `libs`:
     (grasp, scene, stream) stand-ins for grab_container's modules; `presolve`: shelf_grab's
-    presolve_pres by default with the real modules, none with stand-ins."""
+    presolve_pres by default with the real modules, none with stand-ins. `execute` is the grab's
+    (strategy_for's deps); the camera -> tool transform and the row above come with each call's
+    GrabEnv."""
 
     route = sg.TAKE_OUT
 
-    def __init__(self, detector, T_cam_G=None, libs=None, presolve="default"):
-        self.detector, self.T_cam_G, self._libs_in = detector, T_cam_G, libs
+    def __init__(self, detector, libs=None, presolve="default", execute=True, **_):
+        self.detector, self._libs_in = detector, libs
+        self.execute = bool(execute)
         self.presolve = (
             (sg.presolve_pres if libs is None else None) if presolve == "default" else presolve
         )
@@ -315,7 +328,7 @@ class ContainerStrategy:
             self._libs_in = (grasp, scene, stream)
         return self._libs_in
 
-    def warm(self, item, front, cfg, wrist=None) -> None:
+    def warm(self, item, front, cfg, env=None) -> None:
         """Import grab_container's modules (their first import takes seconds) and ask the detector
         to warm; once per item."""
         if item.item_id in self._warmed:
@@ -324,10 +337,11 @@ class ContainerStrategy:
         self.detector.warm()
         self._warmed.add(item.item_id)
 
-    def pre_look(self, item, front, cfg, above=None) -> np.ndarray:
+    def pre_look(self, item, front, cfg, env=None) -> np.ndarray:
         """The tool pose (4x4, arm.frame) of the look at the brim (the module's docstring)."""
-        if self.T_cam_G is None:
-            raise ValueError("pre_look needs the camera -> tool transform (T_cam_G)")
+        if env is None:
+            raise ValueError("pre_look needs the camera -> tool transform (GrabEnv.T_cam_tool)")
+        above = env.above
         cfg = {**PARAMS, **cfg}
         grasp, scene, _ = self.libs()
         n = front_axes(front)[0]
@@ -339,7 +353,7 @@ class ContainerStrategy:
             pos, quat = scene.view_pose(
                 brim_centre_scan(item, front, cfg),
                 grasp.grasp_orientation(yaw),
-                tool_T_cam(self.T_cam_G),
+                tool_T_cam(env.T_cam_tool),
             )
         from scipy.spatial.transform import Rotation
 
@@ -348,8 +362,10 @@ class ContainerStrategy:
         T[:3, 3] = pos
         return T
 
-    def grasp(self, item, front, cfg, arm, ctx, log, *, execute=True, above=None) -> dict:
+    def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:
         cfg = {**PARAMS, **cfg}
+        execute = self.execute
+        above = None if env is None else env.above
         grasp, _, stream = self.libs()
         cls = str(item.cls)
         tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
@@ -358,6 +374,8 @@ class ContainerStrategy:
         ctx.progress("detect", 0.0, f"{cls.capitalize()}: finding its brim")
         try:
             brim = self.detector.detect(yaw0, ctx.checkpoint, log)
+        except NoDetector as e:
+            raise sg.GrabRefused(f"the {cls} can't be grabbed yet: {e}") from e
         except BrimNotFound as e:
             raise sg.GrabRefused(
                 f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
@@ -496,3 +514,9 @@ def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
         )
         d = np.asarray(brim.edge, dtype=float) - expect
     return float(np.hypot(d[0], d[1]))
+
+
+def make(*, engine=None, execute=True, **_) -> ContainerStrategy:
+    """The registry's (strategies.strategy_for): grab_container's brim through its node, called
+    from `engine`'s running action."""
+    return ContainerStrategy(GrabContainerBrim(engine=engine), execute=execute)

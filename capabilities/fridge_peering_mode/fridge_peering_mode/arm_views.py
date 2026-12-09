@@ -585,6 +585,7 @@ class _ArmMoves:
 
     def __init__(self, engine, ctx, cfg, front, scanner, world, tf, base_ok, lookat_target=None):
         self._arm, self._ctx, self._log = engine.arm, ctx, engine.get_logger()
+        self._engine = engine  # the grab strategies' calls to other engines (strategies.make deps)
         self._front, self._scanner, self._world, self._tf = front, scanner, world, tf
         self._base_ok = base_ok  # raises when the base is no longer ours
         c = cfg

@@ -143,6 +143,7 @@ class Pipeline:
                 execute=bool(getattr(v, "grab_execute", True)),
                 log=self.a._log.info,
                 robot_description=getattr(arm, "robot_description", None),
+                engine=getattr(v, "_engine", None),
             )
         return self._strategies[route]
 

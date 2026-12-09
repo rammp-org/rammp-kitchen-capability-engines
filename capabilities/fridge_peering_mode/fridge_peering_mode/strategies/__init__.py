@@ -17,6 +17,8 @@ deps are keyword-only and a strategy takes what it needs and ignores the rest (*
     execute   bool (grab_execute): False plans only, nothing moves
     log       (str) -> None
     robot_description  () -> str: the arm's URDF (the driver's), for models built in warm
+    engine    the running CapabilityEngine or None: action clients to other engines (the container's
+              detect_brim on grab_container), made in its action's scope
 
 Every method takes the same last argument, `env` (GrabEnv): what the pipeline knows beyond the
 item, the front and cfg (the row over the item, the camera-to-tool transform, the scene's float
