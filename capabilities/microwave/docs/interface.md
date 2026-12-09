@@ -24,6 +24,12 @@ in the microwave.
 The open saves the door's geometry (`<data_dir>/door.json`) for the close; every run is logged
 to `<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
 frames) and every detection frame to `<data_dir>/detections/`.
+Every open and close also appends where the chair stood relative to the microwave to
+`<data_dir>/placements.jsonl`, with the run's name and outcome (`microwave/placement.py`):
+the arm base's distance out from the door at the handle, how far to the right of the handle
+(seen facing the microwave), its height and its turn from square. The open takes it from its
+detection, the close from the door file. A later step can guide the user back to a placement
+that worked.
 
 ## Contact thresholds
 

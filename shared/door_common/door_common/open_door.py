@@ -154,6 +154,7 @@ DOOR_FACE_BEHIND_HANDLE = None  # the door's front face this far behind the dete
 #   handle, more when tilted). None: DOOR_MODEL's face_behind_grasp, measured from the grasp itself
 DOOR_Z_FROM_HANDLE = None  # door bottom / top relative to the handle, when it is taller than any detection sees
 KEEP_ARM_IN_FRAMES = False  # each saved detection frame also keeps the arm's joints + tool pose
+LAST_DETECTION = None  # the last open_task's detection: {handle, normal, hinge, door_z} in the arm base's frame
 LAST_PLAN = None  # the last open_task's chosen plan: {q0 (start joints), plan (plan_open's), geom} -- e.g. to save a
 #   dry run's plan for rendering
 GRASPED_GAINS = None  # joint impedance {kq, zeta, torque_limit} from the grasp on (the swing, what follows it); None:
@@ -1280,6 +1281,8 @@ def open_task(
     if KEEP_ARM_IN_FRAMES:
         FRAME_ARM = ai
     h_raw, orient, n, door_z, door_mid, hinge_seen = detect_handle(mock=mock)
+    global LAST_DETECTION
+    LAST_DETECTION = dict(handle=h_raw, normal=n, hinge=hinge_seen, door_z=door_z)
     advice = ""
     if PLACEMENT_NOTE is not None:
         advice = "\n" + PLACEMENT_NOTE(h_raw, n, q0)

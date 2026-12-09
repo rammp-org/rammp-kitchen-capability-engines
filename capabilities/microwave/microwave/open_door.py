@@ -101,7 +101,7 @@ from door_common.common import (
 from door_common.open_door import BACK_OFF_M, SWING_MAX_TRY_DEG, SWING_MIN_DEG
 from scipy.spatial.transform import Rotation as R
 
-from . import constants, recording
+from . import constants, placement, recording
 from .constants import (
     BODY_DEPTH,
     GAINS_RIGID,
@@ -1515,7 +1515,8 @@ def run(
     recording.set_console(log.dir / "console.log")
     recording.to_console("INFO", f"run log: {log.dir}")
     bag = recording.start_bag(log.dir)
-    ok = False
+    ok, error = False, None
+    shared.LAST_DETECTION = None  # open_task sets it once it has detected the door
     try:
         log.frame("run_start")
         swing = swing_deg or (PUSH_OPEN_SWING_DEG if push else SWING_MAX_TRY_DEG)
@@ -1548,10 +1549,15 @@ def run(
         say(f"\nOPEN {'OK' if ok else 'STOPPED'}{'' if execute else ' (dry run)'}")
         return ok
     except BaseException as e:
+        error = e
         log.event("stopped", error=repr(e))
         recording.to_console("ERROR", f"stopped: {e!r}")
         raise
     finally:
+        seen = shared.LAST_DETECTION
+        if seen is not None:  # where the chair stood, from this open's detection
+            hinge = None if seen["hinge"] is None else [round(float(v), 4) for v in seen["hinge"]]
+            placement.record(log, "open", seen["handle"], seen["normal"], "detected", ok, error, hinge_in_base=hinge)
         log.close(ok)
         recording.stop_bag(bag)
         recording.set_console(None)

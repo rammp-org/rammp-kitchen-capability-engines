@@ -43,6 +43,7 @@ from door_common.common import Refused, say
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
+from . import placement
 from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 
 # The goal's settings (the `close` action's schema) and their defaults.
@@ -528,7 +529,7 @@ def run(
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
-    ok = False
+    ok, error, door = False, None, None
     try:
         log.frame("close_start")
         if not 0.0 < s["push_force_n"] < s["force_stop_n"]:
@@ -595,9 +596,16 @@ def run(
         ok = True
         return ok
     except BaseException as e:
+        error = e
         log.event("stopped", error=repr(e))
         raise
     finally:
+        if door is not None and door.get("closed_handle") and door.get("closed_normal"):
+            # where the chair stood: the door file's, as the open that wrote it detected it (the close doesn't look)
+            placement.record(
+                log, "close", door["closed_handle"], door["closed_normal"], f"door file ({door.get('updated')})", ok,
+                error, door_open_deg=door.get("door_open_deg"),
+            )  # fmt: skip
         log.event("close", ok=ok)
         log.frame("close_end")
         log.close(ok)
