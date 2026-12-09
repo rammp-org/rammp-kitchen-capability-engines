@@ -40,6 +40,18 @@ COPY shared/capability_ui/ src/capability_ui/
 # view's own scan (no YOLO, no TensorRT, no GPD), so the image stays on rammp-base.
 COPY capabilities/grab_container/ src/grab_container/
 COPY capabilities/microwave_grab/ src/microwave_grab/
+# The cup's grab runs the RAMMP drinking task's handle finder and grasp poses as a library (cup_grab.py):
+# rammp_drinking at a pinned commit, and the rammp_feeding source it is built on at the commit its own
+# Dockerfile pins (FEEDING_REF), as rammp-drinking's image vendors it. CPU only; no mediapipe (the face
+# code is never imported).
+ARG DRINKING_REF=40697ba38fb16d16360f71631b2807f9bb7638ac
+ARG FEEDING_REF=8b2d7f029f12e7df61a885664315f3e15160c816
+ADD https://github.com/rammp-org/rammp-drinking/archive/${DRINKING_REF}.tar.gz /tmp/drinking.tar.gz
+ADD https://github.com/rammp-org/rammp-feeding/archive/${FEEDING_REF}.tar.gz /tmp/feeding.tar.gz
+RUN mkdir -p src/rammp_drinking src/rammp_feeding \
+    && tar -xzf /tmp/drinking.tar.gz -C src/rammp_drinking --strip-components=1 \
+    && tar -xzf /tmp/feeding.tar.gz -C src/rammp_feeding --strip-components=1 \
+    && rm /tmp/drinking.tar.gz /tmp/feeding.tar.gz
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

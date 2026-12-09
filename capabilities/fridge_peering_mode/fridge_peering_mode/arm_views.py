@@ -328,14 +328,15 @@ class Scanner:
             return None
         return np.asarray(info.k, dtype=float).reshape(3, 3), int(info.width), int(info.height)
 
-    def _call(self):
-        """(ObjectDetections, '') from one SAM 3 Detect, or (None, why)."""
+    def _call(self, prompts=None, threshold=None):
+        """(ObjectDetections, '') from one SAM 3 Detect (the scan's prompts and threshold unless
+        given), or (None, why)."""
         if not self._sam3.wait_for_service(timeout_sec=SAM3_WAIT_S):
             return None, f"no SAM 3 service {self._sam3.srv_name} (is the sam3 node up?)"
         req = self._sam3.srv_type.Request(
-            prompts=list(self.prompts),
+            prompts=list(self.prompts if prompts is None else prompts),
             image_topic=self.color_topic,
-            score_threshold=self.threshold,
+            score_threshold=self.threshold if threshold is None else float(threshold),
         )
         with self._lock:
             self._capture, self._capture_colors = [], []
@@ -362,6 +363,60 @@ class Scanner:
             return tf_matrix(self._tf.lookup_transform(S, frame_id, Time.from_msg(stamp)))
         except TransformException:
             return tf_matrix(self._tf.lookup_transform(S, frame_id, Time()))
+
+    def segment(self, prompts, threshold):
+        """(cup_grab.WristLook, '') from one SAM 3 Detect on `prompts` where the arm is (the cup's
+        handle at the last look: drinking's prompts), or (None, why): its masks, the median of
+        the depth frames paired with its image, both cameras' intrinsics, the camera's pose."""
+        from tf2_ros import TransformException
+
+        from .cup_grab import WristLook
+
+        dets, why = self._call([str(p) for p in prompts], float(threshold))
+        if dets is None:
+            return None, why
+        t = itm_stamp_ns(dets.header.stamp)
+        with self._lock:
+            info = self._info
+            depths = self._nearest(
+                {id(m): m for m in [*self._depths, *self._capture]}.values(), t, self.depth_frames
+            )
+        if info is None:
+            return None, f"no wrist camera_info on {self.topics[1]}"
+        if not depths:
+            return (
+                None,
+                f"no wrist depth frame within {SYNC_S}s of SAM 3's image on {self.topics[0]}",
+            )
+        try:
+            T_S_cam = self._pose_at(dets.header.frame_id, dets.header.stamp)
+        except TransformException as exc:
+            return None, f"no TF {rammp_arm.FRAME} -> {dets.header.frame_id} ({exc})"
+        depth = itm.median_depth([itm.depth_metres(m) for m in depths])
+        li = dets.label_image
+        objs = [o for o in dets.objects if o.mask_id > 0]
+        if objs and (li.width and li.height):
+            labels = itm.image_array(li)
+        else:
+            labels = np.zeros((int(info.height), int(info.width)), dtype=np.uint16)
+            objs = []
+        K0 = np.asarray(info.k, dtype=float).reshape(3, 3)
+
+        def scaled(shape):
+            K = K0.copy()
+            K[0, :] *= shape[1] / float(info.width)
+            K[1, :] *= shape[0] / float(info.height)
+            return K
+
+        found = [(int(o.mask_id), str(o.perception_class), float(o.score),
+                  tuple(float(v) for v in o.box)) for o in objs]  # fmt: skip
+        self._log.info(
+            f"grab: SAM 3 on {', '.join(prompts)}: "
+            + (", ".join(f"{c} {s:.2f}" for _, c, s, _ in found) or "nothing")
+        )
+        return WristLook(
+            labels, found, depth, scaled(labels.shape), scaled(depth.shape), T_S_cam
+        ), ""
 
     def detect(self):
         """(items in S inside the fridge, merged, no ids yet; '') from one detect, or (None,
@@ -1043,6 +1098,7 @@ class _ArmMoves:
                 execute=self.grab_execute,
                 above=above,
                 base_ok=self._base_ok,
+                look=getattr(self._scanner, "segment", None),  # the cup's handle
             )
         except shelf_grab.GrabRefused as exc:
             self.grab_why = str(exc)

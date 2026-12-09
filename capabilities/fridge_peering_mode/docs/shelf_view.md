@@ -297,6 +297,38 @@ hooks in `node.py` and `shelf_view._grab`.
   then the arm goes back along the line's joints to the look pose, and the pilot chooses again.
 - **The grab** ends holding the item, lifted, in the fridge. Then the retreat.
 
+### The cup (12-08 night)
+
+Alex: the cup is the drinking task's (a white tumbler with black straps, a blue handle and a bent straw), grasped by its
+handle with the drinking task's own code, from shelf view's own look and wrist camera; after the grab it is held like
+a can (the retreat, then the carry to home's tool point). `cup_grab.py` runs `rammp_drinking` (40697ba) as a library:
+its `handle.find` on one SAM 3 segmentation with its handle prompts at the last look (masks off a ring 3-15 cm round
+the selected cup dropped: the blue bowl), its `grasp_poses` with Snorlax's site values, its `seat_verdict` on where the
+opened fingers stop. The motion is ours: a cuRobo plan to drinking's pre (14.5 cm in front of the window, no hover over
+it: the shelf over it), the straight line into the window, the fingers opened to 0.0 (their outer faces lock on the
+window's posts), straight up `grab_cup_lift_m`. A cup with no handle seen is refused (no can grasp for a cup).
+
+**Staging** (decided 12-08 night): the cup on the **top shelf**, **right of the fridge's centre** (its axis at least
+3.5 cm right), its **handle pointing left** as the user sees it (the window facing the arm), turned at most 5 deg
+clockwise or 35 deg anticlockwise (seen from above) from that, the door open 95 deg.
+
+Why, measured offline (gen_1_5, the 2F-85's and the arm's meshes in PyBullet, drinking's grasp poses; the chair's
+12-08 front, 0.45 x 0.84 m, the door hinged left; the drive-in 10-30 cm; 1 cm from the fridge, no contact with the cup,
+10 cm from the user's boxes):
+
+| Case                                                    | Result                                                                           |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| fridge floor, door 95 deg (every drive-in, depth, side) | refused: every arm shape clear of the user has the forearm 2-17 cm in the door   |
+| fridge floor, door folded flat (180 deg)                | fits with the cup at or right of centre; 6 cm left: the gripper in the left wall |
+| top shelf, door 95 deg, cup 6 cm right of centre        | fits: 35 mm from the door's bins at yaw 0                                        |
+| top shelf, door 95 deg, cup at the centre or left       | refused: the gripper beside the handle 23-76 mm into the door's bins             |
+| handle yaw (top shelf, 6 cm right, 20 cm drive-in)      | fits +35 to -5 deg; -10: 5 mm from the door; -15 and beyond: 3-11 cm into it     |
+| room from the cup's shelf to the next one               | at least 0.20 m: the straw's end (0.164 m) lifted 2 cm with 1 cm to spare        |
+
+The arm's top stays about 1.2 cm under a shelf 0.17-0.19 m up; the straw is the higher. The cup: radius 0.0445 m, lid
+0.144 m, straw's end 0.164 m, the window's centre 0.058 m over its bottom and 0.0853 m left of its axis, the window
+0.107 x 0.064 m (rammp-drinking docs/snorlax-site.md). Not yet run: the twin (it needs this cup's model), the arm.
+
 ### Retreat after the grab
 
 - **Wheels first** (`approach_chair` true, `base_follow.retreat`). After the lift the arm is held

@@ -12,6 +12,8 @@
   <!-- Grab runs their code as a library (shelf_grab.py): grab_container's grab_can, microwave_grab's take-out -->
   <exec_depend>grab_container</exec_depend>
   <exec_depend>microwave_grab</exec_depend>
+  <!-- the cup: the drinking task's handle finder and grasp poses (cup_grab.py) -->
+  <exec_depend>rammp_drinking</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>launch</exec_depend>

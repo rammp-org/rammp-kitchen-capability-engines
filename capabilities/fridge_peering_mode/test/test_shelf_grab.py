@@ -88,7 +88,7 @@ def near(d):
 def test_routes_by_class():
     assert [sg.route_of(item(c)) for c in ("can", "cup", "food container", "mug")] == [
         sg.CAN,
-        sg.CAN,
+        sg.CUP,
         sg.TAKE_OUT,
         None,
     ]
@@ -337,8 +337,8 @@ def grab(it, execute=True, fail=None, front=None, world=None, **kw):
     return out, arm, libs
 
 
-@pytest.mark.parametrize("cls", ["can", "cup"])
-def test_a_can_or_cup_runs_grab_can_hybrid_with_our_target_and_constants_put_back(cls):
+@pytest.mark.parametrize("cls", ["can"])
+def test_a_can_runs_grab_can_hybrid_with_our_target_and_constants_put_back(cls):
     world = World()
     out, arm, (grasp, *_) = grab(item(cls), world=world, above=0.2)
     (_, execute, kw, consts) = arm.events[0]

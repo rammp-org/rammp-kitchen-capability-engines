@@ -1,7 +1,10 @@
 """Shelf view's Grab: the selected item grabbed by the code that grabs it elsewhere, run as a
 library.
 
-    can, cup        grab_container's grab_can (PR #142): grasp.grab(target="can",
+    cup             the RAMMP drinking task's handle grasp (rammp_drinking, run as a library:
+                    cup_grab.py): its handle finder at the last look, its grasp poses, the
+                    fingers opened in the handle's window, a short lift.
+    can             grab_container's grab_can (PR #142): grasp.grab(target="can",
                     route="hybrid"). cuRobo to the pre-grasp as a joint goal (the IK solution
                     nearest the arm's joints), a streamed straight push with its 12 N stop, the
                     fingers rolled for a side grip, a gentle bounded close, a streamed raise
@@ -71,7 +74,8 @@ from .items import from_front
 from .obstacles import _box, front_axes
 
 CAN, TAKE_OUT = "can", "take_out"
-ROUTES = {"can": CAN, "cup": CAN, "food container": TAKE_OUT}
+CUP = "cup_handle"  # the drinking task's cup, by its handle (cup_grab.py)
+ROUTES = {"can": CAN, "cup": CUP, "food container": TAKE_OUT}
 MOVED_RAD = 0.01  # a joint further than this from where the grab started: the arm moved
 CAN_TILT_DEG = 80.0  # grab_container grasp.APPROACH_TILT_DEG (the can's approach, 10 deg nose-down)
 CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave the fridge")
@@ -128,6 +132,11 @@ PARAMS = {
     "grab_wrist_swing_max_deg": 30.0,
     "grab_min_elbow_deg": 20.0,
     "grab_can_height_frac": 0.6,
+    "grab_cup_lift_m": 0.02,
+    "grab_cup_in_mps": 0.03,
+    "grab_cup_turn_ok_deg": [-5.0, 35.0],
+    "grab_cup_reach_min_m": 0.60,
+    "grab_cup_reach_max_m": 0.90,
 }
 GRAB_MODES = ("grasp", "view")
 # cuRobo's start-state test (RAMMP-CuRobo planner._colliding_boxes): a start is refused when one of
@@ -184,6 +193,17 @@ def problems(cfg) -> list:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
     if not 0.0 <= cfg["grab_container_grip_open"] <= 1.0:
         out.append("grab_container_grip_open must be in [0, 1]")
+    lo, hi = (float(v) for v in cfg["grab_cup_turn_ok_deg"])
+    if not -60.0 <= lo <= hi <= 60.0:
+        out.append("grab_cup_turn_ok_deg must be [lo, hi] within -60..60 (drinking's face sweep)")
+    if not cfg["grab_raise_m"] <= cfg["grab_cup_lift_m"] <= 0.05:
+        out.append(
+            "grab_cup_lift_m must be in [grab_raise_m, 0.05] (the way back keeps grab_raise_m)"
+        )
+    if not 0.0 < cfg["grab_cup_in_mps"] <= 0.05:
+        out.append("grab_cup_in_mps must be in (0, 0.05] (drinking's approach_mps 0.03)")
+    if not 0.0 < cfg["grab_cup_reach_min_m"] < cfg["grab_cup_reach_max_m"]:
+        out.append("grab_cup_reach_min_m and grab_cup_reach_max_m must be 0 < min < max")
     if abs(cfg["grab_can_lateral_m"]) > 0.05 or not -0.05 <= cfg["grab_can_depth_m"] <= 0.10:
         out.append(
             "grab_can_depth_m must be in [-0.05, 0.10] and grab_can_lateral_m in [-0.05, 0.05] "
@@ -389,6 +409,10 @@ def grasp_point(item, front, cfg) -> np.ndarray | None:
     r = route_of(item)
     if r == CAN:
         return can_point(item, front, cfg)
+    if r == CUP:  # the fingers in its handle's window, the handle pointing left (not yet seen)
+        from . import cup_grab
+
+        return cup_grab.grasp_point(item, front, cfg)
     if r == TAKE_OUT:
         return container_point(item, front, cfg) + float(cfg["grab_container_depth_m"]) * heading(
             front
@@ -421,6 +445,8 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
     if r is None:
         return False, f"no grab for a {item.cls}"
     d = reach_distance(item, front, cfg, arm_point)
+    if r == CUP:
+        return cup_reach(item, front, cfg, above, d)
     lo, hi = float(cfg["grab_reach_min_m"]), float(cfg["grab_reach_max_m"])
     if d > hi:
         return (
@@ -457,6 +483,38 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
             )
         if room < float(cfg["grab_container_lift_m"]) + float(cfg["grab_headroom_margin_m"]):
             return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
+    return True, ""
+
+
+def cup_reach(item, front, cfg, above, d) -> tuple:
+    """can_reach for the cup (cup_grab.py): its grasp point (the fingers in the window, where the
+    scan's cup puts the handle) grab_cup_reach_min_m .. grab_cup_reach_max_m from the arm's base,
+    the gripper beside the handle clear of the walls and the open door's bins, and room over the
+    cup's straw lifted grab_cup_lift_m (cup_grab.headroom_need) under the shelf over it."""
+    from . import cup_grab
+
+    cfg = {**PARAMS, **cfg}
+    lo, hi = float(cfg["grab_cup_reach_min_m"]), float(cfg["grab_cup_reach_max_m"])
+    if d > hi:
+        return False, (
+            f"the cup is {d:.2f} m from the arm; the grab reaches {hi:.2f} m "
+            f"({d - hi:.2f} m closer)"
+        )
+    if d < lo:
+        return False, (
+            f"the cup is {d:.2f} m from the arm; the grab needs {lo:.2f} m "
+            f"({lo - d:.2f} m further)"
+        )
+    why = cup_grab.wall_room(item, front, cfg)
+    if why:
+        return False, why
+    room = headroom(item, front, cfg, above) + float(item.size[2])  # the gap over its bottom
+    need = cup_grab.headroom_need(cfg)
+    if room < need:
+        return False, (
+            f"no room over the cup on this shelf: {room * 100:.0f} cm to the shelf over it, "
+            f"the cup lifted needs {need * 100:.0f} cm"
+        )
     return True, ""
 
 
@@ -640,13 +698,17 @@ def grab_selected(
     base_ok=lambda: None,
     libs=None,
     presolve=None,
+    look=None,
+    cup_libs=None,
 ) -> dict:
     """Grab `item` by its route. `world`: obstacles.PlannerWorld (None: cuRobo gets no fridge
     boxes). `above`: the next row's bottom (front height) or None (the ceiling). `execute` False:
     plan only, nothing moves. Raises GrabRefused when nothing moved, GrabFailed when their code
     refused after the arm moved (it holds there); a cancel (Cancelled) and the arm's own errors
     propagate as they are. `presolve`: the can's pre-grasp IK (presolve_pres, in its own process,
-    by default with the real libraries; None with injected `libs`: theirs, in this one)."""
+    by default with the real libraries; None with injected `libs`: theirs, in this one). `look`:
+    the cup's last look for its handle (arm_views.Scanner.segment); `cup_libs`: cup_grab's
+    stand-ins."""
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
@@ -668,7 +730,13 @@ def grab_selected(
     ctx.checkpoint()
     q_start = np.asarray(arm.raw_joints(), dtype=float)
     try:
-        if route == CAN:
+        if route == CUP:
+            from . import cup_grab
+
+            out = cup_grab.grab_cup(
+                item, front, cfg, arm, ctx, log, execute, above, look, world=world, libs=cup_libs
+            )
+        elif route == CAN:
             out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve)
         else:
             out = _take_out(

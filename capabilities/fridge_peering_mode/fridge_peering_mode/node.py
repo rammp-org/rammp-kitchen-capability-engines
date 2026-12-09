@@ -323,9 +323,6 @@ PARAMS = {
     # approach_trim_margin_m and approach_height_offset_m shape the stick-driven allocation the
     # retreat uses
     "approach_enabled": True,
-    # cup_handoff: Grab on a cup ends shelf view with the arm where it is, for the drinking
-    # task's own handle pick-up (rammp-drinking pick_up_drink) launched by the user
-    "cup_handoff": False,
     "approach_chair": True,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
@@ -383,8 +380,9 @@ PARAMS = {
     "approach_retreat_clear_m": 0.10,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
-    # Grab (shelf_grab.py), grab_mode "grasp": a can or cup by grab_container's grab_can (#142), a
-    # food container by microwave_grab's take-out (#146), ending holding it lifted in the fridge;
+    # Grab (shelf_grab.py), grab_mode "grasp": a can by grab_container's grab_can (#142), a cup by
+    # the drinking task's handle grasp (cup_grab.py), a food container by microwave_grab's
+    # take-out (#146), ending holding it lifted in the fridge;
     # "view": the camera stops in front of it (grab_standoff_m). grab_execute false: planned only.
     # Grab ready: the grasp point within grab_reach_min_m .. grab_reach_max_m (m, level) of the
     # arm's base, room over it to lift it. A can: the tool grab_can_depth_m (m) along the approach
@@ -437,6 +435,15 @@ PARAMS = {
     # every last look saved here (frame with its detections and where the item was expected,
     # .png and .json); "" saves nothing
     "grab_refine_debug_dir": "/tmp/fpm_refine",
+    # A cup (cup_grab.py): the drinking task's handle finder at the last look, the handle pointing
+    # left, its window turned within grab_cup_turn_ok_deg (deg, + anticlockwise from above) of
+    # facing the arm; Grab ready with its grasp point grab_cup_reach_min_m .. grab_cup_reach_max_m
+    # (m) from the arm's base; into the window at grab_cup_in_mps (m/s), lifted grab_cup_lift_m (m)
+    "grab_cup_lift_m": 0.02,
+    "grab_cup_in_mps": 0.03,
+    "grab_cup_turn_ok_deg": [-5.0, 35.0],
+    "grab_cup_reach_min_m": 0.60,
+    "grab_cup_reach_max_m": 0.90,
 }
 
 

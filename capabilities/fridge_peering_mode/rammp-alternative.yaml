@@ -192,7 +192,6 @@ params:
   door_slab_m: 0.0445
   door_pin_behind_face_m: 0.019
   approach_enabled: true
-  cup_handoff: false
   approach_chair: true
   approach_speed_mps: 0.1
   approach_accel_mps2: 0.3
@@ -249,6 +248,11 @@ params:
   grab_can_height_frac: 0.6
   grab_refine_tol_m: 0.05
   grab_refine_debug_dir: /tmp/fpm_refine
+  grab_cup_lift_m: 0.02
+  grab_cup_in_mps: 0.03
+  grab_cup_turn_ok_deg: [-5.0, 35.0]
+  grab_cup_reach_min_m: 0.6
+  grab_cup_reach_max_m: 0.9
 publishes:
   - /base/setpoint/twist
   - /fridge_peering_mode/status

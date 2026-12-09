@@ -1,0 +1,207 @@
+r"""cup_grab on the REAL rammp_drinking (40697ba, its rammp_feeding 8b2d7f0) and microwave_grab,
+offline: the drinking task's handle finder on a rendered handle (its window 107 x 64 mm, facing
+the camera from the last look), and the grasp planned on gen_1_5's arm model with a fake arm
+(cuRobo's plan its start and goal, execute jumps to the end, the gripper stops at the seat when
+opened, the body check body_layers'). Skipped unless rammp_drinking, microwave_grab, OpenCV and
+FPM_GRAB_URDF are there. From the repo root, the two sources unpacked from the Dockerfile's
+archives into $LIBS/rammp-drinking and $LIBS/rammp-feeding:
+
+    C=/repo/capabilities; P=/repo/capability_engine:$C/fridge_peering_mode
+    P=$P:$C/fridge_peering_mode/test:$C/microwave_grab:$C/grab_container
+    P=$P:/libs/rammp-drinking:/libs/rammp-feeding
+    docker run --rm -e HOME=/tmp -e PYTHONPATH=$P \
+      -e FPM_GRAB_URDF=$C/fridge_peering_mode/test/gen_1_5_arm.urdf \
+      -v $PWD:/repo -v $LIBS:/libs -w /repo rammp-arm-test:gs-cv2 \
+      sh -c 'pip install -q --user pillow && python3 -m pytest -q \
+      capabilities/fridge_peering_mode/test/test_cup_grab_libs.py'
+"""
+
+import os
+import types
+
+import numpy as np
+import pytest
+
+pytest.importorskip("cv2")
+pytest.importorskip("rammp_drinking.handle")
+pm = pytest.importorskip("microwave_grab.place_motion")
+URDF = os.environ.get("FPM_GRAB_URDF", "")
+if not (URDF and os.path.exists(URDF)):
+    pytest.skip("needs FPM_GRAB_URDF (gen_1_5)", allow_module_level=True)
+
+from fridge_peering_mode import cup_grab as cg  # noqa: E402
+from fridge_peering_mode import shelf_grab as sg  # noqa: E402
+from test_cup_grab import TOP, cup  # noqa: E402
+from test_shelf_grab import CFG, Ctx, World, fake_libs, near  # noqa: E402
+
+from capability_engine import sim  # noqa: E402
+
+UP = np.array([0.0, 0.0, 1.0])
+WIN_H, WIN_W, POST, BAR, SILL = 0.107, 0.064, 0.012, 0.017, 0.010
+
+
+@pytest.fixture(scope="module")
+def model():
+    import rammp_arm
+
+    tool_z = rammp_arm.TOOL_Z
+    sim.reset_for_tests()
+    sim.make_sim(URDF)
+    yield pm.Model()
+    sim.reset_for_tests()
+    rammp_arm.TOOL_Z = tool_z
+
+
+def render(c, front, psi=0.0, bowl=True, back=0.33, rise=0.10):
+    """A WristLook of the cup's handle: its frame (posts POST, top bar BAR, sill SILL round the
+    WIN_H x WIN_W window) flat in its plane, the window's centre where nominal_handle puts it,
+    seen from `back` m in front of it and `rise` m above, looking at it; with `bowl`, a blue patch
+    12 cm left of the window (21 cm from the cup's axis: the bowl). 640 x 400, f 398 (the
+    OAK-D's)."""
+    p, R = cg.nominal_handle(c, front, psi)
+    n = np.asarray(front["normal"], float)
+    o = p - back * n + rise * UP
+    z = (p - o) / np.linalg.norm(p - o)
+    x = np.cross(z, UP)
+    x /= np.linalg.norm(x)
+    Rc = np.column_stack([x, np.cross(z, x), z])
+    K = np.array([[398.4, 0, 338.0], [0, 398.3, 203.2], [0, 0, 1]])
+    v, u = np.mgrid[0:400, 0:640]
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1)
+    d = rays @ Rc.T  # in S, per unit optical depth
+    t = ((p - o) @ R[:, 2]) / (d @ R[:, 2])  # optical depth to the handle's plane
+    q = (o + d * t[..., None] - p) @ R[:, :2]  # (up, left) on the plane from the window's centre
+    up, left = q[..., 0], q[..., 1]
+    outer = (np.abs(left) <= WIN_W / 2 + POST) & (up <= WIN_H / 2 + BAR) & (up >= -WIN_H / 2 - SILL)
+    window = (np.abs(left) < WIN_W / 2) & (np.abs(up) < WIN_H / 2)
+    frame = outer & ~window
+    labels = np.where(frame, 1, 0).astype(np.uint16)
+    depth = np.where(frame, t, 0.0)
+    dets = [(1, "blue handle", 0.91, (0.0, 0.0, 1.0, 1.0))]
+    if bowl:
+        pb = p + 0.12 * R[:, 1] - 0.02 * UP
+        pc = Rc.T @ (pb - o)
+        ub, vb = K[0, 0] * pc[0] / pc[2] + K[0, 2], K[1, 1] * pc[1] / pc[2] + K[1, 2]
+        r0, c0 = int(vb) - 15, int(ub) - 25
+        labels[r0 : r0 + 30, c0 : c0 + 50] = 2
+        depth[r0 : r0 + 30, c0 : c0 + 50] = pc[2]
+        dets.insert(0, (2, "blue handle", 0.95, (c0, r0, c0 + 50, r0 + 30)))  # scored higher
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = Rc, o
+    return cg.WristLook(labels, dets, depth, K, K, T), p
+
+
+def test_drinkings_finder_places_the_window_and_the_bowl_is_dropped():
+    front = near(0.2)
+    c = cup(front=front)
+    look, p = render(c, front)
+    logs = []
+    h = cg.find_handle(c, front, {**sg.PARAMS, **CFG}, look, logs.append)
+    assert np.linalg.norm(h.p - p) < 0.004, (h.p, p)  # the window's centre, from its top and post
+    assert abs(cg.handle_turn_deg(h.R, front)) < 1.0
+    assert any("not this cup's handle" in m for m in logs)  # the bowl, scored higher, dropped
+
+
+def test_a_turned_handle_is_measured_and_refused_with_the_way_to_turn_it():
+    front = near(0.2)
+    c = cup(front=front)
+    look, _ = render(c, front, psi=-20.0)
+    with pytest.raises(sg.GrabRefused, match="anticlockwise"):
+        cg.find_handle(c, front, {**sg.PARAMS, **CFG}, look, print)
+
+
+class Arm:
+    """The robot's arm as the grab sees it: cuRobo's plan a two-point joint line (its start and
+    goal), execute jumps to the end, check_path the body check move_guard.GuardedArm runs
+    (body_layers.check_path on the user's and the seat's boxes)."""
+
+    def __init__(self, model, q):
+        self.model, self.q, self.g, self.moves = model, np.asarray(q, float), 0.0, []
+
+    def raw_joints(self):
+        return self.q.copy()
+
+    def get_state(self):
+        return {"ee_pos": [*self.model.fk(self.q)[:3, 3], 0, 0, 0, 1]}
+
+    def plan_to_joints(self, q, start):
+        qs = np.array([start, q], float)
+        t = np.array([0.0, 2.0])
+        return types.SimpleNamespace(
+            success=True, message="", t=t, q=qs, qd=np.gradient(qs, t, axis=0)
+        )
+
+    def check_path(self, q_path, label, kind="stream"):
+        from fridge_peering_mode import body_layers
+        from fridge_peering_mode.move_guard import MoveRefused
+
+        pc = body_layers.check_path(np.asarray(q_path, float), sim.make_sim())
+        if not pc.ok:
+            raise MoveRefused(f"{label}: {pc.why}")
+
+    def execute_joint_trajectory(self, names, points, **kw):
+        pts = list(points)
+        self.moves.append(("trajectory", len(pts)))
+        self.q = np.asarray(pts[-1][1], float)
+        return types.SimpleNamespace(error_code=pm.SUCCESSFUL, error_string="")
+
+    def gripper(self, position, timeout_s=None, force=None, *, speed=None):
+        self.g = 0.52 if position < 0.1 else float(position)  # opened: stops on the posts
+        self.moves.append(("gripper", position))
+        return True
+
+    def gripper_state(self):
+        return types.SimpleNamespace(position=self.g)
+
+
+def _start(model, c, front):
+    """Where the approach leaves the arm: the tool level, 25 cm back from drinking's pre."""
+    from scipy.spatial.transform import Rotation
+
+    lib = cg.drinking()
+    p, R = cg.nominal_handle(c, front)
+    pre, Rt = lib.handle.grasp_poses(types.SimpleNamespace(p=p, R=R))["pre"]
+    back = np.asarray(pre) - 0.25 * np.asarray(front["normal"])
+    quat = Rotation.from_matrix(Rt).as_quat()
+    (q, *_) = cg.pre_candidates(model, back, quat, np.radians([0, 40, 0, 110, 0, -60, 90]))
+    return q
+
+
+def _grab(model, c, front, cfg, execute=True):
+    look, _ = render(c, front)
+    arm = Arm(model, _start(model, c, front))
+    out = sg.grab_selected(
+        c, front=front, cfg={**sg.PARAMS, **cfg}, arm=arm, ctx=Ctx(), log=print, world=World(),
+        execute=execute, libs=fake_libs(arm), look=lambda prompts, thr: (look, ""),
+    )  # fmt: skip
+    return out, arm
+
+
+def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
+    front = near(0.2)
+    c = cup(lateral=-0.06, front=front)
+    out, arm = _grab(model, c, front, CFG)
+    assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
+    assert [m[0] for m in arm.moves] == [
+        "gripper",
+        "trajectory",
+        "trajectory",
+        "gripper",
+        "trajectory",
+    ]
+    lifted = model.fk(arm.q)[:3, 3]
+    assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
+
+
+def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model):
+    front = near(0.2)
+    c = cup(lateral=-0.06, bottom=-0.38, front=front)
+    with pytest.raises(sg.GrabRefused, match="no way into the cup's handle"):
+        _grab(model, c, front, CFG)
+
+
+def test_the_top_shelf_needs_0_20_m_over_the_cup():
+    front = near(0.2)
+    c = cup(front=front)
+    ok, why = sg.can_reach(c, front, {**sg.PARAMS, **CFG}, above=TOP + 0.19 + 0.02)
+    assert not ok and "no room over the cup" in why

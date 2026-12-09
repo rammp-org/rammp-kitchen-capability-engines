@@ -41,8 +41,8 @@ fridge:
    bottom row"), and each row reached is detected again (an item not seen again is dropped).
    Holding the stick past the last item in any direction for `exit_hold_s` exits, with a countdown
    on the feed.
-1. **Grab** (panel): grab_mode "grasp", the item is grabbed (a can or cup by grab_container's
-   `grab_can`, a food container by microwave_grab's take-out; "Grab" below) and held lifted in the
+1. **Grab** (panel): grab_mode "grasp", the item is grabbed (a can by grab_container's
+   `grab_can`, a cup by its handle with the drinking task's grasp, a food container by microwave_grab's take-out; "Grab" below) and held lifted in the
    fridge; grab_mode "view", the camera moves level and centred on it, `grab_standoff_m` from its
    face. Refused before anything moved ("Can't reach the cup"): choose again. The run ends there,
    the arm holding, the base released to `IDLE` (the joystick does not
@@ -323,7 +323,6 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | Name                          | Default        | Meaning                                                                                                                                                                                                                                                                                                                               |
 | ----------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `approach_enabled`            | `true`         | Grab starts an approach (docs/shelf_view.md, "Approach and retreat") instead of the planned move in front of the item                                                                                                                                                                                                                 |
-| `cup_handoff`                 | `false`         | With approach_enabled, Grab on a cup ends shelf view with the arm where it is and the joystick handed back, for the drinking task's handle pick-up (rammp-drinking `pick_up_drink`) launched by the user |
 | `approach_chair`              | `true`         | the chair phase: the stick drives the chair (forward / back) with the gripper held in the room (needs the base held in SHARED). False: no chair motion at all; the grab runs straight from the intermediate (it must reach from there) and the arm comes back by the grab's own joints reversed, then the line's                      |
 | `approach_speed_mps`          | `0.1`          | the gripper's speed to the intermediate (by itself), and the retreat's at full stick (m/s, at most 0.15)                                                                                                                                                                                                                              |
 | `approach_accel_mps2`         | `0.3`          | its acceleration (m/s²)                                                                                                                                                                                                                                                                                                               |
@@ -354,7 +353,7 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | `approach_base_frame`         | `"base_link"`  | the chair's frame (its forward axis: the chair's travel)                                                                                                                                                                                                                                                                              |
 | `approach_odom_topic`         | `"/base/odom"` | the chair's odometry                                                                                                                                                                                                                                                                                                                  |
 
-Grab (`shelf_grab.py`), grab_mode "grasp" (the default): a can or a cup is grabbed by grab_container's `grab_can`
+Grab (`shelf_grab.py`), grab_mode "grasp" (the default): a can is grabbed by grab_container's `grab_can`
 (PR #142: cuRobo to the pre-grasp as a joint goal, a streamed straight push with a 12 N stop, the fingers rolled for a
 side grip, a gentle bounded close, a streamed raise), a food container by microwave_grab's take-out (PR #146: cuRobo to
 a pre-grasp on the line in, the gripper set on the way, the straight line in under position control (#146's validated
@@ -393,6 +392,22 @@ have been on the image logged. Before it the camera is turned to look at the ite
 way back). Every last look is saved to `grab_refine_debug_dir` ("" saves nothing): the frame with its detections and
 the expected box, .png and .json.
 
+A cup is the RAMMP drinking task's cup (the white tumbler with black straps, a blue handle and a bent straw), grasped by
+its handle with the drinking task's own code (`rammp_drinking` 40697ba, run as a library: `cup_grab.py`). Staging: the
+cup on the top shelf, right of the fridge's centre, its handle pointing left as the user sees it (its window facing the
+arm), the door open 95 deg. At the last look one wrist SAM 3 Detect on drinking's handle prompts (`blue handle`, ...);
+masks that are not 3-15 cm from the cup's axis are dropped (the blue bowl), the rest go to drinking's `handle.find`. The
+handle's window must be turned within `grab_cup_turn_ok_deg` (deg, + anticlockwise from above) of facing the arm and
+the cup to its right, else the grab is refused ("turn the cup so its handle points left"); no handle seen is refused
+too (no can grasp for a cup). Drinking's grasp poses (Snorlax's site values): the fingers closed to 0.9, a cuRobo
+plan to 14.5 cm in front of the window, the straight line into it at `grab_cup_in_mps` (m/s), the fingers opened to
+0.0 so their outer faces lock on the window's posts (drinking's seat bands judge where they stop: not seated, they
+close, back out and the grab fails), then straight up `grab_cup_lift_m` (m, at least `grab_raise_m`). Grab ready: its
+grasp point `grab_cup_reach_min_m` .. `grab_cup_reach_max_m` (m) from the arm's base, the gripper beside the handle
+1 cm clear of the open door's bins (or the left wall), and at least 0.194 m from the cup's shelf to the next one (its
+straw's end lifted, plus `grab_headroom_margin_m`). The lines are checked at true size with 1 cm to the fridge and
+the shelves and no contact with the cup; the cuRobo plan and the lines against the user before anything moves.
+
 | Name                         | Default             |
 | ---------------------------- | ------------------- |
 | `grab_mode`                  | `grasp`             |
@@ -422,6 +437,11 @@ the expected box, .png and .json.
 | `grab_wrist_swing_max_deg`   | `30.0`              |
 | `grab_min_elbow_deg`         | `20.0`              |
 | `grab_can_height_frac`       | `0.6`               |
+| `grab_cup_lift_m`            | `0.02`              |
+| `grab_cup_in_mps`            | `0.03`              |
+| `grab_cup_turn_ok_deg`       | `[-5.0, 35.0]`      |
+| `grab_cup_reach_min_m`       | `0.6`               |
+| `grab_cup_reach_max_m`       | `0.9`               |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

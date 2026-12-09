@@ -278,7 +278,7 @@ def _grab_from(model, q0, it, monkeypatch, execute=True, front=None, cfg=None):
     return out, arm, logs, pushed, __import__("time").monotonic() - t0
 
 
-@pytest.mark.parametrize("cls", ["can", "cup"])
+@pytest.mark.parametrize("cls", ["can"])
 def test_the_chairs_look_at_is_refused_in_seconds_nothing_moved(model, monkeypatch, cls):
     it = chair_item(cls, CENTRED)
     out, arm, logs, pushed, dt = _grab_from(model, LOOK, it, monkeypatch, front=CENTRED)
