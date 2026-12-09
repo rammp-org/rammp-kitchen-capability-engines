@@ -45,14 +45,17 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
 from .. import shelf_grab as sg
 from ..items import from_front
 from ..obstacles import front_axes
+from . import NoWrist
 
 # grab_container's node and the action this strategy needs on it (not there yet: proposed to its
 # owner, docs/grab-pipeline-spec.md "D: container")
@@ -240,6 +243,229 @@ class GrabContainerBrim:
         brim = brim_from_payload(payload, self._frame)
         log(f"grab: grab_container's brim in {time.monotonic() - t0:.1f} s: {brim.evidence}")
         return brim
+
+
+# ------------------------------------------------------------------ local GPU YOLO brim detector
+
+# One quarter turn counterclockwise (np.rot90): matches grab_container/camera.py so the brim
+# YOLO model always receives upright BGR images even when the wrist camera rolls with the gripper.
+_QUARTER = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+LOCAL_WARM_WAIT_S = 15.0  # warm() wait for startup model preload before continuing
+LOCAL_LOAD_WAIT_S = 30.0  # detect() wait if the model is still loading on GPU
+BRIM_WEIGHTS = "food_container_brim_seg.pt"
+
+
+def resolve_brim_weights(weights=None) -> Path:
+    """Path to the fine-tuned food_container_brim_seg.pt weights (installed share or repo tree)."""
+    if weights:
+        return Path(weights)
+    try:
+        from microwave_grab import brim_engine
+
+        p = Path(brim_engine.packaged_weights())
+        if p.is_file():
+            return p
+    except Exception:  # noqa: BLE001 -- fall back to source tree lookup
+        pass
+    caps = Path(__file__).resolve().parents[3]
+    for pkg in ("microwave_grab", "grab_container"):
+        p = caps / pkg / "models" / BRIM_WEIGHTS
+        if p.is_file():
+            return p
+    raise FileNotFoundError(f"could not locate {BRIM_WEIGHTS} in microwave_grab or grab_container")
+
+
+def load_brim_model(weights=None, engine_dir: str | None = None, log=lambda s: None):
+    """Load the YOLO brim segmentation model on GPU (TensorRT FP16 engine if built, else PyTorch)
+    and run a 1-frame dummy warmup so the first container grab has no CUDA JIT stall."""
+    wpath = resolve_brim_weights(weights)
+    if not wpath.is_file():
+        raise FileNotFoundError(f"brim weights not found: {wpath}")
+    t0 = time.monotonic()
+    lock = None
+    try:
+        from microwave_grab import brim_engine
+
+        edir = brim_engine.ENGINE_DIR if engine_dir is None else engine_dir
+        model = brim_engine.load(wpath, edir, log=log)
+        lock = brim_engine.LOCK
+    except ImportError:
+        from ultralytics import YOLO
+
+        model = YOLO(str(wpath), task="segment")
+    dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+    if lock is not None:
+        with lock:
+            model.predict(dummy, conf=0.5, retina_masks=True, verbose=False)
+    else:
+        model.predict(dummy, conf=0.5, retina_masks=True, verbose=False)
+    log(f"brim YOLO: loaded and warmed {wpath.name} in {time.monotonic() - t0:.2f} s")
+    return model
+
+
+class BrimModelLoader:
+    """Loads and GPU-warms the local YOLO brim model once in a background daemon thread at node
+    startup. Never raises on startup; any error is surfaced cleanly as NoDetector on demand."""
+
+    def __init__(self, load_fn=None, log=lambda s: None):
+        self._load_fn = load_brim_model if load_fn is None else load_fn
+        self._log = log
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._started = False
+        self._model = None
+        self._error = ""
+
+    def start(self) -> BrimModelLoader:
+        with self._lock:
+            if self._started:
+                return self
+            self._started = True
+        threading.Thread(target=self._run, name="brim_yolo_warm", daemon=True).start()
+        return self
+
+    def _run(self) -> None:
+        try:
+            self._model = self._load_fn(log=self._log)
+        except Exception as exc:  # noqa: BLE001 -- image without CUDA/ultralytics falls back cleanly
+            self._error = f"local brim YOLO unavailable: {exc}"
+            self._log(self._error)
+        finally:
+            self._ready.set()
+
+    def get(self, checkpoint=lambda: None, timeout_s: float = LOCAL_LOAD_WAIT_S):
+        """Return the loaded model, polling `checkpoint()` while waiting; raises NoDetector on
+        failure or timeout."""
+        self.start()
+        deadline = time.monotonic() + float(timeout_s)
+        while not self._ready.wait(POLL_S):
+            checkpoint()
+            if time.monotonic() > deadline:
+                raise NoDetector(f"local brim YOLO did not finish loading within {timeout_s:g} s")
+        if self._model is None:
+            raise NoDetector(self._error or "local brim YOLO failed to load")
+        return self._model
+
+
+def start_brim_preload(log=lambda s: None) -> BrimModelLoader:
+    """Start preloading the local YOLO brim model in the background (Capability.__init__)."""
+    return BrimModelLoader(log=log).start()
+
+
+class WristCameraAdapter:
+    """Adapts strategies.Wrist (ScannerWrist) to the camera interface grab_container.grasp's
+    detect_ring expects: upright BGR colour + aligned float32 depth (metres), intrinsics and
+    pose_in_base."""
+
+    def __init__(self, wrist):
+        self._wrist = wrist
+        self._turns: int | None = None
+        self._frame = None
+        self.stamp: int | None = None
+
+    def frame(self, timeout: float, after=None):
+        deadline = time.monotonic() + max(float(timeout), 0.0)
+        while True:
+            f = self._wrist.latest()
+            if (
+                f is not None
+                and f.color is not None
+                and f.depth is not None
+                and (after is None or f.stamp_ns > after)
+            ):
+                break
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.005)
+        if self._turns is None:
+            R = np.asarray(f.T_S_cam, dtype=float)[:3, :3]
+            self._turns = max(
+                range(4), key=lambda k: -(R @ np.linalg.matrix_power(_QUARTER, k))[2, 1]
+            )
+        self._frame = f
+        self.stamp = f.stamp_ns
+        rgb = np.asarray(f.color)
+        bgr = rgb[:, :, ::-1]  # WristFrame.color is RGB; YOLO / grab_container expects BGR
+        dm = np.asarray(f.depth, dtype=np.float32)
+        if dm.shape[:2] != bgr.shape[:2]:
+            import cv2
+
+            dm = cv2.resize(dm, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_NEAREST)
+        k = self._turns
+        return (
+            np.ascontiguousarray(np.rot90(bgr, k)),
+            np.ascontiguousarray(np.rot90(dm, k)),
+        )
+
+    def intrinsics(self):
+        if self._frame is None:
+            raise BrimNotFound("no wrist camera frame")
+        K = np.asarray(self._frame.K, dtype=float)
+        h, w = self._frame.color.shape[:2]
+        fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+        for _ in range(self._turns or 0):
+            fx, fy, cx, cy, w, h = fy, fx, cy, w - 1 - cx, h, w
+        return fx, fy, cx, cy
+
+    def pose_in_base(self, stamp=None):
+        if self._frame is None:
+            raise BrimNotFound("no wrist camera pose")
+        T = np.asarray(self._frame.T_S_cam, dtype=float)
+        R = T[:3, :3] @ np.linalg.matrix_power(_QUARTER, self._turns or 0)
+        return R, T[:3, 3].copy()
+
+
+class LocalBrim:
+    """In-process GPU YOLO brim detector running grab_container.grasp.detect_ring directly on
+    this capability's wrist camera frames (no cross-container call to grab_container)."""
+
+    def __init__(self, loader: BrimModelLoader | None = None, detect_fn=None, log=lambda s: None):
+        self._loader = loader if loader is not None else BrimModelLoader(log=log)
+        self._detect_fn = detect_fn
+        self._wrist = None
+        self.down = ""
+
+    def set_wrist(self, wrist) -> None:
+        self._wrist = wrist
+
+    def warm(self) -> None:
+        try:
+            self._loader.get(timeout_s=LOCAL_WARM_WAIT_S)
+        except NoDetector as e:
+            self.down = str(e)
+
+    def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
+        if self.down:
+            raise NoDetector(self.down)
+        if self._wrist is None or isinstance(self._wrist, NoWrist):
+            raise NoDetector("no wrist camera for local brim YOLO")
+        model = self._loader.get(checkpoint=checkpoint)
+        if self._detect_fn is not None:
+            detect_ring = self._detect_fn
+            abort_cls = ()
+        else:
+            try:
+                from grab_container import grasp
+            except ImportError as exc:
+                raise NoDetector(
+                    f"grab_container not installed for local brim YOLO: {exc}"
+                ) from exc
+            detect_ring = grasp.detect_ring
+            abort_cls = (grasp.Abort,)
+        t0 = time.monotonic()
+        cam = WristCameraAdapter(self._wrist)
+        try:
+            edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
+        except Exception as e:
+            if isinstance(e, abort_cls) or type(e).__name__ == "Abort":
+                raise BrimNotFound(str(e)) from e
+            raise
+        edge = np.asarray(edge, dtype=float)
+        r = float(ev.get("radius", BRIM_RADIUS_M))
+        y = math.radians(yaw_deg)
+        centre = np.array([edge[0] + r * math.cos(y), edge[1] + r * math.sin(y), edge[2]])
+        log(f"grab: local YOLO brim in {time.monotonic() - t0:.2f} s: {ev}")
+        return Brim(edge=edge, radius=r, centre=centre, evidence=dict(ev))
 
 
 # ------------------------------------------------------------------ geometry (pure)
@@ -439,6 +665,8 @@ class ContainerStrategy:
         if self.no_detector:
             return self._fallback(item, front, cfg, arm, ctx, log, above, self.no_detector)
         ctx.progress("detect", 0.0, f"{cls.capitalize()}: finding its brim")
+        if hasattr(self.detector, "set_wrist") and env is not None:
+            self.detector.set_wrist(env.wrist)
         try:
             brim = self.detector.detect(yaw0, ctx.checkpoint, log)
         except NoDetector as e:
@@ -478,8 +706,10 @@ class ContainerStrategy:
             + ("" if execute else " -- planned only")
         )
 
-        def located(*_a, **_k):  # grasp.grab's own camera read, answered by the node's detection
-            return point, "grab_container_node", None, brim.evidence
+        src = "local_brim_yolo" if isinstance(self.detector, LocalBrim) else "grab_container_node"
+
+        def located(*_a, **_k):  # grasp.grab's own camera read, answered by this detection
+            return point, src, None, brim.evidence
 
         empty = float(cfg["grab_container_empty_grip"])
 
@@ -617,9 +847,12 @@ def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
     return float(np.hypot(d[0], d[1]))
 
 
-def make(*, engine=None, execute=True, world=None, base_ok=None, **_) -> ContainerStrategy:
-    """The registry's (strategies.strategy_for): grab_container's brim through its node, called
-    from `engine`'s running action; microwave_grab's take-out when it has no detect_brim."""
+def make(
+    *, engine=None, execute=True, world=None, base_ok=None, log=lambda s: None, **_
+) -> ContainerStrategy:
+    """The registry's (strategies.strategy_for): local GPU YOLO brim detector (preloaded on
+    `engine.fpm_brim_loader` at startup); falls back to microwave_grab's take-out if unavailable."""
+    loader = getattr(engine, "fpm_brim_loader", None)
     return ContainerStrategy(
-        GrabContainerBrim(engine=engine), execute=execute, world=world, base_ok=base_ok
+        LocalBrim(loader=loader, log=log), execute=execute, world=world, base_ok=base_ok
     )

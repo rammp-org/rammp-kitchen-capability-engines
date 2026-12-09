@@ -827,6 +827,11 @@ class Capability(UiGoalRetry, CapabilityEngine):
             bool(self.fpm_cfg["feed_draw_worker"]) and self.fpm_cfg["ui_overlay_hz"] > 0,
             self.get_logger(),
         )
+        # Local GPU YOLO brim detector (strategies/container.py): preloaded and warmed in the
+        # background at startup so container grabs find it ready with no cross-container call.
+        self.fpm_brim_loader = (
+            None if self.mock else container_strategy.start_brim_preload(self.get_logger().info)
+        )
         from rammp_perception_interfaces.msg import ObjectDetections
         from rammp_perception_interfaces.srv import Detect
         from rclpy.callback_groups import ReentrantCallbackGroup

@@ -16,7 +16,10 @@
 # wrist overlay need ui_bridge). Its arm messages are the arm driver's, so self.arm
 # speaks them exactly. rammp_curobo_interfaces it does not carry. Same base as
 # microwave_place, whose take-out this image runs.
-FROM ghcr.io/rammp-org/rammp-base:2.4.0-jp6
+# rammp-cuda, not rammp-base: local YOLO brim segmentation (strategies/container.py, LocalBrim)
+# runs on the Jetson's GPU (the image ships CUDA 12.6 and the Jetson builds of torch 2.10.0 /
+# torchvision 0.25.0).
+FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
 
 WORKDIR /module_ws
 
@@ -26,6 +29,13 @@ WORKDIR /module_ws
 # base; scipy comes from rosdep (capability_engine's package.xml). Its own layer,
 # before the COPYs, so editing code never recompiles it.
 RUN pip install --no-cache-dir pybullet==3.2.7
+
+# Local YOLO brim segmentation (strategies/container.py, LocalBrim): ultralytics pinned to the
+# same version as grab_container/microwave_grab; hold the base's Jetson CUDA torch/torchvision/numpy.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
+    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
+    && rm /tmp/keep.txt
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
@@ -37,9 +47,9 @@ COPY capability_engine/ src/capability_engine/
 COPY shared/capability_ui/ src/capability_ui/
 # The feed's drawing (annotate.py, shelf_io.py): the demo's UI toolkit, vendored (shared/ramms_ui_tools/SOURCE)
 COPY shared/ramms_ui_tools/ src/ramms_ui_tools/
-# Grab runs grab_container's grab_can and microwave_grab's take-out as libraries (shelf_grab.py): their packages
-# are built here too. Neither needs the GPU for this: the can's grasp point and the container's rim come from shelf
-# view's own scan (no YOLO, no TensorRT, no GPD), so the image stays on rammp-base.
+# Grab runs grab_container's grab_can/detect_ring and microwave_grab's take-out/brim_engine as
+# libraries (shelf_grab.py, strategies/container.py): their packages (including the trained
+# food_container_brim_seg.pt YOLO weights) are built here too.
 COPY capabilities/grab_container/ src/grab_container/
 COPY capabilities/microwave_grab/ src/microwave_grab/
 # The cup's grab runs the RAMMP drinking task's handle finder and grasp poses as a library (cup_grab.py):

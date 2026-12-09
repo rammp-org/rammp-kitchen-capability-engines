@@ -82,7 +82,9 @@ def test_thread_excepthook_logs_unhandled_thread_exception():
         t.start()
         t.join(timeout=2.0)
         assert not t.is_alive()
-        assert any("test_crash_worker" in m and "ValueError: worker crashed" in m for m in log.errors)
+        assert any(
+            "test_crash_worker" in m and "ValueError: worker crashed" in m for m in log.errors
+        )
     finally:
         threading.excepthook = prev
 
@@ -333,9 +335,7 @@ def test_pipeline_overshoot_rechecks_route_from_real_position_and_logs_honestly(
     prepared(r)
     backed = []
     r.a._direct_drive = lambda item, fwd, q0, need: (
-        types.SimpleNamespace(
-            chair_progress=lambda: 0.108, grab_window=lambda: (0.036, 0.076)
-        ),
+        types.SimpleNamespace(chair_progress=lambda: 0.108, grab_window=lambda: (0.036, 0.076)),
         "overshot",
     )
     r.a._wheels_back = lambda f, item, done, home=False, front=None, remaining=None: 0.0
@@ -351,9 +351,7 @@ def test_pipeline_overshoot_rechecks_route_from_real_position_and_logs_honestly(
     r2 = rig(monkeypatch, strategy=Strategy(dx=0.10), base=True)
     prepared(r2)
     r2.a._direct_drive = lambda item, fwd, q0, need: (
-        types.SimpleNamespace(
-            chair_progress=lambda: 0.108, grab_window=lambda: (0.036, 0.076)
-        ),
+        types.SimpleNamespace(chair_progress=lambda: 0.108, grab_window=lambda: (0.036, 0.076)),
         "overshot",
     )
     r2.a.pipeline._chair_back = lambda f, item: backed.append(f.chair_progress())

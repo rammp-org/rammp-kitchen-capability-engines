@@ -478,7 +478,7 @@ def test_with_detect_brim_the_take_out_is_not_used():
 
 def test_without_an_engine_the_brim_is_refused_not_crashed():
     det = ct.make().detector
-    with pytest.raises(ct.NoDetector, match="no engine"):
+    with pytest.raises(ct.NoDetector, match="no wrist camera|no engine"):
         det.detect(0.0, lambda: None, lambda m: None)
 
 

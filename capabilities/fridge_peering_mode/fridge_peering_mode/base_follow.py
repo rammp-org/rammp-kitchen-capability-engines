@@ -58,7 +58,8 @@ from . import chair_fence as cf
 from .obstacles import fridge_boxes
 from .safe_cb import safe_callback
 
-EE_STALE_S = 0.1
+# 2026-12-09 Jetson load: /ee_state jitter hit 0.11 s and aborted a healthy move-out at 0.10 s
+EE_STALE_S = 0.3
 ODOM_STALE_S = 0.25
 ODOM_WAIT_S = 2.0
 STILL_S = 0.3  # the arm still this long at the line's start before the line is fixed
