@@ -946,6 +946,11 @@ class ApproachViews:
         # flattened) between DIRECT_LEVEL_FROM and _TO of the way and held; every 5 mm the chain's local IK, knot to knot
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
         tools = lv.cameras(path_q) @ T_cam_G
+        # run 9: to can_centre the fingers closed on nothing (0.97); the guided path's end had
+        # the can between them, its tool point 8 cm lower and 2 cm nearer than can_centre. The
+        # route ends at the guided end, moved by the can's offset from where it was guided
+        p_t = tools[-1][:3, 3] + (p_t - np.asarray(DIRECT_PATH_CAN, dtype=float))
+        log.info(f"direct: the route's end (the guided end, moved with the can): {np.round(p_t, 3).tolist()}")
         m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
         pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3], p_t])
         seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
