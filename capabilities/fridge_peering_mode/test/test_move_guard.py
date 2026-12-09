@@ -497,18 +497,18 @@ def test_a_tie_on_camera_shift_looks_again_from_the_next_candidate_not_the_same_
     assert "back to another look-at, the c6 goal" in label
 
 
-def test_a_ride_refused_at_the_fridge_runs_the_approach_again_from_the_other_look_at(
-    fake_body, monkeypatch
-):
-    """The session: the line from the look-at clears, but the arm riding with the chair meets the
-    door (cuRobo's spheres, the grab's start test) before the grab reaches the item: once, back to
-    the next look-at and the whole approach again from there; refused again, nothing more."""
+def _session_with_tied_lookats(fake_body, monkeypatch, ride_b, window=(0.0, 0.22)):
+    """An ApproachViews session on twin run 28's tied look-ats (_tied_lookats), every check faked:
+    the line from any look-at clears; the arm riding with the chair from look-at joints q meets
+    the door at ride_b(q) (cuRobo's spheres, the grab's start test). (a, v, c6, item, executed,
+    rides): rides the look-at each ride was checked from (q[1] names it), in order."""
     from test_approach import CFG
 
     raw, arm, log = guarded(fake_body)
     raw.ee_state = lambda: types.SimpleNamespace(position=(0.5, 0.0, 0.4), orientation=(0, 0, 0, 1))
     executed, rides = [], []
     v, c6 = _tied_lookats(arm, executed)
+    raw.raw_joints = lambda: np.asarray(v.lookat_chosen.q, dtype=float)
     v._lookup = lambda a, b: np.eye(4)
     v._cfg = {}
     line = types.SimpleNamespace(s_end=0.38, at=lambda s: np.array([0.5, 0.0, 0.4]))
@@ -516,23 +516,27 @@ def test_a_ride_refused_at_the_fridge_runs_the_approach_again_from_the_other_loo
     monkeypatch.setattr(bf.ap, "chair_room", lambda *a: (0.4, "approach_base_max_m"))
     monkeypatch.setattr(bf.ap, "chair_yaw_ok", lambda *a: "")
     monkeypatch.setattr(bf.ap, "pregrasp_b", lambda *a: 0.38)
-    q = np.zeros(7)
     monkeypatch.setattr(
-        bf.ap, "corridor", lambda *a, **k: types.SimpleNamespace(
-            ok=True, s_max=0.38, joints=[(0.0, q), (0.38, q + 0.1)], min_clear=0.03, where="",
-            why="")
+        bf.ap, "corridor", lambda line, s0, p, ik, *a, **k: types.SimpleNamespace(
+            ok=True, s_max=0.38, joints=[(0.0, ik.seed), (0.38, ik.seed)], min_clear=0.03,
+            where="", why="")
     )  # fmt: skip
+    names = {round(float(g.q[1]), 2): g.name for g, *_ in v.lookat_ranked}
 
     def ride_check(q, b, clearance, min_clear):
-        rides.append(v.lookat_chosen.name)
-        why = "arm_bracelet_link vs fridge_peering_door 23 mm in cuRobo's spheres 0.0 cm"
-        return types.SimpleNamespace(b_max=0.0, why=why, min_clear=0.0, where="")
+        rides.append(names[round(float(q[1]), 2)])
+        why = "arm_bracelet_link vs fridge_peering_door 19 mm in cuRobo's spheres 1.9 cm"
+        return types.SimpleNamespace(b_max=ride_b(q), why=why, min_clear=0.0, where="")
 
     monkeypatch.setattr(bf.ap, "ride_check", ride_check)
 
     class Corridor:
-        def __init__(self, *a, **k):
-            self.ik, self.clearance = None, None
+        def __init__(self, front, cfg, u, seed, *a, **k):
+            self.ik = types.SimpleNamespace(seed=np.asarray(seed, dtype=float))
+            self.clearance = None
+
+        def tool_pose(self, q):
+            return np.array([0.5, 0.0, 0.4]), np.eye(3)
 
         def close(self):
             pass
@@ -544,13 +548,66 @@ def test_a_ride_refused_at_the_fridge_runs_the_approach_again_from_the_other_loo
     a.base_frame, a.min_clear, a.forearm = "base_link", 0.02, ()
     a.guard = types.SimpleNamespace(forearm_goal_m=0.045)
     a._target = lambda item: (np.array([0.9, 0.0, 0.4]), None)
-    a._window = lambda item, fwd, room, above: (0.0, 0.22, "")
+    a._window = lambda item, fwd, room, above: (window[0], window[1], "")
     a._with_grab_start = lambda item, fwd, above: (lambda c: c)
     item = Item("food_container_1", "food container", 0.9, (0.9, 0.0, 0.4), (0.1, 0.15, 0.08),
                 0.2, 0.0, 0.0, -0.04, (0, 0, 1, 1), 0)  # fmt: skip
+    return a, v, c6, item, executed, rides
+
+
+def test_a_ride_refused_at_the_fridge_runs_the_approach_again_from_the_other_look_at(
+    fake_body, monkeypatch
+):
+    """The session: the line from the look-at clears, but the arm riding with the chair meets the
+    door (cuRobo's spheres, the grab's start test) before the grab reaches the item: once, back to
+    the next look-at and the whole approach again from there; refused again, nothing more."""
+    a, v, c6, item, executed, rides = _session_with_tied_lookats(
+        fake_body, monkeypatch, lambda q: 0.0
+    )
     assert a.grab(item) is None
-    assert rides == ["c4a", "c6"] and len(executed) == 1
+    # every tied look-at's ride as deep (none deeper): this one, then the refusal's re-look
+    assert rides == ["c4a", "c6", "c2", "c4a", "c6"] and len(executed) == 1
     assert "meets the fridge before the grab reaches" in a._v.grab_why
+
+
+def test_grab_goes_first_to_the_tied_look_at_the_chair_rides_deepest_from(fake_body, monkeypatch):
+    """Twin run 33 (6e92832): candidate 4 chosen (tied with 6 and 2 on 0.05 m); its ride stopped
+    at the door with the chair 16-17 cm in, and the pre-grasp from there was 9.5-9.8 cm from the
+    lap. Candidate 6's ride (run 31) went 28 cm. At Grab, before anything moves, the rides from the
+    tied look-ats are checked and the arm goes to the deepest one first, then the approach."""
+    deep = {0.05: 0.20, 0.04: 0.33, 0.03: 0.10}  # c4a, c6, c2 (q[1])
+    a, v, c6, item, executed, rides = _session_with_tied_lookats(
+        fake_body, monkeypatch, lambda q: deep[round(float(q[1]), 2)], window=(0.35, 0.40)
+    )
+    assert a.grab(item) is None  # the fake's window needs 35 cm: refused after the re-look
+    ((plan, label),) = executed
+    assert np.allclose(plan.q[-1], c6.q) and v.lookat_chosen is c6
+    assert "back to another look-at, the c6 goal" in label
+    assert rides == ["c4a", "c6", "c2", "c6"]  # checked from each, then the approach from c6
+    lines = [m for _, m in a._log.lines]
+    assert any("the chair goes 30.0 cm in from it, 17.0 from this one" in m for m in lines)
+    assert any("from look-at candidate 2, the c2 goal" in m and "7.0 cm in" in m for m in lines)
+
+
+def test_grab_stays_at_its_look_at_when_no_tied_one_rides_deeper(fake_body, monkeypatch):
+    """Within DEEPER_LOOKAT_M the chosen look-at stays: no move before the approach."""
+    deep = {0.05: 0.20, 0.04: 0.205, 0.03: 0.10}
+    a, v, c6, item, executed, rides = _session_with_tied_lookats(
+        fake_body, monkeypatch, lambda q: deep[round(float(q[1]), 2)], window=(0.35, 0.40)
+    )
+    a.grab(item)
+    assert rides[:4] == ["c4a", "c6", "c2", "c4a"]
+
+
+def test_look_at_ties_on_camera_shift_rank_by_joint_travel_whatever_the_scan_start():
+    """Twin runs 31 and 33 at one park: candidates 4 and 6 both "0.05 m" shifted, ranked 6 then 4
+    in one and 4 then 6 in the other (fractions of a mm apart). Rounded to SHIFT_TIE_M the tie is
+    broken by joint travel, the same way every time."""
+    c4 = lvl.Goal("c4", np.zeros(7), 0.068, math.radians(22), 0.0500004, True)
+    c6 = lvl.Goal("c6", np.zeros(7), 0.067, math.radians(41), 0.0499996, True)
+    c0 = lvl.Goal("c0", np.zeros(7), 0.07, math.radians(50), 0.0, True)
+    for order in ([c4, c6, c0], [c6, c4, c0], [c0, c6, c4]):
+        assert [g.name for g in sorted(order, key=lambda g: g.key())] == ["c0", "c4", "c6"]
 
 
 def test_joint_paths_end_where_asked_and_move_first_joints_first():

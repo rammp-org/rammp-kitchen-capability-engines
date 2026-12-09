@@ -269,8 +269,9 @@ hooks in `node.py` and `shelf_view._grab`.
   from `home_joints_rad` and from `lookat_seed_joints_rad` (the c904d3b look-at, 80 mm from the
   armrest bracket), then the plain local IK; a goal too near the user, or under 4.5 cm from the
   forearm, is dropped before it is planned. Every candidate's goals are ranked together: those at least 1 cm past the
-  forearm's floor (5.5 cm) by the least camera shift, then the least joint travel (the forearm
-  further off does not rank); the rest after them, the furthest from the forearm first. The
+  forearm's floor (5.5 cm) by the least camera shift (to the cm: twin runs 31 and 33, one park,
+  ranked candidates 4 and 6, both 0.05 m, in opposite orders), then the least joint travel (the
+  forearm further off does not rank); the rest after them, the furthest from the forearm first. The
   chosen goal's distance to the forearm is logged. For each in turn, the first path that passes
   the body check is run, exactly as checked: cuRobo's `plan_to_joints` to it, else a joint path
   to it clear of the fridge's boxes; then cuRobo's own IK's plan at each candidate. Twin 64df8af:
@@ -285,7 +286,13 @@ hooks in `node.py` and `shelf_view._grab`.
   chair, still be refused for the fridge's boxes, the arm goes back once, by a checked joint plan,
   to the best-ranked goal of another candidate no more shifted (a tie included: twin run 28,
   candidates 4 and 6 both 0.05 m, the ride from 4's line refused at the door, 6's line clear in
-  run 26) and the approach starts again from there (logged). The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
+  run 26) and the approach starts again from there (logged). Before that, at Grab, before
+  anything moves (with the chair driving in): the line and the ride are checked on the sim from
+  this look-at and from each tied one, and the arm goes first, once, to the one the chair goes
+  deepest from (by 1 cm or more), since the look-at is chosen before any item is known and the
+  ride's depth decides how far the pre-grasp move reaches back toward the lap (twin run 33:
+  candidate 4's ride stopped at the door with the chair 16.1 cm in and every pre-grasp was 9.5 to
+  9.8 cm from the lap; run 31, candidate 6 at the same park, 28.1 cm). The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
   driver's preset; the back-off is to a local IK goal. Every path is checked with its
   free-spinning joints stepping the short way from point to point, as the driver turns them, and a
   step near half a turn (over 170 deg) is refused (twin c904d3b: the sim's IK gave the line's end

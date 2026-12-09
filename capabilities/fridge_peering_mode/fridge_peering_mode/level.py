@@ -280,6 +280,15 @@ CUROBO_IK = "cuRobo's IK goal, checked"
 # forearm, 8.2 cm, was the camera shifted 10 cm to the hinge side, and the line from it to the can
 # passed 1.0 cm from the door)
 FOREARM_RANK_MARGIN_M = 0.01
+# camera shifts this close rank as one (Goal.key): the candidates sit 0, max_shift / 2 or max_shift
+# from where the scan ended, and that start differs by fractions of a mm from run to run (twin runs
+# 31 and 33 at the same park: candidate 6 first, then candidate 4, both "0.05 m")
+SHIFT_TIE_M = 0.01
+
+
+def shift_rank(shift: float) -> float:
+    """The camera shift as ranked: rounded to SHIFT_TIE_M."""
+    return round(float(shift) / SHIFT_TIE_M) * SHIFT_TIE_M
 
 
 @dataclass
@@ -293,8 +302,8 @@ class Goal:
 
     def key(self):
         if self.roomy:
-            return (0, self.shift, self.travel)
-        return (1, -self.forearm_m, self.shift, self.travel)
+            return (0, shift_rank(self.shift), self.travel)
+        return (1, -self.forearm_m, shift_rank(self.shift), self.travel)
 
 
 def rank_goals(arm, lv, T_S_cam, start, seeds=(), shift=0.0) -> tuple[list, list]:

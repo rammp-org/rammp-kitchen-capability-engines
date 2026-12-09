@@ -71,6 +71,9 @@ CARRY_TILT_DEG = 10.0  # the carry's move: the held item tilts at most this off 
 CARRY_JOINT_SPEED_RAD_S = 0.4  # the carry's joint line (no cuRobo plan): its largest joint's pace
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
+DEEPER_LOOKAT_M = (
+    0.01  # a tied look-at is gone back to when the chair goes this much deeper from it
+)
 PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
@@ -567,6 +570,11 @@ class SimCorridor:
         self.seed = np.asarray(q, dtype=float)
         return self.seed
 
+    def tool_pose(self, q):
+        """The tool frame's (position, rotation matrix) at joints q, on the sim (its FK)."""
+        pos, quat = self.sim.tool_pose(self.scene, self.rb, np.asarray(q, dtype=float))
+        return np.asarray(pos, dtype=float), Rotation.from_quat(quat).as_matrix()
+
     def clearance(self, q, b):
         if self._at != b:
             for (body, _), (pos, quat) in zip(self.bodies, self.poses, strict=True):
@@ -654,34 +662,34 @@ class ApproachViews:
         self._relooked = False
         return self._session(item)
 
-    def _relook(self, why: str) -> bool:
-        """Once per grab, when the way to the intermediate or the ride with the chair is refused
-        for the fridge's boxes: back to another look-at camera pose no more shifted than this one
-        (arm_views' ranking: the least camera shift, then its rank; ties included, a goal of the
-        same candidate left out: the line holds the camera's orientation, which the candidate
-        sets), by a checked joint plan, for the line from there. Twin a11a104: from the look-at
-        shifted 10 cm to the hinge side the line passed 1.0 cm from the door; twin run 28
-        (185af02): candidate 4 tied candidate 6 on 0.05 m and ranked first, and the ride from its
-        line had the bracelet 23 mm off the door in cuRobo's spheres; candidate 6's line works
-        (run 26). True if it moved."""
+    def _tied_lookats(self) -> list:
+        """[(k, Goal)]: the best-ranked goal of each other look-at candidate no more shifted than
+        the chosen one (arm_views' ranking, level.shift_rank: ties included), in rank order; a goal
+        of the same candidate left out (the line holds the camera's orientation, which the
+        candidate sets)."""
+        from . import level as lvl
+
+        v = self._v
+        cur = getattr(v, "lookat_chosen", None)
+        if cur is None:
+            return []
+        ranked = getattr(v, "lookat_ranked", [])
+        k_cur = next((k for g, k, *_ in ranked if g is cur), None)
+        out, seen = [], {k_cur}
+        for g, k, *_ in ranked:
+            if g is cur or k in seen or lvl.shift_rank(g.shift) > lvl.shift_rank(cur.shift):
+                continue
+            seen.add(k)
+            out.append((k, g))
+        return out
+
+    def _to_lookat(self, g, why: str) -> bool:
+        """To look-at goal g by a checked joint plan (level.plan_lookat, the guard's); True if it
+        moved (lookat_chosen is g then)."""
         from . import level as lvl
         from .obstacles import fridge_boxes
 
         v, log = self._v, self._log
-        cur = getattr(v, "lookat_chosen", None)
-        if getattr(self, "_relooked", True) or cur is None or "fridge_peering_" not in why:
-            return False
-        self._relooked = True
-        ranked = getattr(v, "lookat_ranked", [])
-        k_cur = next((k for g, k, *_ in ranked if g is cur), None)
-        others = [
-            g
-            for g, k, *_ in ranked
-            if g is not cur and (k_cur is None or k != k_cur) and g.shift <= cur.shift + 1e-6
-        ]
-        if not others:
-            return False
-        g = min(others, key=lambda g: g.shift)  # min is stable: the best ranked at that shift
         plan = lvl.plan_lookat(
             v._arm, v._level, None, None, v._arm.raw_joints(), fridge_boxes(v._front, self._cfg),
             v._lookat_speed_scale(), log, free_ik=False, goals=[g], curobo_ik=False,
@@ -690,11 +698,110 @@ class ApproachViews:
             log.info(f"approach: no checked move back to {lvl.goal_text(g)}: {plan.message}")
             return False
         label = f"approach: back to another look-at, {lvl.goal_text(g)}"
-        log.info(f"{label}: the way to the intermediate was refused ({why})")
+        log.info(f"{label}: {why}")
         with self._labelled("plan", label):
             v._execute(plan, label, v._lookat_speed_scale())
         v.lookat_chosen = g
         return True
+
+    def _relook(self, why: str) -> bool:
+        """Once per grab, when the way to the intermediate or the ride with the chair is refused
+        for the fridge's boxes: back to another look-at camera pose no more shifted than this one
+        (_tied_lookats: the least camera shift, then its rank), by a checked joint plan, for the
+        line from there. Twin a11a104: from the look-at shifted 10 cm to the hinge side the line
+        passed 1.0 cm from the door; twin run 28 (185af02): candidate 4 tied candidate 6 on 0.05 m
+        and ranked first, and the ride from its line had the bracelet 23 mm off the door in
+        cuRobo's spheres; candidate 6's line works (run 26). True if it moved."""
+        from . import level as lvl
+
+        if getattr(self, "_relooked", True) or "fridge_peering_" not in why:
+            return False
+        others = self._tied_lookats()
+        if not others:
+            return False
+        self._relooked = True
+        _, g = min(others, key=lambda kg: lvl.shift_rank(kg[1].shift))  # stable: rank order
+        return self._to_lookat(g, f"the way to the intermediate was refused ({why})")
+
+    def _ride_depth(self, item, q, fwd, target, b_max, ride_clear) -> tuple[float, str]:
+        """(b, how): how far in the chair would stop (as _session works it out: the gripper at the
+        pre-grasp distance, the grab's window, MARGIN_COLLISION_M short of where the arm riding
+        with the chair meets the fridge) if the approach started from look-at joints q, by the
+        straight line; -inf when that line can't be followed. Checked on the sim, nothing moved."""
+        v = self._v
+        check = SimCorridor(
+            v._front, self._cfg, fwd, q, self.min_clear, self.forearm,
+            getattr(v, "_level", None), self.guard.forearm_goal_m,
+        )  # fmt: skip
+        try:
+            p_tool, R_tool = check.tool_pose(q)
+            line, why = ap.intermediate_line(p_tool, R_tool, target, v._front, self.p)
+            if line is None:
+                return -math.inf, f"no line ({why})"
+            c = ap.corridor(line, 0.0, self.p, check.ik, check.clearance, self.min_clear, b_max=0.0)
+            if not (c.ok and c.s_max >= line.s_end - 0.005):
+                return -math.inf, f"the line can't be followed ({c.why or 'IK lost along it'})"
+            ride = ap.ride_check(
+                c.joints[-1][1], b_max + cf.MARGIN_COLLISION_M, ride_clear(check.clearance),
+                self.min_clear,
+            )  # fmt: skip
+        finally:
+            check.close()
+        b_ready = max(
+            0.0, ap.pregrasp_b(v._front, line.at(line.s_end), target, fwd, self.p.pregrasp)
+        )
+        b_contact = ride.b_max if ride.why else math.inf
+        b = min(b_ready, b_max, b_contact - cf.MARGIN_COLLISION_M)
+        return b, f"the chair stops {b * 100:.1f} cm in" + (
+            f" ({ride.why})" if b == b_contact - cf.MARGIN_COLLISION_M else ""
+        )
+
+    def _deeper_lookat(self, item, fwd, target, above, b_max) -> bool:
+        """At Grab, before anything moves, with the chair driving in: the line and the ride from
+        this look-at and from each tied one (_tied_lookats), checked on the sim (_ride_depth); back
+        to the one the chair goes deepest from (by DEEPER_LOOKAT_M; else this one, then the rank),
+        once per grab. The look-at is chosen at the scan, before any item is known; how deep the
+        chair can go decides how far the pre-grasp move reaches back toward the lap (twin run 33,
+        6e92832: candidate 4's ride stopped at 16.1 cm for the bracelet at the door, every
+        pre-grasp 9.5-9.8 cm from the lap; run 31, candidate 6 at the same park: 28.1 cm). True
+        if it moved."""
+        from . import level as lvl
+
+        v, log = self._v, self._log
+        cur = getattr(v, "lookat_chosen", None)
+        if getattr(self, "_relooked", True) or cur is None or not self.p.base_enabled:
+            return False
+        others = self._tied_lookats()
+        if not others:
+            return False
+        ride_clear = self._with_grab_start(item, fwd, above)
+        q_cur = np.asarray(v._arm.raw_joints(), dtype=float)
+        tries = [(None, cur, q_cur)] + [(k, g, np.asarray(g.q, dtype=float)) for k, g in others]
+        depths = []
+        for k, g, q in tries:
+            if hasattr(v, "_ctx"):
+                v._ctx.checkpoint()
+            b, how = self._ride_depth(item, q, fwd, target, b_max, ride_clear)
+            depths.append(b)
+            log.info(
+                "approach: from "
+                + ("this look-at" if k is None else f"look-at candidate {k}")
+                + f", {lvl.goal_text(g)}: {how}"
+            )
+        best = max(range(len(tries)), key=lambda i: (depths[i], -i))
+        if best == 0 or depths[best] < depths[0] + DEEPER_LOOKAT_M:
+            return False
+        self._relooked = True
+        _, g, _ = tries[best]
+        return self._to_lookat(
+            g,
+            f"the chair goes {depths[best] * 100:.1f} cm in from it, "
+            + (
+                f"{depths[0] * 100:.1f} from this one"
+                if math.isfinite(depths[0])
+                else "this one's line can't be followed"
+            ),
+        )
 
     def _refused(self, why: str, note: str = "") -> None:
         """A refusal for shelf view: `why` logged and its grab_why; the panel's note `note`, else
@@ -750,6 +857,9 @@ class ApproachViews:
                 log.info(f"approach: {shelf_grab.above_note(item, v._front, self._cfg, above)}")
             self._refused(f"the grab can't reach it: {why}; {room_why}")
             return None
+        # a tied look-at the chair goes deeper from: there first, and the approach from there
+        if self._deeper_lookat(item, fwd, target, above, b_max):
+            return self._session(item)
         # 3 checked on the sim before anything moves: the line, then the arm riding with the
         # chair (its joints held at the line's end) as the chair drives in to b_max
         q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at: where back returns
