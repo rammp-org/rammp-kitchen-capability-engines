@@ -142,7 +142,8 @@ BACK_OFF_M = 0.20
 # --- what differs per appliance ---
 MAKE_DETECTOR = None  # () -> the detector (perception.HandleDetector's detect()); one per detect_handle
 FIND_HINGE = None  # hinge_detected(...) or hinge_measured(...)
-HANDLE_SOURCE = "depth"  # the node's handle_source: "depth" (what sticks out of the door) or "sam3" (SAM 3's mask)
+HANDLE_SOURCE = "depth"  # the node's handle_source: "depth" (what sticks out of the door), "sam3" (SAM 3's mask) or
+#   "model" (the detector's own learned model, its model_handle_mask; a look it finds no handle on goes to SAM 3)
 SAM3_ELSE_DEPTH = False  # handle_source "sam3": a look SAM 3 gives no mask for takes the handle from depth instead
 PLACEMENT_NOTE = None  # (handle, door normal, start joints) -> how to place the appliance, printed after detection and
 #   added to the refusals. None: nothing
@@ -416,8 +417,16 @@ def detect_handle(mock=False):
 
     def look(tag):
         for attempt in range(1, MAX_EMPTY_RETRIES + 1):
-            instances, source = None, HANDLE_SOURCE
-            if source == "sam3" and hasattr(cam, "sam3_detect"):
+            instances, source, own = None, HANDLE_SOURCE, None
+            if source == "model":  # the detector's own model, on the newest frame
+                f = cam.grab()
+                own = detector.model_handle_mask(f)
+                if own is None:
+                    say(f"  no handle from the detector's model on look {tag}: SAM 3's")
+                    source = "sam3"
+            if own is not None:
+                pass
+            elif source == "sam3" and hasattr(cam, "sam3_detect"):
                 # SAM 3 segments the newest image when asked: detect on that very frame (its depth, its camera pose)
                 instances, f = cam.sam3_detect()
                 if f is None and SAM3_ELSE_DEPTH:
@@ -435,8 +444,10 @@ def detect_handle(mock=False):
                 # handle_source "sam3": SAM 3 masks the handle on the wrist image (the door still comes from depth).
                 # A detector with pick_handle_mask chooses among SAM 3's instances (with the frame: its depth); else the
                 # best-scoring one
-                mask = None
-                if instances is not None:  # SAM 3's instances on this frame (sam3_detect)
+                mask = own
+                if own is not None:
+                    pass
+                elif instances is not None:  # SAM 3's instances on this frame (sam3_detect)
                     if hasattr(detector, "pick_handle_mask"):
                         mask = detector.pick_handle_mask(instances, f)
                     elif instances:  # the best-scoring, as sam3_handle_mask

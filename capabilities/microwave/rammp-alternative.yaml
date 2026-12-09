@@ -58,10 +58,15 @@ params:
   # microwave's box. "" = the scene camera's door (scene_detections_topic) instead.
   box_topic: ""  # /perception/object_detections_3d to use boxer
   box_class: microwave
-  # Where the handle comes from: sam3 (SAM 3's mask of it, from sam3_service; the handle from depth
-  # when SAM 3 gives no mask) or depth (the vertical bar standing out of the door plane, alone).
-  handle_source: sam3
+  # Where the handle comes from: model (the learned detector; a look it finds no handle on is SAM 3's),
+  # sam3 (SAM 3's mask of it, from sam3_service; the handle from depth when SAM 3 gives no mask) or
+  # depth (the vertical bar standing out of the door plane, alone).
+  handle_source: model
   sam3_service: /perception/sam3/detect
+  # The learned detector's weights ("": the image's) and where its TensorRT engine is kept, built once
+  # per robot with `ros2 run microwave build_handle_engine` (none built: it runs on torch).
+  handle_model_path: ""
+  handle_engine_dir: /microwave_data/engines
   # The robot's arm presets (the arm driver's file): its presets.home is where the open's way back from
   # the door ends, in one blended motion. Not there: it ends over the door and go_to_preset goes home.
   arm_presets: /config/robot/arm_presets.yaml

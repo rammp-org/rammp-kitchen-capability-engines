@@ -17,6 +17,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
 """
 
 import math
+import threading
 
 import rammp_arm
 import yaml
@@ -28,7 +29,7 @@ from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import close_door, open_door, recording, ui_text
+from . import close_door, handle_model, open_door, recording, ui_text
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -83,12 +84,18 @@ PARAMS = {
     # box wasn't accurate enough on snorlax) = the scene camera places the view pose.
     "box_topic": "",
     "box_class": "microwave",
-    # where the handle comes from. "sam3": SAM 3's mask of it on the wrist image (sam3_service) -- of its handle
+    # where the handle comes from. "model": the learned detector's mask of it (handle_model: a TensorRT engine from
+    # handle_engine_dir, else torch), with the door fitted to the points on its mask of the microwave; a look it
+    # finds no handle on is SAM 3's. "sam3": SAM 3's mask of it on the wrist image (sam3_service) -- of its handle
     # instances the one on its mask of the microwave -- with the door fitted to the points on the microwave's mask;
     # a look SAM 3 gives no mask for takes the handle from depth. "depth": the vertical bar standing out of the door
     # plane, alone (12-08 on gen_1_5: it took the cabinet's side panel beside the microwave for the handle)
-    "handle_source": "sam3",
+    "handle_source": "model",
     "sam3_service": "/perception/sam3/detect",
+    # handle_source "model": its weights ("": those installed with the package), and where its TensorRT engine is
+    # kept (`ros2 run microwave build_handle_engine` builds it, once per robot; "" or none built: torch)
+    "handle_model_path": "",
+    "handle_engine_dir": handle_model.ENGINE_DIR,
     # the robot's arm presets, the arm driver's own file (ROS params format): its presets.home is where the open's
     # way back from the door ends, in the same blended motion (open_door.HOME_JOINTS). Not there, or with no
     # presets.home of seven angles: the way back ends over the door and the driver's go_to_preset goes home from it
@@ -299,12 +306,16 @@ class Capability(CapabilityEngine):
             if open_door.HOME_JOINTS is not None
             else f"no presets.home in {self.cfg['arm_presets']}: the open goes home from over the door (go_to_preset)"
         )
-        if self.cfg["handle_source"] not in ("depth", "sam3"):
-            raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
+        if self.cfg["handle_source"] not in ("depth", "sam3", "model"):
+            raise ValueError(f"handle_source must be 'depth', 'sam3' or 'model', not {self.cfg['handle_source']!r}")
+        handle_model.WEIGHTS_PATH = self.cfg["handle_model_path"]
+        handle_model.ENGINE_AT = self.cfg["handle_engine_dir"]
+        if self.cfg["handle_source"] == "model" and not self.mock:
+            threading.Thread(target=self._warm_handle_model, daemon=True).start()
         shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], SAM3_ELSE_DEPTH=True)
         # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
         self.sam3 = None
-        if self.cfg["handle_source"] == "sam3" and not self.mock:
+        if self.cfg["handle_source"] in ("sam3", "model") and not self.mock:
             from rammp_perception_interfaces.srv import Detect
             from rclpy.callback_groups import ReentrantCallbackGroup
 
@@ -323,6 +334,14 @@ class Capability(CapabilityEngine):
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
+
+    def _warm_handle_model(self):
+        """Load the handle model at start, not on the first open's first look (it waits for this one, LOCK)."""
+        log = self.get_logger()
+        try:
+            handle_model.warm(log.info)
+        except Exception as e:  # noqa: BLE001 -- the open says so too, and takes the handle from SAM 3
+            log.warning(f"handle model: not loaded ({e}): the open takes the handle from SAM 3")
 
     def _set_up_bag(self):
         from .bag import RunBag  # here, not at import: rosbag2, which the planning tests don't have

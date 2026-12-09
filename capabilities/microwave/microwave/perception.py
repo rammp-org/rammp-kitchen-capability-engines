@@ -7,6 +7,8 @@
 2. The rest is door_common.perception.HandleDetector: door plane, handle, hinge.
 3. handle_source "sam3": the handle is SAM 3's mask of it -- of its handle instances, the one on its mask of the
    microwave (`pick_handle_mask`) -- and the door plane is fitted to the points on the microwave's mask alone.
+4. handle_source "model": the same two masks from the learned detector (handle_model, `model_handle_mask`), in one
+   pass on the frame itself; a look it finds no handle on is SAM 3's (door_common.open_door.detect_handle).
 """
 
 import door_common.perception
@@ -15,6 +17,8 @@ from door_common import common as dc
 from door_common.common import say
 from door_common.perception import WristCamera  # noqa: F401 -- re-exported for node.py and detection_debug
 from scipy.ndimage import binary_fill_holes
+
+from . import handle_model
 
 # boxer crop: keep wrist-camera points inside the microwave's 3D box grown by this much along its (x, y, z) axes --
 # sideways for the handle in front of the door (boxer's box may not include it), a little upward --
@@ -37,7 +41,24 @@ class HandleDetector(door_common.perception.HandleDetector):
     def __init__(self, whole_image=False):
         self.region_2d = None  # (x1, y1, x2, y2) from another detector (the scene segmenter)
         self.whole_image = whole_image  # no box: fit the whole image (the replay tool) instead of refusing
-        self.body_mask = None  # SAM 3's mask of the microwave with its handle (pick_handle_mask), for that detect()
+        self.body_mask = None  # the microwave's mask with its handle (pick_handle_mask, model_handle_mask), for
+        #   that detect()
+
+    def model_handle_mask(self, frame):
+        """handle_source "model": the learned detector's mask of the handle on `frame`'s image, its own mask of the
+        microwave kept for the `detect` it goes to as pick_handle_mask keeps SAM 3's. None (says why) without a handle
+        on a microwave, or without the model (no Ultralytics in this image, no weights)."""
+        self.body_mask = None
+        try:
+            handle, body, said = handle_model.masks(frame["rgb"], say)
+        except (ImportError, OSError) as e:
+            say(f"  handle model: not available ({e})")
+            return None
+        say(f"  handle model: {said}")
+        if handle is None:
+            return None
+        self.body_mask = binary_fill_holes(body) | handle
+        return handle
 
     def pick_handle_mask(self, instances, frame=None):
         """handle_source "sam3": of SAM 3's handle instances [(score, mask, class)], best score first, the first lying

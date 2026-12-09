@@ -132,7 +132,10 @@ VIEW_SIDES = (0.08, 0.04, 0.12, 0.0)  # ... and this far sideways along the face
 # 11-10: hand-placed -- the camera 0.61 m up, square to the door, 27 deg down, J4 44 deg from its limit; the placed
 # ones folded J4 to within 7-11 deg, and the scene camera reads the door 13 cm short. For the microwave where it
 # stood then (door face ~0.69 m out, handle ~26 cm to the user's side)
-VIEW_JOINTS_DEG = (21.4, -43.8, -92.2, -110.6, -58.8, -93.8, -165.7)  # 11-11: teleoped to the view the user chose
+# 12-08: pitched 12 deg further down about the camera (it stays where it was; IK'd from the 11-11 teleoped view,
+# (21.4, -43.8, -92.2, -110.6, -58.8, -93.8, -165.7), no joint more than 9 deg from it): from there the microwave
+# filled only the image's lower half, the handle 15 px from its bottom edge; now the door is at its middle
+VIEW_JOINTS_DEG = (23.2, -40.6, -92.0, -104.3, -50.1, -97.4, -169.1)
 # 12-03: the fixed view moved with the door. The chair moved and the microwave stood 4 cm further out and 7 cm toward
 # the user: from VIEW_JOINTS_DEG the hinge edge read 2.6-3.8 cm off (0.4-0.6 cm where the view was placed). With this
 # on, VIEW_JOINTS_DEG's hand pose is shifted by how far the scene camera's door face is from VIEW_REF_FACE (where it

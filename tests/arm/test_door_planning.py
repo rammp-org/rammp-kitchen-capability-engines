@@ -408,7 +408,8 @@ def test_the_way_home_goes_by_the_view_pose_where_it_cant_be_planned_straight(
 
 def test_home_isnt_in_the_blend_when_neither_way_there_can_be_planned(door_sim, monkeypatch):
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02]))
-    assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27), (21, 27)]) == (["blend"], 2)
+    view = round(microwave_open.VIEW_JOINTS_DEG[0])
+    assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27), (view, 27)]) == (["blend"], 2)
 
 
 def test_home_isnt_in_the_blend_without_the_door_in_curobos_world(door_sim, monkeypatch):
