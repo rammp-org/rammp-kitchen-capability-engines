@@ -20,13 +20,13 @@ class Fake:
     def __init__(self, **deps):
         self.deps = deps
 
-    def warm(self, item, front, cfg, wrist):
+    def warm(self, item, front, cfg, env):
         pass
 
-    def pre_look(self, item, front, cfg):
+    def pre_look(self, item, front, cfg, env):
         return np.eye(4)
 
-    def grasp(self, item, front, cfg, arm, ctx, log):
+    def grasp(self, item, front, cfg, arm, ctx, log, env):
         return {"executed": True}
 
 
@@ -68,3 +68,10 @@ def test_no_wrist_has_no_frames():
     w = st.NoWrist()
     assert w.latest() is None
     assert w.segment(["blue handle"], 0.3) == (None, "no wrist camera")
+
+
+def test_the_env_defaults_to_no_wrist_no_row_and_the_camera_at_the_tool():
+    env = st.GrabEnv()
+    assert env.above is None and env.scene_offset is None and env.chair_b == 0.0
+    assert np.array_equal(env.T_cam_tool, np.eye(4))
+    assert env.wrist.latest() is None

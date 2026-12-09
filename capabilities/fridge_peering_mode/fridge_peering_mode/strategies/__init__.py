@@ -16,6 +16,12 @@ deps are keyword-only and a strategy takes what it needs and ignores the rest (*
     base_ok   () -> None, raises when the chair is no longer ours (call it before moving)
     execute   bool (grab_execute): False plans only, nothing moves
     log       (str) -> None
+    robot_description  () -> str: the arm's URDF (the driver's), for models built in warm
+
+Every method takes the same last argument, `env` (GrabEnv): what the pipeline knows beyond the
+item, the front and cfg (the row over the item, the camera-to-tool transform, the scene's float
+offset, the wrist camera, how far the chair drove in). The item and the front are as the arm sees
+them now (moved by the chair's drive-in when there was one).
 
 Contract for `grasp` (as shelf_grab.grab_selected's): it starts with the arm at the pre-look pose
 (or as near it as the route got: the arm's own joints say where), raises shelf_grab.GrabRefused
@@ -26,15 +32,17 @@ the gripper closes on the item it calls `ctx.gripper_closed()` if ctx has it (th
 the back-off guide at once); ctx.progress(phase, pct, message) as #142's grab does ("grasp" with
 "clos" in the message) is read the same way. It returns a dict with at least "executed" (bool).
 
-`warm` runs in a thread while the arm moves; it must be idempotent, never move the arm, and
-leave what it found on the strategy for `grasp` (grasp warms itself if warm did not run or
-failed). An exception in warm is logged and grasp runs anyway.
+`warm` runs in a thread while the arm moves (a few seconds); it must be idempotent, never move the
+arm, and leave what it found on the strategy for `grasp`. It may do only part of the work (the
+container's grasp point comes from a detection at the pre-look pose): grasp then does the rest,
+2-10 s at most, with ctx.checkpoint() throughout. grasp must work when warm did not run or failed;
+an exception in warm is logged and grasp runs anyway.
 """
 
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -43,6 +51,7 @@ from ..shelf_grab import CAN, CUP, TAKE_OUT, GrabFailed, GrabRefused, route_of
 
 __all__ = [
     "MODULES",
+    "GrabEnv",
     "GrabFailed",
     "GrabRefused",
     "GraspStrategy",
@@ -72,7 +81,7 @@ class WristFrame:
 
 
 class Wrist(Protocol):
-    """The wrist camera as a strategy sees it (warm's `wrist`)."""
+    """The wrist camera as a strategy sees it (GrabEnv.wrist)."""
 
     def latest(self) -> WristFrame | None:
         """The newest frame and its pose; None when there is none yet (or its pose is unknown)."""
@@ -84,24 +93,6 @@ class Wrist(Protocol):
         ...
 
 
-@runtime_checkable
-class GraspStrategy(Protocol):
-    route: str  # shelf_grab.CAN / CUP / TAKE_OUT
-
-    def warm(self, item, front, cfg, wrist) -> None:
-        """Step 2, in a thread while the arm moves to the pre-look pose; idempotent."""
-        ...
-
-    def pre_look(self, item, front, cfg) -> np.ndarray:
-        """The tool pose (4 x 4, the arm's frame arm_mount, the tool frame TOOL_Z along the
-        flange) the move out ends on. From the scan alone (it is cached at scan time)."""
-        ...
-
-    def grasp(self, item, front, cfg, arm, ctx, log) -> dict:
-        """Step 3 from the pre-look pose; GrabRefused if nothing moved (the module's contract)."""
-        ...
-
-
 class NoWrist:
     """A Wrist with no camera (offline, or no scanner): no frames, no detections."""
 
@@ -110,6 +101,41 @@ class NoWrist:
 
     def segment(self, prompts, threshold):
         return None, "no wrist camera"
+
+
+@dataclass
+class GrabEnv:
+    """What a strategy gets besides the item, the front and cfg (every method's last argument)."""
+
+    # the next row's bottom over the item (front height, m; shelf_grab.shelf_above), None for the
+    # fridge's ceiling or with model_shelves off
+    above: float | None = None
+    # the tool frame in the wrist camera's optical frame (arm_views' _T_cam_G): a pose seen by the
+    # camera at T_S_cam has the tool at T_S_cam @ T_cam_tool
+    T_cam_tool: np.ndarray = field(default_factory=lambda: np.eye(4))
+    # shelf_grab.scene_offset's move of the camera's scene for this item (arm_mount, m) or None
+    scene_offset: np.ndarray | None = None
+    wrist: Wrist = field(default_factory=NoWrist)
+    chair_b: float = 0.0  # the chair this far in since the scan (the item and front already moved)
+
+
+@runtime_checkable
+class GraspStrategy(Protocol):
+    route: str  # shelf_grab.CAN / CUP / TAKE_OUT
+
+    def warm(self, item, front, cfg, env: GrabEnv) -> None:
+        """Step 2, in a thread while the arm moves to the pre-look pose; idempotent, may be
+        partial (the module's contract)."""
+        ...
+
+    def pre_look(self, item, front, cfg, env: GrabEnv) -> np.ndarray:
+        """The tool pose (4 x 4, the arm's frame arm_mount, the tool frame TOOL_Z along the
+        flange) the move out ends on. From the scan alone (it is cached at scan time)."""
+        ...
+
+    def grasp(self, item, front, cfg, arm, ctx, log, env: GrabEnv) -> dict:
+        """Step 3 from the pre-look pose; GrabRefused if nothing moved (the module's contract)."""
+        ...
 
 
 def pose(p, R) -> np.ndarray:
