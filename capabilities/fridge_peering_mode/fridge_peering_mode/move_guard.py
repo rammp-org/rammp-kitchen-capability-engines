@@ -46,6 +46,7 @@ from . import body_layers
 
 REFUSED_CODE = -100  # execute_joint_trajectory's error_code for a move the guard refused
 START_TOL_RAD = 0.03  # a cached plan is used only from within this of its start
+KNOWN_PATHS_KEEP = 16  # the remembered paths whose joints are kept (_tail_known)
 # go_to_joint_config to a goal every joint of which is this near where the arm stands: nothing to
 # plan or send (#142's pre-grasp when the move out ended on it: reviewer 12-09, a 0.58 s cuRobo plan
 # and a 0.5 s move to where the arm already was)
@@ -79,6 +80,7 @@ class MoveGuard:
         self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
         self.last_refused = ""  # why the last refused move was refused
         self._known = {}  # path key -> PathCheck: checked ahead (measure(remember=True)), passed
+        self._known_q = {}  # path key -> the path's joints (a later path ending the same way)
         # (seconds, label, kind) of every trajectory passed, as it is sent (the feed's grab ETA)
         self.on_move = None
 
@@ -111,8 +113,45 @@ class MoveGuard:
         with self._lock:
             got = self._check(q)
             if remember and got.ok:
-                self._known[self._path_key(q)] = got
+                key = self._path_key(q)
+                self._known[key] = got
+                self._known_q[key] = q.copy()
+                while len(self._known_q) > KNOWN_PATHS_KEEP:  # the joints of the newest only
+                    self._known_q.pop(next(iter(self._known_q)))
         return got
+
+    def _tail_known(self, q):
+        """(PathCheck of q, the first index of its remembered tail) when q is a remembered path
+        with only its first points changed (routes.blended: the route sent from where the arm
+        is): those points, up to and including the tail's first, checked now, the tail's check
+        taken as remembered, the two combined (the least distances of either). None otherwise.
+        Called with the lock held."""
+        for key, p in reversed(self._known_q.items()):
+            if p.shape != q.shape:
+                continue
+            same = np.all(p == q, axis=1)
+            if not same[-1]:
+                continue
+            k = len(same) - int(np.argmin(same[::-1])) if not same.all() else 0
+            if k == 0 or k >= len(q):
+                continue
+            head, tail = self._check(q[: k + 1]), self._known[key]
+            if not head.ok:
+                return head, k
+            fa = min(getattr(head, "forearm_m", math.inf), getattr(tail, "forearm_m", math.inf))
+            return head._replace(
+                person_m=min(head.person_m, tail.person_m),
+                person_at=head.person_at if head.person_m <= tail.person_m else tail.person_at,
+                seat_m=min(head.seat_m, tail.seat_m),
+                seat_at=head.seat_at if head.seat_m <= tail.seat_m else tail.seat_at,
+                points=head.points + tail.points,
+                forearm_m=fa,
+                forearm_at=(
+                    head if getattr(head, "forearm_m", math.inf) <= fa else tail
+                ).forearm_at,
+                forearm_end_m=getattr(tail, "forearm_end_m", math.inf),
+            ), k
+        return None
 
     def goal(self, q_goal) -> tuple:
         """(the goal's PathCheck, '' or why it may not be chosen): the arm there clear of the user,
@@ -135,7 +174,10 @@ class MoveGuard:
         with self._lock:
             got = self._known.get(self._path_key(q))
             ahead = got is not None
-            if not ahead:
+            tail = None if ahead else self._tail_known(q)
+            if tail is not None:
+                got, k_tail = tail
+            elif not ahead:
                 got = self._check(q)
         dur = "" if seconds is None else f" over {seconds:.1f} s"
         person = "none near" if not math.isfinite(got.person_m) else f"{got.person_m * 100:.1f} cm"
@@ -150,7 +192,9 @@ class MoveGuard:
         line = (
             f"move [{kind}] {label}: {len(q)} points{dur}, start {joints_text(q[0])}, end "
             f"{joints_text(q[-1])} rad; person {person} ({got.person_at}){forearm}, checked at "
-            f"{got.points} points" + (" (checked ahead, this path)" if ahead else "")
+            f"{got.points} points"
+            + (" (checked ahead, this path)" if ahead else "")
+            + (f" (its first {k_tail + 1} checked now, the rest ahead)" if tail else "")
         )
         self.moves.append((kind, label, q[0].copy(), q[-1].copy(), len(q), got.person_m, fa))
         if not got.ok:

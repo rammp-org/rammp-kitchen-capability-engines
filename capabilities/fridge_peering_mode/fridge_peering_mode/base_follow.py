@@ -936,6 +936,13 @@ class ApproachViews:
     def __getattr__(self, name):
         return getattr(self._v, name)
 
+    def view(self, row, selected):
+        """The views' view; the highlighted item's move out planned next (RouteCache.prefer)."""
+        p = self.__dict__.get("_pipeline")
+        if p is not None:
+            p.cache.prefer(selected)
+        return self._v.view(row, selected)
+
     # -------------------------------------------------------------- the session
 
     def grab(self, item):

@@ -162,6 +162,9 @@ LATENCY = {
     # the chair and the user
     "chair_tau": Lat(0.25, "assumed", "the MIB follows a commanded speed, first order"),
     "user_reaction": Lat(0.5, "assumed", "the user moves the stick this long after the guide"),
+    "tap_to_grab": Lat(
+        1.5, "assumed", "the user taps the item (it highlights) this long before Grab"
+    ),
     "hand_back": Lat(0.75, "measured", "log: 'base: released' to 'handed back' 0.6-0.9 s"),
 }
 
@@ -466,6 +469,7 @@ class User:
         self.choosing_since = self.held_since = None
         self.pending, self.tap = [], None
         self.armed = True  # the user selects once per visit to the shelf view
+        self.tapped_visit = False  # the item tapped (highlighted) in this visit
         self.human = []  # (t0, t1, what): the user's decisions (not machine time)
         self.screens = []
 
@@ -516,12 +520,15 @@ class User:
         now = CLOCK.now()
         if self.pending:
             return self.pending.pop(0)
-        if self.choosing_since is not None and now - self.choosing_since >= self.select_s:
-            self.human.append((self.choosing_since, now, "selection"))
-            self.choosing_since, self.armed = None, False
-            self.tap = self.target
-            self.pending = [sv.GRAB]
-            return None
+        if self.choosing_since is not None:
+            # the item tapped (highlighted: the route cache's prefer) tap_to_grab before Grab
+            took = now - self.choosing_since
+            if not self.tapped_visit and took >= self.select_s - self.lat["tap_to_grab"].s:
+                self.tap, self.tapped_visit = self.target, True
+            if took >= self.select_s:
+                self.human.append((self.choosing_since, now, "selection"))
+                self.choosing_since, self.armed, self.tapped_visit = None, False, False
+                return sv.GRAB
         if self.held_since is not None and now - self.held_since >= self.choice_s:
             self.human.append((self.held_since, now, "recovery choice"))
             self.held_since = None
@@ -1038,6 +1045,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         TL.mark("front measure (SAM 3)", "perception")
         clock.advance(L["front_measure"].s)
         out = sv.ShelfView(a, user, sv.Settings(redetect=False)).run()
+        p.cache.draw()
         tl.end("main")
         for lane in list(tl._open):
             tl.end(lane)
@@ -1118,10 +1126,13 @@ def _instrument(a, p, user, L):
 
 def _cache_clock(p):
     """The route cache as it runs on the robot: its thread computes the items one by one from
-    prepare (each its own compute's cost); a press waits for the item's route if the thread is on
-    it, else computes it itself (RouteCache.get)."""
+    prepare (each its own compute's cost), the next one the queue's head when the last ends, the
+    highlighted item moved to the head at every change (RouteCache.prefer); a press waits for the
+    item's route if the thread is on it, else computes it itself (RouteCache.get). The thread runs
+    to its end at start (VThread): each item's cost is kept, and the order replayed against the
+    prefer calls as they come."""
     cache = p.cache
-    when = {}  # item_id -> (t0, t1): the thread's compute of it
+    cost, order, t_start, prefs = {}, [], [], []  # item_id -> s; the start order; (t, item_id)
     compute = cache._compute
 
     def timed(item, *a, **k):
@@ -1130,15 +1141,62 @@ def _cache_clock(p):
             return compute(item, *a, **k)
         finally:
             if CLOCK.lane[-1] == "route_cache":
-                when[item.item_id] = (t0, CLOCK.now())
-                TL.span("route_cache", f"route {item.item_id}", t0, CLOCK.now(), "compute")
+                cost[item.item_id] = CLOCK.now() - t0
+                if not order:
+                    t_start.append(t0)
+                order.append(item.item_id)
 
     cache._compute = timed
+    prefer = cache.prefer
+
+    def prefer_(item):
+        if item is not None and (not prefs or prefs[-1][1] != item.item_id):
+            prefs.append((CLOCK.now(), item.item_id))
+        return prefer(item)
+
+    cache.prefer = prefer_
+
+    def schedule(upto, spans=None):
+        """{item_id: (t0, t1)} as the thread ran them, the prefer calls up to `upto` applied as
+        RouteCache does: the item to the queue's head and, when the thread is on another, that one
+        given up (its work lost) and put back after it. `spans`: every compute, given up or not."""
+        queue, out = list(order), {}
+        t = t_start[0] if t_start else 0.0
+        events = sorted(e for e in prefs if e[0] <= upto)
+        while queue:
+            for _, iid in [e for e in events if e[0] <= t]:
+                if iid in queue:
+                    queue.insert(0, queue.pop(queue.index(iid)))
+            events = [e for e in events if e[0] > t]
+            iid = queue.pop(0)
+            end = t + cost[iid]
+            cut = next((e for e in events if e[0] < end and e[1] != iid and e[1] in queue), None)
+            if cut is not None:  # given up for the highlighted item
+                if spans is not None:
+                    spans.append((iid + " (given up)", t, cut[0]))
+                queue.insert(0, iid)
+                t = cut[0]
+                continue
+            out[iid] = (t, end)
+            if spans is not None:
+                spans.append((iid, t, end))
+            t = end
+        return out
+
+    def draw():
+        spans = []
+        schedule(math.inf, spans)
+        for iid, t0, t1 in spans:
+            TL.span("route_cache", f"route {iid}", t0, t1, "compute")
+
+    cache.draw = draw
     get = cache.get
 
     def get_(item):
         now = CLOCK.now()
-        t = when.get(item.item_id)
+        if item.item_id not in cache._routes or item.item_id in order:
+            prefer_(item)  # RouteCache.get's: the thread off any other item
+        t = schedule(now).get(item.item_id)
         route = cache._routes.get(item.item_id)
         if t is None or route is None:
             return get(item)

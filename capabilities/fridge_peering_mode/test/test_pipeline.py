@@ -108,10 +108,11 @@ class Guard:
     """The body check's stand-in: every path passes unless `refuse(q)` says why; calls counted."""
 
     def __init__(self, refuse=lambda q: ""):
-        self.calls, self.refuse = 0, refuse
+        self.calls, self.refuse, self.seen = 0, refuse, []
 
     def __call__(self, q):
         self.calls += 1
+        self.seen.append(np.asarray(q))
         why = self.refuse(np.asarray(q))
         return bl.PathCheck(not why, why, 0.5, "", 0.5, "", len(q))
 
@@ -253,13 +254,90 @@ def test_a_route_the_guard_refuses_is_refused_at_the_press_and_nothing_moves():
     assert "person/lap" in r.v.grab_why
 
 
-def test_an_arm_off_the_routes_start_gets_a_route_from_where_it_is():
+def test_an_arm_a_twitch_off_the_routes_start_blends_into_it_from_where_it_is():
     r = rig()
     prepared(r)
-    r.arm.q = r.arm.q + np.radians([3.0, 0, 0, 0, 0, 0, 0])
+    cached = r.a.pipeline.cache.peek(CAN).path
+    off = np.radians([3.0, 0, 0, 0, 0, 0, 0])
+    r.arm.q = r.arm.q + off
+    got = r.a.grab(CAN)
+    assert got["pipeline"]["route"].startswith("cached, blended in from 3.0 deg off its start")
+    sent = np.array([p[1] for p in r.arm.sent[0][1]])
+    assert np.allclose(sent[0], Q0 + off)
+    k = int(np.searchsorted(cached.t, routes.BLEND_MIN_S))
+    assert np.array_equal(sent[k:], cached.q[k:])  # the route's own points after the fade
+    assert len(sent) == len(cached.q)  # and its own timing
+
+
+def test_an_arm_far_off_the_routes_start_gets_a_route_from_where_it_is():
+    r = rig()
+    prepared(r)
+    off = np.radians([20.0, 0, 0, 0, 0, 0, 0])
+    r.arm.q = r.arm.q + off
     got = r.a.grab(CAN)
     assert got["pipeline"]["route"] == "planned again at the press"
-    assert np.allclose(r.arm.sent[0][1][0][1], Q0 + np.radians([3.0, 0, 0, 0, 0, 0, 0]))
+    assert np.allclose(r.arm.sent[0][1][0][1], Q0 + off)
+
+
+def test_the_blend_fades_the_offset_no_faster_than_its_limit_and_keeps_the_rest():
+    t = np.linspace(0.0, 6.0, 301)
+    q = np.outer(t / 6.0, np.full(7, 0.6))
+    path = bf.JointPath(True, "", t, q, np.gradient(q, t, axis=0))
+    d = np.radians([0, 0, 0, 0, 0, 0, 12.0])
+    got = routes.blended(path, q[0] + d)
+    assert np.allclose(got.q[0], q[0] + d)
+    fade = np.diff(got.q - q, axis=0) / np.diff(t)[:, None]
+    assert np.max(np.abs(fade)) <= routes.BLEND_JOINT_RAD_S + 1e-6
+    T = 1.875 * float(np.max(np.abs(d))) / routes.BLEND_JOINT_RAD_S
+    k = int(np.searchsorted(t, T))
+    assert np.array_equal(got.q[k:], q[k:]) and not np.array_equal(got.q[k - 1], q[k - 1])
+    assert routes.blended(path, q[0] + np.radians([0, 16.0, 0, 0, 0, 0, 0])) is None
+
+
+def test_the_guard_checks_only_the_blended_points_of_a_remembered_route():
+    g = Guard()
+    log = types.SimpleNamespace(info=lambda s: None, warning=lambda s: None)
+    guard = mg.MoveGuard(log, measure=g)
+    t = np.linspace(0.0, 4.0, 201)
+    q = Q0 + np.outer(t / 4.0, np.full(7, 0.3))
+    path = bf.JointPath(True, "", t, q, np.gradient(q, t, axis=0))
+    guard.measure(q, remember=True)
+    sent = routes.blended(path, q[0] + np.radians([0, 0, 0, 0, 0, 0, 4.0])).q
+    k = int(np.searchsorted(t, routes.BLEND_MIN_S))
+    guard.check(sent, "the move out", "line")
+    assert g.calls == 2 and len(g.seen[-1]) == k + 1  # the faded points and the tail's first
+    near = mg.MoveGuard(log, measure=Guard(lambda q: "too near" if len(q) < 100 else ""))
+    near.measure(q, remember=True)
+    with pytest.raises(mg.MoveRefused):  # the new points are checked like any
+        near.check(sent, "the move out", "line")
+
+
+def test_the_route_cache_computes_the_highlighted_item_next_giving_up_the_one_it_is_on():
+    done, started = [], []
+    gate = threading.Event()
+    cache = None
+
+    def compute(item):
+        started.append(item.item_id)
+        if item.item_id == "a" and started.count("a") == 1:
+            gate.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:  # a long compute, checking between its knots
+                if cache.preempted():
+                    raise routes.Preempted("highlighted")
+                time.sleep(0.001)
+        done.append(item.item_id)
+        return types.SimpleNamespace(item=item.item_id)
+
+    cache = routes.RouteCache(compute, lambda s: None)
+    items = [types.SimpleNamespace(item_id=i) for i in "abcd"]
+    cache.start(items)
+    assert gate.wait(2.0)
+    cache.prefer(items[3])
+    cache._thread.join(5.0)
+    assert started == ["a", "d", "a", "b", "c"] and done == ["d", "a", "b", "c"]
+    assert cache.peek(items[0]).item == "a"
+    cache.prefer(items[3])  # computed already: nothing to do
 
 
 def test_a_pre_look_pose_past_the_guided_reach_without_the_chair_is_refused_saying_drive():

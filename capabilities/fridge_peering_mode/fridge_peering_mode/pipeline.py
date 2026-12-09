@@ -240,6 +240,8 @@ class Pipeline(Recovering):
             if in_cache:
                 if self.cache.stopped():
                     raise RuntimeError("the route cache was stopped")
+                if self.cache.preempted():
+                    raise routes.Preempted("the highlighted item first")
             else:
                 v._ctx.checkpoint()
 
@@ -275,6 +277,11 @@ class Pipeline(Recovering):
         route, how = self.cache.get(item)
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
+            path = routes.blended(route.path, q_now) if off > routes.START_TOL_RAD else None
+            if path is not None:  # the twitch's offset faded out along the route's start
+                route = replace(route, path=path)
+                how += f", blended in from {math.degrees(off):.1f} deg off its start"
+                off = 0.0
             if off > routes.START_TOL_RAD and tw is not None and tw.go_to(route.q0):
                 q_now = np.asarray(v._arm.raw_joints(), dtype=float)  # the twitch's short move
                 off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))

@@ -149,6 +149,11 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.01
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
+# ... and from further, up to this (every joint), blended in from where the arm is (blended): the
+# pan twitch's turn toward the selection (twitch.MAX_JOINT_RAD, the most a twitch turns a joint)
+BLEND_MAX_RAD = math.radians(15.0)
+BLEND_MIN_S = 1.0  # the blend fades the offset out over this at least ...
+BLEND_JOINT_RAD_S = 0.3  # ... and long enough that the fade's own peak joint speed stays under this
 
 
 @dataclass(frozen=True)
@@ -173,6 +178,36 @@ VARIANTS = (
     Variant("slow roll", DIRECT_LEVEL_FROM, 0.6, PRE_LOOK_LEAD_M),
     Variant("long leg", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, 0.08),
 )
+
+
+def blended(path, q_now):
+    """`path` (a JointPath, at rest at its start) sent from joints q_now instead of its first point
+    (reviewer 12-09: 0.4 s of twitch back to the route's start at every press): the offset faded
+    out min-jerk over the route's first BLEND_MIN_S s, or longer so the fade alone turns no joint
+    faster than BLEND_JOINT_RAD_S (0.3: half the twitch's own JOINT_SPEED_RAD_S, which turned
+    the same offset in 0.3 s). The route's own timing is kept; every point after the fade is the
+    route's, bit for bit (the move guard's check of the route, remembered, covers them: it checks
+    the new points only). None when q_now is further than BLEND_MAX_RAD from the start, or the
+    fade would not end before the route does."""
+    from .base_follow import JointPath
+
+    q, t = np.asarray(path.q, dtype=float), np.asarray(path.t, dtype=float)
+    d = _wrapped(np.asarray(q_now, dtype=float) - q[0])
+    big = float(np.max(np.abs(d)))
+    if big > BLEND_MAX_RAD:
+        return None
+    T = max(BLEND_MIN_S, 1.875 * big / BLEND_JOINT_RAD_S)
+    k = int(np.searchsorted(t, T))
+    if k >= len(t) - 1:
+        return None
+    x = t[:k] / T
+    fade = 1.0 - (10 * x**3 - 15 * x**4 + 6 * x**5)
+    q2 = q.copy()
+    q2[:k] = q[:k] + np.outer(fade, d)  # q2[0]: q_now on the route's turn of its free joints
+    qd2 = np.array(path.qd, dtype=float, copy=True)
+    qd2[: k + 1] = np.gradient(q2[: k + 2], t[: k + 2], axis=0)[: k + 1]
+    qd2[0] = 0.0
+    return JointPath(True, "", t.copy(), q2, qd2)
 
 
 def _wrapped(dq):
@@ -415,47 +450,80 @@ def at_pose(T_now, T_want) -> tuple[bool, float, float]:
     return e_p < AT_POSE_M and e_r < AT_POSE_DEG, e_p * 1000.0, e_r
 
 
+class Preempted(RuntimeError):
+    """The route cache's compute, given up for the item the user highlighted (RouteCache.prefer)."""
+
+
 class RouteCache:
     """Every item's Route (module docstring). `compute(item) -> Route` (planned and checked: the
-    pipeline's); start(items) computes them in a thread, the given order; get(item) the cached one,
-    or computes it now when the thread has not got to it. stop() ends the thread (between items:
-    a route is not cut short, its compute has no cancel of its own but checks `stopped`)."""
+    pipeline's); start(items) computes them in a thread, the given order, except that prefer(item)
+    (the item the shelf view highlights, at every change; a press) puts an item still waiting at
+    the front and the thread gives up the item it is on, which goes back after it (reviewer 12-09:
+    the cup and the container waited 2.7-4.2 s at the press for their turn; a route costs 1.4-2.8
+    s on the robot); get(item) the cached one, or computes it now when the thread has not got to
+    it. stop() ends the thread. The compute has no cancel of its own: it checks `stopped` and
+    `preempted` (and raises, Preempted for the latter) between its knots."""
 
     def __init__(self, compute, log):
         self._compute, self._log = compute, log
         self._routes = {}
         self._lock = threading.Lock()
         self._busy = {}  # item_id -> threading.Event set when its compute ends
+        self._queue = []  # the items the thread has still to compute, in its order
+        self._on = None  # the item_id the thread computes
+        self._preempt = threading.Event()  # set by prefer: the thread gives up _on
         self._stop = threading.Event()
         self._thread = None
 
     def stopped(self) -> bool:
         return self._stop.is_set()
 
+    def preempted(self) -> bool:
+        return self._preempt.is_set()
+
     def start(self, items) -> None:
         self.stop()
         self._stop = threading.Event()
+        items = list(items)
         with self._lock:
             self._routes.clear()
             self._busy.clear()
-        items = list(items)
+            self._queue = list(items)
         if not items:
             return
         self._thread = threading.Thread(
-            target=self._run, args=(items,), name="route_cache", daemon=True
+            target=self._run, args=(len(items),), name="route_cache", daemon=True
         )
         self._thread.start()
 
-    def _run(self, items) -> None:
-        t0 = time.monotonic()
-        for item in items:
-            if self._stop.is_set():
+    def prefer(self, item) -> None:
+        """`item` next, if the thread has still to compute it (cheap: call it at every change)."""
+        if item is None:
+            return
+        with self._lock:
+            k = next((k for k, i in enumerate(self._queue) if i.item_id == item.item_id), None)
+            if k is None:  # computed, being computed, or not ours
                 return
+            if k:
+                self._queue.insert(0, self._queue.pop(k))
+            if self._on is not None and self._on != item.item_id:
+                self._preempt.set()
+
+    def _run(self, n) -> None:
+        t0 = time.monotonic()
+        while not self._stop.is_set():
+            with self._lock:
+                if not self._queue:
+                    break
+                item = self._queue.pop(0)
+                self._on = item.item_id
+                self._preempt.clear()
             self._one(item)
-        self._log(
-            f"route cache: {len(items)} route(s) planned and checked in "
-            f"{time.monotonic() - t0:.1f} s"
-        )
+            with self._lock:
+                self._on = None
+        else:
+            return
+        self._log(f"route cache: {n} route(s) planned and checked in {time.monotonic() - t0:.1f} s")
 
     def _one(self, item):
         with self._lock:
@@ -473,6 +541,11 @@ class RouteCache:
                 return self._routes.get(item.item_id)
         try:
             route = self._compute(item)
+        except Preempted:
+            with self._lock:  # back in the queue, after the one preferred
+                self._queue.insert(min(1, len(self._queue)), item)
+            self._log(f"route cache: {item.item_id} put back for the highlighted item")
+            route = None
         except Exception as exc:  # noqa: BLE001 -- the press computes it again and says why
             self._log(f"route cache: {item.item_id}: {exc!r}")
             route = None
@@ -493,6 +566,7 @@ class RouteCache:
             busy = item.item_id in self._busy
         if route is not None:
             return route, "cached"
+        self.prefer(item)  # the thread off any other item: the press's compute has the CPU
         got = self._one(item)
         return got, "waited for" if busy else "planned at the press"
 
