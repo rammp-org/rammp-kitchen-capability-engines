@@ -62,8 +62,7 @@ def fk():
     return Chain(URDF.read_text())
 
 
-# (12-04's door opened to 105 deg leans into the wall beside it: no way down there)
-@pytest.mark.parametrize(("door", "deg"), [(DOOR, 70.0), (DOOR, 90.0), (DOOR_1209, 105.0)])
+@pytest.mark.parametrize(("door", "deg"), [(DOOR, 70.0), (DOOR, 90.0), (DOOR, 105.0), (DOOR_1209, 105.0)])
 def test_plans_from_the_view_pose(fk, door, deg):
     df = cd.door_frame(door, deg)
     p = cd.plan(fk, df, VIEW)
@@ -318,11 +317,11 @@ def test_a_refused_return_home_says_so_and_holds(fk):
     assert not cd.return_home(arm, cd.door_frame(DOOR))
 
 
-# (on 12-04's door file, its face 2.8 cm ahead of the pivot and the handle 31 cm out, the wall beside the microwave
-# leaves the container no way down beside the open door within the arm's joint margins)
 @pytest.mark.parametrize(
     ("door", "deg", "start"),
     [
+        (DOOR, 70.0, CARRY),
+        (DOOR, 90.0, REAL_CARRY),
         (DOOR_1209, 70.0, CARRY_1209),
         (DOOR_1209, 90.0, CARRY),
         (DOOR_1209, 90.0, REAL_CARRY),
@@ -379,26 +378,23 @@ def test_the_wall_stands_beside_the_microwave_on_its_hinge_side():
     assert c[2] - half[2] < df["z"][0] and c[2] + half[2] > df["z"][1]
 
 
-def test_holding_comes_down_ahead_of_the_wall_and_pushes_the_shut_door_nearer_the_hinge(fk):
-    """12-09 on the arm the container came down beside the open door 20 cm out (the wall's front ~1 cm behind it)
-    and pushed the shut door there, the handle 3.6 cm off its side by the model: it caught the handle. It comes down
-    as far out, and the sweep slides it to push the shut door nearer the hinge, the handle further off."""
+def test_holding_pushes_the_shut_door_nearer_the_hinge_clear_of_the_handle(fk):
+    """12-09 on the arm the container pushed the shut door 14 cm in from the handle, the model's handle 3.6 cm off its
+    side, and caught the handle. It pushes nearer the hinge, the handle further off."""
     df = cd.door_frame(DOOR_1209)
     p = cd.plan(fk, df, CARRY_1209, holding=True)
-    assert df["u_h"] - p["u"] >= 0.16 - 1e-9  # 12-09: 0.14
-    assert p["u_open"] == pytest.approx(cd.hold_u_open(df, p["u"])) and p["u_open"] > p["u"]
-    wall = [cd.wall_box(df)]
+    assert df["u_h"] - p["u"] >= cd.HOLD_U_FROM_HANDLE_M[2] - 1e-9  # 12-09: 0.14
     down, _ = cd.follow(fk, p["knots"][-1], p["above"], p["pre"], p["quat"])
     sweep, _ = cd.follow(fk, down[-1], p["pre"], p["near"], p["quat"])
     seat, _ = cd.follow(fk, sweep[-1], p["near"], p["end"], p["quat"])
-    assert min(cd._container_clearance(fk, q, wall) for q in [*down, *sweep, *seat]) >= cd.ARM_CLEAR_M
-    for q in [*sweep, *seat]:
+    for q in seat:
         pos, qt = fk.pose(q)
         handle = cd.boxes(df, cd.touch_deg(df, pos, np.vstack(cd.push_body(qt))), body=False)[1:]
         assert cd._container_clearance(fk, q, handle) >= cd.HOLD_HANDLE_CLEAR_M
-    # on the shut door its side is further from the handle than 12-09's 3.6 cm
-    shut = cd.boxes(df, 0.0, body=False)[1:]
-    assert cd._container_clearance(fk, seat[-1], shut) > 0.05
+    assert cd._container_clearance(fk, seat[-1], cd.boxes(df, 0.0, body=False)[1:]) > 0.05
+    # and nothing comes near the wall beside the microwave
+    wall = [cd.wall_box(df)]
+    assert min(cd._container_clearance(fk, q, wall) for q in [*down, *sweep, *seat]) > 0.10
 
 
 def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):

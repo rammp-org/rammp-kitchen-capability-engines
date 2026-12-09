@@ -108,9 +108,9 @@ with `push_open: false` ends holding the handle by design.
 `close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
 seat straight into the closed face that ends on force, then back off and to the driver's `home` preset (the
-shut door, the body and the wall beside it in cuRobo's world). The wall is the kitchen's, measured by hand on
-12-09: 8 cm out from the microwave's hinge side, from 9 cm in front of the door's face back past the microwave's
-back (`close_door.WALL_*`); the open's move home has it in cuRobo's world too. The lines are tracked on a joint-velocity impedance stream
+shut door, the body and the wall beside it in cuRobo's world). The wall is the kitchen's cabinet side, as the wrist
+camera's depth placed it on 12-08: 8 cm out from the microwave's hinge side, from 5 cm behind the door's face back
+past the microwave's back (`close_door.WALL_*`); the open's move home has it in cuRobo's world too. The lines are tracked on a joint-velocity impedance stream
 (as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
 (through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
@@ -130,9 +130,7 @@ fingers are closed past 0.2 and their line is within 25 deg of vertical (microwa
 and the close's own push read 86-89 deg). Holding, the container is never tipped further
 than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
 The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle). It
-comes down beside the open door 6 cm off its face (beyond the handle) and 2.5 cm ahead of the wall's front, and the
-sweep slides it along the door's face to push the shut door 16-19 cm in from the handle, 3 cm or more off it. The
-sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
+pushes the shut door 16-19 cm in from the handle, 3 cm or more off it on the seat. The sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
 checked levelled path (one timed joint trajectory each, not planned again by cuRobo). It plans from where the arm is
 (never from the view pose) and ends level over where it started, not at home.
 

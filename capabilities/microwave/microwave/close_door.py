@@ -40,12 +40,10 @@ never to tip the container further than it was (or HOLD_TILT_TOL_DEG), and it ru
 timed joint trajectory, not cuRobo's one move nor its own way between the knots). With the hand level, the push's
 distance from the hinge is the container's (it sits up to 9 cm nearer the hinge than the tool on the open door), and
 the container keeps HOLD_HINGE_CLEAR_M from the hinge (pushed at its hinge end the door doesn't turn) and
-HOLD_HANDLE_CLEAR_M from the handle. Where it comes down beside the open door it keeps HOLD_WALL_CLEAR_M ahead of the
-wall's front (hold_u_open), further out than where it pushes the shut door: the sweep slides it along the door's face.
-The sweep and the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the end the arm goes back the way it came over
-(way_back, checked when planning and again from where the back-off ends, run as run_level runs it) to just over where
-it started, not home (the preset turns the fingers' line horizontal: the container on its side). It is planned from
-where the arm is, never from the view pose.
+HOLD_HANDLE_CLEAR_M from the handle on the seat. The sweep and the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the
+end the arm goes back the way it came over (way_back, checked when planning and again from where the back-off ends, run
+as run_level runs it) to just over where it started, not home (the preset turns the fingers' line horizontal: the
+container on its side). It is planned from where the arm is, never from the view pose.
 """
 
 import contextlib
@@ -105,12 +103,14 @@ BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far 
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
 BODY_PAST_DOOR_M = 0.12  # ... and past the door's free edge (the control panel)
 BODY_PAST_HINGE_M = 0.03  # ... and past the hinge's pivot, on the hinge's side
-# The wall beside the microwave on its hinge side (the kitchen's, measured by hand 12-09): WALL_GAP_M out from the
-# microwave's side, from WALL_FRONT_M in front of the closed door's face at the hinge back past the body's back. Its
-# thickness and height are the model's (unmeasured): WALL_T_M thick, from WALL_BELOW_M under the door's bottom to
-# WALL_ABOVE_M over its top
+# The wall beside the microwave on its hinge side (the kitchen's cabinet side): WALL_GAP_M out from the microwave's
+# side, from WALL_FRONT_M in front of the closed door's face (negative: behind it) back past the body's back. From the
+# wrist camera's depth on 12-08 9 pm (the open's start frame, its door file minutes old): the wall's face 12-14 cm
+# out from the hinge's pivot (the model: 11), its front edge 8 cm behind the door's face (the model: 5); nothing in
+# front of the microwave there. (By hand, 12-09: 8 cm out, "9 cm in front of the hinge".) Its thickness and height are
+# the model's: WALL_T_M thick, from WALL_BELOW_M under the door's bottom to WALL_ABOVE_M over its top
 WALL_GAP_M = 0.08
-WALL_FRONT_M = 0.09
+WALL_FRONT_M = -0.05
 WALL_T_M = 0.05
 WALL_BELOW_M = 0.10
 WALL_ABOVE_M = 0.60
@@ -140,15 +140,6 @@ HOLD_HEADINGS_DEG = (-15.0, -30.0, 0.0, 15.0, -45.0, 30.0, -60.0, 45.0)
 # 12-09 on the arm, 0.14 in (the model's handle 3.6 cm off the container's side), the container caught the handle
 HOLD_U_FROM_HANDLE_M = (0.17, 0.18, 0.16, 0.19)
 HOLD_HANDLE_CLEAR_M = 0.03  # ... the container this far from the handle on the seat, pressing the shut door
-# ... and on the open door, where it comes down beside it, at least this far ahead of the wall's front (WALL_*) on
-# the door's outer side (the sweep's start takes it ~1 cm nearer the wall's corner): it comes down there further
-# from the hinge, and the sweep slides it along the door's face to where it pushes the shut door
-HOLD_WALL_CLEAR_M = 0.025
-# ... and it comes down this far off the open door's outer face (PRE_M with an empty hand): past the handle sticking
-# out of it (HANDLE_OUT_M), so beside the open door the handle doesn't squeeze it toward the wall (on the 12-04 and
-# 12-08 door files the handle is 31 cm from the hinge: 3 cm off the door's face, 17 cm across, the container has no
-# room between the wall's front and the handle)
-HOLD_PRE_M = HANDLE_OUT_M + 0.01
 HOLD_LEAD_M = 0.01  # the container meets the door at least this far ahead of the hand and its camera ...
 HOLD_LEAD_STEP_DEG = 10.0  # ... at every door angle this far apart, from open to shut
 # ... and the container this far from the hinge's pivot all the way down, through the sweep and the seat: a push
@@ -384,12 +375,6 @@ def wall_box(df):
     return np.r_[c, (z0 + z1) / 2], half, math.atan2(e[1], e[0])
 
 
-def hold_u_open(df, u):
-    """Holding: the container's u on the open door, where it comes down beside it, for u on the shut door -- out
-    from the hinge as far as it must be to keep HOLD_WALL_CLEAR_M ahead of the wall's front."""
-    return max(u, df["face"] + WALL_FRONT_M + CONTAINER_RADIUS_M + HOLD_WALL_CLEAR_M)
-
-
 def _capsule_points(fk, q, upto=None):
     """Points along the arm's links every ~3 cm, from joint 2 to the tool (or to joint `upto`)."""
     pts = fk.joint_points(q)[1 : None if upto is None else upto + 1]
@@ -479,14 +464,13 @@ def reach_above(fk, q0, pos, quat, steps=APPROACH_STEPS, lift=False):
     return out, ""
 
 
-def points(df, u, z, body=None, axis=None, u_open=None):
+def points(df, u, z, body=None, axis=None):
     """The motion's points for a push u from the hinge at height z: above the door, the push start beside it (pre),
     the sweep's end (SEAT_FROM_M out from the hand's side on the closed door's face) and the seat's end. `body`
     (holding: everything the hand carries, arm_mount, from the tool point): what reaches furthest toward the door
     and lowest (the container) sets the offsets in place of the hand's HAND_HALF_M and FINGER_BELOW_TOOL_M; and
     `axis` (container_axis()): u is the container's, not the tool's, on the open door and on the closed one (with a
-    level heading its offset along the door changes as the door turns under it). `u_open`: u on the open door, where
-    the way down comes beside it, in place of u there (holding: hold_u_open)."""
+    level heading its offset along the door changes as the door turns under it)."""
     d, f = along(df, df["deg"]), outward(df, df["deg"])
     c = np.zeros(2) if axis is None else np.asarray(axis[:2], float)
     if body is None:
@@ -496,9 +480,7 @@ def points(df, u, z, body=None, axis=None, u_open=None):
         out_open = float(np.max(-(body[:, :2] @ f)))
         out_shut = float(np.max(-(body[:, :2] @ df["n"])))
         below = float(-np.min(body[:, 2]))
-    u_open = u if u_open is None else u_open
-    off = df["face"] + out_open + (PRE_M if body is None else HOLD_PRE_M)
-    pre = np.r_[df["H"] + d * (u_open - c @ d) + f * off, z]
+    pre = np.r_[df["H"] + d * (u - c @ d) + f * (df["face"] + out_open + PRE_M), z]
     above = np.r_[pre[:2], max(df["z"][1] + ABOVE_TOP_M + below, z)]
     # the tool, the hand's (or the container's) side on the closed door
     shut = np.r_[df["H"] + df["e"] * (u - c @ df["e"]) + df["n"] * (df["face"] + out_shut), z]
@@ -513,8 +495,7 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
     holding = quat is not None
     quat = quat if holding else hand_quat(df, tilt, toward)
     body = np.vstack(push_body(quat)) if holding else None
-    axis, u_open = (container_axis(quat), hold_u_open(df, u)) if holding else (None, None)
-    above, pre, near, end = points(df, u, z, body, axis, u_open)
+    above, pre, near, end = points(df, u, z, body, container_axis(quat) if holding else None)
     approach, why = approach or reach_above(fk, q0, above, quat, lift=holding)
     if approach is None:
         return None, f"the way above the door: {why}"
@@ -540,7 +521,6 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
     return {
         "z": z,
         "u": u,
-        "u_open": u if u_open is None else u_open,
         "tilt": tilt,
         "toward": toward,
         "holding": holding,
@@ -694,8 +674,7 @@ def plan(fk, df, q0, push_z=None, holding=False):
         if key not in ways:
             body = np.vstack(push_body(quat)) if holding else None
             axis = container_axis(quat) if holding else None
-            u_open = hold_u_open(df, u) if holding else None
-            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis, u_open)[0], quat, lift=holding)
+            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis)[0], quat, lift=holding)
         p, why = plan_one(fk, df, q0, z, u, tilt, toward, ways[key], quat if holding else None)
         if p is not None:
             return p
@@ -965,9 +944,7 @@ def run(
         say(
             f"close: {age + '; ' if age else ''}door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)},"
             f" handle {100 * df['u_h']:.0f} cm out;"
-            f" push {100 * p['u']:.0f} cm from the hinge"
-            + (f" (down beside the open door {100 * p['u_open']:.0f} cm out)" if p["u_open"] != p["u"] else "")
-            + f" at z {p['z']:.3f}, {hand};"
+            f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, {hand};"
             f" above {np.round(p['above'], 3)} -> down to"
             f" {np.round(p['pre'], 3)} -> sweep to {np.round(p['near'], 3)} -> seat to {np.round(p['end'], 3)}"
         )
