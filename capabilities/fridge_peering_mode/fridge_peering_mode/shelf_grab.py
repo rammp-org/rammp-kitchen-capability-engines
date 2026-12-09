@@ -615,7 +615,11 @@ def wall_room(item, front, cfg) -> str:
     axis (can_point) must be CAN_OPEN_REACH_M + PRE_CLEAR_M from the wall's inside face, or
     cuRobo refuses every pre-grasp (twin cp2: 4.2 cm, right_wall 65 mm in)."""
     _, a, _ = front_axes(front)
-    lateral = float((can_point(item, front, cfg) - np.asarray(front["origin"], dtype=float)) @ a)
+    # the can as measured, without grab_can_lateral_m: that offset corrects the camera's error,
+    # which the wall measured by the same camera shares (snorlax 12-09 run 20: the 2.3 cm offset
+    # alone took a can 12.5 cm from the right wall to 10.2, refused)
+    p = can_point(item, front, {**cfg, "grab_can_lateral_m": 0.0})
+    lateral = float((p - np.asarray(front["origin"], dtype=float)) @ a)
     inside = float(front["width"]) / 2.0 - float(cfg["obstacle_wall_m"])
     need = CAN_OPEN_REACH_M + PRE_CLEAR_M
     for side, room in (("left", inside - lateral), ("right", inside + lateral)):
