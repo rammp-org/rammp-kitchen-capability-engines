@@ -441,6 +441,9 @@ class Capability(CapabilityEngine):
     actions = [
         # The UI's tap on a table: pick a spot on the scene camera's view, then the place for real, back to the start
         Action("place_here", ui.PLACE_HERE),
+        # The same tap-to-place for a mug: the hand keeps the heading it holds the mug at (no turn about vertical on
+        # the way to the spot), so the mug arrives as it was picked up
+        Action("place_mug", ui.PLACE_MUG),
         Action("place", "Place the container on the table", params_schema=PLACE),
         Action("mark", "Save the fingertip position as the spot", params_schema={"type": "object"}),
         Action("retreat", "Back the hand straight out", params_schema=EXECUTE),
@@ -469,6 +472,8 @@ class Capability(CapabilityEngine):
         place_here is the UI's tap-to-place (_place_here)."""
         if action_id == "place_here":
             return self._place_here(params, ctx)
+        if action_id == "place_mug":
+            return self._place_here(params, ctx, mug=True)
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -497,13 +502,22 @@ class Capability(CapabilityEngine):
 
     # -- place_here: the UI's tap-to-place ---------------------------------------------------------
 
-    def _place_here(self, params, ctx):
+    def _place_here(self, params, ctx, mug=False):
+        """place_here, or place_mug (`mug`): the same flow with the hand kept at the heading it holds the mug at
+        (_hand_headings), the picker's reach filter included."""
+        self._keep_heading = bool(mug)
+        try:
+            return self._place_here_flow(params, ctx, "place_mug" if mug else "place_here")
+        finally:
+            self._keep_heading = False
+
+    def _place_here_flow(self, params, ctx, ui_id):
         """The spot picker (_pick_spot), then the place there for real under a progress panel with Stop, then
         a Done notice. A refusal before anything moved goes back to the picker with the reason; a failure after
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
         pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
-        run_ui = RunUI(pctx, ui.title("place_here"), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ui = RunUI(pctx, ui.title(ui_id), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
         if not self.mock and not self.cfg["allow_execute"]:
             run_ui.refuse(ui.REFUSED_OFF_UI)
@@ -1064,7 +1078,7 @@ class Capability(CapabilityEngine):
         """The UI is offered only place_here (one tap, no params). place / mark / retreat / reset stay
         callable directly: from the UI, with no params, they would only dry-run (microwave's UI actions
         do the same, feature/14-microwave-close)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in ("place_here", "place_mug")]
 
     # -- actions -------------------------------------------------------------------------------
 
@@ -1104,7 +1118,7 @@ class Capability(CapabilityEngine):
             q_now,
             spot,
             table_z,
-            max_adjust=self.cfg["max_adjust_deg"],
+            max_adjust=0.0 if getattr(self, "_keep_heading", False) else self.cfg["max_adjust_deg"],
             allow_reconfigure=self.cfg["allow_reconfigure"],
             reach=(lo, hi),
             lower_from=self.cfg["lower_from"],
@@ -1466,7 +1480,7 @@ class Capability(CapabilityEngine):
         # toward the base, which folds the elbow far less (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195
         # spots on the table 0.50-0.92 m out, 10 cm right to 50 cm left of the arm).
         tried = []
-        for name, heading in self._hand_headings(spot):
+        for name, heading in self._hand_headings(spot, T0[:3, :3]):
             ctx.checkpoint()
             try:
                 p = self._plan_level_at(model, chair, q0, up, spot, table_z, heading, speed, log)
@@ -1554,10 +1568,17 @@ class Capability(CapabilityEngine):
         info = {"floor_z": floor_z}
         return self._lower_and_let_go(model, spot, table_tool, q_now, descent, info, ctx, log, up_tool=up)
 
-    def _hand_headings(self, spot):
+    def _hand_headings(self, spot, R0=None):
         """[(name, unit horizontal heading)]: hand_angles_deg in order (deg about vertical in arm_mount, 0 =
         straight forward, - = toward the arm's right), then straight out from the arm's base unless a listed angle
-        is within 5 deg of it."""
+        is within 5 deg of it. place_mug (_keep_heading): only the heading the hand has at the start (R0, the tool's
+        rotation there), so the carry moves the hand without turning it."""
+        if getattr(self, "_keep_heading", False) and R0 is not None:
+            h = np.array([R0[0, 2], R0[1, 2], 0.0])
+            if np.linalg.norm(h) < 0.3:
+                raise plan.Refused("the hand points too steeply up or down to tell which way it faces -- nothing moved")
+            h /= np.linalg.norm(h)
+            return [(f"{np.degrees(np.arctan2(h[1], h[0])):+.0f} deg (as the hand holds the mug)", h)]
         radial = plan.approach_direction(spot)
         radial_deg = float(np.degrees(np.arctan2(radial[1], radial[0])))
         out = []

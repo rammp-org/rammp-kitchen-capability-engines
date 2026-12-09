@@ -44,3 +44,38 @@ def test_an_empty_list_is_the_old_way_only():
     out = run([], [0.90, -0.091])
     assert len(out) == 1 and "straight out" in out[0][0]
     np.testing.assert_allclose(out[0][1], plan.approach_direction([0.90, -0.091]))
+
+
+def mug(R0, angles=(-30.0, -15.0)):
+    return hand_headings()(
+        SimpleNamespace(cfg={"hand_angles_deg": list(angles)}, _keep_heading=True), np.array([0.8, 0.0]), R0
+    )
+
+
+def test_place_mug_keeps_the_heading_the_hand_holds_it_at():
+    """place_mug: only the start's own heading (the tool's z, level), none of hand_angles_deg nor straight out."""
+    yaw = np.radians(-20.0)
+    pitch = np.radians(10.0)  # the hand pitched 10 deg nose-down: its level heading is still -20 deg
+    z = np.array([np.cos(pitch) * np.cos(yaw), np.cos(pitch) * np.sin(yaw), -np.sin(pitch)])
+    R0 = np.eye(3)
+    R0[:, 2] = z
+    out = mug(R0)
+    assert len(out) == 1 and "as the hand holds the mug" in out[0][0]
+    np.testing.assert_allclose(out[0][1], [np.cos(yaw), np.sin(yaw), 0.0], atol=1e-9)
+
+
+def test_place_mug_refuses_a_hand_pointing_straight_down():
+    R0 = np.eye(3)
+    R0[:, 2] = [0.0, 0.1, -0.995]
+    try:
+        mug(R0)
+    except plan.Refused as e:
+        assert "nothing moved" in str(e)
+    else:
+        raise AssertionError("no refusal")
+
+
+def test_place_here_ignores_the_start_heading():
+    R0 = np.eye(3)
+    out = hand_headings()(SimpleNamespace(cfg={"hand_angles_deg": [-30.0]}), np.array([0.8, 0.0]), R0)
+    assert out[0][0] == "-30 deg"
