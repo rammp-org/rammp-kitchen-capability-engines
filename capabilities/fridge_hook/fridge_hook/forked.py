@@ -1,15 +1,16 @@
 """One computation in a child process forked from the node, its answer pickled back.
 
 The legs the node solves itself (planning.Planner._along: IK at every point of a line or an arc, then the door checks)
-are pure Python and numpy. In the node they share the interpreter lock with the node's other threads (the executor's
-callbacks: cameras, the rosbag recorder, the UI), and every hand-over of the lock waits on them. Offline, one hook
-pull's 48 IK points and 45 door checks took 0.06 s alone, 0.30 s beside 4 threads doing 1 ms of Python every 5 ms,
-2.6 s beside 8 (the robot's pulls took 2.2 to 2.6 s each on 2026-12-08), and 0.09 s in a forked child beside any of
-them. A forked child has its own interpreter and lock, and nothing else runs in it.
+and each look's handle fit (_door.open_door._fit: open3d and numpy on the wrist frame) are Python and numpy. In the
+node they share the interpreter lock with the node's other threads (the executor's callbacks: cameras, the rosbag
+recorder, the UI), and every hand-over of the lock waits on them. Offline, one hook pull's 48 IK points and 45 door
+checks took 0.06 s alone, 0.30 s beside 4 threads doing 1 ms of Python every 5 ms, 2.6 s beside 8 (the robot's pulls
+took 2.2 to 2.6 s each on 2026-12-08), and 0.09 s in a forked child beside any of them. A forked child has its own
+interpreter and lock, and nothing else runs in it.
 
-The child runs only the computation: it logs nothing, makes no planner request and touches nothing of ROS (a lock
-another thread held when the process forked is held for ever in the child). It ends with os._exit, so no exit handler
-of the node runs in it.
+The child runs only the computation: it logs nothing (a caller collects its say() lines and replays them), makes no
+planner request and touches nothing of ROS (a lock another thread held when the process forked is held for ever in the
+child). It ends with os._exit, so no exit handler of the node runs in it.
 """
 
 import os
@@ -28,10 +29,11 @@ class NoAnswer(Exception):
     """The child gave no answer: the fork failed, the child raised, or it died. The caller runs the work itself."""
 
 
-def run(work, poll=None):
+def run(work, poll=None, timeout_s=None):
     """`work()` in a forked child; returns what it returned. `poll()` runs here every POLL_S while the child works:
     whatever it raises (a cancel, a deadline) kills the child and is raised here. NoAnswer when the child gave no
-    answer (within TIMEOUT_S), with why."""
+    answer (within `timeout_s`, default TIMEOUT_S), with why."""
+    timeout_s = TIMEOUT_S if timeout_s is None else float(timeout_s)
     r, w = os.pipe()
     try:
         pid = os.fork()
@@ -57,7 +59,7 @@ def run(work, poll=None):
         finally:
             os._exit(code)
     os.close(w)
-    chunks, give_up = [], time.monotonic() + TIMEOUT_S
+    chunks, give_up = [], time.monotonic() + timeout_s
     try:
         while True:
             ready, _, _ = select.select([r], [], [], POLL_S)
@@ -71,7 +73,7 @@ def run(work, poll=None):
                     poll()
                 if time.monotonic() > give_up:
                     os.kill(pid, signal.SIGKILL)
-                    raise NoAnswer(f"no answer in {TIMEOUT_S:g} s")
+                    raise NoAnswer(f"no answer in {timeout_s:g} s")
     except BaseException:
         os.kill(pid, signal.SIGKILL)
         raise

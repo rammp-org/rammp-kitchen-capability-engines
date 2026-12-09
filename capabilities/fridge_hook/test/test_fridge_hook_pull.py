@@ -574,6 +574,7 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
         "load_door": lambda: {"door_open_deg": 94.0},
         "FridgeModel": Mock(return_value=model),
         "HOOK_HOME_PRESET": "home",
+        "PRESET_JOINTS": None,  # open_hook_home_ahead off (or no joints): go_to_preset after the back-off
     }
     exec(compile(ast.Module(body=[execute], type_ignores=[]), str(MODULE), "exec"), scope)
     assert scope["execute"](planned, arm, planner)

@@ -59,6 +59,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                    |
 | `open_hook_approach_plan_s`                      | `4.0`. The approach's cuRobo plan is given up after this long; the hook refuses.                        |
 | `open_hook_library_refuse`                       | `false`. `true` refuses at once where the library's near handles all refused.                           |
+| `open_jaws_on_approach`                          | `true`. Closed jaws open while the approach runs; it stops 6 cm out if they are not open by then.       |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                        |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
@@ -68,6 +69,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                             |
 | `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                             |
 | `open_hook_home_preset` / `cabinet_bay_file`     | `home` / empty. After the back-off the arm goes to the `home` preset; the standard collision world.     |
+| `open_hook_home_ahead`                           | `true`. The way to that preset is planned while the arm backs off, then run; else `go_to_preset`.       |
 | `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below). |
 | `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.     |
 | `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.    |
@@ -76,6 +78,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                |
+| `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales

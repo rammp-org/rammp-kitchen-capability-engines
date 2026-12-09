@@ -64,6 +64,10 @@ params:
   # (20261208_235810_open, ~2.3 s each).
   open_hook_lags_deg: [55.0, 45.0]
   open_hook_home_preset: home
+  # true: the way to that preset is planned while the arm backs off the bar (cuRobo is idle then), to the arm
+  # node's presets.home, and runs when the back-off ends: the arm no longer waits there for go_to_preset's plan.
+  # If the arm node gives no joints, the plan fails or the back-off ends off its plan: go_to_preset, as before.
+  open_hook_home_ahead: true
   # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
   # trajectory at the joints just measured (no streaming session), sent only when that reading is under
   # 0.1 s old and no joint is over 3 deg/s. A hold the driver accepts and then fails, or that ends over
@@ -112,6 +116,11 @@ params:
   # hooked, naming the nearest that did. Offline (0.368 m sweep, each handle left out in turn) it refused 895 of the
   # 1,490 handles cuRobo refused, and 2 of the 840 that hooked. Off until a robot run agrees with it.
   open_hook_library_refuse: false
+  # true: closed jaws open while the approach runs, not before it with the arm still (12-08: 3 s still). They must
+  # read open (<= 0.2) with the tool 6 cm from the grasp, the fingertips still short of the bar, or the arm stops
+  # there and the open refuses. On 12-08 they took 1.35 s from 0.96 to 0.2 once moving, and the approach reached
+  # 6 cm out ~3.0 s after the gripper's order (the jaws open by ~2.2 s). false: they open first.
+  open_jaws_on_approach: true
   open_grip_check: report
   open_door_angle_check: report
   open_push_first: [0.0]
@@ -197,6 +206,11 @@ params:
   # process of the node's size (about 10 a hook preflight); far more beside cuRobo's CUDA in one process
   # (145 ms: the offline benches, not the robot). false: in the planning thread.
   planner_fork_local_legs: true
+  # detect_fork_fit: each look's handle fit (open3d and numpy on the wrist frame) runs in a child process
+  # forked for it, clear of the node's other threads, as the legs above. Offline, on 12-08's 7 wrist frames
+  # (median per look): 0.34 s alone, 0.46 s beside 2 busy threads, 15.6 s beside 8; forked 0.37-0.38 s
+  # beside any of them, the same handles. On the robot each look took ~2 s. false: in the action's thread.
+  detect_fork_fit: true
   # How each look measures the door's direction: handle_model (the printed handle's model fit to SAM 3's
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).

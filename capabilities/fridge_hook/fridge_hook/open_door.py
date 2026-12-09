@@ -136,6 +136,19 @@ PLAN_LIBRARY = None
 # of the 840 that hooked. Offline only: a robot run has not checked it
 LIBRARY_REFUSE = False
 LIBRARY_REFUSE_MIN = 4
+# The node's open_jaws_on_approach. False: closed jaws open before the approach, the arm still (2026-12-08 on the chair:
+# 3 s from the order to the approach's start). True: they open while the approach runs (the plan accepted, as
+# before). They must read open (<= 0.2) by the time the tool is JAWS_OPEN_BY_M from the grasp, or the arm stops there.
+# On 12-08 the jaws went from 0.96 to 0.2 in 1.35 s once moving (<= 0.8 s after the order: open by ~2.2 s), and the
+# approach reached the line-up 2.2 s after it was sent and 6 cm out 0.8 s later (~3.0 s). The fingertips reach 4.1 cm
+# past the tool point, so they meet the bar ~3-4 cm before the grasp
+JAWS_ON_APPROACH = False
+JAWS_OPEN_BY_M = 0.06
+# The node's open_hook_home_ahead: (preset name) -> the arm node's joints for it (7, rad; its presets.<name>, which
+# go_to_preset goes to), or None when it cannot say. Set: the way to HOOK_HOME_PRESET is planned while the arm backs
+# off the bar (HomeAhead), and run when the back-off has ended. None: go_to_preset after the back-off, the arm still
+# while the driver plans it
+PRESET_JOINTS = None
 REPLAN_DEG = 1.0  # after the grasp, the swing is planned again from the real joints if they are further than this off
 # The node's open_grip_check and open_door_angle_check (pull_checks.MODES), for every profile. off: as before.
 # Grip: report says when the bar left the jaws during the pull; stop also stops the arm there. Door angle: report
@@ -332,6 +345,7 @@ def configure(
     hook_preflight_s=None,
     hook_approach_plan_s=None,
     hook_library_refuse=None,
+    jaws_on_approach=None,
     hook_lags_deg=None,
     hook_force=None,
     hook_firm_deg=None,
@@ -369,7 +383,7 @@ def configure(
     global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S, LOOK_MAX_AGE_S
     global OPEN_POLICY_S, FRONT_SEARCH_S, SIDE_FIXED_SEARCH_S, HOOK_PREFLIGHT_S, HOOK_LAGS_DEG
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
-    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE
+    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH
     HOOK_HOME_PRESET = str(hook_home_preset)
     P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
@@ -423,6 +437,8 @@ def configure(
         HOOK_APPROACH_PLAN_S = float(hook_approach_plan_s)
     if hook_library_refuse is not None:
         LIBRARY_REFUSE = bool(hook_library_refuse)
+    if jaws_on_approach is not None:
+        JAWS_ON_APPROACH = bool(jaws_on_approach)
     P.configure_planning(
         push_first, release_replan, plan_during_pull, release_reuse_m, push_point_deg, replan_while_releasing
     )
@@ -1805,6 +1821,64 @@ def hook_firm_pull(ai, planner, plan, watch, rest):
     return light, relatched, position
 
 
+class JawsOnTheWay:
+    """The approach with the jaws opening as it runs (JAWS_ON_APPROACH): stopped if they do not read open by the time
+    the tool is JAWS_OPEN_BY_M from the grasp, the fingertips still short of the bar."""
+
+    def __init__(self, ai, planner, approach, open_by_s):
+        self.ai, self.planner, self.approach, self.open_by_s = ai, planner, approach, open_by_s
+
+    @classmethod
+    def of(cls, ai, planner, approach):
+        """For an approach whose last leg goes straight in at least JAWS_OPEN_BY_M; else None (open them first)."""
+        if len(approach.goals) < 2 or approach.joined is None:
+            return None
+        lineup, grasp = (np.asarray(g.pos, float) for g in approach.goals[-2:])
+        run_in = float(np.linalg.norm(grasp - lineup))
+        if run_in <= JAWS_OPEN_BY_M:
+            return None
+        return cls(ai, planner, approach, planner.passes(approach, grasp + (lineup - grasp) * JAWS_OPEN_BY_M / run_in))
+
+    def jaws(self):
+        grip = self.ai.gripper_state() if hasattr(self.ai, "gripper_state") else None
+        position = float(grip.position if grip is not None else self.ai.get_state()["gripper_pos"])
+        return position, grip is None or grip.present
+
+    def run(self):
+        """True when the approach reached the grasp with the jaws open; False when it stopped short (the driver);
+        Refused when the jaws were not open in time (the arm stopped JAWS_OPEN_BY_M or more out) or did not open."""
+        wait = dc.gripper_on_the_move(self.ai, 0.0, "approach", speed=F.GRIP_OPEN_SPEED)
+        t0, late = time.monotonic(), []
+
+        def monitor():
+            if late or time.monotonic() - t0 < self.open_by_s:
+                return bool(late)
+            position, _ = self.jaws()
+            if position > 0.2:
+                late.append(position)
+            return bool(late)
+
+        reached = None
+        try:
+            reached = self.planner.run(self.approach, "approach", monitor=monitor)
+        finally:
+            try:
+                opened = wait()  # the jaws' order finishes either way: opening on nothing leaves them safe
+            except BaseException:
+                if reached is not None:  # the approach finished: the gripper's own failure is the one to report
+                    raise
+                opened = False
+        position, present = self.jaws()
+        if late:
+            raise Refused(
+                f"The jaws were not open {JAWS_OPEN_BY_M * 100:.0f} cm before the grasp (at {late[0]:.2f}; now "
+                f"{position:.2f}): the arm stopped short of the handle, the door untouched. Send the open again."
+            )
+        if opened is False or not present or not 0.0 <= position <= 0.2:
+            raise Refused(f"The gripper did not open on the approach (at {position:.2f}) -- stopped before closing.")
+        return reached
+
+
 def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
     """Approach, confirm closure, swing under impedance, then release at rest. `on_contact(True)`: called with the
     hand at the handle, before the gripper closes on it."""
@@ -1821,12 +1895,16 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
                 "door or the chair may have moved since -- refusing before any motion. Send the open again."
             )
     st = ai.get_state()
+    on_the_way = None
     if float(st["gripper_pos"]) > 0.2:
         if confirm is not None:
             raise Refused("Step-through requires open jaws before approach. Check whether the hand is on the handle.")
-        say("gripper is closed -- opening it first")
-        P._release(ai)
-    if not planner.run(plan["approach"], "approach"):
+        on_the_way = JawsOnTheWay.of(ai, planner, plan["approach"]) if JAWS_ON_APPROACH else None
+        if on_the_way is None:
+            say("gripper is closed -- opening it first")
+            P._release(ai)
+    reached = on_the_way.run() if on_the_way is not None else planner.run(plan["approach"], "approach")
+    if not reached:
         raise Refused("Did not reach the grasp -- ABORT before closing the gripper.")
     e = float(np.linalg.norm(np.asarray(ai.get_state()["ee_pos"][:3]) - cand["pos"]))
     say(f"grasp: tracking {e * 100:.1f} cm")
@@ -2146,15 +2224,27 @@ class HookBackOff(_AfterPull):
             say(f"  the plan checked before the swing (the arm {off:.1f} deg from its start)")
         model = FridgeModel(door)
         planner.join(self.motion, model.cabinet())
+        home = None
+        if HOOK_HOME_PRESET and PRESET_JOINTS is not None:
+            home = HomeAhead(planner, model, float(door["door_open_deg"]), self.motion.joined.q[-1])
         # in position control, as release_only's: under the pull's soft wrist the hand ended 1.6 cm off this 5 cm move
         # (2026-12-01, run 118) and the open was called stopped short with the hand clear of the bar
-        ok = planner.run(self.motion, self.title)
+        try:
+            ok = planner.run(self.motion, self.title)
+        finally:
+            if home is not None:
+                home.wait()  # its planner request ends before anything else is asked
         say(f"{self.title.upper()} {'DONE' if ok else 'STOPPED SHORT'}")
         if ok and HOOK_HOME_PRESET:
-            say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
-            # The withdrawn hand starts inside the padding around the handle.
-            planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
-            ok = bool(ai.go_to_preset(HOOK_HOME_PRESET))
+            ahead = home.take(ai) if home is not None else None
+            if ahead is not None:
+                say(f"  to the '{HOOK_HOME_PRESET}' preset, planned while the arm backed off")
+                ok = planner.run(ahead, f"preset {HOOK_HOME_PRESET}")
+            else:
+                say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
+                # The withdrawn hand starts inside the padding around the handle.
+                planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
+                ok = bool(ai.go_to_preset(HOOK_HOME_PRESET))
             say(f"PRESET {HOOK_HOME_PRESET.upper()} {'DONE' if ok else 'NOT REACHED'}")
         return ok
 
@@ -2177,6 +2267,61 @@ class HookBackOff(_AfterPull):
                 S.hold_world(model, (max(0.0, deg - 2), deg + 2)),
             )
         ]
+
+
+class HomeAhead:
+    """The way to HOOK_HOME_PRESET planned while the back-off runs (the planner node is idle then; nothing here commands
+    the arm): from the joints the back-off ends on, to the arm node's joints for the preset (PRESET_JOINTS), against
+    the open door with no handle (the withdrawn hand starts inside the handle's padding) -- the world go_to_preset is
+    asked in, at go_to_preset's speed (GO_TO_SPEED_SCALE)."""
+
+    WORLD = "the open door, no handle"
+
+    def __init__(self, planner, model, door_deg, q_from):
+        self.planner, self.q_from = planner, np.asarray(q_from, float)
+        self.motion, self.message, self.thread = None, "not finished", None
+        try:
+            q = PRESET_JOINTS(HOOK_HOME_PRESET)
+            pos, quat = planner.fk.poses(q) if q is not None else (None, None)
+        except Exception as e:  # noqa: BLE001 -- go_to_preset then: the back-off runs either way
+            self.message = f"the '{HOOK_HOME_PRESET}' preset's joints: {type(e).__name__}: {e}"
+            return
+        if q is None:
+            self.message = f"the arm node gave no joints for its '{HOOK_HOME_PRESET}' preset"
+            return
+        world = model.no_handle(door_deg)
+        self.goal = pl.to_joints(q, pos[0], quat[0], f"preset {HOOK_HOME_PRESET}", world, 0.0, self.WORLD)
+        self.thread = threading.Thread(target=copy_context().run, args=(self._plan,), daemon=True)
+        self.thread.start()
+
+    def _plan(self):
+        try:
+            self.planner.search()
+            motion, why = self.planner.motion([self.goal], self.q_from)
+            if motion is None:
+                self.message = why
+                return
+            self.planner.join(motion, self.goal.world, self.WORLD)
+            self.motion, self.message = motion, "planned"
+        except BaseException as e:  # noqa: BLE001 -- go_to_preset then (a cancel is the action's own to see)
+            self.motion, self.message = None, f"{type(e).__name__}: {e}"
+
+    def wait(self):
+        if self.thread is not None:
+            self.thread.join()
+
+    def take(self, ai):
+        """When the back-off has ended: the planned way home if it was made and the arm is where it starts, else None
+        (go_to_preset), with why said."""
+        self.wait()
+        if self.motion is None:
+            say(f"  the way to the '{HOOK_HOME_PRESET}' preset was not planned ahead: {self.message}")
+            return None
+        off = float(np.degrees(np.max(np.abs(pl._short_delta(self.q_from, ai.get_state()["position"])))))
+        if off >= pl.START_TOL_DEG:
+            say(f"  the back-off ended {off:.1f} deg from its plan: the '{HOOK_HOME_PRESET}' preset planned again")
+            return None
+        return self.motion
 
 
 def _plan_hook(planner, plan, geom, lags=None):

@@ -137,6 +137,9 @@ PARAMS = {
     # the legs the node solves itself (the IK along a line or an arc and the swing's door checks; Planner._along) in a
     # child process forked for each, away from the node's other threads; false: in the planning thread, as before
     "planner_fork_local_legs": False,
+    # each look's handle fit (open3d and numpy on the wrist frame) in a child process forked for it, away from the
+    # node's other threads; false: in the action's thread, as before
+    "detect_fork_fit": False,
     "planner_sweep_config": "/config/robot/curobo/planner.yaml",
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
@@ -192,6 +195,9 @@ PARAMS = {
     # profile hook: refuse before planning when the plan library planned 4 or more handles near this one and none hooked
     # (open_door.LIBRARY_REFUSE); false: plan as any other
     "open_hook_library_refuse": False,
+    # closed jaws open while the approach runs, not before it with the arm still; the arm stops if they do not read open
+    # by the time the tool is 6 cm from the grasp (open_door.JAWS_ON_APPROACH); false: they open first, as before
+    "open_jaws_on_approach": False,
     # profile hook: how far the hand ends behind the door (deg), in the order tried (open_door.HOOK_LAGS_DEG)
     "open_hook_lags_deg": [55.0, 60.0, 45.0],
     # profile hook: the jaws' force setting on the bar (the normal close uses 0.5)
@@ -208,6 +214,10 @@ PARAMS = {
     "open_grasp_deeper_m": 0.0,
     # the driver's preset the arm goes to after a completed hook open ('' = it stays backed off the handle)
     "open_hook_home_preset": "",
+    # the way to open_hook_home_preset planned while the arm backs off the bar, to the arm node's joints for the preset
+    # (its presets.<name> parameter), and run when the back-off ends; false (or no joints from the arm node):
+    # go_to_preset after the back-off, the arm still while the driver plans it
+    "open_hook_home_ahead": False,
     # profile hook: before the jaws open at the end of the pull (and in release_only on a hook door) the arm is held at
     # its measured joints in position control (one 0.1 s trajectory at those joints, no streaming session), so the wrist
     # does not go back to the planned stop as the bar lets it go. Off: the jaws open under the pull's impedance
@@ -334,6 +344,14 @@ UI_WHAT = {
 CLOSE_BASE_SEATED = ("contact", "line end")
 # A failed goal on the UI: its own reason in plain words, what state it leaves things in and what to do (ui_text; the
 # full message stays in the log)
+ARM_NODE = "/kinova_gen3_node"  # the arm's driver node (the manifest's arm and arm mock): its presets.<name> parameters
+PRESET_WAIT_S = 1.0  # how long _preset_joints waits for the arm node's service, then for its answer
+# The arm driver's contact stop latches: it holds the arm, refusing every motion, until an operator calls /clear_faults
+# (2026-12-08: two trips, cleared by hand). Its /diagnostics status (~1 Hz) then reads, at ERROR, "stopped on contact:
+# joint 5, |r| = 6.03 N.m > ... call /clear_faults". After a motion stopped, the action's error says so; this node
+# never clears it
+CONTACT_STATUS = "Contact detection"
+CONTACT_LATCH_WAIT_S = 1.5
 BASE_CONTROL_STATUS_TOPIC = "/base/control_status"  # the MIB's rt/base/control_status (rammp-rtps control_message.hpp)
 
 
@@ -482,6 +500,7 @@ class Capability(CapabilityEngine):
             hook_preflight_s=self.cfg["open_hook_preflight_s"],
             hook_approach_plan_s=self.cfg["open_hook_approach_plan_s"],
             hook_library_refuse=self.cfg["open_hook_library_refuse"],
+            jaws_on_approach=self.cfg["open_jaws_on_approach"],
             hook_lags_deg=self.cfg["open_hook_lags_deg"],
             hook_force=self.cfg["open_hook_force"],
             hook_firm_deg=self.cfg["open_hook_firm_deg"],
@@ -528,7 +547,7 @@ class Capability(CapabilityEngine):
             raise ValueError(
                 f"detect_camera {self.cfg['detect_camera']}: its colour, info and depth topics must be set"
             )
-        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"])
+        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], FORK_FIT=bool(self.cfg["detect_fork_fit"]))
         shared_perception.configure_sam3(self.cfg["sam3_timeout_s"], self.cfg["sam3_frame_keep_s"])
         for action_id in CONTACT_THRESHOLDS:
             name = f"{action_id}_contact_thresholds"
@@ -573,6 +592,9 @@ class Capability(CapabilityEngine):
                 self, {k: self.cfg[k] for k in constants.MEASURED}, 1 if self.cfg["hinge_side"] == "left" else -1
             )
         # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
+        self._presets = {}
+        self._preset_client = None
+        open_door.PRESET_JOINTS = self._preset_joints if self.cfg["open_hook_home_ahead"] else None
         self.sam3 = None
         if self.cfg["handle_source"] == "sam3":
             from rammp_perception_interfaces.srv import Detect
@@ -583,6 +605,62 @@ class Capability(CapabilityEngine):
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
+
+    def _contact_latch(self):
+        """The arm driver's latched contact stop in its own words, or "": a CONTACT_STATUS status at ERROR on
+        /diagnostics within CONTACT_LATCH_WAIT_S (it comes ~1 Hz, so a latch the stop has just made shows by then)."""
+        until = time.monotonic() + CONTACT_LATCH_WAIT_S
+        while True:
+            try:
+                for status in self.arm.diagnostics().status:
+                    if CONTACT_STATUS in status.name and status.level >= 2:
+                        return status.message
+            except Exception:  # noqa: BLE001 -- no /diagnostics (mock, a stale driver): nothing to add
+                pass
+            if time.monotonic() >= until:
+                return ""
+            time.sleep(0.05)
+
+    @staticmethod
+    def _latch_words(latch):
+        if not latch:
+            return ""
+        return (
+            f". The arm driver latched a contact stop ({latch}): it refuses every motion until an operator clears the"
+            " fault (/clear_faults) -- check the arm, the gripper and the door first"
+        )
+
+    def _preset_joints(self, name):
+        """The arm node's joints for its preset `name` (7, rad: its presets.<name> parameter, which go_to_preset goes
+        to), or None when it gives none within PRESET_WAIT_S (open_door.PRESET_JOINTS)."""
+        if name in self._presets:
+            return self._presets[name]
+        from rcl_interfaces.msg import ParameterType
+        from rcl_interfaces.srv import GetParameters
+        from rclpy.callback_groups import ReentrantCallbackGroup
+
+        if self._preset_client is None:
+            self._preset_client = self.create_client(
+                GetParameters, f"{ARM_NODE}/get_parameters", callback_group=ReentrantCallbackGroup()
+            )
+        if not self._preset_client.wait_for_service(timeout_sec=PRESET_WAIT_S):
+            dc.say(f"  no {ARM_NODE}/get_parameters in {PRESET_WAIT_S:g} s")
+            return None
+        future = self._preset_client.call_async(GetParameters.Request(names=[f"presets.{name}"]))
+        until = time.monotonic() + PRESET_WAIT_S
+        while not future.done() and time.monotonic() < until:
+            time.sleep(0.01)
+        if not future.done():
+            future.cancel()
+            dc.say(f"  {ARM_NODE} gave no presets.{name} in {PRESET_WAIT_S:g} s")
+            return None
+        values = future.result().values
+        q = list(values[0].double_array_value) if values else []
+        if not values or values[0].type != ParameterType.PARAMETER_DOUBLE_ARRAY or len(q) != 7:
+            dc.say(f"  {ARM_NODE} has no presets.{name} of 7 joints (its built-in default, if any, is not readable)")
+            return None
+        self._presets[name] = q  # the driver reads its presets once, at its start
+        return q
 
     def availability(self, instance_id, world_state):
         """The UI is offered only its buttons (UI_ACTIONS), each available only while the door meets its
@@ -1575,8 +1653,14 @@ class Capability(CapabilityEngine):
                 payload["checks"] = dict(open_door.LAST_CHECKS)
             if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
                 payload["motion_stop"] = planner.last_motion_stop
+            latch = self._contact_latch() if execute and planner.last_motion_stop else ""
+            if latch:
+                payload["contact_stop"] = latch
             raise EngineError(
-                "refused", f"{e} -- the arm holds where it is", recoverable=True, payload=payload or None
+                "refused",
+                f"{e} -- the arm holds where it is{self._latch_words(latch)}",
+                recoverable=True,
+                payload=payload or None,
             ) from e
         except BaseError as e:  # a wheelchair move stopped part way (or the MIB refused it): the base commanded still
             raise EngineError(
@@ -1600,9 +1684,12 @@ class Capability(CapabilityEngine):
                 payload = {"motion_stop": planner.last_motion_stop}
             if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
                 payload = {**(payload or {}), "checks": dict(open_door.LAST_CHECKS)}
+            latch = self._contact_latch() if execute else ""
+            if latch:
+                payload = {**(payload or {}), "contact_stop": latch}
             raise EngineError(
                 "stopped",
-                f"the {action_id} stopped short -- the arm holds where it is",
+                f"the {action_id} stopped short -- the arm holds where it is{self._latch_words(latch)}",
                 recoverable=True,
                 payload=payload,
             )
