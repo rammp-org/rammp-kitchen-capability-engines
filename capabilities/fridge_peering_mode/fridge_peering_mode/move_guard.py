@@ -94,7 +94,9 @@ class MoveGuard:
         # (seconds, label, kind) of every trajectory passed, as it is sent (the feed's grab ETA)
         self.on_move = None
 
-    def _check(self, q):
+    def _check(self, q, checkpoint=None):
+        if checkpoint is not None:
+            checkpoint()
         if self._measure is not None:
             return self._measure(q)
         if self._sim is None:
@@ -108,6 +110,7 @@ class MoveGuard:
             self.seat_m,
             forearm=self.forearm,
             forearm_goal_m=self.forearm_goal_m,
+            checkpoint=checkpoint,
         )
 
     @staticmethod
@@ -115,13 +118,15 @@ class MoveGuard:
         q = np.ascontiguousarray(np.atleast_2d(np.asarray(q, dtype=np.float64)))
         return hashlib.sha1(q.tobytes()).hexdigest() + f"/{q.shape[0]}"
 
-    def measure(self, q_path, remember: bool = False):
+    def measure(self, q_path, remember: bool = False, checkpoint=None):
         """The check's numbers for `q_path` (body_layers.PathCheck), not logged, nothing refused:
         to choose among goals before any is planned. `remember`: when it passes, check() takes
         this result for the same path instead of checking it again."""
+        if checkpoint is not None:
+            checkpoint()
         q = np.atleast_2d(np.asarray(q_path, dtype=float))
         with self._lock:
-            got = self._check(q)
+            got = self._check(q, checkpoint=checkpoint)
             if remember and got.ok:
                 key = self._path_key(q)
                 self._known[key] = got

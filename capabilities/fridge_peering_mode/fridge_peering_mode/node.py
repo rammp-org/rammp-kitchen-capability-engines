@@ -26,7 +26,9 @@ e-stop whenever allow_execute is on.
 """
 
 import math
+import sys
 import time
+import traceback
 
 import numpy as np
 from capability_ui import STOPPED_MESSAGE, RunUI, cancel_own_run, sentence
@@ -60,6 +62,7 @@ from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
+from .safe_cb import install_thread_excepthook, safe_callback
 from .shelf_io import HOMING, MEASURING, FeedRenderer, Heartbeat, RosIo, ShelfFeed
 from .shelf_view import SessionError, Settings, ShelfView
 from .strategies import container as container_strategy
@@ -811,6 +814,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
 
     def __init__(self):
         super().__init__(ENGINE_ID)
+        install_thread_excepthook(self.get_logger())
         self.fpm_cfg = {
             name: self.declare_parameter(name, default).value for name, default in PARAMS.items()
         }
@@ -854,6 +858,52 @@ class Capability(UiGoalRetry, CapabilityEngine):
             f"allow_execute={moves}: "
             + ("the arm WILL move in shelf view" if moves else "shelf view is refused")
         )
+
+    def create_subscription(self, msg_type, topic, callback, qos_profile, *args, **kwargs):
+        return super().create_subscription(
+            msg_type,
+            topic,
+            safe_callback(callback, self.get_logger(), f"sub {topic}"),
+            qos_profile,
+            *args,
+            **kwargs,
+        )
+
+    def create_timer(self, timer_period_sec, callback, *args, **kwargs):
+        return super().create_timer(
+            timer_period_sec,
+            safe_callback(
+                callback, self.get_logger(), f"timer {getattr(callback, '__name__', '')}"
+            ),
+            *args,
+            **kwargs,
+        )
+
+    def create_action_subscription(self, msg_type, topic, callback, qos_profile):
+        return super().create_action_subscription(
+            msg_type,
+            topic,
+            safe_callback(callback, self.get_logger(), f"action_sub {topic}"),
+            qos_profile,
+        )
+
+    def stop(self):
+        """Log why stop() was called (active exception traceback if any, plus caller stack)
+        before delegating to CapabilityEngine.stop()."""
+        try:
+            log = self.get_logger()
+            exc_type = sys.exc_info()[0]
+            stack = "".join(traceback.format_stack())
+            if exc_type is not None:
+                log.error(
+                    f"Capability.stop() called with active exception:\n{traceback.format_exc()}"
+                    f"Caller stack:\n{stack}"
+                )
+            else:
+                log.warning(f"Capability.stop() called:\n{stack}")
+        except Exception:  # noqa: BLE001 -- never block super().stop()
+            pass
+        return super().stop()
 
     def availability(self, instance_id, world_state):
         """Look Inside Fridge on a fridge; with arm motion off (not mock) offered unavailable, with

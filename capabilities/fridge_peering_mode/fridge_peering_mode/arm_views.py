@@ -66,6 +66,7 @@ from . import twitch as tw
 from .body_layers import densify
 from .move_guard import START_TOL_RAD as GUARD_START_TOL_RAD
 from .obstacles import fridge_boxes
+from .safe_cb import safe_callback
 
 SAM3_WAIT_S = 2.0  # for the service to be there
 SAM3_TIMEOUT_S = 10.0  # one detect (~0.4-0.9 s on the Orin, plus the next frame)
@@ -308,9 +309,9 @@ class Scanner:
         self.times = {}  # the last detect's phases (s): sam3_wait, capture, depth, items
         self.back_wall = None  # the last detect's items.back_wall_depth (wall, points, why)
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
-        sub(Image, self.topics[0], self._on_depth, qos)
-        sub(CameraInfo, self.topics[1], self._on_info, qos)
-        sub(Image, self.color_topic, self._on_color, qos)
+        sub(Image, self.topics[0], safe_callback(self._on_depth, log, "scanner.depth"), qos)
+        sub(CameraInfo, self.topics[1], safe_callback(self._on_info, log, "scanner.info"), qos)
+        sub(Image, self.color_topic, safe_callback(self._on_color, log, "scanner.color"), qos)
 
     def _on_depth(self, msg) -> None:  # on the executor: must never block
         with self._lock:
@@ -349,7 +350,7 @@ class Scanner:
         with self._lock:
             self._capture, self._capture_colors = [], []
         done, fut = threading.Event(), self._sam3.call_async(req)
-        fut.add_done_callback(lambda _: done.set())
+        fut.add_done_callback(safe_callback(lambda _: done.set(), self._log, "scanner.sam3_done"))
         deadline = time.monotonic() + SAM3_TIMEOUT_S
         while not done.wait(0.1):  # a Stop must not wait for SAM 3
             if self._cancelled():

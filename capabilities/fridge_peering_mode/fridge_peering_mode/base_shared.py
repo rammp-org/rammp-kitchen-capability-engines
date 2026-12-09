@@ -31,6 +31,8 @@ from __future__ import annotations
 import threading
 import time
 
+from .safe_cb import safe_callback
+
 REPEAT_S = 0.5  # DriveCommand repeat period (MibStatus ticks every 500 ms)
 CALL_TIMEOUT_S = 3.0
 SERVICE_WAIT_S = 2.0
@@ -78,10 +80,18 @@ class SharedBase:
         )
         group = ReentrantCallbackGroup()
         node.create_subscription(
-            MibStatus, "/rammp/mib/status", self._on_status, best_effort, callback_group=group
+            MibStatus,
+            "/rammp/mib/status",
+            safe_callback(self._on_status, self._log, "base.mib_status"),
+            best_effort,
+            callback_group=group,
         )
         node.create_subscription(
-            ControlStatus, "/base/control_status", self._on_control, 10, callback_group=group
+            ControlStatus,
+            "/base/control_status",
+            safe_callback(self._on_control, self._log, "base.control_status"),
+            10,
+            callback_group=group,
         )
         self._drive_pub = node.create_publisher(DriveCommand, "/rammp/drive_command", best_effort)
         self._acquire = node.create_client(
@@ -90,7 +100,11 @@ class SharedBase:
         self._release = node.create_client(
             ReleaseControl, "/base/release_control", callback_group=group
         )
-        node.create_timer(REPEAT_S, self._repeat, callback_group=group)
+        node.create_timer(
+            REPEAT_S,
+            safe_callback(self._repeat, self._log, "base.repeat"),
+            callback_group=group,
+        )
 
     # ---------------------------------------------------------------- callbacks (never block)
 
@@ -150,7 +164,7 @@ class SharedBase:
         if not client.wait_for_service(timeout_sec=SERVICE_WAIT_S):
             return None, f"no {client.srv_name} (is the MIB on the network?)"
         done, fut = threading.Event(), client.call_async(request)
-        fut.add_done_callback(lambda _: done.set())
+        fut.add_done_callback(safe_callback(lambda _: done.set(), self._log, "base.srv_done"))
         if not done.wait(CALL_TIMEOUT_S):
             return None, f"{client.srv_name} did not answer in {CALL_TIMEOUT_S:g} s"
         return fut.result(), ""

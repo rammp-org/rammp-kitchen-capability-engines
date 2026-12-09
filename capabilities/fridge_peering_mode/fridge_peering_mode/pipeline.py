@@ -257,11 +257,12 @@ class Pipeline(Recovering):
             if in_cache:
                 if self.cache.stopped():
                     raise RuntimeError("the route cache was stopped")
-                if self.cache.preempted():
+                if self.cache.preempted() or self.cache.paused():
                     raise routes.Preempted("the highlighted item first")
             else:
                 v._ctx.checkpoint()
 
+        checkpoint()
         if self._frames is None:
             self._frames = self.frames()
         T_B_S, fwd = self._frames
@@ -298,18 +299,23 @@ class Pipeline(Recovering):
     def _run_grab(self, item, strat):
         t_press = time.monotonic()
         a, v, io, log = self.a, self.a._v, self.a._io, self.a._log
+        v._ctx.checkpoint()
         self._drop_carry()  # a search left from an earlier grab
         cfg = a._cfg
         tw = getattr(v, "_twitch", None)
         if tw is not None:  # no twitch from here on; the arm stays where the twitch held it
             v._twitch = None
             tw.stop()
+        v._ctx.checkpoint()
         q_now = np.asarray(v._arm.raw_joints(), dtype=float)
         self._look_route = strat.route
         if self.cache.peek(item) is None:
             a._ui("grab_doing", PLOTTING)  # reviewer-10 §1.4: the press's compute, said
+        else:
+            self.cache.pause()  # already cached: stop any other item immediately
         route, how = self.cache.get(item)
         self.cache.pause()  # no other item's route while this one grabs (resumed by run)
+        v._ctx.checkpoint()
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             path = routes.blended(route.path, q_now) if off > routes.START_TOL_RAD else None
@@ -338,19 +344,29 @@ class Pipeline(Recovering):
                 self._refuse(item, why, "1 out", route=route)
                 return None
             f2, out = a._direct_drive(item, fwd, q_now, route.excess_m)
+            v._ctx.checkpoint()
             if f2 is None:
                 self._refuse(item, out, "1 out: the drive-in", route=route)
                 return None
             b = f2.chair_progress()
-            if out != "grab":  # base_follow.GRAB: Exit, held sideways, or pulled back out
+            if out not in ("grab", "overshot"):  # base_follow.GRAB: Exit, held sideways, or out
                 return self._chair_out(f2, item, out)
             d = -b * np.asarray(fwd, dtype=float)
             front = ap.shifted_front(v._front, d)
             it = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
-            log.info(f"pipeline: the chair drove {b * 100:.1f} cm in: the move out from here")
+            if out == "overshot":
+                lo, hi = f2.grab_window()
+                log.warning(
+                    f"pipeline: the chair overshot the grab's window "
+                    f"({lo * 100:.1f}-{hi * 100:.1f} cm) to {b * 100:.1f} cm in: "
+                    f"re-checking the move out from here"
+                )
+            else:
+                log.info(f"pipeline: the chair drove {b * 100:.1f} cm in: the move out from here")
             a._ui("grab_doing", PLOTTING)
             route = self._compute(it, front, q0=np.asarray(v._arm.raw_joints(), float), chair_b=b)
-            how = "planned after the drive-in"
+            v._ctx.checkpoint()
+            how = "planned after overshoot" if out == "overshot" else "planned after the drive-in"
         if route.path is None:
             log.warning(f"pipeline: {item.item_id} refused, nothing moved: {route.why}")
             self._refuse(item, route.why, "1 out", route=route)

@@ -505,7 +505,9 @@ def fold_check(
     return Corridor(ok, why, 0.0, b_max, 0.0, best, where, k)
 
 
-def ride_check(q, b_cap: float, clearance, min_clear: float, step: float = 0.01) -> Corridor:
+def ride_check(
+    q, b_cap: float, clearance, min_clear: float, step: float = 0.01, checkpoint=lambda: None
+) -> Corridor:
     """The drive-in's check (the arm rides with the chair, chair 12-08 decision B): the arm held at
     joints `q` while the chair drives up to b_cap, the fridge's boxes moved b toward the arm every
     `step`. b_max: the last b with `min_clear` (0 when even b = 0 has not); min_clear / where: the
@@ -513,6 +515,7 @@ def ride_check(q, b_cap: float, clearance, min_clear: float, step: float = 0.01)
     best, where, k, b, b_ok = math.inf, "", 0, 0.0, None
     stop = ""
     while True:
+        checkpoint()
         c, what = clearance(q, b)
         k += 1
         if c < min_clear:
@@ -547,6 +550,11 @@ def pregrasp_b(front, p_tool, target, forward, pregrasp: float) -> float:
 DRIVE_CAP_MPS = 0.15  # the drive-in's speed cap near the fridge (chair_fence's clamp under it)
 DRIVE_MIN_MPS = 0.01  # a command under this is none (too slow to start the chair)
 READY_MARGIN_M = 0.005  # the drive-in's stop this far short of the pre-grasp distance (hall steps)
+# auto_grab overshoot guard (snorlax 12-09: 0.103 m/s coasted ~4 cm; a 4.6 cm drive hit 11.1 cm):
+SHORT_DRIVE_M = 0.10  # drives shorter than this cap forward speed at SHORT_DRIVE_CAP_MPS
+SHORT_DRIVE_CAP_MPS = 0.08
+AUTO_GRAB_DECEL_MPS2 = 0.125  # observed coast deceleration (~4 cm coast from 0.10 m/s)
+AUTO_GRAB_CREEP_MPS = 0.02  # floor on the approach ramp so the chair reaches lo
 
 
 @dataclass
@@ -562,6 +570,7 @@ class DriveTick:
     lo: float = 0.0  # auto_grab: the grab's window, b from lo to hi (lo > hi: none)
     hi: float = 0.0
     holding: bool = False  # auto_grab: in the window, the chair held still for the grab
+    overshot: bool = False  # auto_grab: stopped past hi, still short of contact
 
 
 @dataclass
@@ -686,6 +695,23 @@ class ChairDrive:
                 self.holding = False  # pulled back: it may leave the window
             if want > 0.0:
                 self.pushed = True
+                if lo <= hi:
+                    if self.b_ready - self.b0 < SHORT_DRIVE_M:
+                        v = min(v, SHORT_DRIVE_CAP_MPS)
+                    b_aim = (
+                        min(max(self.b_ready, lo + 0.01), hi - 0.01)
+                        if hi - lo >= 0.02
+                        else 0.5 * (lo + hi)
+                    )
+                    v_pos = max(self.v_meas, 0.0)
+                    lag = TAU_PLANT + max(odom_age, 0.0)
+                    coast = (v_pos * v_pos) / (2.0 * AUTO_GRAB_DECEL_MPS2) + v_pos * lag
+                    if b + coast >= b_aim:
+                        v = 0.0
+                    else:
+                        rem = max(b_aim - b - v_pos * lag, 0.0)
+                        v_env = math.sqrt(2.0 * AUTO_GRAB_DECEL_MPS2 * rem)
+                        v = min(v, max(v_env, AUTO_GRAB_CREEP_MPS))
             # held in the window once the user has driven (snorlax 12-09: in it from the start,
             # the grab began before the stick was touched), or with nothing to drive
             if (
@@ -695,7 +721,7 @@ class ChairDrive:
                 and (self.pushed or self.b_ready - self.b0 <= 0.01)
             ):
                 self.holding = True
-            if self.holding:
+            if self.holding or (want > 0.0 and lo <= hi and b >= lo):
                 v = 0.0
         if abs(v) < DRIVE_MIN_MPS:
             v = 0.0
@@ -723,13 +749,21 @@ class ChairDrive:
         chair = "forward" if v > 0 else ("back" if v < 0 else "")
         self.trace.append((self.t, b, v, to_go))
         grab_now = False
+        overshot = False
         if self.auto_grab:
-            grab_now = (
-                self.holding and still and self.b_need <= b <= self.b_stop - cf.MARGIN_COLLISION_M
+            in_window = lo <= hi and lo <= b <= hi
+            grab_now = self.holding and still and in_window
+            overshot = (
+                self.holding
+                and still
+                and lo <= hi
+                and hi < b <= self.b_stop - cf.MARGIN_COLLISION_M
             )
+            if still and lo <= hi and b > self.b_stop - cf.MARGIN_COLLISION_M:
+                self.holding = False  # past contact margin: must back up, never grab
             ready = False  # no Grab button: the grab starts by itself
         return DriveTick(
-            v, b, to_go, ready, at_fence, chair, closer, grab_now, lo, hi, self.holding
+            v, b, to_go, ready, at_fence, chair, closer, grab_now, lo, hi, self.holding, overshot
         )
 
 

@@ -69,6 +69,7 @@ import numpy as np
 
 from . import geometry as geo
 from . import items as itm
+from .safe_cb import safe_callback
 
 FRIDGE, DOOR, INTERIOR = "fridge", "door", "interior"
 ROLES = (FRIDGE, DOOR, INTERIOR)
@@ -693,8 +694,18 @@ class FrontMeasure:
         self._depths = deque(maxlen=90)  # (msg, received monotonic): ~3 s at 30 Hz
         self._info = None
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
-        sub(Image, self.depth_topic, self._on_depth, qos)
-        sub(CameraInfo, self.info_topic, self._on_info, qos)
+        sub(
+            Image,
+            self.depth_topic,
+            safe_callback(self._on_depth, log, "front_measure.depth"),
+            qos,
+        )
+        sub(
+            CameraInfo,
+            self.info_topic,
+            safe_callback(self._on_info, log, "front_measure.info"),
+            qos,
+        )
 
     def _on_depth(self, msg) -> None:  # on the executor: never blocks
         with self._lock:
@@ -753,7 +764,9 @@ class FrontMeasure:
         )
         done = threading.Event()
         fut = self._sam3.call_async(req)
-        fut.add_done_callback(lambda _: done.set())
+        fut.add_done_callback(
+            safe_callback(lambda _: done.set(), self._log, "front_measure.sam3_done")
+        )
         return fut, done, time.monotonic() + SAM3_TIMEOUT_S
 
     def _depth_at(self, stamp_ns):

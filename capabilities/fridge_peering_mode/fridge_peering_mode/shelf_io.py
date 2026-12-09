@@ -59,6 +59,7 @@ from . import annotate, pan
 from . import drive_guide as dg
 from . import grab_progress as gp
 from . import items as itm
+from .safe_cb import safe_callback
 from .shelf_grab import route_of, shown_name
 from .shelf_view import (
     ADJUST,
@@ -174,8 +175,18 @@ class RosIo:
         self._panels_done = threading.Event()
         sub = engine.create_action_subscription
         # best effort, as the HMI sends it (a reliable subscription would get nothing)
-        sub(XYTwist, cfg["joystick_topic"], self._on_joy, qos_profile_sensor_data)
-        sub(String, "~/ui_button", self._on_button_topic, 10)
+        sub(
+            XYTwist,
+            cfg["joystick_topic"],
+            safe_callback(self._on_joy, self._log, "ros_io.joy"),
+            qos_profile_sensor_data,
+        )
+        sub(
+            String,
+            "~/ui_button",
+            safe_callback(self._on_button_topic, self._log, "ros_io.ui_button"),
+            10,
+        )
         self._pump = threading.Thread(target=self._pump_ui, name="shelf_ui", daemon=True)
         self._pump.start()
 
@@ -567,8 +578,18 @@ class ShelfFeed:
         from sensor_msgs.msg import CameraInfo, Image
 
         sub = self._engine.create_action_subscription
-        sub(Image, self._topics[0], self._on_image, qos_profile_sensor_data)
-        sub(CameraInfo, self._topics[1], self._on_info, qos_profile_sensor_data)
+        sub(
+            Image,
+            self._topics[0],
+            safe_callback(self._on_image, self._log, "shelf_feed.image"),
+            qos_profile_sensor_data,
+        )
+        sub(
+            CameraInfo,
+            self._topics[1],
+            safe_callback(self._on_info, self._log, "shelf_feed.info"),
+            qos_profile_sensor_data,
+        )
         self._ctx.set_overlay_visible(True)
         self._thread = threading.Thread(target=self._run, name="shelf_feed", daemon=True)
         self._thread.start()

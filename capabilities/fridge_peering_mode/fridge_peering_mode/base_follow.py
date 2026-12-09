@@ -56,6 +56,7 @@ from . import arm_views as av
 from . import body_layers, routes
 from . import chair_fence as cf
 from .obstacles import fridge_boxes
+from .safe_cb import safe_callback
 
 EE_STALE_S = 0.1
 ODOM_STALE_S = 0.25
@@ -728,7 +729,10 @@ class BaseLink:
         self._Twist = TwistSetpoint
         self._odom = None  # (x, y, yaw, monotonic received)
         engine.create_action_subscription(
-            Odometry, odom_topic, self._on_odom, qos_profile_sensor_data
+            Odometry,
+            odom_topic,
+            safe_callback(self._on_odom, engine.get_logger(), "base_link.odom"),
+            qos_profile_sensor_data,
         )
         self._pub = engine.create_action_publisher(TwistSetpoint, TWIST_TOPIC, SETPOINT_QOS)
         self.sent = False
@@ -964,8 +968,6 @@ def _auto_grab_text(item, tk, b0) -> tuple:
             "Pull the joystick back to back out.",
             None,
         )
-    if tk.holding:
-        return f"Grabbing the {item.cls}", "Hold still: grabbing.", 1.0
     if b > hi:
         back = max(1, round((b - hi) * 100))
         return (
@@ -973,6 +975,8 @@ def _auto_grab_text(item, tk, b0) -> tuple:
             f"Too close: back up {back} cm to grab the {item.cls}.",
             1.0,
         )
+    if tk.holding:
+        return f"Grabbing the {item.cls}", "Hold still: grabbing.", 1.0
     go, most = max(lo - b, 0.0), max(hi - b, 0.0)
     frac = min(max((b - b0) / (lo - b0), 0.0), 1.0) if lo > b0 else 1.0
     return (
@@ -1044,6 +1048,7 @@ class ApproachViews:
         why) when the chair can't go far enough, nothing moved. `goal`: the stop (m in) when not
         need's (the pipeline's Adjust: need 0, the stop the suggested drive)."""
         v, log = self._v, self._log
+        v._ctx.checkpoint()
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
         b_goal = need + routes.DIRECT_DRIVE_EXTRA_M if goal is None else float(goal)
         check = SimCorridor(
@@ -1052,10 +1057,15 @@ class ApproachViews:
         )  # fmt: skip
         try:
             ride = ap.ride_check(
-                q0, b_goal + cf.MARGIN_COLLISION_M, check.clearance, self.min_clear
+                q0,
+                b_goal + cf.MARGIN_COLLISION_M,
+                check.clearance,
+                self.min_clear,
+                checkpoint=v._ctx.checkpoint,
             )
         finally:
             check.close()
+        v._ctx.checkpoint()
         b_contact = ride.b_max if ride.why else math.inf
         stop = min(b_goal, room, b_contact - cf.MARGIN_COLLISION_M)
         log.info(
@@ -1074,7 +1084,7 @@ class ApproachViews:
             self._odom_now()[0], b_contact, stop, self.p.grab_ready, b_need=need,
             limits=self.p.drive_limits, auto_grab=self.p.auto_grab, grab_range=self.p.grab_range,
         )  # fmt: skip
-        return d, self.drive_in(d, item)
+        return d, self.drive_in(d, item, allow_overshoot=(goal is None))
 
     def _straight_out(self, item) -> None:
         """Without the chair (the grab pipeline): straight back along the arm's x to where the
@@ -2623,7 +2633,7 @@ class ApproachViews:
             panel=f"Moving the gripper toward the {item.cls}.",
         )
 
-    def drive_in(self, d: ap.ChairDrive, item) -> str:
+    def drive_in(self, d: ap.ChairDrive, item, allow_overshoot: bool = False) -> str:
         """The drive-in (`d`, approach.ChairDrive), at BACK_RATE_HZ: the arm holds its joints (no
         stream: the driver holds them) and rides with the chair; the stick drives the chair as in
         ENABLED up to the pre-grasp distance, stopping short of contact by itself. GRAB (Grab
@@ -2675,17 +2685,29 @@ class ApproachViews:
                 base.drive(tk.v)
                 button = io.button()
                 if button == GRAB and tk.ready:
+                    v._ctx.checkpoint()
                     return GRAB
                 if tk.grab_now:
+                    v._ctx.checkpoint()
                     log.info(
                         f"approach: the chair stopped {tk.b * 100:.1f} cm in, in the grab's window "
                         f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm): grabbing"
                     )
                     return GRAB
+                if tk.overshot and allow_overshoot:
+                    v._ctx.checkpoint()
+                    log.warning(
+                        f"approach: the chair overshot the grab's window "
+                        f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm), stopping {tk.b * 100:.1f} cm "
+                        f"in: re-checking from here"
+                    )
+                    return "overshot"
                 if button == EXIT or hold.update(sample, now):
+                    v._ctx.checkpoint()
                     return EXIT
                 sy = 0.0 if sample is None else float(sample[1])
                 if sy < -self.p.deadzone and tk.b <= self.p.base_home_tol and tk.v == 0.0:
+                    v._ctx.checkpoint()
                     return "out"  # pulled back with the chair home: choosing again
                 beat(
                     ap.APPROACHING,

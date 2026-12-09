@@ -153,7 +153,7 @@ def forget(sim_pair=None) -> None:
                     pass
 
 
-def clear_of_body(joint_path, sim, margin_m: float, boxes=None):
+def clear_of_body(joint_path, sim, margin_m: float, boxes=None, checkpoint=None):
     """(ok, min_dist, link, box) over every waypoint of `joint_path` (arm joints, rad, one row per
     waypoint): the least distance from any arm link past the shoulder (the gripper open) to any of
     the padded seat and person boxes. ok: min_dist >= margin_m. `sim` is (scene, rb), as
@@ -173,7 +173,9 @@ def clear_of_body(joint_path, sim, margin_m: float, boxes=None):
         pb.resetJointState(robot, jj, cs.FINGERTIP_OPEN_RAD, physicsClientId=c)
     query = float(margin_m) + QUERY_SLACK_M
     best, link_i, where = math.inf, None, ""
-    for q in np.atleast_2d(np.asarray(joint_path, dtype=float)):
+    for i, q in enumerate(np.atleast_2d(np.asarray(joint_path, dtype=float))):
+        if checkpoint is not None and i % 5 == 0:
+            checkpoint()
         for j, jj in enumerate(cs.ARM):
             pb.resetJointState(robot, jj, float(q[j]), physicsClientId=c)
         for body, name in bodies:
@@ -279,22 +281,26 @@ def check_path(
     boxes=None,
     forearm=(),
     forearm_goal_m: float = FOREARM_GOAL_MIN_M,
+    checkpoint=None,
 ) -> PathCheck:
     """The whole `joint_path` (densified) against the padded seat (at least seat_m), the person's
     unpadded boxes (at least person_m) and the user's forearm (`forearm`, forearm_boxes: at least
     forearm_need). `boxes`: (seat, person) to use instead of the package's layers. Raises when the
     layers can't be read (no boxes is never no check)."""
+    if checkpoint is not None:
+        checkpoint()
     seat, person = seat_and_person() if boxes is None else boxes
     jump = largest_continuous_step(joint_path)
     q = densify(joint_path)
-    _, d_p, l_p, b_p = clear_of_body(q, sim, person_m, person)
-    _, d_s, l_s, b_s = clear_of_body(q, sim, seat_m, seat)
+    kw = {} if checkpoint is None else {"checkpoint": checkpoint}
+    _, d_p, l_p, b_p = clear_of_body(q, sim, person_m, person, **kw)
+    _, d_s, l_s, b_s = clear_of_body(q, sim, seat_m, seat, **kw)
     d_f, at_f, need_f, d0, d1 = math.inf, "", 0.0, math.inf, math.inf
     if forearm:
-        _, d_f, l_f, b_f = clear_of_body(q, sim, forearm_goal_m, forearm)
+        _, d_f, l_f, b_f = clear_of_body(q, sim, forearm_goal_m, forearm, **kw)
         at_f = f"{l_f} vs {b_f}"
-        d0 = clear_of_body(q[:1], sim, forearm_goal_m, forearm)[1]
-        d1 = clear_of_body(q[-1:], sim, forearm_goal_m, forearm)[1]
+        d0 = clear_of_body(q[:1], sim, forearm_goal_m, forearm, **kw)[1]
+        d1 = clear_of_body(q[-1:], sim, forearm_goal_m, forearm, **kw)[1]
         need_f = forearm_need(d0, forearm_goal_m)
     why = []
     if jump > MAX_CONTINUOUS_STEP_RAD:

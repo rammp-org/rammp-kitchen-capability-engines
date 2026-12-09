@@ -259,14 +259,18 @@ class Pace:
         """Each stretch's tool speed (m/s) between knots q_k at path lengths a_k."""
         return self.limits(q_k, a_k)[0]
 
-    def limits(self, q_k, a_k) -> tuple:
+    def limits(self, q_k, a_k, checkpoint=lambda: None) -> tuple:
         """(tool speed m/s, joint speed rad/s) of each stretch between knots q_k at path lengths
         a_k: the clearance ramp; the last NEAR_ITEM_M at most NEAR_ITEM_MPS and w_slow."""
         n = len(a_k) - 1
         v, w = np.full(n, float(self.v_slow)), np.full(n, float(self.w_slow))
         fast = self.v_fast > self.v_slow or self.w_fast > self.w_slow
         if fast and self.clearance is not None:
-            d = np.array([self.clearance(q) for q in q_k])
+            d = []
+            for q in q_k:
+                checkpoint()
+                d.append(self.clearance(q))
+            d = np.array(d)
             f = np.clip((np.minimum(d[:-1], d[1:]) - CLEAR_FROM_M) / CLEAR_RAMP_M, 0.0, 1.0)
             v = self.v_slow + (self.v_fast - self.v_slow) * f
             w = self.w_slow + (self.w_fast - self.w_slow) * f
@@ -362,8 +366,7 @@ def plan(
     n_k = max(2, int(math.ceil((total - s0) / FREE_KNOT_M)))
     sp = s0
     for k in range(1, n_k + 1):
-        if k % 20 == 0:
-            checkpoint()
+        checkpoint()
         sk = s0 + (total - s0) * k / n_k
         p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
         R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
@@ -400,6 +403,7 @@ def plan(
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T_last[:3, :3], T_pre[:3, :3]]))
     leg, qq = [], q.copy()
     for k in range(1, n_l + 1):
+        checkpoint()
         f = k / n_l
         p_k = T_last[:3, 3] + f * (T_pre[:3, 3] - T_last[:3, 3])
         got_q, gwhy = lv.goal(geo.make_transform(slerp(f).as_matrix(), p_k) @ T_G_cam, qq)
@@ -426,7 +430,7 @@ def plan(
     a_k = np.array([k[0] for k in knots])
     q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
     pace = Pace() if pace is None else pace
-    v_k, w_k = pace.limits(q_k, a_k)
+    v_k, w_k = pace.limits(q_k, a_k, checkpoint=checkpoint)
     dt_k = np.maximum(
         np.diff(a_k) / v_k,
         np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / w_k,
@@ -591,15 +595,18 @@ class RouteCache:
     def _run(self, n) -> None:
         t0 = time.monotonic()
         while not self._stop.is_set():
-            if self._paused.is_set():
+            with self._lock:
+                if self._paused.is_set():
+                    item = None
+                elif not self._queue:
+                    break
+                else:
+                    item = self._queue.pop(0)
+                    self._on = item.item_id
+                    self._preempt.clear()
+            if item is None:
                 self._stop.wait(PAUSE_POLL_S)
                 continue
-            with self._lock:
-                if not self._queue:
-                    break
-                item = self._queue.pop(0)
-                self._on = item.item_id
-                self._preempt.clear()
             self._one(item)
             with self._lock:
                 self._on = None

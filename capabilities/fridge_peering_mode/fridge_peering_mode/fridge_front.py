@@ -44,6 +44,7 @@ import rammp_arm
 from tf2_ros import TransformException
 
 from . import geometry as geo
+from .safe_cb import safe_callback
 
 FRONT_NORMALS = ("robot_forward", "box_face", "from_arm")
 
@@ -168,11 +169,15 @@ class FrontTracker:
         node.create_subscription(
             ObjectDetections,
             self.topic,
-            self._on_dets,
+            safe_callback(self._on_dets, self._log, "front.dets"),
             qos_profile_sensor_data,
             callback_group=group,
         )
-        node.create_timer(1.0 / float(cfg["front_tf_hz"]), self._publish, callback_group=group)
+        node.create_timer(
+            1.0 / float(cfg["front_tf_hz"]),
+            safe_callback(self._publish, self._log, "front.publish"),
+            callback_group=group,
+        )
 
     # ---------------------------------------------------------------- input
 

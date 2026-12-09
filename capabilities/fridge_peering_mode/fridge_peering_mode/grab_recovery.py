@@ -66,12 +66,14 @@ class Recovering:
         n = len(routes.VARIANTS)
         guided = self._guided_points(q0, T_B_S, T_pre)  # what each variant follows (the feed)
         for k, var in enumerate(routes.VARIANTS):
+            checkpoint()
             self._preview(item, guided, TRYING, "path", k, n)
             route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log,
                                 pace, variant=var)  # fmt: skip
             if route.path is not None:
+                checkpoint()
                 t0 = time.monotonic()
-                route.checked = a.guard.measure(route.path.q, remember=True)
+                route.checked = a.guard.measure(route.path.q, remember=True, checkpoint=checkpoint)
                 route.seconds += time.monotonic() - t0
                 if not route.checked.ok:
                     route.why = f"the move out: {route.checked.why}"
