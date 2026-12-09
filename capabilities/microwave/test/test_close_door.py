@@ -114,6 +114,17 @@ def test_seat_that_never_meets_the_door_is_not_done(fk):
     assert not line.done and line.why == "line end, no contact"
 
 
+def test_a_line_speeds_up_at_its_own_accel_to_its_own_speed(fk):
+    quat = fk.pose(VIEW)[1]
+    line = cd.Line(fk, None, quat, 8.0, 8.0, v=cd.V_DOWN, accel=cd.DOWN_ACCEL, offset=(0.10, 0.0, 0.0))
+    arm = FakeArm(fk)
+    cd.stream_lines(arm, [line], clock=arm)
+    assert line.done and line.why == "line end"
+    v = np.diff([0.0] + [t[2] for t in line.trace]) / cd.DT  # the commanded point's speed, tick by tick
+    assert v[:10] == pytest.approx(cd.DOWN_ACCEL * cd.DT * np.arange(1, 11))
+    assert v.max() == pytest.approx(cd.V_DOWN) and cd.V_DOWN < cd.V_LINE and cd.DOWN_ACCEL < cd.HAND_ACCEL
+
+
 def test_lines_run_on_one_stream_and_stop_at_the_first_failure(fk):
     quat = fk.pose(VIEW)[1]
     arm = FakeArm(fk, _push(fk, 0.05))
