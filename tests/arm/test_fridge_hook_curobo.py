@@ -599,12 +599,18 @@ def test_a_close_the_library_saw_refuse_at_every_move_refuses_before_planning(fr
     assert close_door.run(arm, planner, False, chair_back=0.0)
 
 
-def test_the_forked_push_start_search_plans_what_the_nodes_own_would(fridge, monkeypatch):
+@pytest.mark.parametrize("legs_forked", [False, True])
+def test_the_forked_push_start_search_plans_what_the_nodes_own_would(
+    fridge, monkeypatch, legs_forked
+):
     """search_starts forked (SEARCH_APART): the same push starts in the same order, so the same
     close; the push geometry it worked out is kept for the next move; the action's checkpoint (the
-    ROS goal handle) is never called in the forked worker."""
+    ROS goal handle) is never called in the forked worker. `legs_forked`: the deployment's
+    planner_fork_local_legs, each leg along the door solved in a child forked again from the
+    search's worker (forked.run, os.fork: a daemonic pool worker may still fork)."""
     import os
 
+    monkeypatch.setattr(planning, "LOCAL_LEGS_FORKED", legs_forked)
     arm, planner, _ = fridge
     assert open_door.run(arm, planner, False, save_door=True)
     assert close_door.run(arm, planner, False, chair_back=0.0)

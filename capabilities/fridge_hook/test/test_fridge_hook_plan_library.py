@@ -63,13 +63,13 @@ def test_build_from_bench_rows():
     ]
     lib = build(rows, {"a": 1}, "test")
     assert lib["meta"] == {"settings": {"a": 1}, "note": "test", "planned": 3}
-    assert [(e["h"][0], e["ok"], e["lag"]) for e in lib["entries"]] == [
+    assert [(e["h"][0], e["ok"], e.get("lag")) for e in lib["entries"]] == [
         (0.85, True, 55.0),
         (0.95, False, None),
         (0.9, True, 45.0),
     ]
-    assert lib["entries"][0]["q_lineup"] == Q and lib["entries"][0]["q_grasp"] == [0.0] * 7
-    assert lib["entries"][2]["q_lineup"] is None
+    assert lib["entries"][0]["q_lineup"] == Q and "q_grasp" not in lib["entries"][0]
+    assert "q_lineup" not in lib["entries"][2] and set(lib["entries"][1]) == {"h", "yaw", "ok"}
 
 
 def write_config(tmp_path, robot="a: 1\n"):
