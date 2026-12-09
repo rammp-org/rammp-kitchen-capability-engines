@@ -27,8 +27,10 @@ container:
     # starting: body model: cannot read /config/robot/curobo/planner.yaml ... Nothing moved."). And the
     # robot's rest pose, the arm driver's own arm_presets.yaml (rest_pose below, runtime/rest)
     - ./config/robots/current:/config/robot:ro
-  # No GPU: nothing in it runs a model. The box comes from the scene segmenter
+  # The GPU for the look's lid net (perception/lid_net), through JetPack's NVIDIA runtime, not --gpus (as
+  # button_press). Without it the look uses its geometry finder. The box itself comes from the scene segmenter
   # (/perception/object_detections).
+  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here.
 params:
