@@ -1658,8 +1658,11 @@ def no_land_note(ctx, drop):
 # from the 0.6 m cabinet beside the box — with the camera 0.25 m over the box's rim. Not flown.
 # The grip's turn, as a share of the whole: the first of these the arm turns the hand by over the knob (the turn
 # in free air at the rise's top, the way down after it), the hand and the wrist kept out of what the scene camera
-# saw standing round the box (_grip_turn_check). 0: the press's own attitude, as before
-GRIP_TURN_TRIES = (1.0, 0.5, 0.0)
+# saw standing round the box (_grip_turn_check). 0: the press's own attitude, as before. Only 0 since 2026-12-09
+# (owner): the grip near the box keeps the press's attitude and the carry, planned by cuRobo to the set-down's
+# attitude (setdown_poses: the spot's yaw, toward_bowl), turns the hand on its way there. A grip turn the arm
+# refused had held the pads on the pressed button 5.5-7 s while the turns were tried
+GRIP_TURN_TRIES = (0.0,)
 
 
 def camera_heading(quat):
@@ -3075,7 +3078,7 @@ def solve_grip_way(ctx, cfg, button, tilt, q_from, lid_z, shifted=False):
         q_down = down.pts[-1] if down.pts else plan.slide_pts[-1]
         grip, why = grip_descent(chain, cfg, q_down, down.quat, lid_z, turn=f * asked, check=check if f else None)
         if grip is not None:
-            if f < 1.0 and abs(asked) > 1e-3:
+            if f < max(GRIP_TURN_TRIES) and abs(asked) > 1e-3:
                 log.info(
                     "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the "
                     "wrist camera toward the box from the lid's spot (%s)"
@@ -4375,7 +4378,7 @@ def grip_from_hold_turned(ctx, way, q_held, turn, check=None):
         if rise is None:
             whole = whole or why
             continue
-        if f < 1.0 and abs(turn) > 1e-3:
+        if f < max(GRIP_TURN_TRIES) and abs(turn) > 1e-3:
             log.info(
                 "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the wrist "
                 "camera toward the box from the lid's spot (%s)"

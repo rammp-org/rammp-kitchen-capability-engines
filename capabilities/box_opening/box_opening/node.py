@@ -163,7 +163,7 @@ PARAMS = {
     # ended there; the owner: "it should NOT just fail EVER"). Either way the arm never flies on from a
     # line-up without that yes: Open on the UI's panel, or, for a goal with no UI (sent by hand, or the UI
     # bridge not there), y on ~/answer to the question on this node's console (Asking).
-    # With wrist_first the wrist turns to look while the user lines up (the run itself, --line-up: gently,
+    # The run itself watches while the user lines up (--line-up). With wrist_first its wrist turns to look (gently,
     # and only where the arm stands at rest). Without it the SCENE camera alone follows the container, which
     # on flatbot does not see a lid whole in front of the arm: one it cannot see is never asked of
     "line_up": False,
@@ -1535,6 +1535,12 @@ class Capability(CapabilityEngine):
         self._mock_pubs = self._mock_interface() if self.mock else []
         use_node_logger(self)
         self.context.on_shutdown(self._on_shutdown)
+        if not self.mock:
+            # the look's lid net, loaded once as the node starts and served to its runs' processes
+            # (perception/lid_net): a run's own process would spend 9-20 s loading it
+            from box_opening.perception import lid_net
+
+            lid_net.serve(self.get_logger().info)
         self.get_logger().info(
             "allow_execute is on: open_box moves the arm"
             if self._allowed()
@@ -1788,8 +1794,8 @@ class Capability(CapabilityEngine):
 
     def _lined_up_run(self, ctx, env, action_id, instance_id, ask):
         """The run started with --line-up and taken through its line-up (_run_lines_up): the Run, told to
-        go on the user's yes. Until then it only watches (the wrist turned to look, gently, where the arm
-        stands at rest)."""
+        go on the user's yes. Until then it only watches: with wrist_first the wrist turned to look, gently,
+        where the arm stands at rest; without it the scene camera alone, the arm at rest."""
         argv = self._argv(action_id, instance_id) + ["--line-up", "--guide"]
         # (its time: the whole budget from here, the line-up inside it; by hand, from its go: budget_env)
         run_ = Run(argv, budget_env(env, RUN_BUDGET_S, ask.timed), ask.view.relay(LOGGER.log), talk=True)
@@ -2447,27 +2453,28 @@ class Capability(CapabilityEngine):
         lined_up_s, run_, went_at = 0.0, None, None
         if lines_up:
             view.start(action_id, instance_id, find=False)  # the find comes after the line-up's yes
-        if lines_up and self._param("wrist_first") and not self.mock:
-            # the wrist looks while the user lines up (owner 2026-11-16: "keep the wrist look"): the run's own
-            # process is the line-up's eyes, started now and held at its line-up until the yes, so that one
-            # process alone ever commands the arm. Its budget runs from here, the line-up inside it (for a
-            # goal sent by hand, from its go: went_at)
+        if lines_up and not self.mock:
+            # the run's own process is the line-up's eyes, started now and held at its line-up until the yes, so
+            # that one process alone ever commands the arm. With wrist_first its wrist turns to look (owner
+            # 2026-11-16: "keep the wrist look"); without it the scene camera alone watches, the arm at rest
+            # (press_demo.line_up_watch). Either way the run is set up (its kinematics, the planner's world,
+            # the cameras) while the user lines up: started only on the yes, as it was without wrist_first,
+            # 3.7 s of the 4.2 s from Open to the box's fix were the new process starting (2026-12-08 21:43).
+            # Its budget runs from here, the line-up inside it (for a goal sent by hand, from its go: went_at)
             run_ = self._lined_up_run(ctx, env, action_id, instance_id, ask)
             went_at = time.monotonic()
         elif lines_up:
-            # nothing moves, and nothing runs but on the line-up's yes. The mock's box comes into reach over a few
-            # of its phases (line_up.MockApproach)
+            # the mock: nothing moves, and nothing runs but on the line-up's yes. Its box comes into reach over
+            # a few of its phases (line_up.MockApproach)
             def source():
-                if self.mock:
-                    return line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m())
-                return self._box_source(env, instance_id, refused=[list(p) for p in ask.refused])
+                return line_up.MockApproach(MOCK_APPROACH_PHASES * phase_s, far_m=self._far_m())
 
             try:
                 lined_up_s = self._line_up(ctx, source, ask)
                 if self._cancelled_before_go(ctx):
                     raise Cancelled()  # nothing ran
             except BaseException as e:
-                view.arm = "the mock moves nothing" if self.mock else "at rest (nothing moved)"
+                view.arm = "the mock moves nothing"
                 view.finish(None, cancelled=isinstance(e, Cancelled), timed_out=False, held=False)
                 raise
         first = MOCK_PHASES[action_id][0][0]  # the first phase's name
@@ -2498,8 +2505,8 @@ class Capability(CapabilityEngine):
                     view.start(action_id, track.instance_id)
                 # --guide: where it finds no press from where the chair stands it asks to be guided and waits on
                 # its stdin, as a run that lines up first does (_follow)
-                # (told the time it has, as it is counted below: what a line-up before it left of the budget)
-                run_env = budget_env(env, RUN_BUDGET_S - lined_up_s if timed else RUN_BUDGET_S, timed)
+                # (told the time it has, as it is counted below: no line-up came before it)
+                run_env = budget_env(env, RUN_BUDGET_S, timed)
                 run_ = Run(
                     self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
                 )

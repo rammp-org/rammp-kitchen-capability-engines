@@ -49,8 +49,12 @@ beside the container, and goes home. It has one action, `open_box`:
    home.
 1. **Look:** the arm moves to a pose looking down at the lid at 45 degrees, and
    the wrist camera aims at the button. It judges the lid against the lid top
-   the wrist's own container finder measures in a frame from that pose, where
-   that frame has one lid within half a lid of where the look was aimed; else
+   measured in a frame from that pose: by grab_container's lid net
+   (`perception/lid_net`, on the GPU: the node loads it once as it starts and
+   serves it to its runs), where that frame has exactly one lid; where the net
+   is not ready (still loading, or no GPU: the node needs `runtime: nvidia`), by the
+   wrist's own container finder, where the frame has one lid within half a lid
+   of where the look was aimed; else
    against the find's top, moved by how far the table the aim sees stands from
    the run's. The top it is judged against changes nothing else: the run's
    box, its table and what the press starts from stay as they are. Where it
@@ -61,10 +65,10 @@ beside the container, and goes home. It has one action, `open_box`:
    look is planned again over it, as every look is, and flown, and the aim
    asked there (see "The look again"). At most two looks again; with no lid in
    that frame, or no button from them either, `no_button`.
-1. **Press:** the fingers, closed, press the button in joint impedance. Where
-   it can, the hand first stops over the button with the wrist camera looking
-   straight down at it, and the pads are moved over the button it sees there
-   before they come down (see "The sight before the press"). The press is a
+1. **Press:** the fingers, closed, press the button in joint impedance. The
+   hand flies from the look pose straight to the stroke's start over the aimed
+   button; the stop over the button to look again ("The sight before the
+   press") is off since 2026-12-09 (owner). The press is a
    touch (owner 2026-12-03: "touch to 7 N, then lift"; owner 2026-12-04:
    press to 12 N, never past 15 N): the pads come
    straight down until they meet the button and it carries about 12 N, read
@@ -228,14 +232,16 @@ beside the container, and goes home. It has one action, `open_box`:
    the run ends there, nothing pressed (`no_spot`). After the lift the carry
    goes to that spot, planned again from where the arm stands; another spot
    is looked for on the same map only where that carry does not plan. From
-   the grip to the set-down the hand is turned so its wrist camera heads from
-   the spot to the container's centre: it trails the lid and never leads
-   into table the camera did not map. The grip turns the hand so about the
-   knob (it is round), as far as the arm turns it there with the hand and
-   the wrist clear of what the map shows standing beside the container (the
-   whole turn, half of it, or none); the set-down comes down so turned at
-   every spot straight down (a leaning set-down faces its spot from the arm,
-   as before). The camera's own room on a carry is asked where it really is,
+   the set-down the hand is turned so its wrist camera heads from the spot
+   to the container's centre. Since 2026-12-09 (owner) the grip, the lift
+   and the clear keep the press's heading and the carry, planned by cuRobo
+   to the set-down's attitude, turns the hand on its way; the set-down
+   comes down so turned at every spot straight down (a leaning set-down
+   faces its spot from the arm, as before). `GRIP_TURN_TRIES` in
+   `tasks/reach_lid_off.py` turns the hand at the grip again instead (about
+   the knob, the whole turn, half of it or none, with the hand and the wrist
+   clear of what the map shows standing beside the container): the camera
+   then trails the lid from the grip on. The camera's own room on a carry is asked where it really is,
    by the arm's body model along the path, not as the disc a hand that may
    turn any way would sweep (that disc refused every carry of 2026-12-03's
    first run: over the container's middle, 100 mm from a cabinet beside it).
@@ -849,16 +855,17 @@ panel whose container was seen within the last second; then the panel is the
 run's. `Ready` is kept through half a second of frames that cannot be judged or
 say no, so one bad frame does not take the button away. **Stop** is the
 orchestrator's cancel, as on the run's panel, and is read from the first panel
-to the run's last. With `wrist_first` off nothing moves while lining up; with
-it on the fingers close and the wrist turns to look as soon as the line-up
-starts, and turns back if it ends without **Open** (see below). No world state
+to the run's last. With `wrist_first` off nothing moves while lining up but an
+arm off its rest pose, which goes there first; with it on the fingers close and
+the wrist turns to look as soon as the line-up starts, and turns back if it
+ends without **Open** (see below). No world state
 is written while lining up, but for an arm left holding (`arm_holds`).
 
 The 35 s are what an orchestrator's 120 s leave where it counts them from the goal: the run's 90 s budget less
 a long run after its go (55 s: about 37 s clean by the two runs of 2026-11-12
 and the pacing since, more where a press or a grip is made twice), so a run
 started on the last second still ends its own way and is not stopped part way.
-Under that rule a run's own budget is shortened by what its line-up took. Either way the run is told the time
+The run is started as the goal comes, its line-up inside its budget. Either way the run is told the time
 it has as it is started (`BOX_OPENING_RUN_BUDGET`: it takes the lid on to a further
 spot only while that budget holds the spot and the way back to the box). After the go of a
 line-up whose wrist held the container, the run's first scene look is 2 s, not
@@ -888,10 +895,13 @@ one ahead of time: run in the image the node runs in and without `--table-z`
 cannot start, the line-up ends at once (`line_up_unavailable`, with what it
 said), never a whole line-up of `Hold still, checking`.
 
-What follows the container while the panel is up depends on `wrist_first`:
+The run's own command line is started at once with `--line-up` and follows the
+container while the panel is up, so that one process alone ever commands the
+arm, and the run is set up (its kinematics, the planner's world, the cameras)
+while the user lines up rather than after **Open**. How it follows the
+container depends on `wrist_first`:
 
-- **`wrist_first` on (the wrist looks):** the run's own command line is started
-  at once with `--line-up`, so that one process alone ever commands the arm. If
+- **`wrist_first` on (the wrist looks):** if
   the arm stands at rest, or at rest but for a wrist an earlier line-up left
   turned, it closes the fingers, as every run does at its start, and turns the
   wrist to the front view that shows the most of where the arm presses: the
@@ -912,9 +922,9 @@ What follows the container while the panel is up depends on `wrist_first`:
   with nothing moved does no waiting bring its **Ready**: the panel says to
   home it and the action ends at once, `not_home`, recoverable; one that stops
   after the arm has moved ends `arm_holds`.
-- **`wrist_first` off:** `box_watch` follows the container by the scene camera
-  alone and holds no client for the arm or the gripper; nothing moves before
-  **Open**, and the run starts after it.
+- **`wrist_first` off:** the scene camera alone follows the container, the
+  wrist at rest. An arm off its rest pose is brought there first, as above;
+  nothing else moves before **Open**, and the run goes on from rest.
 
 Either way `reach_probe --serve` judges where the container stands (the grid,
 and the run's proof for the box itself once it is inside), and can move nothing.
@@ -1484,6 +1494,11 @@ the run as flown; any other value is refused before anything runs
 (`bad_config`). `position` has not been flown.
 
 ### The sight before the press
+
+Off since 2026-12-09 (owner: one look before the press; on the chair the
+sight moved the pads at most 3.6 mm and cost some 1.5-2 s a press).
+`SIGHT_BEFORE_PRESS` in `tasks/reach_press.py` turns it back on; the rest of
+this section describes it on.
 
 The button is aimed once, from the look pose some 0.30 m off and 25-45
 degrees oblique, and on its own that aim can be 2-3 cm off a 44 mm button.
@@ -2130,9 +2145,11 @@ The engine base declares the `arm.*` parameters too; box opening does not use
 ## Hardware
 
 The Kinova Gen3 and its Robotiq 2F-85 through the arm driver, and the wrist and
-the scene OAK-D cameras through their own nodes. No GPU: box opening runs no
-model; the container's box comes from sheppy's scene segmenter (RF-DETR), which
-the deployment must run.
+the scene OAK-D cameras through their own nodes. The GPU (`runtime: nvidia`)
+for one model, the look's lid net (grab_container's segmentation net), which
+the node loads as it starts; without a GPU the look uses its geometry finder.
+The container's box comes from sheppy's scene segmenter (RF-DETR), which the
+deployment must run.
 
 ## Alternatives
 
