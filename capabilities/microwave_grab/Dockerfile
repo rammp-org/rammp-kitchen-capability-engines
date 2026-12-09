@@ -34,6 +34,7 @@ ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /t
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 COPY capability_engine/ src/capability_engine/
+COPY shared/microwave_common/ src/microwave_common/
 # capability_ui: the UI actions' panels (RunUI: Stop on every panel, bounded waits), shared with the other capabilities
 COPY shared/capability_ui/package.xml src/capability_ui/package.xml
 COPY shared/capability_ui/ src/capability_ui/

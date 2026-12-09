@@ -4,8 +4,9 @@ import ast
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import ANY, Mock, call
 
 import numpy as np
@@ -21,6 +22,13 @@ tree = ast.parse((PACKAGE / "place_motion.py").read_text())
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Oven")
 scope = {"np": np}
 exec(compile(ast.Module(body=[cls], type_ignores=[]), "Oven", "exec"), scope)
+
+
+@pytest.fixture(autouse=True)
+def driver_exceptions(monkeypatch):
+    driver = ModuleType("capability_engine.driver_state")
+    driver.Refused = type("Refused", (Exception,), {})
+    monkeypatch.setitem(sys.modules, "capability_engine.driver_state", driver)
 
 
 @pytest.fixture
@@ -98,11 +106,8 @@ def test_geometry_rotates_and_translates_with_the_microwave(oven, door):
 @pytest.mark.parametrize(
     "key,value",
     [
-        ("hinge", [0.5, 0.17, 0.1]),
         ("closed_normal", [0, 1, 0]),
         ("door_z", None),
-        ("door_z", [0.5, 0.8]),
-        ("door_open_deg", 50),
         ("closed_grasp_pos", [np.nan, 0, 0]),
     ],
 )

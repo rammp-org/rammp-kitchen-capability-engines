@@ -1,33 +1,22 @@
-"""The arm side of placing the held container in the open microwave: planning, checking and running it.
+"""Placement action and contact sequence in arm_mount.
 
-From Walter Hsieh's place_container (plan.py and lower.py, WalterHsieh0713/rammp-kitchen-capability-engines
-feature/7-place-container), unchanged: the hold model, the arm model, the checked joint moves and straight
-lines, the straight line down in the driver's joint impedance mode with the contact stop, the hold, the
-recording. Added for the microwave:
-
-  plan_line / check_line: a straight line of joint waypoints, and the check that every pose is on it;
-  "Into the microwave": the scene-derived body box and shared open-door/body boxes, the hand's heading into
-    the oven, the checks on the arm model (clearance per link against the boxes for the side shift and cuRobo's
-    transit only; tilt and joint travel), the straight lines, the release tilt and the level back-out
-    (not collision-checked);
-  "The place on the arm": the side-shift and heading search, the plan's summary, and running the plan
-    (run_place).
-
-Everything is in arm_mount, the driver's gravity-aligned frame: z true up, x forward, y left, origin on
-the arm base axis. The held container is modelled level (container_in_hand): an 18 x 18 x 10 cm box, its
-centre CONTAINER_REACH ahead of the tool frame along the hand's level heading (grab_container's grasp). It
-places the target and the pre-insert pose; it is not collision-checked.
+microwave_common supplies PR 146's cavity geometry, fresh directional straight IK,
+cuRobo transit and driver sample timing, extended with PR 137's held container.
+This capability owns lowering to the release height, opening and release tilt.
+Nominal and measured-state routes are gated against true-size cavity/door boxes.
 """
 
 import csv
+import sys
 import time
 
 import numpy as np
 import rammp_arm
 from capability_engine import sim
-from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL
-from capability_engine.driver_state import EStopped
-from capability_engine.driver_state import Refused as ArmRefused
+from capability_engine.arm import IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL
+from microwave_common import planner as shared_planner
+from microwave_common.payload import CONTAINER_BELOW, nose_down_deg
+from microwave_common.payload import Held as SharedHeld
 from rammp_arm import CONTINUOUS, JOINTS, _unwrap_from
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
@@ -259,21 +248,9 @@ def check_line(model, qs, a, b, axis, name):
             )
 
 
-def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP):
-    """Joint waypoints every `step` along the straight line `delta` (m) from q_start's tool pose,
-    orientation kept; the first entry is q_start. Refused where the arm can't follow it."""
-    T = model.fk(q_start)
-    quat = Rotation.from_matrix(T[:3, :3]).as_quat()
-    length = float(np.linalg.norm(delta))
-    n = max(1, int(np.ceil(length / step)))
-    qs, seed = [np.asarray(q_start, dtype=float)], np.asarray(q_start, dtype=float)
-    for k in range(1, n + 1):
-        q = model.ik(T[:3, 3] + k / n * np.asarray(delta, dtype=float), quat, seed, restarts=0, stay=0.01)
-        if q is None or np.max(np.abs(wrap_deg(q - seed))) > 3.0 * step / PATH_STEP:
-            raise Refused(f"{name}: the arm can't go straight {k / n * length * 100:.0f} cm of {length * 100:.0f}")
-        qs.append(q)
-        seed = q
-    return qs
+def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP, pitch_deg=0.0):
+    """Shared straight IK, solved in the requested direction from this start."""
+    return shared_planner.line(sys.modules[__name__], model, q_start, delta, name, step, pitch_deg)
 
 
 def hold_point(line_q, line_z, z_cmd):
@@ -305,7 +282,7 @@ class VzContact:
         return self.count >= self.need
 
 
-# self.arm.move_joints times a path minimum-jerk over its whole length (rammp_arm.joint_trajectory):
+# the driver trajectory times a path minimum-jerk over its whole length (rammp_arm.joint_trajectory):
 # at time fraction u the hand is minjerk_distance(u) of the way along, at minjerk_speed(u) x the
 # average speed. The descent is one such move, so it is slow at both ends.
 CONTACT_GATE = 0.75  # contact counts only while the commanded speed is at least this x lower_speed
@@ -358,10 +335,10 @@ def contact_gate(u, length, duration, lower_speed):
 # 1. settle: an IMPEDANCE goal holding the line's start for `settle_s` (execute_joint_trajectory);
 #    the hand must then be still -- the arm sags a little when it goes compliant, and that must be
 #    over before the descent, or it looks like motion.
-# 2. descent: the planned straight line down, self.arm.move_joints in impedance. Its monitor records
+# 2. descent: the planned straight line down, the driver trajectory in impedance. Its monitor records
 #    every new /ee_state message (pose, twist, wrench, phase) for plot_descent.py and stops on
-#    contact (plan.VzContact): move_joints CANCELS the goal, and the hold goes out right after.
-#    move_joints times the whole line minimum-jerk (slow at both ends), so contact only counts while
+#    contact (plan.VzContact): the driver monitor cancels the goal, and the hold goes out right after.
+#    minimum-jerk timing covers the whole line minimum-jerk (slow at both ends), so contact only counts while
 #    the commanded speed is up (plan.contact_gate); the speed is chosen so the hand passes the
 #    marked table at ~lower_speed (plan.descent_speed_scale).
 #    RAMMP-table replaced the goal with the hold instead of cancelling it (a cancel made the compliant
@@ -521,10 +498,8 @@ def lower(arm, model, descent, cfg, rec, log):
     lengths = np.abs(np.diff(zs))
     meet = (zs[0] - (cfg["table_z"] + cfg["bowl_depth"])) / (zs[0] - zs[-1])  # where the table should be, 0..1
     scale = descent_speed_scale(meet, cfg["lower_speed"], rammp_arm.CART_SPEED)
-    samples = rammp_arm.joint_trajectory(arm.raw_joints(), line[1:], lengths, scale)
-    if samples is None:
-        raise fail("the line down is too short to move")
-    duration, length = float(samples[0][-1]), float(np.sum(lengths))
+    samples = shared_planner.straight_plan(sys.modules[__name__], model, line)
+    duration, length = float(samples.t[-1]) / scale, float(np.sum(lengths))
     contact = VzContact(stop=cfg["vz_stop"])
     state = dict(t0=None, z=None)
 
@@ -548,7 +523,22 @@ def lower(arm, model, descent, cfg, rec, log):
         f"lowering: {length * 100:.0f} cm in {duration:.0f} s (impedance), ~{cfg['lower_speed'] * 100:.0f} cm/s "
         f"where the table should be ({meet * 100:.0f}% down); contact = vz back up to {cfg['vz_stop'] * 100:+.1f} cm/s"
     )
-    ok = arm.move_joints(line[1:], cart_lengths=lengths, speed_scale=scale, impedance=compliant(gains), monitor=monitor)
+    check_actual(cfg, "descent after impedance settle", line, True, on_floor=True)
+    current = np.asarray(arm.raw_joints(), dtype=float)
+    if np.max(np.abs(wrap_deg(current - line[0]))) > START_TOL_DEG:
+        raise fail("the hand moved during impedance settle: re-plan before lowering")
+    result = arm.execute_joint_trajectory(
+        JOINTS,
+        zip(samples.t, samples.q, samples.qd, strict=True),
+        speed_scale=scale,
+        control_mode=IMPEDANCE,
+        gains=compliant(gains),
+        preemption=LATEST_WINS,
+        monitor=monitor,
+    )
+    ok = result.error_code == SUCCESSFUL
+    if not ok and not (state["z"] is not None and arm.monitor_stopped):
+        raise fail(f"the descent failed ({result.error_string})")
     if state["z"] is None and not (ok and cfg.get("release_above_m", -1.0) >= 0):
         raise fail(
             f"went down {length * 100:.0f} cm without stopping on anything"
@@ -563,7 +553,11 @@ def lower(arm, model, descent, cfg, rec, log):
     else:
         q = hold_point(line, line_z, state["z"] - lag - cfg["hold_press"])
         hold_q = np.asarray(arm.raw_joints() if q is None else q, dtype=float)
-    hold_goal(arm, hold_q, gains)
+    current = np.asarray(arm.raw_joints(), dtype=float)
+    check_actual(cfg, "contact hold", [current, hold_q], True, on_floor=True)
+    result = hold_goal(arm, hold_q, gains)
+    if result.error_code != SUCCESSFUL:
+        raise fail(f"the contact hold failed ({result.error_string})")
     wait_still(arm, STILL_AFTER_S, rec=rec)
     z_tool = float(model.fk(arm.raw_joints())[2, 3])
     rest = z_tool - cfg["table_z"] - cfg["bowl_depth"]
@@ -738,93 +732,38 @@ def finger_clearance(rb, q, bodies, closed):
     return best
 
 
-# The held container at true size (BasicRAMMPContainerHolder.STL and its lid), as (radius, bottom, top) from the
-# brim's mid-plane, which the pads hold at the tool's height: the body under the brim, the brim, the lid.
-CONTAINER_BELOW = 0.059  # m, the brim's mid-plane to the container's base (the box model's BOX_BELOW is 0.05)
-CONTAINER_PARTS = ((0.0603, -CONTAINER_BELOW, -0.002), (CONTAINER_RADIUS, -0.002, 0.002), (0.0603, 0.002, 0.045))
-# Held by the brim alone the container sags nose-down about the pads: 11.3 deg in the MuJoCo twin (2026-12-07; not
-# measured on the robot). Both are checked: level, and sagging about a level axis SAG_PIVOT ahead of the tool frame.
-SAG_DEG = 11.3
-SAG_PIVOT = 0.02
+# True-size held-container model is shared; the action supplies its own grasp pitch.
 
 
-def nose_down_deg(T):
-    """How far (deg) the hand at tool pose T points below level."""
-    return float(np.degrees(np.arcsin(np.clip(-T[2, 2], -1.0, 1.0))))
-
-
-class Held:
-    """The held container as bodies in the shared sim, level and sagging (CONTAINER_PARTS, SAG_DEG), for clearance
-    checks. It is level (or sagging) with the hand as it is at `q_grasp`, and pitches with the hand from there (None:
-    level whatever the hand's pitch). close() removes them; use it in a finally."""
-
+class Held(SharedHeld):
     def __init__(self, model, q_grasp=None):
-        import pybullet as p
+        import sys
 
-        self.model, self.bodies = model, []
-        self.grasp_pitch = None if q_grasp is None else nose_down_deg(model.fk(q_grasp))
-        cid = model.rb.physics_client_id
-        for sag in (0.0, SAG_DEG):
-            for radius, low, high in CONTAINER_PARTS:
-                shape = p.createCollisionShape(p.GEOM_CYLINDER, radius=radius, height=high - low, physicsClientId=cid)
-                self.bodies.append((p.createMultiBody(0, shape, physicsClientId=cid), (low + high) / 2, sag))
-
-    def clearance(self, T, bodies, level_only=()):
-        """(smallest distance, "container vs box") with the tool at pose T (4x4, arm_mount) to `bodies`; the level
-        container also to `level_only` (the glass: a sagging one may brush it, and the lowering puts it there)."""
-        import pybullet as p
-
-        cid = self.model.rb.physics_client_id
-        z = T[:3, 2]
-        level = np.array([z[0], z[1], 0.0]) / np.linalg.norm(z[:2])
-        pivot = T[:3, 3] + SAG_PIVOT * level
-        pitched = 0.0 if self.grasp_pitch is None else nose_down_deg(T) - self.grasp_pitch
-        best = (9.0, "")
-        for body, mid, sag in self.bodies:
-            # about the hand's level left: nose-down
-            R = Rotation.from_rotvec(np.radians(sag + pitched) * np.cross(UP, level))
-            centre = pivot + R.apply((CONTAINER_REACH - SAG_PIVOT) * level + mid * UP)
-            pos, orn = _world_pose(self.model, centre, R.as_quat())
-            p.resetBasePositionAndOrientation(body, pos, orn, physicsClientId=cid)
-            for bid, name in [*bodies, *(() if sag else level_only)]:
-                for pt in p.getClosestPoints(body, bid, sim.CLEARANCE_QUERY_M, physicsClientId=cid):
-                    if pt[8] < best[0]:
-                        best = (float(pt[8]), f"the {'sagging ' if sag else ''}container vs {name}")
-        return best
-
-    def close(self):
-        import pybullet as p
-
-        for body, _, _ in self.bodies:
-            p.removeBody(body, physicsClientId=self.model.rb.physics_client_id)
-        self.bodies = []
+        super().__init__(model, q_grasp, motion=sys.modules[__name__])
 
 
-def check_route(model, checker, held, legs, clear_min):
-    """Every leg of the place at true size (the cavity model): the arm and gripper, and the held container, against
-    the hollow cavity and the open door. legs: (name, joint waypoints, fingers (finger_clearance's `closed`),
-    carrying, on_floor). on_floor (the lowering and the release): nothing is held to the cavity's FLOOR, which stops
-    the lowering. Elsewhere the arm and the level container are held to everything, the sagging container to
-    everything but the glass (it may brush it on the way in).
-    Returns {leg: [smallest clearance, "what vs box"]}; raises StageFailed("route", ...) listing every leg under
-    clear_min."""
-    hard = [b for b in checker.bodies if b[1] not in FLOOR]
-    glass = [b for b in checker.bodies if b[1] == FLOOR[0]]
-    rest = [b for b in checker.bodies if b[1] != FLOOR[0]]
-    worst = {}
-    for name, qs, fingers, carrying, on_floor in legs:
-        best = (9.0, "")
-        for q in dense(qs, ROUTE_STEP_DEG):
-            best = min(best, finger_clearance(model.rb, q, hard if on_floor else checker.bodies, fingers))
-            if carrying:
-                best = min(best, held.clearance(model.fk(q), *((hard, ()) if on_floor else (rest, glass))))
-        worst[name] = [float(best[0]), best[1]]
-    problems = [
-        f"{n} clearance {d * 100:.1f} cm < {clear_min * 100:.1f} ({w})" for n, (d, w) in worst.items() if d < clear_min
-    ]
-    if problems:
-        raise StageFailed("route", "; ".join(problems))
-    return worst
+def check_route(model, checker, held, legs, clear_min, checkpoint=lambda: None):
+    return shared_planner.check_route(sys.modules[__name__], model, checker, held, legs, clear_min, checkpoint)
+
+
+def check_actual(cfg, phase, qs, carrying, fingers=True, on_floor=False):
+    """Gate every regenerated execution path using the same true-size scene as planning."""
+    if "check_actual" in cfg:
+        cfg["check_actual"](phase, qs, carrying, fingers, on_floor)
+
+
+def cavity_line(model, q, target, cfg, phase, carrying, direction, fingers=True, on_floor=False):
+    return shared_planner.cavity_leg(
+        sys.modules[__name__],
+        model,
+        q,
+        target,
+        direction=direction,
+        carrying=carrying,
+        pitch_deg=nose_down_deg(model.fk(q)),
+        label=phase,
+        check=lambda label, qs, loaded: check_actual(cfg, label, qs, loaded, fingers, on_floor),
+    )
 
 
 class Checker:
@@ -927,9 +866,6 @@ def probe_heading(model, q0, cand):
     _stage("line in", plan_line, model, qp, cand["insert_m"] * cand["heading"], "line in", step=LINE_STEP)
 
 
-TRANSIT_TRAVEL_MAX_DEG = 120.0  # any joint's total travel along cuRobo's transit; more = it changed the arm's posture
-
-
 def joint_delta(a, b):
     """b - a per joint (rad): the continuous joints (rammp_arm.CONTINUOUS) the short way round, the limited ones
     as they are (they can't wrap)."""
@@ -942,19 +878,6 @@ def joint_travel_deg(qs):
     """Each joint's total travel (deg) along the waypoints qs."""
     qs = [np.asarray(q, dtype=float) for q in qs]
     return np.degrees(sum((np.abs(joint_delta(a, b)) for a, b in zip(qs[:-1], qs[1:], strict=True)), np.zeros(7)))
-
-
-def check_transit_travel(qs):
-    """Refuse a transit that swings any joint more than TRANSIT_TRAVEL_MAX_DEG in total (cuRobo's pose goal
-    lets it pick another posture at the end, e.g. the elbow flipped: J2/J4 200+ deg). Raises StageFailed."""
-    travel = joint_travel_deg(qs)
-    if np.max(travel) > TRANSIT_TRAVEL_MAX_DEG:
-        raise StageFailed(
-            "cuRobo",
-            f"the transit swings the arm: joint travel {np.round(travel, 0).tolist()} deg "
-            f"(max {TRANSIT_TRAVEL_MAX_DEG:g} per joint)",
-        )
-    return travel
 
 
 def dense(qs, step_deg):
@@ -1083,20 +1006,17 @@ def plan_down(model, q, floor_z, log=None, length=0.0, release_above=-1.0):
 
 
 def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=None, shift=None):
-    """Everything after cuRobo's transit `Qs` for heading `cand`: the transit must end at the pre-insert pose and
-    is densely checked (every link clear_min from the microwave box); the straight line in from there (not
-    collision-checked) must end within END_TOL / END_TOL_DEG of the target; the tilt stays within tilt_max_deg of
-    the start on both; the line down from the target, and from where the model has the lowering stop the
-    release tilt (plan_tilt) and the level back-out (plan_level_back_out), none of them
-    collision-checked. With `held` (the cavity model: `checker` holds the hollow cavity and the open door at true
-    size, `held` the container, `shift` the side shift's joints) every leg, from the side shift to the back-out, is
-    then checked with the container in the hand (check_route). Raises StageFailed. Returns the line in, the descent,
-    the legs' clearances, the tilt, the line in's end error and the release's numbers."""
-    pre, target, h, L = cand["pre"], cand["target"], cand["heading"], cand["insert_m"]
+    """Check a complete candidate before motion: transit, straight insertion, lowering, release and back-out.
+
+    In cavity mode the arm, fingers and payload use the same true-size boxes for every leg.
+    Only lowering and release allow floor contact; the empty back-out checks the floor again.
+    Contact segments remain owned by place, and are regenerated/checked during execution.
+    """
+    pre, target, h = cand["pre"], cand["target"], cand["heading"]
     clear_min, tilt_max = cfg["clear_min"], cfg["tilt_max_deg"]
     R0 = model.fk(Qs[0])[:3, :3]  # the hand as the transit starts: after the side shift and the pitch-up
     _stage("pre-insert", check_line, model, [Qs[-1]], pre, pre, h, "cuRobo's end")
-    line = _stage("line in", plan_line, model, Qs[-1], L * h, "line in", step=LINE_STEP)
+    line = _stage("line in", cavity_line, model, Qs[-1], target, cfg, "line in", True, "in")
     _stage("line in", check_line, model, line, pre, target, h, "line in")
     worst, tilt = check_path(model, checker, [("transit", Qs, TRANSIT_STEP_DEG)], R0, clear_min, tilt_max)
     tilt = max(tilt, check_tilt(model, [("insert", line, LINE_STEP_DEG)], R0, tilt_max))
@@ -1120,9 +1040,9 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
             ("line in", line, True, True, False),
             ("descent", descent[1][: i_hold + 1], True, True, True),
             ("tilt", tilt_line, released, False, True),
-            ("back-out", back, released, False, True),
+            ("back-out", back, released, False, False),
         ]
-        worst = check_route(model, checker, held, legs, clear_min)
+        worst = check_route(model, checker, held, legs, clear_min, cfg.get("checkpoint", lambda: None))
     return dict(
         line=line,
         descent=descent,
@@ -1224,61 +1144,79 @@ def plan_side_shift(model, checker, q0, shift_m, cfg):
 
 
 def search_place(arm, model, checker, q0, oven, cfg, log, held=None):
-    """For each stand-off of insert_out_m in turn (the pre-insert pose: the box that far outside the outer front, - =
-    already in the mouth; a shorter one keeps the arm less folded when the chair is close), each of side_shifts_cm
-    (the hand moved that far level to its left, - = right, before the transit) and each of heading_offsets_deg: the
-    side shift, the quick probe, cuRobo's transit from the shifted pose and plan_place_in. The first that passes
-    every stage wins: (cand, with cand["shift"] the side shift's joints; cuRobo's plan; plan_place_in's result;
-    attempts). Refused listing every attempt."""
+    """Search fresh stand-offs from PR 146, with place's heading and side-shift candidates."""
     c, attempts = cfg, []
     for out in c.get("insert_out_m", [INSERT_OUT]):
         for s_cm in c["side_shifts_cm"]:
             for off in c["heading_offsets_deg"]:
-                tried = dict(shift_cm=float(s_cm), offset_deg=float(off), insert_out_cm=cm(out))
-                tag = f"stand-off {cm(out):+.0f} cm, shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
                 try:
                     shift = plan_side_shift(model, checker, q0, float(s_cm) / 100.0, c)
                     if c.get("pitch_up_deg", 0.0) > 0:
                         shift = [*shift, *plan_tilt(model, shift[-1], -c["pitch_up_deg"])[1:]]
                     q_s = shift[-1]
-                    cand = heading_pose(model, q_s, oven, float(off), c["above"], c["closer"], float(out))
-                    probe_heading(model, q_s, cand)
-                    plan = arm.plan_to_pose(cand["pre"], cand["quat"], q_s, hold=HOLD_LEVEL)
-                    if not plan.success:
-                        raise StageFailed("cuRobo", " ".join(plan.message.split())[:200] or "no plan")
-                    if len(plan.q) < 2:
-                        raise StageFailed("cuRobo", f"a plan of {len(plan.q)} samples")
-                    travel = check_transit_travel(np.asarray(plan.q, dtype=float))
-                    log(f"{tag}: cuRobo's transit, joint travel {np.round(travel, 0).tolist()} deg")
-                    res = plan_place_in(
-                        model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log, held, shift
+                    base = heading_pose(model, q_s, oven, float(off), c["above"], c["closer"], float(out))
+                    distances = [
+                        distance + float(c.get("pre_insert_back_m", 0.0))
+                        for distance in shared_planner.stand_offs(base["insert_m"])
+                    ]
+                except (Refused, ValueError) as error:
+                    attempts.append(
+                        dict(
+                            shift_cm=float(s_cm),
+                            offset_deg=float(off),
+                            insert_out_cm=cm(out),
+                            stage="candidate",
+                            reason=str(error),
+                        )
                     )
-                except StageFailed as e:
-                    attempts.append(dict(**tried, stage=e.stage, reason=e.reason))
-                    log(f"{tag}: FAILED at {e.stage}: {e.reason}")
                     continue
-                attempts.append(dict(**tried, stage="passed", reason=""))
-                log(f"{tag}: passed every stage")
-                cand = {**cand, "shift_cm": float(s_cm), "shift": shift, "insert_out_cm": cm(out)}
-                return cand, plan, res, attempts
-    raise Refused(
-        "nothing passed: "
-        + "; ".join(
-            f"shift {a['shift_cm']:+.0f} heading {a['offset_deg']:+.0f} stand-off {a['insert_out_cm']:+.0f} "
-            f"{a['stage']}: {a['reason']}"
-            for a in attempts
-        )
-    )
+                for distance in distances:
+                    tried = dict(shift_cm=float(s_cm), offset_deg=float(off), insert_out_cm=cm(out), reach_m=distance)
+                    tag = f"reach {cm(distance):.0f} cm, shift {float(s_cm):+.0f} cm, heading {float(off):+.0f} deg"
+                    cand = {**base, "insert_m": distance, "pre": base["target"] - distance * base["heading"]}
+                    try:
+                        c.get("checkpoint", lambda: None)()
+                        if "prepare_candidate" in c:
+                            cand = c["prepare_candidate"](cand, q_s)
+                        probe_heading(model, q_s, cand)
+                        plan = shared_planner.transit(
+                            sys.modules[__name__],
+                            arm,
+                            q_s,
+                            cand["pre"],
+                            cand["quat"],
+                            carrying=True,
+                            check=lambda phase, qs, carrying: check_actual(c, phase, qs, carrying),
+                            label="transit",
+                        )
+                        travel = joint_travel_deg(np.asarray(plan.q, dtype=float))
+                        log(f"{tag}: joint travel {np.round(travel, 0).tolist()} deg")
+                        res = plan_place_in(
+                            model, checker, q0, cand, np.asarray(plan.q, dtype=float), oven.floor_z, c, log, held, shift
+                        )
+                    except Refused as error:
+                        attempts.append(dict(**tried, stage=getattr(error, "stage", "candidate"), reason=str(error)))
+                        log(f"{tag}: FAILED: {error}")
+                        continue
+                    attempts.append(dict(**tried, stage="passed", reason=""))
+                    log(f"{tag}: passed every stage")
+                    cand = {**cand, "shift_cm": float(s_cm), "shift": shift, "insert_out_cm": cm(out)}
+                    return cand, plan, res, attempts
+    raise Refused("nothing passed: " + "; ".join(f"{a['stage']}: {a['reason']}" for a in attempts))
 
 
 def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, cfg):
     """(the dry run's summary, the plan record written to state_dir) for the chosen heading."""
     c = cfg
     Qs, ts, line = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float), res["line"]
-    knots = approach_knots(cand["shift"], Qs, line)
-    samples = rammp_arm.joint_trajectory(
-        q0, knots, pose_lengths(model, [q0, *knots]), c["insert_speed"] / rammp_arm.CART_SPEED
-    )
+    speed = float(c["insert_speed"])
+    local_duration = 1.875 * (sum(pose_lengths(model, cand["shift"])) + sum(pose_lengths(model, line))) / speed
+    dt = np.diff(ts)
+    if not np.isfinite(dt).all() or np.any(dt <= 0):
+        raise Refused("transit has invalid timing")
+    peak = float(np.max(np.asarray(pose_lengths(model, Qs)) / dt))
+    transit_scale = min(1.0, speed / max(peak, 1e-6))
+    approach_duration = local_duration + float(ts[-1] - ts[0]) / transit_scale
     zs = res["descent"][0]
     summary = dict(
         located=dict(
@@ -1315,7 +1253,8 @@ def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts
             pre_insert=np.round(np.degrees(Qs[-1]), 1).tolist(),
             target=np.round(np.degrees(np.asarray(line[-1])), 1).tolist(),
         ),
-        duration_s=dict(approach=round(float(samples[0][-1]) if samples is not None else 0.0, 1)),
+        duration_s=dict(approach=round(approach_duration, 1)),
+        execution_replans_from_measured_joints=True,
         descent=dict(
             from_z=round(float(zs[0]), 3),
             to_z=round(float(zs[-1]), 3),
@@ -1384,27 +1323,36 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     if off > START_TOL_DEG:
         raise Refused(f"the arm is {off:.1f} deg from where the plan starts (max {START_TOL_DEG:g}): re-plan")
 
-    # the side shift, cuRobo's transit and the line in, as planned and checked, in ONE motion (no stop between)
-    line = [np.asarray(q, dtype=float) for q in res["line"]]
-    knots = approach_knots(cand["shift"], Qs, line)
-    lengths = pose_lengths(model, [q_now, *knots])
+    # Run the checked side shift, then replan the transit from its measured endpoint.
     ctx.progress("approach", 0.0)
-    log(
-        f"-> approach in one motion: side shift {cand['shift_cm']:+.0f} cm, transit, line in "
-        f"{sum(path_lengths(model, line)) * 100:.0f} cm; {sum(lengths) * 100:.0f} cm of tool path at "
-        f"{c['insert_speed'] * 100:.0f} cm/s peak (position control)"
+    shift = cand["shift"]
+    if sum(pose_lengths(model, shift)) > 1e-6:
+        check_actual(c, "side shift", shift, True)
+        move_line(
+            arm, model, shift, "side shift", c["insert_speed"], "holding the container", checkpoint=ctx.checkpoint
+        )
+    ctx.checkpoint()
+    q_s = np.asarray(arm.raw_joints(), dtype=float)
+    plan = shared_planner.transit(
+        sys.modules[__name__],
+        arm,
+        q_s,
+        cand["pre"],
+        cand["quat"],
+        carrying=True,
+        check=lambda phase, qs, carrying: check_actual(c, phase, qs, carrying),
+        label="transit",
     )
-    try:
-        ok = arm.move_joints(knots, cart_lengths=lengths, speed_scale=c["insert_speed"] / rammp_arm.CART_SPEED)
-    except EStopped as e:
-        raise Refused(f"STOPPED, nothing moved: the arm is e-stopped ({e})") from e
-    except ArmRefused as e:
-        raise Refused(
-            f"STOPPED, nothing moved: the driver did not take the approach ({e}). The driver rejects goals while "
-            "the arm is FAULTED: clear the fault on the arm, then re-run the place"
-        ) from e
-    if not ok:
-        raise Refused(f"STOPPED: the approach did not complete ({arm.last_error})")
+    check_tilt(model, [("transit", plan.q, TRANSIT_STEP_DEG)], R0, c["tilt_max_deg"])
+    check_actual(c, "transit", plan.q, True)
+    shared_planner.execute(
+        sys.modules[__name__], arm, model, plan, speed=c["insert_speed"], label="transit", checkpoint=ctx.checkpoint
+    )
+    q_pre = np.asarray(arm.raw_joints(), dtype=float)
+    check_line(model, [q_pre], cand["pre"], cand["pre"], h, "measured pre-insert")
+    line = cavity_line(model, q_pre, cand["target"], c, "line in", True, "in")
+    check_tilt(model, [("line in", line, LINE_STEP_DEG)], R0, c["tilt_max_deg"])
+    move_line(arm, model, line, "line in", c["insert_speed"], "holding the container", checkpoint=ctx.checkpoint)
     time.sleep(SETTLE_AFTER_S)
     q_in = np.asarray(arm.raw_joints(), dtype=float)
     d, turn = end_pose_error(model, q_in, cand["target"], h)
@@ -1427,6 +1375,8 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
             check_tilt(model, [("descent", upper, LINE_STEP_DEG)], R0, c["tilt_max_deg"])
     except Refused as e:
         raise Refused(f"STOPPED in the oven, holding the container, not lowering: {e}") from e
+    check_actual(c, "descent", [q_in, *descent[1]], True, on_floor=True)
+    ctx.checkpoint()
     zs = descent[0]
     below = CONTAINER_BELOW if c.get("release_above_m", -1.0) >= 0 else BOX_BELOW
     log(
@@ -1439,6 +1389,9 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     try:
         ctx.progress("lower", 0.0)
         lower(arm, model, descent, cfg, rec, log)
+    except BaseException:
+        exit_impedance(arm, log)
+        raise
     finally:
         path = rec.write(descents_dir)
         if path is not None:
@@ -1452,14 +1405,22 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
 def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
     """At the hold, still in the lowering's joint impedance (gripper closed): open to RELEASE_OPEN in place, pitch
     the hand RELEASE_TILT_DEG nose-down about the tool frame (impedance), stop, back to position control, then the
-    level back-out with the hand tilted (_level_back_out). Not collision-checked."""
+    level back-out with the hand tilted (_level_back_out). The cavity mode checks these at true size."""
     c = cfg
     pre, h = np.asarray(pre, dtype=float), np.asarray(h, dtype=float)
     ok = False
     try:
         # 1. open in place
         ctx.progress("open", 0.0)
+        q_open = np.asarray(arm.raw_joints(), dtype=float)
+        for opening in np.linspace((RELEASE_OPEN - RELEASE_TOL) * GRIPPER_FULL_RAD, GRIPPER_FULL_RAD, 24):
+            check_actual(c, "opening", [q_open], True, float(opening), on_floor=True)
+        ctx.checkpoint()
         open_to(arm, Recorder(), log, RELEASE_OPEN)
+        aperture = float(arm.gripper_state().position)
+        if not RELEASE_OPEN - RELEASE_TOL <= aperture <= RELEASE_OPEN + RELEASE_TOL:
+            raise Refused("release aperture is outside the checked finger range")
+        c["release_fingers"] = aperture * GRIPPER_FULL_RAD
         # 2. the tilt, in impedance
         ctx.progress("tilt", 0.0)
         q = np.asarray(arm.raw_joints(), dtype=float)
@@ -1468,7 +1429,19 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
             f"-> release tilt: the hand {RELEASE_TILT_DEG + c.get('pitch_up_deg', 0.0):g} deg nose-down about the "
             "tool frame (impedance)"
         )
-        ok = arm.move_joints(tilt[1:], speed_scale=TILT_SPEED_SCALE, impedance=compliant(c["gains"]))
+        check_actual(c, "tilt", tilt, False, c["release_fingers"], on_floor=True)
+        shared_planner.execute(
+            sys.modules[__name__],
+            arm,
+            model,
+            shared_planner.straight_plan(sys.modules[__name__], model, tilt),
+            speed=c["insert_speed"],
+            max_scale=TILT_SPEED_SCALE,
+            label="release tilt",
+            gains=compliant(c["gains"]),
+            checkpoint=ctx.checkpoint,
+        )
+        ok = True
         wait_still(arm, STILL_AFTER_S)
     finally:
         exit_impedance(arm, log)  # position control whatever happened
@@ -1481,14 +1454,17 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
 
 def _level_back_out(arm, model, q, z, pre, c, ctx, log):
     """The level line out from joints q (the arm there, position control, gripper open) to above the pre-insert
-    pose's x,y at height z (plan_level_back_out, not collision-checked); its end measured."""
+    pose's x,y at height z; checked at true size, then its end measured."""
     try:
-        back = plan_level_back_out(model, q, pre)
+        end = np.r_[np.asarray(pre, dtype=float)[:2], z]
+        back = cavity_line(
+            model, q, end, c, "back-out", False, "out", c.get("release_fingers", RELEASE_OPEN * GRIPPER_FULL_RAD), False
+        )
     except Refused as e:
         raise Refused(f"STOPPED, gripper open, hand NOT backed out (position control): {e}") from e
     ctx.progress("back-out", 0.0)
-    log("-> back out level to above the pre-insert pose (not collision-checked)")
-    move_line(arm, model, back, "the back-out", c["insert_speed"], "gripper open")
+    log("-> checked straight back-out to above the pre-insert pose")
+    move_line(arm, model, back, "the back-out", c["insert_speed"], "gripper open", checkpoint=ctx.checkpoint)
     end = np.r_[np.asarray(pre, dtype=float)[:2], z]
     d = float(np.linalg.norm(model.fk(np.asarray(arm.raw_joints(), dtype=float))[:3, 3] - end))
     log(f"backed out: {d * 100:.1f} cm from above the pre-insert pose")
@@ -1499,11 +1475,10 @@ def _level_back_out(arm, model, q, z, pre, c, ctx, log):
         )
 
 
-def move_line(arm, model, qs, what, speed, state):
-    """move_joints through qs[1:] (stiff), timed in metres at `speed` (m/s); Refused if it fails."""
-    if not arm.move_joints(qs[1:], cart_lengths=path_lengths(model, qs), speed_scale=speed / rammp_arm.CART_SPEED):
-        raise Refused(f"STOPPED, {state}: {what} did not complete ({arm.last_error})")
-    time.sleep(SETTLE_AFTER_S)
+def move_line(arm, model, qs, what, speed, state, checkpoint=lambda: None):
+    """Execute the checked straight samples through the driver API."""
+    plan = shared_planner.straight_plan(sys.modules[__name__], model, qs)
+    shared_planner.execute(sys.modules[__name__], arm, model, plan, speed=speed, label=what, checkpoint=checkpoint)
 
 
 def ready(arm):

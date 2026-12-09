@@ -19,6 +19,7 @@ places the target and the pre-insert pose; it is not collision-checked.
 """
 
 import csv
+import sys
 import time
 
 import numpy as np
@@ -27,6 +28,7 @@ from capability_engine import sim
 from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL
 from capability_engine.driver_state import EStopped
 from capability_engine.driver_state import Refused as ArmRefused
+from microwave_common import planner as shared_planner
 from rammp_arm import CONTINUOUS, JOINTS, TOOL_Z, _unwrap_from
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
@@ -249,21 +251,9 @@ def check_line(model, qs, a, b, axis, name):
             )
 
 
-def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP):
-    """Joint waypoints every `step` along the straight line `delta` (m) from q_start's tool pose,
-    orientation kept; the first entry is q_start. Refused where the arm can't follow it."""
-    T = model.fk(q_start)
-    quat = Rotation.from_matrix(T[:3, :3]).as_quat()
-    length = float(np.linalg.norm(delta))
-    n = max(1, int(np.ceil(length / step)))
-    qs, seed = [np.asarray(q_start, dtype=float)], np.asarray(q_start, dtype=float)
-    for k in range(1, n + 1):
-        q = model.ik(T[:3, 3] + k / n * np.asarray(delta, dtype=float), quat, seed, restarts=0, stay=0.01)
-        if q is None or np.max(np.abs(wrap_deg(q - seed))) > 3.0 * step / PATH_STEP:
-            raise Refused(f"{name}: the arm can't go straight {k / n * length * 100:.0f} cm of {length * 100:.0f}")
-        qs.append(q)
-        seed = q
-    return qs
+def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP, pitch_deg=0.0):
+    """Shared straight IK, solved from this start in the requested direction."""
+    return shared_planner.line(sys.modules[__name__], model, q_start, delta, name, step, pitch_deg)
 
 
 def hold_point(line_q, line_z, z_cmd):

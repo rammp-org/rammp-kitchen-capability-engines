@@ -11,8 +11,8 @@ finds the microwave's opening with the scene camera (the known-size opening fitt
 checked with depth), checks that the chair is docked inside the configured zone (outside it, it refuses with
 how to move the chair), and models the oven from that fit: the hollow cavity and the open door at true size
 (`door.json` gives the door's size only). It tries stand-offs, side shifts and hand headings until one passes:
-a side shift, cuRobo's level transit to in front of the opening and a straight line in, run as one
-position-control motion. Every leg, from the side shift to the back-out, is checked on the arm model against
+a side shift, cuRobo's level transit and a straight line in, with checks and fresh planning
+from measured joints between phases. Every leg, from the side shift to the back-out, is checked on the arm model against
 the cavity and the door with the held container in the hand, level and sagging. It lowers the container onto the turntable glass in impedance until the glass
 stops it, opens the gripper part way in place, pitches the hand 10 deg nose-down so the container slides
 off the fingers, and backs out level with the hand tilted. Without it the microwave demo has no way to put the food in.
@@ -147,7 +147,7 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `insert_out_m`                                                      | `[0.03]`                                      | The pre-insert pose's stand-offs: the container's box this far outside the oven's outer front (m, - = in the mouth), tried in order with every side shift and heading                                   |
 | `clear_min`                                                         | `0.01`                                        | Every arm and gripper link from the microwave's boxes (m): the side shift and the transit; with `cavity_model` every leg, and the held container                                                        |
 | `tilt_max_deg`                                                      | `2.0`                                         | The hand's tilt vs the start, on the transit and the lines                                                                                                                                              |
-| `insert_speed`                                                      | `0.16`                                        | Peak speed of the approach (side shift + transit + line in, one motion) and the back-out (m/s)                                                                                                          |
+| `insert_speed`                                                      | `0.16`                                        | Peak speed of the approach (side shift, transit and line in, with measured-state checks) and the back-out (m/s)                                                                                         |
 | `lower_speed`                                                       | `0.12`                                        | The lowering's speed where the glass should be (m/s; contact tuned at it)                                                                                                                               |
 | `vz_stop`, `hold_press`, `settle_s`, `early_stop`                   | `-0.01`, `0.003`, `0.2`, `0.03`               | The lowering's contact test and hold                                                                                                                                                                    |
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit`          | the driver's `rammp_arm.IMPEDANCE`            | Joint impedance for the lowering, the gripper opening and the release tilt                                                                                                                              |
@@ -155,13 +155,14 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `door_data_dir`                                                     | `/microwave_data`                             | Shared with the microwave capability; contains its `door.json` record                                                                                                                                   |
 | `use_door_model`                                                    | `true`                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                               |
 | `cavity_model`                                                      | `true`                                        | The hollow cavity and the open door from the fit at true size; every leg checked with the held container. false: the scene's microwave box and `door.json`'s door model, the first motion only          |
+| `planner_config`                                                    | `/config/robot/curobo/planner.yaml`           | Active planner YAML and relative robot YAML; read-only robot config mount is required for cavity planning                                                                                               |
 | `door_open_deg`                                                     | `90.0`                                        | `cavity_model`: the door's opening angle (deg; assumed, not observed)                                                                                                                                   |
-| `door_sweep_m`                                                      | `0.0`                                         | `cavity_model`: cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only                |
+| `door_sweep_m`                                                      | `0.0`                                         | Deprecated compatibility setting; cavity mode uses only physical shell and door boxes                                                                                                                   |
 | `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | `0.127`, `0.0254`, `0.02`                     | `cavity_model`: the oven's shell around the cavity (m)                                                                                                                                                  |
 | `dock_check`                                                        | `true`                                        | Refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                          |
 | `dock_line_up_s`                                                    | `120.0`                                       | s, the live line-up's time limit (the instruction follows the chair, then "Ready. Put the container in?"); 0: refuse once with how to move the chair                                                    |
 | `dock_back_up_m`                                                    | `0.17` (fragment)                             | m, the live line-up asks for the chair to back up this far beyond the zone's far depth before a sideways move of more than 15 cm (then turn, sideways, closer); 0 disables                              |
-| `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | `[0.80, 0.90]`, `[0.30, 0.40]`, `[-5, 5]`     | The dock zone: the located mouth's centre x and y in `arm_mount` (m; + lateral = left of the arm) and the oven's inward heading (deg); the same numbers as `microwave_grab`                             |
+| `dock_depth_m`, `dock_lateral_m`, `dock_yaw_deg`                    | `[0.85, 0.95]`, `[-0.30, -0.05]`, `[-5, 5]`   | The dock zone: the located mouth's centre x and y in `arm_mount` (m; + lateral = left of the arm) and the oven's inward heading (deg); the same numbers as `microwave_grab`                             |
 | `depth_topic`, `camera_info_topic`, `detections_topic`              | the scene camera's                            | Locate's topics (the 3D detections are not used)                                                                                                                                                        |
 | `take_approach_speed_scale`                                         | `0.3`                                         | take_out: fraction of planned approach speed, finite and in (0, 1\]                                                                                                                                     |
 | `fridge_take_home_joints`                                           | the fridge start pose (rad)                   | take_out site fridge: the viewing pose, arm_joint_1..7 (rad). Default: fridge `START_JOINTS_DEG`; untried as a take-out pose                                                                            |
@@ -267,3 +268,35 @@ block lifting or retreat. Finger motion and insufficient closure still refuse.
 Run results report `exit_collision_checked: false` and record the actual arm
 states. The experimental cuRobo exit helpers and `take_exit_speed_scale` /
 `take_pullback_m` settings are retained but are not used for removal.
+
+### Shared cavity planning
+
+`planner_config` (default `/config/robot/curobo/planner.yaml`) must name the active
+cuRobo configuration and its relative robot YAML. The cavity mode reads its padding,
+no-pad names and gripper spheres before planning. Both capabilities use
+`microwave_common` for geometry, straight IK and driver trajectory timing.
+Place keeps the measured starting hand pitch (including grab_container's nose-down
+pitch) unless `pitch_up_deg` requests a change. The loaded height band includes the
+level and sagging container and the hand hull. cuRobo sees the hollow cavity with
+PR 146's sphere compensation and padding correction; local checks use true size.
+The configured reach is tried first, followed by shorter 25/20/15 cm reaches.
+
+Placement transits use `HOLD_LEVEL`. Execution plans again from measured joints
+between the side shift, transit and straight insertion. Descent, opening, tilt and
+straight back-out are checked again before execution. Glass contact is allowed
+only during lowering and release; insertion checks both payload envelopes against
+the glass. Contact lowering, gripper opening and release tilt remain placement
+logic. The carrying cavity leg still requires attended arm validation; mock and
+geometry tests do not establish hardware clearance.
+
+Placement docking now matches PR 146's validated Gen 1.5 grab settings: opening
+0.85–0.95 m ahead, 0.05–0.30 m right, yaw within ±5°, with docking checks enabled
+and a one-shot check (`dock_line_up_s: 0.0`, `dock_back_up_m: 0.17`).
+
+`pre_insert_back_m` (default `0.15` m) moves every pre-insert candidate farther
+out along its insertion heading, including shorter stand-off candidates. The
+final placement target and hand orientation stay fixed; the straight insertion
+length grows by the same amount.
+
+Transit joint travel is logged but has no capability-level total-travel cutoff.
+Physical joint-angle limits, trajectory validation and collision checks remain active.

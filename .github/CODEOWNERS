@@ -14,3 +14,5 @@
 /capabilities/microwave_grab/     @seanliyucheng
 /capabilities/place_container/    @seanliyucheng
 /capabilities/fridge_peering_mode/ @varunpat789
+
+/shared/microwave_common/         @seanliyucheng

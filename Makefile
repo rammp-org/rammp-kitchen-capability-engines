@@ -16,7 +16,7 @@ LAUNCH_ARGS = use_orchestrator:=$(if $(filter 1,$(STANDALONE)),false,true) \
 ACTION ?=
 PARAMS ?= {}
 
-.PHONY: new build run action check smoke lint test test-arm sync-chair
+.PHONY: new build run action check smoke lint test test-arm test-microwave sync-chair
 
 # Start a capability from the example: make new CAP=button_press
 new:
@@ -53,6 +53,14 @@ test:
 	PYTHONPATH=$(CURDIR)/capabilities/fridge_hook:$$PYTHONPATH \
 		uv run --no-project --with pyyaml --with pytest python3 -m pytest -q tests --ignore=tests/arm $(FRIDGE_HOOK_OFFLINE_TESTS)
 
+# Offline geometry/planning tests; run separately because capability tests share module names.
+MICROWAVE_TEST = PYTHONPATH=$(CURDIR)/shared/microwave_common:$$PYTHONPATH \
+	uv run --no-project --with numpy --with scipy --with pyyaml --with pytest \
+	--with opencv-python-headless python3 -m pytest -q
+test-microwave:
+	$(MICROWAVE_TEST) shared/microwave_common/test capabilities/microwave_place/test
+	$(MICROWAVE_TEST) capabilities/microwave_grab/test/test_take_out.py capabilities/microwave_grab/test/test_collision_world.py
+
 smoke:
 	uv run --no-project --with pyyaml python3 scripts/smoke.py $(CAP) $(IMAGE):$(TAG)
 
@@ -76,7 +84,7 @@ ifeq ($(ARM_TEST_BUILD),1)
 endif
 	docker run --rm --user $$(id -u):$$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
 		-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
-		-e PYTHONPATH=/repo/capability_engine:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge:/repo/capabilities/fridge_hook \
+		-e PYTHONPATH=/repo/capability_engine:/repo/shared/microwave_common:/repo/shared/door_common:/repo/shared/capability_ui:/repo/capabilities/microwave:/repo/capabilities/fridge:/repo/capabilities/fridge_hook \
 		-v $(CURDIR):/repo $(ARM_TEST_DOCKER_ARGS) $(ARM_TEST_IMAGE) $(ARM_CMD)
 
 # The chair and user boxes PyBullet checks, the same ones cuRobo plans around, copied into each

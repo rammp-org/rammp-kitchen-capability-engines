@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from microwave_common import payload, planner
 from scipy.spatial.transform import Rotation
 
 PACKAGE = Path(__file__).parents[1] / "microwave_place"
@@ -181,10 +182,14 @@ def test_route_check_holds_each_leg_to_the_right_boxes():
         def __init__(self, stage, reason):
             super().__init__(f"{stage}: {reason}")
 
-    scope = production(
-        ["check_route", "FLOOR", "ROUTE_STEP_DEG"],
-        {"finger_clearance": finger_clearance, "dense": lambda qs, step: qs, "StageFailed": StageFailed},
+    motion = SimpleNamespace(
+        finger_clearance=finger_clearance,
+        dense=lambda qs, step: qs,
+        StageFailed=StageFailed,
+        LINE_STEP_DEG=0.5,
+        Refused=ValueError,
     )
+    scope = {"check_route": lambda *args: planner.check_route(motion, *args)}
     names = ["microwave_top", "microwave_bottom", "microwave_glass", "microwave_open_door"]
     checker = SimpleNamespace(bodies=[(i, name) for i, name in enumerate(names)])
     model = SimpleNamespace(rb=None, fk=lambda q: q)
@@ -194,7 +199,7 @@ def test_route_check_holds_each_leg_to_the_right_boxes():
     hard = ("microwave_top", "microwave_open_door")
     assert seen == [
         ("arm", "out", tuple(names), True),
-        ("held", "out", ("microwave_top", "microwave_bottom", "microwave_open_door"), ("microwave_glass",)),
+        ("held", "out", tuple(names), ()),
         ("arm", "down", hard, True),
         ("held", "down", hard, ()),
     ]
@@ -213,25 +218,11 @@ def test_held_container_level_and_sagging_over_the_glass():
     cid = p.connect(p.DIRECT)
     try:
         model = SimpleNamespace(rb=SimpleNamespace(physics_client_id=cid))
-        scope = production(
-            [
-                "Held",
-                "nose_down_deg",
-                "CONTAINER_BELOW",
-                "CONTAINER_PARTS",
-                "SAG_DEG",
-                "SAG_PIVOT",
-                "CONTAINER_RADIUS",
-                "UP",
-            ],
-            {
-                "np": np,
-                "Rotation": Rotation,
-                "CONTAINER_REACH": 0.102,
-                "sim": SimpleNamespace(CLEARANCE_QUERY_M=0.3),
-                "_world_pose": lambda model, pos, quat: (list(pos), list(quat)),
-            },
+        motion = SimpleNamespace(
+            sim=SimpleNamespace(CLEARANCE_QUERY_M=0.3),
+            _world_pose=lambda model, pos, quat: (list(pos), list(quat)),
         )
+        scope = {"Held": lambda model, q_grasp=None: payload.Held(model, q_grasp, motion=motion)}
         glass = p.createMultiBody(
             0,
             p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.5, 0.5, 0.05], physicsClientId=cid),
@@ -299,7 +290,7 @@ def test_swept_door_adds_copies_out_of_the_oven_for_the_planner_only(oven, door)
     assert box["name"] == "microwave_open_door"  # the door itself is untouched
 
 
-def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_planner(oven, door, tmp_path):
+def test_node_builds_the_same_hollow_cavity_for_both_checkers(oven, door, tmp_path):
     import json
 
     node_file = PACKAGE / "microwave_place_node.py"
@@ -336,12 +327,8 @@ def test_node_builds_true_size_boxes_for_the_check_and_body_plus_door_for_the_pl
         "microwave_back",
         "microwave_open_door",
     ]
-    assert [b["name"] for b in planner] == [
-        "microwave",
-        "microwave_open_door",
-        "microwave_open_door_swept_1",
-        "microwave_open_door_swept_2",
-    ]
+    assert planner == checked
+    assert not any(inside(box, [0.15, 0.0, 0.10]) for box in planner)
     assert info["door_width_cm"] == pytest.approx(40.0) and info["door_open_deg"] == 90.0
     record.write_text("{}")
     with pytest.raises(Refused, match="can't build the microwave's collision model"):
@@ -369,9 +356,17 @@ def lowering(release_above, stops_at=None):
         arm.q = np.array([line[-1][0] if stops_at is None else stops_at])
         return True
 
-    arm.move_joints = move_joints
+    arm.monitor_stopped = False
+
+    def execute(names, points, **kwargs):
+        samples = list(points)
+        move_joints([point[1] for point in samples])
+        return SimpleNamespace(error_code=0, error_string="")
+
+    arm.execute_joint_trajectory = execute
     scope = dict(
         np=np,
+        __name__="builtins",
         time=SimpleNamespace(monotonic=lambda: 0.0),
         Refused=Refused,
         SUCCESSFUL=0,
@@ -380,6 +375,18 @@ def lowering(release_above, stops_at=None):
         STILL_AFTER_S=1.0,
         _unwrap_from=lambda q, qs: np.asarray(qs, dtype=float),
         hold_goal=lambda arm, q, gains, hold_s=0.5: SimpleNamespace(error_code=0, error_string=""),
+        check_actual=lambda *args, **kwargs: None,
+        shared_planner=SimpleNamespace(
+            straight_plan=lambda *args: SimpleNamespace(
+                t=[0.0, 1.0], q=np.array([[0.30], [0.279]]), qd=np.zeros((2, 1))
+            )
+        ),
+        sys=SimpleNamespace(modules={"builtins": None}),
+        JOINTS=["joint"],
+        IMPEDANCE=1,
+        LATEST_WINS=1,
+        START_TOL_DEG=1.0,
+        wrap_deg=lambda q: np.degrees(q),
         wait_still=lambda *args, **kwargs: True,
         exit_impedance=lambda arm, log: None,
         descent_speed_scale=lambda meet, speed, cart: 1.0,
@@ -423,3 +430,79 @@ def test_lowering_held_up_above_its_line_does_not_let_go():
     scope, lower, _ = lowering(0.01, stops_at=0.32)
     with pytest.raises(scope["Refused"], match="NOT letting go"):
         lower()
+
+
+def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensated_world(oven, door, monkeypatch):
+    """The actual node candidate hook uses the loaded base height and PR 146 padding/sphere correction."""
+    import sys
+
+    node_file = PACKAGE / "microwave_place_node.py"
+    capability = next(n for n in ast.parse(node_file.read_text()).body if getattr(n, "name", None) == "Capability")
+    method = next(n for n in capability.body if getattr(n, "name", None) == "_cavity_candidate")
+    motion = SimpleNamespace(
+        __name__="candidate_motion_test",
+        GRIPPER_FULL_RAD=0.8,
+        Refused=ValueError,
+        StageFailed=lambda stage, message: ValueError(f"{stage}: {message}"),
+        nose_down_deg=payload.nose_down_deg,
+    )
+    monkeypatch.setitem(sys.modules, motion.__name__, motion)
+    monkeypatch.setattr(world, "planner_settings", lambda path: (0.02, Path("robot.yaml"), set()))
+    monkeypatch.setattr(world, "robot_spheres", lambda path: {})
+    monkeypatch.setattr(world, "read_door", lambda path: door)
+    seen = []
+    monkeypatch.setattr(world, "hand_extent", lambda *args: (0.04, 0.03, 0.06, 0.05))
+    monkeypatch.setattr(world, "install_obstacles", lambda arm, boxes: seen.append(boxes))
+    scope = dict(
+        np=np,
+        collision_world=world,
+        place_motion=motion,
+        microwave_detection=SimpleNamespace(OPENING=OPENING, DEPTH=DEPTH, RECESS=RECESS, FLOOR=FLOOR),
+        door_common=SimpleNamespace(DOOR_FILE="door.json"),
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(node_file), "exec"), scope)
+
+    def fk(q):
+        T = np.eye(4)
+        T[:3, :3] = Rotation.from_euler("y", 100, degrees=True).as_matrix()
+        T[:3, 3] = q[:3]
+        return T
+
+    model = SimpleNamespace(fk=fk, ik=lambda pos, quat, seed: np.r_[pos, np.zeros(4)])
+    held = SimpleNamespace(extent=lambda T: (0.09, 0.045))
+    cfg = dict(
+        planner_config="planner.yaml",
+        microwave_panel_width_m=0.127,
+        microwave_border_m=0.0254,
+        microwave_wall_m=WALL,
+        door_open_deg=90.0,
+        clear_min=0.01,
+        checkpoint=lambda: None,
+    )
+    info = {}
+    hook = scope["_cavity_candidate"](SimpleNamespace(arm=None), model, oven, held, cfg, info, lambda text: None)
+    cand = dict(
+        target=np.array([0.1, 0, oven.floor_z + 0.09]),
+        quat=Rotation.from_euler("y", 100, degrees=True).as_quat(),
+        heading=np.array([1, 0, 0]),
+        insert_m=0.25,
+    )
+    result = hook(cand, np.zeros(7))
+    assert result["target"][2] == pytest.approx(oven.floor_z + 0.10)
+    assert cand["target"][2] == pytest.approx(oven.floor_z + 0.09)
+    assert info["pitch_deg"] == pytest.approx(10.0)
+    assert info["sphere_compensation_m"] == pytest.approx([0.018, 0.018])
+    assert len(seen[-1]) == 7
+    assert {box["name"] for box in seen[-1]} == {
+        f"microwave_place_{name}"
+        for name in [
+            "microwave_control_panel",
+            "microwave_left_wall",
+            "microwave_top",
+            "microwave_bottom",
+            "microwave_glass",
+            "microwave_back",
+            "microwave_open_door",
+        ]
+    }
+    assert not any(inside(box, [0.15, 0, 0.10]) for box in seen[-1])

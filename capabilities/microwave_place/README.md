@@ -126,83 +126,37 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    inside goes straight on. After `dock_line_up_s` (120 s) it refuses, recoverably, with the last
    instruction; `dock_line_up_s: 0` refuses once with the instruction instead of lining up;
    `dock_check: false` only records the dock (`state_dir/last_dock.json`).
-1. **Obstacles** (`cavity_model`, default): the whole oven from the cavity fit and its taped
-   dimensions (`collision_world.py`, from `microwave_grab`): the control panel right of the cavity, the
-   left wall, the ceiling, the back, the frame under the opening and the turntable glass, and the open
-   door as a slab at `door_open_deg` from the cavity's left edge. `door.json` gives the door's width and
-   height only: its recorded position is not used (on the robot on 2026-12-06 it was 17 cm off, with
-   the door recorded closed). These boxes are at true size on the arm model, for the check below.
-   cuRobo gets the oven's body as one box (its transit ends outside the mouth) and the door.
-   With `cavity_model: false` (the old path) the microwave's body is one box from the "microwave"
-   mask's depth: from its outer front (the control panel's face) back, spanning the 2nd to 98th
-   percentile of the mask's depth points at or behind that front and near the located opening (within
-   50 cm across its middle, 70 cm behind its plane, 15 cm below and 50 cm above its bottom edge; at
-   least 200 points), with the shared `door_common` model of the recorded open door and body from
-   `door.json`; only the side shift and the transit are checked against them, and nothing from the line
-   in on.
-1. **Search**: each stand-off of `insert_out_m` in turn, each of `side_shifts_cm` (3, -3, 6, -6, 9, -9
-   cm), each with every offset of `heading_offsets_deg` (default only 0). The side shift moves the hand straight and level to its
-   left (- = right), orientation kept; with `pitch_up_deg` the hand then pitches that far nose-up about the
-   tool frame and keeps that pitch through the transit, the line in and the lowering (the held container is
-   checked pitched with it: at 6 deg a container sagging 11 deg has its far edge 1.8 cm over the glass on
-   the line in instead of 0.4 cm; the release tilt is that much longer). The hand's heading is the oven's axis turned by the offset (+ to
-   the left). The target puts the box's centre over the spot, the tool `above` over the glass; the
-   pre-insert pose is back along the heading until the whole box is the stand-off outside the outer
-   front (negative: the box already that far in the mouth; a shorter stand-off keeps the arm less
-   folded when the chair is close). The first stand-off, shift and heading that pass every stage win: the side shift (`clear_min` from the box, tilt),
-   IK at the target and at the pre-insert pose, the straight line in, cuRobo's level transit
-   (`plan_to_pose`, `HOLD_LEVEL`) from the shifted pose to the pre-insert pose (refused if it swings
-   any joint more than 120 deg in total: cuRobo's pose goal can end in another arm posture), and the
-   check below. Every attempt is logged and returned with the stage and reason it failed.
-1. **Check** (on the arm model; joint steps of at most 1 deg on the transit and 0.5 deg on the lines,
-   the short way round): the side shift and the transit keep every arm and gripper link at least
-   `clear_min` from the microwave box (clearance is computed at the first and last sample and wherever
-   the joint motion since the last computed one could have moved some point more than that clearance's
-   margin over `clear_min`, from each joint's radius; the samples skipped are clear by that bound); the
-   tilt stays within `tilt_max_deg` of the start on the side shift, the transit, the line in and the
-   line down; cuRobo's end is on the pre-insert pose and the line in stays on its line and ends on the
-   target (1 cm, 2 deg). The line down ends at the release height: the container's base (5.9 cm under
-   the tool) `release_above_m` over the glass, the hand's underside 2 cm over it (with
-   `release_above_m` \< 0 it must instead reach 1 cm below where the box's bottom meets the glass, and
-   the contact stop ends it). From the line's end the release is planned: the hand pitched `RELEASE_TILT_DEG` (10 deg) nose-down about the
-   tool frame, and from there the level line back out along the heading to above the pre-insert pose's
-   x, y at that height, the hand's orientation kept (only that it stays on its line is checked).
-   With `cavity_model`, **every leg is then checked at true size** (`check_route`, joint steps of at
-   most 1 deg): the side shift, the transit and the line in keep the arm, the gripper and the held
-   container (level and sagging) at least `clear_min` from the cavity's boxes and the door, except that
-   the sagging container is not held to the glass (it may brush it on the way in). On the lowering,
-   the release tilt and the back-out (fingers at `RELEASE_OPEN`, no container) nothing is held to the
-   cavity's floor; everything else still is. Without `cavity_model`
-   none of this is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
-   shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
-   the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
-1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
-   of the plan's start. The side shift, cuRobo's transit and the line in run as planned and checked in
-   **one** position-control motion (`approach_knots`), with no stop or check between them. It is timed
-   by `pose_lengths`: each segment counts as the tool's travel, the hand's turn x `ROT_LENGTH`, or the
-   largest joint change x `ROT_LENGTH` (0.25 m per rad), whichever is longest, so at the default
-   `insert_speed` peak nothing turns faster than about 37 deg/s. Only its end is checked: within 1 cm /
-   2 deg of the target. The line down is the checked one when the arm is within `REUSE_TOL_DEG` (0.3
-   deg) of it, otherwise planned again from where the arm is (its tilt checked). Then Walter's
-   lowering: settle in joint impedance for `settle_s`, then down the line to the release height and
-   hold there. Reaching the line's end without a contact is the normal case: in the twin (2026-12-07)
-   a sagging container's far edge is on the glass about 2 cm before, it levels as the hand comes down,
-   and nothing stalls the arm, so the contact stop never fired and the release was withheld. The
-   contact stop is kept as a guard: a contact ends the line early (hold `hold_press` below it) and the
-   container is let go there (the line is 2 cm long, inside the oven, over the glass: a stop on it is
-   the container on the glass; first executed twin place, 2026-12-07: stopped a third of the way down,
-   the container settled 8 mm and stayed upright). Only a hand that ends more than 1 cm above the
-   line's start lets nothing go (with `release_above_m` \< 0: more than `early_stop` above where the
-   box's bottom meets the glass). The
-   descent passes
-   where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
-   is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
-   recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
-   place, still in impedance; the hand pitched `RELEASE_TILT_DEG` nose-down about the tool frame in
-   impedance (planned from the measured joints, at `TILT_SPEED_SCALE` of the arm's joint speed) so the
-   container slides off the fingers; a stop; out of impedance; and, in position control, the level line
-   back out with the hand kept tilted, to above the pre-insert pose's x, y at that height, outside the
-   opening (its end checked within 1 cm).
+1. **Obstacles** (`cavity_model`, default): the shell, glass, back and open door
+   are built in the live cavity frame. Saved `door.json` supplies door dimensions
+   only. The shared `microwave_common` package uses PR 146's hollow geometry:
+   true-size boxes for local checks and a hollow cuRobo world corrected for its
+   padding and oversized gripper spheres. `planner_config` must match the active
+   planner and robot YAML. The deprecated `door_sweep_m` adds no virtual obstacles
+   in cavity mode. With `cavity_model: false`, the older outside-transit model is retained.
+1. **Search**: try the configured stand-off/shift/heading candidates, shortening
+   the reach to 25, 20 and 15 cm as needed, as in PR 146. Each candidate is solved
+   afresh. The measured starting hand pitch is kept unless `pitch_up_deg` changes
+   it. The carrying height band includes the hand hull and both level and sagging
+   container extents; a target below it is raised, or refused if it cannot fit.
+   cuRobo plans the outside transit with `HOLD_LEVEL`, then local IK solves a
+   straight insertion. Every candidate must pass the full route check before motion.
+1. **Check**: dense true-size checks cover the arm, gripper and held container
+   against the same cavity and door. Both payload envelopes must clear the glass
+   during transit/insertion. Only lowering and release allow floor contact; the
+   empty straight back-out checks the floor again. Joint-travel, tilt and
+   Cartesian endpoint bounds also remain enforced. A dry run saves the plan and
+   attempts in `state_dir`, without commanding the robot.
+1. **Execute**: send checked samples through `execute_joint_trajectory`. Run the
+   side shift, replan cuRobo transit from measured joints, then regenerate straight
+   insertion from the measured pre-insert pose. Recheck each regenerated path.
+   Lower in joint impedance to the release height (`CONTAINER_BELOW` plus
+   `release_above_m` above the glass); contact may stop it early. The contact
+   monitor and descent recording stay specific to place. Check the contact hold
+   and finger opening range, open part way, check and execute release tilt from
+   measured joints, return to position control, and solve/check the empty straight
+   back-out from the measured released pose. A refusal keeps the gripper in its
+   current state and stops the sequence. Execution timing can differ from the
+   nominal dry plan because each phase is planned from feedback.
 
 **Why the gripper opens only to 0.5.** The fingers stand vertically. Fully open they span about 15.5 cm
 of the 17.5 cm between the glass and the ceiling: 1.0 cm each side at best. Opened to 0.5 (0.4 rad)
@@ -363,7 +317,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `insert_out_m`                                                      | 0.03                                        | m, the pre-insert pose's stand-offs: the box this far outside the outer front (- = in the mouth), tried in order, each with every side shift and heading                                                                          |
 | `clear_min`                                                         | 0.01                                        | m, every arm and gripper link from the microwave box (side shift, transit); with `cavity_model` every leg, and the held container                                                                                                 |
 | `tilt_max_deg`                                                      | 2.0                                         | the hand's tilt vs the start (side shift, transit, line in, line down)                                                                                                                                                            |
-| `insert_speed`                                                      | 0.16                                        | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out                                                                                                                                 |
+| `insert_speed`                                                      | 0.16                                        | m/s, the peak speed of the approach (side shift, transit and line in, with measured-state checks) and the back-out                                                                                                                |
 | `lower_speed`                                                       | 0.12                                        | m/s, the lowering where the glass should be (contact tuned at it)                                                                                                                                                                 |
 | `vz_stop`, `hold_press`, `settle_s`, `early_stop`                   | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                                                                                                                                              |
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit`          | the driver's `rammp_arm.IMPEDANCE`          | joint impedance for the lowering, the gripper opening and the release tilt                                                                                                                                                        |
@@ -372,7 +326,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `use_door_model`                                                    | true                                        | false: the side shift and transit are checked against the scene's microwave box only, without `door.json`                                                                                                                         |
 | `cavity_model`                                                      | true                                        | the hollow cavity and the open door from the fit at true size, every leg checked with the held container (`collision_world`, `check_route`); false: the scene's microwave box and `door.json`'s door model, the first motion only |
 | `door_open_deg`                                                     | 90.0                                        | `cavity_model`: the door's opening angle (assumed, not observed)                                                                                                                                                                  |
-| `door_sweep_m`                                                      | 0.0                                         | `cavity_model`: cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps the forearm clear of the door on the line in; 0: the door only                                          |
+| `door_sweep_m`                                                      | 0.0                                         | Deprecated compatibility setting; cavity mode uses only physical shell and door boxes                                                                                                                                             |
 | `microwave_panel_width_m`, `microwave_border_m`, `microwave_wall_m` | 0.127, 0.0254, 0.02                         | `cavity_model`: the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls                                                                                                    |
 | `dock_check`                                                        | true                                        | refuse outside the dock zone, with how to move the chair; false: recorded only                                                                                                                                                    |
 | `dock_line_up_s`                                                    | 120.0                                       | s, the live line-up's time limit; 0: refuse once with how to move the chair                                                                                                                                                       |
@@ -470,3 +424,36 @@ block lifting or retreat. Finger motion and insufficient closure still refuse.
 Run results report `exit_collision_checked: false` and record the actual arm
 states. The experimental cuRobo exit helpers and `take_exit_speed_scale` /
 `take_pullback_m` settings are retained but are not used for removal.
+
+## Shared grab/place cavity planner
+
+The cavity mode uses `shared/microwave_common`: PR 146's hollow microwave model,
+planner padding correction, gripper sphere compensation, straight IK and driver
+trajectory timing, extended with PR 137's true-size level and sagging container.
+Place solves new inbound paths at the measured hand pitch; it does not reverse a
+grab trajectory. It searches the configured reach and shorter 25/20/15 cm reaches.
+The carrying height band includes the payload base and upper extent as well as
+the hand hull. A too-low insertion is raised within that band or refused.
+
+The driver executes checked joint samples. Transit uses cuRobo `HOLD_LEVEL`;
+insertion and empty back-out are straight IK. Execution replans at measured
+phase boundaries and checks regenerated descent, contact hold, opening, tilt and
+back-out paths. The lowering/open/tilt contact sequence remains place-specific.
+Floor boxes are excluded only for these contact/release motions, not for the
+carrying insertion. The active planner YAML and robot YAML must be available at
+`planner_config` (default `/config/robot/curobo/planner.yaml`).
+
+This refactor is not hardware validation. The carrying motion inside the cavity
+must pass an attended arm run before either capability is considered validated.
+
+Placement docking now matches PR 146's validated Gen 1.5 grab settings: opening
+0.85–0.95 m ahead, 0.05–0.30 m right, yaw within ±5°, with docking checks enabled
+and a one-shot check (`dock_line_up_s: 0.0`, `dock_back_up_m: 0.17`).
+
+`pre_insert_back_m` (default `0.15` m) moves every pre-insert candidate farther
+out along its insertion heading, including shorter stand-off candidates. The
+final placement target and hand orientation stay fixed; the straight insertion
+length grows by the same amount.
+
+Transit joint travel is logged but has no capability-level total-travel cutoff.
+Physical joint-angle limits, trajectory validation and collision checks remain active.

@@ -22,6 +22,7 @@ import time
 import numpy as np
 import rammp_arm
 from capability_engine.arm import HOLD_FIXED
+from microwave_common import planner as shared_planner
 from scipy.spatial.transform import Rotation
 
 from . import place_motion as pm
@@ -88,23 +89,7 @@ INSERT_ORIENTATION_TOL_DEG = 2.0  # microwave_grab insertion transit only
 
 
 def straight_plan(model, qs):
-    """Driver trajectory for a Cartesian path; nominal peak 0.16 m/s before speed scaling."""
-    from types import SimpleNamespace
-
-    qs = np.asarray(qs, dtype=float)
-    distances = np.asarray(pm.pose_lengths(model, qs))
-    length = float(np.sum(distances))
-    if length < 1e-6:
-        raise pm.Refused("straight path has zero length")
-    fractions = np.r_[0.0, np.cumsum(distances)] / length
-    duration = 1.875 * length / 0.16
-    times = np.array([pm.minjerk_time(float(f)) for f in fractions]) * duration
-    times[0], times[-1] = 0.0, duration
-    if np.any(np.diff(times) <= 0):
-        raise pm.Refused("straight path has repeated time samples")
-    velocities = np.gradient(qs, times, axis=0)
-    velocities[0] = velocities[-1] = 0.0
-    return SimpleNamespace(success=True, q=qs, t=times, qd=velocities)
+    return shared_planner.straight_plan(pm, model, qs)
 
 
 def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
@@ -286,12 +271,16 @@ def plan_take_out(arm, model, q0, cand, cfg):
     speed = cfg["take_approach_speed_scale"]
     if not np.isfinite(speed) or not 0.0 < speed <= 1.0:
         raise pm.Refused("take_approach_speed_scale must be finite and in (0, 1]")
-    approach = arm.plan_to_pose(cand["pre"], cand["quat"], q0)
-    if not approach.success:
-        raise pm.Refused(f"take-out approach: cuRobo refused: {approach.message}")
-    if len(approach.q) < 2:
-        raise pm.Refused("take-out approach: cuRobo returned no executable trajectory")
-    check_local(cfg, "approach", approach.q)
+    approach = shared_planner.transit(
+        pm,
+        arm,
+        q0,
+        cand["pre"],
+        cand["quat"],
+        carrying=False,
+        check=lambda phase, qs, carrying: check_local(cfg, phase, qs),
+        label="take-out approach",
+    )
     legs = plan_from_pregrasp(model, approach.q[-1], cand, cfg, arm=arm)
     if cfg.get("stop_after_first_insertion", False):
         return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
@@ -325,23 +314,7 @@ def set_gripper(arm, position, log, what):
 
 
 def run_insertion_plan(arm, model, plan, speed, max_scale, label, gains=None):
-    """Execute the checked cuRobo samples and velocities without local retiming."""
-    q = np.asarray(arm.raw_joints(), dtype=float)
-    if np.max(np.abs(pm.wrap_deg(q - np.asarray(plan.q)[0]))) > pm.START_TOL_DEG:
-        raise pm.Refused(f"{label}: measured joints differ from the checked cuRobo start")
-    times = np.asarray(plan.t, dtype=float)
-    travel = np.asarray(pm.pose_lengths(model, plan.q), dtype=float)
-    peak = float(np.max(travel / np.maximum(np.diff(times), 1e-6)))
-    scale = min(float(max_scale), float(speed) / max(peak, 1e-6))
-    if scale < 0.01:
-        raise pm.Refused(f"{label}: required speed scale is below the driver minimum")
-    mode = {} if gains is None else dict(control_mode=pm.IMPEDANCE, gains=gains, preemption=pm.LATEST_WINS)
-    res = arm.execute_joint_trajectory(
-        rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=scale, **mode
-    )
-    if res.error_code != pm.SUCCESSFUL:
-        raise pm.Refused(f"{label}: {res.error_string}")
-    time.sleep(pm.SETTLE_AFTER_S)
+    return shared_planner.execute(pm, arm, model, plan, speed=speed, max_scale=max_scale, label=label, gains=gains)
 
 
 def move_timed(arm, model, qs, what, speed, state, impedance=None, max_scale=None):
