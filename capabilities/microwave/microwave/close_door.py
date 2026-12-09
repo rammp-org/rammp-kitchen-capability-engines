@@ -14,8 +14,8 @@ door's height, how far it is open). The motion, all in arm_mount:
    it, ending when the force rises past `push_force_n` (the door against its frame, the latch).
 5. Back off straight out from the closed door (BACK_OFF_M).
    The four lines run one after another on one joint-velocity impedance stream at 100 Hz (as the fridge's close_base,
-   without the base); any of them stops the arm at once past `force_stop_n`, and a seat that ends without meeting
-   the door, or past that force, is a failure.
+   without the base). Only the seat watches the force; a seat that ends without meeting the door is a failure. No
+   force ceiling of our own: the driver's contact detection (the task's joint thresholds) stops the arm on a hit.
 6. One cuRobo move back to the open's view pose.
 
 Before anything moves, the whole plan is checked on the arm's own model (/arm/robot_description): the joint move's
@@ -49,7 +49,6 @@ from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 # The goal's settings (the `close` action's schema) and their defaults.
 CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
-    "force_stop_n": 25.0,  # ... and stops at once past this, whatever it is pushing
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door file's door_open_deg
 }
@@ -92,17 +91,12 @@ KQ = [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
 GAINS = {"kq": KQ, "zeta": 1.0, "torque_limit": [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]}
 DT = 0.01
 SETTLE_S = 0.5  # zero joint velocities on the impedance (it takes the arm's weight) before the first line is anchored
-V_LINE = 0.15  # m/s along a line in free air (the back-off; the fridge close_base cap) ...
+V_LINE = 0.15  # m/s along a line in free air (down, back-off; the fridge close_base cap) ...
 V_SWEEP = 0.10  # ... this fast on the sweep (pushing the door near its hinge takes the most force) ...
 V_SEAT = 0.04  # ... and this slow on the seat
 HAND_ACCEL = 0.6  # m/s^2, speeding up and slowing down
-# The way down, gentler: the driver's tool force comes from the joint torques, and speeding up shows in it. 12-09 with
-# the microwave ~20 cm further left (J1 ~45 deg over the door, the down through J5 ~0 with J4 at QD_MAX) it read 5-9 N
-# in the down's first 0.3 s in free air, past FREE_FORCE_N on 2 of 7 (12-08, J1 ~16: 3-4 N on 10).
-V_DOWN, DOWN_ACCEL = 0.10, 0.3
 LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it bounds the push force (~ stiffness x lead)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
-FREE_FORCE_N = 8.0  # on the way down and the back-off: contact past this stops the line
 NO_PROGRESS_S = 3.0
 
 
@@ -371,21 +365,19 @@ def plan_apart(fk, df, q0, push_z=None):
 # -- the stream -------------------------------------------------------------------------------------------------------
 class Line:
     """Tool along a straight line, one tick at a time (tick()), orientation held; no I/O (stream_lines or a test feeds
-    it). It ramps up at `accel` to its speed and back down to stop at its end. Ends (self.why, self.done) on:
-    - force past `force_stop`: at once, not done;
-    - force past `force_done` for 3 ticks: done when `seat` (the door against its frame), else not;
+    it). It ramps up at HAND_ACCEL to its speed and back down to stop at its end. Ends (self.why, self.done) on:
+    - force past `force_done` (default: none, the force isn't watched) for 3 ticks: done when `seat` (the door
+      against its frame), else not;
     - the line's end: done, except on a seat (it never met the door);
     - no progress, a tracking error: not done.
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
-    def __init__(
-        self, fk, goal, quat, force_done, force_stop, v=None, seat=False, offset=None, carry_f0=False, accel=HAND_ACCEL
-    ):
+    def __init__(self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
-        self.force_done, self.force_stop, self.seat = force_done, force_stop, seat
+        self.force_done, self.seat = force_done, seat
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
-        self.offset, self.carry_f0, self.accel = offset, carry_f0, accel
+        self.offset, self.carry_f0 = offset, carry_f0
         self.s_cmd = self.v = 0.0
         self.f0, self.touch, self.why, self.done = None, 0, None, False
         self.prog, self.peak = None, 0.0
@@ -409,9 +401,7 @@ class Line:
         s = float((pos - self.start) @ self.u)
         self.prog = self.prog or (now, s)
         self.touch = self.touch + 1 if fmag > self.force_done else 0
-        if fmag > self.force_stop:
-            self.why = f"force {fmag:.1f} N"
-        elif self.touch >= 3:
+        if self.touch >= 3:
             self.why, self.done = f"contact {fmag:.1f} N", self.seat
         elif s >= self.L - 0.003:
             self.why, self.done = ("line end, no contact", False) if self.seat else ("line end", True)
@@ -421,8 +411,8 @@ class Line:
             self.why = f"no progress at {100 * s:.1f} cm"
         if self.why:
             return np.zeros(7)
-        brake = math.sqrt(2.0 * self.accel * max(0.0, self.L - self.s_cmd))  # stop at the end, not past it
-        self.v = min(self.v_max, self.v + self.accel * DT, max(brake, 0.005))
+        brake = math.sqrt(2.0 * HAND_ACCEL * max(0.0, self.L - self.s_cmd))  # stop at the end, not past it
+        self.v = min(self.v_max, self.v + HAND_ACCEL * DT, max(brake, 0.005))
         self.s_cmd = min(self.s_cmd + self.v * DT, s + LEAD_M, self.L)
         target = self.start + self.u * self.s_cmd
         err = target - pos
@@ -538,8 +528,8 @@ def run(
     ok, error, door = False, None, None
     try:
         log.frame("close_start")
-        if not 0.0 < s["push_force_n"] < s["force_stop_n"]:
-            raise Refused(f"need 0 < push_force_n < force_stop_n, not {s['push_force_n']} / {s['force_stop_n']}")
+        if not s["push_force_n"] > 0.0:
+            raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
         if not dc.DOOR_FILE.exists():
             raise Refused(f"need {dc.DOOR_FILE} -- refusing.")
         door = json.loads(dc.DOOR_FILE.read_text())
@@ -573,13 +563,11 @@ def run(
             return ok
         q = p["quat"]
         legs = {
-            "down": Line(fk, p["pre"], q, FREE_FORCE_N, FREE_FORCE_N, v=V_DOWN, accel=DOWN_ACCEL),
-            "sweep": Line(fk, p["near"], q, s["force_stop_n"], s["force_stop_n"], v=V_SWEEP),
-            "seat": Line(fk, p["end"], q, s["push_force_n"], s["force_stop_n"], seat=True, carry_f0=True),
-            # off the door: from the seat's force (the hand still pressed on it), only the ceiling stops it
-            "back-off": Line(
-                fk, None, q, s["force_stop_n"], s["force_stop_n"], offset=p["back_dir"] * BACK_OFF_M, carry_f0=True
-            ),
+            "down": Line(fk, p["pre"], q),
+            "sweep": Line(fk, p["near"], q, v=V_SWEEP),
+            "seat": Line(fk, p["end"], q, s["push_force_n"], seat=True, carry_f0=True),
+            # off the door: its peak force logged from the seat's (the hand still pressed on it)
+            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True),
         }
         with pushing():
             ran = stream_lines(ai, list(legs.values()))

@@ -90,7 +90,7 @@ def _push(fk, at, n=30.0):
 
 def _seat(fk, arm, **kw):
     quat = fk.pose(VIEW)[1]
-    line = cd.Line(fk, None, quat, 10.0, 25.0, seat=True, offset=(0.06, 0.0, 0.0), **kw)
+    line = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0), **kw)
     cd.stream_lines(arm, [line], clock=arm)
     return line
 
@@ -102,11 +102,19 @@ def test_seat_is_done_only_on_contact_between_the_thresholds(fk):
     assert np.allclose(arm.sent[-1], 0.0)
 
 
-def test_seat_past_the_ceiling_stops_at_once_not_done(fk):
+def test_seat_has_no_force_ceiling_of_its_own(fk):
     arm = FakeArm(fk, _push(fk, 0.03, 30.0))
     line = _seat(fk, arm)
-    assert not line.done and line.why.startswith("force")
+    assert line.done and line.why == "contact 30.0 N"
     assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_a_line_without_force_done_runs_through_any_force(fk):
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.0, 50.0))
+    line = cd.Line(fk, None, quat, offset=(0.04, 0.0, 0.0))
+    cd.stream_lines(arm, [line], clock=arm)
+    assert line.done and line.why == "line end" and line.peak == pytest.approx(50.0)
 
 
 def test_seat_that_never_meets_the_door_is_not_done(fk):
@@ -114,26 +122,15 @@ def test_seat_that_never_meets_the_door_is_not_done(fk):
     assert not line.done and line.why == "line end, no contact"
 
 
-def test_a_line_speeds_up_at_its_own_accel_to_its_own_speed(fk):
-    quat = fk.pose(VIEW)[1]
-    line = cd.Line(fk, None, quat, 8.0, 8.0, v=cd.V_DOWN, accel=cd.DOWN_ACCEL, offset=(0.10, 0.0, 0.0))
-    arm = FakeArm(fk)
-    cd.stream_lines(arm, [line], clock=arm)
-    assert line.done and line.why == "line end"
-    v = np.diff([0.0] + [t[2] for t in line.trace]) / cd.DT  # the commanded point's speed, tick by tick
-    assert v[:10] == pytest.approx(cd.DOWN_ACCEL * cd.DT * np.arange(1, 11))
-    assert v.max() == pytest.approx(cd.V_DOWN) and cd.V_DOWN < cd.V_LINE and cd.DOWN_ACCEL < cd.HAND_ACCEL
-
-
 def test_lines_run_on_one_stream_and_stop_at_the_first_failure(fk):
     quat = fk.pose(VIEW)[1]
     arm = FakeArm(fk, _push(fk, 0.05))
-    a = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
-    b = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
-    c = cd.Line(fk, None, quat, 8.0, 25.0, offset=(0.04, 0.0, 0.0))
+    a = cd.Line(fk, None, quat, 8.0, offset=(0.04, 0.0, 0.0))
+    b = cd.Line(fk, None, quat, 8.0, offset=(0.04, 0.0, 0.0))
+    c = cd.Line(fk, None, quat, 8.0, offset=(0.04, 0.0, 0.0))
     ran = cd.stream_lines(arm, [a, b, c], clock=arm)
     assert ran == [a, b] and a.done and a.why == "line end"
-    assert not b.done and b.why.startswith("force")
+    assert not b.done and b.why.startswith("contact")
     assert np.linalg.norm(b.start - a.goal) < 0.005  # a stopped at its end, not past it: b starts there
 
 
