@@ -6,6 +6,7 @@ microwave_grab (the real ones in the arm test image: test_cup_grab_libs.py)."""
 import math
 import sys
 import types
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -29,8 +30,8 @@ def cup(lateral=-0.06, depth=0.075, bottom=TOP, front=FRONT):
     """The drinking cup in use (rammp-drinking docs/snorlax-site.md, 12-07) as the scan places
     it: 8.9 cm across, 14.4 cm to its rim (the straw does not show in depth), on the top shelf
     where it is staged."""
-    return item("cup", depth=depth, lateral=lateral, bottom=bottom, size=(0.089, 0.089, 0.144),
-                front=front)  # fmt: skip
+    return replace(item("cup", depth=depth, lateral=lateral, bottom=bottom,
+                        size=(0.089, 0.089, 0.144), front=front), handle=True)  # fmt: skip
 
 
 # rammp-feeding's CAD cup (the twin's): docs/shelf_view.md, "The cup"
@@ -40,8 +41,8 @@ CAD = {"grab_cup_handle_above_bottom_m": 0.150, "grab_cup_height_m": 0.270,
 
 def cad_cup(lateral=-0.06, depth=0.075, bottom=FLOOR, front=FRONT):
     """The CAD cup as the scan places it, on the floor where it is staged: 20.5 cm to its lid."""
-    return item("cup", depth=depth, lateral=lateral, bottom=bottom, size=(0.089, 0.089, 0.205),
-                front=front)  # fmt: skip
+    return replace(item("cup", depth=depth, lateral=lateral, bottom=bottom,
+                        size=(0.089, 0.089, 0.205), front=front), handle=True)  # fmt: skip
 
 
 # ------------------------------------------------------------------ geometry

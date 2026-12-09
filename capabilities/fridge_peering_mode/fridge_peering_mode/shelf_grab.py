@@ -238,7 +238,13 @@ def problems(cfg) -> list:
 
 
 def route_of(item) -> str | None:
-    return ROUTES.get(item.cls)
+    """The grab `item` gets, None for none. A cup gets the handle grab only when the scan saw the
+    blue handle beside it (Item.handle, handle_label.py); a plain cup gets none (coordinator 12-09,
+    until Alex says otherwise)."""
+    r = ROUTES.get(item.cls)
+    if r == CUP and not getattr(item, "handle", False):
+        return None
+    return r
 
 
 # what the user sees on an item's box: the grab it gets, not only its class (Alex 12-09: "it just
@@ -558,6 +564,8 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
     """(ok, why): the "Grab ready" check, geometry only. why says what is wrong, '' when ok."""
     r = route_of(item)
     if r is None:
+        if ROUTES.get(item.cls) == CUP:
+            return False, f"no grab for a {item.cls} without the blue handle"
         return False, f"no grab for a {item.cls}"
     d = reach_distance(item, front, cfg, arm_point)
     if r == CUP:

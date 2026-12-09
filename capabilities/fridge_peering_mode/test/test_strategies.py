@@ -11,7 +11,10 @@ import pytest
 import test_lookat  # noqa: F401 -- stubs rammp_arm and capability_engine when not installed
 from fridge_peering_mode import shelf_grab as sg
 from fridge_peering_mode import strategies as st
-from test_shelf_view import CAN, CUP, FOOD1
+from test_shelf_view import CAN, FOOD1
+from test_shelf_view import CUP as PLAIN_CUP
+
+CUP = replace(PLAIN_CUP, handle=True)  # the drinking cup: the blue handle seen beside it
 
 
 class Fake:
@@ -34,6 +37,7 @@ def test_a_route_with_no_strategy_module_yet_has_none(monkeypatch):
     monkeypatch.setitem(st.MODULES, sg.CUP, "not_written_yet")
     assert st.strategy_for(CUP) is None
     assert st.strategy_for(types.SimpleNamespace(cls="jar")) is None  # no route at all
+    assert st.strategy_for(PLAIN_CUP) is None  # a cup without the blue handle: no grab
 
 
 def test_the_registry_makes_the_routes_module_with_its_deps(monkeypatch):

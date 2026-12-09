@@ -286,6 +286,24 @@ def test_past_the_guided_reach_the_chair_drives_in_first_then_the_route_from_the
     assert routes.at_pose(T_end, want)[0]
 
 
+def test_the_drive_in_shows_the_drive_guide_in_base_links_distance_from_the_fridge(monkeypatch):
+    """show_drive(target_m, now_m): base_link's distance from the fridge front along its normal
+    (drive_guide.py's frame), now_m falling toward target_m as the chair drives in; the guide is
+    cleared when the drive ends."""
+    io = FakeIo(stick=lambda t: (0.0, 1.0), buttons=[(4.0, bf.EXIT)], limit=30.0)
+    calls = []
+    io.show_drive = lambda target_m, now_m, panel=True: calls.append((target_m, now_m, panel))
+    io.clear_guide = lambda: calls.append("clear")
+    r = rig(monkeypatch, io=io, base=True)
+    d = ap.ChairDrive(r.a._odom_now()[0], math.inf, 0.10, 0.02, limits=False)
+    assert r.a.drive_in(d, CAN) == bf.EXIT
+    shown = [c for c in calls if c != "clear"]
+    assert calls[-1] == "clear" and shown and not any(panel for _, _, panel in shown)
+    d0 = float(np.asarray(FRONT["origin"])[:2] @ np.asarray(FRONT["normal"])[:2])  # TF: identity
+    assert shown[0][0] == pytest.approx(d0 - 0.10)
+    assert shown[0][1] == pytest.approx(d0, abs=0.01) and shown[-1][1] < shown[0][1] - 0.05
+
+
 # ------------------------------------------------------------------ step 2: warm
 
 
@@ -372,7 +390,7 @@ def test_the_gripper_closing_shows_the_back_off_and_the_stick_drives_until_the_c
     normal operation) with the distance left shown, and the carry runs once the can is out."""
     io = FakeIo(stick=lambda t: (0.0, -1.0) if t < 6.0 else (0.0, 0.0), limit=120.0)
     shown = []
-    io.show_backoff = lambda m: shown.append((io.t, m))
+    io.show_backoff = lambda m, fridge_m=None, panel=True: shown.append((io.t, m, fridge_m))
     r = rig(monkeypatch, io=io, base=True)
     prepared(r)
     carried = []
@@ -385,8 +403,11 @@ def test_the_gripper_closing_shows_the_back_off_and_the_stick_drives_until_the_c
     got = r.a.grab(CAN)
     assert got["home_after"] and got["carried"]
     assert shown and shown[0][1] > 0.0  # at the close, before any driving
-    assert min(m for _, m in shown) == 0.0 or shown[-1][1] < shown[0][1]
-    assert all(m2 <= m1 + 1e-9 for (_, m1), (_, m2) in zip(shown[1:], shown[2:]))
+    assert min(m for _, m, _ in shown) == 0.0 or shown[-1][1] < shown[0][1]
+    assert all(m2 <= m1 + 1e-9 for (_, m1, _), (_, m2, _) in zip(shown[1:], shown[2:]))
+    # base_link's distance from the fridge front (the guide's map) grows as the chair backs
+    fridge = [f for _, _, f in shown]
+    assert None not in fridge and fridge[-1] > fridge[1] > 0.0
     path, label, tilt, why = carried[0][1]
     assert path is not None and tilt < 0.5, why
     assert got["retreat"]["wheels_m"] >= shown[0][1] - 0.01
@@ -466,7 +487,7 @@ def test_the_ui_guides_are_called_when_the_io_has_them_and_never_stop_the_arm():
     calls = []
     r.io.show_drive = lambda target, now: calls.append((target, now))
     r.a._ui("show_drive", 0.2, 0.05)
-    r.io.show_backoff = lambda m: 1 / 0
+    r.io.show_backoff = lambda m, fridge_m=None, panel=True: 1 / 0
     r.a._ui("show_backoff", 0.1)
     assert calls == [(0.2, 0.05)]
     assert any("show_backoff failed" in s for s in r.log.lines)

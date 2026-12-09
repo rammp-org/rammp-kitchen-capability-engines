@@ -946,16 +946,41 @@ class ApproachViews:
     def moved(grec) -> bool:
         return _moved([(r[0], r[1]) for r in grec.rec])
 
-    def _ui(self, name, *args) -> None:
-        """The UI's guide `name` (workstream A's io.show_drive / io.show_backoff), when the io has
-        it; nothing otherwise. A failure is logged, never raised: the panel must not stop the arm."""
+    def _ui(self, name, *args, **kw) -> None:
+        """The UI's chair guide `name` (shelf_io.RosIo's show_drive(target_m, now_m),
+        show_backoff(remaining_m, fridge_m), clear_guide(); drive_guide.py), when the io has it;
+        nothing otherwise. Our own screens keep the panel (panel=False: the guide is drawn on the
+        feed only). A failure is logged, never raised: the panel must not stop the arm."""
         fn = getattr(self._io, name, None)
         if not callable(fn):
             return
         try:
-            fn(*args)
+            fn(*args, **kw)
+        except TypeError:  # an io without the panel keyword
+            try:
+                fn(*args)
+            except Exception as exc:  # noqa: BLE001
+                self._log.warning(f"ui: {name} failed ({exc!r})")
         except Exception as exc:  # noqa: BLE001
             self._log.warning(f"ui: {name} failed ({exc!r})")
+
+    def _front_m(self, front=None):
+        """base_link's distance (m) from the fridge front (`front`, else the one the arm sees now),
+        along the front's normal: the chair guides' frame (drive_guide.py: the chair assumed square
+        to the fridge). None when TF has no base_link."""
+        front = getattr(self._v, "_front", None) if front is None else front
+        if front is None:
+            return None
+        try:
+            T_base_S = np.asarray(self._v._lookup(self.base_frame, rammp_arm.FRAME), dtype=float)
+        except Exception:  # noqa: BLE001
+            return None
+        R = T_base_S[:3, :3]
+        p_base_S = -R.T @ T_base_S[:3, 3]  # base_link's origin in arm_mount
+        n = np.asarray(front["normal"], dtype=float).copy()
+        n[2] = 0.0
+        n /= max(float(np.linalg.norm(n)), 1e-9)
+        return float((np.asarray(front["origin"], dtype=float) - p_base_S)[:2] @ n[:2])
 
     # -------------------------------------------------------------- the grab pipeline
 
@@ -1664,6 +1689,7 @@ class ApproachViews:
         dt, v_cmd, b_start = 1.0 / BACK_RATE_HZ, 0.0, None
         name = item.cls.capitalize()
         beat = _Beat(io)
+        d_front = self._front_m(front) if remaining is not None else None  # at b_start
         try:
             while True:
                 v._ctx.checkpoint()
@@ -1701,7 +1727,8 @@ class ApproachViews:
                 msg = "Chair backing up" if v_cmd < 0.0 else "Pull the joystick back"
                 if remaining is not None:
                     left = max(0.0, float(remaining(b, b_start - b)))
-                    self._ui("show_backoff", left)
+                    fridge = None if d_front is None else d_front + (b_start - b)
+                    self._ui("show_backoff", left, fridge, panel=False)
                     msg = f"Back up {max(1, round(left * 100))} cm"
                 panel = (
                     f"Pull the joystick back to back the chair out with the {item.cls}."
@@ -1712,6 +1739,8 @@ class ApproachViews:
                 time.sleep(dt)
         finally:
             base.stop()
+            if remaining is not None:
+                self._ui("clear_guide")
 
     def _plain(self, phase, title, message, panel, buttons=()):
         from .shelf_view import Screen
@@ -2386,6 +2415,7 @@ class ApproachViews:
         )
         last, k = time.monotonic(), 0
         self._drive_b0 = d.chair_progress()
+        d_front = self._front_m()  # base_link from the fridge front at d.b0 (the guide's frame)
         if self.p.auto_grab:
             lo, hi = d.grab_window()
             log.info(
@@ -2437,7 +2467,9 @@ class ApproachViews:
                 )
                 if k % 2 == 0:
                     io.show(self._drive_screen(item, tk, hold, now))
-                    self._ui("show_drive", d.b_ready, tk.b)
+                    if d_front is not None:  # b counts in: base_link's distance falls by it
+                        self._ui("show_drive", d_front - (d.b_ready - d.b0),
+                                 d_front - (tk.b - d.b0), panel=False)  # fmt: skip
                 if k % 10 == 0 and (tk.v != 0.0 or abs(d.v_meas) > ap.STILL_MPS):
                     # the chair's own record (chair 12-08: 21 cm driven against a 15 cm limit, and
                     # no trace to say why): odometry's b, the command, the measured speed, age
@@ -2450,6 +2482,7 @@ class ApproachViews:
                 time.sleep(max(0.0, dt - (time.monotonic() - now)))
         finally:
             base.stop()
+            self._ui("clear_guide")
             log.info(
                 f"approach: the drive-in ended with the chair {d.chair_progress() * 100:.1f} cm in "
                 f"(at most {max((r[1] for r in d.trace), default=0.0) * 100:.1f}; the stop "

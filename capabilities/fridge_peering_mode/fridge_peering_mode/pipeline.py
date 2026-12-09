@@ -354,7 +354,8 @@ class Pipeline:
             if "t" in closed:
                 return
             closed["t"] = time.monotonic()
-            a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear))
+            a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear),
+                  a._front_m(front), panel=False)  # fmt: skip
 
         def on_phase(phase, message):
             a._grab_phase(it, phase, message)
