@@ -135,9 +135,12 @@ PARAMS = {
     # opens, J6 5.8 at most as the gripper closed (3.4 from then until it let go) and J5 3.3; J1..J4 at most 3.6,
     # 8.6, 6.7, 5.2
     "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
-    # ... and the close's streamed push (never recorded). From the plan's joints, the seat's 20 N (push_force_n) on
-    # the tool along the door's normal is 5.0 N.m on J6 and 6.7 on J4; its 25 N stop (force_stop_n) 6.2 and 8.4
-    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
+    # ... and the close's streamed push, J6 at 8: over the driver's default ceiling, so the arm driver must run with
+    # contact_thresholds_ceiling at 8 or more on J6 (the deployment's manifest), or it refuses all seven values and
+    # the close runs on the default. 12-08, one close: the driver stopped the seat with J6 at 7, J6 at 7.7 and J4 at
+    # 8.6 at the stop, the others under half their thresholds. J6's motor was then at 8.5 of the stream's 9 N.m
+    # torque limit (close_door.GAINS), so the seat can load J6 to about 7.8 at most
+    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0],
 }
 
 

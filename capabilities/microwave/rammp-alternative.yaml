@@ -94,9 +94,10 @@ params:
   wrist_infra2_info_topic: ""
   # The arm driver's contact thresholds (N.m, joints 1..7) from the open's grasp until it lets go, and during the
   # close's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes back afterwards. A value above the
-  # driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused and the action runs on the thresholds the driver has.
+  # driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7] by default) is refused and the action runs on the thresholds the driver has.
+  # The close's 8 on joint 6 needs the arm driver's contact_thresholds_ceiling at 8 or more on joint 6.
   open_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
-  close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
+  close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0]
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
