@@ -10,10 +10,11 @@ import types
 import numpy as np
 import pytest
 import test_lookat  # noqa: F401  (the rammp_arm stub, where the real one is not installed)
+from fridge_peering_mode import base_follow as bf
 from fridge_peering_mode import cup_grab as cg
 from fridge_peering_mode import shelf_grab as sg
 from fridge_peering_mode.items import to_front
-from test_shelf_grab import CFG, FRONT, Ctx, World, fake_libs, item, near
+from test_shelf_grab import CFG, FRONT, Ctx, N, World, fake_libs, item, near
 
 _ra = sys.modules["rammp_arm"]
 for _k, _v in (("JOINTS", [f"joint_{i}" for i in range(1, 8)]), ("GO_TO_SPEED_SCALE", 0.3)):
@@ -71,11 +72,11 @@ def test_the_grasp_point_is_drinkings_inside_offset_on_the_nominal_handle():
 @pytest.mark.parametrize(
     "lateral, door, ok",
     [
-        (-0.06, 95.0, True),  # the staging: 35 mm to the bins at true size
-        (-0.04, 95.0, True),
-        (-0.025, 95.0, False),  # the true-size check's 10 mm at about -0.034
+        (-0.06, 95.0, True),  # the staging: the first that cuRobo takes in front of the handle
+        (-0.05, 95.0, False),  # cuRobo's spheres 12 of 20 mm off the door's bins
+        (-0.035, 95.0, False),  # twin 12-08: 3 mm into them, GRAPH_FAIL
         (0.0, 95.0, False),  # 23 mm into the bins at true size
-        (0.0, 180.0, True),  # folded flat: no bins in the opening
+        (-0.03, 180.0, True),  # folded flat: no bins in the opening
         (0.06, 180.0, False),  # the gripper in the left wall (35 mm at true size)
     ],
 )
@@ -450,3 +451,62 @@ def test_a_dry_run_plans_only():
     go, arm, _, _, _ = run_cup(execute=False)
     out = go()
     assert out["executed"] is False and arm.events == [("plan",)] and np.allclose(arm.q, 0)
+
+
+# ------------------------------------------------------------------ before the drive-in
+
+
+def test_the_chair_stops_where_the_cup_has_a_way_in(monkeypatch):
+    """chair_stop: the deepest b (5 cm steps back from the window's) where feasible holds; twin
+    12-08: at the ride's 31 cm every shape was in the door."""
+    seen = []
+
+    def feasible(item, front, cfg, above, urdf=None, libs=None, log=None):
+        b = float(FRONT["origin"][0] - front["origin"][0])  # the front moved -b along N
+        seen.append(round(b, 2))
+        return b <= 0.2 + 1e-9, "no way into the cup's handle: the door"
+
+    monkeypatch.setattr(cg, "feasible", feasible)
+    assert cg.chair_stop(cup(), FRONT, CFG, None, N, 0.05, 0.31, log=lambda s: None) == (
+        pytest.approx(0.16),
+        "",
+    )
+    assert seen == [0.31, 0.26, 0.21, 0.16]
+
+
+def test_no_way_in_at_any_depth_is_refused_with_how_far_to_move_the_cup(monkeypatch):
+    def feasible(item, front, cfg, above, urdf=None, libs=None, log=None):
+        lateral = float(to_front(front, np.asarray(item.center))[1])  # + left
+        return lateral <= -0.10 + 1e-9, "no way into the cup's handle: the door"
+
+    monkeypatch.setattr(cg, "feasible", feasible)
+    b, why = cg.chair_stop(cup(lateral=-0.06), FRONT, CFG, None, N, 0.05, 0.31, log=print)
+    assert b is None and why.endswith("(the chair 5-31 cm in): move the cup 4 cm to the right")
+    assert (
+        bf.refusal_note(f"the grab can't reach it: {why}; room") == "Move the cup 4 cm to the right"
+    )
+
+
+def test_the_panel_names_the_real_reason():
+    """Twin 12-08: the arm's forearm link in the fridge's door read "Can't reach without passing
+    over your arm"."""
+    door = (
+        "no way into the cup's handle: arm shape 2: the way in: arm_forearm_link vs "
+        "fridge_peering_door clearance -66.000 mm below 10.000 mm"
+    )
+    assert bf.refusal_note(door) == "Can't reach past the fridge's door"
+    user = "arm_bracelet_link 3.0 cm from the user's forearm (needs 5.0 cm: ...)"
+    assert bf.refusal_note(user) == "Can't reach without passing over your arm"
+    assert bf.refusal_note("2.0 cm from arm_forearm_link vs forearm/0") == (
+        "Can't reach without passing over your arm"
+    )
+    near_you = "arm_half_arm_1_link 4.2 cm from person/lap (needs 10 cm)"
+    assert bf.refusal_note(near_you) == "Can't reach without coming too close to you"
+    turn = (
+        "turn the cup about 10 deg clockwise (seen from above) so its handle points left: its "
+        "opening is turned +45 deg from facing the arm"
+    )
+    assert bf.refusal_note(turn) == (
+        "Turn the cup about 10 deg clockwise (seen from above) so its handle points left"
+    )
+    assert bf.refusal_note("the pre-grasp IK failed") == ""

@@ -539,6 +539,32 @@ class BaseLink:
 # ------------------------------------------------------------------ the corridor on the sim
 
 
+def _users_forearm(why: str) -> bool:
+    """The body check's reason is the user's forearm (body_layers: "the user's forearm", its
+    boxes forearm/N), not the arm's own forearm link (arm_forearm_link vs a fridge box)."""
+    return "the user's forearm" in why or "forearm/" in why
+
+
+def refusal_note(why: str) -> str:
+    """The panel's note for a refusal's reason: a staging hint first ("move the cup 4 cm to the
+    right", "turn the cup ..."), then the user's forearm, the person or the seat, then the fridge's
+    door; '' for shelf view's own. Twin 12-08: a door collision of the arm's forearm link read
+    "Can't reach without passing over your arm"."""
+    import re
+
+    m = re.search(r"(move|turn) the cup [^:;]*", why)
+    if m:
+        hint = m.group(0).strip()
+        return hint[0].upper() + hint[1:]
+    if _users_forearm(why):
+        return "Can't reach without passing over your arm"
+    if "person/" in why or "seat/" in why:
+        return "Can't reach without coming too close to you"
+    if "door" in why:
+        return "Can't reach past the fridge's door"
+    return ""
+
+
 class SimCorridor:
     """approach.corridor's ik and clearance on the process's one sim (capability_engine.sim), the
     fridge's boxes (obstacles.fridge_boxes on the held front) as bodies moved b toward the arm, and
@@ -875,14 +901,8 @@ class ApproachViews:
 
     def _refused(self, why: str, note: str = "") -> None:
         """A refusal for shelf view: `why` logged and its grab_why; the panel's note `note`, else
-        one for the body check's reason (the user's forearm, the person or the seat), else shelf
-        view's own ("Can't reach the ...")."""
-        if not note:
-            if "forearm" in why:
-                note = "Can't reach without passing over your arm"
-            elif "person/" in why or "seat/" in why:
-                note = "Can't reach without coming too close to you"
-        self.grab_note = note
+        refusal_note's for its reason, else shelf view's own ("Can't reach the ...")."""
+        self.grab_note = note or refusal_note(why)
         self._v.grab_why = why
 
     def _labelled(self, kind, label):
@@ -990,7 +1010,7 @@ class ApproachViews:
                 self._refused(
                     f"no move to the intermediate: {why}",
                     "Can't reach without passing over your arm"
-                    if "forearm" in why or "forearm" in (c.why or "")
+                    if _users_forearm(why) or _users_forearm(c.why or "")
                     else "",
                 )
                 return None
@@ -1681,7 +1701,36 @@ class ApproachViews:
                 item, self._v._front, self._cfg, above, arm_point=tuple(b * np.asarray(fwd))
             )
 
-        return ap.chair_window(ok_at, room, self.p)
+        b_need, b_max, why = ap.chair_window(ok_at, room, self.p)
+        if b_need is not None and shelf_grab.route_of(item) == shelf_grab.CUP:
+            b, why = self._cup_stop(item, fwd, above, b_need, b_max)
+            return (b_need, b, "") if b is not None else (None, 0.0, why)
+        return b_need, b_max, why
+
+    def _cup_stop(self, item, fwd, above, b_need, b_max):
+        """cup_grab.chair_stop: the window narrowed to where the cup's grab finds a way into its
+        handle (twin 12-08, f316e0a: at the ride's 31 cm every shape was in the door); (b_max, '')
+        unchanged when that check can't run (logged: the grab still checks)."""
+        from . import cup_grab
+
+        t0 = time.monotonic()
+        try:
+            try:
+                urdf = self._v._arm.robot_description()
+            except Exception:  # noqa: BLE001 -- the true-size checks run without cuRobo's test
+                urdf = None
+            b, why = cup_grab.chair_stop(
+                item, self._v._front, self._cfg, above, fwd, b_need, b_max, urdf,
+                log=self._log.info,
+            )  # fmt: skip
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning(f"approach: the cup's way in not checked before the drive ({exc!r})")
+            return b_max, ""
+        self._log.info(
+            f"approach: the cup's way in checked in {time.monotonic() - t0:.1f} s: "
+            + (f"the chair to {b * 100:.0f} cm" if b is not None else why)
+        )
+        return b, why
 
     def _with_grab_start(self, item, fwd, above):
         """clearance(q, b) -> the ride check's clearance(q, b): the true-size one (SimCorridor's),

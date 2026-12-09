@@ -334,10 +334,32 @@ room over the cup, its grasp point before the look and the cup's box in the chec
 least the top bar; the straw a box on to `grab_cup_height_m`, 0.127 m out on the side away from the handle). Each grab
 logs the window's height it measured over the scan's bottom next to the parameter.
 
-**Staging** (Alex, 12-08 night): the cup on the **top shelf**, its axis **at least 3.5 cm right of the fridge's
-centre**, its **handle pointing left** as the user sees it (the window facing the arm), turned at most 5 deg clockwise
-or 35 deg anticlockwise (seen from above) from that, the door open 95 deg; at least 0.20 m from its shelf to the next
-one.
+**Staging** (Alex, 12-08 night; 3.5 cm moved to 6 cm after the twin's first cup run): the cup on the **top shelf**,
+its axis **6-10 cm right of the fridge's centre**, its **handle pointing left** as the user sees it (the window facing
+the arm), turned at most 5 deg clockwise or 35 deg anticlockwise (seen from above) from that, the door open 95 deg; at
+least 0.20 m from its shelf to the next one. The chair stops where the grab finds a way in (`cup_grab.chair_stop`).
+
+**Twin 12-08 (f316e0a), the cup 3.5 cm right, the chair 31 cm in:** handle.find placed the window (SAM 3 0.90, yaw
+-0); three arm shapes were cuRobo's GRAPH_FAIL, the goal on the door, the fourth had the forearm 66 mm in the door.
+3.5 cm was the true-size edge alone (10 mm at about 3.4 cm), and the chair as deep as it rode. Re-measured with the
+grab's own checks (`cup_grab.feasible`: its 27 seeds and 12 nearest shapes, the true-size lines, cuRobo's goal test in
+its spheres with its 20 mm padding, the body check), the cup 12 cm behind the face; the reach is the grasp point's
+level distance from the arm's base:
+
+| The cup's axis, right of centre | Reach 0.95-0.80 (chair 0-15 cm) | 0.75 (20 cm)     | 0.70 (25 cm) | 0.65 (30 cm)       |
+| ------------------------------- | ------------------------------- | ---------------- | ------------ | ------------------ |
+| 2 cm                            | refused: the door               | refused          | refused      | refused            |
+| 3.5 cm                          | refused: cuRobo's goal, -3 mm   | refused (cuRobo) | refused      | refused            |
+| 5 cm                            | refused: cuRobo's goal, 12/20   | refused (cuRobo) | refused      | refused            |
+| 6 cm                            | fits                            | fits             | fits         | refused: door, lap |
+| 8 cm                            | fits                            | refused: lap     | refused: lap | refused            |
+| 10 cm                           | fits to 0.85; 0.80 the lap      | fits             | refused      | refused            |
+
+So: 6 cm right, and the chair no deeper than about 25 cm; `chair_stop` finds that depth on the real front. The window's
+height the twin measured (0.046 m over the scan's bottom, against 0.058) is the scan's bottom reading 12 mm high: the
+grasp follows handle.find's window, so it moves nothing; the cup's box starts 12 mm high and the shelf box under it
+too (the shelf from the lower of the scan's and the last look's bottom): 12 mm less room under the gripper, which
+stays 35-45 mm off it in the checks (45-56 mm offline). Only the log's number and that margin change.
 
 Why, measured offline (gen_1_5, the 2F-85's and the arm's meshes in PyBullet, drinking's grasp poses; the chair's
 12-08 front, 0.45 x 0.84 m, the door hinged left, the top shelf 0.095 m over the front's centre (0.285 m to the

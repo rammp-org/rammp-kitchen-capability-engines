@@ -17,6 +17,7 @@ archives into $LIBS/rammp-drinking and $LIBS/rammp-feeding:
 """
 
 import os
+import re
 import types
 
 import numpy as np
@@ -32,7 +33,7 @@ if not (URDF and os.path.exists(URDF)):
 from fridge_peering_mode import cup_grab as cg  # noqa: E402
 from fridge_peering_mode import shelf_grab as sg  # noqa: E402
 from test_cup_grab import CAD, FLOOR, TOP, cad_cup, cup  # noqa: E402
-from test_shelf_grab import CFG, Ctx, World, fake_libs, near  # noqa: E402
+from test_shelf_grab import CFG, FRONT, Ctx, N, World, fake_libs, near  # noqa: E402
 
 from capability_engine import sim  # noqa: E402
 
@@ -120,6 +121,9 @@ class Arm:
 
     def raw_joints(self):
         return self.q.copy()
+
+    def robot_description(self):  # cuRobo's goal test in front of the handle (goal_check)
+        return open(URDF).read()
 
     def get_state(self):
         return {"ee_pos": [*self.model.fk(self.q)[:3, 3], 0, 0, 0, 1]}
@@ -231,3 +235,29 @@ def test_the_cad_cup_has_no_room_on_the_top_shelf():
     cfg = {**sg.PARAMS, **CFG, **CAD}
     ok, why = sg.can_reach(cad_cup(bottom=TOP, front=front), front, cfg)
     assert not ok and "no room over the cup" in why
+
+
+# ------------------------------------------------------------------ before the drive-in (feasible)
+
+
+def test_feasible_takes_the_staged_cup_and_refuses_it_3_5_cm_right_for_curobos_goal(model):
+    """Twin 12-08 (f316e0a): 3.5 cm right of centre, every shape at true size or cuRobo's spheres
+    in the door; 6 cm right is the first that passes both."""
+    urdf = open(URDF).read()
+    front = near(0.2)
+    cfg = {**sg.PARAMS, **CFG}
+    assert cg.feasible(cup(lateral=-0.06, front=front), front, cfg, None, urdf) == (True, "")
+    ok, why = cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, urdf)
+    assert not ok and "cuRobo would refuse it in front of the handle" in why
+    assert cg.feasible(cup(lateral=-0.035, front=front), front, cfg, None, None) == (True, "")
+
+
+def test_the_chair_stops_short_of_where_the_arm_folds_into_the_door(model):
+    """The twin's ride went 31 cm in; there the cup 6 cm right has no shape (the forearm in the
+    door, the elbow at the user's lap); 5 cm back it has."""
+    urdf = open(URDF).read()
+    cfg = {**sg.PARAMS, **CFG}
+    b, why = cg.chair_stop(cup(lateral=-0.06), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
+    assert (b, why) == (pytest.approx(0.26), "")
+    b, why = cg.chair_stop(cup(lateral=-0.035), FRONT, cfg, None, N, 0.0, 0.31, urdf, log=print)
+    assert b is None and re.search(r"move the cup \d+ cm to the right$", why), why

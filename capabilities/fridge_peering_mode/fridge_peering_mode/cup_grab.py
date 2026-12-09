@@ -213,13 +213,15 @@ def wall_room(item, front, cfg) -> str:
     return ""
 
 
-# how far left of the handle's centre the arm reaches (m) on its way in and out, for Grab ready's
-# geometry: the closed fingers' links are 47 mm out from the tool axis (gen_1_5 at drinking's 0.9),
-# the arm's wrist further. Measured at true size (docs/shelf_view.md, "The cup"), door 95 deg, the
-# cup's axis 6 cm right of centre: 35 mm to the door's bins (the 12-07 cup on the top shelf, the
-# CAD cup on the floor); at the centre 23 / 20 mm into them; 3 cm right: 6 mm (CAD, floor); 10 mm at
-# about 3.4 cm right of centre, which this puts at PATH_CLEAR_M
-GRIPPER_HALF_M = 0.075
+# how far left of the handle's centre the arm needs room (m) on its way in and out, for Grab
+# ready's geometry: the closed fingers' links are 47 mm out from the tool axis (gen_1_5 at
+# drinking's 0.9), cuRobo's spheres round them and its 20 mm padding further. Measured with the
+# grab's own checks (feasible; docs/shelf_view.md, "The cup"), the 12-07 cup on the top shelf, door
+# 95 deg: the cup's axis 3.5 cm right of centre clears at true size but cuRobo refuses every shape
+# in front of the handle (its spheres 3 mm into the door's padding; 5 cm right: 12 of 20 mm; twin
+# 12-08, f316e0a: GRAPH_FAIL, the goal on the door); 6 cm right is the first that passes. This
+# puts PATH_CLEAR_M at 5.5 cm right (it was 0.075, the true size alone: 3.4 cm)
+GRIPPER_HALF_M = 0.097
 
 
 def cup_boxes(axis, R, top=CUP_TOP_M, name="cup", straw=None):
@@ -492,6 +494,7 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
     checker = place_motion.Checker(model, boxes)
     cup_check = place_motion.Checker(model, cup)
     body = getattr(arm, "check_path", None)  # move_guard.GuardedArm's (the approach)
+    goal = goal_check(item, front, cfg, above, arm, log)
     why, chosen = [], None
     try:
         cands = pre_candidates(model, p_pre, quat, q_now, [np.radians(s) for s in SEEDS_DEG])
@@ -510,6 +513,10 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
                            (seated, closed), ctx, "the lift")  # fmt: skip
             except (place_motion.Refused, collision_world.InvalidGeometry) as e:
                 why.append(f"arm shape {k + 1}: {e}")
+                continue
+            g_why = goal(q_pre)
+            if g_why:
+                why.append(f"arm shape {k + 1}: {g_why}")
                 continue
             plan = arm.plan_to_joints(q_pre, q_now) if hasattr(arm, "plan_to_joints") else None
             if plan is not None and not plan.success:
@@ -608,6 +615,182 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
     out["lifted"] = True
     log(f"grab: holding the cup by its handle, lifted {lift * 100:.1f} cm in the fridge")
     return out
+
+
+def goal_check(item, front, cfg, above, arm, log):
+    """goal(q) -> '' or why cuRobo would refuse to plan to q in front of the handle: its spheres
+    (shelf_grab.start_check, the planner's own test: CUROBO_PADDING_M off the grab's boxes) into
+    the fridge, its door or a shelf. Twin 12-08 (f316e0a): three shapes clear at true size were
+    cuRobo's GRAPH_FAIL, the goal on the door. No URDF (`arm` without robot_description, or it
+    fails): no test (cuRobo still refuses)."""
+    from .shelf_grab import start_check
+
+    urdf = arm if isinstance(arm, str) else None
+    if urdf is None and hasattr(arm, "robot_description"):
+        try:
+            urdf = arm.robot_description()
+        except Exception as exc:  # noqa: BLE001 -- cuRobo itself still refuses such a goal
+            log(f"grab: no robot model for cuRobo's goal test ({exc!r})")
+    if not urdf:
+        return lambda q: ""
+    try:
+        check = start_check(item, front, cfg, above, urdf, np.zeros(3))
+    except Exception as exc:  # noqa: BLE001
+        log(f"grab: cuRobo's goal test unavailable ({exc!r})")
+        return lambda q: ""
+
+    def goal(q):
+        g, where = check(q, 0.0)
+        return "" if g >= 0.0 else f"cuRobo would refuse it in front of the handle: {where}"
+
+    return goal
+
+
+class _NoCtx:
+    def checkpoint(self):
+        pass
+
+
+def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) -> tuple:
+    """(True, '') when some arm shape takes the cup by its handle where the scan's cup puts it
+    (nominal_handle: pointing left, square to the arm), checked as the grab checks it without the
+    camera and cuRobo's plan: drinking's grasp poses, the lines in and up at true size against
+    the fridge, its door, the shelves and the cup, cuRobo's goal test at pre (goal_check, with
+    `urdf`) and the user and the seat (body_layers: they move with the arm, so the chair's place
+    does not matter). Else (False, the first shapes' reasons). `libs` as grab_cup's."""
+    from scipy.spatial.transform import Rotation
+
+    from .obstacles import fridge_boxes
+    from .shelf_grab import shelf_boxes
+
+    if libs is None:
+        from microwave_grab import collision_world, place_motion
+
+        lib = drinking()
+    else:
+        lib, place_motion, collision_world = libs, libs.pm, libs.cw
+    D = lib.D()
+    cfg = {**_params(), **cfg}
+    p, R = nominal_handle(item, front, cfg=cfg)
+    poses = lib.handle.grasp_poses(SimpleNamespace(p=p, R=R))
+    p_pre, Rt = (np.asarray(v, dtype=float) for v in poses["pre"])
+    p_in = np.asarray(poses["inside_top"][0], dtype=float)
+    lift = float(cfg["grab_cup_lift_m"])
+    axis = cup_axis(item, front)
+    cup = cup_boxes(axis, R, top=max(float(item.size[2]), handle_height(cfg) + 0.07),
+                    straw=cup_height(cfg))  # fmt: skip
+    closed = float(D.grasp.gripper_closed) * place_motion.GRIPPER_FULL_RAD
+    seated = 0.5 * (float(D.grasp.seat.stop_min) + float(D.grasp.seat.stop_max))
+    seated *= place_motion.GRIPPER_FULL_RAD
+    model = place_motion.Model()
+    goal = goal_check(item, front, cfg, above, urdf, log)
+    body = _body_check(log)
+    checker = place_motion.Checker(
+        model, fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
+    )
+    cup_check = place_motion.Checker(model, cup)
+    ctx, why = _NoCtx(), []
+    try:
+        quat = Rotation.from_matrix(Rt).as_quat()
+        seeds = [np.radians(s) for s in SEEDS_DEG]
+        cands = pre_candidates(model, p_pre, quat, seeds[0], seeds[1:])
+        if not cands:
+            return False, "the arm can't reach in front of the cup's handle (no IK)"
+        for k, q_pre in enumerate(cands[:MAX_SHAPES]):
+            try:
+                line_in, line_up = lines(model, place_motion, q_pre, p_pre, p_in, lift)
+                way_in = [q_pre, *line_in[1:]]
+                path_check(collision_world, place_motion, checker, way_in, PATH_CLEAR_M,
+                           (closed,), ctx, "the way in")  # fmt: skip
+                path_check(collision_world, place_motion, cup_check, way_in,
+                           CUP_CLEAR_M, (closed,), ctx, "the way in (the cup)")  # fmt: skip
+                path_check(collision_world, place_motion, checker, line_up, PATH_CLEAR_M,
+                           (seated, closed), ctx, "the lift")  # fmt: skip
+            except (place_motion.Refused, collision_world.InvalidGeometry) as e:
+                why.append(f"arm shape {k + 1}: {e}")
+                continue
+            g_why = goal(q_pre) or body(np.asarray([q_pre, *line_in[1:], *line_up[1:]]))
+            if g_why:
+                why.append(f"arm shape {k + 1}: {g_why}")
+                continue
+            return True, ""
+    finally:
+        checker.close()
+        cup_check.close()
+    return False, "no way into the cup's handle: " + "; ".join(why[:3])
+
+
+def _params():
+    from .shelf_grab import PARAMS
+
+    return PARAMS
+
+
+def _body_check(log):
+    """path -> '' or why the user or the seat is too near (body_layers.check_path on the process's
+    sim); no check when its layers can't be read (the grab's own body check still runs)."""
+    try:
+        from capability_engine import sim
+
+        from . import body_layers
+
+        body_layers.seat_and_person()
+    except Exception as exc:  # noqa: BLE001
+        log(f"grab: no body layers for the cup's feasibility ({exc!r})")
+        return lambda path: ""
+
+    def body(path):
+        pc = body_layers.check_path(path, sim.make_sim())
+        return "" if pc.ok else f"the body check: {pc.why}"
+
+    return body
+
+
+CHAIR_STEP_M = 0.05  # chair_stop's steps back from the window's deepest
+SHIFT_STEPS_M = (0.02, 0.04, 0.06, 0.08, 0.10)  # chair_stop's staging hint: the cup moved right
+
+
+def chair_stop(item, front, cfg, above, forward, b_need, b_max, urdf=None, libs=None, log=print):
+    """The approach's window for a cup (approach.chair_window on can_reach's geometry) narrowed to
+    where the grab itself finds a way in (feasible): (b, '') the deepest b from b_max back to
+    b_need, in CHAIR_STEP_M steps, with the item and the front moved -b along `forward` as the arm
+    will see them; else (None, why), why ending in a staging hint when the cup moved a few cm to
+    the right (SHIFT_STEPS_M) has a way in at b_max or b_need: "move the cup N cm to the right".
+    Twin 12-08 (f316e0a): the chair drove to 31 cm and every shape there was in the door."""
+    from dataclasses import replace
+
+    from .approach import shifted_front
+
+    fwd = np.asarray(forward, dtype=float)
+
+    def at(b, right=0.0):
+        d = -b * fwd
+        f = shifted_front(front, d)
+        _, a, _ = front_axes(front)
+        c = np.asarray(item.center, dtype=float) + d - right * a
+        return feasible(replace(item, center=tuple(c)), f, cfg, above, urdf, libs, log)
+
+    bs, b = [], float(b_max)
+    while b > float(b_need) + 1e-6:
+        bs.append(b)
+        b -= CHAIR_STEP_M
+    bs.append(float(b_need))
+    first = ""
+    for b in bs:
+        ok, why = at(b)
+        if ok:
+            if b < b_max - 1e-6:
+                log(f"grab: the cup's way in from {b * 100:.0f} cm in, not {b_max * 100:.0f}")
+            return b, ""
+        first = first or why
+    for right in SHIFT_STEPS_M:
+        for b in dict.fromkeys((float(b_max), float(b_need))):
+            if at(b, right)[0]:
+                return None, (
+                    f"{first} (the chair {b_need * 100:.0f}-{b_max * 100:.0f} cm in): move the cup "
+                    f"{right * 100:.0f} cm to the right"
+                )
+    return None, f"{first} (the chair {b_need * 100:.0f}-{b_max * 100:.0f} cm in)"
 
 
 def path_check(collision_world, place_motion, checker, qs, clear_m, fingers, ctx, phase):
