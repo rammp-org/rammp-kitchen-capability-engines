@@ -62,6 +62,13 @@ from fridge_peering_mode import shelf_view as sv  # noqa: E402
 from fridge_peering_mode import strategies as st  # noqa: E402
 from fridge_peering_mode.items import Item  # noqa: E402
 
+# what the code does now where the harness models it rather than running it (arm_views' scan
+# and twitch are fakes here): each cut's flag, True since its commit; run(opts=) sets them back
+CODE = {
+    "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
+    "twitch_background": False,  # the twitch's cuRobo checks after the first row is shown
+}
+LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
 BUDGET_S = 60.0  # Alex 12-09: the whole task, failures included, under a minute of machine time
 URDF = (CAP / "test" / "gen_1_5_arm.urdf").read_text()
 TOOL_Z = 0.134  # rammp_arm.TOOL_Z: the tool point past the flange
@@ -544,11 +551,12 @@ class ScanViews:
     def scan(self):
         L = self.lat
         phase("look-at: setup, world", L["lookat_setup"].s, "compute")
-        if self.opts.get("lookat_cached"):  # the cached goal: cuRobo's plan only
-            phase("look-at: plan (cached goal)", L["curobo_plan"].s, "compute")
+        if self.opts["lookat_lazy"]:  # arm_views._lookat_attempts: candidate 0 ranked first
+            n = LOOKAT_CANDIDATES
+            phase("look-at: plan (goal search)", L["lookat_rank"].s / n, "compute")
         else:
             phase("look-at: plan (goal search)", L["lookat_rank"].s, "compute")
-            phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
+        phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
         phase("look-at: move", L["lookat_move"].s, "arm")
         self._raw.q = self.lookat_q.copy()
         phase("scan: settle", L["settle"].s, "arm")
@@ -560,7 +568,7 @@ class ScanViews:
     def prepare(self, rows, order):
         self._rows = list(rows)
         n = sum(len(r.items) for r in rows)
-        if not self.opts.get("twitch_after_first_row"):
+        if not self.opts["twitch_background"]:
             phase(f"pan twitch: {n} cuRobo plans", n * self.lat["twitch_plan"].s, "compute")
         TL.mark("first row", "compute")
         return {}
@@ -878,7 +886,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
     from fridge_peering_mode.strategies import container as s_box
     from fridge_peering_mode.strategies import cup as s_cup
 
-    opts = dict(opts or {})
+    opts = {**CODE, **(opts or {})}
     L = {**LATENCY, **(lat or {})}
     scale = CPU_SCALE[cpu]
     clock, tl = Clock(), Timeline()

@@ -963,27 +963,55 @@ class _ArmMoves:
             return plan, p, ""
         return None, None, first_why or "no candidate"
 
-    def _lookat_attempts(self, lv, poses_k, start) -> list:
+    def _lookat_attempts(self, lv, poses_k, start):
         """The guarded look-at's tries, in order: every candidate's local IK goals that the guard
         lets it go to (level.rank_goals), ranked together (Goal.key: those 1 cm past the forearm's
         floor by the least camera shift, then the least joint travel; the rest after them), one
         goal each; then cuRobo's own IK at each candidate, in order (its path checked).
-        [(k, p, T_cam, [Goal] or [], curobo_ik)]."""
+        Yields (k, p, T_cam, [Goal] or [], curobo_ik). The least-shifted candidates are ranked
+        first: one with a goal past the forearm's floor ranks before every other candidate's, so
+        those goals are tried before the others are ranked at all (snorlax 12-09: ranking all 13
+        candidates took 6.1 s of the look-at's 10.6); the others only when every one fails."""
         seeds = (("home", self.home_joints), ("the known look-at", self.lookat_seed))
-        ranked = []
         p0 = np.asarray(poses_k[0][1], dtype=float) if poses_k else None
-        for k, p, T in poses_k:
-            shift = float(np.linalg.norm(np.asarray(p, dtype=float) - p0))
-            goals, whys = lvl.rank_goals(self._arm, lv, T, start, seeds, shift)
-            ranked += [(g, k, p, T) for g in goals]
-            for why in whys:
-                self._log.info(f"look-at candidate {k}: {why}: dropped")
-        ranked.sort(key=lambda r: r[0].key())
+
+        def shift_of(p):
+            return float(np.linalg.norm(np.asarray(p, dtype=float) - p0))
+
+        def rank(part):
+            out = []
+            for k, p, T in part:
+                self._ctx.checkpoint()
+                goals, whys = lvl.rank_goals(self._arm, lv, T, start, seeds, shift_of(p))
+                out += [(g, k, p, T) for g in goals]
+                for why in whys:
+                    self._log.info(f"look-at candidate {k}: {why}: dropped")
+            return out
+
+        least = min((lvl.shift_rank(shift_of(p)) for _, p, _ in poses_k), default=0.0)
+        first = [c for c in poses_k if lvl.shift_rank(shift_of(c[1])) == least]
+        ranked = sorted(rank(first), key=lambda r: r[0].key())
         self.lookat_ranked = ranked  # base_follow's re-look: the least-shifted one
+        tried = set()
+        roomy = [r for r in ranked if r[0].roomy]
+        if roomy:
+            self._log.info(
+                f"look-at: the least-shifted view has {len(roomy)} goal(s) clear of the forearm: "
+                f"the other {len(poses_k) - len(first)} candidate(s) ranked only if they fail"
+            )
+            for g, k, p, T in roomy:
+                tried.add(id(g))
+                yield k, p, T, [g], False
+        done = {c[0] for c in first}
+        rest = rank([c for c in poses_k if c[0] not in done])
+        ranked = sorted(ranked + rest, key=lambda r: r[0].key())
+        self.lookat_ranked = ranked
         for g, k, _, _ in ranked[:5]:
             self._log.info(f"look-at: ranked: candidate {k}, {lvl.goal_text(g)}")
-        out = [(k, p, T, [g], False) for g, k, p, T in ranked]
-        return out + [(k, p, T, [], True) for k, p, T in poses_k]
+        for g, k, p, T in ranked:
+            if id(g) not in tried:
+                yield k, p, T, [g], False
+        yield from ((k, p, T, [], True) for k, p, T in poses_k)
 
     def _scan_lookat(self) -> list:
         """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from
