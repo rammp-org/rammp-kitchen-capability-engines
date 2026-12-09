@@ -247,7 +247,8 @@ class Pipeline:
         T_pre = strat.pre_look(item, front, a._cfg, self.env(item, front, chair_b))
         q0 = self.start_joints(item) if q0 is None else np.asarray(q0, dtype=float)
         log = a._log.info
-        route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log)
+        pace = routes.Pace.of(a._cfg, a.guard)
+        route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log, pace)
         if route.path is not None:
             t0 = time.monotonic()
             route.checked = a.guard.measure(route.path.q, remember=True)

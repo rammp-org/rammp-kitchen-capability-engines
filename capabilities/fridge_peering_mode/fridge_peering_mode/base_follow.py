@@ -294,6 +294,46 @@ def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
     return JointPath(True, "", t, q, qd)
 
 
+PACE_RAMP_S = 1.0  # paced_path: from rest to its limits (and back) over this, min-jerk shaped
+
+
+def paced_path(qs, u, ramp_s: float = PACE_RAMP_S, dt: float = LINE_DT_S):
+    """timed_path's joints, but trapezoidal in u: `u` is each point's time at its own limits (the
+    route's and the carry's knots, each stretch the time its slower limit needs), so u's rate 1
+    puts every stretch at its limit and never past it. The rate rises 0 -> 1 over ramp_s
+    (min-jerk shaped: no step in acceleration), holds 1, falls back to 0 over ramp_s: u[-1] +
+    ramp_s s in all, where timed_path's min-jerk at the same peak takes 1.875 x u[-1] (12-09
+    reviewer: the guided route's 15.5 s became 9.3). Shorter than 2 ramps: timed_path's min-jerk
+    at the same peak. None when it goes nowhere."""
+    qs, u = np.asarray(qs, dtype=float), np.asarray(u, dtype=float)
+    keep = np.r_[True, np.diff(u) > 1e-9]
+    qs, u = qs[keep], u[keep]
+    if len(u) < 2:
+        return None
+    U, tr = float(u[-1] - u[0]), float(ramp_s)
+    if U < 2.0 * tr:
+        return timed_path(qs, u, max(1.0, 1.875 * U), dt)
+    T = U + tr
+    t = np.linspace(0.0, T, max(2, int(math.ceil(T / dt))) + 1)
+
+    def ramp(x):  # u travelled after x of the ramp (rate 10x^3 - 15x^4 + 6x^5, integrated)
+        return tr * (2.5 * x**4 - 3.0 * x**5 + x**6)
+
+    x_up = np.clip(t / tr, 0.0, 1.0)
+    x_dn = np.clip((T - t) / tr, 0.0, 1.0)
+    s = np.where(
+        t <= tr,
+        ramp(x_up),
+        np.where(t >= T - tr, U - ramp(x_dn), 0.5 * tr + (t - tr)),
+    )
+    s = u[0] + s
+    q = np.column_stack([np.interp(s, u, qs[:, j]) for j in range(qs.shape[1])])
+    q[0], q[-1] = qs[0], qs[-1]
+    qd = np.gradient(q, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", t, q, qd)
+
+
 def level_carry(lv, T_cam_G, q_now, T_now, p_goal, yaw_deg: float):
     """The carry's level path: the tool (T_now, the arm at q_now) on a straight line to p_goal,
     turning yaw_deg about the vertical evenly, its tilt as at T_now on every knot (the held item
@@ -450,7 +490,7 @@ def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_R
     joints: the point nearest q_now, then every point before it, reversed; min-jerk over the
     largest joint's travel, `slow` x as long as that part took going, no joint past joint_speed.
     Starts at q_now (on the path's turns: same_turn it before sending). None when it had not gone
-    anywhere."""
+    anywhere. Trapezoidal (paced_path) unless `slow` makes it longer."""
     q, t = np.asarray(path.q, dtype=float), np.asarray(path.t, dtype=float)
     k = nearest_point(q, q_now)
     if k == 0:
@@ -460,8 +500,11 @@ def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_R
     u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
     if u[-1] < 1e-6:
         return None
-    T = max(1.0, float(t[k] - t[0]) * slow, 1.875 * float(u[-1]) / joint_speed)
-    return timed_path(qs, u, T)
+    T_going = float(t[k] - t[0]) * slow
+    paced = paced_path(qs, u / joint_speed)  # every joint at most joint_speed, trapezoidal
+    if paced is not None and paced.t[-1] >= T_going:
+        return paced
+    return timed_path(qs, u, max(1.0, T_going, 1.875 * float(u[-1]) / joint_speed))
 
 
 def at_pace(plan, speed_scale: float):

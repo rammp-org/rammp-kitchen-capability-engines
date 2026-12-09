@@ -132,8 +132,13 @@ PRE_LOOK_LEAD_M = 0.04
 DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
 DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
 KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm
-DIRECT_SPEED_MPS = 0.12  # the tool's speed along the route (min-jerk mean)
+DIRECT_SPEED_MPS = 0.12  # the tool's speed along the route (its peak: paced_path's cruise)
 JOINT_SPEED_RAD_S = 0.4  # ... and its largest joint's
+# 12-09 reviewer: the last NEAR_ITEM_M of the route (onto the item) at most NEAR_ITEM_MPS; where
+# the arm is further than CLEAR_FROM_M from the person and the forearm, the tool speeds up from
+# DIRECT_SPEED_MPS toward approach_route_fast_mps (Pace) over CLEAR_RAMP_M more clearance
+NEAR_ITEM_M, NEAR_ITEM_MPS = 0.15, 0.10
+CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 ("we already have the implementation to drive closer during the grab"): a pre-look
 # pose past the guided route's reach by more than this: the chair drives in (the session's
 # drive-in: the arm held, the fences, auto_grab) by the excess (plus the extra), then the route
@@ -161,6 +166,40 @@ def rolled(R):
 
 
 @dataclass
+class Pace:
+    """The route's tool speed (plan): v_slow (DIRECT_SPEED_MPS) near the user, rising to v_fast
+    (approach_route_fast_mps; Alex's call: its default is v_slow, so no knot is faster than
+    today's) where `clearance(q)` (the least distance from the arm at q to the person's boxes and
+    the forearm, m) is CLEAR_FROM_M + CLEAR_RAMP_M or more; linear between."""
+
+    v_slow: float = DIRECT_SPEED_MPS
+    v_fast: float = DIRECT_SPEED_MPS
+    clearance: object = None
+
+    @classmethod
+    def of(cls, cfg, guard):
+        """From the node's config and the move guard (its measure's person_m and forearm_m)."""
+
+        def clearance(q):
+            got = guard.measure([q])
+            return min(float(got.person_m), float(getattr(got, "forearm_m", math.inf)))
+
+        v_fast = float(cfg.get("approach_route_fast_mps", DIRECT_SPEED_MPS))
+        return cls(DIRECT_SPEED_MPS, max(DIRECT_SPEED_MPS, v_fast), clearance)
+
+    def speeds(self, q_k, a_k) -> np.ndarray:
+        """Each stretch's tool speed (m/s) between knots q_k at path lengths a_k."""
+        v = np.full(len(a_k) - 1, float(self.v_slow))
+        if self.v_fast > self.v_slow and self.clearance is not None:
+            d = np.array([self.clearance(q) for q in q_k])
+            f = np.clip((np.minimum(d[:-1], d[1:]) - CLEAR_FROM_M) / CLEAR_RAMP_M, 0.0, 1.0)
+            v = self.v_slow + (self.v_fast - self.v_slow) * f
+        near = np.asarray(a_k[1:]) > float(a_k[-1]) - NEAR_ITEM_M
+        v[near] = np.minimum(v[near], NEAR_ITEM_MPS)
+        return v
+
+
+@dataclass
 class Route:
     """A move out (plan). `path` None when there is none (`why`); `excess_m` > 0: the pre-look
     pose is that far (along the chair's forward axis) past the guided route's reach."""
@@ -178,12 +217,22 @@ class Route:
     seconds: float = 0.0  # to plan and check
 
 
-def plan(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint=lambda: None, log=lambda s: None):
+def plan(
+    lv,
+    T_cam_G,
+    q0,
+    T_B_S,
+    T_pre_S,
+    fwd_S,
+    checkpoint=lambda: None,
+    log=lambda s: None,
+    pace: Pace | None = None,
+):
     """The route from joints q0 to the tool pose T_pre_S (arm_mount; module docstring). `lv`: the
     arm chain (level.Level; its "camera" T_cam_G from the tool), T_B_S: arm_mount in the chain's
-    base frame, fwd_S the chair's forward axis in arm_mount. Pure: nothing moves, nothing is
-    checked against the body (RouteCache does that)."""
-    from .base_follow import timed_path
+    base frame, fwd_S the chair's forward axis in arm_mount; `pace` its tool speeds (Pace()'s by
+    default). Pure: nothing moves, nothing is checked against the body (RouteCache does that)."""
+    from .base_follow import paced_path
 
     t0 = time.monotonic()
     q0 = np.asarray(q0, dtype=float)
@@ -289,15 +338,24 @@ def plan(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint=lambda: None, log=la
         knots += leg
         out.at_pre_look = True
     # paced knot by knot (offline: one uniform pace stretched it all to 54 s for its two fast
-    # knots by the wrist's singularity): each stretch the time its slower limit needs
+    # knots by the wrist's singularity): each stretch the time its slower limit needs; then
+    # trapezoidal (paced_path: each stretch at its limits, not min-jerk's 1/1.875 of them)
     a_k = np.array([k[0] for k in knots])
     q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
+    pace = Pace() if pace is None else pace
+    v_k = pace.speeds(q_k, a_k)
     dt_k = np.maximum(
-        np.diff(a_k) / DIRECT_SPEED_MPS,
+        np.diff(a_k) / v_k,
         np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / JOINT_SPEED_RAD_S,
     )
     u_k = np.r_[0.0, np.cumsum(dt_k)]
-    out.path = timed_path(q_k, u_k, max(1.0, 1.875 * float(u_k[-1])))
+    out.path = paced_path(q_k, u_k)
+    log(
+        f"route: paced at {pace.v_slow:.2f} m/s, up to {float(v_k.max()):.2f} clear of the user "
+        f"(approach_route_fast_mps {pace.v_fast:.2f}), {NEAR_ITEM_MPS:.2f} the last "
+        f"{NEAR_ITEM_M * 100:.0f} cm, joints at most {JOINT_SPEED_RAD_S} rad/s: "
+        f"{out.path.t[-1]:.1f} s"
+    )
     out.knots, out.length_m = knots, float(a_k[-1])
     out.T_end = lv.cameras(q_k[-1:])[0] @ T_cam_G
     out.seconds = time.monotonic() - t0
