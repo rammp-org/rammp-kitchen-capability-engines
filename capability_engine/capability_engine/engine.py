@@ -83,6 +83,12 @@ REGISTER_RETRY_S = 5.0
 # in _try_register() would otherwise no-op forever. The orchestrator's _on_registered already
 # treats a duplicate registration as an accepted no-op, so this heartbeat is safe to repeat.
 REGISTER_HEARTBEAT_S = 30.0
+# ui_bridge_node accepts a RequestUserInput goal before its execute callback registers it as
+# active, and refuses an update in that gap ("no active RequestUserInput goal"): the update
+# flushed right after the accept lands there. A refusal while the goal's result hasn't come is
+# retried this often, this many times, before the goal is taken as gone.
+UI_UPDATE_RETRY_S = 0.1
+UI_UPDATE_RETRIES = 10
 CALL_TIMEOUT_S = 10.0
 INTENT_TIMEOUT_S = 120.0
 STOP_MARGIN_S = 1.0  # on a stop, past self.arm's and self.base's worst settle: the action's code
@@ -100,6 +106,12 @@ SPIN_STEP_S = 0.1  # run() spins in steps this long, to notice a stop between th
 # activate is that goal's, late, and is not kept; a hibernate drops one kept; and only the next
 # goal takes it.
 CANCEL_AHEAD_S = 3.0
+
+
+def _later(delay_s: float, fn) -> None:
+    timer = threading.Timer(delay_s, fn)
+    timer.daemon = True
+    timer.start()
 
 
 @dataclass
@@ -676,16 +688,12 @@ class CapabilityEngine(Node):
             return False
         return self._ui_open_goal(run, token)
 
-    def _ui_on_update_response(self, run: "_Run", token: bytes, goal_handle, future) -> None:
+    def _ui_on_update_response(
+        self, run: "_Run", token: bytes, goal_handle, future, tries: int = 0
+    ) -> None:
         """Done-callback for the UpdateUserInputPanel call `_ui_update_panel`
-        fires without waiting for. Reopens a fresh goal in the background if
-        the update was refused -- most likely the previous goal just ended (a
-        button press, or the bridge force-aborted it) since we last checked --
-        same as if this were the first call. Guarded against `goal_handle`
-        (the goal this particular update was sent against) having already
-        been replaced by a newer one: a delayed refusal callback must not
-        clear a newer goal's handle or trigger a redundant reopen on top of
-        it."""
+        fires without waiting for (and for its resends, `tries` so far). A
+        refusal goes to _ui_after_refusal."""
         try:
             response = future.result()
         except Exception as error:
@@ -695,15 +703,53 @@ class CapabilityEngine(Node):
             return
         if response.accepted:
             return
+        self._ui_after_refusal(run, token, goal_handle, tries, response.message)
+
+    def _ui_after_refusal(
+        self, run: "_Run", token: bytes, goal_handle, tries: int, message: str
+    ) -> None:
+        """An update against `goal_handle` was refused. While that goal's result hasn't come (it is
+        still run.ui_goal_handle) the goal is live and the bridge hasn't registered it yet
+        (UI_UPDATE_RETRY_S): resend the run's merged state later, keeping the goal -- a new goal
+        would be rejected while it is active. Its result came (the handle cleared, nothing opening):
+        the goal ended, so open a new one. After UI_UPDATE_RETRIES refusals the goal is taken as
+        gone and a new one opened."""
         with run.ui_lock:
-            if run.ui_closed or run.ui_goal_handle is not goal_handle:
-                # The run ended, or a newer goal has already replaced this
-                # one (e.g. an earlier refusal already reopened it) -- this
-                # stale refusal has nothing left to do.
+            if run.ui_closed:
                 return
-            run.ui_goal_handle = None
-        self.get_logger().info(f"update_user_panel update refused, reopening: {response.message}")
+            if run.ui_goal_handle is goal_handle:
+                if tries < UI_UPDATE_RETRIES:
+                    _later(
+                        UI_UPDATE_RETRY_S,
+                        lambda: self._ui_resend(run, token, goal_handle, tries + 1),
+                    )
+                    return
+                run.ui_goal_handle = None
+            elif run.ui_goal_handle is not None or run.ui_opening:
+                # A newer goal replaced this one, or one is opening: it carries the merged state.
+                return
+        self.get_logger().info(f"update_user_panel update refused, reopening: {message}")
         self._ui_open_goal(run, token)
+
+    def _ui_resend(self, run: "_Run", token: bytes, goal_handle, tries: int) -> None:
+        """The run's merged panel state, sent again as an update against `goal_handle` -- unless
+        that goal's result came meanwhile (_ui_after_refusal then opens a new goal)."""
+        with run.ui_lock:
+            if run.ui_closed:
+                return
+            live = run.ui_goal_handle is goal_handle
+            payload = dict(run.ui_desired_state)
+        if not live:
+            self._ui_after_refusal(run, token, goal_handle, tries, "the goal ended")
+            return
+        if not self._ui_update_client.service_is_ready():
+            return
+        future = self._ui_update_client.call_async(
+            UpdateUserInputPanel.Request(token=list(token), request_json=json.dumps(payload))
+        )
+        future.add_done_callback(
+            lambda f: self._ui_on_update_response(run, token, goal_handle, f, tries)
+        )
 
     def _ui_open_goal(self, run: "_Run", token: bytes) -> bool:
         if not self._ui_request_client.server_is_ready():
