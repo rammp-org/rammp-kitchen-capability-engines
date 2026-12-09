@@ -10,9 +10,12 @@ import pytest
 pytest.importorskip("PIL")
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "guide_preview.py"
+SCAN = Path(__file__).resolve().parent / "data" / "scan_20261209-153054.json"
 
 
 def test_the_preview_renders_every_guide(tmp_path):
+    if not SCAN.exists():  # the recorded scan it draws on, kept out of git (test/data)
+        pytest.skip(f"the recorded scan {SCAN.name} is not in test/data (git ignores it)")
     done = subprocess.run(
         [sys.executable, str(TOOL), str(tmp_path)], capture_output=True, text=True, timeout=120
     )

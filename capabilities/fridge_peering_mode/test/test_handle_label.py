@@ -8,15 +8,20 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fridge_peering_mode import handle_label as hl
 from fridge_peering_mode import pan
 from fridge_peering_mode.items import Item, project_box
 from fridge_peering_mode.shelf_grab import shown_name
 
+# a recorded scan, kept out of git (.gitignore's data/, as box_opening's fixtures): a test that
+# reads it skips when it is not there
 DATA = Path(__file__).resolve().parent / "data" / "scan_20261209-153054"
 
 
 def scan():
+    if not DATA.with_suffix(".json").exists():
+        pytest.skip(f"the recorded scan {DATA.name} is not in test/data (git ignores it)")
     d = json.loads(DATA.with_suffix(".json").read_text())
     front = {k: (np.asarray(v) if isinstance(v, list) else v) for k, v in d["front"].items()}
     items = [
