@@ -142,13 +142,11 @@ PARAMS = {
     # after the press, and the press once more where the knob reads flush, as flown to 2026-12-03
     "check_open": False,
     # the lid's spot picked by the user on a preplanned map (tasks/lid_map, lid_pick.py): after the lift the arm
-    # takes the lid to lid_hold_deg, the UI shows the scene camera's live picture with the table where the lid can
-    # go bright, and the arm flies the picked spot's stored carry and sets the lid down there. A lid_map_build
-    # directory: a name in <state_dir>/maps/ or a path. "" (the default): the run chooses the spot itself, as
-    # before. Needs the UI (a goal without it is refused), and the map built from lid_hold_deg
+    # takes the lid to the map's holding pose, the UI shows the scene camera's live picture with the table where the
+    # lid can go bright, and the arm flies the picked spot's stored carry and sets the lid down there. A map in the
+    # image's config/lid_maps (one a robot and counter), or a path. "" (the default): the run chooses the spot
+    # itself, as before. Needs the UI (a goal without it is refused)
     "lid_map": "",
-    # with lid_map: the joints (deg, 7) the lid is held at while the user picks: the map's start
-    "lid_hold_deg": [0.0] * 7,
     # with lid_map: how long the picker waits for the user's pick (s); then the lid goes back on the box
     "lid_pick_s": 120.0,
     # the run's measured table handed to the planner, a box through its update_scene, while a way HOME is
@@ -2422,7 +2420,6 @@ class Capability(CapabilityEngine):
         self._air_control()  # a value it cannot be: refused here, before anything runs
         self._camera_check()  # ... and this one
         if self._lid_map() is not None and not self.mock:
-            self._lid_hold()  # ... and this one
             if not ui or timed:
                 # the user picks the lid's spot on the UI and the run waits for them: a goal with no UI, or one the
                 # orchestrator's 120 s bind whole, has no one to pick it, and nothing else picks it
@@ -2801,31 +2798,13 @@ class Capability(CapabilityEngine):
             argv += ["--check-open"]
         lid_map = self._lid_map()
         if lid_map is not None:  # the user picks the lid's spot (tasks/lid_map)
-            argv += ["--lid-map", lid_map, "--lid-hold-deg", *[repr(float(v)) for v in self._lid_hold()]]
+            argv += ["--lid-map", lid_map]
         return argv + ["--execute"]
 
     def _lid_map(self):
-        """lid_map's directory (a name in <state_dir>/maps/, or a path), or None where it is off."""
+        """lid_map's directory (a name in the image's config/lid_maps, or a path), or None where it is off."""
         name = str(self._param("lid_map") or "")
-        if not name:
-            return None
-        if "/" in name:
-            return name
-        base = self._param("state_dir") or str(state_dir())  # where the run keeps its state (_env)
-        return str(Path(base) / "maps" / name)
-
-    def _lid_hold(self):
-        """lid_hold_deg, seven numbers, or EngineError bad_config before anything runs."""
-        hold = self._param("lid_hold_deg")
-        try:
-            hold = [float(v) for v in hold]
-        except (TypeError, ValueError):
-            hold = []
-        if len(hold) != 7:
-            raise EngineError(
-                "bad_config", f"lid_hold_deg must be 7 joint angles (deg), not {self._param('lid_hold_deg')!r}"
-            )
-        return hold  # only ever run where allow_execute is on (execute())
+        return config_path(name, "lid_maps") if name else None
 
     def _rest_param(self):
         """rest_pose as it is now: the default file where the param is unset, only an explicit "" the built-in pose."""

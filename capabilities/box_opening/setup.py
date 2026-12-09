@@ -15,6 +15,8 @@ setup(
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
         (os.path.join("share", package_name, "config"), glob("config/*.yaml")),
         (os.path.join("share", package_name, "config", "containers"), glob("config/containers/*.yaml")),
+        # the lid maps (tasks/lid_map_build), a directory each
+        *[(os.path.join("share", package_name, d), glob(os.path.join(d, "*"))) for d in glob("config/lid_maps/*")],
     ],
     install_requires=["setuptools"],
     zip_safe=True,

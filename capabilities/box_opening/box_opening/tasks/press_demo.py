@@ -1520,32 +1520,21 @@ LINE_UP_PLACE_S = guide.LOST_S
 
 
 def lid_map_or_exit(args):
-    """--lid-map's map and --lid-hold-deg's joints (rad), or the run ends before anything moves, saying why: the
-    map can't be read, the holding pose isn't given or isn't the map's start, or nothing answers on stdin."""
-    import numpy as np
-
+    """--lid-map's map, or the run ends before anything moves, saying why: it can't be read, or nothing answers on
+    stdin."""
     from box_opening.tasks import lid_map
 
     if not args.guide:
         sys.exit("[press_demo] not starting: --lid-map needs --guide (the user's pick comes on stdin)")
-    if args.lid_hold_deg is None:
-        sys.exit("[press_demo] not starting: --lid-map needs --lid-hold-deg (the map's start)")
     try:
         lmap = lid_map.load(args.lid_map)
     except (OSError, ValueError, KeyError) as e:
         sys.exit("[press_demo] not starting: the lid map %s can't be read (%s)" % (args.lid_map, e))
-    hold = [math.radians(v) for v in args.lid_hold_deg]
-    off = lmap.start_off_deg(hold)
-    if off > math.degrees(lid_map.AT_HOLD_RAD):
-        sys.exit(
-            "[press_demo] not starting: --lid-hold-deg is %.2f deg from the lid map's start %s: the map was planned "
-            "from another holding pose" % (off, np.round(np.degrees(lmap.q0), 2).tolist())
-        )
     log.info(
-        "[press_demo] the lid's spot is the user's pick on the lid map %s (%d of %d spots plan, table %.3f m)"
-        % (lmap.path, int(lmap.ok.sum()), len(lmap.x), lmap.table_z)
+        "[press_demo] the lid's spot is the user's pick on the lid map %s (%d spots, the table at %.3f m)"
+        % (lmap.path, int(lmap.ok.sum()), lmap.table_z)
     )
-    return lmap, hold
+    return lmap
 
 
 class LineUpEar:
@@ -3072,16 +3061,9 @@ def main():
         "--lid-map",
         default=None,
         help="the user picks the lid's spot on this preplanned map (a lid_map_build directory; tasks/lid_map): "
-        'after the lift the arm takes the lid to --lid-hold-deg, says {"pick": ...} on stdout, and on '
+        'after the lift the arm takes the lid to the map\'s holding pose, says {"pick": ...} on stdout, and on '
         '{"lid_spot": i} on stdin flies that spot\'s stored carry and sets the lid down; {"stop": true} puts the '
         "lid back on the box. Needs --guide (the engine's answers on stdin)",
-    )
-    ap.add_argument(
-        "--lid-hold-deg",
-        type=float,
-        nargs=7,
-        default=None,
-        help="with --lid-map: the joints (deg) the lid is held at while the user picks, the map's start",
     )
     args = ap.parse_args()
     cli_common.say_rest_or_exit(args, "[press_demo]")  # first: which rest pose this run takes
@@ -3207,7 +3189,7 @@ def main():
 
         ctx.press_cfg = cfg  # recovery homes go to the mission's rest pose
         if args.lid_map:
-            ctx.lid_map, ctx.lid_hold = lid_map_or_exit(args)
+            ctx.lid_map = lid_map_or_exit(args)
         if args.execute and not (args.detect_only or args.wrist_detect) and mission_frames_enabled():
             # a debug switch ($BOX_OPENING_MISSION_FRAMES, off by default): the run keeps
             # what its cameras saw and, when the press lands, where the button really

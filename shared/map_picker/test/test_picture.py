@@ -73,10 +73,24 @@ def test_pickable_is_planned_on_the_table_and_not_blocked(smap):
     assert not view.pick[k]
 
 
-def test_what_stands_on_the_table_is_not_table(smap):
+def test_what_stands_on_the_table_is_the_users_to_judge(smap):
+    """An object and its shadow, inside the table, count as table: where the user puts theirs is theirs to see."""
     depth, K, T, rgb = _frame(box=(0.61, 0.0, 0.07))
     view = mp.look(smap, depth, K, T, 0.08, rgb=rgb)
-    assert not view.pick[int(smap.at(0.61, 0.0))]
+    assert view.pick[int(smap.at(0.61, 0.0))]
+
+
+def test_gaps_between_depth_rows_are_table_and_past_its_edge_is_not(smap):
+    """The counter at a grazing view: three depth rows of four missing, none past y = 0.1 (the table's edge)."""
+    depth, K, T, rgb = _frame()
+    whole = mp.look(smap, depth, K, T, 0.08, rgb=rgb)
+    v, u = np.mgrid[0:H, 0:W]
+    x, y, _s = mp._on_plane(whole, u, v)
+    depth[(v % 4 != 0) | (y > 0.1)] = 0.0
+    view = mp.look(smap, depth, K, T, 0.08, rgb=rgb, min_table_points=100)
+    inside = whole.pick & (smap.y < 0.1 - 0.08 - 0.03 - 0.03)
+    assert inside.any() and view.pick[inside].mean() > 0.9
+    assert not view.pick[smap.y > 0.1 - 0.08].any()
 
 
 def test_a_table_not_at_the_maps_height_is_refused(smap):

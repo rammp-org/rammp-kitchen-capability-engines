@@ -7205,7 +7205,7 @@ def choose_and_carry(ctx, cfg, runner, eyes, ahead=None):
     if lid_map_on(ctx):
         from box_opening.tasks.lid_map import MapPick
 
-        return MapPick(ctx, cfg, runner, eyes, ctx.lid_map, ctx.lid_hold).run()
+        return MapPick(ctx, cfg, runner, eyes, ctx.lid_map).run()
     got = _spot_fenced(runner, lambda: _choose_spot(ctx, cfg, runner, eyes, ahead), "choosing the lid's spot")
     if isinstance(got, str):
         return put_lid_back(ctx, cfg, runner, got)
@@ -7976,8 +7976,10 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
     )
     # a touch flown to its planned end with nothing felt: the lid is on (or a centimetre or two over) the table
     # there, a spot the cameras measured, off the box: let go (LET_GO_AT_TOUCH_END)
+    # (not with the lid map: its user is asked for another spot instead, lid_map.MapPick.again)
     let_go_at_end = (
         LET_GO_AT_TOUCH_END
+        and not _map_pick(search)
         and not met
         and kept
         and refused is not None

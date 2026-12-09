@@ -1443,8 +1443,7 @@ passes them as a params file.
 | `line_up_far_m`       | `0.0`                  | How far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come closer. `0`: as far as the run's proof plans a press (on flatbot about 0.90 m; flown at 0.63 and 0.68 m)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `air_control`         | `"impedance"`          | How the arm flies the free air before the press: `impedance`, every leg in the driver's joint impedance, one motion to under the button (as flown 2026-11-12); `position`, the look and the way in's free-air lines in position control and slower, about a second's stand while the springs come in, then the press on them as ever (see "The free air before the press"). `position` is not flown                                                                                                                                                                                                                                          |
 | `check_open`          | `false`                | After the press, whether the run looks at the knob: `false` (owner 2026-12-03: "after the press, assume the box opened"), one press, then the grip straight from its hold, with no look from over the lid or from the look pose and no press once more; where no hold felt the button, or that grip missed, the grip from the look pose with no look, its own regrip its only retry. `true`: the look after the press, and the press once more where the knob reads flush, as flown to 2026-12-03. `false` is not flown                                                                                                                      |
-| `lid_map`             | `""`                   | The lid's spot picked by the user on a preplanned map ("The lid map" below): a `lid_map_build` directory, a name in `<state_dir>/maps/` or a path. `""`: the run chooses the spot itself. Needs the UI: a goal without it, or one the orchestrator's 120 s bind whole, is refused (`not_ready`)                                                                                                                                                                                                                                                                                                                                              |
-| `lid_hold_deg`        | `[0.0, ...]`           | With `lid_map`: the joints (deg, 7) the lid is held at while the user picks, the map's start. Another pose than the map's: the run stops before it moves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `lid_map`             | `""`                   | The lid's spot picked by the user on a preplanned map ("The lid map" below): a map in the image's `config/lid_maps` (`gen_1_5_counter`), or a path. `""`: the run chooses the spot itself. Needs the UI: a goal without it, or one the orchestrator's 120 s bind whole, is refused (`not_ready`)                                                                                                                                                                                                                                                                                                                                             |
 | `lid_pick_s`          | `120.0`                | With `lid_map`: how long (s) the picker waits for the user's pick; then the lid goes back on the box                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `allow_execute`       | `false`                | `true` only for attended runs; `false`: `open_box` unavailable, nothing runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `container`           | `"ankou_pink.yaml"`    | The container's config, in the image's `config/containers`, or a path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -1608,21 +1607,22 @@ With `lid_map` set, the run does not choose the lid's spot: the user picks it on
 after the lid is off, and the arm flies a carry planned offline (`tasks/lid_map.py`, `lid_pick.py`,
 `shared/map_picker`).
 
-- **The map** (`lid_map_build`, run on the robot with the planner up; it moves nothing): from one holding pose
-  (`lid_hold_deg`: the hand straight down, the lid level under it) the lid's carry is planned as a run plans it
-  (`plan_carry`: the planner's path in its empty world, the arm's own walk where it refuses, held out of the chair
-  and its user by the body check, its set-down's lines solved at the spot) to over every spot of a grid on the
-  counter (3 cm by default), the hand turned by the first of a few yaws that plans. Each spot's joint path is kept
-  (`plans/<i>.json.xz`; the runner times every leg) with `map.npz` (which spots plan, the yaw, why not). The map is
-  the robot's, the counter's (its height) and the container model's (the set-down attitude): a run with another
-  checks and refuses (below).
+- **The map** (`lid_map_build`, offline: no robot, no ROS, no planner): from one holding pose (the hand straight
+  down, the lid level under it) the lid's carry to over every spot of a 2 cm grid the arm reaches. Each carry keeps
+  the lid level, the tool in a straight line (or round the arm's base), the elbow moving from the holding pose's
+  posture to the spot's; every point of it is off the joints' limits, out of the chair and its user (the body
+  check), inside the runner's own gate, and its set-down's lines solve for a table up to 3 cm over or under the
+  map's. `map.npz` keeps the carries' joint paths with the holding pose. `config/lid_maps/gen_1_5_counter`: gen_1_5,
+  the counter at 0.183 m, 887 spots, out to 0.70 m from the arm's base (as far as the hand reaches straight down).
+  Rebuild it when the arm's mount, the chair, its user's boxes, the container's model or the counter's height change.
 - **Before the press**, nothing is chosen: the run only checks that the table it measures is within 3 cm of the
   height the map was planned at (`LID_MAP_TABLE_TOL_M`), and ends there, nothing pressed, if not.
 - **After the lift and the clear**, the arm takes the lid to the holding pose, planned then (the planner's path,
   the body check, the lid kept over the canister's top: `lid_low_over_box`). The run asks the engine with
   `@@ {"pick": ...}` on stdout: the map, the scene camera's colour and depth topics with the intrinsics and pose in
-  the arm's frame the run itself uses, the lid's radius, and the spots that can't be picked and why (inside the
-  container's no-land radius round every place the run has the box; within a lid of a spot already tried).
+  the arm's frame the run itself uses, the lid's radius, and the spots that can't be picked and why (nearer the container
+  than its rim, the lid and a 5 cm gap: the bowl's rim, wider than the container's model; a stored carry that would
+  bring the lid over the container lower than the top it came off; within a lid of a spot already tried).
 - **The picker** (`lid_pick.pick`): the engine subscribes to those two topics for the pick only and shows the
   colour image cropped to the map's area on the UI's overlay feed, about three times a second. Each frame a plane
   is fitted to the depth near the map's height; a planned, unblocked spot where the table is seen under the lid's
@@ -1633,14 +1633,15 @@ after the lid is off, and the arm flies a carry planned offline (`tasks/lid_map.
   cancels the action: the run stops with the arm at rest holding the lid (`arm_holds`), as any cancel with the lid
   in the fingers. The time the user takes is not the run's: the engine's budget moves on by it, and the run's own
   clock pauses (`RunClock.pause`).
-- **The carry**: spot `i`'s stored path, asked again of this run's canister and the body check's boxes as they
-  stand, its set-down attitude compared with this run's (the map is refused at a spot where they differ), then the
-  set-down's lines from its hover to the table this run measured there (`setdown_after`), flown as every set-down
-  is: one execution, the touch watched, the fingers opened only where the lid met the table.
-- **No table felt**: the lid is not let go. The arm backs up with it, goes back to the holding pose, the spot is
-  dimmed, and the user picks again, at most 6 spots and only while the run's time holds another and the way back
-  to the box. A spot the run's checks refuse is dimmed and asked again the same way. The box stays the last
-  resort (`put_lid_back`).
+- **The carry**: spot `i`'s stored path, flown as it is stored (a plan-free line: the runner flies it or refuses it,
+  and never plans another in its place), asked again of this run's container and the body check's boxes as they
+  stand, then the set-down's lines from its end to the table this run measured there (`setdown_after`), flown as
+  every set-down is: one execution, the touch watched.
+- **No table felt**: the lid is not let go, at the touch's end either (`LET_GO_AT_TOUCH_END` is not asked here). The
+  arm backs up with it, goes back to the holding pose, the spot is dimmed, and the user picks again, at most 6 spots
+  and only while the run's time holds another and the way back to the box. A spot the run's checks refuse is dimmed
+  and asked again the same way. The box stays the last resort: back to where the lift ended, then down the way the
+  lid came up (`put_lid_back`).
 
 ### The planner's world
 

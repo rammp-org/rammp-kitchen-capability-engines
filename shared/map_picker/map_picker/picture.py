@@ -172,6 +172,7 @@ def look(
     band=0.05,
     inlier_tol=0.012,
     min_table_points=300,
+    close_m=0.05,
     stride=1,
 ):
     """The pickable spots in one scene-camera frame (`depth_m`: HxW metres aligned to the colour image, 0 = none;
@@ -226,27 +227,27 @@ def look(
             f"(more than {100 * z_tol:.0f} cm off): this isn't the counter the map is for"
         )
         return view
-    # the table under each cell: a point within the range-scaled tolerance of the plane
+    # the table seen, on a top-view grid over the map's area
+    lo = np.array([x0, y0])
+    shape = tuple(int(n) for n in np.ceil((np.array([x1, y1]) - lo) / cell).astype(int) + 1)
     p = pts[in_box]
     h = p[:, 2] - plane_z(plane, p[:, 0], p[:, 1])
     tol = np.maximum(range_tol(np.linalg.norm(p - T[:3, 3], axis=1)), inlier_tol)
-    on = np.abs(h) < tol
-    nx, ny = int(np.ceil((x1 - x0) / cell)) + 1, int(np.ceil((y1 - y0) / cell)) + 1
-    table = np.zeros((nx, ny), bool)
-    ci = np.clip(((p[on, 0] - x0) / cell).astype(int), 0, nx - 1)
-    cj = np.clip(((p[on, 1] - y0) / cell).astype(int), 0, ny - 1)
-    table[ci, cj] = True
-    table = ndimage.binary_closing(table, iterations=2)  # small depth gaps on the table count as table
-    reach = int(np.ceil((footprint_r + edge_margin) / cell))
-    yy, xx = np.mgrid[-reach : reach + 1, -reach : reach + 1]
-    disc = np.hypot(xx, yy) * cell <= footprint_r + edge_margin
-    fits = ndimage.binary_erosion(table, structure=disc, border_value=0)
-    si = np.clip(((smap.x - x0) / cell).round().astype(int), 0, nx - 1)
-    sj = np.clip(((smap.y - y0) / cell).round().astype(int), 0, ny - 1)
+    ij = np.floor((p[:, :2] - lo) / cell).astype(int)
+    on = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1]) & (np.abs(h) < tol)
+    seen = np.zeros(shape, bool)
+    seen[ij[on, 0], ij[on, 1]] = True
+    # the gaps between depth rows at grazing view (the counter from the chair is striped with them) closed up to
+    # `close_m` across, by distance transforms: linear in the grid whatever the distance
+    grown = ndimage.distance_transform_edt(~seen) <= close_m / cell
+    table = ndimage.distance_transform_edt(np.pad(grown, 1))[1:-1, 1:-1] > close_m / cell
+    table = ndimage.binary_fill_holes(table | seen)  # what stands on it, and its shadow, inside the table: table
+    fits = ndimage.distance_transform_edt(np.pad(table, 1))[1:-1, 1:-1] > (footprint_r + edge_margin) / cell
+    si, sj = np.floor((np.stack([smap.x, smap.y], 1) - lo) / cell).astype(int).T
     free = np.ones(len(smap.x), bool) if blocked is None else (np.asarray(blocked, dtype=object) == "")
     view.pick = smap.ok & free & fits[si, sj]
     if not view.pick.any():
-        view.problem = "no spot the arm reaches is seen as clear table"
+        view.problem = "the scene camera sees no part of the table the arm reaches"
         return view
     view.table_z = float(np.median(plane_z(plane, smap.x[view.pick], smap.y[view.pick])))
     return view
@@ -481,7 +482,7 @@ def tapped(smap, view, box, event, blocked=None, snap=None, size=OUT_SIZE):
         return None, str(blocked[j])
     if not smap.ok[j]:
         return None, "the arm can't put it down there"
-    return None, "that's too near the table's edge, or something stands there"
+    return None, "that's too near the table's edge"
 
 
 def image_msg_fields(image):

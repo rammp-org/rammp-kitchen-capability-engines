@@ -1,28 +1,29 @@
 """The lid's spot picked by the user on a preplanned map (press_demo --lid-map).
 
-Offline (tasks/lid_map_build): from one holding pose (the hand straight down, the lid level under it), the carry to
-over every spot of a grid on the counter is planned as every carry is (reach_lid_off.plan_carry: the planner's path,
-held out of the chair and its user) and kept, its joint path only (the runner times every leg).
+Offline (tasks/lid_map_build, no robot): from one holding pose (the hand straight down, the lid level under it) a
+carry to over every spot of a grid on the counter, the lid level and at one height all the way, each held out of the
+chair and its user, off the joints' limits and inside the runner's own gate, its set-down's lines solved at the spot
+for a table up to 3 cm off the map's. The map keeps every carry's joint path.
 
 In a run, after the lift and the clear:
-1. the arm takes the lid to the holding pose (planned there and then, the lid kept over the canister's top);
+1. the arm takes the lid to the holding pose, the map's start (planned there and then, the lid kept over the
+   container's top);
 2. the run asks the engine for a spot (`@@ {"pick": ...}` on stdout, pick_request): the engine shows the user the
-   scene camera's live picture with the spots whose carry planned in full colour, the open container's no-land
-   circle and the spots already tried dimmed, and says {"lid_spot": i} on stdin, or {"stop": true} for the lid
-   back on the box (also where no spot is picked in time);
-3. spot i's stored carry, asked again of this run's canister and the body check's boxes, then the set-down's lines
-   from its hover, made here (reach_lid_off.setdown_after), and flown as every set-down is (_fly_carry, watched);
-4. a set-down that feels no table: back up, back to the holding pose, the spot set aside, and the user asked again
-   (MapPick.again), at most reach_lid_off.SETDOWN_SPOTS spots.
+   scene camera's live picture with the spots that have a carry in full colour, those this run rules out (blocked)
+   dimmed, and says {"lid_spot": i} on stdin, or {"stop": true} for the lid back on the box (also where no spot is
+   picked in time);
+3. spot i's stored carry flies as it is stored (a plan-free line: the runner flies it or refuses it, and never plans
+   another in its place), then the set-down's lines from its end, made here for the table this run measured
+   (reach_lid_off.setdown_after), watched as every set-down is (_fly_carry);
+4. a set-down that feels no table: the lid is not let go; back up, back to the holding pose, the spot set aside, and
+   the user asked again (MapPick.again), at most reach_lid_off.SETDOWN_SPOTS spots.
 Nothing else picks the spot: there is no fallback to the run's own spot search.
 """
 
 import json
-import lzma
 import math
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 from map_picker import SpotMap
@@ -31,12 +32,10 @@ from box_opening import LOGGER as log
 from box_opening.models.container import ContainerPose
 from box_opening.primitives.core import PlanState, _full_world
 from box_opening.runtime.guards import sanity_violations
-from box_opening.runtime.legs import Kind, Leg
-from box_opening.runtime.retime import positions_to_traj
 
 PICK_MARK = "@@ "  # press_demo.LINE_UP_MARK: the engine reads such a line as a message (node.Run._read)
 # the arm stands within this of the holding pose (rad, any joint) before a stored carry flies: well inside the
-# runner's DRIFT_REPLAN_RAD (0.04), past which it would plan the leg again rather than fly it as stored
+# runner's DRIFT_REPLAN_RAD (0.04), past which it refuses a plan-free line
 AT_HOLD_RAD = 0.02
 # a stored carry's hover at least this far over where the slow stretch of the set-down begins (m): the way down
 # from it is a line of its own
@@ -47,47 +46,76 @@ QUAT_TOL_RAD = 0.02
 # the way back up and to the holding pose after a set-down that felt no table (s): an estimate, a carry's SPOT_S
 # less its set-down
 HOLD_S = 5.0
+# The open container's rim, from its centre (m): the bowl the lid comes off, place_container's plan.BOWL_RADIUS +
+# LIP_WIDTH. The container's model (ankou_pink.yaml, 0.105 m across) is the lid's, narrower than the bowl under it
+BOWL_RIM_M = 0.0868
+Q_UNIT_RAD = 2e-4  # a map's joint angles are kept as whole numbers of this (int16)
+XYZ_UNIT_M = 1e-4  # ... and its tool positions of this
 BLOCKED_NEAR_BOX = "that's too near the open container"
+BLOCKED_OVER_BOX = "the lid would pass too low over the open container"
 BLOCKED_TRIED = "no table was felt there"
 
 
 class LidMap(SpotMap):
-    """A lid map (lid_map_build): SpotMap's arrays, and per spot `yaw` (rad, the spot's set-down yaw), and
-    plans/<i>.json.xz: {"names": joint names, "q": the carry's joint path from the holding pose (rad), "quat": the
-    set-down attitude, "hover": where the carry ends, "contact": where it was planned to meet the table}."""
+    """A lid map (lid_map_build): SpotMap's arrays (q0: the holding pose), and per spot `yaw` (rad) and `quat`, the
+    set-down's, and its carry: the joint path points path_at[i]:path_at[i+1] of `path_q` (from q0), the tool at each
+    of them in `path_xyz` (m)."""
 
     def __init__(self, path):
         super().__init__(path)
-        if "yaw" not in self.extra:
-            raise ValueError(f"{path}: not a lid map (no yaw per spot)")
-        self.yaw = np.asarray(self.extra["yaw"], float)
-        self._plans = {}
+        missing = [k for k in ("yaw", "quat", "path_q", "path_at", "path_xyz") if k not in self.extra]
+        if missing:
+            raise ValueError(f"{path}: not a lid map (no {', '.join(missing)})")
+        e = self.extra
+        self.yaw, self.quat = np.asarray(e["yaw"], float), np.asarray(e["quat"], float)
+        self.path_q = np.asarray(e["path_q"], float) * Q_UNIT_RAD
+        self.path_xyz = np.asarray(e["path_xyz"], float) * XYZ_UNIT_M
+        self.path_at = np.asarray(e["path_at"], int)
+        n = len(self.x)
+        if len(self.path_at) != n + 1 or not (self.path_at[-1] == len(self.path_q) == len(self.path_xyz)):
+            raise ValueError(f"{path}: the carries' points and their index differ in length")
+        if not np.array_equal(np.diff(self.path_at) >= 2, self.ok):
+            raise ValueError(f"{path}: a spot marked reachable has no carry, or one that isn't has")
+        starts = self.path_q[self.path_at[:-1][self.ok]]
+        if np.abs(starts - self.q0).max() > 2 * Q_UNIT_RAD:
+            raise ValueError(f"{path}: a carry doesn't start at the holding pose")
 
     def plan(self, i):
-        """Spot i's stored carry (a dict, see the class), or None where the map has none."""
+        """Spot i's stored carry, (joint points (n, 7), tool positions (n, 3)), or None where the map has none."""
         i = int(i)
-        if i not in self._plans:
-            f = Path(self.path) / "plans" / f"{i}.json.xz"
-            if not (0 <= i < len(self.x)) or not self.ok[i] or not f.exists():
-                return None
-            self._plans[i] = json.loads(lzma.decompress(f.read_bytes()))
-        return self._plans[i]
+        if not 0 <= i < len(self.x) or not self.ok[i]:
+            return None
+        at = slice(self.path_at[i], self.path_at[i + 1])
+        return self.path_q[at], self.path_xyz[at]
 
 
 def load(path):
     return LidMap(path)
 
 
-def save_plan(out, i, names, q, quat, hover, contact):
-    """lid_map_build's: spot i's stored carry, as LidMap.plan reads it."""
-    blob = {
-        "names": list(names),
-        "q": [[float(v) for v in p] for p in q],
-        "quat": [float(v) for v in quat],
-        "hover": [float(v) for v in hover],
-        "contact": [float(v) for v in contact],
-    }
-    (Path(out) / "plans" / f"{int(i)}.json.xz").write_bytes(lzma.compress(json.dumps(blob).encode()))
+def save(out, x, y, q0, table_z, step, yaw, quat, paths, xyz):
+    """lid_map_build's: the map at directory `out`, as LidMap reads it. `paths`, `xyz`: per spot its carry's joint
+    points and the tool at them, None where it has none."""
+    from pathlib import Path
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    some = [np.asarray(p, float) for p in paths if p is not None]
+    tool = [np.asarray(p, float) for p in xyz if p is not None]
+    np.savez_compressed(
+        out / "map.npz",
+        x=np.asarray(x, float),
+        y=np.asarray(y, float),
+        ok=np.array([p is not None for p in paths]),
+        q0=np.asarray(q0, float),
+        table_z=float(table_z),
+        step=float(step),
+        yaw=np.asarray(yaw, np.float32),
+        quat=np.asarray(quat, float),
+        path_at=np.cumsum([0] + [0 if p is None else len(p) for p in paths]).astype(np.int32),
+        path_q=np.round(np.concatenate(some) / Q_UNIT_RAD).astype(np.int16),
+        path_xyz=np.round(np.concatenate(tool) / XYZ_UNIT_M).astype(np.int16),
+    )
 
 
 def _quat_angle(a, b):
@@ -95,19 +123,39 @@ def _quat_angle(a, b):
     return 2.0 * math.acos(min(1.0, d))
 
 
+def lid_radius(model):
+    return 0.5 * max(float(model.lid_dims[0]), float(model.lid_dims[1]))
+
+
+def no_land_radius(model):
+    """How near the container's centre the lid's centre may never be set down (m): the run's own
+    (reach_lid_off.no_land_radius), or the bowl's rim, the lid and the same gap between them, where that is more."""
+    from box_opening.tasks import reach_lid_off as rlo
+
+    return max(rlo.no_land_radius(model), BOWL_RIM_M + lid_radius(model) + rlo.NO_LAND_CLEAR_M)
+
+
 def blocked(ctx, lmap, tried):
     """Per map spot, why it can't be picked this run ("" where it can): inside the open container's no-land radius
-    (reach_lid_off.no_land_radius, round every place the run has the box), or within a lid of a spot already tried
-    and felt no table at (`tried`: [(x, y)])."""
+    (round every place the run has it); its stored carry brings the lid over the container lower than the top it came
+    off (reach_lid_off.lid_low_over_box's question, asked of every stored carry at once from its kept tool positions:
+    the hand points straight down all the way, so the lid's lowest point is as far under the tool as at the holding
+    pose); or within a lid of a spot already tried (`tried`: [(x, y)])."""
     from box_opening.tasks import reach_lid_off as rlo
 
     out = np.full(len(lmap.x), "", dtype=object)
-    r = rlo.no_land_radius(ctx.model)
-    for x, y in rlo.box_centres(ctx):
-        out[np.hypot(lmap.x - x, lmap.y - y) < r] = BLOCKED_NEAR_BOX
-    lid_d = max(float(ctx.model.lid_dims[0]), float(ctx.model.lid_dims[1]))
+    near, lid_r = no_land_radius(ctx.model), lid_radius(ctx.model)
     for x, y in tried:
-        out[(np.hypot(lmap.x - x, lmap.y - y) < lid_d) & (out == "")] = BLOCKED_TRIED
+        out[np.hypot(lmap.x - x, lmap.y - y) < 2 * lid_r] = BLOCKED_TRIED
+    _xy, low = rlo._lid_along(ctx, [list(lmap.q0)], list(lmap.q0))
+    hang = float(lmap.path_xyz[0, 2]) - float(low[0])  # the lid's lowest point under the tool
+    under = lmap.path_xyz[:, 2] - hang < rlo.box_top_z(ctx)
+    spot = np.repeat(np.arange(len(lmap.x)), np.diff(lmap.path_at))
+    for x, y in rlo.box_centres(ctx):
+        over = np.hypot(lmap.path_xyz[:, 0] - x, lmap.path_xyz[:, 1] - y) < BOWL_RIM_M + lid_r
+        out[np.unique(spot[under & over])] = BLOCKED_OVER_BOX
+    for x, y in rlo.box_centres(ctx):
+        out[np.hypot(lmap.x - x, lmap.y - y) < near] = BLOCKED_NEAR_BOX
     return out
 
 
@@ -134,7 +182,7 @@ def pick_request(ctx, lmap, n, blocked_why, why_again=None):
             "depth": grab._depth_topic,
             "K": np.asarray(grab.k, float).reshape(3, 3).tolist(),
             "T": np.asarray(T, float).reshape(4, 4).tolist(),
-            "lid_r": 0.5 * max(float(ctx.model.lid_dims[0]), float(ctx.model.lid_dims[1])),
+            "lid_r": lid_radius(ctx.model),
             "blocked": by_why,
             "again": why_again,
         }
@@ -166,95 +214,102 @@ def ask(ctx, runner, msg):
     return spot
 
 
-def to_hold(ctx, cfg, runner, hold):
-    """The lid from where the arm stands to the holding pose `hold` (rad), planned now (the planner's path; held out
-    of the chair and its user and kept over the canister's top as every carry is), flown. None, or why not (the
-    arm still where it was: nothing flew, or it stopped and holds: `moved`). Returns (why, moved)."""
+def to_joints(ctx, runner, goal, name, what, floor_z=None):
+    """The lid from where the arm stands to the joints `goal` (rad), planned now (the planner's path; held out of the
+    chair and its user and kept over the container's top as every carry is, or, `floor_z`, over that height it has
+    passed at already), flown as the leg `name`. Returns (why not, or None; whether the arm moved and stopped)."""
     from box_opening.runtime import approach
     from box_opening.runtime import kinematics as kin
+    from box_opening.runtime.branches import nearest_branch
     from box_opening.tasks import reach_lid_off as rlo
     from box_opening.tasks import reach_press as rp
 
-    runner.wait_still("the lid's holding pose")
+    runner.wait_still(what)
     q = [float(v) for v in ctx.client.joints()]
-    if max(abs(a - b) for a, b in zip(q, hold, strict=False)) <= AT_HOLD_RAD:
+    goal = [float(v) for v in nearest_branch([float(v) for v in goal], q)]  # the turn of each free joint nearest
+    if max(abs(a - b) for a, b in zip(q, goal, strict=True)) <= AT_HOLD_RAD:
         return None, False
     chain = approach._chain()
     world = _full_world(ctx)
     try:
         leg, _st = rp._plan_motion(
-            ctx, PlanState(joints=q, chain=0), "lid:to-hold", ("joints", list(hold)), world, rlo.TRANSIT_SPEED
+            ctx, PlanState(joints=q, chain=0), name, ("joints", list(goal)), world, rlo.TRANSIT_SPEED
         )
     except RuntimeError as e:
-        return "the way to the holding pose does not plan (%s)" % rp._short(e), False
+        return "the way to %s does not plan (%s)" % (what, rp._short(e)), False
     leg.traj = approach.on_branch_of(leg.traj, q)
     pts = [list(p.positions) for p in leg.traj.points]
     bad = sanity_violations(leg.traj, rlo.SANITY_MARGIN_RAD)
     why = ("it swings wide (%s)" % "; ".join(bad)) if bad else kin.body_refusal(chain, pts)
     if why is None:
-        why = rlo.lid_low_over_box(ctx, pts, q)
+        why = rlo.lid_low_over_box(ctx, pts, q, **({} if floor_z is None else {"floor_z": floor_z}))
     if why is not None:
-        return "the way to the holding pose: %s" % why, False
+        return "the way to %s: %s" % (what, why), False
     leg.goal_joints = [float(v) for v in pts[-1]]
     leg.gains = rlo.dp.COMPLIANT_GAINS
-    log.info("[press_demo] the lid to its HOLDING POSE, for the user to pick its spot (%s)" % leg.name)
+    log.info("[press_demo] the lid to %s (%s)" % (what, leg.name))
     res = runner.run([leg], execute=True)
     if not all(r.ok for r in res):
         last = res[-1]
-        return "the way to the holding pose %s (%s)" % (
+        return "the way to %s %s (%s)" % (
+            what,
             "stopped" if rlo._started(last) else "did not start",
             last.detail or last.outcome,
         ), rlo._started(last)
     return None, False
 
 
-def stored_carry(ctx, cfg, lmap, k, spot_z):
-    """Spot k's stored carry from the holding pose, made into a Carry (reach_lid_off.setdown_after: the set-down's
-    lines from its hover down to `spot_z`, this run's table under the lid) and asked again of what this run knows:
-    the canister (lid_low_over_box), the body check's boxes as they stand (carry_refusal: the chair, its user, the
-    counter's edges this run mapped), a path that swings wide. Returns (Carry, drop, None) or (None, None, why)."""
-    from box_opening.runtime import approach
-    from box_opening.runtime import kinematics as kin
+def to_hold(ctx, runner, hold):
+    """The lid to the holding pose `hold` (rad): to_joints'."""
+    return to_joints(ctx, runner, hold, "lid:to-hold", "the lid's holding pose")
+
+
+def to_lift_top(ctx, runner):
+    """The lid from the holding pose back to where its lift off the container ended (ctx.lid_lifted's top), for it to
+    go back on the way it came off: to_joints', the lid no lower over the container than it was there."""
     from box_opening.tasks import reach_lid_off as rlo
 
-    p = lmap.plan(k)
-    if p is None:
+    top = [float(v) for v in ctx.lid_lifted.q_top]
+    _xy, low = rlo._lid_along(ctx, [top], [float(v) for v in ctx.client.joints()])
+    return to_joints(ctx, runner, top, "lid:to-box", "over the container", floor_z=float(low[0]))
+
+
+def stored_carry(ctx, cfg, lmap, k, spot_z):
+    """Spot k's stored carry from the holding pose as a Carry: its joint path flown as it is kept (a plan-free line),
+    then the set-down's lines from its end down to `spot_z`, this run's table under the lid
+    (reach_lid_off.setdown_after). Asked again of what only this run knows: the set-down's attitude for its container
+    model, the container (lid_low_over_box), the body check's boxes as they stand (carry_refusal: the chair, its
+    user, the counter's edges it mapped). Returns (Carry, drop, None) or (None, None, why)."""
+    from box_opening.runtime import approach
+    from box_opening.runtime import kinematics as kin
+    from box_opening.tasks import depth_press as dp
+    from box_opening.tasks import reach_lid_off as rlo
+    from box_opening.tasks import reach_press as rp
+
+    got = lmap.plan(k)
+    if got is None:
         return None, None, "the map has no carry to spot %d" % k
     drop = ContainerPose((float(lmap.x[k]), float(lmap.y[k]), float(spot_z)), float(lmap.yaw[k]))
     quat, contact, _hover = rlo.setdown_poses(ctx, drop)
-    if _quat_angle(quat, p["quat"]) > QUAT_TOL_RAD:
-        return (
-            None,
-            None,
-            "the map's set-down attitude there isn't this run's (%.1f deg apart): rebuild the map"
-            % (math.degrees(_quat_angle(quat, p["quat"]))),
-        )
-    quat = [float(v) for v in p["quat"]]
-    hover = [float(v) for v in p["hover"]]
+    off = _quat_angle(quat, lmap.quat[k])
+    if off > QUAT_TOL_RAD:
+        return None, None, "the map's set-down attitude there isn't this run's (%.1f deg apart)" % math.degrees(off)
+    path, tool = got
+    hover = [float(v) for v in tool[-1]]
     if hover[2] < contact[2] + rlo.SETDOWN_SLOW_M + HOVER_ABOVE_SLOW_M:
         return (
             None,
             None,
-            "the carry ends %.0f mm over the table, too low for the set-down's way down"
+            "its carry ends %.0f mm over the table, too low for the set-down's way down"
             % (1000 * (hover[2] - contact[2])),
         )
-    chain = approach._chain()
-    world = _full_world(ctx)
-    pts = [[float(v) for v in q] for q in p["q"]]
-    leg = Leg(
-        name="lid:carry",
-        kind=Kind.MOTION,
-        traj=positions_to_traj(p["names"], pts),
-        speed=rlo.TRANSIT_SPEED,
-        guard=None,
-        world=world[0],
-        world_path=str(world[1]),
-        chain=0,
-        target=("pose", hover, quat),
-        goal_joints=pts[-1],
-    )
+    # the same path on the turn of each joint the arm stands on (the driver reports a free joint within half a turn)
+    turns = 2.0 * np.pi * np.round((np.asarray(ctx.client.joints(), float) - path[0]) / (2.0 * np.pi))
+    pts = [[float(v) for v in q] for q in path + turns]
+    chain, world = approach._chain(), _full_world(ctx)
+    leg = dp.compliant_line(ctx, "lid:carry", pts, quat, rp.free_line_speed(ctx), world)
     bad = sanity_violations(leg.traj, rlo.SANITY_MARGIN_RAD)
-    why = ("the stored carry swings wide (%s)" % "; ".join(bad)) if bad else kin.body_refusal(chain, pts)
+    why = ("it swings wide (%s)" % "; ".join(bad)) if bad else kin.body_refusal(chain, pts)
     if why is None:
         why = rlo.lid_low_over_box(ctx, pts, pts[0])
     if why is not None:
@@ -273,11 +328,11 @@ class MapPick:
     _fly_carry / _release_and_home as their `search`: a set-down that feels no table comes back here (again)
     instead of reach_lid_off.another_spot."""
 
-    def __init__(self, ctx, cfg, runner, eyes, lmap, hold):
+    def __init__(self, ctx, cfg, runner, eyes, lmap):
         from box_opening.tasks import reach_lid_off as rlo
 
         self.ctx, self.cfg, self.runner, self.eyes = ctx, cfg, runner, eyes
-        self.lmap, self.hold = lmap, [float(v) for v in hold]
+        self.lmap, self.hold = lmap, [float(v) for v in lmap.q0]
         self.tried = []  # (x, y) of each spot that felt no table
         self.spots = 0  # set-downs flown (reach_lid_off's search.spots: the run's spot count)
         self.clock = rlo.RunClock(runner)
@@ -290,7 +345,7 @@ class MapPick:
         from box_opening.tasks import reach_lid_off as rlo
 
         ctx, runner = self.ctx, self.runner
-        why, moved = to_hold(ctx, self.cfg, runner, self.hold)
+        why, moved = to_hold(ctx, runner, self.hold)
         if why is not None:
             if moved:
                 log.info("[press_demo] STOP: %s — the arm holds the lid" % why)
@@ -360,7 +415,16 @@ class MapPick:
         return self.run(why_again="no table was felt where the lid went down (%s)" % felt)
 
     def _back(self, why):
-        """The lid back on the box from where the arm stands (reach_lid_off.put_lid_back). Returns 1."""
+        """The lid back on the container from the holding pose: to where its lift ended, then down the way it came up
+        (reach_lid_off.put_lid_back, which goes straight from where the arm stands where the way to there did not
+        start). Returns 1."""
         from box_opening.tasks import reach_lid_off as rlo
 
+        stopped, moved = None, False
+        if getattr(self.ctx.lid_lifted, "q_top", None) is not None:  # (else put_lid_back says there is no lift)
+            stopped, moved = to_lift_top(self.ctx, self.runner)
+        if stopped is not None and moved:
+            log.info("[press_demo] STOP: %s — the arm holds the lid" % stopped)
+            rlo.rp.let_go(self.ctx)
+            return 1
         return rlo.put_lid_back(self.ctx, self.cfg, self.runner, why)
