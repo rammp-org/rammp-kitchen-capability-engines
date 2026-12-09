@@ -220,7 +220,7 @@ PARAMS = {
     "close_library": "packaged",
     # the close's search time limit (s): past it, the close refuses with the wheelchair moves it tried, nothing moved.
     # 0: only the planner's whole budget (PLAN_BUDGET_S, 240 s: past the orchestrator's action limit)
-    "close_plan_s": 60.0,
+    "close_plan_s": 40.0,
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -1299,6 +1299,7 @@ class Capability(CapabilityEngine):
             return result
 
     def _execute_action(self, action_id, params, ctx):
+        goal_t0 = time.monotonic()  # the close logs how long the user waited, still, from here to its first motion
         self._drove = False  # whether this goal has driven the wheelchair (drive_base)
         self._guided = False
         profile = "standard"
@@ -1593,6 +1594,7 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     drive_chair=drive_chair,
                     pushing=partial(self._contact_expected, execute, "close"),
+                    goal_t0=goal_t0,
                     world_holding=((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get(
                         "holding"
                     ),
@@ -1656,9 +1658,13 @@ class Capability(CapabilityEngine):
                 payload = {"motion_stop": planner.last_motion_stop}
             if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
                 payload = {**(payload or {}), "checks": dict(open_door.LAST_CHECKS)}
+            where = close_door.LAST_STOP if action_id == "close" else None
+            if where:  # where the close stopped: the hand left at the door or not, and what to do next
+                payload = {**(payload or {}), "close_stop": where["phase"]}
             raise EngineError(
                 "stopped",
-                f"the {action_id} stopped short -- the arm holds where it is",
+                f"the {action_id} stopped short -- the arm holds where it is"
+                + (f"; it stopped {where['text']}" if where else ""),
                 recoverable=True,
                 payload=payload,
             )

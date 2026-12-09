@@ -6,12 +6,15 @@ close plans it: where its hinge is in arm_mount, its yaw (the heading into the c
 how far it is open, and the strategy (the flick holding the container, the push with an empty hand); and what came of
 it -- the push start that planned (its distance from the free edge, its height above the door's bottom, the hand's
 turn and tip, the route in front of the free edge or not) and the back-out that planned. The close still plans and
-checks everything itself; the library only orders that search:
+checks everything it tries itself; the library orders that search, and leaves out the wheelchair moves it saw refuse:
 
 - `prefer`: the push start that planned for the nearest planned doors is checked and planned first (close_door's
   plan_close, as a `prefer` pick): when it plans, the search over every other push start is skipped. When it doesn't
   (or nothing near planned), the search runs as before.
 - its back-out: the length that planned there is tried first; the others follow, longest first, as before.
+- `feasible`: how many recorded doors near one planned. The close's wheelchair-move search tries first the moves whose
+  door the library saw plan nearby, then the moves it has no record near, and skips the moves where every door
+  recorded nearby refused (close_door.library_moves); with every move skipped it refuses before planning.
 
 The library is used only when it was built with the settings the close runs with (`settings`): the planner's robot and
 world config, the mount's tilt, the chair's back direction, and every constant that shapes the close's search. Any
@@ -135,6 +138,12 @@ class CloseLibrary:
         d[self._strategy != strategy] = np.inf
         idx = np.argsort(d)[:k]
         return [(float(d[i]), self.entries[i]) for i in idx if d[i] <= radius]
+
+    def feasible(self, key, strategy, radius=NEAR_M):
+        """(planned, recorded): how many of the doors of `strategy` within `radius` of `key` planned a close, of how
+        many recorded there. (0, 0): the library has no say."""
+        near = self.near(key, strategy, radius=radius)
+        return sum(bool(e.get("ok")) for _, e in near), len(near)
 
     def prefer(self, key, strategy):
         """The push start the nearest planned doors of `strategy` took (most votes, then the nearest), as

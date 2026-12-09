@@ -34,6 +34,14 @@ from capability_engine import sim
 IMPEDANCE = planning.IMPEDANCE
 
 
+@pytest.fixture(autouse=True)
+def _search_in_process(monkeypatch):
+    """The close's push-start search in this process (not forked, close_door.SEARCH_APART): tests
+    here wrap search_starts to count its calls, which a forked worker's calls never reach. The
+    forked search has its own tests (test_the_forked_*)."""
+    monkeypatch.setattr(close_door, "SEARCH_APART", False)
+
+
 def _closed_door(tmp_path):
     """The door dict the open plans with, for the fixture's detection (configure has run)."""
     geom = dict(h_raw=HANDLE, orient=np.array([-0.5, 0.5, 0.5, -0.5]), n=np.array([-1.0, 0.0, 0.0]))
@@ -519,6 +527,191 @@ def test_the_close_runs_as_one_trajectory_and_leaves_the_door_to_swing_shut(frid
     )  # nothing held: no leg holds the tilt
     assert json.loads(dc.DOOR_FILE.read_text())["door_open_deg"] == F.CLOSE_TO_DEG
     assert close_door.LAST_CHAIR_BACK == 0.0
+
+
+def _library_at_moves(door, verdicts, strategy="push"):
+    """A close plan library with two recorded doors (1 cm apart) where each wheelchair move in
+    `verdicts` ({move: planned}) puts the door."""
+    from fridge_hook import close_library
+    from fridge_hook.motion import opened, shifted_by
+
+    deg = float(door["door_open_deg"])
+    entries = []
+    for move, ok in verdicts.items():
+        moved = shifted_by(opened(door, deg), np.asarray(F.CHAIR_BACK_DIR, float) * move)
+        x, y, yaw, d = close_library.door_key(moved, deg)
+        for dy in (0.0, 0.01):
+            entries.append(
+                dict(
+                    h=[x, y + dy], yaw=yaw, deg=d, strategy=strategy, ok=ok, pick=None, retreat=None
+                )
+            )
+    return close_library.CloseLibrary(entries)
+
+
+def test_the_library_orders_the_wheelchair_moves_and_leaves_out_those_it_saw_refuse(
+    fridge, monkeypatch
+):
+    """The moves whose door the library saw plan nearby are tried first, then those it has no
+    record near, smallest first; a move where every door it recorded near refused is left out."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    moves = F.CLOSE_CHAIR_MOVES_M
+    lib = _library_at_moves(door, {0.0: False, 0.10: True})
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", lib)
+    order, skipped = close_door.library_moves(
+        door, door["door_open_deg"], moves, F.CHAIR_BACK_DIR, False
+    )
+    assert order[0] == 0.10 and 0.0 not in order
+    assert order[1:] == [m for m in moves if m not in (0.0, 0.10)]
+    assert skipped == [(0.0, 0, 2)]
+    # the next row (5 cm on) is not near enough to say anything about a move
+    assert not close_door.library_moves(door, door["door_open_deg"], moves, F.CHAIR_BACK_DIR, True)[
+        1
+    ]  # holding: the flick's record, none here
+    # with the library planned: the close plans that move first, without trying no move
+    tried = []
+    plan_close = close_door.plan_close
+    monkeypatch.setattr(
+        close_door,
+        "plan_close",
+        lambda *a, **kw: tried.append(kw.get("move")) or plan_close(*a, **kw),
+    )
+    close_door.run(arm, planner, False)
+    # +10 cm planned first; the plan after it (the door where the move put it, no further move) is
+    # the after-move check, not the no-move search
+    assert tried[:2] == [0.10, 0.0]
+    assert close_door.LAST_CHAIR_BACK == 0.10
+
+
+def test_a_close_the_library_saw_refuse_at_every_move_refuses_before_planning(fridge, monkeypatch):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    lib = _library_at_moves(door, {m: False for m in F.CLOSE_CHAIR_MOVES_M})
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", lib)
+    asked = len(arm.pose_goals)
+    with pytest.raises(dc.Refused, match="each door the close plan library recorded near refused"):
+        close_door.run(arm, planner, False)
+    assert len(arm.pose_goals) == asked and not close_door.TRIED  # nothing planned
+    # a goal with its own chair_back plans that move as asked: the library leaves it alone
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+
+
+def test_the_forked_push_start_search_plans_what_the_nodes_own_would(fridge, monkeypatch):
+    """search_starts forked (SEARCH_APART): the same push starts in the same order, so the same
+    close; the push geometry it worked out is kept for the next move; the action's checkpoint (the
+    ROS goal handle) is never called in the forked worker."""
+    import os
+
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    here = (dict(close_door.LAST_INFO), list(close_door.TRIED))
+    node = os.getpid()
+
+    def checkpoint():
+        assert os.getpid() == node, "the action's checkpoint was called in the forked worker"
+
+    monkeypatch.setattr(planner, "checkpoint", checkpoint)
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+    kept = []
+    apart = close_door.search_starts_apart
+
+    def watched(*a, **k):
+        out = apart(*a, **k)
+        kept.append(len(close_door.GEOMETRY_CACHE))
+        return out
+
+    monkeypatch.setattr(close_door, "search_starts_apart", watched)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert kept and kept[0] > 0  # the worker's push geometry, kept here
+    assert close_door.LAST_INFO == here[0]
+    assert close_door.TRIED == here[1]
+
+
+def test_the_forked_search_stops_at_a_cancel_and_leaves_no_worker(fridge, monkeypatch):
+    """A cancel while the forked search runs (the node polls the action's checkpoint) ends it at
+    once: the worker is killed, not left searching."""
+    import multiprocessing
+
+    arm, planner, _ = fridge
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+    monkeypatch.setattr(close_door, "search_starts", lambda *a: time.sleep(60.0))
+
+    class Cancelled(Exception):
+        pass
+
+    t_cancel = time.monotonic() + 0.5
+
+    def checkpoint():
+        if time.monotonic() > t_cancel:
+            raise Cancelled()
+
+    monkeypatch.setattr(planner, "checkpoint", checkpoint)
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        close_door.search_starts_apart(planner, {}, [], [], {}, [], np.zeros(3), [])
+    assert time.monotonic() - t0 < 3.0
+    assert not multiprocessing.active_children()
+    assert close_door._APART is None
+
+
+def test_a_refusal_in_the_forked_search_reaches_the_node(fridge, monkeypatch):
+    """The search's own time limit (OverBudget, raised in the worker) is the node's refusal."""
+    arm, planner, _ = fridge
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+
+    def over(*a):
+        raise planning.OverBudget("planning took longer than its 240 s budget (0 plans)")
+
+    monkeypatch.setattr(close_door, "search_starts", over)
+    with pytest.raises(planning.OverBudget, match="240 s budget"):
+        close_door.search_starts_apart(planner, {}, [], [], {}, [], np.zeros(3), [])
+
+
+def test_an_executed_close_logs_how_long_the_user_waited_still(fridge, capsys):
+    """From the goal to the close's first motion, with where the time went."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    # a dry run: no motion, nothing logged
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert close_door.LAST_STILL_S is None
+    capsys.readouterr()
+    t0 = time.monotonic() - 2.0  # the goal came 2 s before the close began
+    assert close_door.run(arm, planner, True, goal_t0=t0)
+    assert close_door.LAST_STILL_S >= 2.0
+    out = capsys.readouterr().out
+    assert "s from the goal until the arm moves: re-detect" in out and "plan search" in out
+
+
+@pytest.mark.parametrize("where", ["route", "push", "back-out"])
+def test_a_close_that_stops_short_says_where_it_left_the_arm_and_the_door(
+    fridge, monkeypatch, where
+):
+    """A stop part way (a driver error, a force limit): the close says whether the hand was on its
+    way, at the door, or backing out after the push -- and after the push, the door file has the
+    door pushed (a close sent again has nothing left to push)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    deg0 = json.loads(dc.DOOR_FILE.read_text())["door_open_deg"]
+    execute = arm.execute_joint_trajectory
+
+    def stop_part_way(names, points, **kw):
+        points = list(points)
+        qd = np.array([np.max(np.abs(p[2])) for p in points])
+        # the push's end: the one stop inside the trajectory (the back-out starts there)
+        i_end = 1 + int(np.argmin(qd[1:-1]))
+        k = {"route": 1, "push": i_end - 2, "back-out": len(points) - 2}[where]
+        execute(names, points[: k + 1], **kw)
+        return types.SimpleNamespace(error_code=3, error_string="stopped", final_error=np.zeros(7))
+
+    monkeypatch.setattr(arm, "execute_joint_trajectory", stop_part_way)
+    assert not close_door.run(arm, planner, True)
+    assert close_door.LAST_STOP["phase"] == where
+    saved = json.loads(dc.DOOR_FILE.read_text())["door_open_deg"]
+    assert saved == (F.CLOSE_TO_DEG if where == "back-out" else deg0)
 
 
 def test_the_close_search_refuses_at_its_time_limit_with_the_moves_it_tried(fridge, monkeypatch):

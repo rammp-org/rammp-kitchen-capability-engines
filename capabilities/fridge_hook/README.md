@@ -63,6 +63,12 @@ hand, `close` pushes at the contact cap, as before.
 - Each wheelchair move's start is checked as the arm held still (`_stationary`,
   about 10 ms) in that move's world. A start cuRobo rejects rules the move out
   before its push-start search.
+- The close plan library also orders the wheelchair moves. Moves whose door
+  the library saw plan nearby (within 4 cm) are searched first. A move whose
+  door had at least two recorded neighbours, all refused, is left out (the log
+  names it). Over 648 recorded runs this rule never left out a move that
+  planned. On the 36 twin positions that need a move, holding the container,
+  it planned 4 more and cut the median from 28 s to 10 s (22 positions).
 
 A close that can't plan refuses before searching in two cases:
 
@@ -95,14 +101,46 @@ A search that can't plan gives up sooner:
 - The container is checked on each leg of cuRobo's route as it is planned, so a
   route that already carries it into the door doesn't have its push leg planned
   too. The verdict is the same as checking the whole route afterwards.
-- The whole search, over every wheelchair move, stops at `close_plan_s` (60 s)
+- The whole search, over every wheelchair move, stops at `close_plan_s` (40 s, as the hook open's preflight)
   and refuses with the moves it tried, nothing moved. Before, only the
   planner's 240 s budget bounded it, past the orchestrator's 120 s action
-  limit.
+  limit. The re-plan after `drive_base` drives has the same limit.
 
 Offline (this Jetson, real cuRobo, the twin's door), these cut the cuRobo
 requests of a refusal by 63% (the slowest refusal 52 s to 28 s) and the slowest
 plan from 74 s to 37 s, with the same verdicts and wheelchair moves.
+
+The push-start search (`search_starts`: the geometry and IK of every push
+start, all CPU) runs in a forked process of its own, as the microwave's plan
+search does. In the node it shares Python's interpreter with the callbacks of
+everything the node takes in during a close: the run's rosbag of both cameras,
+`/tf`, the base's odometry and the arm's state. The December 9 closes on the
+chair spent about 30 s in that search before their first cuRobo request.
+Offline, the same search (the same 702 + 26 push starts) took 6.2 s alone, 10.9
+s beside that load (345 messages a second, the sizes and rates in that run's
+rosbag) and 6.6 s forked beside it. While it runs, the node checks the
+action's cancel and the search's time limits every 50 ms and kills the worker
+on either. The worker never calls the action's checkpoint: it reads the ROS
+goal handle, which a forked copy of the node must not touch.
+
+An executed close logs how long the arm stood still from the goal to its first
+motion (the base's drive or the arm's), and where that time went: the
+re-detect, the plan search and the rest (`still 12.3 s from the goal until the arm moves: ...`).
+
+A close that stops short (a driver error, the e-stop, a force limit) says where
+it stopped, in its log and in the action's error (`close_stop` in the payload):
+
+- **On the route**, before the hand reached the door: the door is as it was.
+  Sending the close again plans from where the arm is.
+- **During the push**, with the hand at the door: the door is part way shut.
+  The door file keeps the angle the open saved. That is the most the door can
+  be open, since the close only pushes it shut, so a close sent again plans
+  round behind it from where the arm is. If that close refuses because the
+  arm's start is blocked, move the arm back off the door first, keeping the
+  container upright.
+- **Backing out**, after the push: the door was pushed to 45° and swings shut.
+  The door file records that, so a close sent again has nothing to push and
+  refuses at once.
 
 `close_base` reads the same gripper. Holding the container, it keeps the
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
@@ -194,7 +232,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.   |
 | `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                   |
 | `close_library`                                  | `packaged`. The close's plan library, which orders its push starts and back-outs. `""`: none.           |
-| `close_plan_s`                                   | `60.0`. The close's search time limit (s): past it, it refuses with the moves it tried. `0`: none.      |
+| `close_plan_s`                                   | `40.0`. The close's search time limit (s): past it, it refuses with the moves it tried. `0`: none.      |
 | `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.         |
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |

@@ -37,6 +37,8 @@ the close is planned again against the door shifted by the move the base really 
 import collections
 import contextlib
 import itertools
+import multiprocessing
+import signal
 import time
 
 import numpy as np
@@ -562,6 +564,63 @@ def search_starts(planner, geos, heights, turns, st, fridge_boxes, p_now, route_
 
 
 SEARCH_CHUNK = 16  # search_starts: push starts worked out (geometry, then IK) this many at a time
+# search_starts runs in a forked process of its own (search_starts_apart), as the microwave's plan_apart: in the node
+# it shares the interpreter with the callbacks of everything the node takes in during a close (the run's rosbag of both
+# cameras, /tf, the base's odometry, the arm's state). Offline (12-09, data/close_speed/gil/node_load.py: the 12-09
+# 00:14 hardware close's search, 702 + 26 push starts, every one CPU) it took 6.2 s alone, 10.9 s beside that load
+# (345 messages/s, the 12-09 bag's sizes and rates) and 6.6 s forked beside it. False: in the node's own process
+SEARCH_APART = True
+SEARCH_POLL_S = 0.05  # the node checks for a cancel (and the budget) this often while the forked search runs
+_APART = None  # search_starts' arguments for the forked worker: fork copies them (the planner can't be pickled)
+
+
+def _worker_init():
+    """A forked worker dies on SIGTERM, which is how the pool ends it: the node's own handler, inherited, only begins
+    the node's stop."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def _search_worker():
+    """search_starts in the forked worker, on the arguments _APART had at the fork. The action's checkpoint reads the
+    action's ROS goal handle: not in a forked copy of the node (a lock another thread held at the fork stays held), so
+    it is left out here -- the node watches for a cancel meanwhile. The time limits are clocks: they stay. Returns
+    ([(radius, z, yaw, pitch, joints)], why, the push geometry worked out here -- GEOMETRY_CACHE's new entries)."""
+    planner, geos, *rest = _APART
+    planner.checkpoint = lambda: None  # this process's copy of the planner only
+    before = set(GEOMETRY_CACHE)
+    found, why = search_starts(planner, geos, *rest)
+    picks = [(radius, z, yaw, getattr(geo, "pitch", 0), np.asarray(q)) for radius, z, yaw, geo, q in found]
+    return picks, why, {k: v for k, v in GEOMETRY_CACHE.items() if k not in before}
+
+
+def search_starts_apart(planner, geos, heights, turns, st, fridge_boxes, p_now, route_world):
+    """search_starts in a forked process (SEARCH_APART), off the node's callbacks: the same push starts, in the same
+    order. Meanwhile the node checks the action's cancel and the search's time limits (planner.check_budget) every
+    SEARCH_POLL_S; either stops the worker at once. The push geometry the worker works out is kept in GEOMETRY_CACHE, as
+    if worked out here (the next wheelchair move's search reuses it)."""
+    global _APART
+    args = (planner, geos, heights, turns, st, fridge_boxes, p_now, route_world)
+    if not SEARCH_APART:
+        return search_starts(*args)
+    _APART = args
+    try:
+        with multiprocessing.get_context("fork").Pool(1, _worker_init) as pool:
+            res = pool.apply_async(_search_worker)
+            give_up = time.monotonic() + F.PLAN_BUDGET_S + 10.0
+            while True:
+                try:
+                    picks, why, cache = res.get(SEARCH_POLL_S)
+                    break
+                except multiprocessing.TimeoutError:
+                    planner.check_budget()  # a cancel or the time limit: leaving the pool kills the worker
+                    if time.monotonic() > give_up:
+                        raise Refused(
+                            "the push-start search stopped answering (its process lost?) -- nothing moved."
+                        ) from None
+    finally:
+        _APART = None
+    GEOMETRY_CACHE.update(cache)
+    return [(radius, z, yaw, geos[(z, yaw, pitch)], q) for radius, z, yaw, pitch, q in picks], why
 
 
 _STRETCH = {}
@@ -742,7 +801,7 @@ def plan_close(
             return out
         if why.startswith("with this move, the arm's start pose is blocked"):
             return None, why
-    cands, search_why = search_starts(planner, geos, heights, turns, st, fridge_boxes, p_now, route_world)
+    cands, search_why = search_starts_apart(planner, geos, heights, turns, st, fridge_boxes, p_now, route_world)
     if not cands:
         return None, why or search_why
     for cand in cands[: F.CLOSE_TRIES]:
@@ -807,6 +866,28 @@ def _start_not_clear(planner, st):
     )
     msg = " ".join(str(checked.message).split())
     return "" if checked.success or "START_STATE" not in msg else msg
+
+
+def library_moves(door, deg0, moves, chair_dir, container):
+    """(moves to try, in order; [(move, planned, recorded)] left out), by CLOSE_LIBRARY's record of the door each move
+    puts in front of the arm: first the moves whose door it saw plan nearby, then those it has no record near (each
+    group smallest first, as `moves`); left out, the moves where every door it recorded within LIBRARY_MOVE_NEAR_M --
+    at least LIBRARY_SKIP_MIN of them -- refused. Without a library: (moves, [])."""
+    if CLOSE_LIBRARY is None or len(moves) < 2:
+        return list(moves), []
+    from .close_library import door_key
+
+    seen, unknown, skipped = [], [], []
+    for move in moves:
+        planned = shifted_by(opened(door, deg0), np.asarray(chair_dir, float) * move)
+        ok, n = CLOSE_LIBRARY.feasible(door_key(planned, deg0), strategy(container), radius=LIBRARY_MOVE_NEAR_M)
+        if ok:
+            seen.append(move)
+        elif n >= LIBRARY_SKIP_MIN:
+            skipped.append((move, ok, n))
+        else:
+            unknown.append(move)
+    return seen + unknown, skipped
 
 
 def _preferred(planner, geos, heights, prefer, st, fridge_boxes, p_now, route_world):
@@ -945,13 +1026,62 @@ def _plan_start(
 
 
 CLOSE_LIBRARY = None  # close_library.CloseLibrary the node loads (close_library param); None: none
-CLOSE_PLAN_S = (
-    60.0  # the close's search (every wheelchair move) refuses past this (s); 0: only PLAN_BUDGET_S. The node's
-)
-# close_plan_s
+LIBRARY_SKIP_MIN = 2  # a wheelchair move is skipped when at least this many doors the library recorded near its door
+# all refused (library_moves) ...
+LIBRARY_MOVE_NEAR_M = 0.04  # ... within this (close_library's distance): the library's grid and the moves are 5 cm
+# apart, so every door finds its nearest recorded ones, not the next row's
+# the close's search (every wheelchair move, and the re-plan after a drive) refuses past this (s); 0: only
+# PLAN_BUDGET_S. The node's close_plan_s. 40 s, as the hook open's preflight: offline, 292 of 300 closes that planned
+# did within it (the 8 slower: holding, at the region's edge, after a failed search with no wheelchair move)
+CLOSE_PLAN_S = 40.0
 
 FLICK, PUSH = "flick", "push"  # the close's strategies (strategy())
 LAST_STRATEGY = None  # the last close's strategy (FLICK, PUSH): the node reports it
+LAST_STILL_S = None  # the last executed close: s from its goal to its first motion (say_still); None: none ran
+LAST_STOP = None  # the last executed close that stopped short: stopped_where's {"phase", "text"}; None: none did
+
+
+def stopped_where(st, motion, info, fk, close_to_deg):
+    """Where an executed close that stopped short (a driver error, the e-stop, a force limit) left the arm and the
+    door, from the arm's joints `st` against the trajectory it ran (`motion`, joined; `info`: plan_close's): before
+    the push start (the door as it was), during the push (the hand at the door: pushed part way), or backing out (the
+    push done). Returns {"phase", "text"}: the text says what to do next."""
+    q = np.asarray(st["position"], float)
+    plan = motion.joined
+    i = int(np.argmin(np.max(np.abs((plan.q - q + np.pi) % (2 * np.pi) - np.pi), axis=1)))
+    pos, _ = fk.poses(plan.q)
+    i_start = int(np.argmin(np.linalg.norm(pos - np.asarray(info["start"]), axis=1)))
+    i_end = int(np.argmin(np.linalg.norm(pos - np.asarray(info["end"]), axis=1)))
+    deg0 = float(info["deg0"])
+    if i < i_start:
+        return dict(
+            phase="route",
+            text=f"on its way to the push start, before the hand reached the door: the door is as it was "
+            f"(~{deg0:.0f} deg open). Sending the close again plans from where the arm is.",
+        )
+    if i < i_end:
+        return dict(
+            phase="push",
+            text=f"during the push, the hand at the door: the door is pushed part way (between ~{close_to_deg:.0f} "
+            f"and ~{deg0:.0f} deg open). Sending the close again plans from where the arm is, round behind the door "
+            "again; if it refuses because the arm's start is blocked, move the arm back off the door first "
+            "(keeping the container upright if it holds one).",
+        )
+    return dict(
+        phase="back-out",
+        text=f"backing out after the push: the door was pushed to ~{close_to_deg:.0f} deg to swing shut (saved: a "
+        "close sent again has nothing to push). Move the arm clear of the door before the next goal.",
+    )
+
+
+def say_still(t_goal, spent, what):
+    """Log how long the wheelchair user waited, still, from the goal to the close's first motion (`what` starts it),
+    and where that time went (`spent`: {step: s}); kept in LAST_STILL_S."""
+    global LAST_STILL_S
+    LAST_STILL_S = time.monotonic() - t_goal
+    parts = [f"{k} {v:.1f} s" for k, v in spent.items()]
+    rest = LAST_STILL_S - sum(spent.values())
+    say(f"  still {LAST_STILL_S:.1f} s from the goal until {what}: " + ", ".join([*parts, f"the rest {rest:.1f} s"]))
 
 
 def strategy(container):
@@ -1007,6 +1137,7 @@ def run(
     drive_chair=None,
     pushing=contextlib.nullcontext,
     world_holding=None,
+    goal_t0=None,
     **settings,
 ):
     """The close as the node runs it, logged to RUNS_DIR/<time>_close. `planner`: this action's planning.Planner.
@@ -1014,10 +1145,12 @@ def run(
     `settings`: GOAL_SETTINGS' (door_deg, push_z, ...). `chair_back` None: the smallest move that plans, saved in the
     door file; an execute goal with chair_moved uses the saved one. `drive_chair` (the goal's drive_base): an execute
     goal drives the chair itself instead of needing `chair_moved`. `world_holding`: what the orchestrator's world state
-    says the gripper holds (logged against the gripper, which picks the strategy). Returns True when it finished (or
-    the dry run passed); raises Refused."""
-    global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY
-    LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY = None, None, None
+    says the gripper holds (logged against the gripper, which picks the strategy). `goal_t0` (time.monotonic()): when
+    the goal arrived (the node's); None: now. Returns True when it finished (or the dry run passed); raises Refused."""
+    global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY, LAST_STILL_S, LAST_STOP
+    LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY, LAST_STILL_S, LAST_STOP = None, None, None, None, None
+    t_goal = time.monotonic() if goal_t0 is None else float(goal_t0)
+    spent = {}  # where the time before the first motion went (s): the re-detect, the plan search
     LAST_MOVE_WHY.clear()
     TRIED.clear()
     GEOMETRY_CACHE.clear()
@@ -1027,14 +1160,16 @@ def run(
     }
 
     def task():
-        global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY
+        global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY, LAST_STOP
         nonlocal chair_back
         door = load_door()
         if "open_sign" not in door or door.get("door_open_deg") is None:
             raise Refused(f"{dc.DOOR_FILE} has no opened door: the swing writes it.")
         # where the fridge is now: the wheelchair may have been moved by hand since the open. In memory only (the door
         # file and the open's reference frame stay a pair); None: no reference, the door file as before
+        t_look = time.monotonic()
         door, measured = relocalize.relocalize(ai, door) if settings.get("relocalize", True) else (door, None)
+        spent["re-detect"] = time.monotonic() - t_look
         deg = settings["door_deg"] if settings.get("door_deg") is not None else door["door_open_deg"]
         if float(deg) <= close_to_deg:
             # The close swings the door from where it is to close_to_deg: from at or under it there is nothing to push,
@@ -1102,6 +1237,31 @@ def run(
                     else "Move the arm out first (e.g. the go_to_start action: the web app's Fridge pose)"
                 )
             )
+        all_moves = moves
+        skipped = []
+        if chair_back is None:  # the move search: the moves the library saw plan first, those it saw refuse left out
+            deg_now = float(settings["door_deg"] if settings.get("door_deg") is not None else door["door_open_deg"])
+            moves, skipped = library_moves(door, deg_now, moves, chair_back_dir, holding(settings))
+            if skipped or list(moves) != list(all_moves):
+                say(
+                    "  close plan library: wheelchair moves in the order "
+                    + ", ".join(f"{m * 100:+.0f} cm" for m in moves)
+                    + (
+                        "; left out (every door it recorded near refused): "
+                        + ", ".join(f"{m * 100:+.0f} cm ({n} refused)" for m, _, n in skipped)
+                        if skipped
+                        else ""
+                    )
+                )
+            for move, _, n in skipped:
+                LAST_MOVE_WHY.append((move, f"left out: the {n} doors the close plan library recorded near refused"))
+            if not moves:
+                lo, hi = min(all_moves), max(all_moves)
+                raise Refused(
+                    f"no wheelchair move from {-lo * 100:.0f} cm forward to {hi * 100:.0f} cm back lets the close "
+                    "plan: at every one, each door the close plan library recorded near refused -- refusing before "
+                    "planning, nothing moved."
+                )
         t_search, timed = time.monotonic(), []
         # the search's time limit (CLOSE_PLAN_S): every cuRobo request is cut off at it, and the close refuses with
         # what it tried, inside the orchestrator's action limit -- not after the planner's whole budget (PLAN_BUDGET_S)
@@ -1176,7 +1336,8 @@ def run(
             out_of_time = e
         finally:
             planner.deadline = previous_deadline
-        if len(moves) > 1:  # where the search's time went, for the logs
+            spent["plan search"] = time.monotonic() - t_search
+        if len(all_moves) > 1:  # where the search's time went, for the logs
             say(
                 f"  wheelchair moves tried ({time.monotonic() - t_search:.1f} s): "
                 + ", ".join(f"{m * 100:+.0f} cm {t:.1f} s{' (plans)' if ok else ''}" for m, t, ok in timed)
@@ -1189,22 +1350,35 @@ def run(
                     f"no close plan within the {CLOSE_PLAN_S:.0f} s limit (close_plan_s): "
                     + (
                         f"wheelchair moves tried: {', '.join(f'{m * 100:+.0f} cm' for m in done)}; "
-                        if len(moves) > 1 and done
+                        if len(all_moves) > 1 and done
                         else ""
                     )
                     + (f"last: {why}" if why else "no push start had finished planning")
                     + " -- refusing, nothing moved."
                 )
-            if len(moves) > 1:
-                lo, hi = min(moves), max(moves)
+            if len(all_moves) > 1:
+                lo, hi = min(all_moves), max(all_moves)
                 raise Refused(
                     f"no wheelchair move from {-lo * 100:.0f} cm forward to {hi * 100:.0f} cm back lets the "
-                    f"close plan (last: {why}) -- refusing."
+                    f"close plan (last: {why})"
+                    + (
+                        f"; {len(skipped)} left out, where every door the close plan library recorded near refused"
+                        if skipped
+                        else ""
+                    )
+                    + " -- refusing."
                 )
             raise Refused(f"the close doesn't plan with the wheelchair moved {how_moved(chair_back)}: {why}")
         motion, info = found
-        if len(moves) > 1:
-            say(f"wheelchair move for the close: {how_moved(chair_back)} (the smallest that plans)")
+        if len(all_moves) > 1:
+            say(
+                f"wheelchair move for the close: {how_moved(chair_back)} ("
+                + (
+                    "the first that plans, in the close plan library's order)"
+                    if list(moves) != list(all_moves)
+                    else "the smallest that plans)"
+                )
+            )
             dc.save_door_geometry(close_chair_back=chair_back)
         dc.save_door_geometry(close_pick=_pick(info, chair_back))  # the execute after this dry run tries it first
         LAST_CHAIR_BACK = chair_back
@@ -1234,15 +1408,36 @@ def run(
                     f"{move_chair(chair_back)}, then send this goal again with chair_moved true. If it is still back "
                     "from the last close, leave it."
                 )
+            say_still(t_goal, spent, "the base drives")
             say(f"\n>>> drive_base: driving the wheelchair {how_moved(chair_back)} for the close")
             moved = drive_chair(chair_back)  # within the base_tolerance of chair_back, or it raises
             driven = True
             shift = np.asarray(chair_back_dir, float) * moved
             say(f"the close planned again against the door shifted by the {moved * 100:.1f} cm the base moved")
             planner.search()  # a new search: the drive doesn't count against it
-            motion, info = _plan_after_move(  # the push start the plan before the drive took, first
-                planner, door, ai.get_state(), settings, shift, close_to_deg, chair_back_dir, False, _pick(info, 0.0)
-            )
+            previous_deadline = planner.deadline  # under close_plan_s too, as the search before the drive
+            if CLOSE_PLAN_S:
+                limit = time.monotonic() + CLOSE_PLAN_S
+                planner.deadline = limit if previous_deadline is None else min(previous_deadline, limit)
+            try:
+                motion, info = _plan_after_move(  # the push start the plan before the drive took, first
+                    planner,
+                    door,
+                    ai.get_state(),
+                    settings,
+                    shift,
+                    close_to_deg,
+                    chair_back_dir,
+                    False,
+                    _pick(info, 0.0),
+                )
+            except pl.OverBudget as e:
+                raise Refused(
+                    f"after the wheelchair move the close didn't re-plan within the {CLOSE_PLAN_S:.0f} s limit "
+                    f"(close_plan_s): {e} -- the arm holds."
+                ) from e
+            finally:
+                planner.deadline = previous_deadline
             if motion is None:
                 raise Refused(f"after the wheelchair move the close no longer plans ({info}) -- the arm holds.")
             say(f"  re-planning: {planner.summary()}")
@@ -1254,6 +1449,8 @@ def run(
             say(f"hand tilt over the whole close: at most {tilt:.1f} deg (limit {F.CLOSE_MAX_TILT_DEG:.0f})")
             if tilt > F.CLOSE_MAX_TILT_DEG:
                 raise Refused("the hand would tilt -- refusing, arm untouched.")
+        if not driven:
+            say_still(t_goal, spent, "the arm moves")
         with pushing():
             ok = planner.run(motion, "close")
         if ok:
@@ -1263,6 +1460,11 @@ def run(
                 + ("The base stays where it drove: drive" if driven else "Move")
                 + " the wheelchair forward again before the next open (it detects the door afresh)."
             )
+        else:
+            LAST_STOP = stopped_where(ai.get_state(), motion, info, planner.fk, close_to_deg)
+            if LAST_STOP["phase"] == "back-out":  # the push was done: a close sent again has nothing left to push
+                save_door_geometry(door_open_deg=float(close_to_deg))
+            say(f"  the close stopped {LAST_STOP['text']}")
         return ok
 
     ok = logged_run("close", ai, log_args or {}, speed, task)
