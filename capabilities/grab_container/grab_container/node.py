@@ -80,6 +80,16 @@ FREE_SPACE_PARAMS = {
 
 PARAMS = {
     "allow_execute": False,
+    # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
+    # until the container sits where the grab has worked, guided by the scene camera, then presses Grab (or Grab
+    # anyway).
+    # Off by default; needs ramms_ui_tools in the image. Targets and tolerances: provisional, from one success
+    # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
+    "ui_line_up": False,
+    "line_up_along_m": 0.05,
+    "line_up_across_m": 0.06,
+    "line_up_yaw_deg": 8.0,
+    "line_up_timeout_s": 300.0,
     "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
@@ -428,6 +438,8 @@ class Capability(CapabilityEngine):
                 f"{ui_text.TITLE} is disabled: launch with allow_execute:=true for an attended run.",
                 recoverable=True,
             )
+        if self.cfg.get("ui_line_up", False) and not self.mock:
+            self._line_up(ctx, ui)
         kept = []
 
         def sensors():
@@ -483,6 +495,33 @@ class Capability(CapabilityEngine):
             else:
                 ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
             return result
+
+    def _line_up(self, ctx, ui, spot_arm=None):
+        """The line-up guide before the grab (ui_line_up): until the person presses Grab or Grab anyway. Returns the
+        spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
+        lines up within line_up_timeout_s."""
+        from table_line_up import guide as line_up_guide
+        from table_line_up import run as line_up_run
+
+        c = self.cfg
+        tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        try:
+            _, spot = line_up_run.run(
+                self,
+                ctx,
+                ui,
+                line_up_guide.GRAB,
+                (c["scene_color_topic"], c["scene_depth_topic"], c["scene_camera_info_topic"]),
+                self.get_logger().info,
+                spot_arm=spot_arm,
+                timeout_s=c["line_up_timeout_s"],
+                tolerance=tolerance,
+            )
+        except TimeoutError as error:
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+        return spot
 
     def _grab(
         self,

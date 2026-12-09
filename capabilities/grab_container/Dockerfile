@@ -77,6 +77,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && { /opt/gpd/build/detect_grasps || true; } 2>&1 | grep -q "Usage: detect_grasps"
 
+# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's line-up guide): the RammpUI-styled frames
+# of the table line-up guide (ui_line_up, shared/table_line_up). Its dependencies come from elsewhere: numpy (the
+# base), OpenCV and Pillow (already here for the detector), so none are installed with it (pip's
+# opencv-python-headless would shadow the system cv2)
+RUN pip install --no-cache-dir --no-deps \
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
+# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
+
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.
@@ -87,6 +96,8 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the UI action's panels (RunUI: Stop on every panel, bounded waits), shared with the other capabilities
 COPY shared/capability_ui/package.xml src/capability_ui/package.xml
 COPY shared/capability_ui/ src/capability_ui/
+# table_line_up: the chair's line-up with the table before the grab (ui_line_up), shared with place_container.
+COPY shared/table_line_up/ src/table_line_up/
 COPY capabilities/grab_container/ src/grab_container/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
