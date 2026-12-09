@@ -64,8 +64,9 @@ def main():
     for f in frames:
         clock["t"] = f["stamp"]
         odom_now["P"] = pose2d(f["odom_T_base"])
+        g.watch(odom_now["P"], clock["t"])
         d = f["det"]
-        if d and d["stamp"] != last_det and d["base_T_frame"]:
+        if d and d["stamp"] != last_det and d["base_T_frame"] and (g.use_odom is None or g.wants_looks):
             last_det = d["stamp"]
             P = odom_at(d["stamp"])
             dpath = Path(a.frames) / f"d_{f['i']:04d}.png"

@@ -76,11 +76,12 @@ PARAMS = {
     # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
     # until the tapped spot sits where the place has worked, guided by the scene camera, then presses Place (or Place
     # anyway).
-    # Off by default; needs ramms_ui_tools in the image. Targets and tolerances: provisional, from one success
+    # Off by default; needs ramms_ui_tools in the image. Targets: provisional, from one success; tolerances loose, as
+    # the microwave's guide found on the chair (12-09)
     # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
     "ui_line_up": False,
-    "line_up_along_m": 0.05,
-    "line_up_across_m": 0.06,
+    "line_up_along_m": 0.06,
+    "line_up_across_m": 0.08,
     "line_up_yaw_deg": 8.0,
     "line_up_timeout_s": 300.0,
     # flange face to the closed fingertips (m): sets where the container centre lands

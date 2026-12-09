@@ -110,7 +110,7 @@ def test_guide_follows_odometry_and_parks_at_the_goal():
     g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=clock)
     face = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table")
     item = (1.75, -0.05)
-    for _ in range(G.LOOK_MEDIAN_N):
+    for _ in range(G.LOCK_N):
         g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
     v = g.view()
     assert v.parking.state != PARKED and v.target_px and v.live_px
@@ -135,3 +135,44 @@ def test_guide_no_pose_before_any_look():
     v = g.view()
     assert v.parking.state == "no_pose" or v.target_px == ()
     assert G.overlay(v, G.PLACE).message == "Looking for the table"
+
+
+def _guide_at(odom):
+    clock = Clock()
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=clock)
+    return g, clock
+
+
+def test_with_odom_the_table_is_fixed_after_the_first_looks_and_later_drift_moves_nothing():
+    odom = {"P": Pose2D(0.0, 0.0, 0.0)}
+    g, clock = _guide_at(odom)
+    face, item = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table"), (1.75, -0.05, TOP_Z + 0.03)
+    for _ in range(G.LOCK_N - 1):
+        g.measured(G.Look(face, TOP_Z, item), odom["P"])
+    assert g.view().parking.state == "no_pose"  # nothing drawn before the fix
+    g.measured(G.Look(face, TOP_Z, item), odom["P"])
+    assert not g.wants_looks
+    goal = g.view() and g.goal_W
+    g.measured(G.Look(Face(1.43, 0.0, math.pi, 1.6, 0.6, "table"), TOP_Z, (1.78, -0.05, TOP_Z)), odom["P"])
+    g.view()
+    assert (g.goal_W.x, g.goal_W.y, g.goal_W.yaw) == (goal.x, goal.y, goal.yaw)  # the drifted look moved nothing
+
+
+def test_once_the_chair_is_still_the_table_is_taken_again():
+    odom = {"P": Pose2D(0.0, 0.0, 0.0)}
+    g, clock = _guide_at(odom)
+    face, item = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table"), (1.75, -0.05, TOP_Z + 0.03)
+    for _ in range(G.LOCK_N):
+        g.measured(G.Look(face, TOP_Z, item), odom["P"])
+    odom["P"] = Pose2D(0.10, 0.0, 0.0)  # drove 10 cm; odometry says 10, the camera will see 13 (slip)
+    g.watch(odom["P"], clock.t)
+    assert not g.wants_looks  # just stopped
+    clock.t += G.STILL_S
+    g.watch(odom["P"], clock.t)
+    assert g.wants_looks  # still long enough: look again
+    seen = Face(1.4 - 0.13, 0.0, math.pi, 1.6, 0.6, "table")  # the table as the camera sees it from here
+    for _ in range(G.LOCK_N):
+        g.measured(G.Look(seen, TOP_Z, (1.75 - 0.13, -0.05, TOP_Z)), odom["P"])
+    assert not g.wants_looks
+    (x, _, _), it = g.fixed
+    assert x == pytest.approx(1.4 - 0.03) and it[0] == pytest.approx(1.75 - 0.03)  # the 3 cm, now in the fix
