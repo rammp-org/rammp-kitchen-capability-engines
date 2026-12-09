@@ -5,14 +5,13 @@ the bar from the front and pivots about it as the door swings. The existing
 `fridge` capability pulls partway, releases, goes around the door, and pushes
 it open. The hook package uses the same `fridge` engine id.
 
-The touchscreen has four buttons, one press each:
+The touchscreen has three buttons, one press each:
 
-| Button id                 | Label                                | What it runs                                                     |
-| ------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
-| `open_door`               | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press        |
-| `open_door_drive`         | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs |
-| `close_door`              | Close Fridge Door                    | `close`, at `close_speed`                                        |
-| `close_door_with_driving` | Close Fridge Door (with driving)     | `close_base`                                                     |
+| Button id         | Label                                | What it runs                                                                                    |
+| ----------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `open_door`       | Open Fridge Door                     | `go_to_start` at speed 0.5, then `open`, in the one press                                       |
+| `open_door_drive` | Open Fridge Door (wheelchair drives) | The same, and the base drives any wheelchair move the open needs                                |
+| `close_door`      | Close Fridge Door                    | Empty hand: `close_base`. Holding the container: `close` (the flick), the base driving any move |
 
 The open looks for the handle from the start pose, so the button goes there
 first; there is no separate button for it. `go_to_start` stays a direct goal,
@@ -38,6 +37,15 @@ the contact cap, so the door coasts shut after the hand stops. That is the
 Nov 5 holding close, which peaked at 0.29 m/s hand speed at speed 0.7. The
 flick speed scales with the goal's `speed` below `CLOSE_SPEED`. With an empty
 hand, `close` pushes at the contact cap, as before.
+
+Holding, the push leg also keeps the container off the handle. The handle box
+(40 cm tall: the 33 cm bar, `handle_length_m`, plus its mounts) sweeps a ring
+round the hinge as the door turns. A push start whose container would enter
+that ring, at the start or anywhere along the sweep, is refused, and the push
+is tried once more without drawing in before it is. On December 9 a close
+planned a push start 10 cm in from the free edge, beside the handle; the
+container pressed the handle from about 89° to 46° and the hand dropped it.
+That start is now refused.
 
 `close` plans the same closes and checks the same things, in less time:
 
@@ -173,12 +181,12 @@ counts only in the last `HOLD_CONTACT_WITHIN_M` (15 cm) before the seat: in
 the twin the container's first touch on the open door read over 8 N for 2-3
 ticks and ended two pushes there.
 
-With an empty hand, **Close Fridge Door** runs `close` and asks for any
-wheelchair move on the screen, and **Close Fridge Door (with driving)** runs
-`close_base`. With the container, both run the flick: **Close Fridge Door**
-asks for any wheelchair move on the screen, and **Close Fridge Door (with
-driving)** has the base drive it (`drive_base`). `close_base` sent directly
-while holding runs its level close. In mock,
+**Close Fridge Door** is the one close button, and it moves the arm and the
+wheelchair base together. With an empty hand it runs `close_base`. With the
+container it runs the flick (`close`), and the base drives any wheelchair move
+it needs (`drive_base`, at 0.03 m/s). `close` without `drive_base`, which
+names the move and waits for `chair_moved`, and `close_base` sent directly
+while holding (its level close) stay available as direct goals. In mock,
 the world state's `gripper.holding` stands in for the gripper. The world
 state's
 `gripper.holding` is logged against the gripper reading, but the gripper

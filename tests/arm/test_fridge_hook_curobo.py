@@ -937,7 +937,10 @@ def test_the_container_pushes_too_and_its_route_is_checked(fridge, monkeypatch):
     assert len(pts) == len(close_door._hand_points(pos, quat)) + len(close_door._DIRS)
     c = close_door.container_centre(pos, quat)
     assert np.linalg.norm(c - pos) == pytest.approx(F.CONTAINER_CENTRE_TOOL_M)
-    # cuRobo doesn't see the container: a route that would carry it into the door is refused here
+    # cuRobo doesn't see the container: a route that would carry it into the door is refused
+    # here. The handle check (test_a_push_that_would_press_the_container_on_the_handle_is_refused)
+    # is off: it would refuse most of these starts before any route
+    monkeypatch.setattr(close_door.CloseGeometry, "container_meets_handle", lambda self, points: "")
     checked, paths = [], []
     monkeypatch.setattr(close_door, "container_leg_gap", lambda *a: checked.append(1) or 0.0)
     leg = planner.leg
@@ -958,6 +961,48 @@ def test_the_container_pushes_too_and_its_route_is_checked(fridge, monkeypatch):
     arm.gripper_pos = 0.0  # open: an empty hand
     assert close_door.run(arm, planner, False, chair_back=0.0)  # no container: the same plans
     assert not checked
+
+
+def test_a_push_that_would_press_the_container_on_the_handle_is_refused(fridge):
+    """Holding: the container is kept out of the handle's ring round the hinge (its span along the
+    door) at the handle's height for the whole push -- 12-09 on the chair, a container pushing the
+    handle bar's side shut the door on the bar and came out of the hand. Above the handle it may
+    push; with an empty hand nothing changes."""
+    from fridge_hook import world
+
+    arm, planner, _ = fridge
+    geo = _close_geometries(arm, planner, container=True)[0]
+    (lo, hi), (z_lo, z_hi) = geo.handle_ring()
+    box = geo.model.handle_length + world.HANDLE_MOUNTS_M  # the bar and its mounts
+    # 40 cm with the deployed 33 cm bar
+    assert world.HANDLE_MOUNTS_M + 0.3302 == pytest.approx(0.40)
+    assert z_hi - z_lo == pytest.approx(box)
+    assert geo.model.handle(90.0)[0]["dims"][2] == pytest.approx(box)
+    assert lo < geo.df.u_handle < hi
+    zero = R.from_quat(geo.quat).apply([0.0, 0.0, F.CONTAINER_CENTRE_TOOL_M])  # tool -> container
+
+    def tool_for(rho, z):  # the tool position that puts the container `rho` from the hinge at z
+        out = geo.h + np.r_[geo.df.e * rho, 0.0] - zero
+        out[2] = z - zero[2]
+        return out
+
+    mid_z = (z_lo + z_hi) / 2
+    assert "push the handle" in geo.container_meets_handle([tool_for((lo + hi) / 2, mid_z)])
+    clear = F.CONTAINER_M / 2 + F.CONTAINER_CLEARANCE_M
+    assert geo.container_meets_handle([tool_for((lo + hi) / 2, z_hi + clear + 0.01)]) == ""
+    assert geo.container_meets_handle([tool_for(hi + clear + 0.01, mid_z)]) == ""
+    assert geo.container_meets_handle([tool_for(lo - clear - 0.01, mid_z)]) == ""
+    empty = _close_geometries(arm, planner, container=False)[0]
+    assert empty.container_meets_handle([tool_for((lo + hi) / 2, mid_z)]) == ""
+    # every push start the holding search hands on keeps the container off the handle
+    for geo in _close_geometries(arm, planner, container=True):
+        for radius in geo.radii():
+            deg0, sweep = geo.push(radius)
+            if deg0 is None:
+                continue
+            pts = [geo.at(radius, deg0)] + [p for _, p in sweep]
+            assert geo.container_meets_handle(pts) == ""
+    assert world.HANDLE_MOUNTS_M + 0.3302 == pytest.approx(0.40)
 
 
 def test_a_straight_route_failure_the_route_round_never_fixed_skips_it(fridge, monkeypatch):

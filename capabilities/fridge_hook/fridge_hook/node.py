@@ -291,25 +291,21 @@ PARAMS = {
 
 # The UI's buttons (one press each, no settings): the action each runs, with what. An open first moves the arm to the
 # start pose (start_joints_deg: where the wrist camera sees the handle) at UI_START_SPEED, then opens: the hook at its
-# configured speed. The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its
-# own settings (base_close.SETTINGS). A wheelchair move the open's push or the close needs is asked for on the UI
-# (Continue, then the rest with chair_moved), or, on the open's "wheelchair drives" button, driven by the base
-# (drive_base) within the goal.
-# The closes and the container: each close reads the gripper at its start (closed past CLOSE_HOLDING_GRIPPER: the
-# hand holds the container) and closes accordingly. "Close Fridge Door" runs `close`: holding, the flick (close_door:
-# the push fast enough that the door coasts shut, the container level and carried clear); empty, the push at the
-# contact cap. "with driving": empty, close_base (the 12-02 close); holding, the flick too, the base driving any
-# wheelchair move it needs (UI_DRIVE). close_base sent directly while holding runs its level close
-# (base_close.holding_prepushes: the hand turned only about vertical, the container upright and checked clear, no
-# preset home after).
+# configured speed. A wheelchair move the open's push needs is asked for on the UI (Continue, then the rest with
+# chair_moved), or, on the open's "wheelchair drives" button, driven by the base (drive_base) within the goal.
+# The one close button moves the arm and the wheelchair base together. It reads the gripper at its start (closed past
+# CLOSE_HOLDING_GRIPPER: the hand holds the container) and closes accordingly: empty, close_base (the 12-02 close, at
+# its own settings, base_close.SETTINGS); holding, the flick (`close`: the push fast enough that the door coasts shut,
+# the container level and carried clear), the base driving any wheelchair move it needs (UI_DRIVE). `close` without
+# drive_base (a move asked for on the UI) and close_base sent directly while holding (its level close,
+# base_close.holding_prepushes) stay callable as direct goals.
 # _ui_holding reads the same gripper for the moving notice.
 UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
 UI_START_SPEED = 0.5
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
     "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
-    "close_door": ("close", "Close Fridge Door", {"execute": True}),
-    "close_door_with_driving": ("close_base", "Close Fridge Door (with driving)", {"execute": True}),
+    "close_door": ("close_base", "Close Fridge Door", {"execute": True}),
 }
 # The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
 # Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
@@ -675,7 +671,7 @@ class Capability(CapabilityEngine):
         except EngineError as error:
             self._ui_failed(ui, action_id, error)
             raise
-        if holding and action_id == "close_base":  # holding, either button flicks; this one drives the wheelchair
+        if holding and action_id == "close_base":  # holding: the flick, the base driving any wheelchair move
             action_id, params = "close", {"execute": True, **UI_DRIVE}
         if holding:
             how = "the flick, the base driving any wheelchair move" if params.get("drive_base") else "the flick"
@@ -718,13 +714,6 @@ class Capability(CapabilityEngine):
             except EngineError as error:
                 if ui.user_stopped:  # stopped on the UI (a move that ended as a failure): the Stopped notice said so
                     raise
-                move = self._ui_close_move(action_id, error, params)
-                if move:  # the close planned, with the wheelchair moved first
-                    log.info(f"{ui_id}: the close asks for a wheelchair move of {move * 100:+.0f} cm (+ back)")
-                    if not self._ui_ask_move(ui, action_id, move, "close the door"):
-                        raise  # no UI session: as the direct close, which says the move
-                    params["chair_moved"] = True
-                    continue
                 log.error(f"{ui_id}: {error}")
                 if self._ui_can_retry(leg[0], error):
                     if not self._ui_ask_retry(ui, leg[0], label, error):
@@ -794,19 +783,6 @@ class Capability(CapabilityEngine):
                 payload=result,
             )
         return result
-
-    @staticmethod
-    def _ui_close_move(action_id, error, params):
-        """The wheelchair move (m, + back) a close refused for before moving anything: it planned with that move,
-        and asks for it (close_door.run, without chair_moved or drive_base). 0: not that refusal."""
-        if (
-            action_id != "close"
-            or error.error_code != "refused"
-            or params.get("chair_moved")
-            or params.get("drive_base")
-        ):
-            return 0.0
-        return float(close_door.LAST_CHAIR_BACK or 0.0)
 
     def _ui_can_retry(self, action_id, error):
         """A check refused (recoverable) with nothing holding: the same button may try again. Never after an open

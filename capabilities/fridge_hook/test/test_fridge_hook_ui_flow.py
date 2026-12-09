@@ -54,7 +54,6 @@ UI_NAMES = {
 UI_METHODS = {
     "_ui_run",
     "_ui_close_base",
-    "_ui_close_move",
     "_ui_can_retry",
     "_ui_maybe_holding",
     "_ui_stopped_note",
@@ -225,16 +224,6 @@ def pulled_asking(flow, move):
     return out
 
 
-def close_asking(flow, move):
-    """An _execute outcome: the close refuses, having planned with the wheelchair moved `move` (m)."""
-
-    def out(action_id, params):
-        flow.close_door.LAST_CHAIR_BACK = move
-        return EngineError("refused", "Move the WHEELCHAIR ... chair_moved true", recoverable=True)
-
-    return out
-
-
 def until_stopped(flow, drove=False):
     """An _execute outcome: moves until cancelled, as self.arm and self.base do (Stop is tapped once it runs)."""
 
@@ -277,8 +266,8 @@ def test_open_goes_on_when_the_arm_is_already_at_the_start_pose():
 
 
 def test_a_done_notice_waits_at_most_its_timeout():
-    f = Flow(OK, answers=[None])
-    assert f.press("close_door") == OK
+    f = Flow(OK, OK, answers=[None])
+    assert f.press("open_door") == OK
     assert NOTICE_S <= f.clock.t < NOTICE_S + 1.0
 
 
@@ -563,15 +552,6 @@ def test_open_asks_for_the_wheelchair_move_then_pushes_on_continue():
     assert f.ctx.messages()[-1] == "Fridge door opened."
 
 
-def test_close_asks_for_its_planned_move_then_closes():
-    f = Flow()
-    f = _with_outcomes(f, close_asking(f, -0.08), OK)
-    f.ctx.answers = ["continue", "done"]
-    assert f.press("close_door") == OK
-    assert f.calls == [("close", {"execute": True}), ("close", {"execute": True, "chair_moved": True})]
-    assert "straight forward, toward the fridge, about 8 cm" in f.ctx.sent[1]["message"]
-
-
 def test_stop_at_the_wheelchair_question_cancels_the_run():
     f = Flow()
     f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
@@ -583,10 +563,10 @@ def test_stop_at_the_wheelchair_question_cancels_the_run():
 
 def test_no_answer_to_the_wheelchair_question_fails_no_answer():
     f = Flow()
-    f = _with_outcomes(f, close_asking(f, 0.1))
+    f = _with_outcomes(f, OK, pulled_asking(f, 0.1))
     f.ctx.answers = [None]
     with pytest.raises(EngineError) as raised:
-        f.press("close_door")
+        f.press("open_door")
     assert raised.value.error_code == "no_answer"
     assert PROMPT_S <= f.clock.t < PROMPT_S + 1.0
 
@@ -637,11 +617,11 @@ def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
 
 
 @pytest.mark.parametrize("why", ["contact at 14 N", "line end"])
-def test_close_with_driving_reports_done_when_the_door_seats(why):
+def test_the_close_reports_done_when_the_door_seats(why):
     f = Flow()
     result = {"executed": True, "why": why}
     f.node._close_base = Mock(return_value=result)
-    assert f.press("close_door_with_driving") == result
+    assert f.press("close_door") == result
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
     assert f.calls == []
     moving, done = f.ctx.sent
@@ -650,12 +630,12 @@ def test_close_with_driving_reports_done_when_the_door_seats(why):
     assert done["message"] == "Fridge door closed." and done["buttons"] == [DONE]
 
 
-def test_close_with_driving_fails_without_retry_if_the_door_does_not_seat():
+def test_the_close_fails_without_retry_if_the_door_does_not_seat():
     f = Flow()
     result = {"executed": True, "why": "tracking error 5.0 cm"}
     f.node._close_base = Mock(return_value=result)
     with pytest.raises(EngineError) as raised:
-        f.press("close_door_with_driving")
+        f.press("close_door")
     assert raised.value.error_code == "stopped" and raised.value.payload == result
     assert "tracking error 5.0 cm" in str(raised.value)
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
@@ -666,7 +646,7 @@ def test_close_with_driving_fails_without_retry_if_the_door_does_not_seat():
 
 
 @pytest.mark.parametrize("drove", [False, True])
-def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove):
+def test_the_close_retries_a_refusal_only_before_the_chair_moves(drove):
     f = Flow(answers=["done"] if drove else ["retry", "done"])
     refusal = EngineError("refused", "could not find the fridge door and cabinet front", recoverable=True)
     result = {"executed": True, "why": "line end"}
@@ -680,7 +660,7 @@ def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove)
     if drove:
         f.node._close_base.side_effect = refuse
         with pytest.raises(EngineError) as raised:
-            f.press("close_door_with_driving")
+            f.press("close_door")
         assert raised.value is refusal
         f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
         moving, failed = f.ctx.sent
@@ -688,12 +668,12 @@ def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove)
         assert failed["buttons"] == [DONE]
         assert "wheelchair has already moved" in failed["message"]
     else:
-        assert f.press("close_door_with_driving") == result
+        assert f.press("close_door") == result
         assert f.node._close_base.call_args_list == [call({"execute": True}, f.ctx)] * 2
         retry = f.ctx.sent[1]
         assert retry["title"] == "Couldn't close the fridge"
         assert retry["message"].startswith("The scene camera couldn't find the open fridge door.")
-        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door (with driving)"}, STOP]
+        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door"}, STOP]
 
 
 def test_a_failure_that_may_hold_the_handle_is_not_retried():
@@ -710,7 +690,8 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
 
 def test_a_bug_shows_the_generic_failure_and_is_reraised():
     bug = KeyError("door_deg")
-    f = Flow(bug)
+    f = Flow()
+    f.node._close_base = Mock(side_effect=bug)
     with pytest.raises(KeyError) as raised:
         f.press("close_door")
     assert raised.value is bug
@@ -734,10 +715,10 @@ def test_no_ui_session():
     f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
     assert f.press("open_door")["executed"] and f.calls == [START_CALL, OPEN_CALL]  # its note says the move
     f = Flow(session=False)
-    f = _with_outcomes(f, close_asking(f, 0.1))
+    f.node._close_base = Mock(side_effect=EngineError("refused", "x", True))
     with pytest.raises(EngineError) as raised:
         f.press("close_door")
-    assert raised.value.error_code == "refused"
+    assert raised.value.error_code == "refused" and f.node._close_base.call_count == 1
     f = Flow(EngineError("refused", "x", True), session=False)
     with pytest.raises(EngineError):
         f.press("open_door")
@@ -748,37 +729,21 @@ def test_no_ui_session():
 HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm is moving."
 
 
-def test_an_empty_hand_closes_as_before_on_both_buttons():
-    f = Flow(OK)
-    assert f.press("close_door") == OK
-    assert f.calls == [("close", {"execute": True})]
-    assert f.ctx.messages()[0] == "Closing the fridge door. The arm is moving."
+def test_an_empty_hand_closes_with_close_base():
     f = Flow()
     result = {"executed": True, "why": "contact"}
     f.node._close_base = Mock(return_value=result)
-    assert f.press("close_door_with_driving") == result
+    assert f.press("close_door") == result
+    assert f.calls == []
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
     assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
 
 
-def test_holding_the_container_close_door_flicks_and_asks_for_its_move_as_before():
-    f = Flow()
-    f.gripper = HOLDING
-    f = _with_outcomes(f, close_asking(f, 0.15), OK)
-    f.ctx.answers = ["continue", "done"]
-    assert f.press("close_door") == OK
-    # the same goals as with an empty hand: close_door.run picks the flick from the same gripper reading
-    assert f.calls == [("close", {"execute": True}), ("close", {"execute": True, "chair_moved": True})]
-    assert f.ctx.messages()[0] == HOLDING_MOVING
-    assert "straight back, away from the fridge, about 15 cm" in f.ctx.sent[1]["message"]
-    assert f.ctx.messages()[-1] == "Fridge door closed."
-
-
-def test_holding_the_container_close_with_driving_flicks_and_the_base_drives_its_move():
+def test_holding_the_container_the_close_flicks_and_the_base_drives_its_move():
     f = Flow(OK)
     f.gripper = HOLDING
     f.node._close_base = Mock()
-    assert f.press("close_door_with_driving") == OK
+    assert f.press("close_door") == OK
     assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
     assert not f.node._close_base.called  # close_base only with an empty hand (or sent directly)
     assert f.ctx.messages() == [HOLDING_MOVING, "Fridge door closed."]
@@ -797,16 +762,13 @@ def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
 
 
 def test_the_gripper_decides_when_the_world_state_disagrees():
-    f = Flow(OK, OK)
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # stale: it was put down
-    assert f.press("close_door") == OK
-    assert f.ctx.messages()[0] == "Closing the fridge door. The arm is moving."
-    assert "the gripper decides" in f.node.log.warning.call_args.args[0]
     f = Flow()
     f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
-    f.press("close_door_with_driving")
-    assert f.node._close_base.called  # the gripper is open: close_base, as with an empty hand
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # stale: it was put down
+    f.press("close_door")
+    assert "the gripper decides" in f.node.log.warning.call_args.args[0]
+    assert f.node._close_base.called and f.calls == []  # the gripper is open: close_base, as with an empty hand
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
 
 
 def test_mock_takes_the_container_from_the_world_state():
@@ -815,26 +777,24 @@ def test_mock_takes_the_container_from_the_world_state():
     f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
     f.node._close_base = Mock()
     f = _with_outcomes(f, {"executed": False, "mock": True})
-    f.press("close_door_with_driving")
+    f.press("close_door")
     assert not f.node._close_base.called
     assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
     assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm motion."]
 
 
-@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
-def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves(button):
+def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves():
     f = Flow()
     f.gripper = None
     f.node._close_base = Mock()
     with pytest.raises(EngineError) as raised:
-        f.press(button)
+        f.press("close_door")
     assert raised.value.error_code == "gripper_state_unavailable" and raised.value.recoverable
     assert f.calls == [] and not f.node._close_base.called
     assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
 
 
-@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
-def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled(button):
+def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled():
     f = Flow()
     f.node._close_base = Mock()
 
@@ -843,7 +803,7 @@ def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled(button):
 
     f.node.arm = types.SimpleNamespace(gripper_state=cancelled_while_waiting)
     with pytest.raises(Cancelled):
-        f.press(button)
+        f.press("close_door")
     assert f.calls == [] and not f.node._close_base.called
 
 
@@ -895,8 +855,8 @@ def _world(opened=None):
     "opened, offered",
     [
         (False, {"open_door", "open_door_drive"}),  # closed: open, not close
-        (True, {"close_door", "close_door_with_driving"}),  # open: close, not open again
-        (None, {"open_door", "open_door_drive", "close_door", "close_door_with_driving"}),  # no record yet: everything
+        (True, {"close_door"}),  # open: close, not open again
+        (None, {"open_door", "open_door_drive", "close_door"}),  # no record yet: everything
     ],
 )
 def test_each_button_needs_the_door_its_action_starts_from(opened, offered):
@@ -934,12 +894,11 @@ def test_surveyed_mark_requires_confirmation_before_motion(button):
 # -- commissioning (open_step_through) and the door's recorded state ------------------------------------------------
 
 
-@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
-def test_commissioning_refuses_both_close_buttons(button):
+def test_commissioning_refuses_the_close_button():
     f = Flow(OK)
     f.node.cfg["open_step_through"] = True
     with pytest.raises(EngineError) as raised:
-        f.press(button)
+        f.press("close_door")
     assert raised.value.error_code == "commissioning_open_only" and raised.value.recoverable
     assert f.calls == []  # nothing planned or moved
     assert "commissioning mode" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
@@ -991,6 +950,7 @@ def test_commissioning_still_refuses_a_direct_powered_open():
 
 def test_a_finished_close_never_records_the_door_closed():
     f = OpenFlow()
+    f.gripper = HOLDING  # the flick: `close`, as the direct goal
     assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
     assert f.press("close_door")["executed"] is True
     assert f.writes == []  # the trajectory ending is not a measured seal
@@ -1038,6 +998,7 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
 
 def test_the_close_button_runs_at_the_deployments_close_speed():
     f = DriveFlow(0.0)
+    f.gripper = HOLDING  # the flick (close_base, with an empty hand, runs at its own settings)
     speeds, run = [], f.close_door.run
     f.close_door.run = lambda *a, speed, **k: speeds.append(speed) or run(*a, speed=speed, **k)
     f.press("close_door")

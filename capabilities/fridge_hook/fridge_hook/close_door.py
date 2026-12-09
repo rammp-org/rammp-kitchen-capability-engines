@@ -52,7 +52,7 @@ from . import constants as F
 from . import planning as pl
 from . import relocalize
 from .motion import load_door, logged_run, opened, shifted_by
-from .world import FridgeModel
+from .world import HANDLE_MOUNTS_M, HANDLE_PROTRUSION_M, HANDLE_WIDTH_M, FridgeModel
 
 # The goal's settings, and their defaults: F.CLOSE_SETTINGS holds what a close of this fridge doesn't vary.
 GOAL_SETTINGS = {
@@ -322,16 +322,17 @@ class CloseGeometry:
         ok = np.nonzero(self.clear_of_door_many(self.at_many(radius, degs)) >= F.CLOSE_START_GAP_M)[0]
         return float(degs[ok[0]]) if len(ok) else None
 
-    def sweep(self, radius, deg0):
+    def sweep(self, radius, deg0, draw_in=True):
         """The push's points [(deg turned round the hinge, pos)] from the start (`radius`, `deg0`) toward shut until the
         hand or the container touches the door at stop_deg (its handle included); None if it never would. The push
         spirals in from `radius` to CLOSE_PUSH_END_RADIUS_M (if further out) as it turns: out at the edge while the
         door is wide open (leverage), nearer the hinge -- and the arm -- by the end (a whole ~100 deg at the edge ran
-        the arm into its joint limits, 11-10 sim); anywhere on the door keeps it pushed."""
+        the arm into its joint limits, 11-10 sim); anywhere on the door keeps it pushed. `draw_in` False: at `radius`
+        all the way round (holding: a container out past the handle is not drawn in across it)."""
         p0 = self.at(radius, deg0)
         v0 = p0 - self.h
         r0 = float(np.linalg.norm(v0[:2]))
-        r1 = min(r0, F.CLOSE_PUSH_END_RADIUS_M)
+        r1 = min(r0, F.CLOSE_PUSH_END_RADIUS_M) if draw_in else r0
         span = max(deg0 - self.stop_deg, 1.0)
         off = self._body_offsets()
         end_door = _pack(self.end_door)
@@ -362,6 +363,39 @@ class CloseGeometry:
             return None
         ds = d_end * np.arange(1, n + 1) / n
         return list(zip(ds.tolist(), at_many(ds), strict=True))
+
+    def handle_ring(self):
+        """Every place the handle box can be as the door turns about its hinge: (nearest, furthest) distance from the
+        hinge axis, (bottom, top) height. It turns with the door, so whatever stays out of this ring -- or above or
+        below it -- can't touch the handle at any door angle: the handle's span along the door, round the hinge."""
+        df = self.df
+        u = (df.u_handle - HANDLE_WIDTH_M / 2, df.u_handle + HANDLE_WIDTH_M / 2)
+        v = sorted((df.mid + df.t / 2, df.mid + df.t / 2 + HANDLE_PROTRUSION_M))
+        corners = [np.hypot(a, b) for a in u for b in v]
+        nearest = float(np.hypot(np.clip(0.0, *u), np.clip(0.0, *v)))
+        z = float(self.model.door.get("handle_mid_z", self.model.door["closed_handle"][2]))
+        half = (self.model.handle_length + HANDLE_MOUNTS_M) / 2
+        return (nearest, float(max(corners))), (z - half, z + half)
+
+    def container_meets_handle(self, points):
+        """Holding: why the container, carried through the push's tool positions `points` (N, 3), could press on the
+        handle (it is within the handle's ring -- its span along the door, round the hinge -- at its height, by less
+        than CONTAINER_CLEARANCE_M), else "". 12-09 17:14 on the chair: a push whose container met the handle bar's
+        side pushed the door from 89 to 46 deg on the bar alone, and the container came out of the hand."""
+        if not self.container:
+            return ""
+        (lo, hi), (z_lo, z_hi) = self.handle_ring()
+        r = F.CONTAINER_M / 2 + F.CONTAINER_CLEARANCE_M
+        cs = np.array([container_centre(p, self.quat) for p in points])
+        rho = np.linalg.norm(cs[:, :2] - self.h[:2], axis=1)
+        inside = (rho + r > lo) & (rho - r < hi) & (cs[:, 2] + r > z_lo) & (cs[:, 2] - r < z_hi)
+        if not inside.any():
+            return ""
+        k = int(np.argmax(inside))
+        return (
+            f"the container would push the handle ({rho[k] * 100:.0f} cm from the hinge at z {cs[k, 2]:.2f}; the "
+            f"handle spans {lo * 100:.0f}-{hi * 100:.0f} cm from it, z {z_lo:.2f}-{z_hi:.2f})"
+        )
 
     def meets_door_everywhere(self, p0):
         """True when the push from tool position `p0` meets the door. The door is a slab from the hinge out to its free
@@ -396,11 +430,18 @@ class CloseGeometry:
                 )
             else:
                 sweep = self.sweep(radius, deg0)
-                hit = (
-                    (deg0, [(d, p - self.h) for d, p in sweep])
-                    if sweep is not None
-                    else (None, f"at {radius * 100:.0f} cm from the hinge the push would miss the door")
-                )
+                start = self.at(radius, deg0)
+                handle = sweep is not None and self.container_meets_handle([start] + [p for _, p in sweep])
+                if handle:  # drawn in across the handle? at the start's distance all the way round, if that clears it
+                    flat = self.sweep(radius, deg0, draw_in=False)
+                    if flat is not None and not self.container_meets_handle([start] + [p for _, p in flat]):
+                        sweep, handle = flat, ""
+                if handle:
+                    hit = (None, f"at {radius * 100:.0f} cm from the hinge {handle}")
+                elif sweep is None:
+                    hit = (None, f"at {radius * 100:.0f} cm from the hinge the push would miss the door")
+                else:
+                    hit = (deg0, [(d, p - self.h) for d, p in sweep])
             GEOMETRY_CACHE[key] = hit
         if hit[0] is None:
             return hit
@@ -527,7 +568,9 @@ def search_starts(planner, geos, heights, turns, st, fridge_boxes, p_now, route_
                     geo = geos[(z, yaw, pitch)]
                     goals, info = geo.goals(p_now, route_world, radius, via=False)
                     if goals is None:
-                        counts["no start clears the door"] += 1
+                        counts[
+                            "the container would push the handle" if "handle" in info else "no start clears the door"
+                        ] += 1
                         continue
                     start = info["start"]
                     if reach is not None and float(np.linalg.norm(start)) > reach:
