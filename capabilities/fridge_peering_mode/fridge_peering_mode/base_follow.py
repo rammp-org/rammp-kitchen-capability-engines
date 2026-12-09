@@ -179,6 +179,12 @@ DIRECT_PATH_Q = (
     (0.2593, 0.4212, -3.5204, -1.2378, -0.3938, 0.2857, 1.6974),
 )
 DIRECT_PATH_STANDOFF_M = 0.12  # the replay stops this far short of the grasp point along x
+# run 7: the can's grasp point (arm base) with the chair where the path was guided; the path's end
+# had the can between the fingers. The replay goes to its end, then a line by the can's offset
+# from this when that is over DIRECT_CORRECT_M (the line in from 12 cm met the wrist's
+# singularity, J6 ~0: J3 jumped 5 deg)
+DIRECT_PATH_CAN = (1.043, -0.006, 0.306)
+DIRECT_CORRECT_M = 0.015
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -936,8 +942,8 @@ class ApproachViews:
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
         path_q = path_q + _wrapped(path_q[0] - q0) - (path_q[0] - q0)  # on q0's turns
         tools = lv.cameras(path_q) @ T_cam_G
-        n = int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M))
-        n = max(2, n)
+        n = len(path_q)  # all of it (run 7)
+        p_out = tools[int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)) - 1][:3, 3]
         qs = np.vstack([q0, path_q[:n]])
         u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
         replay = timed_path(qs, u, max(1.0, 1.875 * float(u[-1]) / CARRY_JOINT_SPEED_RAD_S))
@@ -955,9 +961,16 @@ class ApproachViews:
             with self._labelled("line", "direct: the guided path"):
                 v._execute(replay, "direct: the guided path", speed_scale=1.0)
         q1 = np.asarray(arm.raw_joints(), dtype=float)
-        T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the straight-in's orientation, held
-        p_pre = T0[:3, 3].copy()
-        legs = [("direct: straight in", p_t, DIRECT_IN_SPEED_MPS)]
+        T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the lines' orientation, held
+        p_pre = p_out.copy()
+        delta = p_t - np.asarray(DIRECT_PATH_CAN, dtype=float)
+        log.info(
+            f"direct: at the guided path's end; the can {np.round(delta * 100, 1).tolist()} cm from "
+            f"where it was guided"
+        )
+        legs = []
+        if float(np.linalg.norm(delta)) > DIRECT_CORRECT_M:
+            legs = [("direct: to the can", T0[:3, 3] + delta, DIRECT_IN_SPEED_MPS)]
 
         def leg(label, p_goal, speed):
             q = np.asarray(arm.raw_joints(), dtype=float)
@@ -1005,13 +1018,18 @@ class ApproachViews:
             back()
             self._refused(f"missed the {item.cls} (the gripper closed at {pos:.2f})")
             return None
+        p_held = (lv.cameras(np.asarray(arm.raw_joints(), dtype=float)[None])[0] @ T_cam_G)[:3, 3]
         for label, p_goal, speed in (
-            ("direct: raise", p_t + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
+            ("direct: raise", p_held + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
             ("direct: straight out", p_pre + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
         ):
             why = leg(label, p_goal, speed)
             if why:
-                log.warning(f"direct: {why}: the arm holds the {item.cls} where it is")
+                log.warning(f"direct: {why}: out along the guided path reversed instead")
+                rev = back_along(replay, np.asarray(arm.raw_joints(), dtype=float))
+                if rev is not None and self.guard.measure(rev.q).ok:
+                    with self._labelled("back-out", "direct: out along the guided path"):
+                        v._execute(rev, "direct: out along the guided path", speed_scale=1.0)
                 break
         carried = self._carry(item)
         self._held = None if carried else item
