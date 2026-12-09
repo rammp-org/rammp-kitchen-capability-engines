@@ -109,17 +109,34 @@ def test_geometry_rotates_and_translates_with_the_microwave(oven, door):
 @pytest.mark.parametrize(
     "key,value",
     [
-        ("hinge", [0.5, 0.17, 0.1]),
         ("closed_normal", [0, 1, 0]),
         ("door_z", None),
-        ("door_z", [0.5, 0.8]),
         ("closed_grasp_pos", [np.nan, 0, 0]),
     ],
 )
-def test_stale_or_incomplete_registration_refused(oven, door, key, value):
+def test_invalid_saved_door_dimensions_refused(oven, door, key, value):
     door[key] = value
     with pytest.raises(world.InvalidGeometry):
         world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+
+
+@pytest.mark.parametrize(
+    "key,value,expected_height",
+    [
+        ("hinge", [0.5, 0.17, 0.1], 0.31),
+        ("door_z", [0.5, 0.8], 0.34),
+    ],
+)
+def test_saved_coordinate_offsets_keep_door_anchored_to_live_cavity(oven, door, key, value, expected_height):
+    # Saved hinge depth and absolute heights may belong to an earlier chair pose.
+    # The live cavity sets placement; saved dimensions still set the slab's size.
+    door[key] = value
+    box = world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+    assert box["position"] == pytest.approx([-0.2286, 0.1724, 0.105])
+    assert box["rpy_deg"] == pytest.approx([0, 0, 90])
+    assert box["dims"] == pytest.approx([0.04, 0.40, expected_height])
+    assert inside(box, [-0.2, 0.1724, 0.1])
+    assert not inside(box, [0.2, 0.15, 0.1])  # the slab stays outside the cavity
 
 
 def test_old_door_file_is_accepted_without_changing_timestamp(tmp_path):
