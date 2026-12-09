@@ -139,13 +139,14 @@ PARAMS = {
     "grab_cup_reach_max_m": 0.90,
 }
 GRAB_MODES = ("grasp", "view")
-# cuRobo's start-state test (RAMMP-CuRobo planner._colliding_boxes): a start is refused when one of
-# its spheres (pre_grasp.SPHERES, with their buffer) reaches into a box grown by the planner's
-# world_padding (RAMMP-CuRobo's default; gen_1_5's layers say padding_assumed_m 0.02). start_check
-# wants the spheres this much clear of it as well (the driver's hold, odometry between ticks); the
-# chair's own overrun is chair_fence.MARGIN_COLLISION_M of travel on top
+# cuRobo's start-state test (MotionGen.check_start_state: the constraint rollout, activation
+# distance 0; RAMMP-CuRobo planner._colliding_boxes makes the same test on the CPU): a start is
+# refused when one of its spheres (pre_grasp.SPHERES, their collision_sphere_buffer included)
+# reaches into a box grown by the planner's world_padding (RAMMP-CuRobo's default; gen_1_5's
+# planner.yaml keeps it, its layers say padding_assumed_m 0.02). collision_activation_distance
+# (0.03) is only a cost: it does not refuse a start. start_check makes this test and no stricter:
+# the chair stops chair_fence.MARGIN_COLLISION_M of travel short of where it fails
 CUROBO_PADDING_M = 0.02
-CUROBO_START_SLACK_M = 0.005
 
 
 class GrabRefused(Exception):
@@ -608,8 +609,8 @@ def _spheres(urdf: str):
 def start_check(item, front, cfg, above, urdf: str, forward):
     """check(q, b) -> (m, where): how far cuRobo's spheres (pre_grasp.SPHERES, the gripper locked
     open, with their buffer) at joints q are past what its start-state test for this grab needs:
-    CUROBO_PADDING_M + CUROBO_START_SLACK_M off the grab's boxes (curobo_boxes, as grab_selected
-    pushes them), the boxes moved b along `forward` toward the arm (the chair driven b). Negative:
+    CUROBO_PADDING_M off the grab's boxes (curobo_boxes, as grab_selected pushes them), the
+    boxes moved b along `forward` toward the arm (the chair driven b). Negative:
     cuRobo would refuse the grab's first plan from q, INVALID_START_STATE_WORLD_COLLISION. The
     spheres reach well past the gripper's hull (pre_grasp.TRUE_SIZE: the base link's ring 45 mm out
     across the jaw), so this is not the true-size clearance; it is the planner's verdict."""
@@ -618,7 +619,7 @@ def start_check(item, front, cfg, above, urdf: str, forward):
     sph = _spheres(urdf)
     boxes = curobo_boxes(item, front, cfg, above)
     u = np.asarray(forward, dtype=float)
-    need = CUROBO_PADDING_M + CUROBO_START_SLACK_M
+    need = CUROBO_PADDING_M
     held = {}
 
     def check(q, b):
@@ -636,7 +637,7 @@ def start_check(item, front, cfg, above, urdf: str, forward):
                 best, where = float(d[i]), f"{sph.links[i]} vs {box['name']}"
         return best - need, (
             f"{where} {best * 1000:.0f} mm in cuRobo's spheres (the grab's start needs "
-            f"{need * 1000:.0f}: world_padding + {CUROBO_START_SLACK_M * 1000:.0f})"
+            f"{need * 1000:.0f}: world_padding)"
         )
 
     return check

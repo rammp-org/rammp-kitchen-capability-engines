@@ -933,13 +933,15 @@ RIDE_HOLD = np.array([0.1644, -0.8040, 3.0090, -2.2344, -0.5465, 0.0297, 1.9710]
 
 def test_the_grabs_start_check_is_curobos_refusal_of_the_twins_drive_in_stop():
     start = sg.start_check(RIDE_CAN, RIDE_FRONT, CFG, None, URDF_TEXT, N)
-    need = sg.CUROBO_PADDING_M + sg.CUROBO_START_SLACK_M
     g, why = start(RIDE_HOLD, 0.391)
-    # the spheres 14 mm into the shelf padded by world_padding (cuRobo said 15), 19 short of need
-    assert g + need - sg.CUROBO_PADDING_M == pytest.approx(-0.0144, abs=0.002)
+    # the spheres 14 mm into the shelf padded by world_padding: cuRobo said 15. The test is
+    # cuRobo's own (world_padding, no slack): what it refuses, and no more
+    assert sg.CUROBO_PADDING_M == 0.02
+    assert g == pytest.approx(-0.0144, abs=0.002)
     assert "arm_robotiq_85_base_link vs fridge_peering_shelf_under" in why
+    assert "the grab's start needs 20: world_padding)" in why
     # 30 cm in the base link's ring is still outside the shelf's front: cuRobo starts from there
-    assert start(RIDE_HOLD, 0.30)[0] > 0.015
+    assert start(RIDE_HOLD, 0.30)[0] > 0.02
     # the true size at 39.1 cm: 39 mm over the estimated shelf (the twin: 48.6 over the real one,
     # 1 cm lower): the two disagree by the spheres' 53 mm reach past the hull across the jaw
     from fridge_peering_mode import pre_grasp as pg
@@ -966,8 +968,9 @@ def _ride_views(cfg=None, arm=None):
 
 
 def test_the_drive_in_stops_where_the_grabs_planner_starts():
-    """The ride check with the grab's start in it: the chair stops at 32 cm, not 40, and with
-    chair_fence's 3 cm margin short of that, cuRobo's spheres 2.3 cm off the padded shelf."""
+    """The ride check with the grab's start in it: the chair stops at 32 cm, not 40 (at 33 the
+    spheres are 20 mm off the shelf, on cuRobo's own threshold), and with chair_fence's 3 cm
+    margin short of that, cuRobo's spheres 2.3 cm clear of the padded shelf."""
     from fridge_peering_mode import approach as ap
     from fridge_peering_mode import chair_fence as cf
 
@@ -978,7 +981,7 @@ def test_the_drive_in_stops_where_the_grabs_planner_starts():
     assert "cuRobo's spheres" in ride.why and ride.b_max == pytest.approx(0.32)
     b_stop = ride.b_max - cf.MARGIN_COLLISION_M  # base_follow._session's b_goal
     start = sg.start_check(RIDE_CAN, RIDE_FRONT, CFG, None, URDF_TEXT, N)
-    assert start(RIDE_HOLD, b_stop)[0] + sg.CUROBO_START_SLACK_M == pytest.approx(0.023, abs=0.002)
+    assert start(RIDE_HOLD, b_stop)[0] == pytest.approx(0.023, abs=0.002)
     # where the grab's start passes, the true-size figure stands
     assert a._with_grab_start(RIDE_CAN, N, None)(true_size)(RIDE_HOLD, 0.0) == (
         0.04,
