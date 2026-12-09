@@ -455,11 +455,102 @@ def test_a_refused_way_to_the_intermediate_looks_again_from_the_least_shifted_lo
     assert a._relook("1.0 cm from arm_robotiq_85_left_finger_link vs fridge_peering_door")
     ((plan, label),) = executed
     assert np.allclose(plan.q[-1], c0.q) and v.lookat_chosen is c0  # the least shift
-    assert "back to the look-at with the least camera shift, the c0 goal" in label
+    assert "back to another look-at, the c0 goal" in label
     assert any("move [preview] look-at: to the c0 goal" in m for _, m in log.lines)
     assert not a._relook("fridge_peering_door")  # once per grab
     a._relooked, v.lookat_chosen = False, c0
     assert not a._relook("fridge_peering_door")  # none less shifted
+
+
+def _tied_lookats(arm, executed):
+    """Twin run 28's ranking (185af02): candidate 4 twice (two seeds, one camera pose), 6 and 2 all
+    0.05 m; 8 at 0.10. Candidate 4's first goal chosen."""
+    c4a = lvl.Goal("c4a", np.r_[0.0, 0.05, 0, 0, 0, 0, 0], 0.069, 0.38, 0.05, True)
+    c4b = lvl.Goal("c4b", np.r_[0.0, 0.06, 0, 0, 0, 0, 0], 0.081, 0.42, 0.05, True)
+    c6 = lvl.Goal("c6", np.r_[0.0, 0.04, 0, 0, 0, 0, 0], 0.067, 0.70, 0.05, True)
+    c2 = lvl.Goal("c2", np.r_[0.0, 0.03, 0, 0, 0, 0, 0], 0.066, 0.68, 0.05, True)
+    c8 = lvl.Goal("c8", np.r_[0.0, 0.02, 0, 0, 0, 0, 0], 0.068, 0.70, 0.10, True)
+    v = types.SimpleNamespace(
+        _arm=arm, _level=NoGoal(), _front=front(origin=(0.97, 0.0, 0.27)),
+        lookat_ranked=[(c4a, 4, None, None), (c4b, 4, None, None), (c6, 6, None, None),
+                       (c2, 2, None, None), (c8, 8, None, None)],
+        lookat_chosen=c4a, _lookat_speed_scale=lambda: 0.5,
+        _execute=lambda plan, label, speed_scale=None: executed.append((plan, label)),
+    )  # fmt: skip
+    return v, c6
+
+
+def test_a_tie_on_camera_shift_looks_again_from_the_next_candidate_not_the_same_one(fake_body):
+    """Twin run 28: the ride from candidate 4's line was refused at the door; the re-look goes to
+    candidate 6 (tied on 0.05 m, ranked next among other camera poses), not candidate 4's other
+    seed (the same camera pose: the line holds its orientation) nor 8 (more shifted)."""
+    from test_approach import CFG
+
+    raw, arm, log = guarded(fake_body)
+    executed = []
+    v, c6 = _tied_lookats(arm, executed)
+    a = object.__new__(bf.ApproachViews)
+    a._v, a._log, a._own_cfg, a._relooked = v, Log(), CFG, False
+    assert a._relook("arm_bracelet_link vs fridge_peering_door 23 mm in cuRobo's spheres")
+    ((plan, label),) = executed
+    assert np.allclose(plan.q[-1], c6.q) and v.lookat_chosen is c6
+    assert "back to another look-at, the c6 goal" in label
+
+
+def test_a_ride_refused_at_the_fridge_runs_the_approach_again_from_the_other_look_at(
+    fake_body, monkeypatch
+):
+    """The session: the line from the look-at clears, but the arm riding with the chair meets the
+    door (cuRobo's spheres, the grab's start test) before the grab reaches the item: once, back to
+    the next look-at and the whole approach again from there; refused again, nothing more."""
+    from test_approach import CFG
+
+    raw, arm, log = guarded(fake_body)
+    raw.ee_state = lambda: types.SimpleNamespace(position=(0.5, 0.0, 0.4), orientation=(0, 0, 0, 1))
+    executed, rides = [], []
+    v, c6 = _tied_lookats(arm, executed)
+    v._lookup = lambda a, b: np.eye(4)
+    v._cfg = {}
+    line = types.SimpleNamespace(s_end=0.38, at=lambda s: np.array([0.5, 0.0, 0.4]))
+    monkeypatch.setattr(bf.ap, "intermediate_line", lambda *a: (line, ""))
+    monkeypatch.setattr(bf.ap, "chair_room", lambda *a: (0.4, "approach_base_max_m"))
+    monkeypatch.setattr(bf.ap, "chair_yaw_ok", lambda *a: "")
+    monkeypatch.setattr(bf.ap, "pregrasp_b", lambda *a: 0.38)
+    q = np.zeros(7)
+    monkeypatch.setattr(
+        bf.ap, "corridor", lambda *a, **k: types.SimpleNamespace(
+            ok=True, s_max=0.38, joints=[(0.0, q), (0.38, q + 0.1)], min_clear=0.03, where="",
+            why="")
+    )  # fmt: skip
+
+    def ride_check(q, b, clearance, min_clear):
+        rides.append(v.lookat_chosen.name)
+        why = "arm_bracelet_link vs fridge_peering_door 23 mm in cuRobo's spheres 0.0 cm"
+        return types.SimpleNamespace(b_max=0.0, why=why, min_clear=0.0, where="")
+
+    monkeypatch.setattr(bf.ap, "ride_check", ride_check)
+
+    class Corridor:
+        def __init__(self, *a, **k):
+            self.ik, self.clearance = None, None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bf, "SimCorridor", Corridor)
+    a = object.__new__(bf.ApproachViews)
+    a._v, a._log, a._own_cfg, a._io = v, Log(), CFG, None
+    a.p = bf.ap.ApproachParams(base_enabled=True)
+    a.base_frame, a.min_clear, a.forearm = "base_link", 0.02, ()
+    a.guard = types.SimpleNamespace(forearm_goal_m=0.045)
+    a._target = lambda item: (np.array([0.9, 0.0, 0.4]), None)
+    a._window = lambda item, fwd, room, above: (0.0, 0.22, "")
+    a._with_grab_start = lambda item, fwd, above: (lambda c: c)
+    item = Item("food_container_1", "food container", 0.9, (0.9, 0.0, 0.4), (0.1, 0.15, 0.08),
+                0.2, 0.0, 0.0, -0.04, (0, 0, 1, 1), 0)  # fmt: skip
+    assert a.grab(item) is None
+    assert rides == ["c4a", "c6"] and len(executed) == 1
+    assert "meets the fridge before the grab reaches" in a._v.grab_why
 
 
 def test_joint_paths_end_where_asked_and_move_first_joints_first():

@@ -655,10 +655,15 @@ class ApproachViews:
         return self._session(item)
 
     def _relook(self, why: str) -> bool:
-        """Once per grab, when the way to the intermediate is refused for the fridge's boxes:
-        back to a less-shifted look-at goal (arm_views' ranking: the least camera shift, then its
-        rank), by a checked joint plan, for the line from there (twin a11a104: from the look-at
-        shifted 10 cm to the hinge side the line passed 1.0 cm from the door). True if it moved."""
+        """Once per grab, when the way to the intermediate or the ride with the chair is refused
+        for the fridge's boxes: back to another look-at camera pose no more shifted than this one
+        (arm_views' ranking: the least camera shift, then its rank; ties included, a goal of the
+        same candidate left out: the line holds the camera's orientation, which the candidate
+        sets), by a checked joint plan, for the line from there. Twin a11a104: from the look-at
+        shifted 10 cm to the hinge side the line passed 1.0 cm from the door; twin run 28
+        (185af02): candidate 4 tied candidate 6 on 0.05 m and ranked first, and the ride from its
+        line had the bracelet 23 mm off the door in cuRobo's spheres; candidate 6's line works
+        (run 26). True if it moved."""
         from . import level as lvl
         from .obstacles import fridge_boxes
 
@@ -667,10 +672,16 @@ class ApproachViews:
         if getattr(self, "_relooked", True) or cur is None or "fridge_peering_" not in why:
             return False
         self._relooked = True
-        less = [g for g, *_ in getattr(v, "lookat_ranked", []) if g.shift < cur.shift - 1e-6]
-        if not less:
+        ranked = getattr(v, "lookat_ranked", [])
+        k_cur = next((k for g, k, *_ in ranked if g is cur), None)
+        others = [
+            g
+            for g, k, *_ in ranked
+            if g is not cur and (k_cur is None or k != k_cur) and g.shift <= cur.shift + 1e-6
+        ]
+        if not others:
             return False
-        g = min(less, key=lambda g: g.shift)  # min is stable: the best ranked at that shift
+        g = min(others, key=lambda g: g.shift)  # min is stable: the best ranked at that shift
         plan = lvl.plan_lookat(
             v._arm, v._level, None, None, v._arm.raw_joints(), fridge_boxes(v._front, self._cfg),
             v._lookat_speed_scale(), log, free_ik=False, goals=[g], curobo_ik=False,
@@ -678,7 +689,7 @@ class ApproachViews:
         if not plan.success:
             log.info(f"approach: no checked move back to {lvl.goal_text(g)}: {plan.message}")
             return False
-        label = f"approach: back to the look-at with the least camera shift, {lvl.goal_text(g)}"
+        label = f"approach: back to another look-at, {lvl.goal_text(g)}"
         log.info(f"{label}: the way to the intermediate was refused ({why})")
         with self._labelled("plan", label):
             v._execute(plan, label, v._lookat_speed_scale())
@@ -844,6 +855,8 @@ class ApproachViews:
             )
         )
         if self.p.base_enabled and b_goal < b_need:
+            if b_ready >= b_need and self._relook(ride.why):
+                return self._session(item)  # the line and the ride from the other look-at
             why = (
                 f"the grab reaches {item.item_id} only with the chair {b_need * 100:.0f} cm in, "
                 f"past the pre-grasp distance ({b_ready * 100:.0f} cm)"

@@ -273,9 +273,11 @@ hooks in `node.py` and `shelf_view._grab`.
   `test_body_layers.py`): candidate 4 (5 cm shift, J1 held, 22 deg), 6.9 cm from the forearm and
   57 mm from the bracket; candidate 0's goals are 4.6 and 5.3 cm from the forearm; candidates 1,
   3, 5 and 7 (1.4 to 3.9 cm) are dropped. From candidate 4 the line to can_1 is clear and passes
-  the guard. Should the line and every planned move to the intermediate still be refused for the
-  fridge's boxes, the arm goes back once, by a checked joint plan, to the look-at goal with the
-  least camera shift and the approach starts again from there (logged). The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
+  the guard. Should the line and every planned move to the intermediate, or the ride with the
+  chair, still be refused for the fridge's boxes, the arm goes back once, by a checked joint plan,
+  to the best-ranked goal of another candidate no more shifted (a tie included: twin run 28,
+  candidates 4 and 6 both 0.05 m, the ride from 4's line refused at the door, 6's line clear in
+  run 26) and the approach starts again from there (logged). The pan twitches are checked; home is cuRobo's `plan_to_joints` to `home_joints_rad`, checked, instead of the
   driver's preset; the back-off is to a local IK goal. Every path is checked with its
   free-spinning joints stepping the short way from point to point, as the driver turns them, and a
   step near half a turn (over 170 deg) is refused (twin c904d3b: the sim's IK gave the line's end
