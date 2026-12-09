@@ -1038,7 +1038,7 @@ class ApproachViews:
         fwd = ap.forward_in(T_base_S[:3, :3].T)
         grec = JointRecorder(arm, log)
         try:
-            got = self._grab_here(item, fwd, 0.0, grec)
+            got = self._grab_here(item, fwd, 0.0, grec, refine_ok=False)
         except EngineError as exc:
             if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
                 [(r[0], r[1]) for r in grec.rec]
@@ -2200,7 +2200,7 @@ class ApproachViews:
 
         return wrap
 
-    def _grab_here(self, item, fwd, b, recorder=None):
+    def _grab_here(self, item, fwd, b, recorder=None, refine_ok=True):
         """The last look (the wrapped Views' refine_item, when it has one), then its grab
         (shelf_grab with grab_mode "grasp") from where the arm is, the chair b forward: the held
         front and the item moved -b along the chair's forward axis, as the arm sees them now. The
@@ -2210,7 +2210,9 @@ class ApproachViews:
             d = -b * np.asarray(fwd, dtype=float)
             v._front = ap.shifted_front(v._front, d)
             item = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
-        refine = getattr(v, "refine_item", None)
+        # run 12: from the direct route's end the last look saw the can cut by the image's edge,
+        # 7.9 cm off the scan's (consistent run to run): the direct route grabs on the scan's
+        refine = getattr(v, "refine_item", None) if refine_ok else None
         if refine is not None:
             self.aimed = self._aim(item)  # the last look with the item in the middle of the frame
         if refine is None:
