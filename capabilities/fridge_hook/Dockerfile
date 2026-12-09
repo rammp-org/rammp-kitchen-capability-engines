@@ -55,7 +55,7 @@ ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 
 # ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's line-up guide): the RammpUI-styled frames
 # of the line-up guide (ui_line_up, line_up.py). Its dependencies are already here: numpy (the base), OpenCV and
-# Pillow (Ultralytics'), so none are installed with it (pip's opencv-python-headless would shadow the system cv2)
+# Pillow (Ultralytics' opencv-python 4.11 and pillow, which shadow the system cv2), so none are installed with it
 RUN pip install --no-cache-dir --no-deps \
     https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
 # glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
