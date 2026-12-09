@@ -35,6 +35,7 @@ import rammp_arm
 
 from . import annotate, pan
 from . import items as itm
+from .shelf_grab import shown_name
 from .shelf_view import EXIT, GRAB, SCANNING
 
 STOP_ID = "stop"
@@ -458,7 +459,7 @@ class ShelfFeed:
             for item in screen.items:
                 box = on.get(item.item_id)
                 if box is not None:
-                    boxes.append(annotate.Box(box, item.cls, item.item_id == screen.selected))
+                    boxes.append(annotate.Box(box, shown_name(item), item.item_id == screen.selected))
             T = K = None
         elif T is None and screen.items and info is not None:
             T = self._T_cam_S(image)
@@ -469,7 +470,7 @@ class ShelfFeed:
             for item in screen.items:
                 box = itm.project_box(item, self._front, T, K)
                 if box is not None:
-                    boxes.append(annotate.Box(box, item.cls, item.item_id == screen.selected))
+                    boxes.append(annotate.Box(box, shown_name(item), item.item_id == screen.selected))
         return annotate.Overlay(
             boxes=tuple(boxes),
             title=screen.title,

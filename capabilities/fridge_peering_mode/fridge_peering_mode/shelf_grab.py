@@ -241,6 +241,15 @@ def route_of(item) -> str | None:
     return ROUTES.get(item.cls)
 
 
+# what the user sees on an item's box: the grab it gets, not only its class (Alex 12-09: "it just
+# says cup and idk if its doing blue handle pickup or cup pickup until it goes for it")
+SHOWN = {CUP: "cup: blue handle"}
+
+
+def shown_name(item) -> str:
+    return SHOWN.get(route_of(item), item.cls)
+
+
 def heading(front) -> np.ndarray:
     """The line in: level, along the fridge's normal (into it)."""
     return front_axes(front)[0]
