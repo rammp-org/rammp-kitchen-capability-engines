@@ -102,25 +102,45 @@ class Verdict:
     dense: np.ndarray | None = None  # the path as checked (densified)
 
 
-def why_not(e: Entry, lv, q_now, target, p_start, cands, boxes, speed_scale, max_joint,
-            joint_tol, tol_m, tol_rad) -> Verdict:  # fmt: skip
-    """See the module's note. `lv` this run's level.Level; `cands` this run's candidates."""
+def why_not_start(e: Entry, q_now, speed_scale, max_joint, joint_tol) -> str:
+    """The checks needing no fridge front (start, speed; lookat_early.py sends on them alone, the
+    front's SAM 3 still working): '' or why not."""
     q = np.asarray(e.plan.q, dtype=float)
     if q.ndim != 2 or len(q) < 2:
-        return Verdict("no path kept")
+        return "no path kept"
     off = float(np.max(np.abs(np.asarray(q_now, dtype=float) - q[0])))
     if off > joint_tol:
-        return Verdict(
+        return (
             f"the arm is {math.degrees(off):.1f} deg from its start on a joint (at most "
             f"{math.degrees(joint_tol):.1f})"
         )
     if abs(float(speed_scale) - e.speed_scale) > 1e-9:
-        return Verdict(f"the speed scale is {speed_scale:.3f}, it ran at {e.speed_scale:.3f}")
+        return f"the speed scale is {speed_scale:.3f}, it ran at {e.speed_scale:.3f}"
     turn = float(np.max(np.abs(q - q[0])))
     if turn > max_joint:
-        return Verdict(
-            f"a joint turns {math.degrees(turn):.0f} deg, more than lookat_max_joint_deg"
-        )
+        return f"a joint turns {math.degrees(turn):.0f} deg, more than lookat_max_joint_deg"
+    return ""
+
+
+def run_scale(plan, joint_speed: float, base: float) -> tuple[float, float]:
+    """(the speed scale the look-at's move runs at, its largest joint's planned peak (rad/s)): the
+    peak at joint_speed (lookat_joint_speed_rad_s; at most the driver's 1.0, the plan's own
+    limits), else (0, or one point) `base`, lookat_speed's."""
+    q, t = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float)
+    if joint_speed <= 0.0 or len(t) < 2:
+        return base, 0.0
+    peak = float(np.max(np.abs(np.diff(q, axis=0)) / np.maximum(np.diff(t), 1e-6)[:, None]))
+    return min(1.0, joint_speed / max(peak, 1e-6)), peak
+
+
+def why_not(e: Entry, lv, q_now, target, p_start, cands, boxes, speed_scale, max_joint,
+            joint_tol, tol_m, tol_rad) -> Verdict:  # fmt: skip
+    """See the module's note. `lv` this run's level.Level; `cands` this run's candidates."""
+    q = np.asarray(e.plan.q, dtype=float)
+    why = why_not_start(e, q_now, speed_scale, max_joint, joint_tol)
+    if why:
+        return Verdict(why)
+    off = float(np.max(np.abs(np.asarray(q_now, dtype=float) - q[0])))
     d_t = float(np.linalg.norm(np.asarray(target, dtype=float) - e.target))
     if d_t > tol_m:
         return Verdict(f"the target moved {d_t * 100:.1f} cm (at most {tol_m * 100:.1f})")

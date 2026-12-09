@@ -61,6 +61,7 @@ from . import handle_label, pan, poses, shelf_grab
 from . import items as itm
 from . import level as lvl
 from . import lookat_cache as lc
+from . import lookat_early as le
 from . import twitch as tw
 from .body_layers import densify
 from .move_guard import START_TOL_RAD as GUARD_START_TOL_RAD
@@ -620,6 +621,8 @@ class _ArmMoves:
         self.lookat_cache_tol = math.radians(float(c.get("lookat_cache_tol_deg", lc.TOL_DEG)))
         held = getattr(engine, "fpm_lookat_cache", None)
         self._lookat_cache = held if isinstance(held, lc.Cache) else None
+        early = getattr(engine, "fpm_lookat_early", None)  # sent at the front's capture
+        self._early = early if isinstance(early, le.Early) else None
         self._lookat_k = None  # the candidate the look-at went to (lookat_candidates' index)
         self.pan_twitch = bool(c.get("pan_twitch", False))  # twitch.py
         self._level = self._twitch = None
@@ -1035,7 +1038,7 @@ class _ArmMoves:
         def lap(name):
             nonlocal t
             now = time.monotonic()
-            times[name] = now - t
+            times[name] = times.get(name, 0.0) + now - t
             t = now
 
         self.setup()
@@ -1046,7 +1049,16 @@ class _ArmMoves:
             raise refused("look at the fridge: no target")
         target, source = self.lookat_target
         target = np.asarray(target, dtype=float)
+        cacheable = self._lookat_cacheable()
+        boxes = fridge_boxes(self._front, self._cfg) if cacheable else ()
+        early, self._early = self._early, None  # the session's first look-at only
+        plan = None
+        if early is not None and early.decided() not in ("ready", "not sent"):
+            plan = self._lookat_early(early, target, cacheable, boxes)
+            lap("move")
         p0 = self._lookup(rammp_arm.FRAME, self.camera_frame)[:3, 3]
+        if plan is not None:  # the move is done: the camera it started from
+            p0 = early.p0
         self._log.info(
             f"look-at: target ({target[0]:.3f}, {target[1]:.3f}, {target[2]:.3f}) from {source}; "
             f"camera at ({p0[0]:.3f}, {p0[1]:.3f}, {p0[2]:.3f}), "
@@ -1057,9 +1069,9 @@ class _ArmMoves:
             p0, target, up=itm.front_basis(self._front)[1][:, 2], max_shift=self.lookat_max_shift
         )
         start = self._arm.raw_joints()
-        cacheable = self._lookat_cacheable()
-        boxes = fridge_boxes(self._front, self._cfg) if cacheable else ()
-        plan = self._lookat_cached(cands, target, p0, start, boxes) if cacheable else None
+        sent = plan is not None
+        if not sent and cacheable:
+            plan, _ = self._lookat_cached(cands, target, p0, start, boxes)
         kept = plan is not None
         if kept:
             start = plan.q[0]
@@ -1073,7 +1085,8 @@ class _ArmMoves:
         lap("plan")
         self._lookat_start = np.asarray(start, dtype=float).copy()
         try:
-            self._execute(plan, "look at the fridge", self._lookat_run_scale(plan))
+            if not sent:
+                self._execute(plan, "look at the fridge", self._lookat_run_scale(plan))
         except EngineError:
             if kept:  # the driver refused it: planned afresh next time
                 self._lookat_cache.clear()
@@ -1140,14 +1153,65 @@ class _ArmMoves:
         )
         return [dataclasses.replace(i, lateral=float(i.lateral) - s / 2.0) for i in found]
 
-    def _lookat_cached(self, cands, target, p0, start, boxes):
-        """The kept look-at's plan (lookat_cache.py; lookat_cache) when it is still this look-at
-        (lookat_cache.why_not) and the move guard passes its whole path (measured and remembered:
-        the check at send is this one), else None, why logged: the full look-at follows. Nothing
+    def _lookat_early(self, early, target, cacheable, boxes):
+        """The look-at sent at the front's capture (lookat_early.py), checked on the measured
+        front before the scan uses it: lookat_cache.why_not from where it started. Agrees: waited
+        out, its plan returned (nothing planned or sent). Disagrees (or held by the node's quick
+        check): held, back to its start by a guarded cuRobo plan, None (the full look-at
+        follows). A driver failure: refused, as the look-at's own."""
+        why = early.why if early.state == "held" else ""
+        plan = None
+        if not why and not (cacheable and self._lookat_cache.entry is early.entry):
+            why = "the look-at is not the kept one's (not cacheable, or the kept plan changed)"
+        if not why:
+            cands = poses.lookat_candidates(
+                early.p0, target, up=itm.front_basis(self._front)[1][:, 2],
+                max_shift=self.lookat_max_shift,
+            )  # fmt: skip
+            plan, why = self._lookat_cached(
+                cands, target, early.p0, early.start_q, boxes, checked=True
+            )
+        if plan is not None:
+            t0 = time.monotonic()
+            state = early.wait()
+            if state == "done":
+                self._log.info(
+                    f"look-at early: the measured front agrees; the move sent at the front's "
+                    f"capture waited out {time.monotonic() - t0:.2f} s (it took "
+                    f"{early.ended_at - early.sent_at:.2f} s)"
+                )
+                return plan
+            if state == "failed":
+                self._lookat_cache.clear()
+                raise refused(f"look at the fridge: {early.why}")
+            why = early.why or state
+        early.hold(f"the measured front disagrees: {why}")
+        early.wait()
+        self._ctx.checkpoint()  # a cancel held it: a cancel
+        if early.state == "failed":
+            self._lookat_cache.clear()
+            raise refused(f"look at the fridge: {early.why}")
+        self._log.warning(
+            f"look-at early: held ({early.why}): back to where it started, then the full look-at"
+        )
+        if early.sent and not self._arm.go_to_joint_config(
+            early.start_q, label="look-at: back to its start (held)"
+        ):
+            raise refused(
+                f"look at the fridge: held ({early.why}), and no way back to its start: "
+                f"{getattr(self._arm, 'last_error', '')}"
+            )
+        return None
+
+    def _lookat_cached(self, cands, target, p0, start, boxes, checked=False):
+        """(the kept look-at's plan, '') (lookat_cache.py; lookat_cache) when it is still this
+        look-at (lookat_cache.why_not) and the move guard passes its whole path (measured and
+        remembered: the check at send is this one; `checked`: lookat_early's guard checked it
+        before it was sent), else (None, why), why logged: the full look-at follows. Nothing
         planned, nothing ranked."""
         e = self._lookat_cache.entry
         if e is None:
-            return None
+            return None, "nothing kept"
         self._ctx.checkpoint()
         t0 = time.monotonic()
         v = lc.why_not(
@@ -1155,7 +1219,9 @@ class _ArmMoves:
             self.lookat_max_joint, min(self.lookat_home_tol, GUARD_START_TOL_RAD),
             self.lookat_cache_tol_m, self.lookat_cache_tol,
         )  # fmt: skip
-        if not v.why:
+        if not v.why and checked:
+            v.notes += "; the body check before it was sent"
+        elif not v.why:
             self._ctx.checkpoint()
             got = self._arm.guard.measure(np.asarray(e.plan.q, dtype=float), remember=True)
             if not got.ok:
@@ -1165,7 +1231,7 @@ class _ArmMoves:
         dt = time.monotonic() - t0
         if v.why:
             self._log.info(f"look-at: the kept plan not used ({v.why}): the full look-at")
-            return None
+            return None, v.why
         e.uses += 1
         self.lookat_chosen, self.lookat_ranked, self._lookat_k = e.chosen, list(e.ranked), e.k
         self._log.info(
@@ -1173,7 +1239,7 @@ class _ArmMoves:
             f"{dt:.2f} s: {v.notes}; no goal ranking, no cuRobo (the full plan took "
             f"{e.plan_s:.2f} s)"
         )
-        return e.plan
+        return e.plan, ""
 
     def _lookat_cacheable(self) -> bool:
         """lookat_cache on, the node's Cache held, and the look-at guarded (a GuardedArm with its
@@ -1216,13 +1282,10 @@ class _ArmMoves:
         lookat_joint_speed_rad_s (at most the driver's 1.0: the plan's own limits), else (0)
         _lookat_speed_scale's. Logged."""
         base = self._lookat_speed_scale()
-        if self.lookat_joint_speed <= 0.0:
+        scale, peak = lc.run_scale(plan, self.lookat_joint_speed, base)
+        if peak <= 0.0:
             return base
-        q, t = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float)
-        if len(t) < 2:
-            return base
-        peak = float(np.max(np.abs(np.diff(q, axis=0)) / np.maximum(np.diff(t), 1e-6)[:, None]))
-        scale = min(1.0, self.lookat_joint_speed / max(peak, 1e-6))
+        t = np.asarray(plan.t, dtype=float)
         self._log.info(
             f"look-at: run at speed scale {scale:.3f} ({float(t[-1]) / scale:.1f} s): its largest "
             f"joint peaks at {peak * scale:.2f} rad/s (lookat_joint_speed_rad_s "

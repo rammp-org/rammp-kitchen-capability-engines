@@ -54,6 +54,16 @@ AT_GOAL_RAD = 0.002
 CUROBO_IK = "(cuRobo IK goal, checked)"  # the log's mark on a plan_to_pose plan sent
 
 
+def session_guard(cfg, log) -> MoveGuard:
+    """The approach session's guard (base_follow.ApproachViews; lookat_early's, before the session):
+    the chair, its user and the forearm box approach_forearm_box_m."""
+    return MoveGuard(
+        log,
+        forearm=body_layers.forearm_boxes(cfg["approach_forearm_box_m"]),
+        forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
+    )
+
+
 class MoveRefused(Exception):
     """A move the guard did not send: why in the message."""
 

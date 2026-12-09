@@ -147,6 +147,7 @@ params:
   lookat_backoff_m: 0.1
   lookat_level: true
   lookat_cache: true
+  lookat_early: true
   lookat_cache_tol_m: 0.01
   lookat_cache_tol_deg: 2.0
   grab_execute: true

@@ -1003,13 +1003,9 @@ class ApproachViews:
         self.aimed = None  # the aim move before the last look (reversed on the way back)
         # every arm move from here on (the look-at, its twitches, the approach, the grab, home)
         # through one guard (move_guard): checked against the chair and its user, and logged
-        from .move_guard import GuardedArm, MoveGuard
+        from .move_guard import GuardedArm, session_guard
 
-        self.guard = MoveGuard(
-            log,
-            forearm=self.forearm,
-            forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
-        )
+        self.guard = session_guard(cfg, log)
         if not isinstance(views._arm, GuardedArm):
             speed = float(cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE))
             views._arm = GuardedArm(views._arm, self.guard, speed_scale=speed)

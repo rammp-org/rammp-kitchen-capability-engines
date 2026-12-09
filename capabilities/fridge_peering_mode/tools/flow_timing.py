@@ -68,10 +68,10 @@ from fridge_peering_mode.items import Item  # noqa: E402
 CODE = {
     "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
     "twitch_background": True,  # the twitch's cuRobo checks in its thread (Twitcher.prepare)
+    "lookat_early": True,  # lookat_early.py: a kept look-at sent at the front's capture
 }
 # what is not the code's: Alex's calls still open, for what-if runs (run(opts=)); off by default
 WHAT_IF = {
-    "lookat_overlap": False,  # the look-at starts at the front's capture, before SAM 3 answers
     "near_person_mps": None,  # the move out's tool speed near the person (routes.Pace's 0.12)
 }
 LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
@@ -122,7 +122,7 @@ LATENCY = {
     ),
     "lookat_points": Lat(31, "measured", "log: the look-at trajectory's points (31)"),
     "front_capture": Lat(
-        0.3, "assumed", "the front's SAM 3 image taken this long into front_measure"
+        0.5, "computed", "front_measure's 15 depth frames (front_check_frames) at 30 Hz"
     ),
     "settle": Lat(0.30, "measured", "log scan times: settle 0.30-0.31"),
     "sam3_detect": Lat(2.24, "measured", "log scan times: detect 1.76-2.66 s (sam3_wait ~1)"),
@@ -581,6 +581,7 @@ class ScanViews:
         self.lookat_joint_speed = float(cfg.get("lookat_joint_speed_rad_s", 0.0))
         self.curobo_speed = float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
         self.kept = kept
+        self.early_at = None  # lookat_early: when the kept look-at was sent (the front's capture)
 
     def _execute(self, plan, label, speed_scale=None, monitor=None):
         res = self._arm.execute_joint_trajectory(
@@ -601,10 +602,20 @@ class ScanViews:
 
     def scan(self):
         L = self.lat
-        t_look = CLOCK.now()
         phase("look-at: setup, world", L["lookat_setup"].s, "compute")
+        n = int(L["lookat_points"].s)
+        if self.early_at is not None:  # lookat_early: sent at the front's capture, checked now
+            phase("look-at: the front checks the move sent early", n * L["body_check_per_pt"].s,
+                  "compute")  # fmt: skip
+            end = self.early_at + n * L["body_check_per_pt"].s + self.lookat_move_s()
+            TL.span(
+                "lookat_early", "look-at: sent at the front's capture", self.early_at, end, "arm"
+            )
+            phase("look-at: the rest of the early move", max(0.0, end - CLOCK.now()), "arm")
+            self._raw.q = self.lookat_q.copy()
+            self._scan_rest()
+            return list(self._items)
         if self.kept:  # lookat_cache: why_not and the guard's body check of the kept path
-            n = int(L["lookat_points"].s)
             phase("look-at: the kept plan verified", n * L["body_check_per_pt"].s, "compute")
         elif self.opts["lookat_lazy"]:  # arm_views._lookat_attempts: candidate 0 ranked first
             n = LOOKAT_CANDIDATES
@@ -614,15 +625,16 @@ class ScanViews:
             phase("look-at: plan (goal search)", L["lookat_rank"].s, "compute")
             phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
         phase("look-at: move", self.lookat_move_s(), "arm")
-        if self.opts.get("lookat_overlap"):  # what-if: the front's SAM 3 went on meanwhile
-            rest = L["front_measure"].s - L["front_capture"].s - (CLOCK.now() - t_look)
-            phase("look-at: the front's SAM 3 (overlapped)", max(0.0, rest), "perception")
         self._raw.q = self.lookat_q.copy()
+        self._scan_rest()
+        return list(self._items)
+
+    def _scan_rest(self):
+        L = self.lat
         phase("scan: settle", L["settle"].s, "arm")
         phase("scan: SAM 3 detect", L["sam3_detect"].s, "perception")
         phase("scan: depth, items", L["scan_items"].s, "perception")
         TL.mark("shelf view: rows", "compute")
-        return list(self._items)
 
     def prepare(self, rows, order):
         self._rows = list(rows)
@@ -961,6 +973,7 @@ SCENARIOS = (
     Scenario(
         "can: failed after the push, Retry", "can_1", outcomes=("fail",), choices=(sv.RETRY,)
     ),  # fmt: skip
+    Scenario("can, the node's next run (look-at kept)", "can_1", lookat_kept=True),
 )
 
 
@@ -1090,7 +1103,12 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         TL.mark("base SHARED", "node")
         clock.advance(L["base_shared"].s)
         TL.mark("front measure (SAM 3)", "perception")
-        clock.advance(L["front_capture"].s if opts["lookat_overlap"] else L["front_measure"].s)
+        if opts["lookat_early"] and scn.lookat_kept:  # lookat_early: sent at the capture
+            clock.advance(L["front_capture"].s)
+            views.early_at = clock.now()
+            clock.advance(L["front_measure"].s - L["front_capture"].s)
+        else:
+            clock.advance(L["front_measure"].s)
         out = sv.ShelfView(a, user, sv.Settings(redetect=False)).run()
         p.cache.draw()
         tl.end("main")

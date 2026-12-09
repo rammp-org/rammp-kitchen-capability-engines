@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover
         pass
 
 
-from . import body_layers, lookat_cache, obstacles, poses, shelf_grab
+from . import body_layers, lookat_cache, lookat_early, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
 from .arm_views import VIEWS, Scanner
@@ -243,6 +243,10 @@ PARAMS = {
     # same candidate and lookat_cache_tol_deg (deg) off the target, every fridge box within
     # lookat_cache_tol_m, the tool clear of them and the move guard passes its path; else planned
     "lookat_cache": True,
+    # lookat_early.py (Alex 12-09): the kept look-at sent once the front's frames are captured,
+    # while its SAM 3 works; the measured front checks it (lookat_cache's checks) before the scan
+    # uses it, a disagreement holds it (then back to its start and the full look-at)
+    "lookat_early": True,
     "lookat_cache_tol_m": 0.01,
     "lookat_cache_tol_deg": 2.0,
     "grab_execute": True,
@@ -833,6 +837,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         self.fpm_front = None if self.mock else FrontTracker(self, self.fpm_cfg)
         # the guarded look-at's trajectory, kept for the next run (lookat_cache.py)
         self.fpm_lookat_cache = lookat_cache.Cache()
+        self.fpm_lookat_early = None  # this run's lookat_early.Early (sent at the front's capture)
         # The base's endpoints are made once, here (the MIB's docs: re-made ones may never match)
         use_base = self.fpm_cfg["base_shared"] and not self.mock
         self.fpm_base = SharedBase(self, self.fpm_cfg) if use_base else None
@@ -959,6 +964,10 @@ class Capability(UiGoalRetry, CapabilityEngine):
             out["timing"] = {"base_s": round(t_base, 2), "front_hold_s": round(t_front, 2)}
             return out
         finally:
+            early, self.fpm_lookat_early = self.fpm_lookat_early, None
+            if early is not None:  # the arm still before anything else lets go
+                early.hold("the run ended")
+                early.wait()
             self.fpm_front.hold_for_run(None)
             if self._fpm_base_held:  # not handed back: a grab, a stop, a failure -> IDLE
                 self._fpm_base_held = False
@@ -1001,19 +1010,77 @@ class Capability(UiGoalRetry, CapabilityEngine):
             )
             measure = FrontMeasure(self, cfg, self.fpm_sam3, tf, log, ctx.cancelled)
             prior = self.fpm_front.prior()
-            front, report = measure.measure(robot_axes(fwd, up), prior)
+            early = self._fpm_early_lookat(ctx, tf)
+            fire = None if early is None else early.fire
+            front, report = measure.measure(robot_axes(fwd, up), prior, on_captured=fire)
+            if early is not None and measure.late_ms is not None and early.decided() != "not sent":
+                early.hold(
+                    f"SAM 3's frame came {measure.late_ms:.0f} ms after the frames it was sent "
+                    f"on: the arm may be in it"
+                )
+                early.wait()
+                log.warning("shelf view: the front measured again, the arm still")
+                front, report = measure.measure(robot_axes(fwd, up), prior)
         except MeasureError as e:
+            early = self.fpm_lookat_early
+            moved = early is not None and early.sent
+            if moved:
+                early.hold(f"no front: {e}")
+                early.wait()
             ctx.checkpoint()  # a cancel is a cancel
             log.warning(f"shelf view: no fridge front: {e}; measured {e.report}")
             raise EngineError(
                 "front_unsure",
-                f"couldn't measure where the fridge's front is: {e} -- nothing moved",
+                f"couldn't measure where the fridge's front is: {e} -- "
+                + ("the look-at held where it was" if moved else "nothing moved"),
                 recoverable=True,
             ) from e
+        if early is not None and early.decided() in ("running", "done"):
+            why = early.quick_check(obstacles.fridge_boxes(front, cfg), cfg["lookat_cache_tol_m"])
+            if why:
+                early.hold(f"the measured front disagrees: {why}")
         if prior.front is not None:
             off = (np.asarray(prior.front["origin"]) - front["origin"]) @ front["normal"]
             report["odom3d_toward_robot_mm"] = round(float(-off) * 1000.0, 1)
         return front, prior.instance_id or "sam3", report
+
+    def _fpm_early_lookat(self, ctx, tf):
+        """This run's lookat_early.Early (held on the node for the session's look-at), or None
+        (why logged): made before the front is measured, fired at its capture."""
+        import rammp_arm
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+
+        from .front_measure import _matrix
+        from .move_guard import GuardedArm, session_guard
+
+        cfg, log = self.fpm_cfg, self.get_logger()
+        if lookat_early.why_off(cfg):
+            return None
+        self._fpm_base_ok()
+        guard = session_guard(cfg, log)
+        arm = GuardedArm(self.arm, guard, speed_scale=float(cfg["curobo_speed_scale"]))
+
+        def p0():
+            deadline = time.monotonic() + lookat_early.TF_WAIT_S
+            while True:
+                try:
+                    tr = tf.lookup_transform(rammp_arm.FRAME, cfg["camera_frame"], Time())
+                    return _matrix(tr)[:3, 3]
+                except TransformException:
+                    if time.monotonic() > deadline:
+                        return None
+                time.sleep(0.02)
+
+        early, why = lookat_early.make(
+            cfg, self.fpm_lookat_cache, arm, rammp_arm.JOINTS, p0, log, ctx.cancelled
+        )
+        if early is None:
+            log.info(f"look-at early: not sent at the front's capture ({why})")
+            return None
+        ctx.progress(LOOK, 0.0, "measuring the fridge front; the arm turns to look at it")
+        self.fpm_lookat_early = early
+        return early
 
     def _fpm_lookup(self, ctx, tf, frame):
         """The rotation of `frame` in arm.frame (S) from the action's TF, waiting up to

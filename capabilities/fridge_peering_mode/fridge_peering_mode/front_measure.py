@@ -689,6 +689,7 @@ class FrontMeasure:
         self.width, self.tall = float(cfg["fridge_width_m"]), float(cfg["fridge_height_m"])
         self.depth = float(cfg["obstacle_body_depth_m"])
         self._lock = threading.Condition()
+        self.late_ms = None  # measure()'s: SAM 3's frame after the captured ones (on_captured)
         self._depths = deque(maxlen=90)  # (msg, received monotonic): ~3 s at 30 Hz
         self._info = None
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
@@ -763,12 +764,19 @@ class FrontMeasure:
         m = min(msgs, key=lambda m: abs(_ns(m.header.stamp) - stamp_ns))
         return m if abs(_ns(m.header.stamp) - stamp_ns) * 1e-9 <= SYNC_S else None
 
-    def measure(self, axes, prior: Odom3dPrior) -> tuple:
+    def measure(self, axes, prior: Odom3dPrior, on_captured=None) -> tuple:
         """(front, report) or raises MeasureError. axes: robot_axes in S; prior: odom3d's
-        fridge, for the report only (its centre is 74-195 mm toward the hinge)."""
+        fridge, for the report only (its centre is 74-195 mm toward the hinge). on_captured(ns):
+        called once the depth frames are in (SAM 3's is the frame after its request), with the
+        newest one's stamp, while SAM 3 still works (lookat_early.py); then `late_ms` is how far
+        after that stamp SAM 3's frame was (None: at or before it)."""
         t0 = time.monotonic()
+        self.late_ms = None
         fut, done, deadline = self._detect()
         frames, info = self._wait_frames(t0, FRAMES_WAIT_S)  # while SAM 3 works
+        cut_ns = max(_ns(m.header.stamp) for m in frames)
+        if on_captured is not None:
+            on_captured(cut_ns)
         while not done.wait(0.1):
             if self._cancelled():
                 raise MeasureError("cancelled")
@@ -779,6 +787,8 @@ class FrontMeasure:
         if not resp.success:
             raise MeasureError(f"SAM 3 on the scene camera: {resp.message}")
         dets = resp.detections
+        if on_captured is not None and _ns(dets.header.stamp) > cut_ns:
+            self.late_ms = (_ns(dets.header.stamp) - cut_ns) * 1e-6
         depth_msg = self._depth_at(_ns(dets.header.stamp))
         if depth_msg is None:
             raise MeasureError("no scene depth frame at the stamp SAM 3 detected on")
