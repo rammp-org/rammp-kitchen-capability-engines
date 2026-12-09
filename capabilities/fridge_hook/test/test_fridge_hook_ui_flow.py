@@ -360,7 +360,7 @@ class DriveFlow(Flow):
         scope = load(
             NODE,
             UI_NAMES,
-            UI_METHODS | {"execute", "_execute", "_execute_action"},
+            UI_METHODS | {"execute", "_execute", "_execute_action", "_let_go_error"},
             **{k: v for k, v in self.scope.items() if k != "__builtins__"},
         )
         from fridge_hook._door import timing
@@ -788,7 +788,7 @@ def test_a_short_hook_open_that_let_go_is_not_a_stop_at_the_handle(backed_off):
     scope["open_door"].run = open_run
     with pytest.raises(EngineError) as raised:
         f.node.execute("open", {"execute": True}, f.ctx)
-    if backed_off:  # 12-09 170459 with open_hook_let_go_deg: the arm let go, backed off and went home
+    if backed_off:  # 12-09 170459 with open_hook_let_go: the arm let go, backed off and went home
         assert raised.value.error_code == "door_short"
         assert "~82 deg open" in str(raised.value) and "the grip on the bar was lost" in str(raised.value)
         assert not f.node._ui_maybe_holding("open", raised.value)

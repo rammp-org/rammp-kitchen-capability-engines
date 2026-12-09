@@ -219,3 +219,14 @@ def test_a_short_hook_open_that_let_go_says_the_arm_moved_back():
     assert "opened only part of the way (about 82 degrees)" in text and "lost its hold" in text
     assert "let go of the handle and moved back" in text
     assert "holding the handle" not in text
+
+
+def test_a_failure_that_let_go_says_the_arm_moved_back():
+    raw = (
+        "GRIP LOST with the door about 8 deg open: the jaws closed from 0.714 to 0.771 (the bar left them) in the "
+        "firm pull through the seal. The arm stopped; the jaws are closed on nothing and the door is free. Then: the "
+        "hand let go of the handle and the arm backed off it."
+    )
+    text = T.failure("open", Err("let_go", raw))
+    assert text.startswith("The fridge open stopped after the gripper closed on the handle.")
+    assert "let go of the handle and moved back" in text and "holding the handle" not in text

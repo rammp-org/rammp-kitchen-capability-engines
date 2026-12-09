@@ -381,6 +381,11 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         )
         state = "The arm let go of the handle and moved back."
         todo = "Open the door the rest of the way by hand, or close it and try again."
+    elif code == "let_go":
+        plain = explain(raw.split(" Then:")[0])[0] if raw else None  # what failed; the let-go is the state below
+        reason = "The fridge open stopped after the gripper closed on the handle." + (f" {plain}" if plain else "")
+        state = "The arm let go of the handle and moved back."
+        todo = "Check the door, then close it or open it the rest of the way before trying again."
     elif code == "no_answer":
         reason = "There was no answer on the screen in time, so the fridge action ended."
         state = "The arm is holding still."

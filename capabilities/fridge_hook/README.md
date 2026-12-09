@@ -56,7 +56,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                      |
 | `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                            |
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
-| `open_hook_let_go_deg`                           | `45.0`. Grip lost with the door at least this open: let go, back off, go home. Negative: stop.          |
+| `open_hook_let_go`                               | `true`. A failure after the jaws close on the bar lets go and backs off. `false`: stop.                 |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
 | `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
 | `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                    |

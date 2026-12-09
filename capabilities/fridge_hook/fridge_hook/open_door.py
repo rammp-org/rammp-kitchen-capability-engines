@@ -40,6 +40,7 @@ Refusals raise door_common.common.Refused: the arm holds where it is.
 
 import json
 import os
+import re
 import threading
 import time
 from collections import Counter
@@ -95,12 +96,15 @@ HOOK_RELAX_MAX_FORCE_N = 13.0
 # the arm further than this from the planned stop after the jaws loosen: the rest of the pull is planned again
 HOOK_RELAX_REPLAN_DEG = 0.9  # under planning.START_TOL_DEG; 0.5 re-planned (3-4 s, the arm still) for a 0.6 deg settle
 HOOK_BACK_OFF_M = 0.05
-# A grip lost in the hook pull with the door at least this far open (deg; the grip watch's angle at the loss, else the
-# hand's): the door is past its seal and free, so the jaws open and the arm backs off and goes home as at the pull's
-# end, and the open counts if the door is 90 to HOOK_ANGLE_DEG + 2. None: the arm stops there, the jaws closed, for
-# release_only (as until 12-09). The node's open_hook_let_go_deg. 12-09: grips lost at 82 and 94 deg, 12-08 at 92,
-# each with the door open and the arm then left stopped at the handle.
-HOOK_LET_GO_DEG = None
+# A hook open that fails after its jaws closed on the bar lets go of the handle and backs off before it reports the
+# failure, instead of leaving the arm stopped at the handle with the jaws closed for release_only (as until 12-09:
+# grips lost at 82 and 94 deg, 12-08 at 92, each left so). A grip lost in the light pull ends as the pull does: the
+# jaws open, the back-off is planned again from where the arm stopped, the arm goes home, and the open counts if the
+# door is at 90 to HOOK_ANGLE_DEG + 2. Any other failure from the close on (a grip lost in the firm pull, a door still
+# held by its seal, the light squeeze failing, a pull stopped part way, the fingers reopened): release_only's release
+# and back-off (execute_or_let_go). Never after a stop or cancel (Cancelled), an arm fault (an ArmError: nothing is
+# asked of the arm), or in step-through (every motion confirmed). The node's open_hook_let_go.
+HOOK_LET_GO = False
 # the driver's preset the arm goes to after a completed hook open and its back-off (the node's open_hook_home_preset;
 # '' = stay off the handle). Planned by cuRobo against the open door and the cabinet, pushed first.
 HOOK_HOME_PRESET = ""
@@ -352,7 +356,7 @@ def configure(
     hook_approach_plan_s=None,
     hook_library_refuse=None,
     jaws_on_approach=None,
-    hook_let_go_deg=None,
+    hook_let_go=None,
     hook_lags_deg=None,
     hook_force=None,
     hook_firm_deg=None,
@@ -390,7 +394,7 @@ def configure(
     global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S, LOOK_MAX_AGE_S
     global OPEN_POLICY_S, FRONT_SEARCH_S, SIDE_FIXED_SEARCH_S, HOOK_PREFLIGHT_S, HOOK_LAGS_DEG
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
-    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH, HOOK_LET_GO_DEG
+    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH, HOOK_LET_GO
     HOOK_HOME_PRESET = str(hook_home_preset)
     P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
@@ -446,10 +450,8 @@ def configure(
         LIBRARY_REFUSE = bool(hook_library_refuse)
     if jaws_on_approach is not None:
         JAWS_ON_APPROACH = bool(jaws_on_approach)
-    if hook_let_go_deg is not None:  # negative: off
-        if not np.isfinite(hook_let_go_deg) or hook_let_go_deg > 180:
-            raise ValueError("open_hook_let_go_deg must be from 0 to 180 deg, or negative for off")
-        HOOK_LET_GO_DEG = float(hook_let_go_deg) if hook_let_go_deg >= 0 else None
+    if hook_let_go is not None:
+        HOOK_LET_GO = bool(hook_let_go)
     P.configure_planning(
         push_first, release_replan, plan_during_pull, release_reuse_m, push_point_deg, replan_while_releasing
     )
@@ -1598,6 +1600,66 @@ class GripLost(Refused):
     """The bar left the jaws during the pull (pull_checks.GripWatch) and the arm was stopped."""
 
 
+class LetGo(Refused):
+    """A hook open that failed after its jaws closed on the bar, then let go of the handle (execute_or_let_go)."""
+
+
+def may_let_go(plan):
+    """Whether a failure of this open lets go of the handle first (HOOK_LET_GO): a hook whose jaws closed on the bar,
+    not in step-through (CONFIRM_PHASE: every motion there is confirmed)."""
+    return bool(HOOK_LET_GO and plan.get("grasped") and plan["cand"].get("hook") and not plan.get("step_through"))
+
+
+def execute_or_let_go(ai, planner, plan, **kw):
+    """execute_open; a refusal or a stop of a hook open after its jaws closed on the bar (may_let_go) first lets go of
+    the handle and backs off (let_go), then is reported: a refusal as LetGo, with what the let-go did. A stop or
+    cancel (Cancelled) and an arm fault (an ArmError) are not refusals: they pass with nothing more asked of the arm."""
+    plan["step_through"] = getattr(planner, "confirm_phase", None) is not None
+    try:
+        swung = execute_open(ai, planner, plan, **kw)
+    except Refused as error:
+        if not may_let_go(plan):
+            raise
+        why = without_recovery(str(error))
+        record = let_go(ai, planner, why)
+        raise LetGo(f"{why} Then: {record['words']}") from error
+    if not swung and may_let_go(plan):
+        let_go(ai, planner, "the hook pull stopped with the hand on the handle")
+    return swung
+
+
+def without_recovery(text):
+    """`text` without its sentences that ask for release_only (the let-go has done what they ask)."""
+    kept = [p for p in re.split(r"(?<=[.;])\s+", str(text)) if "release_only" not in p]
+    return " ".join(kept).strip() or str(text)
+
+
+def let_go(ai, planner, why):
+    """release_only's release and back-off (release_back_off) from wherever the hand is, after a failure with the jaws
+    on the bar. A back-off that doesn't plan leaves the jaws closed and the arm where it is, as before; one that
+    stops short leaves the jaws open. Kept in LAST_CHECKS["let_go"] (the node's error says it)."""
+    say(f"\n{why} -- the jaws are on the bar: letting go of the handle and backing off (open_hook_let_go)")
+    record = LAST_CHECKS["let_go"] = dict(why=why, backed_off=False, released=False)
+    try:
+        record["backed_off"] = bool(release_back_off(ai, planner, True))
+        record["released"] = True
+    except Refused as e:
+        record["error"] = str(e)
+        record["released"] = "the jaws are open" in str(e)
+    try:
+        record["door_deg"] = float(load_door()["door_open_deg"])
+    except Exception:  # noqa: BLE001 -- the door's angle is only reported
+        record["door_deg"] = None
+    if record["backed_off"]:
+        record["words"] = "the hand let go of the handle and the arm backed off it."
+    elif record["released"]:
+        record["words"] = f"the hand let go of the handle, but the back-off stopped ({record.get('error', 'short')})."
+    else:
+        record["words"] = f"the hand did not let go: {record.get('error', '')}"
+    say(f"  let go: {record['words']}")
+    return record
+
+
 def save_lost_door_angle(watch, hand_deg, sign):
     """Before a GripLost in the hook pull: the door file's door_open_deg to where the door had got -- the grip watch's
     angle when the jaws lost the bar (the door is free from there), else the hand's at the stop (`hand_deg`). Neither
@@ -1997,6 +2059,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
         rest = hand_force(ai)  # before the jaws close: closing them loads the hand by 18-30 N on the chair
         confirm_grasp(ai)  # the Standard grasp's close and its check
         hook_closure_at_grasp = float(ai.get_state()["gripper_pos"])
+        plan["grasped"] = True  # the jaws on the bar: a failure from here lets go first (execute_or_let_go)
     elif hook:
         if timing.timed("hook_close")(ai.gripper)(HOOK_CLOSURE, force=HOOK_FORCE) is False:
             raise Refused("Could not close to the hook position.")
@@ -2011,6 +2074,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
                 f"The hook close met no bar (the jaws reached {position:.3f}, the empty position). Gripper opened; "
                 "the door is closed."
             )
+        plan["grasped"] = True  # the jaws on the bar: a failure from here lets go first (execute_or_let_go)
     # the grip, watched while the pull runs: the hook's retention evidence (always, and it stops the pull), and the
     # opt-in checks of every profile
     watch = None
@@ -2066,12 +2130,12 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
             # the door file first: the angle the door had reached, so release_only backs off against it and a close
             # sees the door open, not the firm pull's HOOK_FIRM_DEG (12-09: a close refused at "open only ~8 deg")
             lost_deg = save_lost_door_angle(watch, inferred, model.df.sign)
-            if HOOK_LET_GO_DEG is not None and lost_deg is not None and lost_deg >= HOOK_LET_GO_DEG:
-                # the door is open and free (12-09: 82 and 94 deg, the arm then left stopped at the handle): let go
-                # and back off as at the pull's end, the back-off planned again from where the arm stopped
+            if may_let_go(plan) and lost_deg is not None:
+                # the door is free (12-09: 82 and 94 deg, the arm then left stopped at the handle): let go and back
+                # off as at the pull's end, the back-off planned again from where the arm stopped
                 say(
-                    f"  {watch.words()}, the door ~{lost_deg:.0f} deg open (at least open_hook_let_go_deg "
-                    f"{HOOK_LET_GO_DEG:g}): the jaws open and the arm backs off, as at the pull's end"
+                    f"  {watch.words()}, the door ~{lost_deg:.0f} deg open: the jaws open and the arm backs off, as at "
+                    "the pull's end (open_hook_let_go)"
                 )
                 note_pull(plan, lost_deg, watch, arc)
                 plan["hook_short"] = not 90.0 <= lost_deg <= HOOK_ANGLE_DEG + 2
@@ -2874,7 +2938,9 @@ def run(
                 save_planned_door(plan, push and not plan["cand"].get("hook"), after)
             return True
         try:
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
+            swung = timing.timed("approach_and_pull")(execute_or_let_go)(
+                ai, planner, plan, fast=fast, on_contact=on_contact
+            )
         except GraspUnconfirmed as first:
             if plan["cand"].get("hook") and not hook_fallback:  # the retry below plans the push-open
                 raise Refused(f"{first} The goal set hook_fallback false: no other open tried.") from first
@@ -2899,10 +2965,15 @@ def run(
                 raise Refused(f"{first} Could not plan a new grasp after retreating: {error}") from error
             plan.update(after=after, hinge_fields=geom["hinge_fields"], door_mid=geom["door_mid"], looked_at=looked_at)
             LAST_PLAN = dict(plan, geom=geom, q0=q0)
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
+            swung = timing.timed("approach_and_pull")(execute_or_let_go)(
+                ai, planner, plan, fast=fast, on_contact=on_contact
+            )
         if not swung:
             if plan["cand"].get("hook"):
-                say("Hook stopped in place. Check the door and the grip; release_only lets go and backs off.")
+                if "let_go" in LAST_CHECKS:
+                    say(f"Hook stopped; {LAST_CHECKS['let_go']['words']}")
+                else:
+                    say("Hook stopped in place. Check the door and the grip; release_only lets go and backs off.")
                 return False
             holding = float(ai.get_state()["gripper_pos"]) > 0.2
             say(

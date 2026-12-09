@@ -54,10 +54,10 @@ params:
   open_execute: true
   open_hook_firm_deg: 8.0
   open_hook_relax_force_n: 13.0
-  # A grip lost in the hook pull with the door at least this far open: let go, back off and go home as at the pull's
-  # end; the open counts at 90-96 deg. 12-09 lost the grip at 82 and 94 deg (12-08 at 92), each leaving the arm
-  # stopped at the handle with the jaws closed. 45: past the seal and the 45 deg the close needs. Negative: stop there.
-  open_hook_let_go_deg: 45.0
+  # Any failure after the jaws closed on the bar lets go of the handle and backs off before it is reported (a grip
+  # lost in the light pull: as the pull's end, then home; counted at 90-96 deg). 12-09 lost the grip at 82 and 94 deg
+  # (12-08 at 92), each leaving the arm stopped at the handle with the jaws closed. false: stop there.
+  open_hook_let_go: true
   open_hook_force: 0.02
   open_hook_tilt_deg: 5
   open_grasp_deeper_m: 0.02

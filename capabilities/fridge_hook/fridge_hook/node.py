@@ -209,10 +209,9 @@ PARAMS = {
     # if the hand's opening force at that stop is under this (N); over it the open stops there, the bar in the jaws
     "open_hook_firm_deg": 0.0,
     "open_hook_relax_force_n": 13.0,
-    # profile hook: a grip lost in the pull with the door at least this far open (deg): the jaws open and the arm backs
-    # off and goes home, as at the pull's end, and the open counts at 90 to 96 deg (open_door.HOOK_LET_GO_DEG).
-    # Negative: the arm stops there with the jaws closed, for release_only
-    "open_hook_let_go_deg": -1.0,
+    # profile hook: a failure after the jaws closed on the bar lets go of the handle and backs off before it is
+    # reported (open_door.HOOK_LET_GO); false: the arm stops there with the jaws closed, for release_only
+    "open_hook_let_go": False,
     # profile hook: how far straight out from the grasp the hand lines up (m); 0 = the front grasp's first (0.12)
     "open_hook_lineup_m": 0.0,
     # how much deeper than the middle of the finger pads the front and hook grasps take the bar (m, 0 to 0.02)
@@ -524,7 +523,7 @@ class Capability(CapabilityEngine):
             hook_force=self.cfg["open_hook_force"],
             hook_firm_deg=self.cfg["open_hook_firm_deg"],
             hook_relax_force_n=self.cfg["open_hook_relax_force_n"],
-            hook_let_go_deg=self.cfg["open_hook_let_go_deg"],
+            hook_let_go=self.cfg["open_hook_let_go"],
             hook_lineup_m=self.cfg["open_hook_lineup_m"],
             grasp_deeper_m=self.cfg["open_grasp_deeper_m"],
             hook_home_preset=self.cfg["open_hook_home_preset"],
@@ -1676,6 +1675,9 @@ class Capability(CapabilityEngine):
             latch = self._contact_latch() if execute and planner.last_motion_stop else ""
             if latch:
                 payload["contact_stop"] = latch
+            let_go = self._let_go_error(action_id, str(e), latch, payload)
+            if let_go is not None:
+                raise let_go from e
             raise EngineError(
                 "refused",
                 f"{e} -- the arm holds where it is{self._latch_words(latch)}",
@@ -1707,6 +1709,9 @@ class Capability(CapabilityEngine):
             latch = self._contact_latch() if execute else ""
             if latch:
                 payload = {**(payload or {}), "contact_stop": latch}
+            let_go = self._let_go_error(action_id, f"the {action_id} stopped", latch, payload)
+            if let_go is not None:
+                raise let_go
             short = (getattr(open_door, "LAST_CHECKS", None) or {}).get("hook_short") if action_id == "open" else None
             if short and short.get("backed_off") and not latch:
                 # the hook let go short of the open band and the arm backed off (and went home): not at the handle
@@ -1737,6 +1742,23 @@ class Capability(CapabilityEngine):
         if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
             result["checks"] = dict(open_door.LAST_CHECKS)
         return result
+
+    def _let_go_error(self, action_id, why, latch, payload):
+        """The error of an open that failed after the hook's jaws closed on the bar and then let go
+        (open_door.let_go): let_go when the arm backed off the handle, stopped (the hand may be at the handle) when the
+        back-off didn't run. None for any other failure."""
+        record = (getattr(open_door, "LAST_CHECKS", None) or {}).get("let_go") if action_id == "open" else None
+        if not record:
+            return None
+        text = why if record["words"] in why else f"{why}. Then: {record['words']}"
+        if record["backed_off"]:
+            return EngineError("let_go", text, recoverable=True, payload=payload or None)
+        return EngineError(
+            "stopped",
+            f"{text} -- the arm holds where it is{self._latch_words(latch)}",
+            recoverable=True,
+            payload={**(payload or {}), "possibly_holding": not record["released"]},
+        )
 
     def _check_open_camera(self, camera):
         if camera.frame_age_s() > self.cfg["motion_camera_timeout_s"]:

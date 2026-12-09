@@ -93,14 +93,14 @@ def test_hook_refuses_if_the_door_sweep_gate_is_blocked():
     assert planner.deadline is None
 
 
-def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=(), let_go_deg=None):
+def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=(), let_go=False):
     """execute_open's hook branch on stand-ins. `polls`: gripper readings the grip watch sees while the pull runs."""
     from contextlib import nullcontext
 
     from fridge_hook import pull_checks
 
     tree = ast.parse(MODULE.read_text())
-    wanted = ("execute_open", "note_pull", "save_lost_door_angle")
+    wanted = ("execute_open", "note_pull", "save_lost_door_angle", "may_let_go")
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     push = Mock()
     saved = Mock()
@@ -124,7 +124,7 @@ def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_de
         GRASP_TRACK_ABORT_M=0.03,
         REPLAN_DEG=1.0,
         HOOK_ANGLE_DEG=94.0,
-        HOOK_LET_GO_DEG=let_go_deg,
+        HOOK_LET_GO=let_go,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
         GRIP_CHECK="off",
@@ -211,11 +211,12 @@ def test_hook_bar_leaving_the_jaws_stops_the_pull():
     [
         (94.0, True),  # 12-09 170926: the door pulled open, then the jaws crept 0.05 closed
         (82.0, False),  # 12-09 170459: short of the open band
+        (30.0, False),  # any angle: the jaws were on the bar
     ],
 )
-def test_a_grip_lost_with_the_door_open_lets_go_and_backs_off(end_deg, counts):
+def test_a_grip_lost_in_the_light_pull_lets_go_and_backs_off(end_deg, counts):
     polls = (0.728, 0.80, 0.82, 0.82, 0.82)
-    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=end_deg, polls=polls, let_go_deg=45.0)
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=end_deg, polls=polls, let_go=True)
     assert scope["execute_open"](arm, planner, plan, fast=True)  # run() backs off and goes home
     push._release.assert_called_once_with(arm, early=True, hold=True)  # the jaws open first
     assert plan["after"].replan  # the back-off planned again from where the arm stopped
@@ -225,14 +226,20 @@ def test_a_grip_lost_with_the_door_open_lets_go_and_backs_off(end_deg, counts):
     assert scope["LAST_CHECKS"]["grip"]["lost"]["closure"] == 0.82
 
 
-@pytest.mark.parametrize("let_go_deg", [None, 45.0])
-def test_a_grip_lost_short_of_the_let_go_angle_stops_at_the_handle(let_go_deg):
+def test_with_let_go_off_a_grip_loss_stops_at_the_handle():
     polls = (0.728, 0.80, 0.82, 0.82, 0.82)
-    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=30.0, polls=polls, let_go_deg=let_go_deg)
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=82.0, polls=polls, let_go=False)
     with pytest.raises(GripLost, match="release_only"):
         scope["execute_open"](arm, planner, plan, fast=True)
     push._release.assert_not_called()
-    assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(30.0)
+    assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(82.0)
+
+
+def test_the_jaws_closing_on_the_bar_marks_the_grasp():
+    scope, arm, planner, plan, push, _ = run_hook_pull(True, 0.70, polls=(0.728, 0.71, 0.70))
+    assert "grasped" not in plan
+    scope["execute_open"](arm, planner, plan, fast=True)
+    assert plan["grasped"] is True
 
 
 @pytest.mark.parametrize(
@@ -415,7 +422,15 @@ def run_firm_pull(
     from fridge_hook import pull_checks
 
     tree = ast.parse(MODULE.read_text())
-    wanted = ("execute_open", "note_pull", "hook_firm_pull", "hand_force", "held_point", "save_lost_door_angle")
+    wanted = (
+        "execute_open",
+        "note_pull",
+        "hook_firm_pull",
+        "hand_force",
+        "held_point",
+        "save_lost_door_angle",
+        "may_let_go",
+    )
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     ai = FirmArm(hold_force, **arm)
 
@@ -444,7 +459,7 @@ def run_firm_pull(
         GRASP_TRACK_ABORT_M=0.03,
         REPLAN_DEG=1.0,
         HOOK_ANGLE_DEG=94.0,
-        HOOK_LET_GO_DEG=None,
+        HOOK_LET_GO=False,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
         HOOK_FIRM_DEG=8.0,
