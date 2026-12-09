@@ -675,11 +675,12 @@ def _error_code(exc: ArmError) -> str:
     return next((code for cls, code in _ARM_ERROR_CODES if isinstance(exc, cls)), "arm_error")
 
 
-# UiGoalRetry: the shelf view's menu kept through the UI bridge's accept/execute window. The bridge accepts a
-# RequestUserInput goal before making it its active one; the panel's first update lands in between and is refused "no
-# active RequestUserInput goal", the library drops its goal and opens another, which the bridge rejects ("another
-# engine's goal is already active": our own first one), and the menu never fills (snorlax 12-08 night). rammp_drinking's
-# mixin (rammp_feeding 0.8.18's fix) sends that update again to the goal still held.
+# UiGoalRetry: the shelf view's menu kept through the UI bridge's accept/execute window. The
+# bridge accepts a RequestUserInput goal before making it its active one; the panel's first update
+# lands in between and is refused "no active RequestUserInput goal", the library drops its goal and
+# opens another, which the bridge rejects ("another engine's goal is already active": our own
+# first one), and the menu never fills (snorlax 12-08 night). rammp_drinking's mixin (rammp_feeding
+# 0.8.18's fix) sends that update again to the goal still held.
 class Capability(UiGoalRetry, CapabilityEngine):
     display_name = "Look inside the fridge"
     perception_classes = ["fridge"]
@@ -989,7 +990,10 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 cam = self.fpm_front._lookup(rammp_arm.FRAME, cfg["camera_frame"])[:3, 3]
                 o = np.asarray(front["origin"], dtype=float)
                 c = np.array([o[0], cam[1] + float(cfg["lookat_ahead_offset_m"]), o[2]])
-                src = "straight ahead of the wrist (the fridge square with the chair), at the front's depth and height"
+                src = (
+                    "straight ahead of the wrist (the fridge square with the chair), "
+                    "at the front's depth and height"
+                )
                 log.info(f"look-at target: {src} ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f})")
                 return c, src
             except Exception as exc:  # no TF for the camera: the front's centre
