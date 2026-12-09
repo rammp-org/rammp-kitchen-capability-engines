@@ -10,8 +10,9 @@
    solutions, interpolated to at most LEG_STEP_DEG per joint, on the driver's own model
    (capability_engine.sim, with the gripper's collision meshes and the fingers closed), at least
    CLEAR_MIN_M from every box. The press strokes and the way back from the button are not checked:
-   they touch the panel on purpose. Legs straight out along the panel normal (retreats) are not
-   either: they only move away from it.
+   they touch the panel on purpose. Nor is the approach's last press_button.PREPRESS_IN_M (the
+   measured touch depth): it ends at the fitted plane, about 1 cm short of the real panel. Legs
+   straight out along the panel normal (retreats) are not either: they only move away from it.
 
 The boxes come from the panel frame (the button's position and the panel normal) and the Comfee's
 front as scene_finder measures it (FRONT_W_M x FRONT_H_M, the button FACE_CORNER_TO_START_MM from

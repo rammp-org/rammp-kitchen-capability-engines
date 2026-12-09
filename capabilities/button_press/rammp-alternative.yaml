@@ -57,8 +57,8 @@ params:
   # The button model (the wrist look) runs the TensorRT engine built into this directory (the volume above;
   # `ros2 run button_press build_button_engine`, once per robot), else its weights on torch. "" = torch.
   button_engine_dir: /config/button_press/engines
-  # The pre-press spot is computed (pitched 15 deg down, fingertips 2 cm out); this moves it off the button's
-  # detected centre, x right / y up, mm. gen_1_5's: one fingertip on the button (the closed fingers have a gap
+  # The pre-press spot is computed (pitched 15 deg down, fingertips 2 cm out, then 2 cm closer: PREPRESS_IN_M);
+  # this moves it off the button's detected centre, x right / y up, mm. gen_1_5's: one fingertip on the button (the closed fingers have a gap
   # between them) and the fingertips' top edge on its centre line. Change it if a presses-0 run stops off it.
   prepress_aim_mm: [7.0, -11.0]
   record_bag: true

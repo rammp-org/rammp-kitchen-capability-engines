@@ -2,6 +2,7 @@
 (scene -> wrist domes) and the staging decision. No ROS spinning, no arm."""
 
 import argparse
+import threading
 import time
 
 import numpy as np
@@ -268,7 +269,7 @@ def test_dome_fit_without_a_panel_plane_reports_the_depth_error(monkeypatch):
         get=lambda *_: object(),
         intrinsics=lambda: (400.0, 400.0, 320.0, 200.0),
     )
-    run = argparse.Namespace(per=per, log=lambda _: None, checkpoint=lambda: None, args=pb.Args())
+    run = as_run(per=per, log=lambda _: None, checkpoint=lambda: None, args=pb.Args())
 
     def fail_plane(*_):
         raise pb.PlaneFitError("only 3 valid panel depth pixels")
@@ -296,9 +297,18 @@ class SceneFeed:
         return np.eye(4)
 
 
+def as_run(**attrs):
+    """A Run without __init__ (no ROS): its own submit / scene_search, no look workers unless start_pool()."""
+    run = pb.Run.__new__(pb.Run)
+    run.pool, run._look, run._look_stop = None, None, threading.Event()
+    for k, v in attrs.items():
+        setattr(run, k, v)
+    return run
+
+
 def scene_run():
     arm = argparse.Namespace(ee_pos=lambda: np.zeros(3), kin=argparse.Namespace(base_pos=np.zeros(3)))
-    return argparse.Namespace(
+    return as_run(
         per=SceneFeed(), arm=arm, log=lambda rec: None, checkpoint=lambda: None, args=pb.Args(), scene_model=False
     )
 
@@ -329,17 +339,24 @@ def test_a_scene_frame_without_the_models_button_keeps_the_front_corner_estimate
     assert not from_model and np.allclose(origin, B)
 
 
-def test_the_scene_frames_are_searched_side_by_side(monkeypatch):
-    def find(**kw):
-        time.sleep(0.3)  # 5 frames one after another: >= 1.5 s
-        return fit(B), ""
+def slow_find(**kw):
+    time.sleep(0.3)  # 5 frames one after another: >= 1.5 s
+    return fit(B), ""
 
-    monkeypatch.setattr(pb.scene_finder, "find_microwave", find)
+
+def test_the_scene_frames_are_searched_side_by_side_in_the_look_workers(monkeypatch):
+    monkeypatch.setattr(pb.scene_finder, "find_microwave", slow_find)
     monkeypatch.setattr(pb, "scene_frame_from_msgs", lambda *a: dict(FRAME))
     monkeypatch.setattr(pb.button_model, "scene_button", lambda *a: None)
-    t0 = time.monotonic()
-    origin, _ = pb.measure_panel_frame_scene(scene_run(), "start_30s", use_detections=False)
-    assert time.monotonic() - t0 < 0.9
+    monkeypatch.setattr(pb, "LOOK_WORKERS", 5)
+    run = scene_run()
+    run.start_pool()
+    try:
+        t0 = time.monotonic()
+        origin, _ = pb.measure_panel_frame_scene(run, "start_30s", use_detections=False)
+        assert time.monotonic() - t0 < 0.9
+    finally:
+        run.pool.terminate()
     assert np.allclose(origin, B)
 
 
