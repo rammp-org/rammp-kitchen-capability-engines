@@ -225,19 +225,20 @@ Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's 
 | `item_can_min_height_m` | `0.115`                                   |
 | `row_gap_m`             | `0.08`                                    |
 
-The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move. lookat_level: the wrist camera's horizon kept level through the look-at and its reverse (level.py: the goal joints by a local IK from where the arm is, planned by cuRobo, then J7 turned at each waypoint to cancel the camera's roll; the roll before and after logged); cuRobo's HOLD_LEVEL can't do it (it pins the tool's whole tilt, and the look-at pitches the camera).
+The look-at scan, scan_mode "lookat" (the default): the scan is ONE view. The wrist camera stays where it is (or moves at most lookat_max_shift_m when cuRobo can't plan the pure rotation) and turns to look at the fridge, upright; one SAM 3 detect there, its phases' times logged in one line. lookat_target "ahead" (the default): the fridge square with the chair, the wrist looking straight along the chair's forward axis from where it is (shifted lookat_ahead_offset_m, + = left), at the held front's depth and height, so no fridge pose's lateral (the open door pulls it toward the hinge) sets the aim. "auto": the held front's centre (the opening's) with front_fixed; otherwise the orchestrator's last_pose of the goal's instance (odom3d's box, biased toward the open door), put in arm_mount by TF, and the held front's centre without one; "front" and "orchestrator" force one. A plan turning any joint more than lookat_max_joint_deg is rejected and the next candidate tried. Speed: lookat_speed x arm.go_to_speed_scale. Exit: within lookat_home_tol_deg (every joint) of where the look-at ended, a tiny move onto it, then the look-at trajectory in reverse; otherwise, or when that fails, the home preset, then the camera lookat_backoff_m straight back out of the fridge and the preset again. Needs row_views "pan". scan_mode "views": the overview / per-height views below. grab_execute false: Grab plans the grab view and logs it; the arm does not move. lookat_level: the wrist camera's horizon kept level through the look-at and its reverse (level.py: the goal joints by a local IK from where the arm is, planned by cuRobo, then J7 turned at each waypoint to cancel the camera's roll; the roll before and after logged); cuRobo's HOLD_LEVEL can't do it (it pins the tool's whole tilt, and the look-at pitches the camera).
 
-| Name                   | Default    |
-| ---------------------- | ---------- |
-| `scan_mode`            | `"lookat"` |
-| `lookat_max_shift_m`   | `0.1`      |
-| `lookat_speed`         | `0.5`      |
-| `lookat_max_joint_deg` | `90.0`     |
-| `lookat_target`        | `"auto"`   |
-| `lookat_home_tol_deg`  | `3.0`      |
-| `lookat_backoff_m`     | `0.1`      |
-| `lookat_level`         | `true`     |
-| `grab_execute`         | `true`     |
+| Name                    | Default    |
+| ----------------------- | ---------- |
+| `scan_mode`             | `"lookat"` |
+| `lookat_max_shift_m`    | `0.1`      |
+| `lookat_speed`          | `0.5`      |
+| `lookat_max_joint_deg`  | `90.0`     |
+| `lookat_target`         | `"ahead"`  |
+| `lookat_ahead_offset_m` | `0.0`      |
+| `lookat_home_tol_deg`   | `3.0`      |
+| `lookat_backoff_m`      | `0.1`      |
+| `lookat_level`          | `true`     |
+| `grab_execute`          | `true`     |
 
 The scan, scan_mode "views" (poses.py, pan.py): first one overview, the camera at scan_across (a fraction across from the left as seen from the robot) and scan_overview_down (a fraction down from the top), at the first of scan_overview_standoffs_m (m in front of the held front) from which it sees the front's width and scan_overview_span_m (m) of its height (the shelves) at scan_overview_inset_m (m) behind it. No overview that plans: one view per scan_heights (fractions down from the top) at scan_standoffs_m (m). Where cuRobo can't plan a view, every scan_height_offsets_m (m, + = up) with every standoff, in order. scan_settle_s (s) still before each SAM 3 detect (and each re-detect).
 
@@ -338,7 +339,7 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 | `approach_blend_m`            | `0.05`         | unused by the revised flow (the stick-driven allocation)                                                                                                                                                                                                                                                                              |
 | `approach_base_speed_mps`     | `0.15`         | the chair's speed at most backing out (m/s, at most 0.15) until the item is clear; the drive-in follows the stick as in ENABLED, capped at 0.15 m/s; chair_fence.py caps both further near the stop                                                                                                                                   |
 | `approach_base_accel_mps2`    | `0.08`         | the chair's commanded ramp (m/s²)                                                                                                                                                                                                                                                                                                     |
-| `approach_drive_limits` | `false` | the drive-in's 0.15 m/s cap, slow-down and stops (pre-grasp distance, short of contact); false: the stick drives the chair as in normal operation, the user stops it, Grab offered once still within the grab's reach |
+| `approach_drive_limits`       | `false`        | the drive-in's 0.15 m/s cap, slow-down and stops (pre-grasp distance, short of contact); false: the stick drives the chair as in normal operation, the user stops it, Grab offered once still within the grab's reach                                                                                                                 |
 | `approach_base_max_m`         | `0.40`         | the chair never drives further than this from where it started                                                                                                                                                                                                                                                                        |
 | `approach_trim_margin_m`      | `0.03`         | unused by the revised flow (the chair goes anywhere in shelf_grab.can_reach's window)                                                                                                                                                                                                                                                 |
 | `approach_chair_margin_m`     | `0.08`         | the chair's footprint kept this far off the cabinet and the open door                                                                                                                                                                                                                                                                 |

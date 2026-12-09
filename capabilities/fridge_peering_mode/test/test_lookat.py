@@ -497,6 +497,7 @@ def test_lookat_target_source():
     assert lookat_from("auto", False) == "orchestrator"
     assert lookat_from("front", False) == "front"
     assert lookat_from("orchestrator", True) == "orchestrator"
+    assert lookat_from("ahead", False) == "ahead" and lookat_from("ahead", True) == "ahead"
 
 
 class FakeTwitch:

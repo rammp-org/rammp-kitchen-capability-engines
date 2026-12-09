@@ -134,7 +134,8 @@ params:
   item_can_min_height_m: 0.115
   row_gap_m: 0.08
   scan_mode: "lookat"
-  lookat_target: "auto"
+  lookat_target: "ahead"
+  lookat_ahead_offset_m: 0.0
   lookat_max_shift_m: 0.1
   lookat_speed: 0.5
   lookat_max_joint_deg: 90.0

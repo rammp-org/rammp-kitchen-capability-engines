@@ -50,6 +50,7 @@ except ImportError:  # pragma: no cover
     class UiGoalRetry:  # noqa: D101  (the library's own update and reopen, unchanged)
         pass
 
+
 from . import body_layers, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
@@ -65,7 +66,7 @@ ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (mak
 LOOK = "look_inside_fridge"
 TITLE = "Look Inside Fridge"
 SCAN_MODES = ("lookat", "views")
-LOOKAT_TARGETS = ("auto", "front", "orchestrator")
+LOOKAT_TARGETS = ("ahead", "auto", "front", "orchestrator")
 DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow_execute false"
 FRONT_SOURCES = ("sam3_checked", "odom3d_unsafe")
 
@@ -207,7 +208,12 @@ PARAMS = {
     # back out of the fridge and the preset again. scan_mode "views": the overview / per-height
     # views below. grab_execute false: Grab plans the grab view and logs it, the arm does not move
     "scan_mode": "lookat",
-    "lookat_target": "auto",
+    # "ahead" (the default): the fridge square with the chair, the wrist looking straight along the
+    # chair's forward axis from where it is (lookat_ahead_offset_m, m, + = left), at the held
+    # front's depth and height: no fridge pose's lateral, which the open door pulls toward the
+    # hinge (snorlax 12-08 night: the orchestrator's 0.34 m against the opening's 0.14)
+    "lookat_target": "ahead",
+    "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.5,
     "lookat_max_joint_deg": 90.0,
@@ -978,7 +984,19 @@ class Capability(UiGoalRetry, CapabilityEngine):
         p, frame = lookat_point(rec.get("last_pose")), rec.get("pose_frame_id") or ""
         use = poses.lookat_from(cfg["lookat_target"], bool(cfg["front_fixed"]))
         why = f"lookat_target {cfg['lookat_target']!r}, front_fixed {bool(cfg['front_fixed'])}"
-        if use != "orchestrator":
+        if use == "ahead":
+            try:
+                cam = self.fpm_front._lookup(rammp_arm.FRAME, cfg["camera_frame"])[:3, 3]
+                o = np.asarray(front["origin"], dtype=float)
+                c = np.array([o[0], cam[1] + float(cfg["lookat_ahead_offset_m"]), o[2]])
+                src = "straight ahead of the wrist (the fridge square with the chair), at the front's depth and height"
+                log.info(f"look-at target: {src} ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f})")
+                return c, src
+            except Exception as exc:  # no TF for the camera: the front's centre
+                why = (
+                    f"no TF arm_mount -> {cfg['camera_frame']} for the look straight ahead ({exc})"
+                )
+        elif use != "orchestrator":
             pass
         elif p is None or not frame:
             why = f"no last_pose / pose_frame_id for {iid or 'the goal (no instance_id)'}"

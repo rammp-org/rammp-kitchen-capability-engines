@@ -112,7 +112,8 @@ def look_at(cam_pos, target, up) -> np.ndarray:
 def lookat_from(mode: str, front_fixed: bool) -> str:
     """Where the look-at aims, "front" or "orchestrator" (the front without a pose): "auto" is the
     front when it is measured (front_fixed: odom3d's box, and so the orchestrator's pose, is
-    biased toward the open door), else the orchestrator."""
+    biased toward the open door), else the orchestrator. "ahead": straight along the chair's forward
+    axis from the wrist, at the front's depth and height (the fridge square with the chair)."""
     if mode == "auto":
         return "front" if front_fixed else "orchestrator"
     return mode
