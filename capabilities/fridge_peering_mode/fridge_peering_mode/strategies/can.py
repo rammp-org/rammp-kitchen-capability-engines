@@ -11,7 +11,12 @@ warm      #142's and #146's code imported, the arm's tool model (#142's IK and F
 grasp     shelf_grab.grab_selected (#142's push to the palm's touch, close, raise). Standing
           on the pre-grasp (within routes.AT_POSE_M / AT_POSE_DEG), #142's pre-grasp IK search
           is skipped (shelf_grab.presolve_here: snorlax 12-09, 2 s idle, over 10 s at load 20);
-          elsewhere (the route had no leg to it) #142's own search runs, as before.
+          elsewhere (the route had no leg to it) #142's own search runs, as before. Right after
+          #142 closes (its `held` hook, before the raise) the gripper closed to
+          grab_container_empty_grip or more is a miss, as the container's: it reopens to #142's
+          own opening (GRIP_OPEN, the one it pushed in with) and the grab fails with
+          shelf_grab.MISSED, nothing lifted (the pipeline reverses its path, looks again and
+          grasps once more: recovery.py).
 """
 
 from __future__ import annotations
@@ -63,7 +68,31 @@ class CanStrategy:
         return sg.grab_selected(
             item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=log, world=self.world,
             execute=self.execute, above=above, base_ok=self.base_ok, presolve=presolve,
+            held=miss_check(arm, cfg, log),
         )  # fmt: skip
+
+
+def miss_check(arm, cfg, log):
+    """#142's `held` (called right after its close): the gripper closed to
+    grab_container_empty_grip or more is nothing between the fingers: reopened to #142's GRIP_OPEN
+    and grasp.Abort with shelf_grab.MISSED (the module's docstring)."""
+    empty = float({**sg.PARAMS, **cfg}["grab_container_empty_grip"])
+
+    def held():
+        from grab_container import grasp
+
+        pos = float(arm.gripper_state().position)
+        if pos < empty:
+            log(f"grab: the gripper closed on the can at {pos:.3f}")
+            return
+        arm.gripper(grasp.GRIP_OPEN, timeout_s=grasp.GRIP_SETTLE_S, force=grasp.GRIP_FORCE,
+                    speed=grasp.GRIP_SPEED)  # fmt: skip
+        raise grasp.Abort(
+            f"{sg.MISSED}: the gripper closed to {pos:.3f} on the can (grab_container_empty_grip "
+            f"{empty:g}), reopened; nothing lifted"
+        )
+
+    return held
 
 
 def _key(item):

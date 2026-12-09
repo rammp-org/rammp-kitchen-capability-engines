@@ -903,6 +903,7 @@ def grab_selected(
     presolve=None,
     look=None,
     cup_libs=None,
+    held=None,
 ) -> dict:
     """Grab `item` by its route. `world`: obstacles.PlannerWorld (None: cuRobo gets no fridge
     boxes). `above`: the next row's bottom (front height) or None (the ceiling). `execute` False:
@@ -911,7 +912,8 @@ def grab_selected(
     propagate as they are. `presolve`: the can's pre-grasp IK (presolve_pres, in its own process,
     by default with the real libraries; None with injected `libs`: theirs, in this one). `look`:
     the cup's last look for its handle (arm_views.Scanner.segment); `cup_libs`: cup_grab's
-    stand-ins."""
+    stand-ins; `held`: the can's check right after #142 closes (grasp.grab's `held`), before its
+    raise (strategies/can.py: a miss)."""
     d = scene_offset(item, front, cfg)
     if d is not None:
         from dataclasses import replace as _replace
@@ -948,7 +950,8 @@ def grab_selected(
                 item, front, cfg, arm, ctx, log, execute, above, look, world=world, libs=cup_libs
             )
         elif route == CAN:
-            out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve)
+            out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve,
+                            held=held)  # fmt: skip
         else:
             out = _take_out(
                 item,
@@ -976,7 +979,8 @@ def _moved(arm, q_start) -> bool:
     return bool(np.max(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi)) > MOVED_RAD)
 
 
-def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=None) -> dict:
+def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=None,
+              held=None) -> dict:  # fmt: skip
     n = heading(front)
     yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
     lift = can_raise(item, front, cfg, above)
@@ -1083,6 +1087,7 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
                 container=centre,
                 checkpoint=ctx.checkpoint,
                 target="can",
+                **({} if held is None else {"held": held}),
             )
         if guard:
             out = {**out, "push_end": dict(guard)}

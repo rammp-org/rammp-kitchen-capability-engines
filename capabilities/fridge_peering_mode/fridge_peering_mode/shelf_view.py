@@ -55,8 +55,10 @@ SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
     "let_go",
 )
 GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
-# after a grab refused or failed at the item's pre-look, the arm holding there (pipeline.py)
-RETRY, ADJUST, BACK_OUT = "retry", "adjust", "back_out"
+# after a grab refused or failed at the item's pre-look, the arm holding there (pipeline.py); PICK:
+# several of the item's class where it should be, numbered on the live feed (recovery.py)
+RETRY, ADJUST, BACK_OUT, PICK = "retry", "adjust", "back_out", "pick"
+CARRY = "carry"  # an item in the fingers after a failure: carry it home (pipeline.py)
 
 
 def grabbable(item) -> bool:
@@ -97,6 +99,7 @@ class Screen:
     buttons: tuple = ()  # the panel's buttons besides Stop
     panel: str = ""  # the panel's sentence
     progress: float | None = None  # the panel's progress bar, 0-1 (None: no bar)
+    labels: tuple = ()  # ((item_id, label), ...): a box's label instead of its grab's ("1", "2")
 
 
 @dataclass

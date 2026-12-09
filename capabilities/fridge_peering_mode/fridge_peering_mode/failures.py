@@ -85,8 +85,10 @@ def explain(why: str, cls: str, step: str, held: bool, moved: bool = False) -> R
         or "closed on nothing" in low
     ):
         return out(f"the gripper closed on nothing: {again}", "empty_grip")
-    off = _cm(w, r"(\d+(?:\.\d+)?) cm from the [\w ]+? chosen") or _cm(
-        w, r"(\d+(?:\.\d+)?) cm from where the scan"
+    off = (
+        _cm(w, r"(\d+(?:\.\d+)?) cm from the [\w ]+? chosen")
+        or _cm(w, r"(\d+(?:\.\d+)?) cm from where the scan")
+        or _cm(w, r"(\d+(?:\.\d+)?) cm from where it was expected")
     )
     if off is not None:
         return out(f"the {cls} is {off:.0f} cm from where the scan saw it: {again} looks again",
@@ -146,6 +148,14 @@ def _image(path, rgb) -> bool:
     a = np.asarray(rgb)
     cv2.imwrite(path, a[:, :, ::-1] if a.ndim == 3 else a)
     return True
+
+
+def note(d: str, name: str, data) -> str:
+    """`data` written as JSON beside a bundle's files (`d`: write()'s directory): a recovery's
+    decisions after the failure it was written for."""
+    path = os.path.join(d, name)
+    _dump(path, data)
+    return path
 
 
 def prune(root: str | None = None, keep: int = KEEP) -> None:

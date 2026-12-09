@@ -415,6 +415,20 @@ have been on the image logged. Before it the camera is turned to look at the ite
 way back). Every last look is saved to `grab_refine_debug_dir` ("" saves nothing): the frame with its detections and
 the expected box, .png and .json.
 
+A grab refused or failed at the pre-look recovers by itself first when `grab_recover_auto` is true (`recovery.py`,
+`grab_recovery.py`; each way at most once in a grab, so nothing loops), saying in one line what happened and what the
+robot does about it, and writing its decisions beside the failure's bundle (`recovery.json`): the item off where the
+scan put it or not seen: one wrist look; one item of its class near the spot (the drinking cup: one with a blue handle
+first) is grabbed where it is, several are numbered on the live feed for a tap or the stick (Pick on screen), none
+moves the wrist camera to the best of a few views round the pre-look (ranked by how much of the item each is expected
+to see: in the frame, not through a shelf, a wall or another item, not grazing; checked against the fridge, the items
+and the user while the arm moves out) and looks once more. No pre-grasp from here: the chair's drive nearest 0 that the
+strategy's reach model accepts (within the chair's room), driven with the drive-in (forward) or the stick (back), then
+the grasp with no press. A close on nothing (`grab_container_empty_grip`, the can's too): reopened, its path reversed,
+one look and one grasp more. A move out the body check refuses: the next of the route's variants, planned and checked
+before Grab. Then the hold: Retry, Adjust, Back out (and Pick on screen; Carry home with an item in the fingers). Back
+out with the gripper empty returns to choosing, not home. `false`: the hold at once.
+
 A cup is the RAMMP drinking task's cup (the white tumbler with black straps, a blue handle and a bent straw), grasped by
 its handle with the drinking task's own code (`rammp_drinking` 40697ba, run as a library: `cup_grab.py`). Its model:
 the window's centre `grab_cup_handle_above_bottom_m` (m) over its bottom and its top, the straw's,
@@ -490,6 +504,7 @@ the raise and fails the grab.
 | `grab_ik_timeout_s`              | `30.0`                    |
 | `grab_refine_tol_m`              | `0.05`                    |
 | `grab_refine_debug_dir`          | `"/tmp/fpm_refine"`       |
+| `grab_recover_auto`              | `true`                    |
 | `grab_min_wrist_deg`             | `10.0`                    |
 | `grab_wrist_swing_max_deg`       | `30.0`                    |
 | `grab_min_elbow_deg`             | `20.0`                    |
