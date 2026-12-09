@@ -122,9 +122,10 @@ moved since. Its settings:
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
 | `holding`      | unset    | The hand holds a container: keep it level (below). Unset: decided at the start   |
 
-With `holding` unset, the close takes the hand as holding a container when the world state says the gripper holds
-something, else when the fingers are closed past 0.2 and their line is within 25 deg of vertical (microwave_grab's
-level carry; the view pose and the close's own push read 86-89 deg). Holding, the container is never tipped further
+With `holding` unset, the close takes the hand as holding a container when the world state names what the gripper
+holds, else (the world state's `gripper.holding` is null by default, and microwave_grab doesn't set it) when the
+fingers are closed past 0.2 and their line is within 25 deg of vertical (microwave_grab's level carry; the view pose
+and the close's own push read 86-89 deg). Holding, the container is never tipped further
 than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
 The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle), the
 sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the

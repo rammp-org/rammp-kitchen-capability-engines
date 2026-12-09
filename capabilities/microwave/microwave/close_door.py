@@ -293,18 +293,21 @@ def container_leads(df, quat):
 
 
 def holding_now(setting, world_state, state):
-    """Whether the close holds a container: (bool, why). `setting` (the goal's `holding`) when it is given; else the
-    orchestrator's world state (`gripper.holding`, what grab_container and box_opening write) when it says; else
-    the hand as microwave_grab's level carry leaves it: the fingers closed (past HOLD_GRIPPER_CLOSED) with their
-    line within HOLD_CARRY_TILT_DEG of vertical. The gripper's reading alone can't tell: an empty closed hand read
-    0.961 and one holding a 16.5 cm container 0.970 (12-08, fridge_hook); the open and the close both end with the
-    fingers' line level, and only the carry leaves it upright."""
+    """Whether the close holds a container: (bool, why). `setting` (the goal's `holding`) when it is given; else
+    holding when the orchestrator's world state names what the gripper holds (`gripper.holding`, what grab_container
+    and box_opening write); else the hand as microwave_grab's level carry leaves it: the fingers closed (past
+    HOLD_GRIPPER_CLOSED) with their line within HOLD_CARRY_TILT_DEG of vertical. The world state's None doesn't say
+    the hand is empty: it is the orchestrator's default (`gripper: {"holding": None}`) and microwave_grab doesn't
+    write it, so the hand is checked. The gripper's reading alone can't tell: an empty closed hand read 0.961 and one
+    holding a 16.5 cm container 0.970 (12-08, fridge_hook); the open and the close both end with the fingers' line
+    level, and only the carry leaves it upright. An empty hand taken for holding fails short: in the twin (12-08
+    door, the real carry's pose, empty) the finger pads swept the door to 30 deg at up to 10 N, the seat ended
+    without contact, and the arm held."""
     if setting is not None:
         return bool(setting), f"the goal says {'holding' if setting else 'empty'}"
-    gripper = (world_state or {}).get("gripper")
-    if isinstance(gripper, dict) and "holding" in gripper:
-        held = gripper.get("holding")
-        return bool(held), f"the world state says the gripper holds {held!r}"
+    held = ((world_state or {}).get("gripper") or {}).get("holding")
+    if held:
+        return True, f"the world state says the gripper holds {held!r}"
     closed = float(state["gripper_pos"])
     x = R.from_quat(np.asarray(state["ee_pos"][3:7], float)).as_matrix()[:, 0]
     off = float(np.degrees(np.arccos(min(1.0, abs(float(x[2]))))))

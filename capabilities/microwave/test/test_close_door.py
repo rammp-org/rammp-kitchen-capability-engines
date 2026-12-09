@@ -339,13 +339,15 @@ def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
     view = {"ee_pos": np.r_[fk.pose(VIEW)], "gripper_pos": 0.97}
     assert cd.holding_now(False, {}, carry)[0] is False
     assert cd.holding_now(True, {}, view)[0] is True
-    assert cd.holding_now(None, {"gripper": {"holding": None}}, carry)[0] is False
     assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, view)[0] is True
-    assert cd.holding_now(None, {}, carry)[0] is True  # closed, the fingers' line up: the grab's carry
+    # the orchestrator's default world state (microwave_grab doesn't write gripper.holding): the hand decides
+    unset = {"gripper": {"holding": None}}
+    assert cd.holding_now(None, unset, carry)[0] is True  # closed, the fingers' line up: the grab's carry
+    assert cd.holding_now(None, {}, carry)[0] is True
     real = {"ee_pos": np.r_[fk.pose(REAL_CARRY)], "gripper_pos": 0.974}
-    assert cd.holding_now(None, {}, real)[0] is True  # as the arm carried it: 10 deg off vertical
-    assert cd.holding_now(None, {}, view)[0] is False  # the fingers' line level: the open's or the close's end
-    assert cd.holding_now(None, {}, {**carry, "gripper_pos": 0.0})[0] is False  # open
+    assert cd.holding_now(None, unset, real)[0] is True  # as the arm carried it: 10 deg off vertical
+    assert cd.holding_now(None, unset, view)[0] is False  # the fingers' line level: the open's or the close's end
+    assert cd.holding_now(None, unset, {**carry, "gripper_pos": 0.0})[0] is False  # open
 
 
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
