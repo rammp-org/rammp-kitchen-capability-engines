@@ -109,6 +109,12 @@ HOOK_LINEUP_M = 0.0
 # that plans (WS11-MON4); the Orin plans 5-6x slower (1.3 s a plan, 2026-11-30), so the 12 s this was until
 # WS11-HOOK2 declined every hook there and paid 12 s for it
 HOOK_PREFLIGHT_S = 40.0
+# the hook approach's cuRobo plan (the free move to the line-up) is abandoned after this long, and the hook declined
+# (the node's open_hook_approach_plan_s; 0: no limit but HOOK_PREFLIGHT_S). Offline (gen_1_5, the twin's cuRobo on an
+# Orin) every approach of a handle that hooked planned within 1.48 s (1275 of them), and the four that took 3.4-7.9 s
+# were handles 60-66 cm out that refused anyway. The robot's one recorded approach (2026-12-08) took 0.95 s, 1.4-2.3x
+# the same handle's offline
+HOOK_APPROACH_PLAN_S = 0.0
 HOOK_DEFAULT_SPEED = 0.7
 HOOK_EARLY_PULL_SCALE = 0.90
 HOOK_EARLY_PULL_SPEEDUP = 0.90 / 0.595
@@ -124,6 +130,12 @@ HOOK_LAGS_DEG = (55.0, 60.0, 45.0)
 # the hook's plan library (plan_library.PlanLibrary; the node's open_hook_library), or None: what the planner found
 # offline for handles near this one orders the lags tried and seeds the approach. None: today's search, unseeded
 PLAN_LIBRARY = None
+# The hook refused before any planning when at least LIBRARY_REFUSE_MIN planned handles lie within plan_library.NEAR_M
+# of this one and none of them hooked (the node's open_hook_library_refuse; False: planned as any other). Left out in
+# turn on the 0.368 m sweep (3 cm grid, 6 deg of yaw), the rule refused 895 of the 1,490 handles cuRobo refused and 2
+# of the 840 that hooked. Offline only: a robot run has not checked it
+LIBRARY_REFUSE = False
+LIBRARY_REFUSE_MIN = 4
 REPLAN_DEG = 1.0  # after the grasp, the swing is planned again from the real joints if they are further than this off
 # The node's open_grip_check and open_door_angle_check (pull_checks.MODES), for every profile. off: as before.
 # Grip: report says when the bar left the jaws during the pull; stop also stops the arm there. Door angle: report
@@ -318,6 +330,8 @@ def configure(
     release_back_off_min_m=0.0,
     look_max_age_s=0.0,
     hook_preflight_s=None,
+    hook_approach_plan_s=None,
+    hook_library_refuse=None,
     hook_lags_deg=None,
     hook_force=None,
     hook_firm_deg=None,
@@ -355,7 +369,7 @@ def configure(
     global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S, LOOK_MAX_AGE_S
     global OPEN_POLICY_S, FRONT_SEARCH_S, SIDE_FIXED_SEARCH_S, HOOK_PREFLIGHT_S, HOOK_LAGS_DEG
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
-    global HOOK_HOME_PRESET, HOOK_TILT_DEG
+    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE
     HOOK_HOME_PRESET = str(hook_home_preset)
     P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
@@ -403,6 +417,12 @@ def configure(
         if not hook_preflight_s > 0:
             raise ValueError("open_hook_preflight_s must be positive")
         HOOK_PREFLIGHT_S = float(hook_preflight_s)
+    if hook_approach_plan_s is not None:
+        if hook_approach_plan_s < 0:
+            raise ValueError("open_hook_approach_plan_s must be 0 (no limit) or positive")
+        HOOK_APPROACH_PLAN_S = float(hook_approach_plan_s)
+    if hook_library_refuse is not None:
+        LIBRARY_REFUSE = bool(hook_library_refuse)
     P.configure_planning(
         push_first, release_replan, plan_during_pull, release_reuse_m, push_point_deg, replan_while_releasing
     )
@@ -2250,9 +2270,41 @@ def _library_hints(planner, geom, cand, standoff):
     return lags, seed
 
 
+def _library_refuses(geom):
+    """True (and why, said) when PLAN_LIBRARY planned at least LIBRARY_REFUSE_MIN handles near this one and none
+    hooked."""
+    lib = PLAN_LIBRARY
+    if lib is None:
+        return False
+    yaw = plan_library.door_yaw_deg(geom["n"])
+    hooked, planned = lib.feasible(geom["h_raw"], yaw)
+    if planned < LIBRARY_REFUSE_MIN or hooked:
+        return False
+    h = np.asarray(geom["h_raw"], float)[:3]
+    where = ""
+    near = [e for _, e in lib.near(h, yaw, radius=np.inf, k=len(lib.entries)) if e.get("ok")]
+    if near:
+        e = near[0]
+        d = (np.asarray(e["h"], float) - h) * 100
+        where = (
+            f"; the nearest that hooked had the handle {d[0]:+.0f} cm out, {d[1]:+.0f} cm left, door yaw "
+            f"{float(e['yaw']):+.0f} deg"
+        )
+    say(
+        f"  plan library: none of the {planned} planned handles within {plan_library.NEAR_M * 100:.0f} cm of this one "
+        f"hooked -- the hook refused without planning{where}"
+    )
+    return True
+
+
 def _hook_from(planner, goals, q0, model, cand, geom, lags):
-    """The hook planned from approach `goals` (approach_goals), or None (the approach or every lag declined)."""
-    approach, why = planner.motion(goals, q0, from_arm=True)
+    """The hook planned from approach `goals` (approach_goals), or None (the approach or every lag declined). SlowPlan
+    when cuRobo had no approach within HOOK_APPROACH_PLAN_S."""
+    planner.free_plan_s = HOOK_APPROACH_PLAN_S or None
+    try:
+        approach, why = planner.motion(goals, q0, from_arm=True)
+    finally:
+        planner.free_plan_s = None
     if approach is None:
         say(f"  hook approach declined: {why}")
         return None
@@ -2275,6 +2327,8 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
         if planner.preflight_start(model.full(0.0), q0, parked):
             return None
         standoff = HOOK_LINEUP_M or standoffs(cand)[0]
+        if LIBRARY_REFUSE and _library_refuses(geom):
+            return None
         lags, seed = _library_hints(planner, geom, cand, standoff)
         plan = None
         if seed is not None:
@@ -2282,8 +2336,8 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
             goals = approach_goals(model, cand, standoff, seed, f"line up {standoff * 100:.0f} cm out (library seed)")
             try:
                 plan = _hook_from(planner, goals, q0, model, cand, geom, lags)
-            except (pl.OverBudget, pl.PlannerBusy, pl.StartNotClear):
-                raise  # the unseeded search would meet the same
+            except (pl.OverBudget, pl.PlannerBusy, pl.StartNotClear, pl.SlowPlan):
+                raise  # the unseeded search would meet the same (SlowPlan: cuRobo is still finishing the seeded plan)
             except Refused as e:
                 say(f"  hook approach (library seed) declined: {e}")
             if plan is None:
@@ -2302,6 +2356,9 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
                 say(f"  hook approach retime declined: {error}")
         planner.check_deadline()
         return plan
+    except pl.SlowPlan as e:
+        say(f"  hook approach declined: {e} (a handle this hard to reach refused before any other request)")
+        return None
     except Refused as e:
         say(f"  hook approach declined: {e}")
         return None

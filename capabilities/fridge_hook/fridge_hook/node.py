@@ -186,6 +186,12 @@ PARAMS = {
     # profile hook: its own planning budget before any motion (s), then the fallback search gets open_preflight_s.
     # 40 s covers the Orin's 1.3 s a plan (a hook that plans took 2.6-4.0 s on the desktop, WS11-MON4)
     "open_hook_preflight_s": 40.0,
+    # profile hook: the approach's cuRobo plan is abandoned after this long (s) and the hook declined, with no other
+    # request while cuRobo finishes it (open_door.HOOK_APPROACH_PLAN_S); 0: no limit but open_hook_preflight_s
+    "open_hook_approach_plan_s": 0.0,
+    # profile hook: refuse before planning when the plan library planned 4 or more handles near this one and none hooked
+    # (open_door.LIBRARY_REFUSE); false: plan as any other
+    "open_hook_library_refuse": False,
     # profile hook: how far the hand ends behind the door (deg), in the order tried (open_door.HOOK_LAGS_DEG)
     "open_hook_lags_deg": [55.0, 60.0, 45.0],
     # profile hook: the jaws' force setting on the bar (the normal close uses 0.5)
@@ -474,6 +480,8 @@ class Capability(CapabilityEngine):
             release_back_off_min_m=self.cfg["open_release_back_off_min_m"],
             look_max_age_s=self.cfg["open_look_max_age_s"],
             hook_preflight_s=self.cfg["open_hook_preflight_s"],
+            hook_approach_plan_s=self.cfg["open_hook_approach_plan_s"],
+            hook_library_refuse=self.cfg["open_hook_library_refuse"],
             hook_lags_deg=self.cfg["open_hook_lags_deg"],
             hook_force=self.cfg["open_hook_force"],
             hook_firm_deg=self.cfg["open_hook_firm_deg"],

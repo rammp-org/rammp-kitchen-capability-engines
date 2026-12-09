@@ -96,6 +96,17 @@ class PlannerBusy(Refused):
     """The cuRobo planner is serving another client: no plan or check from it means anything until it is free."""
 
 
+class SlowPlan(Refused):
+    """A free leg's cuRobo plan had no answer within Planner.free_plan_s and was abandoned. The planner finishes it
+    anyway (it plans one request at a time, ignores a cancel, and holds world updates meanwhile), so the caller asks it
+    nothing more for this search."""
+
+
+# After a plan of ours is abandoned (SlowPlan), cuRobo may stay busy finishing it this long: a "busy" answer within it
+# is that plan, not another client, and is waited out (offline the slowest approach plans took 5-8 s)
+ABANDONED_BUSY_S = 20.0
+
+
 BUSY_RETRIES = 3  # cuRobo answered "planner busy" (it plans one request at a time, for every client): asked again this
 BUSY_WAIT_S = 0.5  # often, this long apart, then the search stops (PlannerBusy). 11-13 14:40: two fridge nodes ran the
 # same open at once against one planner; each counted its 526 "busy" answers as "no plan", searched wheelchair
@@ -205,6 +216,8 @@ class Planner:
         # placements x 8 wheelchair moves, all IK_FAIL, asked again for every grasp, ran a search out of its budget)
         self._unreachable = {}
         self.door_checks = door_checks  # door_checks.DoorChecks for SEGMENT_CHECKS "local"; None: cuRobo checks
+        self.free_plan_s = None  # a free leg's plan is abandoned after this long (SlowPlan); None: only the deadline
+        self.abandoned_until = 0.0  # cuRobo may still be finishing a plan of ours abandoned (SlowPlan) until then
         self.local_checks = 0  # stretches checked by door_checks
 
     def _key(self, goal, q_start, start_pose):
@@ -262,14 +275,20 @@ class Planner:
     def _ask(self, request, label):
         """cuRobo's answer to `request()` (a plan or a blend: .success, .message), asked again while the planner is busy
         with another client (BUSY_RETRIES), then PlannerBusy: a busy answer is not "no plan"."""
-        for k in range(1 + BUSY_RETRIES):
+        k = 0
+        while True:
             self.check_deadline()
             res = request()
             self.check_deadline()
             if res.success or not busy(res.message):
                 return res
-            if k < BUSY_RETRIES:
-                time.sleep(BUSY_WAIT_S)
+            if time.monotonic() < self.abandoned_until:
+                time.sleep(BUSY_WAIT_S)  # our own abandoned plan, still running: not another client
+                continue
+            if k >= BUSY_RETRIES:
+                break
+            k += 1
+            time.sleep(BUSY_WAIT_S)
         raise PlannerBusy(
             f"{label}: the cuRobo planner stayed busy with another client ({_short(res.message, 80)}) -- is a second "
             "fridge node (or another capability) planning at the same time? Nothing was planned."
@@ -402,21 +421,29 @@ class Planner:
             self.local += 1
             return self._along(goal, q_start, start_pose)
         for _ in range(1 + RAISED_RETRIES):
+            kwargs = self.request_kwargs()
+            limit = None if not self.free_plan_s else time.monotonic() + self.free_plan_s
+            if limit is not None:
+                kwargs["deadline"] = min(kwargs.get("deadline", limit), limit)
             if goal.joints is not None:
                 plan = self._ask(
-                    lambda: self.arm.plan_to_joints(
-                        list(map(float, goal.joints)), list(map(float, q_start)), **self.request_kwargs()
+                    lambda kw=kwargs: self.arm.plan_to_joints(
+                        list(map(float, goal.joints)), list(map(float, q_start)), **kw
                     ),
                     goal.label,
                 )
             else:
                 plan = self._ask(
-                    lambda: self.arm.plan_to_pose(
-                        goal.pos, goal.quat, list(map(float, q_start)), hold=goal.hold, **self.request_kwargs()
+                    lambda kw=kwargs: self.arm.plan_to_pose(
+                        goal.pos, goal.quat, list(map(float, q_start)), hold=goal.hold, **kw
                     ),
                     goal.label,
                 )
             self.plans += 1
+            if not plan.success and limit is not None and time.monotonic() >= limit - 0.05:
+                self.plan_s += time.monotonic() - t0
+                self.abandoned_until = time.monotonic() + ABANDONED_BUSY_S
+                raise SlowPlan(f"{goal.label}: cuRobo had no plan in {self.free_plan_s:g} s -- abandoned")
             # cuRobo raised (no planning answer: RAMMP-CuRobo 2.0.1 reports it as EXCEPTION; 11-08 a
             # "shape '[1, 1, 1, 3]' is invalid" seen in some runs and not others): ask again rather than take
             # the goal as unreachable. The same for INVALID_START_STATE_UNKNOWN_ISSUE: the start fails cuRobo's whole

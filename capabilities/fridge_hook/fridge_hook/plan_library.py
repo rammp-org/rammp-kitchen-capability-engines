@@ -188,16 +188,13 @@ def build(rows, built_settings, note=""):
         legs = ((r.get("plan") or {}).get("q_approach_legs")) or []
         ok = bool(r.get("ok"))
         joints = ok and len(legs) >= 1  # a hook planned without --record: no seed from it
-        entries.append(
-            dict(
-                h=list(key[:3]),
-                yaw=key[3],
-                ok=ok,
-                lag=float(r["lag"]) if ok and r.get("lag") is not None else None,
-                q_lineup=[round(float(v), 5) for v in legs[0]] if joints else None,
-                q_grasp=[round(float(v), 5) for v in legs[-1]] if joints else None,
-            )
-        )
+        entry = dict(h=list(key[:3]), yaw=key[3], ok=ok)
+        # only what the library reads (lag, the line-up seed); a field with nothing in it is left out
+        if ok and r.get("lag") is not None:
+            entry["lag"] = float(r["lag"])
+        if joints:
+            entry["q_lineup"] = [round(float(v), 5) for v in legs[0]]
+        entries.append(entry)
     return dict(meta=dict(settings=built_settings, note=note, planned=len(entries)), entries=entries)
 
 

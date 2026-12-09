@@ -56,7 +56,9 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                           |
 | `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                    |
 | `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                               |
-| `open_hook_lags_deg`                             | `[55, 45, 60, 65]`. Try those end angles between the hand and door in order.                            |
+| `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                    |
+| `open_hook_approach_plan_s`                      | `4.0`. The approach's cuRobo plan is given up after this long; the hook refuses.                        |
+| `open_hook_library_refuse`                       | `false`. `true` refuses at once where the library's near handles all refused.                           |
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                        |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
