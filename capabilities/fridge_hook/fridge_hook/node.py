@@ -167,6 +167,17 @@ PARAMS = {
     # go_to_start one confirmed step at a time at speed 0.2 (start_routine): a lift of joint 2 out of the rest poses
     # cuRobo refuses to plan from on the Gen1.5 chair, then the planned move. Off: go_to_start as it always was.
     "go_to_start_stepped": False,
+    # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
+    # the UI's camera overlay by the open's own handle looks (line_up.py: the microwave's guide, #173), until they press
+    # Open the door (or Open anyway). Off by default; needs ramms_ui_tools in the image
+    "ui_line_up": False,
+    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional: the 12-08
+    # 19:49 open opened the door 6.4 cm further out; ones 12 cm further left or turned 5.5 deg failed
+    "line_up_along_m": 0.05,
+    "line_up_across_m": 0.04,
+    "line_up_yaw_deg": 3.0,
+    "line_up_timeout_s": 300.0,
     "open_early_empty_view_switch": False,
     # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
     # feasible plan (WS11-MON4), so a slower planner refuses opens it could plan. Raise it where robustness matters more
@@ -571,6 +582,7 @@ class Capability(CapabilityEngine):
                 return self._ui_run(action_id, ctx)
             finally:
                 self._ui = None  # a direct goal after it shows nothing
+                self._line_up_ui = None  # ... nor waits on this press's line-up (a UI open that failed before it)
         if action_id == "close_base":
             return self._close_base(params, ctx)
         return self._execute(action_id, params, ctx)
@@ -639,6 +651,18 @@ class Capability(CapabilityEngine):
                 leg[0] = "go_to_start"
                 self._execute("go_to_start", {"execute": True, "speed": UI_START_SPEED}, ctx)
                 leg[0] = action_id
+            # ui_line_up: the open lines the chair up at the start pose first (_line_up), once per press. Not without
+            # a UI session (no one could press), not when the open drives the wheelchair itself (drive_base), and not
+            # when the press continues an open whose pull is done (chair_moved)
+            line_up = (
+                action_id == "open"
+                and self.cfg.get("ui_line_up", False)
+                and not self.mock
+                and ui.connected is not False
+                and not params.get("drive_base")
+                and not params.get("chair_moved")
+            )
+            self._line_up_ui = ui if line_up else None
             if action_id == "close_base":
                 return self._ui_close_base(params, ctx)
             return self._execute(action_id, dict(params), ctx)
@@ -685,6 +709,34 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
+
+    def _line_up(self, ctx, ui, camera):
+        """At the start pose, before the open's looks: the line-up guide on the UI (line_up.run) until Open the door
+        (or Open anyway) is pressed, then the open goes on as it would have. Refused (recoverable: the UI offers the
+        open again), nothing moved since the start pose, if no one presses within line_up_timeout_s or the wrist
+        camera has no TF."""
+        from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg = self.cfg
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        try:
+            line_up.run(
+                self,
+                ctx,
+                ui,
+                camera,
+                shared_open.MAKE_DETECTOR(),
+                line_up.Front.from_det(line_up.REF),
+                cfg["ui_line_up_style"],
+                tolerance,
+                cfg["line_up_timeout_s"],
+                self.get_logger().info,
+            )
+        except (TimeoutError, RuntimeError) as error:  # not lined up in time; no TF for the camera: nothing moved
+            raise EngineError("refused", f"{error} -- nothing moved since the start pose.", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+        ui.moving(UI_MOVING["open"])
 
     def _ui_close_base(self, params, ctx):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
@@ -1261,6 +1313,9 @@ class Capability(CapabilityEngine):
         dc.set_camera(camera)
         dc.set_output(self.get_logger().info)
         shared_open.configure(CHECKPOINT=ctx.checkpoint)  # a cancel stops a long plan, not only a motion
+        line_up_ui, self._line_up_ui = getattr(self, "_line_up_ui", None), None
+        if action_id == "open" and execute and line_up_ui is not None:
+            self._line_up(ctx, line_up_ui, camera)  # at the start pose, before the open's own looks
         stage = getattr(self, "_stage", None) if action_id == "open" else None
         if stage is not None:  # the live view: it listens, nothing else changes
             dc.set_output(stage.tee(self.get_logger().info))

@@ -107,6 +107,15 @@ params:
   # false: every goal is a dry run (detect, plan, gate; nothing moves), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
+  # the UI by the wrist camera (style: ghost_top, ghost, top, gauges or arrow), until they press Open the door.
+  ui_line_up: false
+  ui_line_up_style: ghost_top
+  # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
+  line_up_along_m: 0.05
+  line_up_across_m: 0.04
+  line_up_yaw_deg: 3.0
+  line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).
