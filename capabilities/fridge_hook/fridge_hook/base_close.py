@@ -86,6 +86,7 @@ DT = 0.01
 HAND_ACCEL = 0.3  # m/s^2
 BASE_ACCEL = 0.08  # m/s^2, the base's commanded trapezoid (0.04 never reached 10 cm/s in a 14 cm drive)
 MOVED_M = 0.005  # the base has started once odometry shows this
+STILL_M, STILL_S = 0.0005, 0.2  # the base is still once odometry has moved no more than STILL_M for STILL_S
 TAU_POS, TAU_YAW = 0.25, 1.5  # s: the estimate's pull onto odometry (position, heading)
 TAU_PLANT = 0.25  # s: the base's lag behind its command
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
@@ -412,9 +413,9 @@ def reach(fk, q0, start, goal, quat, base_m, ext=EXT_M):
 # as it is, turned only about vertical (HOLD_YAWS_DEG, the smallest turn first), placed PRE_M off the back skin with
 # whatever of it is nearest the door HOLD_CONTACT_IN_M in from the free edge. Turns whose hand box meets the door before
 # the container are tried first; then those where the container pushes (as the close lets it: CLOSE_YAWS_DEG' note).
-# The line ends where the door shuts as whatever of the hand or the container meets it swings it (holding_line), so the
-# seat comes at V_SEAT and inside the contact window (HOLD_CONTACT_WITHIN_M): with the container leading, that is well
-# before the fridge front (19 cm with the unit test's door). The push is raised so the container passes over the handle
+# The line is aimed so whatever of the hand or the container meets the door last does so mid-span (HOLD_SEAT_R_M), and
+# ends where the door shuts as it swings it (holding_line), so the seat comes at V_SEAT and inside the contact window
+# (HOLD_CONTACT_WITHIN_M). The push is raised so the container passes over the handle
 # bar (HOLD_BAR_TOP_M). A turn is kept only if, over the whole push (the door swung by
 # whatever of the hand or the container it meets: body_angle_deg), the container (close_door's sphere, which cuRobo
 # doesn't see) stays CONTAINER_CLEARANCE_M clear of the cabinet front (and of the door, when the hand pushes) and the
@@ -428,6 +429,14 @@ HOLD_ARM_SKIP_M = 0.02  # the arm's links within this of the hand's box are the 
 HOLD_PLAN_TRIES = 3  # cuRobo's routes are random and it doesn't see the container: the reach-round is planned up to
 # this many times for one that passes
 HOLD_STEP_M = 0.01  # the push's checks, every this far along the line
+# Where (out from the hinge) whatever pushes meets the door as it shuts: mid-span, where the empty hand's line
+# (plan_line) seats it. The tool aimed there put the container 5-13 cm from the hinge in the twin (12-08): the hinge's
+# friction then took over 12 N there (005 stopped on it at 14 deg), and a centimetre of the look's hinge error was tens
+# of degrees of door, so the door shut up to 6 cm before the line's seat at full speed (001, 034).
+HOLD_SEAT_R_M = DOOR_WIDTH_M / 2
+HOLD_SEAT_MIN_R_M = 0.15  # a turn whose line can't have the door met this far out is refused (the hinge's 0.85 N m
+# of friction in the twin is 5.7 N there, under hold_force_n)
+HOLD_AIM_TRIES, HOLD_AIM_TOL_M = 6, 0.005  # holding_line's aim: moved this many times at most, until within this
 HOLD_BAR_TOP_M = 0.49  # arm_mount z of the top of the handle bar on the back skin (CONTACT_Z_M's) ...
 HOLD_BAR_CLEAR_M = 0.05  # ... which the container's bottom passes this far above
 
@@ -451,14 +460,30 @@ def slab(door, alpha_deg):
     }
 
 
-def body_angle_deg(door, pts):
-    """How far open (deg) the door is once its back skin has met the first of `pts` (N, 3) it reaches: hand_angle_deg
-    for many points (those within the door's width of the hinge, on the door's side of shut), the smallest."""
+def _door_meets(door, pts):
+    """body_angle_deg's: the door's angle (deg) at which its back skin meets the first of `pts` (N, 3), and how far out
+    from the hinge that point is (m); (open_deg, nan) if it meets none."""
     v = np.asarray(pts, float)[:, :2] - door["hinge"]
     sh = door["shut"]
-    a = np.degrees(np.arctan2(v[:, 0] * sh[1] - v[:, 1] * sh[0], v @ sh)) * math.copysign(1, door["open_deg"])
-    met = (np.linalg.norm(v, axis=1) <= DOOR_WIDTH_M + 0.02) & (a >= 0.0)
-    return float(min(abs(door["open_deg"]), a[met].min())) if met.any() else abs(float(door["open_deg"]))
+    raw = np.degrees(np.arctan2(v[:, 0] * sh[1] - v[:, 1] * sh[0], v @ sh)) * math.copysign(1, door["open_deg"])
+    a = np.where((raw < 0.0) & (raw > -90.0), 0.0, raw)
+    r = np.linalg.norm(v, axis=1)
+    met = np.flatnonzero((r >= -DOOR_BACK_M) & (r <= DOOR_WIDTH_M + 0.02) & (a >= 0.0))
+    if not len(met):
+        return abs(float(door["open_deg"])), math.nan
+    first = met[np.argmin(raw[met])]
+    return float(min(abs(door["open_deg"]), a[first])), float(r[first])
+
+
+def body_angle_deg(door, pts):
+    """How far open (deg) the door is once its back skin has met the first of `pts` (N, 3) it reaches: hand_angle_deg
+    for many points (those from the door's thickness to its width out from the hinge, on the door's side of shut or
+    up to 90 deg past it), the smallest. A point past the shut plane has shut the door (0), as hand_angle_deg clips it:
+    a sweep's step can carry a point from just short of shut to just past it. Further round than 90 deg past shut is
+    behind the hinge, where the angle wraps: not met. Nor is a point within the door's thickness (-DOOR_BACK_M) of the
+    pin: that is inside the slab or the hinge corner (a collision, for the clearance checks), and its angle about the
+    pin jumps tens of degrees for a few millimetres' move."""
+    return _door_meets(door, pts)[0]
 
 
 def container_gap(door, alpha_deg, centres, with_door=True):
@@ -553,17 +578,36 @@ def holding_prepushes(door, fk, q0, quat0, z=CONTACT_Z_M, skipped=None):
 
 
 def holding_line(door, start, quat):
-    """The holding push's line from `start` (the tool, at `quat`): plan_line's, ending where the door is shut by
-    whatever of the hand or the container meets it first (body_angle_deg, every HOLD_STEP_M, as push_clearance sweeps
-    it). plan_line's end when the door isn't shut by then. Returns (goal, length)."""
+    """The holding push's line from `start` (the tool, at `quat`), aimed so that whatever of the hand or the container
+    meets the door last, as it shuts, does so HOLD_SEAT_R_M out from the hinge, and ending there (the seat: the door
+    shut, body_angle_deg, every HOLD_STEP_M as push_clearance sweeps it). plan_line aims the tool at that point: right
+    for the empty hand; holding, what meets the door may be well to one side of the tool (the container's centre is
+    CONTAINER_CENTRE_TOOL_M out along it). The aim moves along the fridge front by the miss, a few times, and the one
+    that came nearest is kept. Returns (goal, length, how far out from the hinge the door is met at the seat (m): nan
+    when the door doesn't shut on the line)."""
     from . import close_door as cd
 
-    goal, length = plan_line(door, start)
-    u = (goal - start) / length
-    for s in np.arange(0.0, length + 1e-9, HOLD_STEP_M):
-        if body_angle_deg(door, cd.body_points(start + u * s, quat, True)) <= 0.5:
-            return start + u * s, float(s)
-    return goal, length
+    sh = door["shut"]
+    out, best = DOOR_WIDTH_M / 2, None
+    for _ in range(HOLD_AIM_TRIES):
+        aim = np.array([*(door["H"] + sh * out), start[2]])
+        L = float(np.linalg.norm(aim - start))
+        u = (aim - start) / L
+        seat = None
+        for s in np.arange(0.0, L + EXT_M + 1e-9, HOLD_STEP_M):
+            alpha, r = _door_meets(door, cd.body_points(start + u * s, quat, True))
+            if alpha <= 0.5:
+                seat = (start + u * s, float(s), r)
+                break
+        if seat is None:
+            return best or (aim, L, math.nan)
+        miss = HOLD_SEAT_R_M - seat[2]
+        if best is None or abs(miss) < abs(HOLD_SEAT_R_M - best[2]):
+            best = seat
+        if abs(miss) < HOLD_AIM_TOL_M:
+            break
+        out = float(np.clip(out + miss, 0.0, DOOR_WIDTH_M))
+    return best
 
 
 def push_clearance(fk, door, q_pre, start, goal, quat, base_m, ext=EXT_M, with_door=True):
@@ -744,6 +788,7 @@ class Close:
         self.moving = self.base is None
         self.s_cmd = self.v = 0.0
         self.f0, self.over, self.prog, self.why = None, 0, None, None
+        self.still_at, self.still_t = None, None  # odometry's last move of over STILL_M, and when
         self.trace = []
 
     def anchor(self, start, quat):
@@ -775,6 +820,8 @@ class Close:
             self.prog = (now, 0.0)
         x0, y0, h0 = self.odom0
         sb = (odom[0] - x0) * math.cos(h0) + (odom[1] - y0) * math.sin(h0)
+        if self.still_at is None or math.hypot(odom[0] - self.still_at[0], odom[1] - self.still_at[1]) > STILL_M:
+            self.still_at, self.still_t = (odom[0], odom[1]), now
         if not self.moving and sb > MOVED_M:
             self.moving = True
             self.lag = now - self.t_cmd - self.base.time_to(MOVED_M)
@@ -845,6 +892,11 @@ class Close:
                 cmd = min(self.base.v, self.base.a * (now - self.t_cmd))
             elif not self.base_done:  # then cruise on until the arm has the door shut
                 cmd = v_model
+        if (self.why or self.hold is not None) and cmd == 0.0 and now - self.still_t >= STILL_S:
+            # Stopped (or holding at the seat) with the base still: the mount is the room now, so the hand holds still
+            # on the arm. Holding the room position through the estimate would move it as the estimate settles onto
+            # odometry: in the twin (12-08) its 4-6 mm settling pushed the container 2 mm on into the shut door.
+            qd = np.zeros(7)
         self.trace.append(
             (now, s, self.s_cmd, fmag, sb, vb, self.est.x, self.est.y, self.est.h, *odom, cmd, *pos, *target, *lin)
         )
@@ -924,9 +976,12 @@ def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, ar
         ctx.checkpoint()
         yaw = pre["yaw"]
         start = fk.pose(pre["pre_q"])[0]
-        goal, length = holding_line(door, start, pre["quat"])  # ends where the door shuts: the seat
+        goal, length, seat_r = holding_line(door, start, pre["quat"])  # ends where the door shuts: the seat
         if length <= SEAT_M:
             why[yaw] = f"the line is only {100 * length:.1f} cm"
+            continue
+        if seat_r < HOLD_SEAT_MIN_R_M:
+            why[yaw] = f"the {pre['push_by']} meets the door {100 * seat_r:.1f} cm from the hinge as it shuts"
             continue
         if not chair_clear(door, start, goal, 0.0):
             why[yaw] = "the chair inside the door's clearance"
@@ -960,7 +1015,7 @@ def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, ar
             hand_yaw_deg=yaw,
             push_by=pre["push_by"],
             push_z_m=float(start[2]),
-            line_short_m=plan_line(door, start)[1] - length,
+            seat_r_m=None if math.isnan(seat_r) else seat_r,
             push_container_gap_m=gaps[0],
             push_arm_gap_m=gaps[1],
             route_container_gap_m=gap,

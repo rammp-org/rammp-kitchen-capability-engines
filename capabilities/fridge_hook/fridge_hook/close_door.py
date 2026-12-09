@@ -780,6 +780,25 @@ def _start_blocked(planner, st, world):
     return msg if ("START_STATE" in msg or "collision" in msg.lower()) else ""
 
 
+def _start_not_clear(planner, st):
+    """cuRobo's reason the arm, held still at its start, is refused in a world without the fridge (the chair, the user
+    and the floor: its own layers), or "". Those move with the wheelchair, so no move clears them: the close refuses at
+    once instead of searching every push start at every move first (12-08: 49 s on the chair, the hand holding the
+    container 13 mm into the user's torso layer). The stationary check (~10 ms) first; when it fails, a plan from the
+    start to itself for cuRobo's reason (as the open's preflight_start), and only a START_STATE answer counts."""
+    if getattr(planner, "_stationary", None) is None or not pl.STATIONARY_START_CHECK:
+        return ""
+    planner.push_world([], "no fridge: the arm's start against the chair and the user")
+    q = list(map(float, st["position"]))
+    if planner._stationary(q, "check the close's start (stationary)").success:
+        return ""
+    checked = planner._ask(
+        lambda: planner.arm.plan_to_joints(q, q, **planner.request_kwargs()), "check the close's start"
+    )
+    msg = " ".join(str(checked.message).split())
+    return "" if checked.success or "START_STATE" not in msg else msg
+
+
 def _preferred(planner, geos, heights, prefer, st, fridge_boxes, p_now, route_world):
     """`prefer`'s push start as search_starts would hand it on -- (radius, z, yaw, geo, joints) -- if it passes every
     check search_starts makes (its start clears the open door, within reach and stretch, an arm configuration clear of
@@ -995,6 +1014,18 @@ def run(
         # where the fridge is now: the wheelchair may have been moved by hand since the open. In memory only (the door
         # file and the open's reference frame stay a pair); None: no reference, the door file as before
         door, measured = relocalize.relocalize(ai, door) if settings.get("relocalize", True) else (door, None)
+        deg = settings["door_deg"] if settings.get("door_deg") is not None else door["door_open_deg"]
+        if float(deg) <= close_to_deg:
+            # The close swings the door from where it is to close_to_deg: from at or under it there is nothing to push,
+            # and every push start's door is somewhere else. The search would try them all, at every wheelchair move,
+            # before refusing (12-08: 49 s for a door file left at 8 deg by an open that lost the bar at ~92 deg).
+            raise Refused(
+                f"the door is open only ~{float(deg):.0f} deg "
+                + ("(the goal's door_deg)" if settings.get("door_deg") is not None else f"by {dc.DOOR_FILE}")
+                + f", at or under the {close_to_deg:.0f} deg the close pushes it to: nothing to close. If it is open "
+                "wider (an open that stopped part way leaves the angle it had saved), send the close with door_deg set "
+                "to how far it is open."
+            )
         st = ai.get_state()
         settings["container"] = gripper_holds(st)  # the gripper closed: it holds the container, carried with the hand
         LAST_STRATEGY = strategy(holding(settings))
@@ -1037,6 +1068,13 @@ def run(
         )
         why = ""
         planner.search()
+        blocked = _start_not_clear(planner, st)
+        if blocked:
+            raise pl.StartNotClear(
+                f"the arm's start pose is not clear in cuRobo's world even without the fridge: {blocked} -- no plan "
+                "can start from it, with any wheelchair move. Move the arm out first (e.g. the go_to_start action: the "
+                "web app's Fridge pose)"
+            )
         t_search, timed = time.monotonic(), []
         for move in moves:
             t_move = time.monotonic()

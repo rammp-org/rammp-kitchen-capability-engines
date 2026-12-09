@@ -63,6 +63,20 @@ hand, `close` pushes at the contact cap, as before.
 - Each wheelchair move's start is checked as the arm held still (`_stationary`,
   about 10 ms) in that move's world. A start cuRobo rejects rules the move out
   before its push-start search.
+
+A close that can't plan refuses before searching in two cases:
+
+- **The door is already at or under `close_to_deg` (45°).** This is checked
+  against the door file, or the goal's `door_deg`. There is nothing to swing
+  shut, or the angle is wrong. An open that stops part way leaves the door file
+  with the last angle it saved. On December 8 on the chair, an open lost the bar
+  near 92°, the file kept the 8° from its seal pull, and two closes searched
+  every push start at every wheelchair move for 49 s each before refusing. The
+  refusal names `door_deg`: send it with how far the door is open.
+- **The arm's start collides with the chair, the user or the floor.** These are
+  cuRobo's own layers, checked without the fridge. They move with the
+  wheelchair, so no move clears them. On the same day the hand, holding the
+  container, started 13 mm into the user's torso layer.
 - The door-clearance geometry the search computes for every push start is
   batched over the door's boxes and the contact bisection's points. Its values
   are the same as computing them one at a time. IK is the faster one in
@@ -74,9 +88,18 @@ The log lists each wheelchair move tried and its time.
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
 hand is only turned about vertical, smallest turn first. Turns where the hand
 meets the door before the container are tried first; otherwise the container
-pushes, as the flick lets it. The line ends where the door shuts as the hand
-or the container swings it, so the door seats at the slow seat speed and inside
-the contact window (`HOLD_CONTACT_WITHIN_M`). The
+pushes, as the flick lets it. The line is aimed so that whatever meets the
+door as it shuts, hand or container, does so mid-span (`HOLD_SEAT_R_M`). That
+is where the empty hand seats it. The line ends where the door shuts, so the
+door seats at the slow seat speed and inside the contact window
+(`HOLD_CONTACT_WITHIN_M`). Aiming the tool there, as the empty hand does, put
+the container 5–13 cm from the hinge in the twin. There, the hinge's friction
+alone took more than the 12 N force stop, and the door shut up to 6 cm before
+the planned seat. A turn whose line can't meet the door at least
+`HOLD_SEAT_MIN_R_M` (15 cm) out from the hinge is refused. After a stop, once
+odometry shows the base still, the hand holds still on the arm rather than
+tracking its room position through the base estimate, which is still settling.
+In the twin, that settling pushed the container 2 mm on into the shut door. The
 push height is raised so the container passes over the handle bar. A turn is
 used only if, over the whole push, the arm's links stay clear of the door and
 the container stays clear of the cabinet front beside the door, and of the

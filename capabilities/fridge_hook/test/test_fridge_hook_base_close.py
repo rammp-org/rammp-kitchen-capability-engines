@@ -185,23 +185,126 @@ def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
 
 
 def test_holding_the_line_ends_where_the_door_shuts_so_the_seat_is_inside_the_contact_window(door):
-    """With the container leading, the door shuts well before the fridge front (19 cm here): the line ends there, so
-    the hand slows to V_SEAT for it and its contact counts (HOLD_CONTACT_WITHIN_M back from the line's end)."""
+    """With the container leading, the door shuts well before the tool reaches the fridge front: the line ends there,
+    so the hand slows to V_SEAT for it and its contact counts (HOLD_CONTACT_WITHIN_M back from the line's end)."""
     from fridge_hook import close_door as cd
 
     fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
     q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
     pre = next(p for p in bc.holding_prepushes(door, fk, q0, fk.pose(q0)[1]) if p["push_by"] == "container")
     start = fk.pose(pre["pre_q"])[0]
-    front, front_length = bc.plan_line(door, start)
-    goal, length = bc.holding_line(door, start, pre["quat"])
-    assert length < front_length - bc.HOLD_CONTACT_WITHIN_M  # plan_line's end would leave the seat outside the window
+    goal, length, _ = bc.holding_line(door, start, pre["quat"])
     u = (goal - start) / length
     assert bc.body_angle_deg(door, cd.body_points(goal, pre["quat"], True)) <= 0.5  # shut at the line's end
     before = start + u * (length - bc.HOLD_STEP_M)
     assert bc.body_angle_deg(door, cd.body_points(before, pre["quat"], True)) > 0.5  # and not a step before
     close = bc.Close(fk, start, goal, pre["quat"], (0.0, 0.0, 0.0), 0.0, 0.05, 12.0, contact_within=0.15)
     assert close._near_seat(length) and close._near_seat(length - 0.10) and not close._near_seat(0.07)
+
+
+@pytest.mark.parametrize("yaw", [0.0, 15.0, 45.0])
+def test_holding_a_hand_pushing_turns_line_ends_within_a_step_of_the_seat(door, yaw):
+    """The hand's face, not the container, meets the door: the 1 cm sweep doesn't step over the seat (7-13 cm past it
+    before a point past the shut plane counted as shut). The pre-push poses holding_prepushes builds, IK not checked."""
+    from scipy.spatial.transform import Rotation as R
+
+    from fridge_hook import close_door as cd
+    from fridge_hook import constants as F
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    quat = (R.from_euler("z", yaw, degrees=True) * R.from_quat(fk.pose(q0)[1])).as_quat()
+    rot_d, n_hand = door["F"][:3, :3], len(cd.body_points(np.zeros(3), [0.0, 0.0, 0.0, 1.0], False))
+    local = cd.body_points(np.zeros(3), quat, True) @ rot_d
+    assert local[n_hand:, 1].min() >= local[:n_hand, 1].min() + F.CONTAINER_CLEARANCE_M  # the hand pushes
+    near = local[local[:, 1] < local[:, 1].min() + 0.01]
+    start = door["F"][:3, 3] + rot_d @ [bc.HOLD_CONTACT_IN_M - near[:, 0].mean(), bc.PRE_M - near[:, 1].min(), 0.0]
+    goal, length, _ = bc.holding_line(door, start, quat)
+    u = (goal - start) / length
+    seat = next(
+        s
+        for s in np.arange(0.0, length + 1e-9, 0.001)
+        if bc.body_angle_deg(door, cd.body_points(start + u * s, quat, True)) <= 0.5
+    )
+    assert 0.0 <= length - seat <= bc.HOLD_STEP_M
+
+
+def test_holding_the_container_meets_the_door_mid_span_as_it_shuts(door):
+    """plan_line aims the tool at mid-span; holding, the container (out ahead of the tool) met the door 5-13 cm from
+    the hinge in the twin, where the hinge's friction took over the force stop and the door ran ahead of the plan. The
+    holding line is aimed so the point that meets the door at the seat is HOLD_SEAT_R_M out, as the empty hand's is."""
+    from fridge_hook import close_door as cd
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    pre = next(p for p in bc.holding_prepushes(door, fk, q0, fk.pose(q0)[1]) if p["push_by"] == "container")
+    start = fk.pose(pre["pre_q"])[0]
+    goal, length, seat_r = bc.holding_line(door, start, pre["quat"])
+    assert seat_r == pytest.approx(bc.HOLD_SEAT_R_M, abs=bc.HOLD_AIM_TOL_M + 0.01)
+    alpha, r = bc._door_meets(door, cd.body_points(goal, pre["quat"], True))
+    assert alpha <= 0.5 and r == pytest.approx(seat_r)
+    # the tool aimed at mid-span (plan_line) would have the door met nearer the hinge, the container leading
+    front, front_length = bc.plan_line(door, start)
+    u = (front - start) / front_length
+    s = next(
+        s
+        for s in np.arange(0.0, front_length + bc.EXT_M, 0.01)
+        if bc.body_angle_deg(door, cd.body_points(start + u * s, pre["quat"], True)) <= 0.5
+    )
+    assert bc._door_meets(door, cd.body_points(start + u * s, pre["quat"], True))[1] < bc.HOLD_SEAT_R_M - 0.05
+
+
+def test_holding_a_turn_whose_door_is_met_by_the_hinge_is_refused(door, monkeypatch):
+    """A turn the line can't aim to meet the door HOLD_SEAT_MIN_R_M out (here the hand pushes and the container, 35 cm
+    along, reaches the hinge corner) is refused before anything else is checked."""
+    from scipy.spatial.transform import Rotation as R
+
+    from fridge_hook import close_door as cd
+    from fridge_hook._door import common as dc
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    quat = (R.from_euler("z", 0.0, degrees=True) * R.from_quat(fk.pose(q0)[1])).as_quat()
+    rot_d = door["F"][:3, :3]
+    local = cd.body_points(np.zeros(3), quat, True) @ rot_d
+    near = local[local[:, 1] < local[:, 1].min() + 0.01]
+    pre = np.eye(4)
+    pre[:3, 3] = door["F"][:3, 3] + rot_d @ [bc.HOLD_CONTACT_IN_M - near[:, 0].mean(), bc.PRE_M - near[:, 1].min(), 0]
+    turn = {"pre": pre, "pre_q": q0, "waypoint": pre[:3, 3], "quat": quat, "yaw": 0.0, "push_by": "hand"}
+    monkeypatch.setattr(bc, "holding_prepushes", lambda *a, **k: iter([turn]))
+    monkeypatch.setattr(fk, "pose", lambda q: (pre[:3, 3], quat))
+    report = {}
+    with pytest.raises(dc.Refused, match="from the hinge as it shuts"):
+        bc._holding_plan(None, fk, door, q0, quat, 0.6, 0.4, 0.1, 0.7, Mock(), report)
+    assert "+0" in report["holding_refusals"]
+
+
+def test_stopped_with_the_base_still_the_hand_holds_still_on_the_arm():
+    """After a stop the hand held its room position through the base estimate, which settles onto odometry once the
+    base stops: the hand moved with it, on into the shut door (2 mm, 146 -> 382 N in the twin's stiff arm, 12-08).
+    Once odometry shows the base still the hand is held still on the arm."""
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    close = bc.Close(fk, start, start + [0.0, 0.30, 0.0], quat, (0.0, 0.0, 0.0), 0.10, 0.10, 12.0)
+    x = vb = 0.0
+    for tick in range(3000):
+        f = 20.0 if close.s_cmd > 0.12 else 0.0  # the door shut: the force stop
+        qd, cmd = close.tick(tick * bc.DT, (x, 0.0, 0.0), 0.0, q, [f, 0.0, 0.0])
+        vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
+        x += vb * bc.DT
+        q = q + qd * bc.DT
+        if close.why and abs(vb) < 1e-6:
+            break
+    assert close.why.startswith("force")
+    close.est.x += 0.005  # the estimate 5 mm ahead of odometry as the base stops (the twin's lead, 12-08)
+    moved = []
+    for k in range(100):  # the base still: the estimate settles back onto odometry
+        qd, _ = close.tick((tick + 1 + k) * bc.DT, (x, 0.0, 0.0), 0.0, q, [f, 0.0, 0.0])
+        moved.append(np.any(qd))
+        q = q + qd * bc.DT
+    assert abs(close.est.x - x) < 0.001  # it settled
+    assert not any(moved)  # and the hand didn't move with it
 
 
 class _Arm:
@@ -357,6 +460,16 @@ def test_the_door_meets_the_first_point_it_reaches(door):
     far = np.r_[door["hinge"] + 0.9 * d, 0.3]  # beyond the door's width: it never reaches it
     assert bc.body_angle_deg(door, np.array([p40, far])) == pytest.approx(40.0, abs=0.1)
     assert bc.body_angle_deg(door, far[None]) == pytest.approx(abs(door["open_deg"]))
+    # a point just past the shut plane (a sweep's step went over it) has shut the door; one behind the hinge hasn't
+    th = np.radians(-3.0) * np.sign(door["open_deg"])
+    c, s_ = np.cos(-th), np.sin(-th)
+    past = np.r_[door["hinge"] + 0.3 * (np.array([[c, -s_], [s_, c]]) @ door["shut"]), 0.3]
+    behind = np.r_[door["hinge"] - 0.3 * door["shut"] + 0.01 * np.r_[door["n"][:2]], 0.3]
+    assert bc.body_angle_deg(door, np.array([p40, past])) == 0.0
+    assert bc.body_angle_deg(door, behind[None]) == pytest.approx(abs(door["open_deg"]))
+    # nor one at the pin (inside the slab or the hinge corner: the clearance checks' business, not a seat)
+    at_pin = np.r_[door["hinge"] + 0.03 * (np.array([[c, -s_], [s_, c]]) @ door["shut"]), 0.3]
+    assert bc.body_angle_deg(door, at_pin[None]) == pytest.approx(abs(door["open_deg"]))
 
 
 def test_ik_many_solves_each_pose_as_ik_does():

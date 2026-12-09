@@ -521,6 +521,39 @@ def test_the_close_runs_as_one_trajectory_and_leaves_the_door_to_swing_shut(frid
     assert close_door.LAST_CHAIR_BACK == 0.0
 
 
+def test_a_close_whose_door_is_already_at_its_close_to_angle_refuses_before_planning(fridge):
+    """12-08 on the chair: an open that lost the bar near 92 deg left the door file at the 8 deg
+    its seal pull had saved, and the close searched every push start at every wheelchair move
+    (49 s) before refusing. Now it refuses at once and names the door_deg goal setting; with
+    door_deg the close plans."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    dc.DOOR_FILE.write_text(json.dumps({**door, "door_open_deg": 8.0}))
+    asked = len(arm.pose_goals) + len(arm.blends)
+    with pytest.raises(dc.Refused, match=r"open only ~8 deg .*nothing to close.*door_deg"):
+        close_door.run(arm, planner, False)
+    assert len(arm.pose_goals) + len(arm.blends) == asked  # nothing planned
+    assert not close_door.LAST_MOVE_WHY  # nor searched
+    with pytest.raises(dc.Refused, match=r"~45 deg \(the goal's door_deg\)"):
+        close_door.run(arm, planner, False, door_deg=F.CLOSE_TO_DEG)
+    assert close_door.run(arm, planner, False, door_deg=float(door["door_open_deg"]))
+
+
+def test_a_close_from_a_start_inside_the_chairs_layers_refuses_before_searching(fridge):
+    """The arm's start collides with what moves with the wheelchair (12-08: the hand holding the
+    container 13 mm into the user's torso layer): no push start or wheelchair move can plan, so
+    the close refuses before searching them."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    arm.start_blocked = True
+    with pytest.raises(planning.StartNotClear, match="even without the fridge"):
+        close_door.run(arm, planner, False)
+    assert not close_door.LAST_MOVE_WHY and not close_door.TRIED  # no move, no push start tried
+    arm.start_blocked = False
+    assert close_door.run(arm, planner, False)
+
+
 def test_the_flick_runs_only_the_push_leg_faster(fridge, monkeypatch):
     """The flick is the same close with its push leg at CLOSE_FLICK_SCALE (at CLOSE_SPEED) instead
     of the contact cap: every other leg's speed, and every leg, the same. (The fake planner's scene
