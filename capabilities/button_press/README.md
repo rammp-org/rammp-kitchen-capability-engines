@@ -142,7 +142,7 @@ a new image the node runs on torch until the engine is rebuilt. The node loads t
 | `get_state()["ee_pos"]` (Kortex tool pose)       | `/ee_state` + 0.134 m along the flange z (`/ee_state` is the flange, `end_effector_link`; 0.120 before the sensor puck)                             |
 | `get_state()["gripper_pos"]`                     | `/gripper_state.position` (0 open … 1 closed)                                                                                                       |
 | `get_arm_state()` (`SERVOING_READY`)             | `/control_status` (e-stop, arbitration, owner) + `/diagnostics` (`Arm` task)                                                                        |
-| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool (12 cm/s to the pre-press spot), 0.35 rad/s per joint                                        |
+| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool (12 cm/s to the pre-press spot), 0.35 rad/s per joint                                      |
 | `CartesianTrajectoryCommand` (Kortex's own IK)   | `execute_joint_trajectory`: **the exact joint solutions the sim gates checked**, 20 ms samples, driver-side `path_tolerance` 0.15 rad               |
 | full `FeedingDeploymentPyBulletSimulator` for IK | `urdf/gen3_tool_frame_kinematic.urdf` alone (same chain, same `tool_frame`; FK/IK identical to the full sim, tested); loads in 10 ms instead of 2 s |
 | camera `/camera/...`, frame `arm_base_link`      | `/wrist_camera/...` (`camera_ns`), frame `arm_mount`                                                                                                |
