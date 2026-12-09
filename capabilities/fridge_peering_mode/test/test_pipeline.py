@@ -815,3 +815,21 @@ def test_the_env_carries_the_scene_offset_and_the_camera_to_tool_transform():
     assert env.above is None  # model_shelves off
     assert np.array_equal(env.T_cam_tool, np.eye(4))
     assert math.isfinite(ap.held_depth(FRONT, np.zeros(3), CAN))
+
+
+def test_a_leg_is_a_straight_local_ik_line_onto_the_pose_paced_as_the_routes_last_stretch():
+    q0 = GUIDED[-1].copy()
+    T0 = LV.cameras(q0[None])[0]
+    T_to = T0.copy()
+    T_to[:3, 3] += [0.06, 0.02, 0.0]  # the chair drove 6 cm in, and the can is 2 cm aside
+    path, why = routes.leg(LV, np.eye(4), q0, np.eye(4), T_to)
+    assert why == "" and np.allclose(path.q[0], q0)
+    ends = LV.cameras(path.q)[:, :3, 3]
+    assert np.allclose(ends[-1], T_to[:3, 3], atol=2e-3)
+    off = np.cross(ends - T0[:3, 3], [0.06, 0.02, 0.0] / np.linalg.norm([0.06, 0.02, 0.0]))
+    assert np.max(np.linalg.norm(off, axis=1)) < 3e-3  # on the line
+    v = np.linalg.norm(np.diff(ends, axis=0), axis=1) / np.diff(path.t)
+    assert np.max(v) <= routes.NEAR_ITEM_MPS + 1e-3
+    far = T0.copy()
+    far[0, 3] += 0.3
+    assert routes.leg(LV, np.eye(4), q0, np.eye(4), far)[0] is None  # more than a leg

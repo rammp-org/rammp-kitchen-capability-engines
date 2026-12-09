@@ -477,6 +477,7 @@ class Pipeline(Recovering):
                     env = self.env(it, front, b)
                     log.info(f"pipeline: Adjust: the chair drove {db * 100:.1f} cm in "
                              f"({b * 100:.1f} cm since the scan)")  # fmt: skip
+                    self._onto_pre_look(it, front, strat, env)
                 if out == GRAB:
                     choice = RETRY
                     break
@@ -660,6 +661,31 @@ class Pipeline(Recovering):
         if f3 is None:
             return None, out, 0.0
         return f3, out, float(f3.chair_progress())
+
+    def _onto_pre_look(self, it, front, strat, env) -> bool:
+        """After the chair moved (Adjust), the arm onto the item's pre-look pose from where the
+        chair took it: a straight leg by the chain's local IK (routes.leg), checked and run as
+        the move out's leg; the strategy warmed for its end meanwhile (the can's push and raise
+        from there). False, logged, nothing moved, when there is no leg: the grasp then starts
+        from here (the can: #142's own search)."""
+        a, v, log = self.a, self.a._v, self.a._log
+        T_B_S, _ = self._frames or self.frames()
+        T_pre = strat.pre_look(it, front, a._cfg, env)
+        q0 = np.asarray(v._arm.raw_joints(), dtype=float)
+        path, why = routes.leg(v._level, v._T_cam_G, q0, T_B_S, T_pre, v._ctx.checkpoint)
+        if path is None:
+            log.info(f"pipeline: Adjust: no leg onto the {it.cls}'s pre-look ({why})")
+            return False
+        env.q_pre = np.asarray(path.q[-1], dtype=float)
+        warm = threading.Thread(target=lambda: strat.warm(it, front, a._cfg, env), name="warm",
+                                daemon=True)  # fmt: skip
+        warm.start()
+        log.info(f"pipeline: Adjust: onto the {it.cls}'s pre-look, {path.t[-1]:.1f} s")
+        a._run(path, "grab: onto the pre-look after Adjust", "line")
+        while warm.is_alive():
+            v._ctx.checkpoint()
+            warm.join(WARM_WAIT_S)
+        return True
 
     def _search_carry(self, item):
         """The carry home searched in a thread from where the arm is (the close): started once per

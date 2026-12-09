@@ -431,6 +431,50 @@ def plan(
     return out
 
 
+LEG_MAX_M = 0.15  # leg(): a shift this long at most (the chair's Adjust: 5-10 cm)
+
+
+def leg(lv, T_cam_G, q0, T_B_S, T_pre_S, checkpoint=lambda: None):
+    """(JointPath or None, why) from joints q0 to the tool pose T_pre_S (arm_mount) in a straight
+    line, the orientation turned to its own: the chain's local IK every KNOT_M (plan's leg onto
+    the pre-look), paced as the route's last NEAR_ITEM_M (the tool at most NEAR_ITEM_MPS, every
+    joint at most JOINT_SPEED_RAD_S, trapezoidal). Pure: nothing moves, nothing body-checked. For
+    a short shift (the chair's Adjust moved the item): no cuRobo, no IK search (reviewer 12-09:
+    the can's 9.8 s pre-grasp search after an Adjust)."""
+    from .base_follow import paced_path
+
+    q0 = np.asarray(q0, dtype=float)
+    T_cam_G = np.asarray(T_cam_G, dtype=float)
+    T_G_cam = geo.invert_transform(T_cam_G)
+    T_pre = np.asarray(T_B_S, dtype=float) @ np.asarray(T_pre_S, dtype=float)
+    T0 = lv.cameras(q0[None])[0] @ T_cam_G
+    L = float(np.linalg.norm(T_pre[:3, 3] - T0[:3, 3]))
+    if L > LEG_MAX_M:
+        return None, f"{L * 100:.0f} cm to go, more than a leg's {LEG_MAX_M * 100:.0f}"
+    n = max(2, int(math.ceil(L / KNOT_M)))
+    slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T0[:3, :3], T_pre[:3, :3]]))
+    knots, qq = [(0.0, q0.copy())], q0.copy()
+    for k in range(1, n + 1):
+        checkpoint()
+        f = k / n
+        p_k = T0[:3, 3] + f * (T_pre[:3, 3] - T0[:3, 3])
+        got_q, why = lv.goal(geo.make_transform(slerp(f).as_matrix(), p_k) @ T_G_cam, qq)
+        if got_q is None:
+            return None, f"no local IK {f:.0%} of the way ({why})"
+        got_q = qq + _wrapped(np.asarray(got_q, dtype=float) - qq)
+        if math.degrees(float(np.max(np.abs(got_q - qq)))) > DIRECT_KNOT_JUMP_DEG:
+            return None, f"a joint jumps {f:.0%} of the way"
+        knots.append((L * f, got_q))
+        qq = got_q
+    a_k = np.array([k[0] for k in knots])
+    q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
+    dt_k = np.maximum(np.diff(a_k) / NEAR_ITEM_MPS,
+                      np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / JOINT_SPEED_RAD_S)  # fmt: skip
+    if float(np.sum(dt_k)) <= 0.0:
+        return None, "already there"
+    return paced_path(q_k, np.r_[0.0, np.cumsum(dt_k)]), ""
+
+
 def tool_pose(arm) -> np.ndarray:
     """The tool frame's pose (arm_mount) from the arm's /ee_state (the flange) and TOOL_Z."""
     import rammp_arm
