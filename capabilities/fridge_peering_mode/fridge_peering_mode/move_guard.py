@@ -218,6 +218,9 @@ class GuardedArm:
 
     def execute_joint_trajectory(self, names, points, **kw):
         kind, label = self._label
+        # a one-pass iterable (microwave_grab's take-out sends zip(...)): read once, here, and
+        # the same list checked and sent (twin run 28 on 031bc20: TypeError at the take-out)
+        points = list(points)
         q = [p[1] for p in points]
         scale = float(kw.get("speed_scale", 1.0) or 1.0)
         end = np.asarray(q[-1], dtype=float)

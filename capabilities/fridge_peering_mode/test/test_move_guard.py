@@ -623,3 +623,12 @@ def test_home_under_the_guard_is_a_checked_plan_to_the_home_joints(fake_body):
     assert any("move [plan] home" in m for _, m in log.lines)
     v.home_joints = None
     assert v._go_home() is False
+
+
+def test_a_zip_of_points_is_checked_and_sent_whole(fake_body):
+    """microwave_grab's take-out passes zip(t, q, qd): one pass only (twin run 28, 031bc20)."""
+    raw, arm, log = guarded(fake_body)
+    plan = arm.plan_to_pose((0.5, 0, 0.3), (0, 0, 0, 1), raw.q)
+    with arm.labelled("take-out", "the take-out's approach"):
+        res = arm.execute_joint_trajectory([], zip(plan.t, plan.q, plan.qd, strict=True))
+    assert res.error_code == 0 and len(raw.sent) == 1 and len(raw.sent[0]) == 5
