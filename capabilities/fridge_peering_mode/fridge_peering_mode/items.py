@@ -50,6 +50,7 @@ class Item:
     bottom: float  # its lowest point along up, m
     box: tuple  # (x0, y0, x1, y1) on the wrist image it was found in, px
     stamp_ns: int  # that image's stamp
+    handle: bool = False  # a cup with a blue handle beside it: the drinking cup (handle_label.py)
 
     def to_dict(self) -> dict:
         d = asdict(self)

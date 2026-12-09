@@ -28,8 +28,10 @@ fridge:
    bottom, items left to right as the user sees them. The first row shown is the one closest to the
    arm, its middle item selected.
 1. **Choosing.** The feed shows every item of the row boxed, the selected one highlighted, "Row 1
-   of 2" and joystick hints; the panel shows **Grab**, **Exit** and **Stop**. A flick left/right
-   moves the selection; up/down moves to the next row. With `row_views: "pan"` (the default) the
+   of 2" and joystick hints; the panel shows **Grab**, **Exit** and **Stop**. Each label says the
+   grab the item gets: "cup: blue handle" only for the drinking cup (a blue handle seen beside it
+   in the scan image, handle_label.py), "cup" for any other. A flick left/right moves the
+   selection; up/down moves to the next row; a tap on an item's box on the feed selects it. With `row_views: "pan"` (the default) the
    arm stays still: the feed is the scan image that shows the row best, cropped round the row and
    centred on the selected item (at most `pan_max_zoom`), and each flick only changes the crop.
    With `pan_live` (the default) it is the live wrist frame instead, the row's boxes and the crop
@@ -196,7 +198,7 @@ The front a run holds (front_measure.py). front_source "sam3_checked": one SAM 3
 | `fridge_width_m`                   | `0.4477`                            |
 | `fridge_height_m`                  | `0.8262`                            |
 
-The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none).
+The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the wrist colour image with everything drawn on it (the demo's UI toolkit, shared/ramms_ui_tools), on the UI at ui_overlay_hz (0: none), drawn in a worker process (feed_draw_worker; false: in the engine's process, where its frames waited on the engine's busy threads: 50-60 ms, spikes of 400 ms), with gold sparkles along the edges the scan line passes (feed_scan_sparkles; drawn only in the worker).
 
 | Name                      | Default                                            |
 | ------------------------- | -------------------------------------------------- |
@@ -207,6 +209,8 @@ The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The
 | `ui_overlay_hz`           | `24.0`                                             |
 | `ui_overlay_aspect`       | `1.0`                                              |
 | `ui_overlay_height_px`    | `720`                                              |
+| `feed_draw_worker`        | `true`                                             |
+| `feed_scan_sparkles`      | `true`                                             |
 
 Items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections of the item class at the same place in item_prompt_classes (shown on the feed and in the result); each mask eroded item_mask_erode_px, its depth (the median of the scan_depth_frames frames nearest the image) within item_depth_range_m (m). An item's face must be item_min_depth_m (m) behind the held front (in front of it: the door's bins), its centre within item_outside_margin_m (m) of the body's sides, top and bottom; two closer than item_merge_m (m) are one. A can is item_can_diameter_m (m) wide and deep (its axis half that behind its measured face) and at least item_can_min_height_m (m) tall above its measured bottom: the mask's erosion and grazing edges read it smaller. Rows: bottoms within row_gap_m (m) of each other.
 

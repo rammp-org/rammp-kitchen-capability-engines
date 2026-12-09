@@ -242,11 +242,15 @@ def route_of(item) -> str | None:
 
 
 # what the user sees on an item's box: the grab it gets, not only its class (Alex 12-09: "it just
-# says cup and idk if its doing blue handle pickup or cup pickup until it goes for it")
+# says cup and idk if its doing blue handle pickup or cup pickup until it goes for it"), and only
+# the real drinking cup (a blue handle seen beside it in the scan image: handle_label.py) says
+# so; any other cup or mug is "cup"
 SHOWN = {CUP: "cup: blue handle"}
 
 
 def shown_name(item) -> str:
+    if route_of(item) == CUP and not getattr(item, "handle", False):
+        return item.cls
     return SHOWN.get(route_of(item), item.cls)
 
 
