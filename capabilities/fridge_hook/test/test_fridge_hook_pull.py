@@ -630,7 +630,8 @@ def test_hook_lineup_is_the_front_grasps_first_unless_set():
     assert used == [0.12, 0.08]
 
 
-def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
+@pytest.mark.parametrize("home_speed", [None, 1.0])
+def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding(home_speed):
     tree = ast.parse(MODULE.read_text())
     back_off = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HookBackOff")
     execute = next(node for node in back_off.body if isinstance(node, ast.FunctionDef) and node.name == "execute")
@@ -638,7 +639,9 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
     planner = Mock()
     arm = Mock()
     arm.get_state.return_value = {"position": np.zeros(7)}
-    planned = SimpleNamespace(title="back off after hook pull", motion=SimpleNamespace(q0=np.zeros(7)))
+    planned = SimpleNamespace(
+        title="back off after hook pull", motion=SimpleNamespace(q0=np.zeros(7)), home_speed=home_speed
+    )
     scope = {
         "np": np,
         "pl": SimpleNamespace(START_TOL_DEG=2.0, _short_delta=np.subtract),
@@ -653,7 +656,10 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
     model.no_handle.assert_called_once_with(94.0)
     model.full.assert_not_called()
     planner.push_world.assert_called_once_with(model.no_handle.return_value, "the open door, no handle")
-    arm.go_to_preset.assert_called_once_with("home")
+    if home_speed is None:
+        arm.go_to_preset.assert_called_once_with("home")
+    else:  # as fast as the approach came in
+        arm.go_to_preset.assert_called_once_with("home", speed_scale=home_speed)
 
 
 def test_the_contact_thresholds_are_raised_at_the_handle_before_the_jaws_close():

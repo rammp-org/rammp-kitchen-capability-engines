@@ -310,8 +310,8 @@ PARAMS = {
 # configured speed, the wheelchair still (the hook open never asks for a wheelchair move, so it has no driving button).
 # The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its own settings
 # (base_close.SETTINGS). A wheelchair move the close (or the standard profile's push) needs is asked for on the UI
-# (Continue, then the rest with chair_moved). UI_START_SPEED 1: the start pose at GO_TO_SPEED_SCALE (0.3, the
-# deployment's go_to speed, as a direct go_to_start); until 12-09 0.5: ~26 s from home, ~13 s at 1 (planned offline).
+# (Continue, then the rest with chair_moved). UI_START_SPEED 1: the start pose at cuRobo's full speed (speed_scale 1),
+# as the hook's approach; until 12-09 0.5, then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home.
 UI_START_SPEED = 1.0
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
@@ -1842,7 +1842,9 @@ class Capability(CapabilityEngine):
                 ctx.progress(action_id, 1.0, f"{note}. {done}" if note else done)
                 return {"executed": False, "note": f"{note}. {done}" if note else done}
             ctx.progress(action_id, 0.1, f"moving to the fridge start pose (furthest joint {gap:.0f} deg away)")
-            scale = max(0.01, rammp_arm.GO_TO_SPEED_SCALE * speed)  # `speed` scales it, as in every fridge run
+            # As fast as the hook's approach at the same `speed` (its free legs: open_door's hook_free_speed), not
+            # GO_TO_SPEED_SCALE x `speed`: at the UI's 1 that was 0.3, a third of the approach's joint speed (12-09)
+            scale = max(0.01, min(1.0, speed / open_door.HOOK_DEFAULT_SPEED))
             try:
                 reached = self.arm.go_to_joint_config(target, label="go_to_start", speed_scale=scale)
             except ArmRefused as e:  # the driver's plan or its move: the arm holds where it is

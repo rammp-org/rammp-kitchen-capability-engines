@@ -220,6 +220,37 @@ def test_the_back_off_goes_home_by_the_plan_made_during_it(fridge, monkeypatch, 
         assert presets == ["home"]
 
 
+@pytest.mark.parametrize("ahead", [True, False])
+def test_the_way_home_runs_at_the_approachs_speed(fridge, monkeypatch, ahead):  # noqa: F811
+    # 2026-12-09 on the chair: home at 0.21 took 7.0 s, the approach 4.6 s at 1.0
+    arm, planner, _ = fridge
+    presets, joins, target = [], [], _home(arm)
+    arm.go_to_preset = lambda name, **kw: presets.append((name, kw)) or True
+    join = planner.join
+    monkeypatch.setattr(
+        planner,
+        "join",
+        lambda motion, world, label="blend", speed=None: joins.append((label, speed))
+        or join(motion, world, label, speed),
+    )
+    monkeypatch.setattr(open_door, "HOOK_HOME_PRESET", "home")
+    monkeypatch.setattr(open_door, "PRESET_JOINTS", (lambda name: target) if ahead else None)
+    monkeypatch.setattr(open_door, "load_door", lambda: {"door_open_deg": 94.0})
+    monkeypatch.setattr(open_door, "FridgeModel", lambda door: _Model())
+    p, quat = arm.fk.pose(arm.q)
+    back_off = open_door.HookBackOff()
+    back_off.home_speed = 1.0
+    back_off.motion, _ = planner.motion(
+        [planning.free(np.asarray(p) - [0.05, 0, 0], quat, "back off", [])], arm.q
+    )
+    assert back_off.execute(arm, planner)
+    if ahead:
+        assert (open_door.HomeAhead.WORLD, 1.0) in joins and presets == []
+    else:
+        assert presets == [("home", {"speed_scale": 1.0})]
+    assert joins[0] == ("blend", None)  # the back-off off the bar keeps its own speed
+
+
 # -- the handle fit in a forked child --------------------------------------------------------------
 
 
