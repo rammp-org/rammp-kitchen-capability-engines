@@ -1510,6 +1510,27 @@ def move_line(arm, model, qs, what, speed, state, checkpoint=lambda: None, cfg=N
     shared_planner.execute(sys.modules[__name__], arm, model, plan, speed=speed, label=what, checkpoint=checkpoint)
 
 
+def minjerk_timed(model, qs, min_jerk, n_inverse=2001):
+    """The line's joints timed on stream_move's own clock: each waypoint at the time (0..1) where the min-jerk profile
+    has covered its share of the line's length, so the joint reference and the tool reference that stream_move tracks
+    against move together (stream_move rescales the time to the move's duration). Timed by the planner instead, they
+    drift apart mid-line: 15 mm on a 46 cm line in on gen_1_5 (2026-12-09), which tripped the tracking stop."""
+    from types import SimpleNamespace
+
+    qs = np.asarray(qs, dtype=float)
+    p = np.array([model.fk(q)[:3, 3] for q in qs])
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
+    s = s / s[-1]
+    x = np.linspace(0.0, 1.0, n_inverse)
+    u = np.array([min_jerk(v)[0] for v in x])  # monotone 0 -> 1
+    t = np.interp(s, u, x)
+    keep = np.r_[True, np.diff(t) > 1e-9]  # strictly increasing times for the spline
+    t, qs = t[keep], qs[keep]
+    qd = np.gradient(qs, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return SimpleNamespace(t=t, q=qs, qd=qd)
+
+
 def stream_line(arm, model, plan, what, speed, state, log):
     """One checked straight line streamed (grab_container's stream_move on joint_velocity, `checked` = the line's timed
     joints): the arm follows the checked joints, so the elbow cannot drift off them, at `speed` m/s on average
@@ -1517,8 +1538,6 @@ def stream_line(arm, model, plan, what, speed, state, log):
     off its start, the tool tracks STOP_TRACK_M (1.5 cm) off the line, or a joint STOP_JOINT_DEG (4 deg) off its
     reference: a touch of the door or the cavity holds the arm there instead of pushing on. Refused (STOPPED ...)
     with the reason then."""
-    from types import SimpleNamespace
-
     from . import stream
 
     qs = np.asarray(plan.q, dtype=float)
@@ -1528,7 +1547,7 @@ def stream_line(arm, model, plan, what, speed, state, log):
         return
     p0, R0, _ = stream.tool_state(arm)  # the line from where the driver's tool point is now, by the planned move
     turn = Rotation.from_matrix(T1[:3, :3] @ T0[:3, :3].T)
-    checked = SimpleNamespace(t=np.asarray(plan.t, dtype=float), q=qs, qd=np.asarray(plan.qd, dtype=float))
+    checked = minjerk_timed(model, qs, stream.min_jerk)
     try:
         stream.stream_move(
             arm, stream.FilletPath(p0, None, p0 + move), (turn * R0).as_quat(), speed, what, log, checked=checked

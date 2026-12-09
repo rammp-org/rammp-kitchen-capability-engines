@@ -62,3 +62,20 @@ def test_move_line_streams_the_checked_joints_only_when_asked(streamed):
     )
     scope["move_line"](None, None, [], "line in", 0.16, "holding", cfg={"stream_lines": streamed, "stream_speed": 0.03})
     assert calls == ([("stream", "line in", 0.03, True)] if streamed else [("trajectory", "line in")])
+
+
+def test_the_checked_joints_are_timed_on_the_streams_min_jerk_clock():
+    stream = _stream_module()
+    timed = production(["minjerk_timed"], {"np": np})["minjerk_timed"]
+    # a joint path whose tool moves 1 m per unit of q0
+    qs = np.linspace(0.0, 1.0, 41)[:, None] * np.ones((1, 7))
+    model = SimpleNamespace(
+        fk=lambda q: np.block([[np.eye(3), np.array([[q[0]], [0.0], [0.0]])], [np.zeros((1, 3)), 1.0]])
+    )
+    checked = timed(model, qs, stream.min_jerk)
+    for t, q in zip(
+        checked.t, checked.q, strict=False
+    ):  # where the joints are at each time = where stream_move's tool reference is
+        assert q[0] == pytest.approx(stream.min_jerk(t)[0], abs=2e-3)
+    assert checked.t[0] == 0.0 and checked.t[-1] == pytest.approx(1.0)
+    assert np.all(np.diff(checked.t) > 0) and not checked.qd[0].any() and not checked.qd[-1].any()
