@@ -655,7 +655,9 @@ def match_refined(item, found, tol_m: float):
 def shelf_boxes(item, front, cfg, above=None, clear=0.0) -> list:
     """The shelf the item stands on and the one over it (when `above` is given) as set_obstacles
     boxes across the body's inside, from its front to its back wall; `clear` (m) lowers the one
-    under and raises the one over."""
+    under and raises the one over. None with cfg model_shelves False."""
+    if not cfg.get("model_shelves", True):
+        return []
     n, a, up = front_axes(front)
     o = np.asarray(front["origin"], dtype=float)
     wall, depth = float(cfg["obstacle_wall_m"]), float(cfg["obstacle_body_depth_m"])

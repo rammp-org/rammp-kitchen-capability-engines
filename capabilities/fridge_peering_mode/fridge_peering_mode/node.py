@@ -319,6 +319,9 @@ PARAMS = {
     # demo 12-09: a can is grabbed by the direct reach (base_follow.ApproachViews._direct): straight
     # lines from the look-at inside the box Alex's jog swept, no fridge model, no drive-in
     "approach_direct": True,
+    # snorlax 12-09 (Alex): no shelves in the collision model; just grab the items (the
+    # measured rows refused grasps in free space)
+    "model_shelves": False,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,

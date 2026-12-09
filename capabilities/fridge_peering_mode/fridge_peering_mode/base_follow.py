@@ -2113,7 +2113,7 @@ class ApproachViews:
             return np.asarray(item.center, dtype=float), None
         from . import shelf_grab
 
-        above = shelf_grab.shelf_above(
+        above = None if not self._cfg.get("model_shelves", True) else shelf_grab.shelf_above(
             item, getattr(self._v, "_rows", []), float(self._cfg["row_gap_m"]),
             float(self._cfg["grab_shelf_thickness_m"]),
         )  # fmt: skip
