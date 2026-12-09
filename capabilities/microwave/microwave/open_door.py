@@ -970,6 +970,17 @@ def _fixed_view(ai, scene, rb, face, n, hand, remember):
     return q, pos
 
 
+LINE_UP = None  # () -> None, set by the node for a UI open with ui_line_up: run at the view pose before the looks
+#   (line_up.py: the person lines the chair up, guided on the UI); None: straight on to the looks
+# The placement the open was tuned at, as one look saw it from the view pose: the 12-09 06:28 open on gen_1_5
+# (20261209_062851_look2_try1; the six 05:08-06:29 opens, the chair unmoved, all within 0.5 cm and 0.8 deg of
+# it, placements.jsonl). The line-up's target
+LINE_UP_REF = dict(
+    handle=(0.68727, -0.17884, 0.3232),
+    normal=(-0.99896, 0.04551, 0.0),
+    hinge=(0.7251, 0.13888, 0.31981),
+    door_z=(0.2359, 0.4488),
+)
 VIEW_STOP = None  # why the last open ended at the view pose (_view_step), or None: it went on past it
 
 
@@ -1046,6 +1057,14 @@ def view_joints():
     return np.radians(VIEW_JOINTS_DEG)
 
 
+def _view_then_line_up(view_only, mock, *args):
+    """_view_step, then (an open going on from the view pose, LINE_UP set) the chair's line-up."""
+    stop = _view_step(view_only, mock, *args)
+    if not stop and not mock and LINE_UP is not None:
+        LINE_UP()
+    return stop
+
+
 def close_view_step(ai, execute):
     """Before the close: to the view pose (VIEW_JOINTS_DEG), so the close always plans from the same place -- the
     open ends at home. Already there (VIEW_AT_TOL_M and every joint within
@@ -1108,7 +1127,7 @@ def open_task(
         max_swing,
         min_swing,
         after_swing=PushOpen(ai) if push else None,
-        before_detect=partial(_view_step, view_only, mock),
+        before_detect=partial(_view_then_line_up, view_only, mock),
         on_grasp=on_grasp,
         mock=mock,
         before_grasp=before_grasp,

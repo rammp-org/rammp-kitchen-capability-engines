@@ -119,6 +119,17 @@ PARAMS = {
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
     "plan_workers": 8,
+    # PoC (12-09): an open from the UI waits at the view pose while the person lines the chair up with the microwave,
+    # guided on the UI's camera overlay by the wrist camera with the open's own handle detector (line_up.py), until
+    # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
+    "ui_line_up": False,
+    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    # lined up: the chair within these of the placement the open was tuned at (open_door.LINE_UP_REF). Provisional:
+    # not measured (the twin's placement envelope would give them)
+    "line_up_along_m": 0.03,
+    "line_up_across_m": 0.04,
+    "line_up_yaw_deg": 4.0,
+    "line_up_timeout_s": 300.0,
     "record_bag": True,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -391,12 +402,19 @@ class Capability(CapabilityEngine):
             self._holding_handle = None  # unknown until execute() says (on_hold)
             self._said = []  # this run's logged lines (execute's say output): what a "stopped short" panel names
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
+            line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
+            if line_up:
+                open_door.LINE_UP = lambda: self._line_up(ctx, ui, label)
             try:
-                result = ui.motion(
-                    f"{label}: the arm is moving.",
-                    lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
-                    stopped_note=lambda: self._ui_stopped_note(action_id),
-                )
+                try:
+                    result = ui.motion(
+                        f"{label}: the arm is moving.",
+                        lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
+                        stopped_note=lambda: self._ui_stopped_note(action_id),
+                    )
+                finally:
+                    if line_up:
+                        open_door.LINE_UP = None
             except EngineError as error:
                 # stopped on the UI: the "Stopped" notice has said so; an orchestrator cancel has taken the UI back
                 if ui.user_stopped or ctx.cancelled():
@@ -438,6 +456,32 @@ class Capability(CapabilityEngine):
             said.append(str(text))
             del said[:-200]
         self.get_logger().info(text)
+
+    def _line_up(self, ctx, ui, label):
+        """At the view pose, before the open's looks (open_door.LINE_UP): the line-up guide on the UI (line_up.run)
+        until Open is pressed. Then the open goes on as it would have."""
+        from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg = self.cfg
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        try:
+            line_up.run(
+                self,
+                ctx,
+                ui,
+                dc.camera(),
+                shared_open.MAKE_DETECTOR(),
+                line_up.Front.from_det(open_door.LINE_UP_REF),
+                cfg["ui_line_up_style"],
+                tolerance,
+                cfg["line_up_timeout_s"],
+                self.get_logger().info,
+            )
+        except TimeoutError as error:
+            raise dc.Refused(f"{error} -- nothing moved since the view pose.") from None
+        finally:
+            ui.hide_overlay()
+        ui.moving(f"{label}: the arm is moving.")
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
