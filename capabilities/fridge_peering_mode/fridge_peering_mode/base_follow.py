@@ -832,15 +832,9 @@ class ApproachViews:
             f"direct: {item.item_id} grasp point {np.round(p_t, 3).tolist()} (arm base), the tool "
             f"now {np.round(T0[:3, 3], 3).tolist()}; the reach box {DIRECT_BOX}"
         )
-        if out.max() > 0.0:
+        if out.max() > 0.0:  # Alex: further is trivial with more arm or driving: go on
             axis = "forward/back left/right up/down".split()[int(out.argmax())]
-            why = (
-                f"the {item.cls} is {out.max() * 100:.0f} cm outside the reach box "
-                f"({axis}): drive closer to line it up"
-            )
-            log.warning(f"direct: refused: {why}")
-            self._refused(why, f"The {item.cls} is {out.max() * 100:.0f} cm out of reach ({axis})")
-            return None
+            log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
         lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
         p_pre = np.array([max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M), p_t[1], p_t[2]])
         legs = [
@@ -876,7 +870,10 @@ class ApproachViews:
             if why:
                 log.warning(f"direct: {why}: back to the look-at")
                 self._back_out_direct(leg, T0)
-                self._refused(why)
+                d = float(np.linalg.norm(p_t - T0[:3, 3]))
+                self._refused(
+                    why, f"Can't reach the {item.cls} from here ({d * 100:.0f} cm): drive closer"
+                )
                 return None
         arm.gripper(1.0)
         pos = float(arm.gripper_state().position)
