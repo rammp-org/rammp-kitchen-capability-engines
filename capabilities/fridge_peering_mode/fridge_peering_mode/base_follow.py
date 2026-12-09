@@ -84,6 +84,10 @@ REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the s
 # the direct reach (ApproachViews._direct): the box (arm base frame, m; the tool point) Alex's xyz
 # jog from the look-at swept on 12-09 (x 0.35-0.85, y -0.145-0.006, z 0.285-0.57), grown 5 cm
 DIRECT_BOX = ((0.30, -0.20, 0.24), (0.90, 0.06, 0.62))
+# the jog's start (its joints; the tool at 0.354, -0.059, 0.54, its axis 18 deg right of forward):
+# the direct reach starts here, its orientation held on every line (run 5: from the look-at's own
+# pose, lower and nearer, the line met J4's limit halfway)
+DIRECT_START_Q = (0.277, -1.587, -3.006, -2.264, -0.007, -0.472, 1.496)
 DIRECT_STANDOFF_M = 0.18  # the pre-grasp this far short of the grasp point along the arm's x
 DIRECT_SPEED_MPS, DIRECT_IN_SPEED_MPS = 0.12, 0.06  # the legs' tool speeds (min-jerk mean)
 DIRECT_EMPTY_GRIP = 0.95  # closed past this: nothing between the fingers
@@ -820,6 +824,7 @@ class ApproachViews:
         T_cam_G = np.asarray(v._T_cam_G, dtype=float)
         q0 = np.asarray(arm.raw_joints(), dtype=float)
         T0 = lv.cameras(q0[None])[0] @ T_cam_G  # the tool in the chain's (the arm's base) frame
+        T_look = T0.copy()
         ee = arm.ee_state()
         R_S = Rotation.from_quat(ee.orientation).as_matrix()
         p_S = np.asarray(ee.position) + R_S @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
@@ -836,12 +841,32 @@ class ApproachViews:
             axis = "forward/back left/right up/down".split()[int(out.argmax())]
             log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
         lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
-        p_pre = np.array([max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M), p_t[1], p_t[2]])
-        legs = [
+        arm.gripper(0.0)
+        # to the jog's start by a joint line (checked), unless already there
+        from . import twitch as tw
+
+        qs = q0 + _wrapped(np.asarray(DIRECT_START_Q, dtype=float) - q0)
+        change = float(np.max(np.abs(qs - q0)))
+        if change > math.radians(2.0):
+            pts = tw.min_jerk(q0, qs, max(1.0, 1.875 * change / CARRY_JOINT_SPEED_RAD_S))
+            line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
+            got = self.guard.measure(line.q)
+            if not got.ok:
+                why = f"direct: to the jog's start: {got.why}"
+                log.warning(why)
+                self._refused(why)
+                return None
+            with self._labelled("line", "direct: to the jog's start"):
+                v._execute(line, "direct: to the jog's start", speed_scale=1.0)
+            q0 = np.asarray(arm.raw_joints(), dtype=float)
+            T0 = lv.cameras(q0[None])[0] @ T_cam_G
+        x_pre = max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M)
+        p_pre = np.array([x_pre, p_t[1], p_t[2]])
+        legs = [  # as the jog went: forward at its height, then across and down, then in
+            ("direct: forward", np.array([x_pre, T0[1, 3], T0[2, 3]]), DIRECT_SPEED_MPS),
             ("direct: to the pre-grasp", p_pre, DIRECT_SPEED_MPS),
             ("direct: straight in", p_t, DIRECT_IN_SPEED_MPS),
         ]
-        arm.gripper(0.0)
 
         def leg(label, p_goal, speed):
             q = np.asarray(arm.raw_joints(), dtype=float)
