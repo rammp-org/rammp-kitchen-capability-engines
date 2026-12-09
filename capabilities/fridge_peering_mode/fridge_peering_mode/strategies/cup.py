@@ -56,14 +56,14 @@ def look_from(wrist):
 class CupStrategy:
     """GraspStrategy for the drinking cup (module doc). `libs`: cup_grab's stand-ins (a namespace of
     drinking's handle, checks, actions, config, D and microwave_grab's pm, cw, take_out), None for
-    the real ones. `world` (obstacles.PlannerWorld), `above` (the next row's bottom, front height)
-    and `execute` are the grab's (shelf_grab.grab_selected's); grasp() takes them per call too."""
+    the real ones. `world` (obstacles.PlannerWorld) and `execute` are the grab's (strategy_for's
+    deps); the row above and the wrist camera come with each call's GrabEnv."""
 
     route = CUP
 
-    def __init__(self, libs=None, world=None, above=None, execute=True, wrist=None):
-        self.libs, self.world, self.above, self.execute = libs, world, above, execute
-        self.wrist = wrist
+    def __init__(self, libs=None, world=None, execute=True, **_):
+        self.libs, self.world, self.execute = libs, world, bool(execute)
+        self.wrist = None  # the newest GrabEnv's wrist (warm's or grasp's)
         self._lock = threading.Lock()
         self._started = False
         self._done = threading.Event()
@@ -72,7 +72,7 @@ class CupStrategy:
 
     # ---------------------------------------------------------------- step 1: where the move ends
 
-    def pre_look(self, item, front, cfg) -> np.ndarray:
+    def pre_look(self, item, front, cfg, env=None) -> np.ndarray:
         """The tool pose (4x4, arm.frame) the pipeline's move ends on (module doc)."""
         cfg = {**PARAMS, **cfg}
         p, R = cup_grab.nominal_handle(item, front, cfg=cfg)
@@ -89,11 +89,11 @@ class CupStrategy:
 
     # ---------------------------------------------------------------- step 2: while the arm moves
 
-    def warm(self, item=None, front=None, cfg=None, wrist=None) -> None:
+    def warm(self, item=None, front=None, cfg=None, env=None) -> None:
         """Load drinking and the motion helpers (module doc). Idempotent; safe from any thread."""
         with self._lock:
-            if wrist is not None:
-                self.wrist = wrist
+            if env is not None:
+                self.wrist = env.wrist
             if self._started:
                 return
             self._started = True
@@ -123,11 +123,13 @@ class CupStrategy:
 
     # ---------------------------------------------------------------- step 3: from the pre-look
 
-    def grasp(self, item, front, cfg, arm, ctx, log, *, above=None, world=None, execute=None,
-              look=None) -> dict:  # fmt: skip
+    def grasp(self, item, front, cfg, arm, ctx, log, env=None, *, look=None) -> dict:
         """The cup by its handle from the pre-look pose (module doc). The out dict of
         cup_grab.grab_cup with the pipeline's route, motion_route and item_id."""
         cfg = {**PARAMS, **cfg}
+        if env is not None:
+            self.wrist = env.wrist
+        above = None if env is None else env.above
         self._wait_warm(ctx)
         ctx.checkpoint()
         if self.libs is None:
@@ -135,13 +137,11 @@ class CupStrategy:
         else:
             place_motion, collision_world = self.libs.pm, self.libs.cw
         look = look if look is not None else look_from(self.wrist)
-        execute = self.execute if execute is None else execute
         q_start = np.asarray(arm.raw_joints(), dtype=float)
         try:
             out = cup_grab.grab_cup(
-                item, front, cfg, arm, ctx, log, execute,
-                self.above if above is None else above, look,
-                world=self.world if world is None else world, libs=self.libs,
+                item, front, cfg, arm, ctx, log, self.execute, above, look,
+                world=self.world, libs=self.libs,
             )  # fmt: skip
         except (place_motion.Refused, collision_world.InvalidGeometry) as e:
             from ..shelf_grab import _moved
@@ -151,3 +151,7 @@ class CupStrategy:
             raise GrabRefused(str(e)) from e
         return {**out, "motion_route": out.get("route"), "route": self.route,
                 "item_id": item.item_id}  # fmt: skip
+
+
+def make(**deps) -> CupStrategy:
+    return CupStrategy(**deps)

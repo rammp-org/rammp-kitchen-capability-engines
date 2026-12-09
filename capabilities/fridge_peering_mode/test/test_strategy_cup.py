@@ -7,33 +7,33 @@ import sys
 import threading
 import time
 import types
-from typing import Protocol, runtime_checkable
+from dataclasses import replace
 
 import numpy as np
 import pytest
 import test_cup_grab as tcg
 from fridge_peering_mode import cup_grab as cg
 from fridge_peering_mode import shelf_grab as sg
+from fridge_peering_mode import strategies as st
 from fridge_peering_mode.strategies import cup as sc
 from test_shelf_grab import CFG, Ctx, World, near
 
-
-# The spec's interface (docs/grab-pipeline-spec.md), copied until workstream B's
-# strategies/__init__.py lands: then import GraspStrategy from fridge_peering_mode.strategies.
-@runtime_checkable
-class GraspStrategy(Protocol):
-    route: str
-
-    def warm(self, item, front, cfg, wrist) -> None: ...
-
-    def pre_look(self, item, front, cfg) -> np.ndarray: ...
-
-    def grasp(self, item, front, cfg, arm, ctx, log) -> dict: ...
+# CFG without the cup's float-demo offset (node.py's jog4 numbers are the default): the tests that
+# measure the offset's move start from none
+CFG0 = {**CFG, "grab_cup_scene_offset_m": [0.0, 0.0, 0.0]}
 
 
 def test_it_is_a_grasp_strategy_on_the_cup_route():
     s = sc.CupStrategy()
-    assert isinstance(s, GraspStrategy) and s.route == sg.CUP == sg.ROUTES["cup"]
+    assert isinstance(s, st.GraspStrategy) and s.route == sg.CUP == sg.ROUTES["cup"]
+
+
+def test_the_registry_makes_it_for_the_drinking_cup_only():
+    world = World()
+    s = st.strategy_for(tcg.cup(), world=world, execute=False, log=print)
+    assert isinstance(s, sc.CupStrategy) and s.world is world and s.execute is False
+    plain = replace(tcg.cup(), handle=False)
+    assert st.strategy_for(plain) is None  # a plain cup gets no grab
 
 
 def staged(psi=0.0, seat_at=0.52, plan_ok=True, **strategy):
@@ -50,7 +50,7 @@ def staged(psi=0.0, seat_at=0.52, plan_ok=True, **strategy):
             return tcg.look_at(c, [], front), ""
 
     s = sc.CupStrategy(libs=libs, world=World(), **strategy)
-    s.warm(c, front, {}, Wrist())
+    s.warm(c, front, {}, st.GrabEnv(wrist=Wrist()))
     return s, c, front, arm, libs, looks
 
 
@@ -59,7 +59,7 @@ def staged(psi=0.0, seat_at=0.52, plan_ok=True, **strategy):
 
 def test_the_pre_look_is_drinkings_pre_backed_out_of_the_window_in_the_grasps_orientation():
     s, c, front, *_ = staged()
-    cfg = {**sg.PARAMS, **CFG}
+    cfg = {**sg.PARAMS, **CFG0}
     T = s.pre_look(c, front, cfg)
     p, R = cg.nominal_handle(c, front, cfg=cfg)
     pre, R_tool = s.libs.handle.grasp_poses(types.SimpleNamespace(p=p, R=R))["pre"]
@@ -74,8 +74,8 @@ def test_the_pre_look_is_drinkings_pre_backed_out_of_the_window_in_the_grasps_or
 def test_the_pre_look_moves_with_the_float_offset():
     s, c, front, *_ = staged()
     off = [0.01, -0.02, 0.005]  # up, left, out
-    T0 = s.pre_look(c, front, CFG)
-    T1 = s.pre_look(c, front, {**CFG, "grab_cup_scene_offset_m": off})
+    T0 = s.pre_look(c, front, CFG0)
+    T1 = s.pre_look(c, front, {**CFG0, "grab_cup_scene_offset_m": off})
     _, R = cg.nominal_handle(c, front)
     assert R.T @ (T1[:3, 3] - T0[:3, 3]) == pytest.approx(off, abs=1e-9)
 
@@ -176,10 +176,10 @@ def test_grasp_looks_once_at_the_pre_look_and_plans_the_cup_by_its_handle():
 def test_the_float_offset_moves_the_grasp_in_the_handles_frame():
     off = [0.004, -0.012, 0.003]  # up, left, out
     s, c, front, arm, _, _ = staged(execute=False)
-    base = s.grasp(c, front, CFG, arm, Ctx(), lambda m: None)
+    base = s.grasp(c, front, CFG0, arm, Ctx(), lambda m: None)
     logs = []
     s2, *_ = staged(execute=False)
-    moved = s2.grasp(c, front, {**CFG, "grab_cup_scene_offset_m": off}, arm, Ctx(), logs.append)
+    moved = s2.grasp(c, front, {**CFG0, "grab_cup_scene_offset_m": off}, arm, Ctx(), logs.append)
     _, R = cg.nominal_handle(c, front)
     for k in ("pre", "inside"):
         assert R.T @ (np.asarray(moved[k]) - base[k]) == pytest.approx(off, abs=1e-4)
@@ -274,7 +274,8 @@ def test_from_the_pre_look_drinkings_pick_takes_the_cup_where_the_float_put_it()
         T_look = s.pre_look(c, front, cfg)
         arm = tcd.PointArm(np.r_[T_look[:3, 3], np.zeros(4)])
         s.libs = tcd.motion_libs(lib, h, P["pre"][1], arm)
-        s.warm(c, front, cfg, lambda prompts, thr: (tcg.look_at(c, [], front), ""))
+        look = lambda prompts, thr: (tcg.look_at(c, [], front), "")  # noqa: E731
+        s.warm(c, front, cfg, st.GrabEnv(wrist=look))
         out = s.grasp(c, front, cfg, arm, Ctx(), lambda m: None)
     finally:
         HS.update(old)
