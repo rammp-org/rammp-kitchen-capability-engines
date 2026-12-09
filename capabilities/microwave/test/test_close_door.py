@@ -28,6 +28,20 @@ DOOR = {
     "door_open_deg": 90.0,
     "open_sign": -1.0,
 }
+# microwave_grab's level carry to near home: idealised (home's joints 1-4, the fingers' line exactly up), and as the
+# arm held it on 12-08 9 pm (gripper 0.974), the fingers' line 10 deg off vertical
+CARRY = np.radians((27.0, -114.9, 178.8, -125.2, 8.4, -54.5, -19.3))
+REAL_CARRY = np.radians((29.92535, -117.9044, -178.58218, -127.31677, 2.11236, -64.75482, -14.4783))
+# the door the open saved on 12-08 9 pm (its log), the microwave 7 cm nearer than on 12-04
+DOOR_1208 = {
+    "closed_normal": [-0.99955, 0.02999, 0.0],
+    "closed_handle": [0.7122, -0.2517, 0.3311],
+    "door_z": [0.242, 0.454],
+    "hinge": [0.7532, 0.0359, 0.3271],
+    "hinge_pivot": [0.7721, 0.0562, 0.3271],
+    "door_open_deg": 90.0,
+    "open_sign": -1.0,
+}
 
 
 @pytest.fixture(scope="module")
@@ -148,7 +162,7 @@ def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypa
     cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
-    arm.get_state = lambda: {"position": arm.q, "ee_pos": fk.pose(arm.q)[0], "gripper_pos": 1.0}
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
     assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
@@ -166,7 +180,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     arm.calls = []
     plan = cd.plan(fk, cd.door_frame(DOOR), VIEW)
     plan["way"] = cd.reach_above(fk, VIEW, plan["above"], plan["quat"])[0]
-    arm.get_state = lambda: {"position": arm.q, "ee_pos": fk.pose(arm.q)[0], "gripper_pos": 1.0}
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", *a)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("knots", len(targets), kw)) or True
     arm.set_obstacles = lambda boxes, **kw: arm.calls.append(("world", [b["name"] for b in boxes])) or (True, "")
@@ -288,3 +302,86 @@ def test_a_refused_return_home_says_so_and_holds(fk):
         set_obstacles=lambda boxes, **kw: (True, ""), go_to_preset=lambda *a, **kw: False, last_error="no plan"
     )
     assert not cd.return_home(arm, cd.door_frame(DOOR))
+
+
+@pytest.mark.parametrize(
+    ("door", "deg", "start"),
+    [(DOOR, 70.0, CARRY), (DOOR, 90.0, CARRY), (DOOR, 90.0, REAL_CARRY), (DOOR_1208, 90.0, REAL_CARRY)],
+)
+def test_holding_plans_the_container_level(fk, door, deg, start):
+    df = cd.door_frame(door, deg)
+    p = cd.plan(fk, df, start, holding=True)
+    assert p["holding"] and cd.carry_tilt_deg(p["quat"]) < 1e-6  # level at the door
+    # never tipped further than carried, on the way over and on the way back
+    most = max(cd.carry_tilt_deg(fk.pose(start)[1]), cd.HOLD_TILT_TOL_DEG)
+    assert all(cd.carry_tilt_deg(fk.pose(q)[1]) <= most for q in [*p["over"], *p["knots"]])
+    # the container, not the hand, meets the door; and nowhere near the hinge
+    assert cd.container_leads(df, p["quat"]) == ""
+    for at in (p["pre"], p["near"], p["end"]):
+        gap = np.linalg.norm(at[:2] + cd.container_tool(p["quat"])[:, :2] - df["H"], axis=1).min()
+        assert gap >= cd.HOLD_HINGE_CLEAR_M
+    # u is the container's on the closed door: the seat's end puts its axis u from the hinge
+    axis = p["end"][:2] + cd.container_axis(p["quat"])[:2]
+    assert (axis - df["H"]) @ df["e"] == pytest.approx(p["u"], abs=1e-6)
+    # the way back from the back-off's end passes, and ends level over where the close started
+    off = p["near"] + np.r_[df["n"], 0.0] * (cd.BACK_OFF_M - cd.SEAT_FROM_M)
+    q_off = cd.follow(fk, p["knots"][-1], p["above"], p["pre"], p["quat"])[0][-1]
+    q_off = cd.follow(fk, q_off, p["pre"], p["near"], p["quat"])[0][-1]
+    q_off = cd.follow(fk, q_off, p["near"], off, p["quat"])[0][-1]
+    back, why = cd.way_back(fk, df, q_off, p["over"], p["above"], p["pre"], p["quat"])
+    assert back is not None, why
+    end = fk.pose(back[-1])[0]
+    assert np.linalg.norm(end[:2] - fk.pose(start)[0][:2]) < 0.01 and cd.carry_tilt_deg(fk.pose(back[-1])[1]) < 0.5
+
+
+def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
+    carry = {"ee_pos": np.r_[fk.pose(CARRY)], "gripper_pos": 0.97}
+    view = {"ee_pos": np.r_[fk.pose(VIEW)], "gripper_pos": 0.97}
+    assert cd.holding_now(False, {}, carry)[0] is False
+    assert cd.holding_now(True, {}, view)[0] is True
+    assert cd.holding_now(None, {"gripper": {"holding": None}}, carry)[0] is False
+    assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, view)[0] is True
+    assert cd.holding_now(None, {}, carry)[0] is True  # closed, the fingers' line up: the grab's carry
+    real = {"ee_pos": np.r_[fk.pose(REAL_CARRY)], "gripper_pos": 0.974}
+    assert cd.holding_now(None, {}, real)[0] is True  # as the arm carried it: 10 deg off vertical
+    assert cd.holding_now(None, {}, view)[0] is False  # the fingers' line level: the open's or the close's end
+    assert cd.holding_now(None, {}, {**carry, "gripper_pos": 0.0})[0] is False  # open
+
+
+def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
+    """Holding: the way above the door runs as checked (one timed joint trajectory through its knots), not as
+    cuRobo's one move or its own way between knots; the gripper is left as it is."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
+    arm = FakeArm(fk)
+    arm.q, arm.calls = CARRY.copy(), []
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 0.97}
+    arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
+    arm.go_to_joint_configs = lambda *a, **kw: arm.calls.append(("knots",)) or True
+    arm.set_obstacles = lambda boxes, **kw: arm.calls.append(("world",)) or (True, "")
+    arm.plan_to_joints = lambda *a, **kw: arm.calls.append(("plan",)) or Plan(False, "PLANNING_FAILED")
+    sent = []
+
+    def execute(names, points, **kw):
+        sent.append(points)
+        arm.calls.append(("run", kw.get("gripper")))
+        arm.q = np.asarray(points[-1][1], float)
+        return SimpleNamespace(error_code=0, error_string="")
+
+    arm.execute_joint_trajectory = execute
+    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW)  # holding from the arm's state: planned from here
+    assert arm.calls == [("run", None)]
+    p = cd.plan(fk, cd.door_frame(DOOR), CARRY, holding=True)
+    np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)
+    np.testing.assert_allclose(sent[0][-1][1], p["knots"][-1], atol=1e-9)
+    # every sample on the joints' straight lines between the checked knots: never tipped further than carried
+    most = max(cd.carry_tilt_deg(fk.pose(CARRY)[1]), cd.HOLD_TILT_TOL_DEG)
+    assert max(cd.carry_tilt_deg(fk.pose(q)[1]) for _, q, _ in sent[0]) <= most + 1e-6
+    t = [pt[0] for pt in sent[0]]
+    assert all(b > a for a, b in zip(t[:-1], t[1:], strict=True))
+
+
+def test_a_level_move_from_elsewhere_does_not_run(fk):
+    arm = SimpleNamespace(joint_states=lambda: SimpleNamespace(position=VIEW), execute_joint_trajectory=None)
+    assert not cd.run_level(arm, fk, CARRY, [CARRY], "test", 1.0)

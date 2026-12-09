@@ -120,6 +120,16 @@ moved since. Its settings:
 | `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                |
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
+| `holding`      | unset    | The hand holds a container: keep it level (below). Unset: decided at the start   |
+
+With `holding` unset, the close takes the hand as holding a container when the world state says the gripper holds
+something, else when the fingers are closed past 0.2 and their line is within 25 deg of vertical (microwave_grab's
+level carry; the view pose and the close's own push read 86-89 deg). Holding, the container is never tipped further
+than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
+The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle), the
+sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
+checked levelled path (one timed joint trajectory each, not planned again by cuRobo). It plans from where the arm is
+(never from the view pose) and ends level over where it started, not at home.
 
 Failures: `refused` (a check failed; the message says which and the arm holds), `stopped`
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
