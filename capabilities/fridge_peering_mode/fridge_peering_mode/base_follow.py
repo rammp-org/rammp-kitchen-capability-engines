@@ -184,6 +184,9 @@ DIRECT_PATH_STANDOFF_M = 0.12  # the replay stops this far short of the grasp po
 # from this when that is over DIRECT_CORRECT_M (the line in from 12 cm met the wrist's
 # singularity, J6 ~0: J3 jumped 5 deg)
 DIRECT_PATH_CAN = (1.043, -0.006, 0.306)
+# the wrist levelled between these fractions of the guided route (offline from run 7's look-at:
+# from the start J4 met its limit at 22%; 0.5-0.8 solves with at most 1.7 deg a 5 mm knot, J6 42)
+DIRECT_LEVEL_FROM, DIRECT_LEVEL_TO = 0.5, 0.8
 DIRECT_CORRECT_M = 0.015
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
@@ -939,7 +942,7 @@ class ApproachViews:
         # Alex 12-09: the hand-guided path (run 6) is the route, its wrist twisted: the tool follows
         # its positions to DIRECT_PATH_STANDOFF_M short of the grasp point along x, then straight
         # in, the orientation turning from the look-at's to level (the first jog's, its pitch
-        # flattened) over the first third and held; every 5 mm the chain's local IK, knot to knot
+        # flattened) between DIRECT_LEVEL_FROM and _TO of the way and held; every 5 mm the chain's local IK, knot to knot
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
         tools = lv.cameras(path_q) @ T_cam_G
         m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
@@ -966,7 +969,8 @@ class ApproachViews:
         for k in range(1, n_k + 1):
             sk = total * k / n_k
             p_k = np.array([np.interp(sk, s_all, pts[:, j]) for j in range(3)])
-            R_k = turn(min(1.0, sk / max(1e-6, total / 3.0))).as_matrix()
+            f = (sk / total - DIRECT_LEVEL_FROM) / (DIRECT_LEVEL_TO - DIRECT_LEVEL_FROM)
+            R_k = turn(min(1.0, max(0.0, f))).as_matrix()
             got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, q)
             if got_q is None:
                 why = f"no local IK {sk / total:.0%} of the way ({gwhy})"
