@@ -80,10 +80,26 @@ CODE = {
     "cup_fingers_early": True,
     "cup_prep": True,
     "cup_leg": True,
+    # reviewer-9's serial pieces: the route cache paused from the Grab press to the grab's end
+    # (RouteCache.pause), a failure's bundle written in its own thread (Pipeline._refuse), the
+    # container's take-out planned in warm while the arm moves (shelf_grab.take_out_ahead)
+    "cache_pause": True,
+    "bundle_thread": True,
+    "takeout_ahead": True,
 }
 # what is not the code's: Alex's calls still open, for what-if runs (run(opts=)); off by default
 WHAT_IF = {
     "near_person_mps": None,  # the move out's tool speed near the person (routes.Pace's 0.12)
+    "contention": None,  # CPU costs x this while the route cache, warm and the UI run together
+    "recovery_look_extra_s": None,  # each recovery look's SAM 3 this much slower
+}
+# reviewer-9's "likely under-counted on the real Jetson": each row's change (opts, latencies) run
+# on every scenario and all together (the worst case). Reported, not a budget (test_flow_timing)
+SENSITIVITY = {
+    "contention x1.5": ({"contention": 1.5}, {}),  # route_cache + warm + the UI (176% CPU)
+    "SAM 3 +1.5 s per recovery look": ({"recovery_look_extra_s": 1.5}, {}),
+    "non-home start +7.6 s": ({}, {"home_check": 7.6}),  # 4 of 27 runs homed 2.9-7.6 s
+    "driver handoffs 0.6 s": ({}, {"exec_overhead": 0.6}),  # ee_twist/trajectory 0.4-0.9 s
 }
 LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
 GO_TO_SPEED_SCALE = 0.3  # rammp_arm's: the logged and assumed cuRobo moves ran at it
@@ -230,6 +246,8 @@ class Clock:
         self._stack = []
         self.free = 0  # >0: CPU costs not charged (a fake's own IK)
         self.lane = ["main"]
+        self.penalty = None  # (t) -> factor on CPU costs at t (SENSITIVITY's contention)
+        self.warm = []  # [t0, t1]: the warm threads' runs (t1 None while running)
 
     def now(self) -> float:
         return self._stack[-1] if self._stack else self.t
@@ -245,7 +263,11 @@ class Clock:
 
     def work(self, s: float) -> None:
         if not self.free:
-            self.advance(s)
+            self.advance(s * (self.penalty(self.now()) if self.penalty else 1.0))
+
+    def warm_at(self, t: float) -> bool:
+        return "warm" in self.lane or any(t0 <= t < (t1 if t1 is not None else math.inf)
+                                          for t0, t1 in self.warm)  # fmt: skip
 
     def fork(self, lane: str) -> None:
         self._stack.append(self.now())
@@ -271,6 +293,9 @@ class VThread:
         c = CLOCK
         c.fork(self.name)
         t0 = c.now()
+        run = [t0, None]
+        if self.name == "warm":
+            c.warm.append(run)
         try:
             if self._target is not None:
                 self._target(*self._args, **self._kw)
@@ -278,7 +303,7 @@ class VThread:
             self.error = exc
         finally:
             TL.span(self.name, self.name, t0, c.now(), "cpu")
-            self.done_at = c.unfork()
+            self.done_at = run[1] = c.unfork()
 
     def is_alive(self) -> bool:
         return self.done_at is None or CLOCK.now() < self.done_at - 1e-9
@@ -782,6 +807,17 @@ class Grasps:
                 measure(q, remember=True)
         return ""
 
+    def take_out_ahead(self, item, front, cfg, arm, q0, above=None, world=None, libs=None,
+                       log=None, checkpoint=None):  # fmt: skip
+        """shelf_grab.take_out_ahead in the container's warm (no detect_brim): the take-out's plan
+        from the move out's end joints, its cost on warm's thread."""
+        CLOCK.advance(self.lat["takeout_plan"].s)
+        plan = types.SimpleNamespace(q0=np.asarray(q0, dtype=float), close=lambda: None)
+        plan.why_not = lambda it, q: sg.TakeOutPlan.why_not(
+            types.SimpleNamespace(key=sg._plan_key(item), q0=plan.q0), it, q
+        )
+        return plan
+
     @staticmethod
     def streams(q):
         """#142's push and raise as pre_grasp.wrist predicts them from joints q (stand-ins: 101
@@ -847,7 +883,12 @@ class Grasps:
                                    out, "a force of 14 N on the gripper")  # fmt: skip
             return {"executed": True, "route": "hybrid"}
         if route == sg.TAKE_OUT:
-            phase("grasp: take-out plan", L["takeout_plan"].s, "compute")
+            planned = _.get("planned")
+            q_now = np.asarray(arm.raw_joints(), dtype=float)
+            if planned is not None and not planned.why_not(item, q_now):
+                TL.mark("grasp: the take-out planned during the move out", "compute")
+            else:
+                phase("grasp: take-out plan", L["takeout_plan"].s, "compute")
             if out == "refuse":
                 raise st.GrabRefused("no take-out plan clears the shelf from here")
             go = GO_TO_SPEED_SCALE / float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
@@ -1185,6 +1226,10 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         patch(sg, "_gripper", lambda urdf: CLOCK.work(L["can_warm"].s / 2))
         patch(sg, "presolve_here", _presolve_here)
         patch(sg, "presolve_ahead", grasps.presolve_ahead)
+        if opts["takeout_ahead"]:
+            patch(sg, "take_out_ahead", grasps.take_out_ahead)
+        else:  # the take-out planned at the grasp (before reviewer-9)
+            patch(sg, "take_out_ahead", lambda *a_, **k_: None)
         patch(bf, "SimCorridor", Corridor)
         write = failures.write
         patch(
@@ -1245,7 +1290,11 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
 
         cup._prepare = prepared
         _instrument(a, p, user, L)
-        _recovery(p, scn, next(i for i in items if i.item_id == scn.target), L)
+        _code_off(p, opts)  # after the cache's clock: its schedule sees no pause
+        _recovery(p, scn, next(i for i in items if i.item_id == scn.target), L, opts)
+        if opts.get("contention"):  # SENSITIVITY: CPU costs x it while the cache and warm run
+            k, busy = float(opts["contention"]), p.cache.busy_at
+            clock.penalty = lambda t: k if busy(t) and clock.warm_at(t) else 1.0
 
         TL.mark("open: the arm home check", "node")
         clock.advance(L["home_check"].s)
@@ -1275,7 +1324,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
     }  # fmt: skip
 
 
-def _recovery(p, scn, target, L):
+def _recovery(p, scn, target, L, scn_opts=None):
     """grab_recovery's wrist look (look_items: a scan's SAM 3 detect, seeing scn.looks one by
     one) and, scn.view, a better view at view_joint_deg when the scene's own views (planned for
     real, in their thread) have none that passes."""
@@ -1283,12 +1332,14 @@ def _recovery(p, scn, target, L):
     from fridge_peering_mode import twitch as tw
     from fridge_peering_mode.obstacles import front_axes
 
+    scn_opts = scn_opts or {}
     if scn.looks:
         looks = list(scn.looks)
         offsets = {"same": (0.0,), "moved": (0.07,), "two": (0.07, -0.06), "none": ()}
 
         def look(front):
-            phase("recovery: wrist look (SAM 3)", L["sam3_detect"].s, "perception")
+            extra = float(scn_opts.get("recovery_look_extra_s") or 0.0)
+            phase("recovery: wrist look (SAM 3)", L["sam3_detect"].s + extra, "perception")
             what = looks.pop(0) if looks else "none"
             scan = getattr(p, "_scan_front", None) or front
             d = np.asarray(front["origin"], dtype=float) - np.asarray(scan["origin"], dtype=float)
@@ -1319,6 +1370,35 @@ def _recovery(p, scn, target, L):
         return gr._ViewPlan(item.item_id, view, paths[0], paths[1], q_view), ""
 
     p._plan_views = planned
+
+
+def sensitivity(cpu: str = "pessimistic", scenarios=None) -> dict:
+    """{scenario: {row: machine s}} for SENSITIVITY's rows, the nominal ("nominal") and all of
+    them together ("worst case")."""
+    rows = dict(SENSITIVITY)
+    rows["worst case"] = (
+        {k: v for o, _ in SENSITIVITY.values() for k, v in o.items()},
+        {k: v for _, la in SENSITIVITY.values() for k, v in la.items()},
+    )
+    out = {}
+    for scn in scenarios or SCENARIOS:
+        got = {"nominal": run(scn, cpu)["machine_s"]}
+        for name, (opts, lat) in rows.items():
+            lat = {k: Lat(v, "assumed", f"sensitivity: {name}") for k, v in lat.items()}
+            got[name] = run(scn, cpu, opts=opts, lat=lat)["machine_s"]
+        out[scn.name] = got
+    return out
+
+
+def sensitivity_table(sens) -> str:
+    cols = list(next(iter(sens.values())))
+    w = max(len(n) for n in sens)
+    head = f"{'':{w}s}  " + "  ".join(f"{c[:14]:>14s}" for c in cols)
+    lines = [head]
+    for name, got in sens.items():
+        lines.append(f"{name:{w}s}  " + "  ".join(
+            f"{got[c]:>13.1f}{'!' if got[c] > BUDGET_S else ' '}" for c in cols))  # fmt: skip
+    return "\n".join(lines) + f"\n(! over the {BUDGET_S:.0f} s budget)"
 
 
 def _T_tool():
@@ -1390,15 +1470,47 @@ def _instrument(a, p, user, L):
     _cache_clock(p)
 
 
+def _code_off(p, opts):
+    """The reviewer-9 cuts CODE turns off, as the code was before them."""
+    if not opts["cache_pause"]:
+        p.cache.pause = p.cache.resume = lambda: None
+    if not opts["bundle_thread"]:  # the bundle written before the refusal returns
+        refuse = p._refuse
+
+        def refused(*a, **k):
+            out = refuse(*a, **k)
+            th = getattr(p, "_bundle_thread", None)
+            if th is not None:
+                th.join()
+            return out
+
+        p._refuse = refused
+
+
 def _cache_clock(p):
     """The route cache as it runs on the robot: its thread computes the items one by one from
     prepare (each its own compute's cost), the next one the queue's head when the last ends, the
     highlighted item moved to the head at every change (RouteCache.prefer); a press waits for the
     item's route if the thread is on it, else computes it itself (RouteCache.get). The thread runs
     to its end at start (VThread): each item's cost is kept, and the order replayed against the
-    prefer calls as they come."""
+    prefer calls as they come; paused from the press to the grab's end (RouteCache.pause: the item
+    it is on given up, back at the queue's head)."""
     cache = p.cache
     cost, order, t_start, prefs = {}, [], [], []  # item_id -> s; the start order; (t, item_id)
+    pauses = []  # [t0, t1]: RouteCache.pause .. resume (t1 inf until resumed)
+    pause, resume = cache.pause, cache.resume
+
+    def pause_():
+        if not pauses or pauses[-1][1] < math.inf:
+            pauses.append([CLOCK.now(), math.inf])
+        return pause()
+
+    def resume_():
+        if pauses and pauses[-1][1] == math.inf:
+            pauses[-1][1] = CLOCK.now()
+        return resume()
+
+    cache.pause, cache.resume = pause_, resume_
     compute = cache._compute
 
     def timed(item, *a, **k):
@@ -1429,13 +1541,27 @@ def _cache_clock(p):
         queue, out = list(order), {}
         t = t_start[0] if t_start else 0.0
         events = sorted(e for e in prefs if e[0] <= upto)
+        stops = [(t0, t1) for t0, t1 in pauses if t0 <= upto]
         while queue:
+            held = next((t1 for t0, t1 in stops if t0 <= t < t1), None)
+            if held is not None:  # paused: nothing started until resumed
+                if held == math.inf:
+                    break
+                t = held
+                continue
             for _, iid in [e for e in events if e[0] <= t]:
                 if iid in queue:
                     queue.insert(0, queue.pop(queue.index(iid)))
             events = [e for e in events if e[0] > t]
             iid = queue.pop(0)
             end = t + cost[iid]
+            stop = next((t0 for t0, _ in stops if t < t0 < end), None)
+            if stop is not None:  # paused: given up, back at the head
+                if spans is not None:
+                    spans.append((iid + " (paused)", t, stop))
+                queue.insert(0, iid)
+                t = stop
+                continue
             cut = next((e for e in events if e[0] < end and e[1] != iid and e[1] in queue), None)
             if cut is not None:  # given up for the highlighted item
                 if spans is not None:
@@ -1456,6 +1582,12 @@ def _cache_clock(p):
             TL.span("route_cache", f"route {iid}", t0, t1, "compute")
 
     cache.draw = draw
+
+    def busy_at(t):
+        """The thread computing an item at t (as its schedule runs up to t)."""
+        return any(t0 <= t < t1 for t0, t1 in schedule(t).values())
+
+    cache.busy_at = busy_at
     get = cache.get
 
     def get_(item):
@@ -1619,11 +1751,15 @@ def main(argv) -> int:
     for name, lat in LATENCY.items():
         print(f"  {name:20s} {lat.s:7.4f} s  {lat.kind:9s} {lat.source}")
     print("\nmachine s: " + ", ".join(f"{r['scenario']} {r['machine_s']:.1f}" for r in results))
+    sens = sensitivity(cpu)
+    print("\nsensitivity (machine s; reported, not a budget):")
+    print(sensitivity_table(sens))
     (out / "flow_timing.json").write_text(
         json.dumps(
             {
                 "latency": {k: vars(v) for k, v in LATENCY.items()},
                 "runs": [{k: v for k, v in r.items() if k != "log"} for r in results],
+                "sensitivity": sens,
             },
             indent=1,
             default=str,

@@ -169,18 +169,26 @@ def prune(root: str | None = None, keep: int = KEEP) -> None:
         shutil.rmtree(os.path.join(root, n), ignore_errors=True)
 
 
-def write(item_id: str, reason: Reason, *, wrist=None, scan=None, state=None, paths=None,
-          strategy=None, log_lines=(), root=None, keep: int = KEEP) -> str:  # fmt: skip
-    """The bundle's directory, written. `wrist` a strategies.WristFrame or None; `scan` (stem) ->
-    None writes the scan's model and image at <dir>/scan(.json/.png) (arm_views._dump_model);
-    `state` the joints and the chair's odometry; `paths` the planned and attempted joint paths;
-    `strategy` the strategy's own data. Each part is written on its own: one failing leaves the
-    rest (and its error in errors.txt)."""
+def new_dir(item_id: str, root: str | None = None) -> str:
+    """A new bundle's directory (made, empty): <root>/<stamp>_<item_id>."""
     root = FAIL_DIR if root is None else root
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
     safe = re.sub(r"[^\w.-]", "_", str(item_id)) or "item"
     d = os.path.join(root, f"{stamp}_{safe}")
     os.makedirs(d, exist_ok=True)
+    return d
+
+
+def write(item_id: str, reason: Reason, *, wrist=None, scan=None, state=None, paths=None,
+          strategy=None, log_lines=(), root=None, keep: int = KEEP, d=None) -> str:  # fmt: skip
+    """The bundle's directory, written. `wrist` a strategies.WristFrame or None; `scan` (stem) ->
+    None writes the scan's model and image at <dir>/scan(.json/.png) (arm_views._dump_model);
+    `state` the joints and the chair's odometry; `paths` the planned and attempted joint paths;
+    `strategy` the strategy's own data; `d` the directory (new_dir's) when made before. Each part
+    is written on its own: one failing leaves the rest (and its error in errors.txt)."""
+    root = FAIL_DIR if root is None else root
+    if d is None:
+        d = new_dir(item_id, root)
     errors = []
 
     def part(name, fn):

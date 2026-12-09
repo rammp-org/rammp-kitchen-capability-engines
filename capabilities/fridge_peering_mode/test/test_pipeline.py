@@ -340,6 +340,51 @@ def test_the_route_cache_computes_the_highlighted_item_next_giving_up_the_one_it
     cache.prefer(items[3])  # computed already: nothing to do
 
 
+def test_the_route_cache_paused_gives_up_its_item_and_starts_none_until_resumed():
+    started, done = [], []
+    gate = threading.Event()
+    cache = None
+
+    def compute(item):
+        started.append(item.item_id)
+        if item.item_id == "a" and started.count("a") == 1:
+            gate.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if cache.preempted():
+                    raise routes.Preempted("paused")
+                time.sleep(0.001)
+        done.append(item.item_id)
+        return types.SimpleNamespace(item=item.item_id)
+
+    cache = routes.RouteCache(compute, lambda s: None)
+    items = [types.SimpleNamespace(item_id=i) for i in "abc"]
+    cache.start(items)
+    assert gate.wait(2.0)
+    cache.pause()  # the Grab press
+    time.sleep(0.3)
+    assert started == ["a"] and done == [] and cache.paused()
+    assert cache.get(items[2])[0].item == "c"  # a press computes its own item, paused or not
+    cache.resume()  # the grab ended
+    cache._thread.join(5.0)
+    assert started == ["a", "c", "a", "b"] and done == ["c", "a", "b"]
+
+
+def test_a_grab_pauses_the_route_cache_from_the_press_and_resumes_it_at_its_end():
+    r = rig()
+    prepared(r)
+    seen = []
+    grasp = r.strat.grasp
+
+    def grasping(*a, **k):
+        seen.append(r.a.pipeline.cache.paused())
+        return grasp(*a, **k)
+
+    r.strat.grasp = grasping
+    r.a.grab(CAN)
+    assert seen == [True] and not r.a.pipeline.cache.paused()
+
+
 def test_a_pre_look_pose_past_the_guided_reach_without_the_chair_is_refused_saying_drive():
     r = rig(strategy=Strategy(dx=0.15))
     route = prepared(r)

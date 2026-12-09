@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -911,6 +912,7 @@ def grab_selected(
     look=None,
     cup_libs=None,
     held=None,
+    planned=None,
 ) -> dict:
     """Grab `item` by its route. `world`: obstacles.PlannerWorld (None: cuRobo gets no fridge
     boxes). `above`: the next row's bottom (front height) or None (the ceiling). `execute` False:
@@ -920,15 +922,9 @@ def grab_selected(
     by default with the real libraries; None with injected `libs`: theirs, in this one). `look`:
     the cup's last look for its handle (arm_views.Scanner.segment); `cup_libs`: cup_grab's
     stand-ins; `held`: the can's check right after #142 closes (grasp.grab's `held`), before its
-    raise (strategies/can.py: a miss)."""
-    d = scene_offset(item, front, cfg)
-    if d is not None:
-        from dataclasses import replace as _replace
-
-        item = _replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
-        front = {**front, "origin": np.asarray(front["origin"], dtype=float) + d}
-        log(f"grab: the scene moved {np.round(d * 100, 1).tolist()} cm (grab_can_scene_offset_m: "
-            f"the can and the fridge together)")  # fmt: skip
+    raise (strategies/can.py: a miss); `planned`: the take-out planned ahead (take_out_ahead),
+    used when the arm stands where it was planned from, else closed and planned again."""
+    item, front = _offset_scene(item, front, cfg, log)
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
@@ -960,19 +956,8 @@ def grab_selected(
             out = _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve,
                             held=held)  # fmt: skip
         else:
-            out = _take_out(
-                item,
-                front,
-                cfg,
-                arm,
-                ctx,
-                log,
-                execute,
-                above,
-                take_out,
-                place_motion,
-                collision_world,
-            )
+            out = _take_out(item, front, cfg, arm, ctx, log, execute, above, take_out,
+                            place_motion, collision_world, planned=planned)  # fmt: skip
     except (grasp.Abort, place_motion.Refused, collision_world.InvalidGeometry) as e:
         if _moved(arm, q_start):
             raise GrabFailed(str(e)) from e
@@ -1796,13 +1781,107 @@ class BodyAwareApproach:
         return plan
 
 
-def _take_out(
-    item, front, cfg, arm, ctx, log, execute, above, take_out, place_motion, collision_world
-) -> dict:
+def _offset_scene(item, front, cfg, log):
+    """(item, front) moved by scene_offset (grab_can_scene_offset_m), logged; as they are without
+    one."""
+    d = scene_offset(item, front, cfg)
+    if d is None:
+        return item, front
+    from dataclasses import replace as _replace
+
+    item = _replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
+    front = {**front, "origin": np.asarray(front["origin"], dtype=float) + d}
+    log(f"grab: the scene moved {np.round(d * 100, 1).tolist()} cm (grab_can_scene_offset_m: "
+        f"the can and the fridge together)")  # fmt: skip
+    return item, front
+
+
+class TakeOutPlan:
+    """The take-out planned (_take_out_plan): from joints q0, for the item at `key` (its id and
+    centre), its candidate, legs and take-out cfg, and the checker it keeps for run_take_out's
+    checks at the measured opening (close() when done)."""
+
+    def __init__(self, key, q0, model, cand, legs, c, checker, worst, seconds):
+        self.key, self.q0, self.model, self.cand, self.legs = key, q0, model, cand, legs
+        self.c, self.checker, self.worst, self.seconds = c, checker, worst, float(seconds)
+
+    def close(self) -> None:
+        """The checker closed (once: a second call does nothing)."""
+        checker, self.checker = self.checker, None
+        if checker is not None:
+            checker.close()
+
+    def why_not(self, item, q_now) -> str:
+        """'' when this plan is still the grab's: the same item where it was planned, the arm
+        within place_motion's START_TOL_DEG of q0 on every joint; else why not."""
+        if self.key != _plan_key(item):
+            return "planned for the item elsewhere"
+        d = np.asarray(q_now, dtype=float) - self.q0
+        off = np.degrees(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi))
+        return (
+            ""
+            if float(np.max(off)) <= TAKE_OUT_AHEAD_TOL_DEG
+            else (f"the arm {float(np.max(off)):.1f} deg from where it was planned from")
+        )
+
+
+TAKE_OUT_AHEAD_TOL_DEG = 1.0  # place_motion.START_TOL_DEG: run_take_out's own start check
+
+
+def _plan_key(item):
+    return item.item_id, tuple(round(float(v), 4) for v in item.center)
+
+
+def take_out_ahead(item, front, cfg, arm, q0, above=None, world=None, libs=None,
+                   log=lambda s: None, checkpoint=lambda: None):  # fmt: skip
+    """The take-out planned from q0, the joints the move out ends on, while the arm is still on
+    its way (strategies/container.py's warm, with no detect_brim: reviewer-9, the 5 s plan after
+    the move out while the warm idled): grab_selected's own steps before it (the scene offset,
+    can_reach, back_wall_fit, cuRobo's world) and _take_out_plan from q0. `arm` is used for its
+    plans and its move guard's measure only: nothing moves. -> TakeOutPlan (the grab's
+    grab_selected(planned=) takes it when the arm stands at q0); raises as the grab's own plan
+    would (place_motion.Refused, GrabRefused)."""
+    item, front = _offset_scene(item, front, cfg, log)
+    ok, why = can_reach(item, front, cfg, above)
+    if not ok:
+        raise GrabRefused(why)
+    _, take_out, place_motion, collision_world = libs or _libs()
+    cfg, _ = back_wall_fit(item, front, cfg, GRIPPER_AHEAD_M)
+    if world is not None and not world.push(curobo_boxes(item, front, cfg, above), "grab"):
+        raise GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
+    return _take_out_plan(item, front, cfg, arm, checkpoint, None, log, True, above, take_out,
+                          place_motion, collision_world, q0)  # fmt: skip
+
+
+def _take_out(item, front, cfg, arm, ctx, log, execute, above, take_out, place_motion,
+              collision_world, planned=None) -> dict:  # fmt: skip
+    q_now = np.asarray(arm.raw_joints(), dtype=float)
+    plan = None
+    if planned is not None:
+        why = planned.why_not(item, q_now)
+        if why:
+            planned.close()
+            log(f"grab: the take-out planned ahead not used ({why}): planned again from here")
+        else:
+            plan = planned
+            log(f"grab: the take-out planned during the move out ({plan.seconds:.1f} s)")
+    if plan is None:
+        plan = _take_out_plan(item, front, cfg, arm, ctx.checkpoint, ctx.progress, log, execute,
+                              above, take_out, place_motion, collision_world, q_now)  # fmt: skip
+    try:
+        return _take_out_run(plan, item, cfg, arm, ctx, log, execute, take_out, place_motion)
+    finally:
+        plan.close()
+
+
+def _take_out_plan(item, front, cfg, arm, checkpoint, progress, log, execute, above, take_out,
+                   place_motion, collision_world, q0) -> TakeOutPlan:  # fmt: skip
+    """microwave_grab's cavity take-out planned from joints q0 (nothing moves)."""
     from .obstacles import fridge_boxes
 
+    t0 = time.monotonic()
     model = place_motion.Model()
-    q0 = np.asarray(arm.raw_joints(), dtype=float)
+    q0 = np.asarray(q0, dtype=float)
     point = container_point(item, front, cfg)
     n = heading(front)
     cand = take_out.grasp_pose(
@@ -1826,6 +1905,7 @@ def _take_out(
     # lift and withdrawal are checked again at the measured opening before the arm goes in.
     fingers = [float(cfg["grab_container_grip_open"]) * place_motion.GRIPPER_FULL_RAD, True]
     worst = {}
+    cp = [checkpoint]  # the plan's, then the grab's (_take_out_run): run_take_out checks again
     try:
         guard = getattr(arm, "guard", None)
 
@@ -1842,7 +1922,7 @@ def _take_out(
                 place_motion.dense,
                 place_motion.LINE_STEP_DEG,
                 float(cfg["grab_container_clear_min_m"]),
-                ctx.checkpoint,
+                cp[0],
                 phase,
                 lambda record: worst.__setitem__(phase, record),
                 fingers=tuple(fingers),
@@ -1858,45 +1938,56 @@ def _take_out(
             f"{np.round(cand['target'], 3).tolist()}, pre-grasp {np.round(cand['pre'], 3).tolist()}"
             + ("" if execute else " -- planned only")
         )
-        ctx.progress("plan", 0.0, "planning the take-out")
+        if progress is not None:
+            progress("plan", 0.0, "planning the take-out")
         # the cavity take-out's planner: the longest pre-grasp stand-off (reach_in, then 0.25 / 0.20
         # / 0.15 m) with a whole checked plan. No minimum withdrawal: the joystick backs the item
         # out, not the take-out
         planner = BodyAwareApproach(arm, model, take_out, c, cand, log)
-        cand, legs = take_out.plan_cavity_take_out(
-            planner, model, q0, cand, c, 0.0, ctx.checkpoint, log
-        )
+        cand, legs = take_out.plan_cavity_take_out(planner, model, q0, cand, c, 0.0, checkpoint,
+                                                   log)  # fmt: skip
         log(
             f"grab: the take-out's checked paths, gripper at {c['grip_open']:.2f}: "
             + clear_note(worst)
         )
-        out = {
-            "executed": bool(execute),
-            "grasp_point": np.asarray(cand["target"]).tolist(),
-            "pre_grasp": np.asarray(cand["pre"]).tolist(),
-            "approach": np.asarray(cand["heading"]).tolist(),
-            "approach_s": round(float(legs["approach_t"][-1]), 2),
-        }
-        if not execute:
-            return out
-        empty = float(cfg["grab_container_empty_grip"])
-        try:
-            with (
-                stop_after_lift(take_out),
-                miss_check(take_out, place_motion, empty, float(c["grip_open"]), log),
-            ):
-                take_out.run_take_out(arm, model, q0, cand, legs, c, ctx, log)
-        except _Lifted as lifted:
-            out["withdrawal_planned_to"] = (
-                None if lifted.route is None else np.asarray(lifted.route["out_target"]).tolist()
-            )
-        out["lifted"] = True
-        out["gripper"] = float(arm.gripper_state().position)
-        log(
-            f"grab: holding the {item.cls} (gripper {out['gripper']:.3f}, under "
-            f"grab_container_empty_grip {empty:g}), lifted {c['take_lift'] * 100:.0f} cm in the "
-            "fridge"
-        )
-        return out
-    finally:
+    except BaseException:
         checker.close()
+        raise
+    plan = TakeOutPlan(_plan_key(item), q0, model, cand, legs, c, checker, worst,
+                       time.monotonic() - t0)  # fmt: skip
+    plan.cp = cp
+    return plan
+
+
+def _take_out_run(plan, item, cfg, arm, ctx, log, execute, take_out, place_motion) -> dict:
+    """The planned take-out on the arm (run_take_out from the plan's q0); the caller closes it."""
+    cand, legs, c = plan.cand, plan.legs, plan.c
+    plan.cp[0] = ctx.checkpoint
+    out = {
+        "executed": bool(execute),
+        "grasp_point": np.asarray(cand["target"]).tolist(),
+        "pre_grasp": np.asarray(cand["pre"]).tolist(),
+        "approach": np.asarray(cand["heading"]).tolist(),
+        "approach_s": round(float(legs["approach_t"][-1]), 2),
+    }
+    if not execute:
+        return out
+    empty = float(cfg["grab_container_empty_grip"])
+    try:
+        with (
+            stop_after_lift(take_out),
+            miss_check(take_out, place_motion, empty, float(c["grip_open"]), log),
+        ):
+            take_out.run_take_out(arm, plan.model, plan.q0, cand, legs, c, ctx, log)
+    except _Lifted as lifted:
+        out["withdrawal_planned_to"] = (
+            None if lifted.route is None else np.asarray(lifted.route["out_target"]).tolist()
+        )
+    out["lifted"] = True
+    out["gripper"] = float(arm.gripper_state().position)
+    log(
+        f"grab: holding the {item.cls} (gripper {out['gripper']:.3f}, under "
+        f"grab_container_empty_grip {empty:g}), lifted {c['take_lift'] * 100:.0f} cm in the "
+        "fridge"
+    )
+    return out

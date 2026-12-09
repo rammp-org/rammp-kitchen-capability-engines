@@ -346,6 +346,7 @@ class ContainerStrategy:
             (sg.presolve_pres if libs is None else None) if presolve == "default" else presolve
         )
         self._warmed = set()
+        self._ahead = None  # (the item's key, shelf_grab.TakeOutPlan or None, why): warm's plan
 
     def libs(self):
         if self._libs_in is None:
@@ -356,15 +357,49 @@ class ContainerStrategy:
 
     def warm(self, item, front, cfg, env=None) -> None:
         """Import grab_container's modules (their first import takes seconds) and ask the detector
-        to warm; once per item."""
-        if item.item_id in self._warmed:
-            return
-        self.libs()
-        self.detector.warm()
-        down = getattr(self.detector, "down", "")
-        if down and not self.no_detector:  # the take-out from the grasp's start, no wait there
-            self.no_detector = down
-        self._warmed.add(item.item_id)
+        to warm; once per item. With no detect_brim (the take-out, the module's Fallback) and the
+        move out ending on the pre-look (env.q_pre): the take-out planned from there while the arm
+        moves (shelf_grab.take_out_ahead; reviewer-9: 5 s after the move out, the warm idle)."""
+        if item.item_id not in self._warmed:
+            self.libs()
+            self.detector.warm()
+            down = getattr(self.detector, "down", "")
+            if down and not self.no_detector:  # the take-out from the grasp's start, no wait there
+                self.no_detector = down
+            self._warmed.add(item.item_id)
+        self._plan_ahead(item, front, cfg, env)
+
+    def _plan_ahead(self, item, front, cfg, env) -> None:
+        self._drop_ahead()
+        q_pre = None if env is None else getattr(env, "q_pre", None)
+        arm = None if env is None else getattr(env, "planner", None)
+        if not self.no_detector or q_pre is None or arm is None:
+            return  # detect_brim's path, no end joints or no arm: planned at the grasp
+        try:
+            plan = sg.take_out_ahead(item, front, {**PARAMS, **cfg}, arm, q_pre, above=env.above,
+                                     world=self.world)  # fmt: skip
+            self._ahead = (item.item_id, plan, "")
+        except Exception as exc:  # noqa: BLE001 -- the grasp plans it again and says why
+            self._ahead = (item.item_id, None, repr(exc))
+
+    def _drop_ahead(self) -> None:
+        got, self._ahead = self._ahead, None
+        if got is not None and got[1] is not None:
+            got[1].close()
+
+    def _planned(self, item, log):
+        """warm's take-out plan for `item` (None: none, logged why)."""
+        got, self._ahead = self._ahead, None
+        if got is None:
+            return None
+        iid, plan, why = got
+        if iid != item.item_id or plan is None:
+            if plan is not None:
+                plan.close()
+            if why:
+                log(f"grab: the take-out not planned ahead ({why}): planned here")
+            return None
+        return plan
 
     def pre_look(self, item, front, cfg, env=None) -> np.ndarray:
         """The tool pose (4x4, arm.frame) of the look at the brim (the module's docstring)."""
@@ -494,10 +529,16 @@ class ContainerStrategy:
         self.last["path"] = "take_out"
         self.last["fallback_why"] = why
         ctx.progress("plan", 0.0, f"{str(item.cls).capitalize()}: the take-out")
-        out = self._take_out(
-            item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=log, world=self.world,
-            execute=self.execute, above=above, base_ok=self.base_ok,
-        )  # fmt: skip
+        planned = self._planned(item, log)
+        more = {} if planned is None else {"planned": planned}
+        try:
+            out = self._take_out(
+                item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=log, world=self.world,
+                execute=self.execute, above=above, base_ok=self.base_ok, **more,
+            )  # fmt: skip
+        finally:
+            if planned is not None:  # refused before the take-out took it: its checker closed
+                planned.close()
         return {**out, "container_path": "take_out", "container_fallback": why}
 
     def _hybrid(self, grasp, stream, item, front, cfg, arm, ctx, log, execute, above, point, yaw,

@@ -102,6 +102,21 @@ def test_not_seen_from_either_view_holds_and_backs_out_to_the_shelf_view(results
         assert any(n.startswith(step) for n in names), names
 
 
+def test_the_sensitivity_rows_run_and_none_is_faster_than_the_nominal():
+    """reviewer-9's under-counted costs: reported (flow_timing.main), not a budget."""
+    got = ft.sensitivity(scenarios=[ft.SCENARIOS[0]])["can"]
+    assert set(got) == {"nominal", *ft.SENSITIVITY, "worst case"}
+    assert all(v >= got["nominal"] - 1e-6 for v in got.values())
+    assert got["non-home start +7.6 s"] == pytest.approx(got["nominal"] + 7.6, abs=0.2)
+
+
+def test_the_route_cache_paused_at_the_press_spares_the_warm_its_contention():
+    scn = ft.SCENARIOS[0]
+    paused = ft.run(scn, opts={"contention": 1.5})["machine_s"]
+    running = ft.run(scn, opts={"contention": 1.5, "cache_pause": False})["machine_s"]
+    assert paused == pytest.approx(ft.run(scn)["machine_s"]) and running > paused + 0.5
+
+
 def test_a_thread_runs_on_its_own_copy_of_the_clock():
     clock, tl = ft.Clock(), ft.Timeline()
     ft.CLOCK, ft.TL = clock, tl

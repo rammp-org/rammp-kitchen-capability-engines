@@ -63,6 +63,7 @@ from .grab_recovery import Recovering
 from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, Screen
 
 WARM_WAIT_S = 0.05  # the warm thread joined this often, a checkpoint between
+BUNDLE_WAIT_S = 5.0  # a failure's bundle (its own thread) waited for this long at the grab's end
 HOLD_DT_S = 0.05  # the hold's loop (buttons, stick, taps)
 HOLD_SHOW_EVERY = 4  # the hold's screen sent every this many ticks
 ADJUST_M = 0.05  # Adjust's drive when the reason suggests none
@@ -183,6 +184,7 @@ class Pipeline(Recovering):
             scene_offset=sg.scene_offset(item, front, cfg),
             wrist=self.wrist(),
             chair_b=float(chair_b),
+            planner=v._arm,
         )
 
     def frames(self):
@@ -267,7 +269,18 @@ class Pipeline(Recovering):
     def run(self, item, strat):
         """One grab (the module's docstring). None when refused, nothing moved (grab_why /
         grab_note say why); {"ended": "back"} after backing out (choose again); {"ended": "exit"}
-        to shelf view's exit; else the grab's result with home_after."""
+        to shelf view's exit; else the grab's result with home_after. The route cache paused from
+        the press (once it has this item's route) until the grab ends; a failure's bundle, written
+        in its own thread, waited for at the end (BUNDLE_WAIT_S at most)."""
+        try:
+            return self._run_grab(item, strat)
+        finally:
+            self.cache.resume()
+            th = getattr(self, "_bundle_thread", None)
+            if th is not None:
+                th.join(BUNDLE_WAIT_S)
+
+    def _run_grab(self, item, strat):
         t_press = time.monotonic()
         a, v, io, log = self.a, self.a._v, self.a._io, self.a._log
         self._drop_carry()  # a search left from an earlier grab
@@ -278,6 +291,7 @@ class Pipeline(Recovering):
             tw.stop()
         q_now = np.asarray(v._arm.raw_joints(), dtype=float)
         route, how = self.cache.get(item)
+        self.cache.pause()  # no other item's route while this one grabs (resumed by run)
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             path = routes.blended(route.path, q_now) if off > routes.START_TOL_RAD else None
@@ -519,23 +533,41 @@ class Pipeline(Recovering):
 
     def _refuse(self, item, why, step, route=None, grec=None, strat=None, env=None, front=None,
                 held=False, moved=False, lines=()) -> failures.Reason:  # fmt: skip
-        """A refusal or failure: its plain line (failures.explain) as the panel's note and its
-        bundle written (failures.write; a failure there is logged, never raised)."""
+        """A refusal or failure: its plain line (failures.explain) as the panel's note, at once;
+        its bundle's state taken now and the files written in a thread (failures.write; reviewer-9:
+        0.56 s before every recovery look; a failure there is logged, never raised). The bundle's
+        directory is made first, so a recovery's notes (recovery.json) go beside it."""
         a = self.a
         reason = failures.explain(why, item.cls, step, held=held, moved=moved)
         if not held:
             a._refused(why, reason.line[0].upper() + reason.line[1:])
         self._bundle_dir = None
         try:
-            d = self._bundle(item, reason, route, grec, strat, env, front, lines)
+            d = failures.new_dir(item.item_id)
+            write = self._bundle(item, reason, route, grec, strat, env, front, list(lines), d)
             self._bundle_dir = d
             a._log.warning(f"pipeline: {item.item_id}: {reason.line} [{reason.step}, "
                            f"{reason.check}] -- bundle {d}")  # fmt: skip
         except Exception as exc:  # noqa: BLE001 -- a debug record must not stop the grab
             a._log.warning(f"pipeline: {item.item_id}: {reason.line} (no bundle: {exc!r})")
+            return reason
+        log = a._log
+
+        def writing():
+            try:
+                write()
+            except Exception as exc:  # noqa: BLE001 -- a debug record must not stop the grab
+                log.warning(f"pipeline: {item.item_id}: the bundle {d} not written ({exc!r})")
+
+        prev = getattr(self, "_bundle_thread", None)
+        if prev is not None:  # one writer at a time (the bundles' prune)
+            prev.join(BUNDLE_WAIT_S)
+        self._bundle_thread = threading.Thread(target=writing, name="bundle", daemon=True)
+        self._bundle_thread.start()
         return reason
 
-    def _bundle(self, item, reason, route, grec, strat, env, front, lines) -> str:
+    def _bundle(self, item, reason, route, grec, strat, env, front, lines, d):
+        """The bundle's state taken now; -> the call that writes it into `d` (failures.write)."""
         a, v = self.a, self.a._v
         arm = v._arm
         state = {"item": item.to_dict() if hasattr(item, "to_dict") else str(item)}
@@ -572,8 +604,11 @@ class Pipeline(Recovering):
             def scan(stem):
                 dump(getattr(v, "_last_found", None) or [item], stem=stem)
 
-        return failures.write(item.item_id, reason, wrist=wrist, scan=scan, state=state,
-                              paths=paths, strategy=sdata, log_lines=lines)  # fmt: skip
+        def write():
+            return failures.write(item.item_id, reason, wrist=wrist, scan=scan, state=state,
+                                  paths=paths, strategy=sdata, log_lines=lines, d=d)  # fmt: skip
+
+        return write
 
     def _holding(self, exc) -> bool:
         from .base_follow import GRIP_HOLDING

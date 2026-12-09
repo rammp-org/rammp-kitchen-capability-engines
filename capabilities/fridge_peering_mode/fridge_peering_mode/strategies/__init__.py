@@ -126,6 +126,9 @@ class GrabEnv:
     # the move guard's measure (move_guard.MoveGuard.measure; call it with remember=True): a warm
     # body-checks what its grasp will send so the grasp's own check of it is free, or None
     measure: Callable | None = None
+    # the arm (the session's guarded arm) for a warm that plans ahead: its plan_* and its guard's
+    # measure only, never a move (the container's take-out: shelf_grab.take_out_ahead), or None
+    planner: object | None = None
 
 
 @runtime_checkable

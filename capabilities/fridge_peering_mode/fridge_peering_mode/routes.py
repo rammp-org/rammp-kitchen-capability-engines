@@ -513,6 +513,9 @@ class Preempted(RuntimeError):
     """The route cache's compute, given up for the item the user highlighted (RouteCache.prefer)."""
 
 
+PAUSE_POLL_S = 0.05  # RouteCache's thread, paused: how often it looks for resume() or stop()
+
+
 class RouteCache:
     """Every item's Route (module docstring). `compute(item) -> Route` (planned and checked: the
     pipeline's); start(items) computes them in a thread, the given order, except that prefer(item)
@@ -520,8 +523,11 @@ class RouteCache:
     the front and the thread gives up the item it is on, which goes back after it (reviewer 12-09:
     the cup and the container waited 2.7-4.2 s at the press for their turn; a route costs 1.4-2.8
     s on the robot); get(item) the cached one, or computes it now when the thread has not got to
-    it. stop() ends the thread. The compute has no cancel of its own: it checks `stopped` and
-    `preempted` (and raises, Preempted for the latter) between its knots."""
+    it. pause() (the pipeline's, from the Grab press until the grab ends: reviewer-9, the thread
+    computed unused items for 8.4 s beside the warm and the UI) gives up the item it is on, back at
+    the queue's head, and starts none until resume(). stop() ends the thread. The compute has no
+    cancel of its own: it checks `stopped` and `preempted` (and raises, Preempted for the latter)
+    between its knots."""
 
     def __init__(self, compute, log):
         self._compute, self._log = compute, log
@@ -532,6 +538,7 @@ class RouteCache:
         self._on = None  # the item_id the thread computes
         self._preempt = threading.Event()  # set by prefer: the thread gives up _on
         self._stop = threading.Event()
+        self._paused = threading.Event()  # pause(): the thread starts no item until resume()
         self._thread = None
 
     def stopped(self) -> bool:
@@ -568,9 +575,25 @@ class RouteCache:
             if self._on is not None and self._on != item.item_id:
                 self._preempt.set()
 
+    def pause(self) -> None:
+        """The thread off its item (given up: back at the queue's head) and idle until resume()."""
+        with self._lock:
+            self._paused.set()
+            if self._on is not None:
+                self._preempt.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
     def _run(self, n) -> None:
         t0 = time.monotonic()
         while not self._stop.is_set():
+            if self._paused.is_set():
+                self._stop.wait(PAUSE_POLL_S)
+                continue
             with self._lock:
                 if not self._queue:
                     break
@@ -601,9 +624,13 @@ class RouteCache:
         try:
             route = self._compute(item)
         except Preempted:
-            with self._lock:  # back in the queue, after the one preferred
-                self._queue.insert(min(1, len(self._queue)), item)
-            self._log(f"route cache: {item.item_id} put back for the highlighted item")
+            with self._lock:  # back in the queue, after the one preferred (paused: first)
+                paused = self._paused.is_set()
+                self._queue.insert(0 if paused else min(1, len(self._queue)), item)
+            self._log(
+                f"route cache: {item.item_id} put back "
+                + ("(paused for the grab)" if paused else "for the highlighted item")
+            )
             route = None
         except Exception as exc:  # noqa: BLE001 -- the press computes it again and says why
             self._log(f"route cache: {item.item_id}: {exc!r}")

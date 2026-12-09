@@ -482,6 +482,80 @@ def test_without_an_engine_the_brim_is_refused_not_crashed():
         det.detect(0.0, lambda: None, lambda m: None)
 
 
+class Planned:
+    """shelf_grab.TakeOutPlan's stand-in."""
+
+    def __init__(self, q0):
+        self.q0, self.closed = np.asarray(q0, dtype=float), 0
+
+    def close(self):
+        self.closed += 1
+
+
+def test_without_detect_brim_warm_plans_the_take_out_from_the_move_outs_end(monkeypatch):
+    """No detect_brim (the take-out from then on): warm plans it from env.q_pre with the arm's
+    plans only (reviewer-9: 5 s after the move out while warm idled); the grasp hands that plan to
+    the take-out, and it is closed when the take-out ends."""
+    asked = []
+
+    def ahead(item, front, cfg, arm, q0, above=None, world=None, **_):
+        asked.append((item.item_id, np.asarray(q0).copy(), arm, world))
+        return Planned(q0)
+
+    monkeypatch.setattr(sg, "take_out_ahead", ahead)
+    det = Detector()
+    det.down = "grab_container's node is not up"
+    take, world, arm = TakeOut(), object(), Arm()
+    s = ct.ContainerStrategy(det, libs=libs(arm), presolve=None, take_out=take, world=world)
+    planner, q_pre = object(), np.full(7, 0.1)
+    s.warm(FOOD, FRONT, CFG_C, strats.GrabEnv(q_pre=q_pre, planner=planner))
+    assert len(asked) == 1 and asked[0][2] is planner and asked[0][3] is world
+    np.testing.assert_allclose(asked[0][1], q_pre)
+    s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lambda m: None, strats.GrabEnv())
+    plan = take.calls[0][1]["planned"]
+    assert isinstance(plan, Planned) and plan.closed == 1
+    s.grasp(FOOD, FRONT, CFG_C, arm, Ctx(), lambda m: None, strats.GrabEnv())
+    assert "planned" not in take.calls[1][1]  # used once: the next grasp plans its own
+
+
+def test_a_failed_plan_ahead_leaves_the_take_out_to_plan_at_the_grasp(monkeypatch):
+    def ahead(*a, **k):
+        raise RuntimeError("cuRobo is busy")
+
+    monkeypatch.setattr(sg, "take_out_ahead", ahead)
+    det = Detector()
+    det.down = "no detect_brim"
+    take, lines = TakeOut(), []
+    s = ct.ContainerStrategy(det, libs=libs(Arm()), presolve=None, take_out=take)
+    s.warm(FOOD, FRONT, CFG_C, strats.GrabEnv(q_pre=np.zeros(7), planner=object()))
+    s.grasp(FOOD, FRONT, CFG_C, Arm(), Ctx(), lines.append, strats.GrabEnv())
+    assert "planned" not in take.calls[0][1]
+    assert any("not planned ahead (RuntimeError('cuRobo is busy'))" in m for m in lines)
+
+
+def test_the_take_out_uses_its_plan_ahead_only_where_it_was_planned_from(monkeypatch):
+    planned_here, ran = [], []
+
+    def plan(item, front, cfg, arm, checkpoint, progress, log, execute, above, *libs_q0):
+        planned_here.append(libs_q0[-1])
+        return Planned(libs_q0[-1])
+
+    monkeypatch.setattr(sg, "_take_out_plan", plan)
+    monkeypatch.setattr(sg, "_take_out_run", lambda p, *a, **k: ran.append(p) or {"lifted": True})
+    arm, lines = Arm(), []
+    at = sg.TakeOutPlan(sg._plan_key(FOOD), arm.q.copy(), None, {}, {}, {}, None, {}, 4.2)
+    sg._take_out(FOOD, FRONT, CFG_C, arm, Ctx(), lines.append, True, None, None, None, None,
+                 planned=at)  # fmt: skip
+    assert ran == [at] and planned_here == []
+    assert any("planned during the move out (4.2 s)" in m for m in lines)
+    off = sg.TakeOutPlan(sg._plan_key(FOOD), arm.q + np.radians(2.0), None, {}, {}, {}, None, {},
+                         4.2)  # fmt: skip
+    sg._take_out(FOOD, FRONT, CFG_C, arm, Ctx(), lines.append, True, None, None, None, None,
+                 planned=off)  # fmt: skip
+    assert len(planned_here) == 1 and ran[-1] is not off
+    assert any("2.0 deg from where it was planned from" in m for m in lines)
+
+
 def test_warm_is_once_per_item():
     det = Detector()
     s = ct.ContainerStrategy(det, libs=libs(Arm()), presolve=None)
