@@ -7,8 +7,9 @@ pre_look  #142's pre-grasp (shelf_grab.can_pre_pose): its first, longest stand-o
           will). The move out ends on it.
 warm      #142's and #146's code imported, the arm's tool model (#142's IK and FK) and the
           gripper's hulls (the push's wall check) built, the pre-grasp pose solved, and the
-          push and raise followed from the move out's end joints (shelf_grab.presolve_ahead):
-          what the grab's first seconds did, done while the arm moves.
+          push and raise followed from the move out's end joints and body-checked
+          (shelf_grab.presolve_ahead): what the grab's first seconds did, done while the arm
+          moves. No settle after the move out (`settle`): nothing here reads the camera.
 grasp     shelf_grab.grab_selected (#142's push to the palm's touch, close, raise). Standing
           on the pre-grasp (within routes.AT_POSE_M / AT_POSE_DEG), #142's pre-grasp IK search
           is skipped (shelf_grab.presolve_here: snorlax 12-09, 2 s idle, over 10 s at load 20);
@@ -31,6 +32,9 @@ from . import pose
 
 class CanStrategy:
     route = sg.CAN
+    # no settle after the move out: the can's grasp reads no camera, and #142 streams its push
+    # right after its own move to the pre-grasp with none (reviewer 12-09: 0.32 s of waiting)
+    settle = False
 
     def __init__(self, *, world=None, base_ok=None, execute=True, robot_description=None, **_):
         self.world, self.execute = world, bool(execute)
@@ -52,7 +56,8 @@ class CanStrategy:
             sg._gripper(urdf)
         self.warmed[_key(item)] = self.pre_look(item, front, cfg)
         if self.robot_description is not None and getattr(env, "q_pre", None) is not None:
-            sg.presolve_ahead(item, front, cfg, env.q_pre, self.robot_description(), env.above)
+            sg.presolve_ahead(item, front, cfg, env.q_pre, self.robot_description(), env.above,
+                              measure=getattr(env, "measure", None))  # fmt: skip
 
     def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:
         T_pre = self.warmed.get(_key(item))

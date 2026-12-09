@@ -1206,17 +1206,22 @@ class _Ahead(Exception):
     """presolve_ahead's stop: the follow is solved, nothing else is wanted."""
 
 
-def presolve_ahead(item, front, cfg, q_pre, urdf, above=None, libs=None) -> str:
+def presolve_ahead(item, front, cfg, q_pre, urdf, above=None, libs=None, measure=None) -> str:
     """The can's grasp as grab_selected will start it from joints q_pre (the move out's end, the
     arm still on its way there), up to its presolve_here: the push and raise followed from q_pre
     and kept for that grasp (_HERE). grab_selected itself runs, on a stand-in arm reading q_pre
     (no world, nothing sent), so its inputs are the grasp's own (`libs`: grab_selected's). '' when
-    solved, else why not (the grasp then solves it itself, as before)."""
+    solved, else why not (the grasp then solves it itself, as before). `measure`: the move guard's
+    measure(q, remember=True): the push's and the raise's predicted joints are body-checked here
+    too, so body_check_streams' checks of the same joints take this result (reviewer 12-09: 0.55 s
+    after the arm arrived, with warm done 3.7 s before); a path that fails is checked (and refused)
+    again there, as before."""
     q_pre = np.asarray(q_pre, dtype=float)
     here = presolve_here()
+    got = {}
 
     def ahead(*a, **k):
-        here(*a, **k)
+        got["found"] = here(*a, **k)[0]
         raise _Ahead()
 
     ahead.here = True
@@ -1227,6 +1232,11 @@ def presolve_ahead(item, front, cfg, q_pre, urdf, above=None, libs=None) -> str:
         grab_selected(item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=lambda s: None,
                       execute=True, above=above, libs=libs, presolve=ahead)  # fmt: skip
     except _Ahead:
+        w = got["found"][0][2] if measure is not None else {}
+        for k in ("push", "raise"):
+            path = (w or {}).get(k)
+            if path and len(path) >= 2 and len(path[1]):
+                measure(np.asarray(path[1], dtype=float), remember=True)
         return ""
     except Exception as exc:  # noqa: BLE001 -- the grasp meets it again and says so
         return repr(exc)

@@ -85,3 +85,26 @@ def test_the_constants_are_put_back_after_solving_ahead(rig):
     before = libs[0].HYBRID_RAISE_M, libs[0].CAN_DEPTH_M
     sg.presolve_ahead(CAN, near(0.1), CFG, np.zeros(7), "<robot/>", libs=libs)
     assert (libs[0].HYBRID_RAISE_M, libs[0].CAN_DEPTH_M) == before
+
+
+def test_the_push_and_raise_checked_ahead_are_not_checked_again_at_the_grasp(rig):
+    from fridge_peering_mode import body_layers
+    from fridge_peering_mode import move_guard as mg
+
+    arm, libs, solved = rig
+    checked = []
+
+    def body(q):
+        checked.append(len(q))
+        return body_layers.PathCheck(True, "", 0.5, "", 0.5, "", len(q), 0.5, "", 0.0, 0.5)
+
+    guard = mg.MoveGuard(types.SimpleNamespace(info=lambda s: None, warning=lambda s: None),
+                         measure=body)  # fmt: skip
+    q_pre = np.full(7, 0.2)
+    sg.presolve_ahead(CAN, near(0.1), CFG, q_pre, "<robot/>", libs=libs, measure=guard.measure)
+    assert len(checked) == 2  # the push and the raise, in the warm
+    (first, *_), _ = grasp_from(arm, libs, q_pre)
+    w = first[2]
+    for k in ("push", "raise"):  # body_check_streams' checks, as the grasp makes them
+        guard.check(np.asarray(w[k][1], dtype=float), f"grab: the {k}", "stream")
+    assert len(checked) == 2 and guard.permits == 2  # taken as checked ahead; both may open

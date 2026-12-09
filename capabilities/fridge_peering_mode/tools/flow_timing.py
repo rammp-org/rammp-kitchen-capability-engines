@@ -349,6 +349,18 @@ class Arm:
     def set_obstacles(self, boxes):
         pass
 
+    def plan_to_joints(self, q_goal, start, *a, **k):
+        """cuRobo's plan (its logged latency) to q_goal: a straight joint line lasting
+        can_pre_move at the driver's speed scale (GuardedArm.go_to_joint_config sends it)."""
+        import rammp_arm
+
+        phase("grasp: cuRobo to the pre-grasp", self.lat["curobo_plan"].s, "compute")
+        T = max(0.05, self.lat["can_pre_move"].s - self.lat["exec_overhead"].s)
+        T *= float(rammp_arm.GO_TO_SPEED_SCALE)
+        q0, q1 = np.asarray(start, dtype=float), np.asarray(q_goal, dtype=float)
+        return types.SimpleNamespace(success=True, message="", t=np.array([0.0, T]),
+                                     q=np.array([q0, q1]), qd=np.zeros((2, len(q0))))  # fmt: skip
+
     def move_to(self, q, seconds):
         """A streamed move (a fake grasp's push or raise): the joints to q over `seconds`."""
         q0, q = self.q.copy(), np.asarray(q, dtype=float)
@@ -658,11 +670,25 @@ class Grasps:
         return any(i == item.item_id and float(np.max(np.abs(q - qs))) <= sg.HERE_TOL_RAD
                    for i, qs in self.here)  # fmt: skip
 
-    def presolve_ahead(self, item, front, cfg, q_pre, urdf, above=None, libs=None):
-        """shelf_grab.presolve_ahead in the can's warm: the follow's cost, in warm's thread."""
+    def presolve_ahead(self, item, front, cfg, q_pre, urdf, above=None, libs=None, measure=None):
+        """shelf_grab.presolve_ahead in the can's warm: the follow's cost, in warm's thread, and
+        (`measure`) the push's and raise's predicted joints body-checked and remembered."""
         CLOCK.work(self.lat["can_wrist_follow"].s * self.cpu)
         self.here.append((item.item_id, np.asarray(q_pre, dtype=float)))
+        if measure is not None:
+            for q in self.streams(q_pre):
+                measure(q, remember=True)
         return ""
+
+    @staticmethod
+    def streams(q):
+        """#142's push and raise as pre_grasp.wrist predicts them from joints q (stand-ins: 101
+        and 102 points, 203 checked in all, as the robot's log has them), the same bits for the
+        same q, as _HERE's follow."""
+        q = np.asarray(q, dtype=float)
+        push = q + np.outer(np.linspace(0.0, 1.0, 101), [0, 0.06, 0, -0.08, 0, 0.03, 0])
+        lift = push[-1] + np.outer(np.linspace(0.0, 1.0, 102), [0, -0.02, 0, 0.03, 0, -0.01, 0])
+        return push, lift
 
     def _outcome(self):
         self.calls += 1
@@ -686,18 +712,24 @@ class Grasps:
         route = sg.route_of(item)
         if route == sg.CAN:
             phase("grasp: checks", L["can_checks"].s, "compute")
+            q_now = np.asarray(arm.raw_joints(), dtype=float)
             if getattr(presolve, "here", False):
-                if not self.solved(item, arm.raw_joints()):  # presolve_ahead's, a Retry's
+                q_pre = q_now  # presolve_here: the arm's own joints are the pre-grasp
+                if not self.solved(item, q_now):  # presolve_ahead's, a Retry's
                     phase("grasp: push/raise IK follow", L["can_wrist_follow"].s * self.cpu,
                           "compute")  # fmt: skip
-                    self.here.append((item.item_id, np.asarray(arm.raw_joints(), dtype=float)))
+                    self.here.append((item.item_id, q_now))
             else:
                 phase("grasp: pre-grasp IK (child)", 9.8, "compute")
-            phase("grasp: body check push+raise", 203 * L["body_check_per_pt"].s, "compute")
+                q_pre = q_now + np.radians([0, 2.0, 0, -2.0, 0, 1.0, 0])
+            TL.mark("grasp: body check push+raise", "compute")
+            for k, q in zip(("push", "raise"), self.streams(q_pre), strict=True):
+                arm.check_path(q, f"grab: the {k} (predicted joints)", "stream")  # the guard's
             if out == "refuse":
                 raise st.GrabRefused("the can is 7 cm from where the scan saw it (the last look)")
-            phase("grasp: cuRobo to the pre-grasp", L["curobo_plan"].s, "compute")
-            phase("grasp: to the pre-grasp", L["can_pre_move"].s, "arm")
+            TL.mark("grasp: to the pre-grasp", "arm")
+            if not arm.go_to_joint_config(q_pre, "approach: view -> pre-grasp"):  # #142's
+                raise st.GrabRefused(f"approach: {arm.last_error}")
             self._push_close_raise(arm, ctx, L["can_push"].s, L["can_close"].s, L["can_raise"].s,
                                    out, "a force of 14 N on the gripper")  # fmt: skip
             return {"executed": True, "route": "hybrid"}

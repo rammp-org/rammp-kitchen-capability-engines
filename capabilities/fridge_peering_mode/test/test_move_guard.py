@@ -811,3 +811,14 @@ def test_a_take_outs_miss_backs_out_the_way_it_went_not_as_holding(why, holding,
         "approach: the stopped grab, reversed (holding)" if holding
         else "approach: the stopped grab, reversed"
     ]  # fmt: skip
+
+
+def test_go_to_joint_config_to_where_the_arm_stands_plans_and_sends_nothing(fake_body):
+    raw, arm, log = guarded(fake_body)
+    raw.q = np.array([0.1, 0.12, 0, 0, 0, 0, 2 * math.pi - 1e-4])  # J7 wrapped: the same place
+    assert arm.go_to_joint_config(np.array([0.1, 0.1205, 0, 0, 0, 0, 0])) is True
+    assert raw.planned == [] and raw.sent == []
+    assert any("nothing planned or sent" in m for _, m in log.lines)
+    # a goal further than AT_GOAL_RAD on any joint: planned and sent as before
+    assert arm.go_to_joint_config(np.array([0.1, 0.12 + 2 * mg.AT_GOAL_RAD, 0, 0, 0, 0, 0]))
+    assert len(raw.planned) == 1 and len(raw.sent) == 1

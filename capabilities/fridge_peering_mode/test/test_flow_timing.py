@@ -18,9 +18,7 @@ SLACK = 1.3  # a phase's budget: the reviewer's target (flow_timing.REVIEW_PHASE
 OVER_60 = {
     "cup (blue handle)": "64.8: the cup's grasp 29 s (its handle look, IK and cuRobo 8.6 from "
     "run 6's old flow), the carry 11.1 at the tool's 0.10 m/s",
-    "can: refused, Back out, Grab": "65.0: the move out twice (9.3 each) and back along it (7.8)",
-    "can: failed after the push, Retry": "62.4: the failed push reversed at "
-    "approach_exit_speed_mps (9.7 s)",
+    "can: refused, Back out, Grab": "62.2: the move out twice (9.3 each) and back along it (7.8)",
 }
 # the nominal can's phases over target x SLACK: what binds each
 OVER_PHASE = {
@@ -28,7 +26,6 @@ OVER_PHASE = {
     "Look-at move || scene SAM 3": "the look-at's move (4.4 s) after the front, not during it",
     "Settle + wrist SAM 3 + items": "SAM 3's 2.2 s and the items' 0.9 s, measured",
     "Grab press -> motion": "the twitch back to the route's start (0.4) and the route's wait",
-    "Grasp": "#142's push 4.5 s and the cuRobo plan to the pre-grasp",
     "Carry home + release": "CARRY_SPEED_MPS 0.10 binds: 11.9 s of ~1.1 m",
 }
 

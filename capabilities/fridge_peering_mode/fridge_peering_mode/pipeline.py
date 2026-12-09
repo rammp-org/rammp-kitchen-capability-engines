@@ -314,6 +314,7 @@ class Pipeline(Recovering):
             return None
         env = self.env(it, front, b)
         env.q_pre = np.asarray(route.path.q[-1], dtype=float) if route.at_pre_look else None
+        env.measure = a.guard.measure
         # 1 + 2: the move out, the strategy warming in a thread meanwhile
         warm = {}
 
@@ -354,7 +355,8 @@ class Pipeline(Recovering):
             self._back(route.path, "grab: back along the move out (Exit)")
             self._chair_back(f2, item)
             return {"ended": "exit", "why": "approach_exit"}
-        a._settle()
+        if getattr(strat, "settle", True):  # a strategy that reads the camera first (the can: no)
+            a._settle()
         while th.is_alive():
             v._ctx.checkpoint()
             th.join(WARM_WAIT_S)

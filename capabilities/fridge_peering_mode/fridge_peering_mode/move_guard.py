@@ -46,6 +46,10 @@ from . import body_layers
 
 REFUSED_CODE = -100  # execute_joint_trajectory's error_code for a move the guard refused
 START_TOL_RAD = 0.03  # a cached plan is used only from within this of its start
+# go_to_joint_config to a goal every joint of which is this near where the arm stands: nothing to
+# plan or send (#142's pre-grasp when the move out ended on it: reviewer 12-09, a 0.58 s cuRobo plan
+# and a 0.5 s move to where the arm already was)
+AT_GOAL_RAD = 0.002
 CUROBO_IK = "(cuRobo IK goal, checked)"  # the log's mark on a plan_to_pose plan sent
 
 
@@ -258,9 +262,17 @@ class GuardedArm:
         return self._arm.execute_joint_trajectory(names, points, **kw)
 
     def go_to_joint_config(self, q, label="go_to_joint_config", speed_scale=None, **kw):
-        """cuRobo's plan to `q`, checked, run as a joint trajectory (never re-planned unseen)."""
+        """cuRobo's plan to `q`, checked, run as a joint trajectory (never re-planned unseen); True
+        at once, nothing sent, when the arm already stands at `q` (AT_GOAL_RAD)."""
         q_now = np.asarray(self._arm.raw_joints(), dtype=float)
         start, plan = self._plans.pop(self._key(q), (None, None))
+        dq = (np.asarray(q, dtype=float) - q_now + math.pi) % (2.0 * math.pi) - math.pi
+        if float(np.max(np.abs(dq))) <= AT_GOAL_RAD:
+            self.guard._log.info(
+                f"move [plan] {label}: the arm stands at the goal (every joint within "
+                f"{math.degrees(float(np.max(np.abs(dq)))):.2f} deg): nothing planned or sent"
+            )
+            return True
         if plan is None or float(np.max(np.abs(start - q_now))) > START_TOL_RAD:
             plan = self._arm.plan_to_joints(q, q_now)
         if not getattr(plan, "success", False):

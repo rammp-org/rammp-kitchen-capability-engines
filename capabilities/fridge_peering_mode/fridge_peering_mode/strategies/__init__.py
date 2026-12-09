@@ -44,6 +44,7 @@ an exception in warm is logged and grasp runs anyway.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -122,6 +123,9 @@ class GrabEnv:
     # the joints the move out ends on (its last point) when it ends on the pre-look pose, else None:
     # the can's warm solves the grasp's push and raise from them (shelf_grab.presolve_ahead)
     q_pre: np.ndarray | None = None
+    # the move guard's measure (move_guard.MoveGuard.measure; call it with remember=True): a warm
+    # body-checks what its grasp will send so the grasp's own check of it is free, or None
+    measure: Callable | None = None
 
 
 @runtime_checkable
