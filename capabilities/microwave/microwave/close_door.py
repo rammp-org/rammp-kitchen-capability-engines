@@ -16,34 +16,36 @@ door's height, how far it is open). The motion, all in arm_mount:
    The four lines run one after another on one joint-velocity impedance stream at 100 Hz (as the fridge's close_base,
    without the base). Only the seat watches the force; a seat that ends without meeting the door is a failure. No
    force ceiling of our own: the driver's contact detection (the task's joint thresholds) stops the arm on a hit.
-6. To the driver's 'home' preset (go_to_preset: cuRobo plans, the driver runs it), the shut door and the body in
-   cuRobo's world -- where the open and the other tasks end.
+6. To the driver's 'home' preset (go_to_preset: cuRobo plans, the driver runs it), the shut door, the body and the
+   wall in cuRobo's world -- where the open and the other tasks end.
 
 Before anything moves, the whole plan is checked on the arm's own model (/arm/robot_description): the joint move's
 way by local IK from where the arm is (it keeps its shape), the lines by running the stream's own resolved-rate law
 over them (joints kept LIMIT_MARGIN_DEG inside their limits), and the arm kept ARM_CLEAR_M clear of the open door, its
-handle and the microwave body (boxes from the door file) on the way down, and of the body and the door where the hand
-has it during the sweep and the seat. The hand's tilt, the way it leans, the distance from the hinge and the push
-height are searched in that order of preference; the first that passes is run.
+handle, the microwave body and the wall beside it (boxes from the door file; WALL_*) on the way down, and of the body,
+the wall and the door where the hand has it during the sweep and the seat. The hand's tilt, the way it leans, the
+distance from the hinge and the push height are searched in that order of preference; the first that passes is run.
 The search runs in a forked process of its own (plan_apart), off the node's callbacks.
 
-Holding a container (`holding`: the tupperware microwave_grab took out, carried level with the fingers' line up):
-the container is never tipped further than it was carried. The arm lifts straight up first, bringing the container
-exactly level on the way (the carry on the arm left it 10 deg off), and from there the hand only turns about the
-vertical (HOLD_HEADINGS_DEG); the gripper is left as it is. The motion is the same five steps, but the container
-(CONTAINER_*: a 17 cm tupperware held by its brim) is in every check: it clears the door, its handle and the body on
-the way over and down, and the body during the sweep. A level hand can't push with the gripper: the container sticks
-out past it on every side but the wrist's. So the container pushes the door, and a heading passes only if the
+Holding a container (`holding`: the tupperware microwave_grab took out, carried level with the fingers' line up): the
+container is never tipped further than it was carried. The arm lifts straight up first, bringing the container exactly
+level on the way (the carry on the arm left it 10 deg off), and from there the hand only turns about the vertical
+(HOLD_HEADINGS_DEG); the gripper is left as it is. The motion is the same five steps, but the container (CONTAINER_*: a
+17 cm tupperware held by its brim) is in every check: it clears the door, its handle, the body and the wall on the way
+over and down, and the body and the wall during the sweep. A level hand can't push with the gripper: the container
+sticks out past it on every side but the wrist's. So the container pushes the door, and a heading passes only if the
 container, not the hand or its wrist camera, meets the door first (by HOLD_LEAD_M) at every angle the door passes
 through. The way above the door runs through more knots (HOLD_APPROACH_KNOTS), each move between two of them checked
-never to tip the container further than it was (or HOLD_TILT_TOL_DEG), and it runs exactly as checked (run_level:
-one timed joint trajectory, not cuRobo's one move nor its own way between the knots). With the hand level, the push's
+never to tip the container further than it was (or HOLD_TILT_TOL_DEG), and it runs exactly as checked (run_level: one
+timed joint trajectory, not cuRobo's one move nor its own way between the knots). With the hand level, the push's
 distance from the hinge is the container's (it sits up to 9 cm nearer the hinge than the tool on the open door), and
-the container keeps HOLD_HINGE_CLEAR_M from the hinge: pushed at its hinge end the door doesn't turn. The sweep and
-the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the end the arm goes back the way it came over (way_back, checked
-when planning and again from where the back-off ends, run as run_level runs it) to just over where it started, not
-home (the preset turns the fingers' line horizontal: the container on its side). It is planned from where the arm
-is, never from the view pose.
+the container keeps HOLD_HINGE_CLEAR_M from the hinge (pushed at its hinge end the door doesn't turn) and
+HOLD_HANDLE_CLEAR_M from the handle. Where it comes down beside the open door it keeps HOLD_WALL_CLEAR_M ahead of the
+wall's front (hold_u_open), further out than where it pushes the shut door: the sweep slides it along the door's face.
+The sweep and the seat go slower (HOLD_V_SWEEP, HOLD_V_SEAT). At the end the arm goes back the way it came over
+(way_back, checked when planning and again from where the back-off ends, run as run_level runs it) to just over where
+it started, not home (the preset turns the fingers' line horizontal: the container on its side). It is planned from
+where the arm is, never from the view pose.
 """
 
 import contextlib
@@ -102,6 +104,17 @@ BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far 
 # of the move home, the tool 11 cm off the face, to be in the padded shut-door box)
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
 BODY_PAST_DOOR_M = 0.12  # ... and past the door's free edge (the control panel)
+BODY_PAST_HINGE_M = 0.03  # ... and past the hinge's pivot, on the hinge's side
+# The wall beside the microwave on its hinge side (the kitchen's, measured by hand 12-09): WALL_GAP_M out from the
+# microwave's side, from WALL_FRONT_M in front of the closed door's face at the hinge back past the body's back. Its
+# thickness and height are the model's (unmeasured): WALL_T_M thick, from WALL_BELOW_M under the door's bottom to
+# WALL_ABOVE_M over its top
+WALL_GAP_M = 0.08
+WALL_FRONT_M = 0.09
+WALL_T_M = 0.05
+WALL_BELOW_M = 0.10
+WALL_ABOVE_M = 0.60
+OBSTACLE_NAMES = ("door", "handle", "body", "wall")  # boxes()'s, in its order (cuRobo's world)
 ARM_CLEAR_M = 0.01  # the arm's capsules this far clear of the door, handle and body boxes
 ARM_RADIUS_M = 0.05  # the arm's links as capsules of this radius
 LIMIT_MARGIN_DEG = 8.0  # every joint this far inside its limits all along both lines
@@ -122,10 +135,20 @@ CAMERA_BOX_TOOL = ((-0.056, 0.056), (0.045, 0.092), (-0.14, -0.088))
 # The hand turned about the vertical so its level heading points this far (deg) round from straight into the
 # microwave (-n) toward the open door's outer side (+: away from the door), tried in this order
 HOLD_HEADINGS_DEG = (-15.0, -30.0, 0.0, 15.0, -45.0, 30.0, -60.0, 45.0)
-# ... and the container's axis this far in from the handle toward the hinge (U_FROM_HANDLE_M, the tool's, with an
-# empty hand): with a hand held level the push's u is the container's, not the tool's (points()). 17 cm across, it
-# pushes the door's face, not the handle, from 0.12 in
-HOLD_U_FROM_HANDLE_M = (0.14, 0.17, 0.12, 0.20)
+# ... and the container's axis this far in from the handle toward the hinge on the shut door (U_FROM_HANDLE_M, the
+# tool's, with an empty hand): with a hand held level the push's u is the container's, not the tool's (points()).
+# 12-09 on the arm, 0.14 in (the model's handle 3.6 cm off the container's side), the container caught the handle
+HOLD_U_FROM_HANDLE_M = (0.17, 0.18, 0.16, 0.19)
+HOLD_HANDLE_CLEAR_M = 0.03  # ... the container this far from the handle on the seat, pressing the shut door
+# ... and on the open door, where it comes down beside it, at least this far ahead of the wall's front (WALL_*) on
+# the door's outer side (the sweep's start takes it ~1 cm nearer the wall's corner): it comes down there further
+# from the hinge, and the sweep slides it along the door's face to where it pushes the shut door
+HOLD_WALL_CLEAR_M = 0.025
+# ... and it comes down this far off the open door's outer face (PRE_M with an empty hand): past the handle sticking
+# out of it (HANDLE_OUT_M), so beside the open door the handle doesn't squeeze it toward the wall (on the 12-04 and
+# 12-08 door files the handle is 31 cm from the hinge: 3 cm off the door's face, 17 cm across, the container has no
+# room between the wall's front and the handle)
+HOLD_PRE_M = HANDLE_OUT_M + 0.01
 HOLD_LEAD_M = 0.01  # the container meets the door at least this far ahead of the hand and its camera ...
 HOLD_LEAD_STEP_DEG = 10.0  # ... at every door angle this far apart, from open to shut
 # ... and the container this far from the hinge's pivot all the way down, through the sweep and the seat: a push
@@ -160,6 +183,18 @@ NO_PROGRESS_S = 3.0
 def _unit(v):
     v = np.asarray(v, float)
     return v / np.linalg.norm(v)
+
+
+def door_file_age(door, now=None):
+    """How long ago the open saved the door file, said ("" when it doesn't say): the close trusts the door and the
+    chair not to have moved since (12-09: two closes ran on an 11 h old file, both seats 6 cm past its closed face
+    without meeting the door)."""
+    try:
+        age = (time.time() if now is None else now) - time.mktime(time.strptime(door["updated"], "%Y-%m-%d %H:%M:%S"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    ago = f"{age / 3600:.1f} h" if age >= 3600 else f"{age / 60:.0f} min"
+    return f"door file from {door['updated']}, {ago} ago"
 
 
 def door_frame(door, door_deg=None):
@@ -316,7 +351,8 @@ def holding_now(setting, world_state, state):
 
 
 def boxes(df, deg, body=True, door=True):
-    """The obstacles as (centre (3,), half extents (3,), yaw rad): the door open `deg` and its handle, and the body."""
+    """The obstacles as (centre (3,), half extents (3,), yaw rad): the door open `deg` and its handle, and the body
+    and the wall beside it (OBSTACLE_NAMES)."""
     z0, z1 = df["z"]
     zc, zh = (z0 + z1) / 2, (z1 - z0) / 2 + 0.01
     out = []
@@ -329,11 +365,29 @@ def boxes(df, deg, body=True, door=True):
         out.append((np.r_[c, zc], np.array([0.02, HANDLE_OUT_M / 2, zh]), yaw))
     if body:
         e, n = df["e"], df["n"]
-        u0, u1 = -0.03, df["w"] + BODY_PAST_DOOR_M
+        u0, u1 = -BODY_PAST_HINGE_M, df["w"] + BODY_PAST_DOOR_M
         v0, v1 = df["face"] - DOOR_T - BODY_DEPTH_M, df["face"] - DOOR_T
         c = df["H"] + e * (u0 + u1) / 2 + n * (v0 + v1) / 2
         out.append((np.r_[c, zc], np.array([(u1 - u0) / 2, (v1 - v0) / 2, zh]), math.atan2(e[1], e[0])))
+        out.append(wall_box(df))
     return out
+
+
+def wall_box(df):
+    """The wall beside the microwave on its hinge side (WALL_*), as boxes() gives a box."""
+    e, n = df["e"], df["n"]
+    u1 = -BODY_PAST_HINGE_M - WALL_GAP_M
+    u0, v0, v1 = u1 - WALL_T_M, df["face"] - DOOR_T - BODY_DEPTH_M, df["face"] + WALL_FRONT_M
+    z0, z1 = df["z"][0] - WALL_BELOW_M, df["z"][1] + WALL_ABOVE_M
+    c = df["H"] + e * (u0 + u1) / 2 + n * (v0 + v1) / 2
+    half = np.array([(u1 - u0) / 2, (v1 - v0) / 2, (z1 - z0) / 2])
+    return np.r_[c, (z0 + z1) / 2], half, math.atan2(e[1], e[0])
+
+
+def hold_u_open(df, u):
+    """Holding: the container's u on the open door, where it comes down beside it, for u on the shut door -- out
+    from the hinge as far as it must be to keep HOLD_WALL_CLEAR_M ahead of the wall's front."""
+    return max(u, df["face"] + WALL_FRONT_M + CONTAINER_RADIUS_M + HOLD_WALL_CLEAR_M)
 
 
 def _capsule_points(fk, q, upto=None):
@@ -425,13 +479,14 @@ def reach_above(fk, q0, pos, quat, steps=APPROACH_STEPS, lift=False):
     return out, ""
 
 
-def points(df, u, z, body=None, axis=None):
+def points(df, u, z, body=None, axis=None, u_open=None):
     """The motion's points for a push u from the hinge at height z: above the door, the push start beside it (pre),
     the sweep's end (SEAT_FROM_M out from the hand's side on the closed door's face) and the seat's end. `body`
     (holding: everything the hand carries, arm_mount, from the tool point): what reaches furthest toward the door
     and lowest (the container) sets the offsets in place of the hand's HAND_HALF_M and FINGER_BELOW_TOOL_M; and
     `axis` (container_axis()): u is the container's, not the tool's, on the open door and on the closed one (with a
-    level heading its offset along the door changes as the door turns under it)."""
+    level heading its offset along the door changes as the door turns under it). `u_open`: u on the open door, where
+    the way down comes beside it, in place of u there (holding: hold_u_open)."""
     d, f = along(df, df["deg"]), outward(df, df["deg"])
     c = np.zeros(2) if axis is None else np.asarray(axis[:2], float)
     if body is None:
@@ -441,7 +496,9 @@ def points(df, u, z, body=None, axis=None):
         out_open = float(np.max(-(body[:, :2] @ f)))
         out_shut = float(np.max(-(body[:, :2] @ df["n"])))
         below = float(-np.min(body[:, 2]))
-    pre = np.r_[df["H"] + d * (u - c @ d) + f * (df["face"] + out_open + PRE_M), z]
+    u_open = u if u_open is None else u_open
+    off = df["face"] + out_open + (PRE_M if body is None else HOLD_PRE_M)
+    pre = np.r_[df["H"] + d * (u_open - c @ d) + f * off, z]
     above = np.r_[pre[:2], max(df["z"][1] + ABOVE_TOP_M + below, z)]
     # the tool, the hand's (or the container's) side on the closed door
     shut = np.r_[df["H"] + df["e"] * (u - c @ df["e"]) + df["n"] * (df["face"] + out_shut), z]
@@ -456,7 +513,8 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
     holding = quat is not None
     quat = quat if holding else hand_quat(df, tilt, toward)
     body = np.vstack(push_body(quat)) if holding else None
-    above, pre, near, end = points(df, u, z, body, container_axis(quat) if holding else None)
+    axis, u_open = (container_axis(quat), hold_u_open(df, u)) if holding else (None, None)
+    above, pre, near, end = points(df, u, z, body, axis, u_open)
     approach, why = approach or reach_above(fk, q0, above, quat, lift=holding)
     if approach is None:
         return None, f"the way above the door: {why}"
@@ -482,6 +540,7 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
     return {
         "z": z,
         "u": u,
+        "u_open": u if u_open is None else u_open,
         "tilt": tilt,
         "toward": toward,
         "holding": holding,
@@ -512,11 +571,11 @@ def _check(fk, df, approach, above, pre, near, end, quat, holding=False):
     for q in [*approach, *down]:
         gap = clearance(_capsule_points(fk, q), obstacles)
         if gap < ARM_CLEAR_M:
-            return f"the way over and down passes {100 * gap:.1f} cm from the door, its handle or the body"
+            return f"the way over and down passes {100 * gap:.1f} cm from the door, its handle, the body or the wall"
         if holding:
             gap = _container_clearance(fk, q, obstacles)
             if gap < ARM_CLEAR_M:
-                return f"the way over and down takes the container {100 * gap:.1f} cm from the door, handle or body"
+                return f"the way over and down takes the container {100 * gap:.1f} cm from the door, handle, body, wall"
     sweep, why = follow(fk, down[-1], pre, near, quat)
     if sweep is None:
         return f"the sweep: {why}"
@@ -531,22 +590,24 @@ def _check(fk, df, approach, above, pre, near, end, quat, holding=False):
         door = boxes(df, touch_deg(df, pos, np.vstack(push_body(qt)) if holding else None), body=False)
         gap = clearance(_capsule_points(fk, q, upto=6), door + body)
         if gap < ARM_CLEAR_M:
-            return f"the push brings the arm {100 * gap:.1f} cm from the door or the body"
+            return f"the push brings the arm {100 * gap:.1f} cm from the door, the body or the wall"
     if holding:
         for q in sweep:  # (on the seat the container is on the door's face, DOOR_T in front of the body)
             gap = _container_clearance(fk, q, body)
             if gap < ARM_CLEAR_M:
-                return f"the sweep takes the container {100 * gap:.1f} cm from the microwave's body"
+                return f"the sweep takes the container {100 * gap:.1f} cm from the microwave's body or the wall"
         for q in [*down, *sweep, *seat]:  # pushed at the hinge's end the door doesn't turn: the force only grows
             pos, qt = fk.pose(q)
             gap = float(np.min(np.linalg.norm(pos[:2] + container_tool(qt)[:, :2] - df["H"], axis=1)))
             if gap < HOLD_HINGE_CLEAR_M:
                 return f"the push takes the container {100 * gap:.1f} cm from the hinge"
-        for q in [*sweep, *seat]:  # the container pushes the door's flat face, not its handle (it could slip off it)
+        # the container pushes the door's flat face, not its handle (it could slip off it): it passes the handle on
+        # the sweep and presses the shut door HOLD_HANDLE_CLEAR_M off it
+        for q, clear in [*((q, ARM_CLEAR_M) for q in sweep), *((q, HOLD_HANDLE_CLEAR_M) for q in seat)]:
             pos, qt = fk.pose(q)
             handle = boxes(df, touch_deg(df, pos, np.vstack(push_body(qt))), body=False)[1:]
             gap = _container_clearance(fk, q, handle)
-            if gap < ARM_CLEAR_M:
+            if gap < clear:
                 return f"the push takes the container {100 * gap:.1f} cm from the handle"
     return ""
 
@@ -572,7 +633,7 @@ def way_back(fk, df, q, over, above, pre, quat):
     for k in way:
         gap = min(clearance(_capsule_points(fk, k), obstacles), _container_clearance(fk, k, obstacles))
         if gap < ARM_CLEAR_M:
-            return None, f"the way back passes {100 * gap:.1f} cm from the door, its handle or the body"
+            return None, f"the way back passes {100 * gap:.1f} cm from the door, its handle, the body or the wall"
     n = max(HOLD_APPROACH_KNOTS, len(way) // 6)
     knots = [way[round(k * (len(way) - 1) / n)] for k in range(1, n + 1)]
     why = _level_between(fk, [q, *knots])
@@ -633,7 +694,8 @@ def plan(fk, df, q0, push_z=None, holding=False):
         if key not in ways:
             body = np.vstack(push_body(quat)) if holding else None
             axis = container_axis(quat) if holding else None
-            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis)[0], quat, lift=holding)
+            u_open = hold_u_open(df, u) if holding else None
+            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis, u_open)[0], quat, lift=holding)
         p, why = plan_one(fk, df, q0, z, u, tilt, toward, ways[key], quat if holding else None)
         if p is not None:
             return p
@@ -772,9 +834,9 @@ def _joint_off_deg(qa, qb):
 
 def reach(ai, fk, df, p, speed, start=None):
     """Above the door (plan `p`), the gripper closing on the way -- the narrowest hand, closed before the way down.
-    ONE cuRobo joint move to the checked way's last joints, with the open door, its handle and the body in cuRobo's
-    world so it plans round them, checked as a free move (dc.free_move_problem) and, on the arm's own model, for
-    ARM_CLEAR_M from them at every sample, then run exactly as planned at the free moves' speed. 12-08 on the arm,
+    ONE cuRobo joint move to the checked way's last joints, with the open door, its handle, the body and the wall in
+    cuRobo's world so it plans round them, checked as a free move (dc.free_move_problem) and, on the arm's own model,
+    for ARM_CLEAR_M from them at every sample, then run exactly as planned at the free moves' speed. 12-08 on the arm,
     through APPROACH_KNOTS points of the checked way instead -- three legs planned one by one at full speed, then
     joined: J3 and J7 turned ~70 deg each on the first, the hand going 17 cm at 0.17 m/s, then 34 cm at up to 0.47.
     Where cuRobo has no such move, or this arm interface can't ask for one, those points as before -- from `start`, the
@@ -783,7 +845,7 @@ def reach(ai, fk, df, p, speed, start=None):
     label = "close: above the door"
     if all(hasattr(ai, a) for a in ("set_obstacles", "plan_to_joints", "execute_joint_trajectory")):
         obstacles = boxes(df, df["deg"])
-        named = [(name, *box) for name, box in zip(("door", "handle", "body"), obstacles, strict=True)]
+        named = [(name, *box) for name, box in zip(OBSTACLE_NAMES, obstacles, strict=True)]
         with dc.door_in_curobo(ai, named, label) as inside:
             pl, why = None, "" if inside else "the door is not in cuRobo's world"
             if not why:
@@ -792,7 +854,7 @@ def reach(ai, fk, df, p, speed, start=None):
             if not why:
                 gap = min(clearance(_capsule_points(fk, q), obstacles) for q in np.asarray(pl.q, float))
                 if gap < ARM_CLEAR_M:
-                    why = f"cuRobo's path passes {100 * gap:.1f} cm from the door, its handle or the body"
+                    why = f"cuRobo's path passes {100 * gap:.1f} cm from the door, its handle, the body or the wall"
             if not why:
                 closed = dc.gripper_on_the_move(ai, 1.0, label)
                 try:
@@ -841,12 +903,13 @@ def run_level(ai, fk, q0, knots, label, speed):
 
 
 def return_home(ai, df):
-    """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle and the body in
-    cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got there."""
+    """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle, the body and the
+    wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got
+    there."""
     from .open_door import HOME_PRESET  # (pybullet behind it: imported where it is used)
 
     label = f"close: to '{HOME_PRESET}'"
-    named = [(name, *box) for name, box in zip(("door", "handle", "body"), boxes(df, 0.0), strict=True)]
+    named = [(name, *box) for name, box in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
     with dc.door_in_curobo(ai, named, label) as inside:
         home = bool(inside and ai.go_to_preset(HOME_PRESET))
     if not home:
@@ -898,9 +961,13 @@ def run(
             if holding
             else f"hand tilted {p['tilt']:.0f} deg (toward {p['toward']:.0f})"
         )
+        age = door_file_age(door)
         say(
-            f"close: door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)}, handle {100 * df['u_h']:.0f} cm out;"
-            f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, {hand};"
+            f"close: {age + '; ' if age else ''}door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)},"
+            f" handle {100 * df['u_h']:.0f} cm out;"
+            f" push {100 * p['u']:.0f} cm from the hinge"
+            + (f" (down beside the open door {100 * p['u_open']:.0f} cm out)" if p["u_open"] != p["u"] else "")
+            + f" at z {p['z']:.3f}, {hand};"
             f" above {np.round(p['above'], 3)} -> down to"
             f" {np.round(p['pre'], 3)} -> sweep to {np.round(p['near'], 3)} -> seat to {np.round(p['end'], 3)}"
         )

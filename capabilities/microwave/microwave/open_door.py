@@ -1468,10 +1468,13 @@ def push_open(ai, execute, on_release=None, on_pushed=None):
 
 
 def _door_boxes():
-    """The door and the microwave's body as the door file has them (after the push: open), for cuRobo's world."""
+    """The door and the microwave's body as the door file has them (after the push: open), and the wall beside the
+    microwave (close_door.wall_box), for cuRobo's world."""
+    from . import close_door  # (it imports this module where it uses it)
+
     door = json.loads(dc.DOOR_FILE.read_text())
     at = DoorFrame(door, float(door.get("open_sign", 1.0))).bodies_point(float(door["door_open_deg"]))
-    return dc.door_model_boxes(door, at)[0]
+    return [*dc.door_model_boxes(door, at)[0], ("wall", *close_door.wall_box(close_door.door_frame(door)))]
 
 
 def return_home(ai):

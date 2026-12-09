@@ -4,6 +4,7 @@ make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
 import json
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +43,18 @@ DOOR_1208 = {
     "door_open_deg": 90.0,
     "open_sign": -1.0,
 }
+# the door file the 12-09 closes ran on (its door_mid gives the face) and the carry they started from (gripper 0.987)
+DOOR_1209 = {
+    "closed_normal": [-0.99890, 0.04687, 0.0],
+    "closed_handle": [0.68700, -0.17882, 0.32313],
+    "door_z": [0.23599, 0.44796],
+    "door_mid": [0.72222, -0.06650, 0.41921],
+    "hinge": [0.72522, 0.13905, 0.31882],
+    "hinge_pivot": [0.74370, 0.15915, 0.31882],
+    "door_open_deg": 90.0,
+    "open_sign": -1.0,
+}
+CARRY_1209 = np.radians((26.99283, -114.8788, 178.80666, -125.17741, 3.5148, -67.57959, 166.1579))
 
 
 @pytest.fixture(scope="module")
@@ -49,9 +62,10 @@ def fk():
     return Chain(URDF.read_text())
 
 
-@pytest.mark.parametrize("deg", [70.0, 90.0, 105.0])
-def test_plans_from_the_view_pose(fk, deg):
-    df = cd.door_frame(DOOR, deg)
+# (12-04's door opened to 105 deg leans into the wall beside it: no way down there)
+@pytest.mark.parametrize(("door", "deg"), [(DOOR, 70.0), (DOOR, 90.0), (DOOR_1209, 105.0)])
+def test_plans_from_the_view_pose(fk, door, deg):
+    df = cd.door_frame(door, deg)
     p = cd.plan(fk, df, VIEW)
     # the seat goes straight into the closed door's face, past where the hand's side meets it
     into = (p["near"] - p["end"])[:2] @ df["n"]
@@ -220,7 +234,7 @@ def _direct(start, goal, plan):
 def test_the_reach_above_the_door_is_one_curobo_move_with_the_door_in_its_world(fk, tmp_path, monkeypatch):
     """12-08 on the arm: three legs planned one by one at full speed and joined ran the hand at 0.17 then 0.47 m/s."""
     calls, _ = _reach(fk, tmp_path, monkeypatch, _direct)
-    boxes = ["door_model_door", "door_model_handle", "door_model_body"]
+    boxes = ["door_model_door", "door_model_handle", "door_model_body", "door_model_wall"]
     assert calls[0] == ("world", boxes) and calls[-1] == ("world", [])  # cuRobo plans round them; cleared after
     assert sorted(calls[1:-1], key=str) == [("gripper", 1.0), ("run", 40, cd.dc.rammp_arm.GO_TO_SPEED_SCALE, {})]
 
@@ -292,7 +306,7 @@ def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
     assert cd.return_home(arm, cd.door_frame(DOOR))
     assert calls[1] == ("preset", "home") and calls[0] == (
         "world",
-        ["door_model_door", "door_model_handle", "door_model_body"],
+        ["door_model_door", "door_model_handle", "door_model_body", "door_model_wall"],
     )
     assert calls[-1] == ("world", [])  # the door out of cuRobo's world again
 
@@ -304,9 +318,17 @@ def test_a_refused_return_home_says_so_and_holds(fk):
     assert not cd.return_home(arm, cd.door_frame(DOOR))
 
 
+# (on 12-04's door file, its face 2.8 cm ahead of the pivot and the handle 31 cm out, the wall beside the microwave
+# leaves the container no way down beside the open door within the arm's joint margins)
 @pytest.mark.parametrize(
     ("door", "deg", "start"),
-    [(DOOR, 70.0, CARRY), (DOOR, 90.0, CARRY), (DOOR, 90.0, REAL_CARRY), (DOOR_1208, 90.0, REAL_CARRY)],
+    [
+        (DOOR_1209, 70.0, CARRY_1209),
+        (DOOR_1209, 90.0, CARRY),
+        (DOOR_1209, 90.0, REAL_CARRY),
+        (DOOR_1208, 90.0, REAL_CARRY),
+        (DOOR_1209, 90.0, CARRY_1209),
+    ],
 )
 def test_holding_plans_the_container_level(fk, door, deg, start):
     df = cd.door_frame(door, deg)
@@ -334,6 +356,51 @@ def test_holding_plans_the_container_level(fk, door, deg, start):
     assert np.linalg.norm(end[:2] - fk.pose(start)[0][:2]) < 0.01 and cd.carry_tilt_deg(fk.pose(back[-1])[1]) < 0.5
 
 
+def test_the_close_says_how_old_its_door_file_is():
+    door = {**DOOR_1209, "updated": "2026-12-09 06:29:50"}
+    at = time.mktime(time.strptime("2026-12-09 17:43:02", "%Y-%m-%d %H:%M:%S"))
+    assert cd.door_file_age(door, at) == "door file from 2026-12-09 06:29:50, 11.2 h ago"
+    assert cd.door_file_age(door, at - 11 * 3600) == "door file from 2026-12-09 06:29:50, 13 min ago"
+    assert cd.door_file_age(DOOR_1209) == ""
+
+
+def test_the_wall_stands_beside_the_microwave_on_its_hinge_side():
+    df = cd.door_frame(DOOR_1209)
+    (c, half, yaw), body = cd.wall_box(df), cd.boxes(df, 0.0)[2]
+    assert cd.boxes(df, 0.0)[3][0] == pytest.approx(c)
+    rot = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+    assert rot[:, 0] == pytest.approx(df["e"])  # its x along the closed door, hinge -> handle
+    corners = c[:2] + np.array([[sx * half[0], sy * half[1]] for sx in (-1, 1) for sy in (-1, 1)]) @ rot.T
+    u, v = (corners - df["H"]) @ df["e"], (corners - df["H"]) @ df["n"]
+    body_u = (body[0][:2] - df["H"]) @ df["e"] - body[1][0]  # the body's hinge side
+    assert u.max() == pytest.approx(body_u - cd.WALL_GAP_M)  # WALL_GAP_M out from the microwave's side
+    assert v.max() == pytest.approx(df["face"] + cd.WALL_FRONT_M)  # ahead of the door's face at the hinge
+    assert v.min() == pytest.approx(df["face"] - cd.DOOR_T - cd.BODY_DEPTH_M)  # back to the body's back
+    assert c[2] - half[2] < df["z"][0] and c[2] + half[2] > df["z"][1]
+
+
+def test_holding_comes_down_ahead_of_the_wall_and_pushes_the_shut_door_nearer_the_hinge(fk):
+    """12-09 on the arm the container came down beside the open door 20 cm out (the wall's front ~1 cm behind it)
+    and pushed the shut door there, the handle 3.6 cm off its side by the model: it caught the handle. It comes down
+    as far out, and the sweep slides it to push the shut door nearer the hinge, the handle further off."""
+    df = cd.door_frame(DOOR_1209)
+    p = cd.plan(fk, df, CARRY_1209, holding=True)
+    assert df["u_h"] - p["u"] >= 0.16 - 1e-9  # 12-09: 0.14
+    assert p["u_open"] == pytest.approx(cd.hold_u_open(df, p["u"])) and p["u_open"] > p["u"]
+    wall = [cd.wall_box(df)]
+    down, _ = cd.follow(fk, p["knots"][-1], p["above"], p["pre"], p["quat"])
+    sweep, _ = cd.follow(fk, down[-1], p["pre"], p["near"], p["quat"])
+    seat, _ = cd.follow(fk, sweep[-1], p["near"], p["end"], p["quat"])
+    assert min(cd._container_clearance(fk, q, wall) for q in [*down, *sweep, *seat]) >= cd.ARM_CLEAR_M
+    for q in [*sweep, *seat]:
+        pos, qt = fk.pose(q)
+        handle = cd.boxes(df, cd.touch_deg(df, pos, np.vstack(cd.push_body(qt))), body=False)[1:]
+        assert cd._container_clearance(fk, q, handle) >= cd.HOLD_HANDLE_CLEAR_M
+    # on the shut door its side is further from the handle than 12-09's 3.6 cm
+    shut = cd.boxes(df, 0.0, body=False)[1:]
+    assert cd._container_clearance(fk, seat[-1], shut) > 0.05
+
+
 def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
     carry = {"ee_pos": np.r_[fk.pose(CARRY)], "gripper_pos": 0.97}
     view = {"ee_pos": np.r_[fk.pose(VIEW)], "gripper_pos": 0.97}
@@ -355,7 +422,7 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
     cuRobo's one move or its own way between knots; the gripper is left as it is."""
     monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR_1209))
     arm = FakeArm(fk)
     arm.q, arm.calls = CARRY.copy(), []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 0.97}
@@ -374,7 +441,7 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
     arm.execute_joint_trajectory = execute
     assert cd.run(arm, fk, True, mock=True, plan_from=VIEW)  # holding from the arm's state: planned from here
     assert arm.calls == [("run", None)]
-    p = cd.plan(fk, cd.door_frame(DOOR), CARRY, holding=True)
+    p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)
     np.testing.assert_allclose(sent[0][-1][1], p["knots"][-1], atol=1e-9)
     # every sample on the joints' straight lines between the checked knots: never tipped further than carried
