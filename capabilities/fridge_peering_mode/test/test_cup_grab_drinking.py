@@ -14,6 +14,7 @@ the two sources unpacked from the Dockerfile's archives into $LIBS:
 
 import time
 import types
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -137,11 +138,24 @@ class PointArm:
             if monitor is not None:
                 time.sleep(0.0015)  # (each /ee_state reading its own)
                 if monitor():
-                    self.events.append(("line", start, self.q[:3].copy(), speed_scale, "STOPPED"))
+                    self.events.append(("line", start, self.q[:3].copy(), peak(pts, speed_scale),
+                                        "STOPPED"))  # fmt: skip
                     return types.SimpleNamespace(error_code=2, error_string="PREEMPTED")
-        kind = "line" if len(pts) > 2 else "trajectory"
-        self.events.append((kind, start, self.q[:3].copy(), speed_scale, bool(monitor)))
+        # the move to pre (cuRobo's plan, or cup_grab.leg's joint line): "trajectory"
+        to_pre = self.label == "grab: to in front of the cup's handle"
+        kind = "line" if len(pts) > 2 and not to_pre else "trajectory"
+        self.events.append((kind, start, self.q[:3].copy(), peak(pts, speed_scale), bool(monitor)))
         return types.SimpleNamespace(error_code=1, error_string="")
+
+    label = ""
+
+    @contextmanager
+    def labelled(self, kind, label, keep=False):  # move_guard.GuardedArm's
+        old, self.label = self.label, label
+        try:
+            yield
+        finally:
+            self.label = old
 
     def gripper(self, position, timeout_s=None, force=None, *, speed=None):
         if position < 0.1:
@@ -183,9 +197,19 @@ def in_handle(h, T):
     return np.asarray(h.R).T @ (np.asarray(T, dtype=float) - np.asarray(h.p))
 
 
+def peak(pts, speed_scale):
+    """The tool's fastest stretch (m/s) of points (t, q, qd) run at speed_scale (the point arm's
+    tool: q's first three)."""
+    t = np.array([p[0] for p in pts], dtype=float) / max(float(speed_scale), 1e-9)
+    p = np.array([np.asarray(q, dtype=float)[:3] for _, q, _ in pts])
+    if len(t) < 2:
+        return 0.0
+    return float(np.max(np.linalg.norm(np.diff(p, axis=0), axis=1) / np.maximum(np.diff(t), 1e-9)))
+
+
 def lines(arm):
-    """(from, to, tool speed m/s, monitored) of each straight line sent."""
-    return [(e[1], e[2], e[3] * PEAK, e[4]) for e in arm.events if e[0] == "line"]
+    """(from, to, the tool's peak speed m/s, monitored) of each straight line sent."""
+    return [(e[1], e[2], e[3], e[4]) for e in arm.events if e[0] == "line"]
 
 
 def grips(arm):

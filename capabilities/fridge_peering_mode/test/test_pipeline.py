@@ -413,7 +413,7 @@ def test_a_stop_while_waiting_for_warm_is_immediate():
     io = FakeIo(cancel_at=0.0)
     r = rig(strategy=Slow(), io=io)
     prepared(r)
-    r.a._settle = lambda: None
+    r.a._settle = lambda *a, **k: None
     t0 = time.monotonic()
     with pytest.raises(Cancelled):
         r.a.grab(CAN)

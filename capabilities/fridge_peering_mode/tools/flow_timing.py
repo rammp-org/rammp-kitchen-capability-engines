@@ -69,6 +69,13 @@ CODE = {
     "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
     "twitch_background": True,  # the twitch's cuRobo checks in its thread (Twitcher.prepare)
     "lookat_early": True,  # lookat_early.py: a kept look-at sent at the front's capture
+    # the cup's 12-09 cuts (cup_grab.py): its lines cruise at their mps (cruise_plan); the fingers
+    # close from the look on (_Closing); the arm-shape search on the nominal handle while the arm
+    # moves (prepare); the few cm to the measured pre by a joint line, not cuRobo (leg)
+    "cup_cruise": True,
+    "cup_fingers_early": True,
+    "cup_prep": True,
+    "cup_leg": True,
 }
 # what is not the code's: Alex's calls still open, for what-if runs (run(opts=)); off by default
 WHAT_IF = {
@@ -158,10 +165,28 @@ LATENCY = {
     "cup_look": Lat(2.3, "measured", "log run 6: SAM 3 on the handle prompts 2.32 s"),
     "cup_handle": Lat(2.7, "measured", "log run 6: drinking's handle.find 2.24 + 0.48 s"),
     "cup_plan": Lat(8.6, "measured", "log run 6: world, IK seeds and two cuRobo plans 8.6 s"),
-    "cup_pre_move": Lat(1.5, "assumed", "the few cm from the pre-look to the measured pre"),
-    "cup_insert": Lat(8.3, "measured", "log run 6: 'into the handle and up' 35 points, 8.3 s"),
+    # its split (log 1796825341-349): shape 1 cuRobo GRAPH_FAIL at 347.7 (0.41 s), shape 2's way
+    # checks and goal test 347.74-349.05, its cuRobo 0.56 s; before shape 1's cuRobo 6.2 s
+    "cup_shape": Lat(1.3, "measured", "log: one arm shape's way checks + goal test 1.3 s"),
+    "cup_curobo_2": Lat(0.97, "measured", "log: the two plan_to_joints 0.41 + 0.56 s"),
+    "cup_preview": Lat(0.3, "measured", "log: the body check's two previews 349.62-349.91"),
+    "cup_ik_share": Lat(0.7, "assumed", "of the 5.0 s before the shapes: the 28 IK solves' share"),
+    "cup_fingers": Lat(2.4, "measured", "log: the previews to the plan's send, the fingers 2.4 s"),
+    "cup_pre_move": Lat(1.5, "assumed", "cuRobo's few cm from the pre-look to the measured pre"),
+    "cup_leg_m": Lat(0.06, "assumed", "the pre-look to the measured pre: look_back 5 cm + ~2"),
+    # drinking 40697ba + cup_grab.SITE: pre 0.145 off the window's face, inside 0.012; fast at
+    # approach_fast_mps 0.04 until the fingertips (0.048) are slow_within_m 0.030 off it
+    "cup_fast_m": Lat(0.067, "computed", "0.145 - (0.048 + 0.030), drinking + SITE"),
+    "cup_fast_mps": Lat(0.04, "computed", "drinking.grasp.approach_fast_mps"),
+    "cup_slow_m": Lat(0.066, "computed", "(0.048 + 0.030) - 0.012, drinking + SITE"),
+    "cup_slow_mps": Lat(0.010, "computed", "SITE drinking.grasp.approach_mps"),
+    "line_settle": Lat(0.5, "computed", "microwave_grab place_motion.SETTLE_AFTER_S per line"),
     "cup_lock": Lat(2.6, "measured", "log run 6: insert end to 'the fingers opened' 2.6 s"),
-    "cup_lift": Lat(3.0, "assumed", "the lock hold, the 2 cm lift and drinking's held check"),
+    # drinking's lift (cup_grab._lift): grab_cup_lift_m 0.02 at lift_mps 0.08, its line's settle,
+    # one read of the fingers (check_held); no _lift_still (lift_check off, not opened fully)
+    "cup_lift_m": Lat(0.02, "computed", "grab_cup_lift_m"),
+    "cup_lift_mps": Lat(0.08, "computed", "drinking.grasp.lift_mps"),
+    "cup_held_read": Lat(0.05, "assumed", "check_held: one /gripper_state read"),
     # microwave_grab's take-out (the container's fallback): no robot run in the log
     "detect_probe": Lat(2.0, "computed", "container.SERVER_WAIT_S: detect_brim's server wait"),
     "takeout_plan": Lat(5.0, "assumed", "3 cuRobo plans + cavity checks; README: 60-90 s action"),
@@ -716,6 +741,8 @@ class Grasps:
 
     def __init__(self, lat, cpu, outcomes=()):
         self.lat, self.cpu, self.outcomes, self.calls = lat, cpu, list(outcomes), 0
+        self.opts = {**CODE}
+        self.prep_done_at = None  # the cup's search on the nominal handle (its thread) done
         self.here = []  # shelf_grab._HERE: (item_id, joints) of each push/raise follow solved
 
     def solved(self, item, q):
@@ -805,18 +832,57 @@ class Grasps:
         raise AssertionError(f"no grasp fake for route {route}")
 
     def grab_cup(self, item, front, cfg, arm, ctx, log, execute, above, look, world=None,
-                 libs=None):  # fmt: skip
-        L, out = self.lat, self._outcome()
+                 libs=None, prep=None):  # fmt: skip
+        """cup_grab.grab_cup's steps (CODE's cup_* say which of 12-09's cuts are in)."""
+        L, out, o = self.lat, self._outcome(), self.opts
         phase("grasp: SAM 3 handle look", L["cup_look"].s, "perception")
+        fingers_at = CLOCK.now() + L["cup_fingers"].s if o["cup_fingers_early"] else None
         phase("grasp: handle find", L["cup_handle"].s, "perception")
         if out == "refuse":
             raise st.GrabRefused("turn the cup so its handle faces the arm, then Retry")
-        phase("grasp: IK + cuRobo to the pre", L["cup_plan"].s, "compute")
-        go = GO_TO_SPEED_SCALE / float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
-        phase("grasp: to the measured pre", L["cup_pre_move"].s * go, "arm")
-        self._push_close_raise(arm, ctx, L["cup_insert"].s, L["cup_lock"].s, L["cup_lift"].s,
+        before = L["cup_plan"].s - L["cup_curobo_2"].s - 2 * L["cup_shape"].s  # setup + 28 IK
+        leg = o["cup_leg"]
+        if o["cup_prep"]:  # the search ran on the nominal handle while the arm moved
+            if self.prep_done_at is not None and self.prep_done_at > CLOCK.now():
+                phase("grasp: the nominal handle's search (the rest)",
+                      self.prep_done_at - CLOCK.now(), "compute")  # fmt: skip
+            setup = before * (1.0 - L["cup_ik_share"].s)
+            ik = before * L["cup_ik_share"].s * 3.0 / 28.0  # the arm's + the two shapes'
+            phase("grasp: arm shape from the nominal's seeds", setup + ik + L["cup_shape"].s,
+                  "compute")  # fmt: skip
+        else:
+            phase("grasp: IK, arm shapes", before + 2 * L["cup_shape"].s, "compute")
+        if not leg:
+            phase("grasp: cuRobo to the pre", L["cup_curobo_2"].s, "compute")
+        phase("grasp: body check previews", L["cup_preview"].s, "compute")
+        if fingers_at is None:
+            phase("grasp: the fingers close", L["cup_fingers"].s, "arm")
+        elif fingers_at > CLOCK.now():
+            phase("grasp: the fingers close (the rest)", fingers_at - CLOCK.now(), "arm")
+        if leg:
+            phase("grasp: to the measured pre (a joint line)",
+                  self.line_s(L["cup_leg_m"].s, 0.10) + L["exec_overhead"].s, "arm")  # fmt: skip
+        else:
+            go = GO_TO_SPEED_SCALE / float(cfg.get("curobo_speed_scale", GO_TO_SPEED_SCALE))
+            phase("grasp: to the measured pre (cuRobo)", L["cup_pre_move"].s * go, "arm")
+        settle, over = L["line_settle"].s, L["exec_overhead"].s
+        insert = sum(self.line_s(L[f"cup_{k}_m"].s, L[f"cup_{k}_mps"].s) + over + settle
+                     for k in ("fast", "slow"))  # fmt: skip
+        lift = self.line_s(L["cup_lift_m"].s, L["cup_lift_mps"].s) + over + settle
+        self._push_close_raise(arm, ctx, insert, L["cup_lock"].s, lift + L["cup_held_read"].s,
                                out, "the fingers did not lock in the cup's handle")  # fmt: skip
         return {"executed": True, "route": "drinking"}
+
+    def line_s(self, L_m, mps):
+        """A straight line's seconds: cup_grab.cruise_plan's (CODE cup_cruise) or the minimum-jerk
+        profile peaking at mps it replaced (take_out.straight_plan's)."""
+        from fridge_peering_mode import cup_grab as cg
+
+        if not self.opts["cup_cruise"]:
+            return 1.875 * L_m / mps
+        a = max(1.642 * mps * mps / L_m, cg.LINE_ACCEL_MPS2)
+        v = min(mps, math.sqrt(a * L_m))
+        return L_m / v + v / a
 
     def ik_s(self):
         return MAC_IK_CALL_S * self.cpu
@@ -1031,6 +1097,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
     cfg = {**test_lookat_params(), **scene_cfg, "approach_direct": True, "approach_chair": True}
     geom = GraspGeometry()
     grasps = Grasps(L, scale, scn.outcomes)
+    grasps.opts = opts
     mods = [bf, pl, routes, s_cup, s_box, mg]
     with _patched(clock, tl, grasps, mods), contextlib.ExitStack() as stack:
         put = stack.enter_context(contextlib.ExitStack())
@@ -1096,6 +1163,15 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         for route, s in made.items():
             s.warm = _costed_warm(s.warm, warm_cost[route])
         p._strategies = dict(made)
+        cup = made[sg.CUP]
+        prepare = cup._prepare
+
+        def prepared(*a, **k):  # cup_grab.prepare's cost, on its thread: setup, 28 IK, 2 shapes
+            prepare(*a, **k)
+            CLOCK.work(L["cup_plan"].s - L["cup_curobo_2"].s)
+            grasps.prep_done_at = CLOCK.now()
+
+        cup._prepare = prepared
         _instrument(a, p, user, L)
 
         TL.mark("open: the arm home check", "node")
@@ -1165,8 +1241,8 @@ def _instrument(a, p, user, L):
         setattr(obj, name, call)
 
     wrap(p, "run", before=lambda *a_, **k: TL.mark("press: the move out sent", "compute"))
-    wrap(a, "_settle", before=lambda: TL.mark("settle", "arm"),
-         after=lambda: TL.mark("warm: joined", "wait"))  # fmt: skip
+    wrap(a, "_settle", before=lambda *a, **k: TL.mark("settle", "arm"),
+         after=lambda *a, **k: TL.mark("warm: joined", "wait"))  # fmt: skip
 
     def mode(m, name, cat):
         def set_(*_a, **_k):

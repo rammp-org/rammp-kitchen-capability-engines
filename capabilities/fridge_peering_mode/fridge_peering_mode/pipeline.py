@@ -365,7 +365,7 @@ class Pipeline(Recovering):
             self._chair_back(f2, item)
             return {"ended": "exit", "why": "approach_exit"}
         if getattr(strat, "settle", True):  # a strategy that reads the camera first (the can: no)
-            a._settle()
+            a._settle(getattr(strat, "settle_s", None))  # its dwell (the cup: the first still)
         while th.is_alive():
             v._ctx.checkpoint()
             th.join(WARM_WAIT_S)

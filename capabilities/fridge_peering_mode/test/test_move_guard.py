@@ -280,7 +280,7 @@ def aim_session(goal):
     )  # fmt: skip
     a = object.__new__(bf.ApproachViews)
     a._v, a._log = v, Log()
-    a._settle = lambda: None
+    a._settle = lambda *a, **k: None
     item = Item("can_1", "can", 0.9, tuple(centre), (0.066, 0.066, 0.12), 0.1, 0.0, 0.0, -0.06,
                 (0, 0, 1, 1), 0)  # fmt: skip
     return a, item, executed

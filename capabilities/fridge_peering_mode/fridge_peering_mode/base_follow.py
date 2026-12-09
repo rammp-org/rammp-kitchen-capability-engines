@@ -2511,14 +2511,17 @@ class ApproachViews:
             self._replay(rec, "approach: the stopped grab, reversed", paced=True)
         self._unaim()
 
-    def _settle(self):
+    def _settle(self, dwell: float | None = None):
+        """Until the tool has moved under 5 mm/s for `dwell` (STILL_S by default; 0: the first
+        still reading), at most 3 s."""
         arm, t_still = self._v._arm, None
+        dwell = STILL_S if dwell is None else float(dwell)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             ee = arm.ee_state()
             if float(np.linalg.norm(ee.linear)) < 0.005:
                 t_still = t_still or time.monotonic()
-                if time.monotonic() - t_still >= STILL_S:
+                if time.monotonic() - t_still >= dwell:
                     return
             else:
                 t_still = None

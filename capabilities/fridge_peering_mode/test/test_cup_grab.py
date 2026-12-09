@@ -238,11 +238,14 @@ def fake_drinking(handle=None, error=None, seat_at=0.52):
             open_force=0.2,
             lock_margin=0.05,
             min_limit_margin_deg=8.0,
+            gripper_timeout_s=5.0,
         ),  # fmt: skip
     )
     return types.SimpleNamespace(
         handle=types.SimpleNamespace(find=find, grasp_poses=grasp_poses),
         checks=types.SimpleNamespace(seat_verdict=seat_verdict, setting=lambda G, k: settings[k]),
+        actions=types.SimpleNamespace(fingers=lambda arm: arm.gripper_state().position),
+        config=types.SimpleNamespace(grip_args=lambda speed, force: (speed or 0.2, force or 0.2)),
         D=lambda: D,
         arm=lambda look: None,
         calls=calls,
@@ -336,8 +339,24 @@ def cup_libs(arm, lib):
     )  # fmt: skip
 
     class Model:
+        """IK at pre: every joint at Model.at (0.5: a turn past cup_grab.LEG_MAX_RAD from the
+        arm's zeros, so cuRobo plans the move to pre); the tool at the joints' first three."""
+
+        at = 0.5
+
         def ik(self, p, quat, seed, restarts=0):
-            return np.asarray(seed, float) * 0 + 0.1
+            return np.asarray(seed, float) * 0 + Model.at
+
+        def fk(self, q):
+            T = np.eye(4)
+            T[:3, 3] = np.asarray(q, float)[:3]
+            return T
+
+    def pose_lengths(model, qs):
+        return list(np.linalg.norm(np.diff(np.asarray(qs, float)[:, :3], axis=0), axis=1))
+
+    pm.pose_lengths = pose_lengths
+    pm.Model_cls = Model
 
     class Checker:
         def __init__(self, model, boxes, within=None):
@@ -438,7 +457,9 @@ def test_refusals_move_nothing(kw, words):
     go, arm, _, _, _ = run_cup(**kw)
     with pytest.raises(sg.GrabRefused, match=words):
         go()
-    assert not [e for e in arm.events if e[0] != "plan"] and np.allclose(arm.q, 0)
+    assert not [e for e in arm.events if e[0] not in ("plan", "gripper")] and np.allclose(arm.q, 0)
+    if kw.get("look_ok", True):  # closed from the look on, then back to where they were
+        assert [e for e in arm.events if e[0] == "gripper"] == [("gripper", 0.9), ("gripper", 0.0)]
 
 
 def test_a_dry_run_plans_only():
@@ -529,3 +550,65 @@ def test_the_panel_names_the_real_reason():
         "Turn the cup about 10 deg clockwise (seen from above) so its handle points left"
     )
     assert bf.refusal_note("the pre-grasp IK failed") == ""
+
+
+# ------------------------------------------------------------------ 12-09's cuts
+
+
+def straight_pm():
+    """place_motion's pose_lengths and Refused on a point arm (the tool at the first three)."""
+    return types.SimpleNamespace(
+        Refused=type("Refused", (Exception,), {}),
+        pose_lengths=lambda m, qs: list(
+            np.linalg.norm(np.diff(np.asarray(qs, float)[:, :3], axis=0), axis=1)
+        ),
+    )
+
+
+@pytest.mark.parametrize("L, mps", [(0.066, 0.010), (0.067, 0.04), (0.02, 0.08), (0.06, 0.10)])
+def test_a_line_cruises_at_its_speed_never_slower_than_the_minimum_jerk(L, mps):
+    pm = straight_pm()
+    qs = [np.r_[0.0, 0.0, z, np.zeros(4)] for z in np.linspace(0.0, L, int(L / 0.001) + 1)]
+    plan = cg.cruise_plan(pm, None, qs, mps)
+    T, mj = float(plan.t[-1]), 1.875 * L / mps
+    v = np.diff(np.asarray(plan.q)[:, 2]) / np.diff(plan.t)
+    assert float(np.max(v)) <= mps * (1 + 1e-9)  # the peak is drinking's speed, no more
+    assert T <= mj + 1e-9 and np.allclose(plan.q, qs)  # the checked waypoints, faster
+    a = max(1.642 * mps**2 / L, cg.LINE_ACCEL_MPS2)
+    vp = min(mps, np.sqrt(a * L))
+    assert T == pytest.approx(L / vp + vp / a, rel=1e-6)
+    assert np.allclose(plan.qd[[0, -1]], 0.0)
+
+
+def test_the_slow_part_of_the_way_in_takes_about_its_length_over_its_speed():
+    """The insert's guarded part (6.6 cm at approach_mps 0.010): 6.7 s, the minimum-jerk 12.4."""
+    qs = [np.r_[0.0, 0.0, z, np.zeros(4)] for z in np.linspace(0.0, 0.066, 67)]
+    assert cg.cruise_plan(straight_pm(), None, qs, 0.010).t[-1] == pytest.approx(6.7, abs=0.01)
+
+
+def test_a_few_cm_to_pre_is_a_checked_joint_line_not_cuRobo(monkeypatch):
+    go, arm, libs, _, _ = run_cup(execute=False)  # (the pick itself: test_cup_grab_drinking)
+    monkeypatch.setattr(libs.pm.Model_cls, "at", 0.02)  # pre 0.02 rad from the arm's zeros
+    go()
+    assert arm.events == []  # no cuRobo
+    names = [c[0] for c in libs.pm.checked if c != "closed"]
+    assert "to in front of the handle (a joint line)" in names
+    assert "to in front of the handle (a joint line) (the cup)" in names
+
+
+def test_the_nominal_handles_shapes_seed_the_ik_and_the_full_search_waits(monkeypatch):
+    go, arm, libs, _, _ = run_cup(execute=False)
+    calls = []
+    real = libs.pm.Model_cls.ik
+
+    def ik(self, p, quat, seed, restarts=0):
+        calls.append(np.asarray(seed, float))
+        return real(self, p, quat, seed, restarts)
+
+    monkeypatch.setattr(libs.pm.Model_cls, "ik", ik)
+    prep = cg.Prep(None, [np.full(7, 0.5), np.full(7, -0.5)], [], 1.0)
+    orig = cg.grab_cup
+    monkeypatch.setattr(cg, "grab_cup", lambda *a, **k: orig(*a, **{**k, "prep": lambda: prep}))
+    out = go()
+    assert out["executed"] is False
+    assert len(calls) == 3  # the arm's joints and the two shapes: no drinking seeds, no draws

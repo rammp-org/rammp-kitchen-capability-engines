@@ -213,7 +213,8 @@ def test_refusals_move_nothing(kw, words):
     s, c, front, arm, _, _ = staged(**kw)
     with pytest.raises(sg.GrabRefused, match=words):
         s.grasp(c, front, CFG, arm, Ctx(), lambda m: None)
-    assert not [e for e in arm.events if e[0] != "plan"] and np.allclose(arm.q, 0)
+    assert not [e for e in arm.events if e[0] not in ("plan", "gripper")] and np.allclose(arm.q, 0)
+    assert [e for e in arm.events if e[0] == "gripper"] == [("gripper", 0.9), ("gripper", 0.0)]
 
 
 def test_no_wrist_source_is_refused():

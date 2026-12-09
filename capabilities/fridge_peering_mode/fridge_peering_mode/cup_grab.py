@@ -19,8 +19,10 @@ drinking.mug.handle_to_axis_m [0, -0.0853, 0], the cup's axis 8.5 cm to the hand
     grasp    drinking's pick from "above" on (rammp_drinking/actions.py pick_up at 40697ba), its own
              functions run on this arm (_DrinkArm, _Force, _grip): drinking's grasp poses
              (handle.grasp_poses: its offsets in the handle's frame, the tool levelled, roll 90;
-             Snorlax's 12-07 site values, SITE); the fingers closed to gripper_closed 0.9; a cuRobo
-             plan to pre (14.5 cm in front of the window, 3.4 cm over its centre), not to rise_m
+             Snorlax's 12-07 site values, SITE); the fingers closed to gripper_closed 0.9 (from
+             the look on, on a thread: _Closing; opened again on a refusal); to pre (14.5 cm in
+             front of the window, 3.4 cm over its centre) by a checked joint line from the
+             pre-look (leg; cuRobo's plan when it is further), not to rise_m
              above it and straight down (the shelf over the cup is in the way: rise_m 0); into the
              window by actions._insert (approach_fast_mps 0.04 unguarded until the closed
              fingertips are slow_within_m 3 cm off the handle's face, then approach_mps 0.010 under
@@ -35,6 +37,11 @@ drinking.mug.handle_to_axis_m [0, -0.0853, 0], the cup's axis 8.5 cm to the hand
              drinking's lifted_m 0.30 m: the cup's bottom clears the shelf's lip; the chair backs
              it out, wheels first, as a can) at lift_mps, after actions._lift_still where the
              fingers opened fully (open_hold) or lift_check is on; actions.check_held at its end.
+             Every line at drinking's speed, cruising (cruise_plan, as rammp_feeding's own arm),
+             not a minimum-jerk profile peaking at it.
+    search   the arm shape at pre: IK from the arm's joints and the shapes prepare() found on
+             the nominal handle while the arm moved (CupStrategy.warm), judged first; the full
+             search (drinking's seeds and 24 random draws) only when none of them passes.
     checks   every line is planned by dense IK (microwave_grab's plan_line) and checked at true size
              (place_motion.Checker: the arm's and the 2F-85's meshes) against the fridge, the door
              and the shelves (PATH_CLEAR_M), the lines with the empty fingers also against the
@@ -55,6 +62,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -111,6 +119,13 @@ PATH_CLEAR_M = 0.01  # the true-size boxes (shelf_grab.PATH_CLEAR_M)
 CUP_CLEAR_M = 0.0  # the closed fingers pass the cup's wall (by design: the window's post is 8.5 mm
 #                   off it); the octagon is up to 8 % past the cylinder
 LINE_SPEED_MAX = 1.0
+# drinking's lines cruise at their mps (rammp_feeding's own Arm.straight: dps_for's cruise, its
+# joints' speed changing at most motion.joint_accel_dps2 45 deg/s^2), not a minimum-jerk profile
+# peaking at it (1.875 x as long): the tool's speed changes at most LINE_ACCEL_MPS2 (or the
+# minimum-jerk's own peak, where that is higher: never slower than it was), every joint's at most
+# JOINT_ACCEL_RAD_S2
+LINE_ACCEL_MPS2 = 0.10
+JOINT_ACCEL_RAD_S2 = math.radians(45.0)  # rammp_feeding's motion.joint_accel_dps2 (8b2d7f0)
 ARRIVED_M = 0.002  # rammp_feeding's motion.arrived_m: a straight line this short is no move
 
 
@@ -545,11 +560,13 @@ def shapes(cands, judge, roomy_deg, floor_deg, why):
         yield k, q, paths
 
 
-def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, libs=None) -> dict:
+def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, libs=None,
+             prep=None) -> dict:  # fmt: skip
     """The cup grabbed by its handle (module doc). `look(prompts, threshold) -> (WristLook, '') or
     (None, why)`: one segmentation of the wrist camera where the arm is now. `libs`: a namespace
     of handle, checks, actions, config, D (drinking()'s) and pm, cw, take_out (microwave_grab's
-    place_motion, collision_world, take_out) to use instead of the real ones."""
+    place_motion, collision_world, take_out) to use instead of the real ones. `prep`: prepare()'s
+    for this item (its model, and the arm shapes found on the nominal handle as IK seeds)."""
     if libs is None:
         from microwave_grab import collision_world, place_motion, take_out
 
@@ -558,15 +575,12 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
         lib, place_motion, collision_world, take_out = libs, libs.pm, libs.cw, libs.take_out
     with drinking_log(log):
         return _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
-                         place_motion, collision_world, take_out)  # fmt: skip
+                         place_motion, collision_world, take_out, prep)  # fmt: skip
 
 
 def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib, place_motion,
-              collision_world, take_out) -> dict:  # fmt: skip
-    from scipy.spatial.transform import Rotation
-
-    from .obstacles import fridge_boxes
-    from .shelf_grab import GrabRefused, curobo_boxes, shelf_boxes
+              collision_world, take_out, prep=None) -> dict:  # fmt: skip
+    from .shelf_grab import GrabRefused
 
     D = lib.D()
     G = D.grasp
@@ -576,6 +590,35 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
     if seg is None:
         raise GrabRefused(f"the last look for the cup's handle: {why}")
     ctx.checkpoint()
+    # drinking's first pick step from here, the finder, the arm shape and its plan meanwhile; a
+    # refusal (nothing moved) opens them again to where they were
+    closing, before = None, None
+    if execute:
+        before = _fingers_at(arm)
+        closing = _Closing(_grip(arm, lib, ctx), float(G.gripper_closed))
+    try:
+        return _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib,
+                               place_motion, collision_world, take_out, seg, closing,
+                               prep)  # fmt: skip
+    except GrabRefused:
+        if closing is not None:
+            closing.join(raise_error=False)
+            _reopen(arm, lib, ctx, before, log)
+        raise
+    finally:
+        if closing is not None:
+            closing.join(raise_error=False)  # never left closing after the grab
+
+
+def _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib, place_motion,
+                    collision_world, take_out, seg, closing, prep=None) -> dict:  # fmt: skip
+    from scipy.spatial.transform import Rotation
+
+    from .obstacles import fridge_boxes
+    from .shelf_grab import GrabRefused, curobo_boxes, shelf_boxes
+
+    D = lib.D()
+    G = D.grasp
     h = find_handle(item, front, cfg, seg, log, lib)
     d = scene_offset(h, cfg)
     if d is not None:
@@ -599,7 +642,9 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
     )
     lid = max(float(item.size[2]), over + 0.07)  # the handle's top bar 0.067 over its centre
     cup = cup_boxes(axis, np.asarray(h.R), top=lid, straw=cup_height(cfg))
-    model = place_motion.Model()
+    if callable(prep):  # CupStrategy's: waits for the warm's search (it ran while the arm moved)
+        prep = prep()
+    model = prep.model if prep is not None and prep.model is not None else place_motion.Model()
     q_now = np.asarray(arm.raw_joints(), dtype=float)
     closed = float(G.gripper_closed) * place_motion.GRIPPER_FULL_RAD
     seat = lib.checks.setting(G, "seat")
@@ -621,7 +666,7 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
     try:
         chosen = _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion,
                          collision_world, model, checker, cup_check, P, quat, q_now, lift, into,
-                         deeper, closed, seated)  # fmt: skip
+                         deeper, closed, seated, prep)  # fmt: skip
         q_pre, plan, way_in, line_up = chosen
         out = {
             "executed": bool(execute),
@@ -636,7 +681,7 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
             return out
         dar = _DrinkArm(arm, model, place_motion, collision_world, take_out, ctx, checker,
                         cup_check, closed)  # fmt: skip
-        out.update(_pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion))
+        out.update(_pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion, closing))
     finally:
         checker.close()
         cup_check.close()
@@ -665,11 +710,15 @@ def way_checks(model, pm, cw, checker, cup_check, q_pre, P, lift, into, deeper, 
 
 
 def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision_world, model,
-            checker, cup_check, P, quat, q_now, lift, into, deeper, closed,
-            seated) -> tuple:  # fmt: skip
-    """(q_pre, cuRobo's plan to it or None, the way in, the lift): the first arm shape at pre, in
+            checker, cup_check, P, quat, q_now, lift, into, deeper, closed, seated,
+            prep=None) -> tuple:  # fmt: skip
+    """(q_pre, the plan to it or None, the way in, the lift): the first arm shape at pre, in
     drinking's arm_shape order (shapes), whose way in, deepest re-seat and lift pass the true-size
-    checks, cuRobo's goal test, cuRobo and the body check. GrabRefused when none does."""
+    checks, cuRobo's goal test, the plan to it and the body check. The shapes: first those IK
+    finds from the arm's joints and `prep`'s (the shapes found on the nominal handle while the arm
+    moved: a few IK solves, not the full search's 28); none passing, the full search, as without
+    it. The plan: a joint line from where the arm is (leg: a few cm, a few degrees: no cuRobo),
+    else cuRobo's. GrabRefused when no shape passes."""
     from .shelf_grab import GrabRefused
 
     body = getattr(arm, "check_path", None)  # move_guard.GuardedArm's (the approach)
@@ -682,40 +731,112 @@ def _choose(item, front, cfg, above, arm, ctx, log, lib, place_motion, collision
         return way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
                           lift, into, deeper, closed, seated, ctx, why, k)  # fmt: skip
 
-    cands = pre_candidates(model, P["pre"][0], quat, q_now, [np.radians(s) for s in SEEDS_DEG])
-    if not cands:
-        raise GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
-    for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
-        ctx.checkpoint()
-        g_why = goal(q_pre)
-        if g_why:
-            why.append(f"arm shape {k + 1}: {g_why}")
-            continue
-        plan = arm.plan_to_joints(q_pre, q_now) if hasattr(arm, "plan_to_joints") else None
-        if plan is not None and not plan.success:
-            why.append(f"arm shape {k + 1}: cuRobo: {plan.message}")
-            continue
-        if body is not None:
-            from .move_guard import MoveRefused
+    def searches():
+        if prep is not None and prep.seeds:
+            yield (
+                "the arm's and the nominal handle's shapes",
+                pre_candidates(model, P["pre"][0], quat, q_now, prep.seeds, n_random=0),
+            )
+        yield (
+            "the full search",
+            pre_candidates(model, P["pre"][0], quat, q_now, [np.radians(s) for s in SEEDS_DEG]),
+        )
 
-            try:
-                if plan is not None:
-                    body(plan.q, "grab: to in front of the cup's handle (cuRobo's plan)", "preview")
-                body(np.asarray([*way_in, *line_up[1:]]), "grab: into the handle and up", "preview")
-            except MoveRefused as e:
-                why.append(f"arm shape {k + 1}: the body check: {e}")
+    tried = []
+    for name, found in searches():
+        cands = [q for q in found if not any(np.allclose(q, t, atol=1e-3) for t in tried)]
+        tried += cands
+        if not cands:
+            continue
+        for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
+            ctx.checkpoint()
+            g_why = goal(q_pre)
+            if g_why:
+                why.append(f"arm shape {k + 1}: {g_why}")
                 continue
-        m = chain_margin_deg(model, [*way_in, *line_up])
-        if math.isfinite(m):
-            log(f"grab: arm shape {k + 1}: {m:.1f} deg from every joint limit all the way in and "
-                f"up (drinking's arm_shape {roomy:.0f}, at least {floor:.0f})")  # fmt: skip
-        return q_pre, plan, way_in, line_up
+            plan = leg(model, place_motion, collision_world, checker, cup_check, q_now, q_pre,
+                       closed, ctx, log)  # fmt: skip
+            if plan is None and hasattr(arm, "plan_to_joints"):
+                plan = arm.plan_to_joints(q_pre, q_now)
+                if not plan.success:
+                    why.append(f"arm shape {k + 1}: cuRobo: {plan.message}")
+                    continue
+            if body is not None:
+                from .move_guard import MoveRefused
+
+                try:
+                    if plan is not None:
+                        how = getattr(plan, "how", "cuRobo's plan")
+                        body(plan.q, f"grab: to in front of the cup's handle ({how})", "preview")
+                    body(np.asarray([*way_in, *line_up[1:]]), "grab: into the handle and up",
+                         "preview")  # fmt: skip
+                except MoveRefused as e:
+                    why.append(f"arm shape {k + 1}: the body check: {e}")
+                    continue
+            m = chain_margin_deg(model, [*way_in, *line_up])
+            if math.isfinite(m):
+                log(f"grab: arm shape {k + 1} ({name}): {m:.1f} deg from every joint limit all "
+                    f"the way in and up (drinking's arm_shape {roomy:.0f}, at least "
+                    f"{floor:.0f})")  # fmt: skip
+            return q_pre, plan, way_in, line_up
+        log(f"grab: no arm shape from {name}: " + "; ".join(why[-3:]))
+    if not tried:
+        raise GrabRefused("the arm can't reach in front of the cup's handle (no IK)")
     raise GrabRefused("no way into the cup's handle: " + "; ".join(why[:4]))
 
 
-def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion) -> dict:
+LEG_MAX_RAD = 0.35  # leg(): no joint turning more than this ...
+LEG_MAX_M = 0.15  # ... the tool moving at most this (routes.LEG_MAX_M) ...
+LEG_STEP_RAD = math.radians(1.0)  # ... checked every this on the joints
+LEG_JOINT_RAD_S = 0.4  # routes.JOINT_SPEED_RAD_S: its largest joint at most this
+
+
+def leg(model, pm, cw, checker, cup_check, q_now, q_pre, closed, ctx, log):
+    """The move from where the arm is (the pre-look, a few cm out of the handle's window) to the
+    arm shape at pre, by a straight joint line instead of cuRobo's plan (robot log 12-09: 0.4-0.6
+    s a plan, and a goal it refused): when no joint turns more than LEG_MAX_RAD and the tool moves
+    at most LEG_MAX_M; its points every LEG_STEP_RAD checked at true size against the fridge, the
+    shelves (PATH_CLEAR_M) and the cup (CUP_CLEAR_M) with the fingers closed; timed by cruise_plan
+    at routes.NEAR_ITEM_MPS (the route's own speed this near the item), no joint past
+    LEG_JOINT_RAD_S. None (cuRobo then) when it is longer or a check refuses it."""
+    from . import routes
+
+    q_now = np.asarray(q_now, dtype=float)
+    d = (np.asarray(q_pre, dtype=float) - q_now + math.pi) % (2.0 * math.pi) - math.pi
+    turn = float(np.max(np.abs(d)))
+    if turn > LEG_MAX_RAD:
+        return None
+    if turn < 1e-6:
+        return None  # already there: nothing to plan (no move)
+    n = max(2, int(math.ceil(turn / LEG_STEP_RAD)) + 1)
+    qs = [q_now + f * d for f in np.linspace(0.0, 1.0, n)]
+    p0, p1 = model.fk(qs[0])[:3, 3], model.fk(qs[-1])[:3, 3]
+    if float(np.linalg.norm(np.asarray(p1) - np.asarray(p0))) > LEG_MAX_M:
+        return None
+    label = "to in front of the handle (a joint line)"
+    try:
+        path_check(cw, pm, checker, qs, PATH_CLEAR_M, (closed,), ctx, label)
+        path_check(cw, pm, cup_check, qs, CUP_CLEAR_M, (closed,), ctx, f"{label} (the cup)")
+        mps = routes.NEAR_ITEM_MPS
+        dq = np.max(np.abs(np.diff(np.asarray(qs), axis=0)), axis=1)
+        ds = np.maximum(np.asarray(pm.pose_lengths(model, qs), dtype=float), 1e-9)
+        mps = min(mps, LEG_JOINT_RAD_S / float(np.max(dq / ds)))
+        plan = cruise_plan(pm, model, qs, mps)
+        plan.speed_scale = _speed_scale(pm, model, plan, mps, label)
+    except (pm.Refused, cw.InvalidGeometry) as e:
+        log(f"grab: {label} refused ({e}): cuRobo's plan instead")
+        return None
+    plan.how = "a joint line, no cuRobo"
+    log(f"grab: {label}: {turn * 180 / math.pi:.1f} deg on its largest joint, "
+        f"{float(np.linalg.norm(np.asarray(p1) - np.asarray(p0))) * 100:.1f} cm of the tool, "
+        f"{plan.t[-1] / plan.speed_scale:.2f} s")  # fmt: skip
+    return plan
+
+
+def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion, closing=None) -> dict:
     """drinking's pick from in front of the handle to lifted (module doc), its own functions on
-    this arm. -> the out dict's seat, gripper and lifted. GrabFailed (the arm moved) or
+    this arm; the fingers closed first (`closing`: since the look, joined here). -> the out
+    dict's seat, gripper and lifted. GrabFailed (the arm moved) or
     GrabRefused (it did not) with drinking's message."""
     import rammp_arm
 
@@ -730,15 +851,22 @@ def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion) -> dict:
     out = {}
     try:
         ctx.progress("approach", 0.1, "closing the fingers to go into the handle")
-        grip(float(G.gripper_closed))
+        if closing is None:
+            grip(float(G.gripper_closed))
+        else:
+            closing.join()
         ctx.checkpoint()
         if plan is not None:
             ctx.progress("approach", 0.2, "moving in front of the cup's handle")
-            with _labelled(arm, "plan", "grab: to in front of the cup's handle"):
+            speed = getattr(plan, "speed_scale", None)  # leg()'s: timed already
+            kind = "line" if speed is not None else "plan"
+            with _labelled(arm, kind, "grab: to in front of the cup's handle"):
                 res = arm.execute_joint_trajectory(
                     rammp_arm.JOINTS,
                     zip(plan.t, plan.q, plan.qd, strict=True),
-                    speed_scale=getattr(arm, "_speed", None) or rammp_arm.GO_TO_SPEED_SCALE,
+                    speed_scale=speed
+                    or getattr(arm, "_speed", None)
+                    or rammp_arm.GO_TO_SPEED_SCALE,
                 )
             if getattr(res, "error_code", 0) != place_motion.SUCCESSFUL:
                 raise MoveError(
@@ -764,6 +892,52 @@ def _pick(lib, arm, dar, ctx, log, h, plan, lift, place_motion) -> dict:
         raise GrabRefused(str(e)) from e
     out["lifted"] = True
     return out
+
+
+def _fingers_at(arm):
+    """Where the fingers are (0 open .. 1 closed), None when not served."""
+    try:
+        return float(arm.gripper_state().position)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reopen(arm, lib, ctx, before, log) -> None:
+    """The fingers back to `before` after a refusal (_Closing closed them): the grab moved nothing.
+    Not served or refused: logged."""
+    if before is None:
+        log("grab: the fingers were closed for the handle and where they were is not known: left")
+        return
+    try:
+        _grip(arm, lib, ctx)(before)
+        log(f"grab: refused, so the fingers are back to {before:.2f}")
+    except _move_error() as e:
+        log(f"grab: the fingers did not go back to {before:.2f}: {e}")
+
+
+class _Closing:
+    """drinking's first pick step, the fingers closed to gripper_closed (pick_up closes them before
+    the arm moves), on a thread from the moment the look's frames are in: the handle's finder
+    reads the look alone (WristLook), so the fingers close through it, the arm shape's choice and
+    cuRobo's plan (robot log 12-09: 2.4 s after them). join() before the arm moves; its error,
+    drinking's MoveError or a cancel, raised there."""
+
+    def __init__(self, grip, position: float):
+        self.error = None
+        self._t = threading.Thread(target=self._run, args=(grip, position), daemon=True,
+                                   name="cup-fingers")  # fmt: skip
+        self._t.start()
+
+    def _run(self, grip, position):
+        try:
+            grip(position)
+        except BaseException as e:  # noqa: BLE001 -- raised by join()
+            self.error = e
+
+    def join(self, raise_error: bool = True) -> None:
+        self._t.join()
+        if raise_error and self.error is not None:
+            raise self.error
 
 
 def hold(lib, robot, dar, h, grip, ctx) -> tuple:
@@ -966,8 +1140,9 @@ class _DrinkArm:
     orientation kept: every line of the pick is at the one level grasp orientation), checked at
     true size against the fridge, its door and the shelves (PATH_CLEAR_M) and, unless it carries
     the cup, against the cup (CUP_CLEAR_M), with the fingers as they are, then sent as one joint
-    trajectory timed so the tool peaks at `mps` (take_out.straight_plan's minimum-jerk profile;
-    rammp_feeding's line cruises at it), through the arm's own execute_joint_trajectory (the body
+    trajectory timed so the tool cruises at `mps` (cruise_plan, as rammp_feeding's own line; the
+    minimum-jerk profile peaking at it, take_out.straight_plan's, took 1.875 x as long), through
+    the arm's own execute_joint_trajectory (the body
     check of move_guard.GuardedArm). `check` (a force guard) is polled as its motion monitor:
     a reason stops the arm there. MoveError as rammp_feeding's: "REFUSED ... -- not moving",
     "STOPPED: why", or the driver's end. Under ARRIVED_M: no move."""
@@ -1007,7 +1182,7 @@ class _DrinkArm:
             if not carrying:
                 path_check(self.cw, pm, self.cup_check, qs, CUP_CLEAR_M, fingers, self.ctx,
                            f"{label} (the cup)")  # fmt: skip
-            plan = self.take_out.straight_plan(self.model, qs)
+            plan = cruise_plan(pm, self.model, qs, mps)
             scale = _speed_scale(pm, self.model, plan, mps, label)
         except (pm.Refused, self.cw.InvalidGeometry) as e:
             raise MoveError(f"{label} REFUSED: {e} -- not moving") from e
@@ -1038,6 +1213,39 @@ class _DrinkArm:
                             f"{getattr(res, 'error_string', '')})")  # fmt: skip
         time.sleep(float(getattr(pm, "SETTLE_AFTER_S", 0.0)))
         return qs
+
+
+def cruise_plan(pm, model, qs, mps: float):
+    """(t, q, qd) for the joint waypoints qs (kept exactly: the ones checked), the tool along them
+    from rest at a constant acceleration to `mps`, cruising, and to rest: a trapezoid on the tool's
+    distance (pm.pose_lengths). The acceleration: LINE_ACCEL_MPS2, or the minimum-jerk profile's
+    own peak at mps where that is higher (1.642 mps^2 / L: never slower than take_out's
+    straight_plan), lowered so no joint's speed changes faster than JOINT_ACCEL_RAD_S2 (never below
+    the minimum-jerk's). A line too short to reach mps: a triangle."""
+    from .body_layers import unwrap
+
+    qs = unwrap(qs)
+    seg = np.asarray(pm.pose_lengths(model, qs), dtype=float)
+    L = float(np.sum(seg))
+    if L < 1e-6:
+        raise pm.Refused("straight path has zero length")
+    v = float(mps)
+    a_mj = 1.642 * v * v / L  # 5.7735 L / T^2 at T = 1.875 L / v
+    dqds = float(np.max(np.max(np.abs(np.diff(qs, axis=0)), axis=1) / np.maximum(seg, 1e-9)))
+    a = max(a_mj, min(LINE_ACCEL_MPS2, JOINT_ACCEL_RAD_S2 / max(dqds, 1e-9)))
+    if v * v / a > L:  # a triangle
+        v = math.sqrt(a * L)
+    t_a, s_a = v / a, 0.5 * v * v / a
+    T = 2.0 * t_a + (L - 2.0 * s_a) / v
+    s = np.r_[0.0, np.cumsum(seg)]
+    down = T - np.sqrt(np.maximum(2.0 * (L - s) / a, 0.0))
+    t = np.where(s < s_a, np.sqrt(2.0 * s / a), np.where(s <= L - s_a, t_a + (s - s_a) / v, down))
+    t[0], t[-1] = 0.0, T
+    if np.any(np.diff(t) <= 0):
+        raise pm.Refused("straight path has repeated time samples")
+    qd = np.gradient(qs, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return SimpleNamespace(success=True, q=qs, t=t, qd=qd)
 
 
 def _speed_scale(pm, model, plan, mps, label) -> float:
@@ -1081,11 +1289,6 @@ def goal_check(item, front, cfg, above, arm, log):
     return goal
 
 
-class _NoCtx:
-    def checkpoint(self):
-        pass
-
-
 def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) -> tuple:
     """(True, '') when some arm shape takes the cup by its handle where the scan's cup puts it
     (nominal_handle: pointing left, square to the arm), checked as the grab checks it without the
@@ -1095,11 +1298,60 @@ def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) 
     cuRobo's goal test at pre (goal_check, with
     `urdf`) and the user and the seat (body_layers: they move with the arm, so the chair's place
     does not matter). Else (False, the first shapes' reasons). `libs` as grab_cup's."""
+    got = _nominal_shapes(item, front, cfg, above, urdf, libs, log, _body_check(log), want=1)
+    if got.error:
+        return False, got.error
+    if got.seeds:
+        return True, ""
+    return False, "no way into the cup's handle: " + "; ".join(got.why[:3])
+
+
+PREP_SHAPES = 2  # prepare(): the nominal handle's arm shapes kept as the grab's IK seeds
+
+
+@dataclass
+class Prep:
+    """prepare()'s: what the grab reuses after its look."""
+
+    model: object  # place_motion.Model, loaded
+    seeds: list  # arm shapes at the nominal pre that passed every check, in arm_shape order
+    why: list  # the shapes refused, why
+    seconds: float
+    error: str = ""  # '' or why there are no seeds at all (no IK, ...)
+
+
+def prepare(item, front, cfg, above, q_seed=None, urdf=None, libs=None, measure=None) -> Prep:
+    """The grab's search for an arm shape at pre done on the nominal handle while the arm moves to
+    the pre-look (CupStrategy.warm; robot log 12-09: 8.6 s after the handle was found, IK from 28
+    seeds and the true-size checks of each shape): the handle where pre_look puts it
+    (nominal_handle,
+    grab_cup_scene_offset_m moving it, the cup and the fridge as the grab does), the first
+    PREP_SHAPES shapes that pass feasible's checks, the user and the seat by `measure` (the move
+    guard's), nearest `q_seed` (the move out's end) first. The grab seeds its IK at the measured
+    pre with them and its own joints (a few solves) and judges those first; place_motion's Model
+    loaded once for both."""
+    body = None
+    if measure is not None:
+
+        def body(path):
+            pc = measure(np.asarray(path, dtype=float))
+            return "" if pc.ok else f"the body check: {pc.why}"
+
+    return _nominal_shapes(item, front, cfg, above, urdf, libs, lambda s: None,
+                           body or (lambda path: ""), want=PREP_SHAPES, q_seed=q_seed,
+                           moved=True)  # fmt: skip
+
+
+def _nominal_shapes(item, front, cfg, above, urdf, libs, log, body, want=1, q_seed=None,
+                    moved=False) -> Prep:  # fmt: skip
+    """feasible's and prepare's search on the nominal handle (their docs): up to `want` shapes.
+    `moved`: the scene moved by grab_cup_scene_offset_m, as the grab moves it."""
     from scipy.spatial.transform import Rotation
 
     from .obstacles import fridge_boxes
     from .shelf_grab import shelf_boxes
 
+    t0 = time.monotonic()
     if libs is None:
         from microwave_grab import collision_world, place_motion
 
@@ -1110,7 +1362,11 @@ def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) 
     G = D.grasp
     cfg = {**_params(), **cfg}
     p, R = nominal_handle(item, front, cfg=cfg)
-    P = lib.handle.grasp_poses(SimpleNamespace(p=p, R=R))
+    h = SimpleNamespace(p=p, R=R)
+    d = scene_offset(h, cfg) if moved else None
+    if d is not None:
+        h, item, front = moved_scene(h, item, front, d)
+    P = lib.handle.grasp_poses(h)
     p_pre, Rt = (np.asarray(v, dtype=float) for v in P["pre"])
     lift = float(cfg["grab_cup_lift_m"])
     axis = cup_axis(item, front)
@@ -1124,33 +1380,44 @@ def feasible(item, front, cfg, above, urdf=None, libs=None, log=lambda s: None) 
     roomy, floor = margins(lib, G)
     model = place_motion.Model()
     goal = goal_check(item, front, cfg, above, urdf, log)
-    body = _body_check(log)
     checker = place_motion.Checker(
         model, fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
     )
     cup_check = place_motion.Checker(model, cup)
-    ctx, why = _NoCtx(), []
+    ctx, why, good = _NoCtx(), [], []
 
     def judge(k, q_pre):
         return way_checks(model, place_motion, collision_world, checker, cup_check, q_pre, P,
                           lift, -R[:, 2], deeper, closed, seated, ctx, why, k)  # fmt: skip
 
+    def done(error=""):
+        return Prep(model, good, why, time.monotonic() - t0, error)
+
     try:
         quat = Rotation.from_matrix(Rt).as_quat()
         seeds = [np.radians(s) for s in SEEDS_DEG]
-        cands = pre_candidates(model, p_pre, quat, seeds[0], seeds[1:])
+        if q_seed is None:
+            q_seed, seeds = seeds[0], seeds[1:]
+        cands = pre_candidates(model, p_pre, quat, q_seed, seeds)
         if not cands:
-            return False, "the arm can't reach in front of the cup's handle (no IK)"
+            return done("the arm can't reach in front of the cup's handle (no IK)")
         for k, q_pre, (way_in, line_up) in shapes(cands[:MAX_SHAPES], judge, roomy, floor, why):
             g_why = goal(q_pre) or body(np.asarray([*way_in, *line_up[1:]]))
             if g_why:
                 why.append(f"arm shape {k + 1}: {g_why}")
                 continue
-            return True, ""
+            good.append(np.asarray(q_pre, dtype=float))
+            if len(good) >= want:
+                break
     finally:
         checker.close()
         cup_check.close()
-    return False, "no way into the cup's handle: " + "; ".join(why[:3])
+    return done()
+
+
+class _NoCtx:
+    def checkpoint(self):
+        pass
 
 
 def _params():
