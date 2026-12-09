@@ -11,7 +11,7 @@ Presses one button on the microwave's control panel with the Kinova arm. Its act
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
 driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
-The UI runs it through five one-button actions (below). It is activated when the user selects a
+The UI is offered one one-button action, Start (below). It is activated when the user selects a
 `microwave`. Without it, no kitchen task can start the
 microwave.
 
@@ -59,10 +59,10 @@ Served under `/button_press/`, types from `rammp_orchestrator_interfaces`:
 | `/button_press/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/button_press/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action                                                                               | Params                                                                                                                                                                              | Result payload                                            |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `press_button`                                                                       | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false) | `{"dry_run", "pressed", "returned", "moved", "log_file"}` |
-| `press_start`, `press_power`, `press_timer_clock`, `press_defrost`, `press_stop_eco` | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                               | the same                                                  |
+| Action         | Params                                                                                                                                                                              | Result payload                                            |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `press_button` | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false) | `{"dry_run", "pressed", "returned", "moved", "log_file"}` |
+| `press_start`  | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                               | the same                                                  |
 
 A failed action's `error_code` is `<step>_failed`, the step being `preflight`, `detect`, `stage`,
 `redetect`, `plan`, `approach`, `press` or `return`; the node's log says why ("HOLDING HERE": the
@@ -76,12 +76,14 @@ cancel during those steps. Move the arm clear by hand before the next action.
 make action CAP=button_press ACTION=press_button PARAMS='{"target": "start_30s"}'
 ```
 
-`availability()` offers the UI only the five one-button actions; `press_button` stays callable
+`availability()` offers the UI only the registered one-button action; `press_button` stays callable
 directly (`make action`, a goal), unchanged.
 
 ### The UI's one-button actions
 
-Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`):
+Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Only
+`press_start` is registered for now (`UI_OFFERED`, 2026-12-08): the pitched press and its aim are set up
+for START. The others are a line in `UI_OFFERED` away:
 
 | Action              | `target`           | Panel name  |
 | ------------------- | ------------------ | ----------- |
