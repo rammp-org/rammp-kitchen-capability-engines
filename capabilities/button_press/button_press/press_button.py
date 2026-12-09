@@ -15,11 +15,12 @@ Steps:
                  than CLOSE_VIEW_M: move (cuRobo) to a pose in front of the button and re-detect
                  the domes from ~25 cm. The press is only ever planned from the domes
   4. plan        pre-press tool pose: straight in along the normal, fingertips STANDOFF_M in front
-                 of the button (prepress_pose); the approach and every press stroke are solved and gated in the sim
-                 before anything moves
+                 of the button (prepress_pose), then PREPRESS_IN_M closer (the measured touch depth); the
+                 approach and every press stroke are solved and gated in the sim before anything moves
+                 (the approach's clearance only down to PREPRESS_IN_M short of the spot)
   5. go          straight line to the pre-press spot, wrist turning to face the panel
   6. press       `presses` times: in along the normal until the wrist torques feel the button,
-                 push_mm further (or until stop_nm), then straight back to the spot
+                 push_mm further (or until stop_nm); between presses PRESS_BACKOFF_M back off the button
   7. return      back to the start JOINTS (Run.go_home), unless no_return
 
 A dry run that needs staging stops after checking the staging goal: the rest can only be planned
@@ -35,9 +36,12 @@ more. The pre-press offset is stored relative to the button, so one measurement 
 from __future__ import annotations
 
 import json
+import multiprocessing
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,9 +83,11 @@ from button_press.perception import (
 from button_press.press_arm import (
     CART_SPEED,
     CONTACT_MAX_TOUCH_M,
+    CONTACT_MIN_TOUCH_M,
     CONTACT_PUSH_M,
     CONTACT_STOP_NM,
     GRIPPER_CLOSED_ABOVE,
+    MIN_DURATION_S,
     TRACK_ABORT_M,
     PressArm,
     clear_of_limit,
@@ -118,6 +124,17 @@ def motion_frame(R):
 
 
 MIN_PREPRESS_FINGERTIP_CLEAR_M = 0.01  # pre-press fingertip must be at least this far out of the fitted plane
+# The spot the press starts from: the computed pre-press spot (STANDOFF_M, checked against the guard above) moved
+# this much further in along the press axis. On gen_1_5 2026-12-08 the touch came 28.7-32.1 mm into the stroke
+# on every press (2 cm modelled, plus the wrist torques' 2-4 mm lag): the fitted plane reads the panel ~1 cm
+# nearer than the fingertip meets it. 20 mm puts the touch ~10 mm in, the 1 cm/s stroke ~2 s shorter. If the
+# wrist camera's depth or hand-eye changes, check it again with a presses: 0 run before pressing.
+PREPRESS_IN_M = 0.020
+# Pressing again: back this far off the button from where the press stopped, not to the spot, and press from there
+# (the early-touch guard is off for that press: the button is all that is in front of it). The user's choice
+# 2026-12-08. After the last press the back-out to the start goes straight out from the button.
+PRESS_BACKOFF_M = 0.005
+PRESS_BACKOFF_S = 0.4  # that leg's duration (MIN_DURATION_S's 1 s is for longer legs)
 # ---- refusals before anything moves
 # No cap on the start -> staging / pre-press distance (removed 2026-10-12 at the user's request; was
 # 0.40 m): every point of the straight line is still gated (reach, z band, joint limits, IK, joint
@@ -163,6 +180,11 @@ CAMERA_FRAME = "wrist_d405_color_optical"
 # before 2026-10-15.
 STAGE_LEAD_IN_M = 0.0
 LEAD_IN_SPEED_MPS = 0.15  # the straight lead-in leg (free air, away from the microwave): 2.5 x CART_SPEED
+# Faster (the user, 2026-12-08/09): every cuRobo move (staging, the lead-in point, back to start) asks for this
+# speed_scale itself, in place of the deployment's arm.go_to_speed_scale (0.3); its world has the microwave and
+# counter (set_obstacles).
+CUROBO_SPEED_SCALE = 0.6
+APPROACH_SPEED_MPS = 0.12  # the straight leg from staging to the pre-press spot: 2 x CART_SPEED
 # (no settle sleep: the re-detect only takes frames captured after the arm stopped -- see `after`)
 # ---- scene camera (far/first look; see scene_finder.py): the fixed Orbbec Gemini finds the
 # microwave's front wherever it stands; good to a few cm, for staging only.
@@ -190,6 +212,15 @@ SCENE_MIN_BUTTON_Z_M = 0.10  # a scene estimate is raised to at least this befor
 # by -3..+5 cm (10-14: 0.10-0.13 vs the wrist's ~0.08; 10-15: 0.05), and staging
 # at 0.045 was IK_FAIL (flange near the table) while every 10-14 staging at >= 0.10
 # reached and the wrist re-detect found the domes. Too high is harmless, too low is not
+# The looks' CPU work (scene_finder.find_microwave, ~0.3 s a frame on the Jetson; dome_pattern.panel_plane, 0.07-0.37 s)
+# runs in a pool of worker processes forked at the start of each run, a frame per worker as the frames arrive. Threads
+# share Python's lock: 5 scene frames took 1.2 s on threads against 1.5 s one after another (snorlax, 2026-12-08).
+# The button model stays in the node (a forked worker cannot use its GPU). 0 = everything in the node, one by one.
+# OFF for now: forked from the running node (the model loaded, GBs in memory) the workers ran numpy 3-5x slower and
+# the fork took ~1 s, so the scene look took 8-9 s against ~1.5 s in the node (snorlax, 2026-12-09). Workers forked
+# from a small clean process (forkserver) are the fix to try.
+LOOK_WORKERS = 0
+LOOK_RESULT_TIMEOUT_S = 10.0  # a frame's result not back after this: the pool stopped answering
 DOME_FRAMES = 7  # frames looked at per measurement
 DOME_MIN_FITS = 5  # ... of which this many must fit all 5 domes
 DOME_MAX_SPREAD_PX = 3.0  # and agree on the target pixel to within this, or within
@@ -313,6 +344,9 @@ class Run:
         self.q0 = None  # the start joints (preflight): where go_home returns the arm
         self.panel = None  # (button xyz, panel normal out) of the latest estimate: go_home backs out from it
         self.scene_model = False  # the scene estimate's button is the button model's (measure_panel_frame_scene)
+        self.pool = None  # the looks' worker processes (start_pool), from the start of the run to close()
+        self._look = None  # the scene look's search, started before preflight (start_scene_look)
+        self._look_stop = threading.Event()  # ends that search early: the run is over
 
     def log(self, rec):
         """Append one record (plus a timestamp) to the run log, if there is one."""
@@ -323,9 +357,56 @@ class Run:
             self._log_f.write(json.dumps(rec) + "\n")
             self._log_f.flush()
 
+    def start_pool(self):
+        """Fork the looks' LOOK_WORKERS worker processes (see LOOK_WORKERS); without them (0, or the fork failed)
+        every frame is searched in the node, one after another."""
+        if LOOK_WORKERS <= 0:
+            return
+        try:
+            self.pool = multiprocessing.get_context("fork").Pool(LOOK_WORKERS, _worker_init)
+        except OSError as e:
+            say(f"  WARNING: no look workers ({e}): searching the frames one by one")
+
+    def submit(self, fn, *args, **kwargs):
+        """fn(*args, **kwargs) in a worker (start_pool), else here and now. Returns what has .get(timeout)."""
+        if self.pool is None:
+            return _Done(fn, args, kwargs)
+        return self.pool.apply_async(fn, args, kwargs)
+
+    def start_scene_look(self, target, use_detections):
+        """Start the scene look's search (search_scene) on its own thread, so it runs while preflight does.
+        measure_panel_frame_scene takes its result; close() ends it."""
+        ex = ThreadPoolExecutor(1, thread_name_prefix="scene_look")
+        self._look = ex.submit(search_scene, self, target, use_detections, self._look_stop.is_set)
+        ex.shutdown(wait=False)
+
+    def scene_search(self, target, use_detections):
+        """The scene look's search: the one started before preflight (waited for here, where a cancel is checked),
+        else one now."""
+        look, self._look = self._look, None
+        if look is None:
+            return search_scene(self, target, use_detections, None)
+        while True:
+            self.checkpoint()
+            try:
+                return look.result(timeout=0.1)
+            except FutureTimeout:
+                continue
+
     def close(self):
-        """End of the action: drop the scene camera if still subscribed, clear the microwave's boxes from
-        cuRobo's world, close the run log."""
+        """End of the action: end the scene look's search and the look workers, drop the scene camera if still
+        subscribed, clear the microwave's boxes from cuRobo's world, close the run log."""
+        self._look_stop.set()
+        if self._look is not None:  # started and never taken: the run ended before the first look
+            try:
+                self._look.result(timeout=LOOK_RESULT_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 -- the run is over: only that it has stopped matters
+                pass
+            self._look = None
+        if self.pool is not None:
+            self.pool.terminate()
+            self.pool.join()
+            self.pool = None
         self.per.stop_scene()
         self.world.clear()
         if self.clear is not None:
@@ -457,19 +538,37 @@ class Run:
         point moves more than `spacing` or turns more than ROT_STEP_MAX_DEG."""
         return pose_path(p0, R0, p1, R1, spacing, ROT_STEP_MAX_DEG)
 
-    def move(self, path, name, track_abort_m=TRACK_ABORT_M, cart_speed=CART_SPEED, collide=True):
+    def move(
+        self,
+        path,
+        name,
+        track_abort_m=TRACK_ABORT_M,
+        cart_speed=CART_SPEED,
+        collide=True,
+        min_duration_s=MIN_DURATION_S,
+        check_points=None,
+    ):
         """Execute one straight leg: re-check `path` in the sim from the arm's actual pose (and, `collide`, its
-        clearance from the microwave and counter), then send it (PressArm.smooth_poses). Dry run: does nothing
-        (press_button already checked it). collide=False only for legs that touch the panel on purpose or move
-        straight away from it."""
+        clearance from the microwave and counter: its first `check_points` points, default all), then send it
+        (PressArm.smooth_poses). Dry run: does nothing (press_button already checked it). collide=False only for
+        legs that touch the panel on purpose or move straight away from it."""
         if not self.args.execute:
             return
         p_now, R_now = self.arm.ee_pose()
         start = (self.arm.joints(), p_now, R_now)
         _, _, _, knots = self.arm.precheck_poses(path, name, self.log, posture=self.seed_posture, start=start)
         if collide:
-            self.check_leg(name, start[0], knots)
-        self.arm.smooth_poses(path, knots, start, name, self.log, track_abort_m=track_abort_m, cart_speed=cart_speed)
+            self.check_leg(name, start[0], knots[:check_points])
+        self.arm.smooth_poses(
+            path,
+            knots,
+            start,
+            name,
+            self.log,
+            track_abort_m=track_abort_m,
+            cart_speed=cart_speed,
+            min_duration_s=min_duration_s,
+        )
 
     def at_home(self):
         """True if the arm is at its start joints (within HOME_TOL_DEG on every joint)."""
@@ -493,7 +592,7 @@ class Run:
         if self.world.loaded is None:
             raise Abort("back to start: cuRobo's world has no microwave in it -- arm not commanded")
         try:
-            self.limit_retry(lambda: self.arm.go_to_joints(self.q0, "back to start", self.log), "back to start")
+            self.limit_retry(self.go_to_start, "back to start")
         except MotionFailed as e:
             # The start joints themselves have a joint at its limit (the run started there): go home with
             # that joint just off it instead.
@@ -503,7 +602,10 @@ class Run:
             off = float(np.degrees(q - self.q0).sum())
             say(f"  the start has {joint} at its limit -- going back with it {off:+.1f} deg off")
             self.q0 = q
-            self.limit_retry(lambda: self.arm.go_to_joints(self.q0, "back to start", self.log), "back to start")
+            self.limit_retry(self.go_to_start, "back to start")
+
+    def go_to_start(self):
+        self.arm.go_to_joints(self.q0, "back to start", self.log, speed_scale=CUROBO_SPEED_SCALE)
 
     def limit_retry(self, go, name):
         """go(); if cuRobo refused it because a joint is at its limit (nothing moved), turn that joint
@@ -528,9 +630,10 @@ class Run:
             collide=False,  # straight out along the normal: only away from the panel
         )
 
-    def back_to_spot(self, p_spot, R_spot, why):
-        """After a press stroke stopped by its own checks: straight back to the pre-press spot (never cuRobo, right
-        at the panel), unless already there or in a dry run. If that fails too, the arm holds."""
+    def back_to_spot(self, p_spot, R_spot, why, name="back to the spot", min_duration_s=MIN_DURATION_S):
+        """After a press stroke: straight back to the pre-press spot, or `p_spot` the point just off the button a
+        press again starts from (never cuRobo, right at the panel), unless already there or in a dry run. If that
+        fails too, the arm holds."""
         p_now, R_now = self.arm.ee_pose()
         if not self.args.execute or (np.linalg.norm(p_now - p_spot) < 0.002 and rot_angle_deg(R_now, R_spot) < 2.0):
             return
@@ -541,32 +644,45 @@ class Run:
         self.reanchor_seed("after the press")
         self.move(
             self.pose_path(p_now, R_now, p_spot, R_spot, spacing=SMOOTH_PRESS_SPACING_M),
-            "back to the spot",
+            name,
             track_abort_m=LOOSE_TRACK_ABORT_M,
             collide=False,  # from the button: the stroke reversed, starts touching the panel
+            min_duration_s=min_duration_s,
         )
 
-    def long_move(self, p, Rm, name):
+    def long_move(self, p, Rm, name, speed_scale=None):
         """A move that need not be straight (staging, back to start, bail): the driver's
-        go_to_ee_pose (cuRobo plans and the driver executes). Ends within LOOSE_TRACK_ABORT_M.
-        Refused unless cuRobo's world has the microwave in it (set_obstacles)."""
+        go_to_ee_pose (cuRobo plans and the driver executes; speed_scale None = arm.go_to_speed_scale).
+        Ends within LOOSE_TRACK_ABORT_M. Refused unless cuRobo's world has the microwave in it (set_obstacles)."""
         if self.args.execute and self.world.loaded is None:
             raise Abort(f"{name}: cuRobo's world has no microwave in it yet -- arm not commanded")
         return self.limit_retry(
-            lambda: self.arm.go_to_ee_pose(p, Rm, name, self.log, track_abort_m=LOOSE_TRACK_ABORT_M), name
+            lambda: self.arm.go_to_ee_pose(
+                p, Rm, name, self.log, track_abort_m=LOOSE_TRACK_ABORT_M, speed_scale=speed_scale
+            ),
+            name,
         )
 
     def press(self, p_spot, R_spot, n_out):
-        """Press args.presses times from the pre-press spot: in until the touch, push_mm past it
-        (PressArm.press_contact), then straight back to the spot. If a press stops on its own
-        checks, go back to the spot and hold; if the driver failed it, hold where it is."""
+        """Press args.presses times: in until the touch, push_mm past it (PressArm.press_contact). The first press
+        starts from the pre-press spot; between presses the arm backs PRESS_BACKOFF_M off the button along the press
+        line and presses again from there. After the last, back to the spot only with no_return: otherwise the run's
+        back-out goes straight out from the button. If a press stops on its own checks, go back to the spot and
+        hold; if the driver failed it, hold where it is."""
         a = self.args
         how = f"in until it touches, then up to {a.push_mm:.0f} mm further (or {a.stop_nm:.0f} N.m)"
-        say(f"\n== press x{a.presses}: {how} and back ==")
+        say(f"\n== press x{a.presses}: {how}, {PRESS_BACKOFF_M*1000:.0f} mm back between presses ==")
+        p_from = np.asarray(p_spot, dtype=float)
         for i in range(1, a.presses + 1):
             try:
                 res = self.arm.press_contact(
-                    p_spot, n_out, f"press {i} (contact)", self.log, push=a.push_mm / 1000.0, stop_nm=a.stop_nm
+                    p_from,
+                    n_out,
+                    f"press {i} (contact)",
+                    self.log,
+                    push=a.push_mm / 1000.0,
+                    stop_nm=a.stop_nm,
+                    min_touch=CONTACT_MIN_TOUCH_M if i == 1 else 0.0,
                 )
             except MotionFailed:
                 raise
@@ -575,7 +691,18 @@ class Run:
                 raise
             depth = res["depth_m"] if res else None
             self.log({"stage": "press_normal", "press": i, "depth": depth, "mode": "contact"})
-            self.back_to_spot(p_spot, R_spot, f"press {i} done {depth*1000:.1f} mm in" if res else "press done")
+            done = f"press {i} done {depth*1000:.1f} mm in" if res else "press done"
+            if i < a.presses:
+                # on the press line, PRESS_BACKOFF_M out from where the press stopped (never further out than the spot)
+                p_now, _ = self.arm.ee_pose()
+                in_m = float((np.asarray(p_spot) - p_now) @ np.asarray(n_out))
+                p_from = np.asarray(p_spot) - max(0.0, in_m - PRESS_BACKOFF_M) * np.asarray(n_out)
+                self.back_to_spot(p_from, R_spot, done, name="off the button", min_duration_s=PRESS_BACKOFF_S)
+            elif a.no_return:
+                self.back_to_spot(p_spot, R_spot, done)
+            else:
+                say(f"  {done} -- straight out from here")
+                self.reanchor_seed("after the press")  # the press drifts the joints: the back-out is checked from here
 
 
 def publish_pose(pub, frame, p, Rm):
@@ -600,6 +727,41 @@ def prepress_pose(origin, R, out=0.0, aim_mm=(0.0, 0.0)):
     return p, rot_from_panel(PREPRESS_TOOL_R_PANEL, R)
 
 
+def _worker_init():
+    """A look worker dies on SIGTERM, which is how the pool ends it (the node's own handler, inherited, would only
+    begin the node's stop). Do not touch OpenCV's threads here: cv2.setNumThreads in a forked worker, after the node
+    used OpenCV, hung every worker (OpenCV 4.11, snorlax 2026-12-09); left alone, OpenCV works in them."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+class _Done:
+    """fn(*args, **kwargs) run now, with a pool result's get(): for a run without look workers."""
+
+    def __init__(self, fn, args, kwargs):
+        try:
+            self.value, self.error = fn(*args, **kwargs), None
+        except Exception as e:  # noqa: BLE001 -- raised again by get(), as a worker's would be
+            self.value, self.error = None, e
+
+    def get(self, timeout=None):
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+def wait_result(job, poll, what):
+    """A submitted job's result (Run.submit), calling poll() (a cancel check) every 0.1 s while it waits. The job's
+    own exception is raised here; Abort if no result within LOOK_RESULT_TIMEOUT_S."""
+    asked = time.monotonic()
+    while True:
+        poll()
+        try:
+            return job.get(timeout=0.1)
+        except multiprocessing.TimeoutError:
+            if time.monotonic() - asked > LOOK_RESULT_TIMEOUT_S:
+                raise Abort(f"{what} stopped answering ({LOOK_RESULT_TIMEOUT_S:.0f} s without a result)") from None
+
+
 def stamp_ns(msg) -> int:
     return msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
 
@@ -617,7 +779,7 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     if target not in dome_pattern.NAMES:
         raise Abort(f"dome detector knows {dome_pattern.NAMES}, not {target!r}")
     fx, fy, cx, cy = per.intrinsics()
-    fits, seen, last, t0, reasons = [], 0, None, time.monotonic(), []
+    fits, planes, seen, last, t0, reasons = [], [], 0, None, time.monotonic(), []
     while seen < DOME_FRAMES and time.monotonic() - t0 < 6.0:
         run.checkpoint()
         color, depth = per.get("color", FRESH_S), per.get("depth", FRESH_S)
@@ -636,8 +798,11 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
         if fit is None:
             reasons.append(why)
             continue
+        # the plane fit in a worker; the next frame is taken meanwhile (back to back: no pacing between frames)
+        planes.append((run.submit(dome_pattern.panel_plane, bgr, d, fit, (fx, fy, cx, cy)), fit, color))
+    for job, fit, color in planes:  # in frame order
         try:
-            n, dd, _, _ = dome_pattern.panel_plane(bgr, d, fit, (fx, fy, cx, cy))
+            n, dd, _, _ = wait_result(job, run.checkpoint, "the panel plane fit")
         except PlaneFitError as e:
             reasons.append(f"panel plane fit failed: {e}")
             continue
@@ -731,53 +896,56 @@ def combine_scene_fits(fits, seen: int, reasons, min_fits: int = SCENE_MIN_FITS)
     return np.median(buttons[keep], axis=0), n / np.linalg.norm(n), int(keep.sum())
 
 
-def measure_panel_frame_scene(run: Run, target: str, use_detections: bool = True):
-    """Rough panel frame from the fixed scene camera (scene_finder), over SCENE_FRAMES frames.
+def search_scene(run: Run, target: str, use_detections: bool, stopped=None) -> dict:
+    """The scene look's frames and searches, without a word said or logged (it runs beside preflight:
+    Run.start_scene_look): SCENE_FRAMES frames, each searched (scene_finder) in a look worker as it arrives,
+    narrowed to the scene segmenter's microwave box when one is fresh (use_detections; perception.microwave_box), and
+    the button model on each fit. `stopped`: a callable, True ends it (Abort); None = run.checkpoint (in the run's
+    own thread). Returns {fits, spots, reasons, seen, boxes, T_c} for measure_panel_frame_scene."""
 
-    Each frame's search is narrowed to the scene segmenter's microwave box when one is fresh
-    (use_detections; perception.microwave_box), else it covers the whole view. Same return as measure_panel_frame_domes,
-    but good for staging only. Does not move the arm.
+    def poll():
+        if stopped is None:
+            run.checkpoint()
+        elif stopped():
+            raise Abort("the run ended before the scene look did")
 
-    The frames are searched side by side, one thread each: one after another they took ~1 s each
-    (5 recorded frames: 4.3-5.1 s one by one, 2.0 s side by side, same fits; 2026-10-16)."""
     per = run.per
     T_c = T_d = None
     tool = run.arm.ee_pos()
     boxes, searches, frames, fit_frames = [], [], [], []
     fits, reasons, seen, last, t0 = [], [], 0, (None, None), time.monotonic()
-    with ThreadPoolExecutor(SCENE_FRAMES) as pool:
-        while seen < SCENE_FRAMES and time.monotonic() - t0 < SCENE_TIMEOUT_S:
-            run.checkpoint()
-            c, d = per.get("scene_color", FRESH_S), per.get("scene_depth", FRESH_S)
-            ci, di = per.get("scene_cinfo"), per.get("scene_dinfo")
-            if c is None or d is None or ci is None or di is None or c is last[0] or d is last[1]:
-                time.sleep(0.03)  # wait for a new colour AND depth frame
-                continue
-            if T_c is None:
-                # each image's own optical frame; the Gemini's names if a message carries none
-                T_c = per.transform(frame_of(c, SCENE_COLOR_FRAME))
-                T_d = per.transform(frame_of(d, SCENE_DEPTH_FRAME))
-            last = (c, d)
-            seen += 1
-            box = (
-                microwave_box(per.get("detections", DETECTION_FRESH_S), frame=frame_of(c, SCENE_COLOR_FRAME))
-                if use_detections
-                else None
+    while seen < SCENE_FRAMES and time.monotonic() - t0 < SCENE_TIMEOUT_S:
+        poll()
+        c, d = per.get("scene_color", FRESH_S), per.get("scene_depth", FRESH_S)
+        ci, di = per.get("scene_cinfo"), per.get("scene_dinfo")
+        if c is None or d is None or ci is None or di is None or c is last[0] or d is last[1]:
+            time.sleep(0.03)  # wait for a new colour AND depth frame
+            continue
+        if T_c is None:
+            # each image's own optical frame; the Gemini's names if a message carries none
+            T_c = per.transform(frame_of(c, SCENE_COLOR_FRAME))
+            T_d = per.transform(frame_of(d, SCENE_DEPTH_FRAME))
+        last = (c, d)
+        seen += 1
+        box = (
+            microwave_box(per.get("detections", DETECTION_FRESH_S), frame=frame_of(c, SCENE_COLOR_FRAME))
+            if use_detections
+            else None
+        )
+        boxes.append(None if box is None else [round(v, 3) for v in box])
+        frames.append(scene_frame_from_msgs(per.bridge, c, d, ci, di, T_c, T_d))
+        searches.append(
+            run.submit(
+                scene_finder.find_microwave,
+                **frames[-1],
+                target=target,
+                tool_xyz=tool,
+                arm_base=run.arm.kin.base_pos,
+                roi=None if box is None else box[:4],
             )
-            boxes.append(None if box is None else [round(v, 3) for v in box])
-            frames.append(scene_frame_from_msgs(per.bridge, c, d, ci, di, T_c, T_d))
-            searches.append(
-                pool.submit(
-                    scene_finder.find_microwave,
-                    **frames[-1],
-                    target=target,
-                    tool_xyz=tool,
-                    arm_base=run.arm.kin.base_pos,
-                    roi=None if box is None else box[:4],
-                )
-            )
+        )
     for search, frame in zip(searches, frames, strict=False):  # in frame order
-        fit, why = search.result()
+        fit, why = wait_result(search, poll, "the scene camera's search")
         if fit is None:
             reasons.append(why)
         else:
@@ -791,6 +959,15 @@ def measure_panel_frame_scene(run: Run, target: str, use_detections: bool = True
         )
         for f, fr in zip(fits, fit_frames, strict=False)
     ]
+    return {"fits": fits, "spots": spots, "reasons": reasons, "seen": seen, "boxes": boxes, "T_c": T_c}
+
+
+def measure_panel_frame_scene(run: Run, target: str, use_detections: bool = True):
+    """Rough panel frame from the fixed scene camera (scene_finder), over SCENE_FRAMES frames: search_scene's
+    result (Run.scene_search: started before preflight, or now), combined and reported. Same return as
+    measure_panel_frame_domes, but good for staging only. Does not move the arm."""
+    found = run.scene_search(target, use_detections)
+    fits, spots, reasons, seen, boxes, T_c = (found[k] for k in ("fits", "spots", "reasons", "seen", "boxes", "T_c"))
     run.scene_model = bool(fits) and all(p is not None for p in spots)
     if run.scene_model:
         moved = np.median([p - f.button for p, f in zip(spots, fits, strict=False)], axis=0)
@@ -957,10 +1134,10 @@ def go_to_staging(run: Run, p_st, R_st, n_out, lead: float):
     """Execute the staging move: cuRobo to the lead-in point `lead` m further out along n_out, then
     a straight sim-checked line in (STAGE_LEAD_IN_M); lead 0 = cuRobo all the way."""
     if lead <= 0:
-        run.long_move(p_st, R_st, "to staging")
+        run.long_move(p_st, R_st, "to staging", speed_scale=CUROBO_SPEED_SCALE)
         return
     p_lead = np.asarray(p_st) + lead * np.asarray(n_out, dtype=float)
-    run.long_move(p_lead, R_st, "to the lead-in point")
+    run.long_move(p_lead, R_st, "to the lead-in point", speed_scale=CUROBO_SPEED_SCALE)
     # cuRobo picks its own elbow branch: check the straight leg from where it ended up, not from the
     # run's start posture (a 176 deg "jump" at the first point, 2026-10-15)
     run.reanchor_seed("at the lead-in point")
@@ -1047,6 +1224,11 @@ def redetect_at_staging(run: Run, a, origin, R, source: str, stopped: int):
     return origin, R
 
 
+def approach_checked_points(go, p_goal) -> int:
+    """How many points of the approach `go` (plan_press) get the clearance check: all but its last PREPRESS_IN_M."""
+    return sum(np.linalg.norm(p - p_goal) >= PREPRESS_IN_M - 1e-9 for p, _ in go)
+
+
 def plan_press(run: Run, a, pub, p0, origin, R, presses: int, back: bool):
     """Step 4: the pre-press spot from the (close) panel frame, and every leg -- the approach, `presses`
     strokes in and out, and (back) the way out and back to the start p0 -- solved and gated in the sim
@@ -1064,8 +1246,13 @@ def plan_press(run: Run, a, pub, p0, origin, R, presses: int, back: bool):
         f"  tool xyz goal {np.round(p_goal, 3)}   ({np.linalg.norm(p_goal - p_now)*100:.1f} cm straight line, "
         f"wrist turns {rot_angle_deg(R_now, R_goal):.1f} deg)"
     )
-    publish_pose(pub, rammp_arm.FRAME, p_goal, R_goal)
     check_fingertip(p_goal, R_goal, origin, R, "pre-press spot")
+    p_goal = p_goal - PREPRESS_IN_M * n_out
+    say(
+        f"  pre-press spot moved {PREPRESS_IN_M*100:.1f} cm in (PREPRESS_IN_M, the measured touch depth): fingertip "
+        f"{fingertip_out_of_panel(p_goal, R_goal, origin, R)*100:+.1f} cm out of the fitted plane by the camera"
+    )
+    publish_pose(pub, rammp_arm.FRAME, p_goal, R_goal)
     run.log(
         {
             "stage": "press_button_plan",
@@ -1081,8 +1268,11 @@ def plan_press(run: Run, a, pub, p0, origin, R, presses: int, back: bool):
 
     # Plan every leg back to back in the sim before anything moves.
     say("\n== plan (sim pre-check of every leg) ==")
-    go = run.pose_path(p_now, R_now, p_goal, R_goal)
-    # the press ends wherever the button is, so gate the deepest it may go
+    # one straight line, split PREPRESS_IN_M short of the spot: the clearance check stops there (the rest is the
+    # measured touch depth in, and ends at the fitted plane, ~1 cm short of the real panel)
+    p_cut = p_goal + PREPRESS_IN_M * (p_now - p_goal) / max(np.linalg.norm(p_now - p_goal), PREPRESS_IN_M)
+    go = run.pose_path(p_now, R_now, p_cut, R_goal) + run.pose_path(p_cut, R_goal, p_goal, R_goal)
+    # the press ends wherever the button is, so gate the deepest it may go (a press again starts nearer the button)
     p_in = p_goal - (CONTACT_MAX_TOUCH_M + a.push_mm / 1000.0) * n_out
     stroke_in = run.pose_path(p_goal, R_goal, p_in, R_goal, spacing=SMOOTH_PRESS_SPACING_M)
     stroke_out = run.pose_path(p_in, R_goal, p_goal, R_goal, spacing=SMOOTH_PRESS_SPACING_M)
@@ -1097,7 +1287,7 @@ def plan_press(run: Run, a, pub, p0, origin, R, presses: int, back: bool):
         err, jump, state, knots = arm.precheck_poses(path, name, run.log, posture=run.seed_posture, start=state)
         clear = ""
         if name == "to pre-press":  # the strokes touch the panel; backing out only moves away from it
-            d, where = run.check_leg(name, q_from, knots)
+            d, where = run.check_leg(name, q_from, knots[: approach_checked_points(go, p_goal)])
             clear = f"  clearance {d*100:.1f} cm ({where})"
         say(f"  {name:16s} {len(path):3d} pts  IK <= {err*1000:.1f} mm  joint step <= {jump:.1f} deg  ok{clear}")
         q_from = state[0]
@@ -1143,6 +1333,9 @@ def _press_button(run: Run, a, pub) -> dict:
     there would leave the fingertip at, or on, the button)."""
     arm = run.arm
     run.per.start_scene()  # now, so the scene camera's frames are arriving by the first look
+    run.start_pool()
+    if a.far == "scene":
+        run.start_scene_look(a.target, a.detections)  # searched while preflight runs; first_look takes it
     run.step("preflight", 0.0)
     run.preflight()
     p0, R0 = arm.ee_pose()
@@ -1208,7 +1401,7 @@ def _press_button(run: Run, a, pub) -> dict:
 
     run.step("approach", 0.6, pausable=False)
     say("\n== go to the pre-press spot ==")
-    run.move(go, "to pre-press")
+    run.move(go, "to pre-press", cart_speed=APPROACH_SPEED_MPS, check_points=approach_checked_points(go, p_goal))
 
     if a.presses:
         run.step("press", 0.7, pausable=False)
