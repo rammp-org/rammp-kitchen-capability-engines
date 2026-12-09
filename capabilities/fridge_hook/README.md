@@ -66,19 +66,23 @@ That start is now refused.
   wheelchair move) and takes the push start the nearest doors used. The library
   is used only when built with the deployed planner config, mount, chair
   direction and close search constants; otherwise the close plans as before.
-  The packaged one holds 695 dry runs on the gen 1.5 planner config: the hinge
-  over x 0.90–1.10 m and y 0.10–0.40 m in 5 cm steps (some runs beyond), door
-  yaw −10° to 8° in 3° steps, holding and empty. 631 of them planned. A change
-  to a search constant needs a new sweep (a test checks it).
+  The packaged one holds 1008 dry runs on the gen 1.5 planner config, with the
+  container kept off the handle (12-09): the hinge over x 0.85–1.20 m and y
+  0.05–0.45 m in 5 cm steps, door yaw −10° to 8° in 3° steps, the chair not
+  moved, holding and empty. 82 of the 504 holding runs planned and 498 of the
+  504 empty ones. A change to a search constant, or to a check the search makes
+  (`CLOSE_SEARCH_REVISION`), needs a new sweep (a test checks it).
 - Each wheelchair move's start is checked as the arm held still (`_stationary`,
   about 10 ms) in that move's world. A start cuRobo rejects rules the move out
   before its push-start search.
 - The close plan library also orders the wheelchair moves. Moves whose door
   the library saw plan nearby (within 4 cm) are searched first. A move whose
   door had at least two recorded neighbours, all refused, is left out (the log
-  names it). Over 648 recorded runs this rule never left out a move that
-  planned. On the 36 twin positions that need a move, holding the container,
-  it planned 4 more and cut the median from 28 s to 10 s (22 positions).
+  names it). With the library before the handle check (12-08), over 648
+  recorded runs this rule never left out a move that planned, and on the 36
+  twin positions that need a move, holding the container, it planned 4 more
+  and cut the median from 28 s to 10 s (22 positions). Not yet measured with
+  the 12-09 library.
 
 A close that can't plan refuses before searching in two cases:
 

@@ -347,6 +347,10 @@ CLOSE_START_GAP_M = 0.02  # the push start: the hand and the container this clea
 # 11-09, with no stated reason)
 CLOSE_START_STEP_DEG = 2.0  # the push start: round the hinge past the open door, every this much ...
 CLOSE_START_MAX_DEG = 175.0  # ... up to this (180: flat against the cabinet's side)
+# The close's search as the code checks it, beyond the constants here: a change to a check (or to the handle box,
+# world.py) that refuses or allows other push starts changes this, so a close plan library built before it is ignored
+# (close_library.SEARCH_CONSTANTS). 12-09: holding, the container kept off the handle; the handle box 40 cm tall
+CLOSE_SEARCH_REVISION = "12-09 container off the 40 cm handle"
 CLOSE_TRIES = (
     12  # per wheelchair move, at most this many push starts (that pass the geometry) are planned by cuRobo ...
 )
