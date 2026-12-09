@@ -44,8 +44,9 @@ On the bench (rammp_arm.RammpArm, no node):
    door); over to above the inside of the door, the hand held (HOLD_FIXED); down until the tool is at the door top,
    PUSH_BEHIND_DOOR_M behind its inner face at the handle; push toward the hinge until PUSH_HINGE_SHORT_M short of
    level with it, opening the door to ~90 deg (saved as PUSH_OPEN_DOOR_DEG); then back the way it came (_back_legs)
-   and on to home. From up-and-back to the push's end is ONE blended motion, and the way back to home another
-   (PUSH_BLENDED, self.arm.blend through the checked plans). cuRobo is trusted with its moves (11-02) -- not
+   and on to home. From up-and-back to inside the door is ONE blended motion, and the way back to home another
+   (PUSH_BLENDED, self.arm.blend through the checked plans), both in position control; the move off the handle and
+   the push run under GRASPED_GAINS. cuRobo is trusted with its moves (11-02) -- not
    sim-gated, and its world has no door: it is asked for each (plan_to_pose, nothing moves) from the planned swing's
    end before the grasp, and again from the real one before letting go.
 5. Home (return_home), after the push-open: the driver's `home` preset (go_to_preset), the open door and the
@@ -1011,20 +1012,24 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
     return ai.go_to_ee_pose(pos, quat, label, orientation_hold=hold, **go_to)
 
 
-# The push-open's moves run blended (one cuRobo motion through the checked plans' joints) in these two groups, the
-# arm stopping only where it turns back: off the handle (run exactly as checked, the open fingers round the bar), then
-# up to the end of the push, then back from the door to home (12-08, the user: blend them all). Every junction is
-# passed moving: the planner (rammp-curobo 2.1.0) refuses a blend that stops at a junction when the leg before it is
-# the shorter of the blended two ("no blend: ", 3 of 4 opens 12-07/08), so the push can't start from rest inside one
+# The push-open's free moves run blended (one cuRobo motion through the checked plans' joints) in these two groups:
+# off the handle (run exactly as checked, the open fingers round the bar, GRASPED_GAINS), then up, over and down
+# inside the door; the push on its own (GRASPED_GAINS: it is the only move here that meets the door); then back from
+# the door to home (12-08, the user: blend them all).
+# The blended groups run in the driver's POSITION control, as the view and line-up moves do, not under GRASPED_GAINS:
+# 12-08 18:40, under them (kq 400, the driver's most; damping ratio 1.5) and with the push in the first blend, the
+# hand passed 8 cm short of the point above the door and 3 cm below the stop inside it, came down on the door and the
+# driver stopped it on contact. 17:08, same stiffness at ratio 1.0 with a stop after up and back: within 1.4 cm; the
+# twin, whose arm follows its plan: 2 cm. Under joint impedance the arm lags its plan with speed (abra 10-29: the
+# stiffest profile kept to a path only at 0.3 x; position control at full speed, within 0.6 deg), and at ratio 1.0
+# J6 ran 3-5 deg past each fast turn on the way back
 PUSH_BLENDED = (
-    ("up and back", "over the door", "down inside the door", "push open"),
+    ("up and back", "over the door", "down inside the door"),
     ("back off the door", "back up", "back over the door"),
 )
 PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
-PUSH_ZETA = 1.5  # the push-open's moves under GRASPED_GAINS with this damping ratio (the swing keeps its own). 12-08:
-#   at 1.0 J6 ran 3-5 deg past the end of each fast turn (71 -> 103, 30 deg in 1.3 s) and took ~0.6 s to come back --
-#   a wobble at the top of the way back over the door. The driver takes up to 2.0 and damps the velocity error, so
-#   more of it adds no lag
+PUSH_OVER_SPEED_SCALE = 0.6  # the way in (up, over, down inside the door) at this x the free moves' speed (12-08,
+#   the user: slower)
 HOME_PRESET = "home"  # the open ends at this preset of the driver's (return_home), where the other tasks end
 HOME_JOINTS = None  # ... its joints (rad), read by the node from the robot's arm_presets.yaml: the way back from the
 #   door goes on to them in the same blended motion (12-08, the user: straight home, not stopping at the view pose).
@@ -1151,13 +1156,15 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, home=False):
 
 def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     """The push-open's moves as _plan_push_open checked them, in order: open the gripper, back off the handle
-    (exact), then PUSH_BLENDED's two motions -- up and back, over the door, down inside it and the push (at its own
-    speed), the gripper closing meanwhile (a narrower hand round the door: closed ~1 s into the ~2 s up and back,
-    12-08); then back off the door, up, back over it and, with HOME_JOINTS, on home. Saves the door's new opening and
+    (exact, GRASPED_GAINS), then PUSH_BLENDED's first motion in position control -- up and back, over the door, down
+    inside it, at PUSH_OVER_SPEED_SCALE, the gripper closing meanwhile (a narrower hand round the door: closed ~1 s
+    into the up and back, 12-08) --, the push (exact, GRASPED_GAINS, at its own speed), then the second in position
+    control: back off the door, up, back over it and, with HOME_JOINTS, on home. Saves the door's new opening and
     calls `on_pushed()` once the door is pushed, before the way back; returns True."""
     by = dict(plans)
-    held = None if gains is None else {**shared.GRASPED_GAINS, "zeta": PUSH_ZETA}
+    held = shared.GRASPED_GAINS if gains is not None else None
     push_speed = rammp_arm.GO_TO_SPEED_SCALE * PUSH_OPEN_SPEED_SCALE
+    over = dict.fromkeys(PUSH_BLENDED[0], rammp_arm.GO_TO_SPEED_SCALE * PUSH_OVER_SPEED_SCALE)
     say("opening the gripper ...")
     ai.gripper(0.0)  # returns once the fingers have stopped: no fixed wait after it, unless they aren't open yet
     t0 = time.time()
@@ -1168,7 +1175,7 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     _run_push_exact(ai, P, "back off the handle", by["back off the handle"], None, held)
     gripper_done = dc.gripper_on_the_move(ai, 1.0, "push-open: a narrower hand round the door")
     try:
-        _run_push_blended(ai, P, plans, PUSH_BLENDED[0], {"push open": push_speed}, held)
+        _run_push_blended(ai, P, plans, PUSH_BLENDED[0], over, None)
     except BaseException:
         try:  # never left running; the move's own error is the one raised
             gripper_done()
@@ -1176,11 +1183,12 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
             pass
         raise
     gripper_done()
+    _run_push_exact(ai, P, "push open", by["push open"], push_speed, held)
     save_door_geometry(door_open_deg=PUSH_OPEN_DOOR_DEG)
     say(f"door file: open {PUSH_OPEN_DOOR_DEG:.0f} deg after the push (taken, not measured)")
     if on_pushed is not None:
         on_pushed()
-    _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, held, home=True)
+    _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, None, home=True)
     return True
 
 

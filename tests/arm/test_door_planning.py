@@ -446,9 +446,9 @@ def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
     assert _push_blend_run(monkeypatch, blended)[0] == ["over", "down", "home"]
 
 
-def test_the_push_open_stops_only_where_the_arm_turns_back(door_sim, monkeypatch):
-    """Off the handle exactly; then to the push's end and back from the door to home, a blend each,
-    the door said to be open between them."""
+def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door_sim, monkeypatch):
+    """Off the handle and the push exactly, under the grasp's gains; the way in and the way back to
+    home a blend each without them, the door said to be open after the push."""
     ran = []
 
     class Arm:
@@ -473,22 +473,21 @@ def test_the_push_open_stops_only_where_the_arm_turns_back(door_sim, monkeypatch
     monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
     monkeypatch.setattr(dc, "gripper_on_the_move", lambda *a, **kw: lambda: None)
     monkeypatch.setattr(open_door, "GRASPED_GAINS", {"kq": (400.0,) * 7, "zeta": 1.0})
-    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group] + ["back off the handle"]
+    labels = [lb for group in microwave_open.PUSH_BLENDED for lb in group]
+    labels += ["back off the handle", "push open"]
     microwave_open._run_push_plans(
         Arm(), None, [(lb, None) for lb in labels], {}, None, lambda: ran.append("opened")
     )
     push_speed = microwave_open.rammp_arm.GO_TO_SPEED_SCALE * microwave_open.PUSH_OPEN_SPEED_SCALE
-    held = {"kq": (400.0,) * 7, "zeta": microwave_open.PUSH_ZETA}
+    over = microwave_open.rammp_arm.GO_TO_SPEED_SCALE * microwave_open.PUSH_OVER_SPEED_SCALE
+    held = {"kq": (400.0,) * 7, "zeta": 1.0}
+    way_in = ("up and back", "over the door", "down inside the door")
     assert ran == [
         ("back off the handle", None, held),
-        (
-            ("up and back", "over the door", "down inside the door", "push open"),
-            {"push open": push_speed},
-            held,
-            False,
-        ),
+        (way_in, dict.fromkeys(way_in, over), None, False),  # position control, slower
+        ("push open", push_speed, held),
         "opened",
-        (("back off the door", "back up", "back over the door"), {}, held, True),
+        (("back off the door", "back up", "back over the door"), {}, None, True),
     ]
 
 
