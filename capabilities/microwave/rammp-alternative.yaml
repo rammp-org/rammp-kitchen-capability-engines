@@ -26,6 +26,8 @@ container:
   # kept on the host, across container restarts.
   volumes:
     - /tmp/microwave_data:/microwave_data
+    # The robot's config, for the arm driver's own arm_presets.yaml (arm_presets below).
+    - ./config/robots/current:/config/robot:ro
   # The GPU, through JetPack's NVIDIA runtime, not --gpus (10-29 on snorlax: "invoking the NVIDIA Container Runtime
   # Hook directly ... is not supported"). It was for the YOLO handle detector, gone 11-09; nothing needs it now.
   runtime: nvidia
@@ -56,6 +58,18 @@ params:
   # microwave's box. "" = the scene camera's door (scene_detections_topic) instead.
   box_topic: ""  # /perception/object_detections_3d to use boxer
   box_class: microwave
+  # Where the handle comes from: model (the learned detector; a look it finds no handle on is SAM 3's),
+  # sam3 (SAM 3's mask of it, from sam3_service; the handle from depth when SAM 3 gives no mask) or
+  # depth (the vertical bar standing out of the door plane, alone).
+  handle_source: model
+  sam3_service: /perception/sam3/detect
+  # The learned detector's weights ("": the image's) and where its TensorRT engine is kept, built once
+  # per robot with `ros2 run microwave build_handle_engine` (none built: it runs on torch).
+  handle_model_path: ""
+  handle_engine_dir: /microwave_data/engines
+  # The robot's arm presets (the arm driver's file): its presets.home is where the open's way back from
+  # the door ends, in one blended motion. Not there: it ends over the door and go_to_preset goes home.
+  arm_presets: /config/robot/arm_presets.yaml
   # The view pose in front of the box: camera distances out from its front face and heights above
   # its middle (m), tried in order. Per camera and setup.
   view_dists: [0.30, 0.25, 0.35, 0.40]
@@ -80,9 +94,10 @@ params:
   wrist_infra2_info_topic: ""
   # The arm driver's contact thresholds (N.m, joints 1..7) from the open's grasp until it lets go, and during the
   # close's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes back afterwards. A value above the
-  # driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused and the action runs on the thresholds the driver has.
+  # driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7] by default) is refused and the action runs on the thresholds the driver has.
+  # The close's 8 on joint 6 needs the arm driver's contact_thresholds_ceiling at 8 or more on joint 6.
   open_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
-  close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
+  close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0]
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85

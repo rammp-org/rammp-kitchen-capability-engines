@@ -12,11 +12,17 @@ setup(
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
+        (f"share/{package_name}/models", ["models/microwave_handle_seg.pt"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="David Yi",
     maintainer_email="dhyi@andrew.cmu.edu",
     description="Microwave door opening on RAMMP's arm driver (CapabilityEngine + self.arm).",
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.node:main",
+            f"build_handle_engine = {package_name}.handle_model:main",
+        ]
+    },
 )
