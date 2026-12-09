@@ -6,7 +6,7 @@ moves the moment it is.
                   float (DIRECT_PATH_Q, the look-at to the can, arm joints), its tool positions
                   followed to PRE_LOOK_LEAD_M short of the pre-look pose along the arm's x: the
                   guided joints for the first DIRECT_LEVEL_FROM of the way, then the chain's local
-                  IK every KNOT_M with the gripper rolled level over DIRECT_ROLL_SPAN (Alex's
+                  IK every FREE_KNOT_M with the gripper rolled level over DIRECT_ROLL_SPAN (Alex's
                   "twisted wrist" is its roll; levelling its pitch took the elbow onto the lap,
                   run 8); then a straight leg to the pre-look pose itself (the can's: #142's own
                   pre-grasp, so its pre-grasp IK search is skipped). Paced knot by knot (the tool
@@ -131,7 +131,11 @@ PRE_LOOK_LEAD_M = 0.04
 # from the start J4 met its limit at 22%; 0.5-0.8 solves with at most 1.7 deg a 5 mm knot, J6 42)
 DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
 DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
-KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm
+KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm (the leg onto the pre-look)
+# ... and on the levelled guided route, in free space (12-09 reviewer: 40% fewer IK calls; offline
+# on run 27's five items the largest joint step a knot 2.0-4.6 deg at 5 mm, 2.0-4.5 at 1 cm, the
+# same routes within 0.1 s; DIRECT_KNOT_JUMP_DEG is 10)
+FREE_KNOT_M = 0.01
 DIRECT_SPEED_MPS = 0.12  # the tool's speed along the route (its peak: paced_path's cruise)
 JOINT_SPEED_RAD_S = 0.4  # ... and its largest joint's
 # 12-09 reviewer: the last NEAR_ITEM_M of the route (onto the item) at most NEAR_ITEM_MPS; where
@@ -268,7 +272,7 @@ def plan(
     # run 8: levelling the pitch too took the elbow onto the lap; Alex's twisted wrist is its
     # roll. Up to DIRECT_LEVEL_FROM of the way the guided path's own joints; from there the guided
     # tool's orientation rolled level over the next DIRECT_ROLL_SPAN of the rest, the chain's
-    # local IK every KNOT_M seeded on the guided joints' own step
+    # local IK every FREE_KNOT_M seeded on the guided joints' own step
     j = max(1, min(int(np.searchsorted(s_all, DIRECT_LEVEL_FROM * total)), m))
     knots = [(0.0, q0.copy())]
     for i in range(1, j + 1):
@@ -276,7 +280,7 @@ def plan(
         knots.append((float(s_all[i]), prev + _wrapped(np.asarray(pq[i]) - prev)))
     q = knots[-1][1].copy()
     s0 = float(s_all[j])
-    n_k = max(2, int(math.ceil((total - s0) / KNOT_M)))
+    n_k = max(2, int(math.ceil((total - s0) / FREE_KNOT_M)))
     sp = s0
     for k in range(1, n_k + 1):
         if k % 20 == 0:
