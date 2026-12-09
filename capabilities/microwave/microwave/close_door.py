@@ -3,9 +3,9 @@
 Where the door is comes from the door file the open saved (DOOR_FILE: the hinge, the closed door's face and normal, the
 door's height, how far it is open). The motion, all in arm_mount:
 
-1. Above: one cuRobo joint move to a point above the open door's outer side, the gripper closing on the way (a
-   narrower hand), the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point
-   ABOVE_TOP_M over the door's top.
+1. Above: one cuRobo joint move (reach: the open door in cuRobo's world) to a point above the open door's outer
+   side, the gripper closing on the way (a narrower hand), the hand pointing down (tipped so the wrist leans back
+   toward the arm), its lowest point ABOVE_TOP_M over the door's top.
 2. Down: a straight line down beside the door's outer face, PRE_M off it, between the hinge and the handle (the handle
    sticks out of that face, so the hand stays U_FROM_HANDLE_M inside it), to the push height.
 3. Sweep: a straight line from there to SEAT_FROM_M short of the closed door's front at that distance from the
@@ -14,9 +14,10 @@ door's height, how far it is open). The motion, all in arm_mount:
    it, ending when the force rises past `push_force_n` (the door against its frame, the latch).
 5. Back off straight out from the closed door (BACK_OFF_M).
    The four lines run one after another on one joint-velocity impedance stream at 100 Hz (as the fridge's close_base,
-   without the base); any of them stops the arm at once past `force_stop_n`, and a seat that ends without meeting
-   the door, or past that force, is a failure.
-6. One cuRobo move back to the open's view pose.
+   without the base). Only the seat watches the force; a seat that ends without meeting the door is a failure. No
+   force ceiling of our own: the driver's contact detection (the task's joint thresholds) stops the arm on a hit.
+6. To the driver's 'home' preset (go_to_preset: cuRobo plans, the driver runs it), the shut door and the body in
+   cuRobo's world -- where the open and the other tasks end.
 
 Before anything moves, the whole plan is checked on the arm's own model (/arm/robot_description): the joint move's
 way by local IK from where the arm is (it keeps its shape), the lines by running the stream's own resolved-rate law
@@ -37,18 +38,18 @@ import signal
 import time
 
 import numpy as np
-from capability_engine.arm import JointTarget
+from capability_engine.arm import GripperTarget, JointTarget
 from door_common import common as dc
 from door_common.common import Refused, say
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
+from . import placement
 from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 
 # The goal's settings (the `close` action's schema) and their defaults.
 CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
-    "force_stop_n": 25.0,  # ... and stops at once past this, whatever it is pushing
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door file's door_open_deg
 }
@@ -73,11 +74,13 @@ PLAN_BUDGET_S = 30.0
 HAND_HALF_M = 0.05  # the hand's half width across the push (the gripper's base, the widest part)
 PRE_M = 0.03  # the way down passes this far off the door's outer face (beyond HAND_HALF_M)
 HANDLE_OUT_M = 0.05  # the handle sticks out this far from the door's face
-ABOVE_TOP_M = 0.05  # the hand's lowest point this far over the door's top above it
+ABOVE_TOP_M = 0.08  # the hand's lowest point this far over the door's top above it (12-08: at 0.05 cuRobo, the door in
+#   its world padded DOOR_BOX_PAD_M, found the hand there 1 cm inside it and had no move there)
 FINGER_BELOW_TOOL_M = 0.03  # the fingertips this far past the tool point
 SEAT_FROM_M = 0.04  # the sweep ends this far out from the closed door's face (the door may meet its frame early)
 EXT_M = 0.06  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
-BACK_OFF_M = 0.08  # after the push, straight out from the closed door this far
+BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far (12-09: at 0.08 cuRobo took the start
+# of the move home, the tool 11 cm off the face, to be in the padded shut-door box)
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
 BODY_PAST_DOOR_M = 0.12  # ... and past the door's free edge (the control panel)
 ARM_CLEAR_M = 0.01  # the arm's capsules this far clear of the door, handle and body boxes
@@ -96,7 +99,6 @@ V_SEAT = 0.04  # ... and this slow on the seat
 HAND_ACCEL = 0.6  # m/s^2, speeding up and slowing down
 LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it bounds the push force (~ stiffness x lead)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
-FREE_FORCE_N = 8.0  # on the way down and the back-off: contact past this stops the line
 NO_PROGRESS_S = 3.0
 
 
@@ -366,16 +368,16 @@ def plan_apart(fk, df, q0, push_z=None):
 class Line:
     """Tool along a straight line, one tick at a time (tick()), orientation held; no I/O (stream_lines or a test feeds
     it). It ramps up at HAND_ACCEL to its speed and back down to stop at its end. Ends (self.why, self.done) on:
-    - force past `force_stop`: at once, not done;
-    - force past `force_done` for 3 ticks: done when `seat` (the door against its frame), else not;
+    - force past `force_done` (default: none, the force isn't watched) for 3 ticks: done when `seat` (the door
+      against its frame), else not;
     - the line's end: done, except on a seat (it never met the door);
     - no progress, a tracking error: not done.
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
-    def __init__(self, fk, goal, quat, force_done, force_stop, v=None, seat=False, offset=None, carry_f0=False):
+    def __init__(self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
-        self.force_done, self.force_stop, self.seat = force_done, force_stop, seat
+        self.force_done, self.seat = force_done, seat
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
         self.offset, self.carry_f0 = offset, carry_f0
         self.s_cmd = self.v = 0.0
@@ -401,9 +403,7 @@ class Line:
         s = float((pos - self.start) @ self.u)
         self.prog = self.prog or (now, s)
         self.touch = self.touch + 1 if fmag > self.force_done else 0
-        if fmag > self.force_stop:
-            self.why = f"force {fmag:.1f} N"
-        elif self.touch >= 3:
+        if self.touch >= 3:
             self.why, self.done = f"contact {fmag:.1f} N", self.seat
         elif s >= self.L - 0.003:
             self.why, self.done = ("line end, no contact", False) if self.seat else ("line end", True)
@@ -464,18 +464,89 @@ def stream_lines(arm, lines, clock=time):
 
 
 # -- the action -------------------------------------------------------------------------------------------------------
-def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, **settings):
+PLAN_START_TOL_DEG = 1.0  # the arm is where the way above the door was planned from if every joint is this close
+
+
+def _joint_off_deg(qa, qb):
+    """Largest single-joint difference (deg), the short way round."""
+    d = np.asarray(qa, float) - np.asarray(qb, float)
+    return float(np.degrees(np.max(np.abs((d + np.pi) % (2 * np.pi) - np.pi))))
+
+
+def reach(ai, fk, df, p, speed, start=None):
+    """Above the door (plan `p`), the gripper closing on the way -- the narrowest hand, closed before the way down.
+    ONE cuRobo joint move to the checked way's last joints, with the open door, its handle and the body in cuRobo's
+    world so it plans round them, checked as a free move (dc.free_move_problem) and, on the arm's own model, for
+    ARM_CLEAR_M from them at every sample, then run exactly as planned at the free moves' speed. 12-08 on the arm,
+    through APPROACH_KNOTS points of the checked way instead -- three legs planned one by one at full speed, then
+    joined: J3 and J7 turned ~70 deg each on the first, the hand going 17 cm at 0.17 m/s, then 34 cm at up to 0.47.
+    Where cuRobo has no such move, or this arm interface can't ask for one, those points as before -- from `start`, the
+    joints the way was planned from, if given: the arm goes there first (a checked cuRobo move, no door in its world,
+    as close_view_step's). Returns whether the arm got there."""
+    label = "close: above the door"
+    if all(hasattr(ai, a) for a in ("set_obstacles", "plan_to_joints", "execute_joint_trajectory")):
+        obstacles = boxes(df, df["deg"])
+        named = [(name, *box) for name, box in zip(("door", "handle", "body"), obstacles, strict=True)]
+        with dc.door_in_curobo(ai, named, label) as inside:
+            pl, why = None, "" if inside else "the door is not in cuRobo's world"
+            if not why:
+                here = np.asarray(ai.joint_states().position, float)
+                pl, why = dc.free_move_problem(ai, here, p["knots"][-1], keep_shape=False)
+            if not why:
+                gap = min(clearance(_capsule_points(fk, q), obstacles) for q in np.asarray(pl.q, float))
+                if gap < ARM_CLEAR_M:
+                    why = f"cuRobo's path passes {100 * gap:.1f} cm from the door, its handle or the body"
+            if not why:
+                closed = dc.gripper_on_the_move(ai, 1.0, label)
+                try:
+                    ok = dc.run_checked_plan(ai, pl, label, dc.rammp_arm.GO_TO_SPEED_SCALE * speed)
+                except BaseException:
+                    with contextlib.suppress(BaseException):  # never left running; the move's error is the one raised
+                        closed()
+                    raise
+                closed()
+                return ok
+        say(f"  {label}: not as one move ({why}) -- through {APPROACH_KNOTS} points of the checked way")
+    if start is not None and _joint_off_deg(ai.joint_states().position, start) > PLAN_START_TOL_DEG:
+        to = "close: to where the checked way starts"
+        if not dc.checked_curobo_move(ai, start, to, keep_shape=False, from_under_floor=True):
+            return False
+    over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
+    over.append(JointTarget(p["knots"][-1], speed_scale=speed))
+    # the gripper closes as the arm starts to move: the move returns once the arm is there and the fingers have stopped
+    return ai.go_to_joint_configs(over, label, gripper=GripperTarget(1.0, speed=dc.GRIPPER_ON_THE_MOVE_SPEED))
+
+
+def return_home(ai, df):
+    """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle and the body in
+    cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got there."""
+    from .open_door import HOME_PRESET  # (pybullet behind it: imported where it is used)
+
+    label = f"close: to '{HOME_PRESET}'"
+    named = [(name, *box) for name, box in zip(("door", "handle", "body"), boxes(df, 0.0), strict=True)]
+    with dc.door_in_curobo(ai, named, label) as inside:
+        home = bool(inside and ai.go_to_preset(HOME_PRESET))
+    if not home:
+        why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
+        say(f"{label}: did not get there ({why}) -- the door is shut, the arm holds")
+    return home
+
+
+def run(
+    ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
+):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
-    scales the free moves (cuRobo's). `pushing()`: a context entered for the streamed lines, the close's contact with
-    the door. Returns True when the door was pushed shut (or the dry run planned), False when
-    a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
+    scales the free moves (cuRobo's). `plan_from`: the joints the way above the door is planned from (default: where
+    the arm is); the reach goes there from where the arm is (reach). `pushing()`: a context entered for the streamed
+    lines, the close's contact with the door. Returns True when the door was pushed shut (or the dry run planned),
+    False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
-    ok = False
+    ok, error, door = False, None, None
     try:
         log.frame("close_start")
-        if not 0.0 < s["push_force_n"] < s["force_stop_n"]:
-            raise Refused(f"need 0 < push_force_n < force_stop_n, not {s['push_force_n']} / {s['force_stop_n']}")
+        if not s["push_force_n"] > 0.0:
+            raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
         if not dc.DOOR_FILE.exists():
             raise Refused(f"need {dc.DOOR_FILE} -- refusing.")
         door = json.loads(dc.DOOR_FILE.read_text())
@@ -487,7 +558,8 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             raise Refused(f"door file incomplete ({e!r}) -- refusing.") from e
         if df["deg"] < 30.0:
             raise Refused(f"the door file says the door is open only {df['deg']:.0f} deg -- nothing to push from.")
-        p = plan_apart(fk, df, np.asarray(ai.joint_states().position, float), s["push_z"])
+        start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
+        p = plan_apart(fk, df, start, s["push_z"])
         say(
             f"close: door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)}, handle {100 * df['u_h']:.0f} cm out;"
             f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, hand tilted {p['tilt']:.0f} deg (toward"
@@ -499,11 +571,7 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
-        over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
-        over.append(JointTarget(p["knots"][-1], speed_scale=speed))
-        # the gripper closes (the narrowest hand) as the arm starts to move: the move returns once the arm is there
-        # and the fingers have stopped, so they are closed before the way down
-        if not ai.go_to_joint_configs(over, "close: above the door", gripper=1.0):
+        if not reach(ai, fk, df, p, speed, None if plan_from is None else start):
             say("close: did not reach the point above the door -- stopping.")
             return False
         log.event("gripper", cmd=1.0, force=None, measured=float(ai.get_state()["gripper_pos"]))
@@ -512,13 +580,11 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             return ok
         q = p["quat"]
         legs = {
-            "down": Line(fk, p["pre"], q, FREE_FORCE_N, FREE_FORCE_N),
-            "sweep": Line(fk, p["near"], q, s["force_stop_n"], s["force_stop_n"], v=V_SWEEP),
-            "seat": Line(fk, p["end"], q, s["push_force_n"], s["force_stop_n"], seat=True, carry_f0=True),
-            # off the door: from the seat's force (the hand still pressed on it), only the ceiling stops it
-            "back-off": Line(
-                fk, None, q, s["force_stop_n"], s["force_stop_n"], offset=p["back_dir"] * BACK_OFF_M, carry_f0=True
-            ),
+            "down": Line(fk, p["pre"], q),
+            "sweep": Line(fk, p["near"], q, v=V_SWEEP),
+            "seat": Line(fk, p["end"], q, s["push_force_n"], seat=True, carry_f0=True),
+            # off the door: its peak force logged from the seat's (the hand still pressed on it)
+            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True),
         }
         with pushing():
             ran = stream_lines(ai, list(legs.values()))
@@ -533,17 +599,21 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             shut = " -- the door is shut" if legs["seat"].done else ""
             say(f"close: the {name} stopped ({last.why}){shut}; the arm holds where it is.")
             return False
-        from .open_door import VIEW_JOINTS_DEG  # (pybullet behind it: imported where it is used)
-
-        if not ai.go_to_joint_config(np.radians(VIEW_JOINTS_DEG), "close: to the view pose", speed_scale=speed):
-            say("close: did not reach the view pose after the close -- the door is shut.")
+        if not return_home(ai, df):
             return False
         ok = True
         return ok
     except BaseException as e:
+        error = e
         log.event("stopped", error=repr(e))
         raise
     finally:
+        if door is not None and door.get("closed_handle") and door.get("closed_normal"):
+            # where the chair stood: the door file's, as the open that wrote it detected it (the close doesn't look)
+            placement.record(
+                log, "close", door["closed_handle"], door["closed_normal"], f"door file ({door.get('updated')})", ok,
+                error, door_open_deg=door.get("door_open_deg"),
+            )  # fmt: skip
         log.event("close", ok=ok)
         log.frame("close_end")
         log.close(ok)

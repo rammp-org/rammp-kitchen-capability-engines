@@ -24,6 +24,12 @@ in the microwave.
 The open saves the door's geometry (`<data_dir>/door.json`) for the close; every run is logged
 to `<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
 frames) and every detection frame to `<data_dir>/detections/`.
+Every open and close also appends where the chair stood relative to the microwave to
+`<data_dir>/placements.jsonl`, with the run's name and outcome (`microwave/placement.py`):
+the arm base's distance out from the door at the handle, how far to the right of the handle
+(seen facing the microwave), its height and its turn from square. The open takes it from its
+detection, the close from the door file. A later step can guide the user back to a placement
+that worked.
 
 ## Contact thresholds
 
@@ -91,7 +97,7 @@ Served under `/microwave/`, types from `rammp_orchestrator_interfaces`:
 | Action  | Params                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Result payload                                                             |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `open`  | `execute` (bool, default false), `swing_deg` (45–75; default 50 with the push-open, else 75), `push_open` (bool, default true), `speed` ((0, 1\], default 1.0: scales every arm motion), `view_only` (bool, default false: stop at the view pose). The open always goes to the view pose in front of the microwave first -- placed by boxer's box, or without boxer by the scene camera's view of the door -- and detects the handle from there; a dry run stops before it unless the arm is already there (`view_only` with `execute` first) | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
-| `close` | `execute`, `speed` as above, plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
+| `close` | `execute`, `speed` as above, `from_view_pose` (bool, default false: to the open's view pose first), plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                          | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
 
 From the moment `open` closes the gripper on the handle until the push-open lets go of it, its progress is
 reported `pausable: false`: a pause or cancel there would leave the hand holding the door. If the open stops in
@@ -101,8 +107,10 @@ with `push_open: false` ends holding the handle by design.
 
 `close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
-seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
-(as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked
+seat straight into the closed face that ends on force, then back off and to the driver's `home` preset (the
+shut door and the body in cuRobo's world). The lines are tracked on a joint-velocity impedance stream
+(as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
+(through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
 search. It needs the door file the open saved, and the door not
 moved since. Its settings:
@@ -110,7 +118,6 @@ moved since. Its settings:
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |
 | `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
-| `force_stop_n` | `25.0`   | Any line stops at once past this                                                 |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                |
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
 
@@ -118,10 +125,11 @@ Failures: `refused` (a check failed; the message says which and the arm holds), 
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
 (true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
 
-`open_door_ui` and `close_door_ui` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
+`open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
-with `execute` (the node's `UI_ACTIONS`), starting from the view pose. It requests execution;
+with `execute` (the node's `UI_ACTIONS`), starting from where the arm is (home, after an open; `from_view_pose`
+true goes to the view pose first). It requests execution;
 `allow_execute` must be true on hardware. Panels come from the shared `capability_ui.RunUI`, their wording from
 `microwave/ui_text.py`. While the arm moves the panel has **Stop**; during an open its text follows the hand: "the arm
 is moving", then "the hand has the handle and is swinging the door open" once the gripper has closed on the handle,
@@ -130,7 +138,8 @@ Stop cancels the run as the orchestrator's cancel does (the motion stops, the ar
 "Stopped" notice with **Done** says whether the hand may be on the handle (during an open after the grasp: it is; let
 go of it before anything else). A recoverable failure before the hand is on the handle (a check refused, nothing past
 it moved) shows its reason with the same button and **Stop**; retry waits for an explicit tap. A failure with the hand
-still on the handle, or an unrecoverable one, is shown with Done only and not retried. Every wait is bounded: Done at
+still on the handle, or an unrecoverable one, is shown with Done only and not retried. A success shows its message
+and the action ends at once, without waiting for Done. Every wait is bounded: Done at
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI

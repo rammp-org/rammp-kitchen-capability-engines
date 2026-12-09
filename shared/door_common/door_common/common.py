@@ -569,17 +569,20 @@ def path_not_in_front(qs, in_front):
     return ""
 
 
-def free_move_problem(ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False):
+def free_move_problem(
+    ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False, asked=None
+):
     """cuRobo's plan to joints `q_goal` from joints `start` (plan_to_joints, nothing moves) and why it can't be run as
     it is, "" when it can: the floor (path_below_floor), the tool in front (path_not_in_front), no joint swinging
     FREE_MOVE_MAX_SWING_RAD past its straight range, the end within FREE_MOVE_END_DEG of `q_goal` (or, with
     `end_tool_tol` (m, deg), the tool there). A plan refused only for a full-speed limit is asked again
-    (CUROBO_RETRIES). `from_under_floor`: as path_below_floor's. Returns (plan, why)."""
+    (CUROBO_RETRIES). `from_under_floor`: as path_below_floor's. `asked`: that plan, asked already (from `start`, to
+    `q_goal`). Returns (plan, why)."""
     start = np.asarray(start, dtype=float)
     big = reconfiguration(start, q_goal) if keep_shape else ""
     if big:
         return None, big
-    pl = ai.plan_to_joints(q_goal, start)
+    pl = ai.plan_to_joints(q_goal, start) if asked is None else asked
     for _ in range(CUROBO_RETRIES):
         if pl.success or _over_limit(pl.message) is None:
             break
@@ -807,10 +810,16 @@ def through_curobo_knots(ai, knots, label, speed_scale=None, gains=None, speeds=
     return ai.go_to_joint_configs(targets, label, **go_to)
 
 
+GRIPPER_ON_THE_MOVE_SPEED = 0.2  # the fingers' speed (0..1 of the closing speed) while the arm moves (12-08, the user:
+#   slower; self.arm's default is rammp_arm.GRIPPER_SPEED, 0.5)
+
+
 def gripper_on_the_move(ai, position, label, **kw):
     """Start ai.gripper(position, **kw) in a thread so the arm can move meanwhile (self.arm may be called from any
-    thread during an action; the gripper is its own setpoint stream). Returns wait(): blocks until the gripper call
-    has ended, re-raises what it raised (Cancelled, Refused), returns its result."""
+    thread during an action; the gripper is its own setpoint stream), at GRIPPER_ON_THE_MOVE_SPEED unless `speed` is
+    given. Returns wait(): blocks until the gripper call has ended, re-raises what it raised (Cancelled, Refused),
+    returns its result."""
+    kw.setdefault("speed", GRIPPER_ON_THE_MOVE_SPEED)
     out = {}
 
     def run():
