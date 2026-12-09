@@ -938,7 +938,6 @@ class ApproachViews:
         if out.max() > 0.0:  # Alex: further is trivial with more arm or driving: go on
             axis = "forward/back left/right up/down".split()[int(out.argmax())]
             log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
-        lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
         arm.gripper(0.0)
         # Alex 12-09: the hand-guided path (run 6) is the route, its wrist twisted: the tool follows
         # its positions to DIRECT_PATH_STANDOFF_M short of the grasp point along x, then straight
@@ -946,17 +945,15 @@ class ApproachViews:
         # flattened) between DIRECT_LEVEL_FROM and _TO of the way and held; every 5 mm the chain's local IK, knot to knot
         path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
         tools = lv.cameras(path_q) @ T_cam_G
-        # run 9: to can_centre the fingers closed on nothing (0.97); the guided path's end had
-        # the can between them, its tool point 8 cm lower and 2 cm nearer than can_centre. The
-        # route ends at the guided end, moved by the can's offset from where it was guided
-        p_t = tools[-1][:3, 3] + (p_t - np.asarray(DIRECT_PATH_CAN, dtype=float))
-        log.info(f"direct: the route's end (the guided end, moved with the can): {np.round(p_t, 3).tolist()}")
+        # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
+        # shelf in float: the can taken at its foot twisted and fell). The route ends
+        # DIRECT_PATH_STANDOFF_M short of the grasp point; #142's grasp (65% up) takes it from there
         m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
-        pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3], p_t])
+        pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3]])
         seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
         s_all = np.r_[0.0, np.cumsum(seg)]
         total = float(s_all[-1])
-        pq = np.vstack([q0, path_q[:m], path_q[m - 1]])  # the guided joints at pts
+        pq = np.vstack([q0, path_q[:m]])  # the guided joints at pts
 
         def pq_at(sk):
             return np.array([np.interp(sk, s_all, pq[:, i]) for i in range(pq.shape[1])])
@@ -1035,76 +1032,48 @@ class ApproachViews:
         q1 = np.asarray(arm.raw_joints(), dtype=float)
         T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the lines' orientation, held
         p_pre = tools[m - 1][:3, 3].copy()
-        legs = []
-
-        def leg(label, p_goal, speed):
+        # the hand-over: #142's grasp from here (the last look, the planned pre-grasp, the push to
+        # the palm's touch, the close 65% up, the raise), as after the drive-in
+        T_base_S = v._lookup(self.base_frame, rammp_arm.FRAME)
+        fwd = ap.forward_in(T_base_S[:3, :3].T)
+        grec = JointRecorder(arm, log)
+        try:
+            got = self._grab_here(item, fwd, 0.0, grec)
+        except EngineError as exc:
+            if getattr(exc, "error_code", "") != "grab_failed" or not _moved(
+                [(r[0], r[1]) for r in grec.rec]
+            ):
+                raise
+            self._grab_stopped(item, grec, exc)
+            self._back_to_look(replay)
+            self._io.warn(f"direct: the grab of {item.item_id} stopped: backed out to the look")
+            return {"ended": "exit", "why": "grab_failed"}
+        if got is None:
+            log.warning(f"direct: the grab of {item.item_id} was refused: back along the route")
+            self._back_to_look(replay)
+            return {"ended": "back"}
+        got = dict(got)
+        if got.get("executed") is not False:
+            # out: straight back along the arm's x to the route's end, the can as held, then the
+            # carry home while the stick drives; else #142's way back and the route reversed
             q = np.asarray(arm.raw_joints(), dtype=float)
-            T = lv.cameras(q[None])[0] @ T_cam_G
-            T[:3, :3] = T0[:3, :3]
-            knots, why, _ = level_carry(lv, T_cam_G, q, T, p_goal, 0.0)
-            if knots is None:
-                return f"{label}: {why}"
-            got = self.guard.measure(np.array([k[1] for k in knots]))
-            if not got.ok:
-                return f"{label}: {got.why}"
-            path = line_joint_path(knots, q, speed, CARRY_JOINT_SPEED_RAD_S)
-            if path is None:
-                return ""
-            try:
-                with self._labelled("line", label):
-                    v._execute(path, label, speed_scale=1.0)
-            except EngineError as exc:
-                if "refused:" not in str(exc):
-                    raise
-                return str(exc)
-            return ""
-
-        def back():
-            self._back_out_direct(leg, T0)
-            if replay is not None:
-                rev = back_along(replay, np.asarray(arm.raw_joints(), dtype=float))
-                if rev is not None and self.guard.measure(rev.q).ok:
-                    with self._labelled("back-out", "direct: the guided path reversed"):
-                        v._execute(rev, "direct: the guided path reversed", speed_scale=1.0)
-
-        for label, p_goal, speed in legs:
-            why = leg(label, p_goal, speed)
-            if why:
-                log.warning(f"direct: {why}: backing out")
-                back()
-                self._refused(why, f"Can't reach the {item.cls}: drive closer")
-                return None
-        arm.gripper(1.0)
-        pos = float(arm.gripper_state().position)
-        log.info(f"direct: closed at {pos:.2f}")
-        if pos < GRIP_HOLDING or pos > DIRECT_EMPTY_GRIP:
-            log.warning(f"direct: the gripper closed at {pos:.2f}: no {item.cls} held; backing out")
-            arm.gripper(0.0)
-            back()
-            self._refused(f"missed the {item.cls} (the gripper closed at {pos:.2f})")
-            return None
-        p_held = (lv.cameras(np.asarray(arm.raw_joints(), dtype=float)[None])[0] @ T_cam_G)[:3, 3]
-        for label, p_goal, speed in (
-            ("direct: raise", p_held + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
-            ("direct: straight out", p_pre + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
-        ):
-            why = leg(label, p_goal, speed)
-            if why:
-                log.warning(f"direct: {why}: out along the guided path reversed instead")
-                rev = back_along(replay, np.asarray(arm.raw_joints(), dtype=float))
-                if rev is not None and self.guard.measure(rev.q).ok:
-                    with self._labelled("back-out", "direct: out along the guided path"):
-                        v._execute(rev, "direct: out along the guided path", speed_scale=1.0)
-                break
-        carried = self._carry(item)
-        self._held = None if carried else item
-        return {
-            "executed": True,
-            "carried": carried,
-            "home_after": True,
-            "route": "direct",
-            "item_id": item.item_id,
-        }
+            T_now = lv.cameras(q[None])[0] @ T_cam_G
+            p_out = np.array([p_pre[0], T_now[1, 3], T_now[2, 3]])
+            knots_out, why, _ = level_carry(lv, T_cam_G, q, T_now, p_out, 0.0)
+            path_out = None
+            if knots_out is not None and self.guard.measure(np.array([k[1] for k in knots_out])).ok:
+                path_out = line_joint_path(knots_out, q, DIRECT_IN_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+            carried = False
+            if path_out is not None:
+                with self._labelled("line", "direct: straight out"):
+                    v._execute(path_out, "direct: straight out", speed_scale=1.0)
+                carried = self._carry(item)
+            else:
+                log.warning(f"direct: no straight way out ({why or 'the body check'}): #142's way back")
+                self._retreat_arm(item, got, grec, replay)
+            got.update(home_after=True, carried=carried, route_in="direct")
+            self._held = None if carried else item
+        return got
 
     def _back_out_direct(self, leg, T0):
         """After a refused or missed direct reach: straight back along the arm's x to where the
