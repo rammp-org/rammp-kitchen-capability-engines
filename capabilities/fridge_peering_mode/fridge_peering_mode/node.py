@@ -316,6 +316,9 @@ PARAMS = {
     # demo 12-09 (Alex: "fridge door constantly stopping me ... this space is always free"): the
     # door modelled folded flat back (180), out of every approach; 95 was its measured opening
     "door_open_deg": 180.0,
+    # demo 12-09: a can is grabbed by the direct reach (base_follow.ApproachViews._direct): straight
+    # lines from the look-at inside the box Alex's jog swept, no fridge model, no drive-in
+    "approach_direct": True,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,

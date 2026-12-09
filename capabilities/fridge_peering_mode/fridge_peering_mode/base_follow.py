@@ -81,6 +81,12 @@ DEEPER_LOOKAT_M = (
 )
 PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
+# the direct reach (ApproachViews._direct): the box (arm base frame, m; the tool point) Alex's xyz
+# jog from the look-at swept on 12-09 (x 0.35-0.85, y -0.145-0.006, z 0.285-0.57), grown 5 cm
+DIRECT_BOX = ((0.30, -0.20, 0.24), (0.90, 0.06, 0.62))
+DIRECT_STANDOFF_M = 0.18  # the pre-grasp this far short of the grasp point along the arm's x
+DIRECT_SPEED_MPS, DIRECT_IN_SPEED_MPS = 0.12, 0.06  # the legs' tool speeds (min-jerk mean)
+DIRECT_EMPTY_GRIP = 0.95  # closed past this: nothing between the fingers
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -787,7 +793,130 @@ class ApproachViews:
         self.grab_note = ""
         self._v.grab_why = ""
         self._relooked = False
+        if self._cfg.get("approach_direct"):
+            from . import shelf_grab
+
+            if shelf_grab.route_of(item) == shelf_grab.CAN:
+                return self._direct(item)
         return self._session(item)
+
+    def _direct(self, item):
+        """Alex 12-09 ("a pre computed straight-out reach ... all of this space is always free"):
+        jogging in xyz from the look-at, the look-at's orientation held, the tool went everywhere
+        in DIRECT_BOX (the arm's base frame) and the can sat between the fingers at its deepest.
+        So, the look-at's orientation held all the way, every leg a straight line (level_carry's
+        local IK, knot to knot) checked against the chair and its user only (the guard; no fridge
+        model): to DIRECT_STANDOFF_M short of the grasp point along the arm's x, straight in to it,
+        close, raise grab_raise_m, straight back out, then the carry home while the stick drives.
+        The grasp point (shelf_grab.can_centre) outside DIRECT_BOX: refused, nothing moved."""
+        from . import geometry as geo
+        from . import shelf_grab
+
+        v, log, arm = self._v, self._log, self._v._arm
+        lv = getattr(v, "_level", None)
+        if lv is None:
+            self._refused("no arm chain for the direct reach")
+            return None
+        T_cam_G = np.asarray(v._T_cam_G, dtype=float)
+        q0 = np.asarray(arm.raw_joints(), dtype=float)
+        T0 = lv.cameras(q0[None])[0] @ T_cam_G  # the tool in the chain's (the arm's base) frame
+        ee = arm.ee_state()
+        R_S = Rotation.from_quat(ee.orientation).as_matrix()
+        p_S = np.asarray(ee.position) + R_S @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
+        T_B_S = T0 @ geo.invert_transform(geo.make_transform(R_S, p_S))  # S -> the base frame
+        c_S = shelf_grab.can_centre(item, v._front, self._cfg)
+        p_t = (T_B_S @ np.r_[c_S, 1.0])[:3]
+        lo, hi = np.array(DIRECT_BOX[0]), np.array(DIRECT_BOX[1])
+        out = np.maximum(lo - p_t, 0.0) + np.maximum(p_t - hi, 0.0)
+        log.info(
+            f"direct: {item.item_id} grasp point {np.round(p_t, 3).tolist()} (arm base), the tool "
+            f"now {np.round(T0[:3, 3], 3).tolist()}; the reach box {DIRECT_BOX}"
+        )
+        if out.max() > 0.0:
+            axis = "forward/back left/right up/down".split()[int(out.argmax())]
+            why = (
+                f"the {item.cls} is {out.max() * 100:.0f} cm outside the reach box "
+                f"({axis}): drive closer to line it up"
+            )
+            log.warning(f"direct: refused: {why}")
+            self._refused(why, f"The {item.cls} is {out.max() * 100:.0f} cm out of reach ({axis})")
+            return None
+        lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
+        p_pre = np.array([max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M), p_t[1], p_t[2]])
+        legs = [
+            ("direct: to the pre-grasp", p_pre, DIRECT_SPEED_MPS),
+            ("direct: straight in", p_t, DIRECT_IN_SPEED_MPS),
+        ]
+        arm.gripper(0.0)
+
+        def leg(label, p_goal, speed):
+            q = np.asarray(arm.raw_joints(), dtype=float)
+            T = lv.cameras(q[None])[0] @ T_cam_G
+            T[:3, :3] = T0[:3, :3]  # the look-at's orientation, held
+            knots, why, _ = level_carry(lv, T_cam_G, q, T, p_goal, 0.0)
+            if knots is None:
+                return f"{label}: {why}"
+            got = self.guard.measure(np.array([k[1] for k in knots]))
+            if not got.ok:
+                return f"{label}: {got.why}"
+            path = line_joint_path(knots, q, speed, CARRY_JOINT_SPEED_RAD_S)
+            if path is None:
+                return ""
+            try:
+                with self._labelled("line", label):
+                    v._execute(path, label, speed_scale=1.0)
+            except EngineError as exc:
+                if "refused:" not in str(exc):
+                    raise
+                return str(exc)
+            return ""
+
+        for label, p_goal, speed in legs:
+            why = leg(label, p_goal, speed)
+            if why:
+                log.warning(f"direct: {why}: back to the look-at")
+                self._back_out_direct(leg, T0)
+                self._refused(why)
+                return None
+        arm.gripper(1.0)
+        pos = float(arm.gripper_state().position)
+        log.info(f"direct: closed at {pos:.2f}")
+        if pos < GRIP_HOLDING or pos > DIRECT_EMPTY_GRIP:
+            log.warning(f"direct: the gripper closed at {pos:.2f}: no {item.cls} held; backing out")
+            arm.gripper(0.0)
+            self._back_out_direct(leg, T0)
+            self._refused(f"missed the {item.cls} (the gripper closed at {pos:.2f})")
+            return None
+        for label, p_goal, speed in (
+            ("direct: raise", p_t + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
+            ("direct: straight out", p_pre + np.array([0.0, 0.0, lift]), DIRECT_IN_SPEED_MPS),
+        ):
+            why = leg(label, p_goal, speed)
+            if why:
+                log.warning(f"direct: {why}: the arm holds the {item.cls} where it is")
+                break
+        carried = self._carry(item)
+        self._held = None if carried else item
+        return {
+            "executed": True,
+            "carried": carried,
+            "home_after": True,
+            "route": "direct",
+            "item_id": item.item_id,
+        }
+
+    def _back_out_direct(self, leg, T0):
+        """After a refused or missed direct reach: straight back along the arm's x to where the
+        look-at's tool was, then home is shelf view's."""
+        q = np.asarray(self._v._arm.raw_joints(), dtype=float)
+        lv, T_cam_G = self._v._level, np.asarray(self._v._T_cam_G, dtype=float)
+        p = (lv.cameras(q[None])[0] @ T_cam_G)[:3, 3]
+        if np.linalg.norm(p - T0[:3, 3]) < 0.01:
+            return
+        why = leg("direct: back out", np.array([T0[0, 3], p[1], p[2]]), DIRECT_IN_SPEED_MPS)
+        why = why or leg("direct: back to the look-at", T0[:3, 3], DIRECT_SPEED_MPS)
+        if why:
+            self._log.warning(f"direct: {why}: the arm holds")
 
     def _tied_lookats(self) -> list:
         """[(k, Goal)]: the best-ranked goal of each other look-at candidate no more shifted than
