@@ -124,11 +124,12 @@ PARAMS = {
     # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
     "ui_line_up": False,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
-    # lined up: the chair within these of the placement the open was tuned at (open_door.LINE_UP_REF). Provisional:
-    # not measured (the twin's placement envelope would give them)
-    "line_up_along_m": 0.03,
-    "line_up_across_m": 0.04,
-    "line_up_yaw_deg": 4.0,
+    # lined up: the chair within these of the placement the open was tuned at (open_door.LINE_UP_REF). Provisional,
+    # loosened from 3 cm / 4 cm / 4 deg after the first chair run (12-09): opens worked from 2.5 cm further out and
+    # 8 cm further right of it; the envelope itself is not measured
+    "line_up_along_m": 0.06,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,
     "record_bag": True,
     "bag_frame_hz": 0.5,

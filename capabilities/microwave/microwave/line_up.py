@@ -70,7 +70,7 @@ T_BASE_ARM_GEN15 = (0.077, 0.344, 0.502)
 FOOTPRINT = Footprint()
 DOOR_PAST_HANDLE_M = 0.03  # the door's free edge this far past the handle (as ui_view.door_line)
 HANDLE_HALF_M = 0.075  # the handle bar's half height, drawn
-FACE_MEDIAN_N = 7  # the face in odom: the median of this many last measurements
+LOCK_N = 3  # with odom: the face is fixed in odom at the median of the first this many looks, then moved by odom alone
 REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's face is re-taken when the median moves this far
 CAMERA_FRESH_S = 1.5  # without odom: a measurement older than this is no pose
 FEED_HZ = 15.0
@@ -218,7 +218,8 @@ def _median_face(faces) -> Face:
 
 class Tracker:
     """The microwave's face in W and the chair's pose there. `odom()`: base_link in odom now, or None when TF has
-    none. With odom, W is odom; without, W is the reference placement's
+    none. With odom, W is odom and the face is locked there after LOCK_N looks: the estimator's look-to-look
+    drift no longer moves it, only the chair's odometry does. Without, W is the reference placement's
     base_link and the chair's pose is the last fresh measurement's."""
 
     def __init__(self, odom, clock=time.monotonic):
@@ -233,13 +234,18 @@ class Tracker:
         self.last = (face_base, now)
         if self.use_odom is None:
             self.use_odom = P is not None
-        if self.use_odom and P is not None:
-            self.faces = (self.faces + [face_base.moved(P)])[-FACE_MEDIAN_N:]
+        if self.use_odom and P is not None and not self.locked:
+            self.faces.append(face_base.moved(P))
+
+    @property
+    def locked(self) -> bool:
+        """With odom, once LOCK_N looks fixed the face: later looks are not needed."""
+        return bool(self.use_odom) and len(self.faces) >= LOCK_N
 
     def face(self, ref_face: Face) -> Face | None:
         """The face in W: odom's median; without odom the reference's own (W is then fixed to the microwave)."""
         if self.use_odom:
-            return _median_face(self.faces) if self.faces else None
+            return _median_face(self.faces) if self.locked else None
         return ref_face if self.last is not None else None
 
     def pose(self, ref_face: Face) -> Pose2D | None:
@@ -585,7 +591,7 @@ class Guide:
 
     def measured(self, front: Front | None, pose: Pose2D | None = None) -> None:
         """A look's front (None: it found none) and the chair's odom pose when its frame was taken."""
-        if front is None:
+        if front is None or self.tracker.locked:
             return
         face = front.face(self.T_base_arm, self.width)
         self.last_front = (front, face)
@@ -709,21 +715,23 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
                 ctx.progress("open", 0.0, "lining up the chair")
                 beat = time.monotonic()
             pose = odom()  # the newest frame is ~1/30 s old: the chair's pose as it was taken
-            f = cam.grab()
-            det = None
-            if f["base_T_cam"] is not None:
-                try:
-                    with dc.quiet():  # the look's own lines, a few times a second: not in the log
-                        mask = detector.model_handle_mask(f)
-                        if mask is not None:
-                            det = detector.detect(
-                                f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=None, handle_mask=mask
-                            )
-                except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
-                    log(f"line-up: detection failed on a frame: {error!r}")
-            n_meas += 1
-            front = Front.from_det(det)
-            n_found += front is not None
+            front = None
+            if not g.tracker.locked:  # locked: odometry alone moves the face, no more looks
+                f = cam.grab()
+                det = None
+                if f["base_T_cam"] is not None:
+                    try:
+                        with dc.quiet():  # the look's own lines, a few times a second: not in the log
+                            mask = detector.model_handle_mask(f)
+                            if mask is not None:
+                                det = detector.detect(
+                                    f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=None, handle_mask=mask
+                                )
+                    except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
+                        log(f"line-up: detection failed on a frame: {error!r}")
+                n_meas += 1
+                front = Front.from_det(det)
+                n_found += front is not None
             with lock:
                 g.measured(front, pose)
                 view = g.view()

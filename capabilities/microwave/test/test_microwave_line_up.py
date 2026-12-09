@@ -76,7 +76,7 @@ def test_spot_for_puts_the_goal_where_asked():
 
 
 def test_at_the_reference_placement_it_says_lined_up():
-    view = Chair(Pose2D(0.0, 0.0, 0.0)).look()
+    view = Chair(Pose2D(0.0, 0.0, 0.0)).look(12)  # parked once still settle_s after the lock
     assert view.parking.state == PARKED
     assert L.sentence(view.parking)[0].startswith("Lined up")
 
@@ -116,6 +116,24 @@ def test_the_live_outline_follows_the_chair_by_odometry_between_looks():
     t = np.asarray(after.target_px[0])
     assert np.abs(b - t).max() < 1.0  # now on the target
     assert np.abs(a - t).max() > 10.0
+
+
+def test_with_odom_the_face_is_locked_after_the_first_looks():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    before = chair.look(L.LOCK_N)
+    assert chair.guide.tracker.locked
+    # a later look that sees the front 3 cm elsewhere (the estimator's drift) moves nothing: odometry alone does
+    T = np.linalg.inv(T_BASE_ARM) @ np.linalg.inv(L.planar(Pose2D(-0.07, 0.0, 0.0))) @ T_BASE_ARM
+    chair.guide.measured(REF.moved(T), chair.pose)
+    after = chair.guide.view()
+    assert after.parking.offset.ahead == pytest.approx(before.parking.offset.ahead, abs=1e-9)
+    assert after.live_px == before.live_px
+
+
+def test_with_odom_nothing_is_drawn_before_the_lock():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    view = chair.look(L.LOCK_N - 1)
+    assert view.parking.state == NO_POSE and view.live_px is None
 
 
 @pytest.mark.parametrize("guide", ("ghost_top", "ghost", "top", "gauges", "arrow"))
