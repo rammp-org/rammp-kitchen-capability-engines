@@ -465,7 +465,9 @@ PARAMS = {
     "grab_container_clear_min_m": 0.005,
     "grab_container_empty_grip": 0.97,
     "grab_pre_j2_max_deg": 20.0,
-    "grab_ik_timeout_s": 10.0,
+    # the first solve after a restart loads its process: 8.8, 9.4 s, then over 10 (snorlax 12-09
+    # run 23, refused); later ones 2 s
+    "grab_ik_timeout_s": 30.0,
     # The can's push and raise from its pre-grasp (#142's route_check joint paths, in the same
     # process): J6 within grab_min_wrist_deg (deg) of 0 (the wrist singularity, on ee_twist) ->
     # they follow those joints on joint_velocity, if J5 / J7 swing at most
