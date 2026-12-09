@@ -144,6 +144,9 @@ params:
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
   lookat_level: true
+  lookat_cache: true
+  lookat_cache_tol_m: 0.01
+  lookat_cache_tol_deg: 2.0
   grab_execute: true
   scan_overview_standoffs_m: [0.45, 0.5, 0.55, 0.6]
   scan_overview_span_m: 0.5

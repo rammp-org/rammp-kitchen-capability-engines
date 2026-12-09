@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover
         pass
 
 
-from . import body_layers, obstacles, poses, shelf_grab
+from . import body_layers, lookat_cache, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
 from .arm_views import VIEWS, Scanner
@@ -229,6 +229,15 @@ PARAMS = {
     # lookat_level: the wrist camera's horizon kept level through the look-at and its reverse
     # (level.py: the goal by a local IK, then J7 turned to cancel the roll; logged per run)
     "lookat_level": True,
+    # lookat_cache (lookat_cache.py): the guarded look-at's trajectory is kept on the node, and the
+    # next look-at sends it again, unplanned, when the arm is within lookat_home_tol_deg and
+    # move_guard's 0.03 rad of its start, the target and the camera's start within
+    # lookat_cache_tol_m (m) of the kept ones, its end camera within lookat_cache_tol_m of the
+    # same candidate and lookat_cache_tol_deg (deg) off the target, every fridge box within
+    # lookat_cache_tol_m, the tool clear of them and the move guard passes its path; else planned
+    "lookat_cache": True,
+    "lookat_cache_tol_m": 0.01,
+    "lookat_cache_tol_deg": 2.0,
     "grab_execute": True,
     "scan_overview_standoffs_m": [0.45, 0.5, 0.55, 0.6],
     "scan_overview_span_m": 0.5,
@@ -672,6 +681,13 @@ def _problems(cfg) -> list[str]:
         out.append(f"lookat_home_tol_deg must be in (0, 10], got {cfg['lookat_home_tol_deg']}")
     if not 0.0 <= cfg["lookat_backoff_m"] <= 0.3:
         out.append(f"lookat_backoff_m must be in [0, 0.3], got {cfg['lookat_backoff_m']}")
+    if not 0.0 < cfg["lookat_cache_tol_m"] < lookat_cache.MAX_TOL_M:
+        out.append(
+            f"lookat_cache_tol_m must be in (0, {lookat_cache.MAX_TOL_M}) (cuRobo's "
+            f"world_padding), got {cfg['lookat_cache_tol_m']}"
+        )
+    if not 0.0 < cfg["lookat_cache_tol_deg"] <= 5.0:
+        out.append(f"lookat_cache_tol_deg must be in (0, 5], got {cfg['lookat_cache_tol_deg']}")
     if not 0.0 < cfg["pan_twitch_max_deg"] <= 8.0:
         out.append(f"pan_twitch_max_deg must be in (0, 8], got {cfg['pan_twitch_max_deg']}")
     if not 1.0 <= cfg["pan_twitch_speed"] <= 60.0:
@@ -785,6 +801,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
         )
         # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
         self.fpm_front = None if self.mock else FrontTracker(self, self.fpm_cfg)
+        # the guarded look-at's trajectory, kept for the next run (lookat_cache.py)
+        self.fpm_lookat_cache = lookat_cache.Cache()
         # The base's endpoints are made once, here (the MIB's docs: re-made ones may never match)
         use_base = self.fpm_cfg["base_shared"] and not self.mock
         self.fpm_base = SharedBase(self, self.fpm_cfg) if use_base else None

@@ -60,7 +60,10 @@ from . import geometry as geo
 from . import handle_label, pan, poses, shelf_grab
 from . import items as itm
 from . import level as lvl
+from . import lookat_cache as lc
 from . import twitch as tw
+from .body_layers import densify
+from .move_guard import START_TOL_RAD as GUARD_START_TOL_RAD
 from .obstacles import fridge_boxes
 
 SAM3_WAIT_S = 2.0  # for the service to be there
@@ -609,6 +612,13 @@ class _ArmMoves:
         self._lookat_start = None  # the joints before the look-at
         self._lookat_plan = None  # the look-at trajectory executed (home runs it in reverse)
         self.lookat_level = bool(c.get("lookat_level", False))  # level.py: no camera roll
+        # lookat_cache.py: the guarded look-at's trajectory kept on the node for the next run
+        self.lookat_cache_on = bool(c.get("lookat_cache", True))
+        self.lookat_cache_tol_m = float(c.get("lookat_cache_tol_m", lc.TOL_M))
+        self.lookat_cache_tol = math.radians(float(c.get("lookat_cache_tol_deg", lc.TOL_DEG)))
+        held = getattr(engine, "fpm_lookat_cache", None)
+        self._lookat_cache = held if isinstance(held, lc.Cache) else None
+        self._lookat_k = None  # the candidate the look-at went to (lookat_candidates' index)
         self.pan_twitch = bool(c.get("pan_twitch", False))  # twitch.py
         self._level = self._twitch = None
         self.driver_ee_frame, self.camera_frame = c["driver_ee_frame"], c["camera_frame"]
@@ -960,6 +970,7 @@ class _ArmMoves:
             self.lookat_chosen = (
                 goals[0] if goals else lvl.Goal("cuRobo's IK", q[-1], math.inf, turn, shift)
             )
+            self._lookat_k = k
             return plan, p, ""
         return None, None, first_why or "no candidate"
 
@@ -1015,8 +1026,10 @@ class _ArmMoves:
 
     def _scan_lookat(self) -> list:
         """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from
-        it) to look at the fridge, then ONE SAM 3 detect. No other scan move. Logs the time of
-        each phase in one line."""
+        it) to look at the fridge, then ONE SAM 3 detect. No other scan move. The trajectory: the
+        one kept from the run before when it is still this look-at and passes this run's checks
+        (lookat_cache.py, _lookat_cached), else planned (_lookat_plan_to) and kept. Logs the time
+        of each phase in one line."""
         times, t = {}, time.monotonic()
 
         def lap(name):
@@ -1044,16 +1057,30 @@ class _ArmMoves:
             p0, target, up=itm.front_basis(self._front)[1][:, 2], max_shift=self.lookat_max_shift
         )
         start = self._arm.raw_joints()
-        plan, _, why = self._lookat_plan_to(cands, target, start)
-        if plan is None and self._unwind_if(why):
-            start = self._arm.raw_joints()
+        cacheable = self._lookat_cacheable()
+        boxes = fridge_boxes(self._front, self._cfg) if cacheable else ()
+        plan = self._lookat_cached(cands, target, p0, start, boxes) if cacheable else None
+        kept = plan is not None
+        if kept:
+            start = plan.q[0]
+        else:
             plan, _, why = self._lookat_plan_to(cands, target, start)
-        if plan is None:
-            raise refused(f"no plan to look at the fridge ({len(cands)} candidates): {why}")
+            if plan is None and self._unwind_if(why):
+                start = self._arm.raw_joints()
+                plan, _, why = self._lookat_plan_to(cands, target, start)
+            if plan is None:
+                raise refused(f"no plan to look at the fridge ({len(cands)} candidates): {why}")
         lap("plan")
         self._lookat_start = np.asarray(start, dtype=float).copy()
-        self._execute(plan, "look at the fridge", self._lookat_speed_scale())
+        try:
+            self._execute(plan, "look at the fridge", self._lookat_speed_scale())
+        except EngineError:
+            if kept:  # the driver refused it: planned afresh next time
+                self._lookat_cache.clear()
+            raise
         self._lookat_plan = plan
+        if cacheable and not kept:
+            self._lookat_keep(plan, target, p0, boxes, times["plan"])
         lap("move")
         time.sleep(self.settle_s)
         lap("settle")
@@ -1112,6 +1139,74 @@ class _ArmMoves:
             f"{left * 100:.1f} cm (the front now {f['width']:.2f} m wide; the door's side kept)"
         )
         return [dataclasses.replace(i, lateral=float(i.lateral) - s / 2.0) for i in found]
+
+    def _lookat_cached(self, cands, target, p0, start, boxes):
+        """The kept look-at's plan (lookat_cache.py; lookat_cache) when it is still this look-at
+        (lookat_cache.why_not) and the move guard passes its whole path (measured and remembered:
+        the check at send is this one), else None, why logged: the full look-at follows. Nothing
+        planned, nothing ranked."""
+        e = self._lookat_cache.entry
+        if e is None:
+            return None
+        self._ctx.checkpoint()
+        t0 = time.monotonic()
+        v = lc.why_not(
+            e, self._level, start, target, p0, cands, boxes, self._lookat_speed_scale(),
+            self.lookat_max_joint, min(self.lookat_home_tol, GUARD_START_TOL_RAD),
+            self.lookat_cache_tol_m, self.lookat_cache_tol,
+        )  # fmt: skip
+        if not v.why:
+            self._ctx.checkpoint()
+            got = self._arm.guard.measure(np.asarray(e.plan.q, dtype=float), remember=True)
+            if not got.ok:
+                v = lc.Verdict(f"the move guard refuses its path: {got.why}")
+            else:
+                v.notes += f"; the body check at {got.points} points"
+        dt = time.monotonic() - t0
+        if v.why:
+            self._log.info(f"look-at: the kept plan not used ({v.why}): the full look-at")
+            return None
+        e.uses += 1
+        self.lookat_chosen, self.lookat_ranked, self._lookat_k = e.chosen, list(e.ranked), e.k
+        self._log.info(
+            f"look-at: the kept plan (candidate {e.k}, sent again {e.uses} time(s)) verified in "
+            f"{dt:.2f} s: {v.notes}; no goal ranking, no cuRobo (the full plan took "
+            f"{e.plan_s:.2f} s)"
+        )
+        return e.plan
+
+    def _lookat_cacheable(self) -> bool:
+        """lookat_cache on, the node's Cache held, and the look-at guarded (a GuardedArm with its
+        MoveGuard) and levelled (a Level: the end camera and the tool's clearance)."""
+        return bool(
+            self.lookat_cache_on
+            and self._lookat_cache is not None
+            and self.guarded
+            and getattr(self._arm, "guard", None) is not None
+            and self.lookat_level
+            and self._level is not None
+        )
+
+    def _lookat_keep(self, plan, target, p0, boxes, plan_s) -> None:
+        """Keep the guarded, levelled look-at just sent for the next run (lookat_cache.Entry)."""
+        if self._lookat_k is None:
+            return
+        lv, q = self._level, np.asarray(plan.q, dtype=float)
+        self._lookat_cache.entry = lc.Entry(
+            plan=type(plan)(
+                success=True, message=plan.message, t=np.asarray(plan.t, dtype=float).copy(),
+                q=q.copy(), qd=np.asarray(plan.qd, dtype=float).copy(),
+            ),
+            target=np.asarray(target, dtype=float).copy(),
+            p_start=np.asarray(p0, dtype=float).copy(),
+            k=int(self._lookat_k),
+            boxes=list(boxes),
+            clearance_m=float(lv.clearance(densify(q), boxes)[0]),
+            speed_scale=self._lookat_speed_scale(),
+            chosen=self.lookat_chosen,
+            ranked=list(self.lookat_ranked),
+            plan_s=float(plan_s),
+        )  # fmt: skip
 
     def _lookat_speed_scale(self) -> float:
         return max(0.01, rammp_arm.GO_TO_SPEED_SCALE * self.lookat_speed)
