@@ -41,6 +41,7 @@ e-stop whenever allow_execute is on.
 """
 
 import contextlib
+import hashlib
 import json
 import threading
 import time
@@ -56,7 +57,7 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
-from . import forked, level_path, lower, plan, spots, table_view, ui
+from . import forked, level_path, lower, place_map, plan, spots, table_view, ui
 from .scene import NoTableMask, Sam3, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
@@ -265,6 +266,20 @@ PARAMS = {
     "sam3_score_min": 0.5,
     # wait this long (s) for the scene camera's depth, camera_info and tf
     "scene_wait_s": 3.0,
+    # place_here's picker from a preplanned map (place_map.py): the spots where the place plans from the grab's end
+    # pose at the counter's height, worked out offline by tools/preplan.py; the user picks among them on the scene
+    # camera's live image, nothing is planned while they pick. A map directory (map.npz, plans/): a name in
+    # <state_dir>/maps/ or a path; "" = the picture picker (picker_view) that looks for free space and plans while
+    # the user waits
+    "place_map": "counter_gen15",
+    # the picked spot's stored plan runs as it is (no planning) with the arm within this (deg, any joint) of the map's
+    # start; within place_map_lineup_deg a short joint move to the map's start (its samples checked like the plan's:
+    # the chair and user boxes, the container's tilt, limits) goes first; further, the place plans the spot from where
+    # the arm is (the map's hand first: seconds, not milliseconds)
+    "place_map_plan_tol_deg": 0.1,
+    "place_map_lineup_deg": 3.0,
+    # the live picture's refresh rate (Hz)
+    "place_map_hz": 3.0,
     # the offered spots: this far apart (m); the table must reach this far past the container's footprint (m),
     # and nothing on it may be closer to the footprint than this (m)
     "spot_step": 0.09,
@@ -603,6 +618,8 @@ class Capability(CapabilityEngine):
         tappable boxes, Place here (after a tap), Use marked spot (if a valid one is saved). Returns the place's
         params: {x, y, table_z} of the tapped spot, or {} for the marked spot. Without a UI (standalone): the
         marked spot (mock: the first free spot), else refused."""
+        if self.cfg.get("place_map") and not self.mock:
+            return self._pick_spot_map(pctx, run_ui, note)
         if self.cfg["picker_view"]:
             return self._pick_spot_view(pctx, run_ui, note)
         marked = self._marked_spot()
@@ -706,6 +723,213 @@ class Capability(CapabilityEngine):
             + (f"; {search.problem}" if search.problem else "")
         )
         return search, scene
+
+    def _place_map(self):
+        """The preplanned map (place_map param: a file in place_container/maps/, or a path), loaded once."""
+        name = str(self.cfg["place_map"])
+        path = Path(name) if "/" in name else self.state_dir / "maps" / name
+        cached = getattr(self, "_map_cache", None)
+        if cached is None or cached.path != str(path):
+            self._map_cache = place_map.load(path)
+            m = self._map_cache
+            self.get_logger().info(
+                f"place map {path}: {int(m.ok.sum())} of {len(m.x)} spots plan, table_z {m.table_z:.3f}, "
+                f"step {m.step * 100:.0f} cm, start (deg) {np.round(np.degrees(m.q0), 1).tolist()}"
+            )
+        return self._map_cache
+
+    def _pick_spot_map(self, pctx, run_ui, note=""):
+        """The picker from the preplanned map (place_map.py): the scene camera's live image, refreshed place_map_hz
+        times a second, with the table where the place is known to plan in full colour and the rest dimmed (what
+        stands on the table is not checked: the user picks). A tap snaps to the nearest such spot and shows the
+        container's outline there; Place here places at it (checked against the newest frame first), its stored plan
+        run as _stored_plan allows. A tap is refused, loudly, while the camera's table isn't the counter the map was
+        planned for. Returns the place's params {x, y, table_z, hand} (or {} for Use marked spot)."""
+        log = self.get_logger()
+        try:
+            pmap = self._place_map()
+        except (OSError, ValueError, KeyError) as e:
+            msg = f"the place map {self.cfg['place_map']!r} can't be read ({e}) -- nothing moved"
+            run_ui.error(ui.failure_message("place_here", msg))
+            raise EngineError("refused", msg, recoverable=True) from e
+        off = pmap.start_off_deg(self.arm.raw_joints())
+        log.info(
+            f"place_here: map picker: the arm is {off:.2f} deg from the map's start: at Place here "
+            + (
+                "the stored plan runs as it is"
+                if off <= float(self.cfg["place_map_plan_tol_deg"])
+                else "a short line-up to the map's start, then the stored plan"
+                if off <= float(self.cfg["place_map_lineup_deg"])
+                else "the spot is planned from here (the map's hand first)"
+            )
+        )
+        marked = self._marked_spot()
+        radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
+        kw = dict(
+            footprint_r=radius,
+            table_bias=float(self.cfg["table_z_bias"]),
+            edge_margin=float(self.cfg["spot_edge_margin"]),
+            max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
+        )
+        if getattr(pctx, "map_camera", None) is None:
+            pctx.map_camera = SceneCamera(
+                self,
+                rammp_arm.FRAME,
+                self.cfg["scene_depth_topic"],
+                self.cfg["scene_info_topic"],
+                "",
+                self.cfg["scene_color_topic"],
+            )
+        camera = pctx.map_camera
+        lock = threading.Lock()
+        st = dict(view=None, box=None, k=None, bad=None, problem=None)
+        overlay = _Overlay(run_ui, log)
+        quit_ = threading.Event()
+
+        def show():  # with the lock held
+            v = st["view"]
+            if v is None or st["box"] is None:
+                return
+            if st["k"] is not None and not v.pick[st["k"]]:
+                st["k"] = None  # something now stands there
+            ring = (pmap.x[st["k"]], pmap.y[st["k"]]) if st["k"] is not None else st["bad"]
+            overlay.show(place_map.render(pmap, v, st["box"], radius, ring=ring, ring_ok=st["k"] is not None))
+
+        def take(view):
+            with lock:
+                st["view"] = view
+                if view.plane is not None and st["box"] is None:
+                    st["box"] = place_map.crop_box(pmap, view, radius)
+                elif st["box"] is None:
+                    st["box"] = (0.0, 0.0, float(view.size[0]), float(view.size[1]))
+                show()
+                problem = view.problem
+            if problem != st["problem"]:
+                st["problem"] = problem
+                if problem:
+                    log.info(f"place_here: map picker: {problem}")
+                return True
+            return False
+
+        def frame(last, wait):
+            t0 = time.monotonic()
+            scene = camera.grab(wait, newer_than=last)
+            view = place_map.look(scene, pmap, **kw)
+            view.ms = (time.monotonic() - t0) * 1000
+            return view
+
+        def message():
+            if st["problem"]:
+                return ui.no_spot_message(st["problem"], marked is not None)
+            return ui.MAP_TAPPED if st["k"] is not None else ui.MAP_PICK
+
+        def refresh():  # the live picture, until the picker ends
+            last, period = None, 1.0 / max(float(self.cfg["place_map_hz"]), 0.1)
+            while not quit_.is_set():
+                t0 = time.monotonic()
+                try:
+                    view = frame(last, 1.0)
+                except RuntimeError as e:  # no newer frame in 1 s: keep showing the last
+                    log.warning(f"place_here: map picker: no new frame ({e})", throttle_duration_sec=5.0)
+                except Exception as e:  # the picture can't be made: nothing can be picked until the next action
+                    log.error(f"place_here: map picker: the live picture stopped ({type(e).__name__}: {e})")
+                    with lock:
+                        if st["view"] is not None:
+                            st["view"].problem = f"the live picture stopped ({type(e).__name__}: {e})"
+                        st["problem"] = f"the live picture stopped ({type(e).__name__}: {e})"
+                    run_ui.select_object(None, message=message())
+                    return
+                else:
+                    last = view.stamp
+                    if take(view):
+                        run_ui.select_object(None, message=message())
+                quit_.wait(max(0.0, period - (time.monotonic() - t0)))
+
+        t0 = time.monotonic()
+        run_ui.moving(ui.LOOKING_MAP)
+        try:
+            first = frame(None, float(self.cfg["scene_wait_s"]))
+        except RuntimeError as e:
+            first = None
+            problem = f"the scene camera isn't ready ({e})"
+        finally:
+            run_ui.quiet()
+        if first is not None:
+            take(first)
+            log.info(
+                f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms (frame "
+                f"{first.ms:.0f} ms): table z {first.table_z if first.table_z is None else round(first.table_z, 3)}, "
+                f"tilt {first.tilt_deg if first.tilt_deg is None else round(first.tilt_deg, 1)} deg, "
+                f"{int(first.pick.sum())} of {int(pmap.ok.sum())} planned spots free"
+                + (f"; {first.problem}" if first.problem else "")
+            )
+        else:
+            st["problem"] = problem
+        thread = threading.Thread(target=refresh, daemon=True)
+        thread.start()
+
+        def on_image_tap(event):
+            with lock:
+                v, box = st["view"], st["box"]
+                if v is None or v.plane is None or box is None:
+                    return
+                k, why = place_map.tapped(pmap, v, box, event)
+                where = f"{event.get('stream_id')} at {event.get('tap_point')} of {event.get('image_size')}"
+                if k is None:
+                    xy, _ = place_map.tap_xy(v, box, event)
+                    st["k"], st["bad"] = None, xy
+                    show()
+                    log.info(f"place_here: tap on {where}: {why}")
+                    text = ui.map_tap_refused(why)
+                else:
+                    st["k"], st["bad"] = k, None
+                    show()
+                    log.info(f"place_here: tap on {where} -> map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f}")
+                    text = ui.MAP_TAPPED
+            run_ui.select_object(None, message=text)
+
+        try:
+            while True:
+                buttons = [ui.PLACE] + ([ui.MARKED] if marked is not None else [])
+                answer = run_ui.ask(f"{note}{message()}", buttons, on_image_tap=on_image_tap)
+                note = ""
+                if answer is None:
+                    if run_ui.connected:
+                        raise EngineError("no_answer", "no spot was chosen on the UI in time", recoverable=True)
+                    if marked is not None:
+                        return {}
+                    raise EngineError(
+                        "refused",
+                        "place_here without the UI needs x, y and table_z, or a marked spot (run mark)",
+                        recoverable=True,
+                    )
+                if answer == ui.MARKED["button_id"]:
+                    return {}
+                with lock:
+                    k, v = st["k"], st["view"]
+                    ok = k is not None and v is not None and not v.problem and bool(v.pick[k])
+                if k is None:
+                    note = ui.TAP_FIRST
+                    continue
+                if not ok:
+                    note = ui.MAP_GONE
+                    continue  # the newest frame no longer shows table there (or the camera's table went wrong)
+                log.info(
+                    f"place_here: map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f} (hand {pmap.hand[k]}), table z "
+                    f"{pmap.table_z:.3f} as planned (the camera's {v.table_z:.3f} + "
+                    f"{self.cfg['table_z_bias']:.3f} bias)"
+                )
+                return dict(
+                    x=float(pmap.x[k]),
+                    y=float(pmap.y[k]),
+                    table_z=pmap.table_z,
+                    hand=str(pmap.hand[k]),
+                    map_spot=int(k),
+                )
+        finally:
+            quit_.set()
+            thread.join(2.0)
+            overlay.close()
 
     def _pick_spot_view(self, pctx, run_ui, note=""):
         """The picker as a picture (table_view.py) on the UI's overlay feed: the table, where the container fits
@@ -1127,6 +1351,10 @@ class Capability(CapabilityEngine):
 
     def _place(self, model, params, execute, ctx, log):
         spot, table_z = self._spot(params, log)
+        # the hand direction that planned there before (the place map's): tried first (_hand_headings)
+        self._hand_first = str(params.get("hand") or "")
+        # the place map's spot (place_here's map picker): its stored plan runs as it is (_place_level)
+        self._map_spot = int(params["map_spot"]) if params.get("map_spot") is not None else None
         q_now = self._joints()
         self._check_tool_frame(model, q_now, log)
         gripper = float(self.arm.gripper_state().position)
@@ -1510,7 +1738,12 @@ class Capability(CapabilityEngine):
         # The directions this place_here already planned for this spot from here (the reach filter's dry run plans
         # the spot the picture offers): taken in order, the rest planned now
         memo = getattr(self, "_level_memo", None)
-        if memo is not None and memo.matches(spot, table_z, q_raw, headings, speed):
+        stored = None
+        if getattr(self, "_map_spot", None) is not None:  # place_here's map picker: the spot's stored plan
+            stored = self._stored_plan(model, spot, table_z, q_raw, headings, speed, log)
+        if stored is not None:
+            memo = stored
+        elif memo is not None and memo.matches(spot, table_z, q_raw, headings, speed):
             log(f"hand search: {len(memo.results)} direction(s) already planned for this spot from here")
         else:
             T0 = model.fk(q_raw)
@@ -1635,14 +1868,113 @@ class Capability(CapabilityEngine):
             out.append((f"{a:+.0f} deg", np.array([np.cos(np.radians(a)), np.sin(np.radians(a)), 0.0])))
         if all(abs(plan.wrap_deg(np.radians(float(a) - radial_deg))) > 5.0 for a in self.cfg["hand_angles_deg"]):
             out.append((f"{radial_deg:+.0f} deg (straight out from the base)", radial))
+        first = getattr(self, "_hand_first", "")
+        if first:
+            out.sort(key=lambda h: h[0] != first)  # stable: the rest keep their order
         return out
 
     def _check_level_contact_zone(self, model, p, log):
         """cuRobo's check of a level plan's contact zone (_check_contact_zone), in this process: only it asks the
-        planner."""
+        planner. A place map's stored plan that passed it before (the same joints, the same planner volumes as copied
+        in chair/) is not asked again (_curobo_passed)."""
+        key = getattr(p, "map_key", None)
+        if key is not None and self.cfg["curobo_check"] and key in self._curobo_passed():
+            log(
+                "cuRobo check: this stored plan's ends passed it before (same joints, same chair volumes): "
+                "not asked again"
+            )
+            return
         self._check_contact_zone(
             model, p.descent, p.table_tool, log, q_approach=p.knots[-1] if p.approach else None, q_retreat=p.back[1][-1]
         )
+        if key is not None and self.cfg["curobo_check"]:
+            passed = self._curobo_passed()
+            passed.add(key)
+            try:
+                self._save("place_map_curobo_ok.json", {"keys": sorted(passed)})
+            except OSError as e:
+                self.get_logger().warning(f"place map: couldn't save the cuRobo checks passed ({e})")
+
+    def _curobo_passed(self):
+        """The stored plans whose cuRobo check passed: keys '<map id>:<chair volumes id>:<spot>' (state_dir)."""
+        if getattr(self, "_curobo_ok", None) is None:
+            try:
+                self._curobo_ok = set(self._load("place_map_curobo_ok.json", "none yet").get("keys", []))
+            except (plan.Refused, OSError, ValueError):
+                self._curobo_ok = set()
+        return self._curobo_ok
+
+    def _stored_plan(self, model, spot, table_z, q_raw, headings, speed, log):
+        """A _LevelMemo holding the place map's stored plan for the picked spot (place_here's map picker), when the
+        spot, table height, hand and speed are the map's and the arm is within place_map_plan_tol_deg of the map's
+        start; else None (the place plans as usual, the map's hand first), saying why."""
+        k = getattr(self, "_map_spot", None)
+        if k is None or not self.cfg["place_map"]:
+            return None
+        try:
+            pmap = self._place_map()
+        except (OSError, ValueError, KeyError) as e:
+            log(f"place map: can't be read ({e}): planning the spot now")
+            return None
+        off = pmap.start_off_deg(q_raw)
+        why = ""
+        if not (0 <= k < len(pmap.x)) or abs(pmap.x[k] - spot[0]) > 1e-9 or abs(pmap.y[k] - spot[1]) > 1e-9:
+            why = "the spot isn't the map's"
+        elif abs(pmap.table_z - float(table_z)) > 1e-9:
+            why = f"table_z {table_z:.3f} isn't the map's {pmap.table_z:.3f}"
+        elif speed != self.cfg["go_to_speed_scale"] or not headings or headings[0][0] != pmap.hand[k]:
+            why = "the hand or speed isn't the map's"
+        elif off > float(self.cfg["place_map_lineup_deg"]):
+            why = (
+                f"the arm is {off:.2f} deg from the map's start, past place_map_lineup_deg "
+                f"({self.cfg['place_map_lineup_deg']})"
+            )
+        if why:
+            log(f"place map: spot {k}'s stored plan not used ({why}): planning it now, the map's hand first")
+            return None
+        t0 = time.monotonic()
+        p = pmap.plan(k)
+        if p is None:
+            log(f"place map: no stored plan for spot {k} in {pmap.path}/plans: planning it now, the map's hand first")
+            return None
+        chair_id = hashlib.sha256(
+            b"".join((level_path.CHAIR_DIR / f"layer_mebot_{n}.yaml").read_bytes() for n in level_path.CHAIR_LAYERS)
+        ).hexdigest()[:16]
+        p.map_key = f"{pmap.id}:{chair_id}:{k}"
+        # the container's up as the map's start holds it: the stored plan was checked with it, and any other hand
+        # planned after it (cuRobo refusing this one) is checked with it too
+        up = level_path.up_in_tool(model.fk(pmap.q0)[:3, :3])
+        start, how = pmap.q0, "as it is"
+        if off > float(self.cfg["place_map_plan_tol_deg"]):
+            try:
+                p.carry = self._line_up(model, q_raw, pmap.q0, p.carry, up, table_z, speed)
+            except plan.Refused as e:
+                log(f"place map: spot {k}'s stored plan not used (the line-up to its start: {e}): planning it now")
+                return None
+            start, how = q_raw, f"after a {off:.2f} deg line-up to its start ({p.carry[0][-1]:.1f} s carry in all)"
+        memo = _LevelMemo(spot, table_z, start, up, headings, speed)
+        memo.results = [(True, p)]
+        log(
+            f"place map: spot {k}'s stored plan (hand {pmap.hand[k]}), loaded in "
+            f"{(time.monotonic() - t0) * 1000:.0f} ms, "
+            f"runs {how}: no planning"
+        )
+        return memo
+
+    def _line_up(self, model, q_from, q_to, carry, up, table_z, speed):
+        """The stored carry (t, q, qd) from q_to, with a short joint move q_from -> q_to (minimum jerk, timed as the
+        driver runs it, every sample checked as the plan's: the padded chair and user boxes, the container's tilt,
+        limits, speed) put in front: one trajectory, at rest where they meet. Refused if a check fails or a joint is
+        a turn away (the stored plan's joints would jump)."""
+        chair = self._chair(model)
+        chair.set_container(up)
+        samples = level_path.timed(q_from, [q_to], model, speed)[0]
+        t1, q1, qd1 = (np.asarray(a, dtype=float) for a in samples)
+        if not np.allclose(q1[-1], q_to, atol=1e-6):
+            raise plan.Refused("a joint is a full turn from the map's start")
+        level_path.check_samples(model, chair, (t1, q1, qd1), up, table_z, "line-up", speed, min_bottom=None)
+        t2, q2, qd2 = (np.asarray(a, dtype=float) for a in carry)
+        return np.r_[t1, t2[1:] + t1[-1]], np.vstack([q1, q2[1:]]), np.vstack([qd1, qd2[1:]])
 
     def _plan_level_sim(self, model, chair, q0, up, spot, table_z, heading, speed):
         """The level place's plan with the hand pointing `heading` over the spot, on the model alone (it runs in a

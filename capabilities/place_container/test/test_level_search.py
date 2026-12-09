@@ -8,6 +8,7 @@ python3 -m pytest -q capabilities/place_container/test/test_level_search.py
 
 import ast
 import contextlib
+import hashlib
 import os
 import re
 import time
@@ -21,7 +22,15 @@ from place_container import forked, plan
 
 ROOT = Path(__file__).resolve().parents[3]
 NODE = ROOT / "capabilities/place_container/place_container/node.py"
-METHODS = {"_place_level", "_hand_headings", "_check_level_contact_zone", "_plan_back_out"}
+METHODS = {
+    "_place_level",
+    "_hand_headings",
+    "_check_level_contact_zone",
+    "_plan_back_out",
+    "_stored_plan",
+    "_curobo_passed",
+    "_line_up",
+}
 
 
 def load(**scope):
@@ -232,3 +241,102 @@ def test_another_spot_or_arm_position_is_planned_afresh(change):
     state.q = change.pop("q", state.q)
     result, logs, _, _ = run(**change)
     assert state.planned == [-30] and not logs[0].startswith("hand search:")
+
+
+def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
+    """make(0) with place_here's map picker's spot 3 picked: the map's stored plan for it is fake_plan(-30)."""
+    node, state, run = make(0)
+    for layer in ("platform", "seat", "person"):
+        (tmp_path / f"layer_mebot_{layer}.yaml").write_text(layer)
+    Capability = type(node)
+    lineup = SimpleNamespace(checked=[], refuse=False)
+
+    def timed(q_from, knots, model, speed):
+        q = np.linspace(q_from, knots[-1], 5)
+        return (np.linspace(0.0, 0.5, 5), q, np.zeros_like(q)), [0.01]
+
+    def check_samples(model, chair_, samples, up, table_z, label, speed, min_bottom=None, vertical=False):
+        lineup.checked.append(label)
+        assert chair_.up_tool is not None and min_bottom is None
+        if lineup.refuse:
+            raise plan.Refused(f"{label} at 50%: arm_forearm_link 0.5 cm from person/lap")
+
+    Capability._place_level.__globals__.update(
+        hashlib=hashlib,
+        level_path=SimpleNamespace(
+            up_in_tool=LEVEL_PATH.up_in_tool,
+            CHAIR_DIR=tmp_path,
+            CHAIR_LAYERS=("platform", "seat", "person"),
+            timed=timed,
+            check_samples=check_samples,
+        ),
+    )
+    stored = fake_plan(-30)
+    pmap = SimpleNamespace(
+        x=np.array([0.0, 0.0, 0.0, spot[0]]),
+        y=np.array([0.0, 0.0, 0.0, spot[1]]),
+        hand=np.array(["", "", "", "-30 deg"]),
+        table_z=table_z,
+        q0=np.zeros(7),
+        id="map1",
+        path=str(tmp_path),
+        plan=lambda i: stored if i == 3 else None,
+        start_off_deg=lambda q: float(np.degrees(np.max(np.abs(np.asarray(q))))),
+    )
+    node.cfg.update(place_map="counter", place_map_plan_tol_deg=0.1, place_map_lineup_deg=3.0, curobo_check=True)
+    node._map_spot = 3
+    node._place_map = lambda: pmap
+    saved = {}
+
+    def load_(name, missing):
+        if name not in saved:
+            raise plan.Refused(missing)
+        return saved[name]
+
+    node._load = load_
+    node._save = lambda name, record: saved.__setitem__(name, record)
+    node.get_logger = lambda: SimpleNamespace(warning=print)
+    node.lineup = lineup
+    return node, state, run, saved
+
+
+def test_a_map_spot_runs_its_stored_plan_and_curobo_is_asked_once(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+    result, logs, p, asked = run()
+    assert state.planned == []  # nothing planned: the stored plan
+    assert asked == [-30] and result["hand"] == "-30 deg"
+    assert any("spot 3's stored plan" in line and "no planning" in line for line in logs)
+    assert len(saved["place_map_curobo_ok.json"]["keys"]) == 1
+    node._level_memo = None
+    node._curobo_ok = None  # as a new action, the passed checks read back from the state dir
+    result, logs, p, asked = run()
+    assert state.planned == [] and asked == []  # the same stored plan: cuRobo not asked again
+    assert any("not asked again" in line for line in logs)
+
+
+def test_a_map_spot_a_little_off_its_start_lines_up_then_runs_the_stored_plan(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+    state.q = np.full(7, np.radians(0.5))
+    result, logs, p, asked = run()
+    assert state.planned == [] and node.lineup.checked == ["line-up"]  # no planning: a checked line-up
+    assert np.allclose(p.carry[1][0], state.q) and np.allclose(p.carry[1][4], 0.0)  # from the arm to the map's start
+    assert len(p.carry[0]) == 5 + 4 and np.all(np.diff(p.carry[0]) > 0)  # one trajectory, then the stored carry
+    assert any("after a 0.50 deg line-up" in line for line in logs)
+
+
+def test_a_map_spot_whose_line_up_is_refused_is_planned_now(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+    node.lineup.refuse = True
+    state.q = np.full(7, np.radians(0.5))
+    result, logs, p, asked = run()
+    assert state.planned == [-30]
+    assert any("the line-up to its start: line-up at 50%" in line for line in logs)
+
+
+def test_a_map_spot_with_the_arm_far_off_its_start_is_planned_now(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+    state.q = np.full(7, np.radians(5.0))
+    result, logs, p, asked = run()
+    assert state.planned == [-30]  # planned from where the arm is, the map's hand first
+    assert any("stored plan not used" in line and "5.00 deg" in line for line in logs)
+    assert "place_map_curobo_ok.json" not in saved  # only stored plans are remembered

@@ -1,0 +1,501 @@
+"""place_here's picker from a preplanned map: the spots on the counter where the place plans, worked out offline by the
+place's own planning (tools/preplan.py: _place_level's dry run on the arm's model, from the start pose the grab leaves
+the arm in, at the counter's height), shown live over the scene camera's image of the table.
+
+Nothing is planned while the user picks. Each frame (`look`):
+1. the table: a plane fitted to the depth points near the map's table height over the map's area; refused (`problem`)
+   if it is tilted (the camera's calibration is off) or not at the height the map was planned for;
+2. the pickable spots: the map's spots that planned, with the table seen under the container's whole footprint plus
+   `edge_margin`. What stands on the table is not checked: the user picks the spot; the arm's collisions (with the
+   chair and the person in it) are the map's and, at Place here, cuRobo's.
+`render` is the camera's image cropped to the map's area: the table where a pickable spot is in full colour with a
+white outline, the rest dimmed, the container's outline where the user tapped. `tapped` maps a tap on that picture
+(or on the scene camera's own image) to the nearest pickable spot. Pure numpy/scipy: tested on recorded frames.
+"""
+
+import hashlib
+import lzma
+import pickle
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from scipy import ndimage
+
+from . import spots, table_view
+
+OVERLAY_STREAM, SCENE_STREAM = table_view.OVERLAY_STREAM, table_view.SCENE_STREAM
+RING_OK = np.array([255, 220, 40], np.uint8)
+RING_BAD = np.array([235, 60, 50], np.uint8)
+OUTLINE = np.array([255, 255, 255], np.uint8)
+DIM = 0.35  # brightness of what can't be picked (greyscale)
+OUT_SIZE = (960, 600)  # the overlay picture (w, h)
+
+
+class PlaceMap:
+    """A preplanned map: a directory (tools/preplan.py) with map.npz -- x, y (m, arm_mount) of grid spots, ok (the place
+    plans there), hand (the hand direction that planned), q0 (rad, the start it was planned from), table_z (the
+    place's table_z, the bias included), step (m) -- and plans/<i>.pkl.xz, spot i's plan exactly as it was checked
+    (node._plan_level_sim's namespace)."""
+
+    def __init__(self, path):
+        path = Path(path)
+        raw = (path / "map.npz").read_bytes()
+        d = np.load(path / "map.npz", allow_pickle=False)
+        self.path = str(path)
+        self.id = hashlib.sha256(raw).hexdigest()[:16]
+        self.x, self.y = np.asarray(d["x"], float), np.asarray(d["y"], float)
+        self.ok = np.asarray(d["ok"], bool)
+        self.hand = np.asarray(d["hand"]).astype(str)
+        self.q0 = np.asarray(d["q0"], float)
+        self.table_z = float(d["table_z"])
+        self.step = float(d["step"])
+        if not self.ok.any():
+            raise ValueError(f"{path}: no spot in the map plans")
+        # the grid as a lookup table: cell (i, j) -> spot index (-1: none), so a point finds its spot in O(1)
+        self.x0, self.y0 = float(self.x.min()), float(self.y.min())
+        ii, jj = self.cell(self.x, self.y)
+        self.grid = np.full((ii.max() + 1, jj.max() + 1), -1, int)
+        self.grid[ii, jj] = np.arange(len(self.x))
+        self._plans = {}  # spot index -> its decoded plan, kept once loaded
+
+    def cell(self, x, y):
+        """Grid cell (i, j) nearest (x, y) (arrays: element-wise)."""
+        return (
+            np.round((np.asarray(x, float) - self.x0) / self.step).astype(int),
+            np.round((np.asarray(y, float) - self.y0) / self.step).astype(int),
+        )
+
+    def at(self, x, y):
+        """Index of the grid spot nearest (x, y), -1 off the grid (arrays: element-wise)."""
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        fin = np.isfinite(x) & np.isfinite(y)
+        i, j = self.cell(np.where(fin, x, self.x0), np.where(fin, y, self.y0))
+        inside = fin & (i >= 0) & (i < self.grid.shape[0]) & (j >= 0) & (j < self.grid.shape[1])
+        out = np.full(np.shape(x), -1, int)
+        out[inside] = self.grid[i[inside], j[inside]]
+        return out
+
+    def plan(self, i):
+        """Spot i's stored plan (a fresh copy: the caller may change it), or None when the map has none for it.
+        Read from disk once, then kept."""
+        i = int(i)
+        if i not in self._plans:
+            f = Path(self.path) / "plans" / f"{i}.pkl.xz"
+            if not f.exists():
+                return None
+            self._plans[i] = lzma.decompress(f.read_bytes())
+        return decode(pickle.loads(self._plans[i]))
+
+    def start_off_deg(self, q):
+        """The largest joint difference (deg, continuous joints wrapped) between q and the map's start."""
+        d = (np.asarray(q, float)[: len(self.q0)] - self.q0 + np.pi) % (2 * np.pi) - np.pi
+        return float(np.degrees(np.max(np.abs(d))))
+
+    def bounds(self, pad=0.0):
+        return (self.x.min() - pad, self.y.min() - pad), (self.x.max() + pad, self.y.max() + pad)
+
+
+def load(path):
+    return PlaceMap(Path(path))
+
+
+def encode(obj):
+    """A plan (node._plan_level_sim's namespace) as plain Python: arrays as ("__nd__", dtype, shape, bytes), so it
+    loads with any numpy (the maps are planned offline; the robot's numpy is older). The values are exact."""
+    if isinstance(obj, SimpleNamespace):
+        return ("__ns__", {k: encode(v) for k, v in vars(obj).items()})
+    if isinstance(obj, np.ndarray):
+        a = np.ascontiguousarray(obj)
+        return ("__nd__", a.dtype.newbyteorder("<").str, a.shape, a.astype(a.dtype.newbyteorder("<")).tobytes())
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, dict):
+        return {k: encode(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return type(obj)(encode(v) for v in obj)
+    return obj
+
+
+def decode(obj):
+    if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "__ns__":
+        return SimpleNamespace(**{k: decode(v) for k, v in obj[1].items()})
+    if isinstance(obj, tuple) and len(obj) == 4 and obj[0] == "__nd__":
+        return np.frombuffer(obj[3], dtype=np.dtype(obj[1])).reshape(obj[2]).copy()
+    if isinstance(obj, dict):
+        return {k: decode(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return type(obj)(decode(v) for v in obj)
+    return obj
+
+
+def look(
+    scene,
+    pmap,
+    footprint_r,
+    table_bias,
+    edge_margin=0.03,
+    max_tilt_deg=3.0,
+    z_tol=0.03,
+    cell=0.01,
+    band=0.05,
+    inlier_tol=0.012,
+    min_table_points=300,
+    close_m=0.05,
+    stride=1,
+):
+    """The pickable spots in one scene-camera frame (spots.Scene, `rgb` set): the map's spots that plan with the
+    table seen under the container's whole footprint plus `edge_margin`. What stands on the table is not checked
+    (the user picks; the arm's collisions with the chair and its user are the map's and cuRobo's). A namespace:
+    `problem` (why nothing can be picked, "" otherwise), `plane`, `tilt_deg`, `table_z` (the camera's table height,
+    median over the pickable spots), `pick` (bool per map spot), `K`, `T`, `size`, `rgb`, `depth`, `stamp`."""
+    h_img, w_img = scene.depth_m.shape
+    view = SimpleNamespace(
+        problem="",
+        plane=None,
+        tilt_deg=None,
+        table_z=None,
+        pick=np.zeros(len(pmap.x), bool),
+        K=scene.K,
+        T=scene.T,
+        size=(w_img, h_img),
+        rgb=getattr(scene, "rgb", None),
+        depth=scene.depth_m,
+        stamp=scene.stamp,
+    )
+    pts = _cloud(scene.depth_m, scene.K, scene.T, stride)
+    (x0, y0), (x1, y1) = pmap.bounds(pad=footprint_r + edge_margin + 0.1)
+    in_box = (pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
+    expected = pmap.table_z - table_bias  # the table itself, where the map was planned
+    near = in_box & (np.abs(pts[:, 2] - expected) < band)
+    if np.count_nonzero(near) < min_table_points:
+        view.problem = (
+            f"the scene camera sees no table at the counter's height ({expected:.2f} m) where the arm places: "
+            f"{np.count_nonzero(near)} depth points there"
+        )
+        return view
+    plane = fit_plane(pts[near], 20.0, inlier_tol)
+    if plane is None:
+        view.problem = "no flat table surface in the scene camera's depth where the arm places"
+        return view
+    view.plane, view.tilt_deg = plane, spots.tilt_deg(plane)
+    if view.tilt_deg > max_tilt_deg:
+        view.problem = (
+            f"the table looks {view.tilt_deg:.0f} degrees tilted to the scene camera, so the camera's calibration "
+            "(its mount on the chair) is off and a spot from it would be too"
+        )
+        return view
+
+    # the table seen, on a top-view grid over the map's area
+    lo = np.array([x0, y0])
+    shape = tuple(int(n) for n in np.ceil((np.array([x1, y1]) - lo) / cell).astype(int) + 1)
+    p = pts[in_box]
+    h = p[:, 2] - spots.plane_z(plane, p[:, 0], p[:, 1])
+    tol = np.maximum(table_view.range_tol(np.linalg.norm(p - scene.T[:3, 3], axis=1)), inlier_tol)
+    ij = np.floor((p[:, :2] - lo) / cell).astype(int)
+    tbl = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1]) & (np.abs(h) < tol)
+    seen = np.zeros(shape, bool)
+    seen[ij[tbl, 0], ij[tbl, 1]] = True
+    # the gaps between depth rows at grazing view (the counter from the chair is striped with them): closed up to
+    # `close_m` across; a 5x5-cell closing left most of the counter seen as patches the footprint didn't fit in
+    # disk closing and erosion by distance transforms (linear in the grid; a 12 cm disk's erosion was ~1800 ops a cell)
+    grown = ndimage.distance_transform_edt(~seen) <= close_m / cell
+    table = ndimage.distance_transform_edt(np.pad(grown, 1))[1:-1, 1:-1] > close_m / cell
+    table = ndimage.binary_fill_holes(table | seen)  # what stands on it, and its shadow, inside the table: table
+    on = ndimage.distance_transform_edt(np.pad(table, 1))[1:-1, 1:-1] > (footprint_r + edge_margin) / cell
+    si = np.floor((np.stack([pmap.x, pmap.y], 1) - lo) / cell).astype(int)
+    inside = (si >= 0).all(axis=1) & (si[:, 0] < shape[0]) & (si[:, 1] < shape[1])
+    pick = np.zeros(len(pmap.x), bool)
+    k = np.flatnonzero(inside)
+    pick[k] = pmap.ok[k] & on[si[k, 0], si[k, 1]]
+    view.n_ok, view.n_on = int(pmap.ok.sum()), int(pick.sum())
+    if not pick.any():
+        view.problem = "the scene camera sees no part of the table where the arm can put the container down"
+        return view
+    view.table_z = float(np.median(spots.plane_z(plane, pmap.x[pick], pmap.y[pick])))
+    off = view.table_z - expected
+    if abs(off) > z_tol:
+        view.problem = (
+            f"the scene camera sees the table {abs(off) * 100:.0f} cm {'higher' if off > 0 else 'lower'} than the "
+            f"counter the places were planned for ({expected:.2f} m): the chair or the camera's calibration has moved"
+        )
+        return view
+    view.pick = pick
+    return view
+
+
+def _cloud(depth_m, K, T, stride=1, min_m=0.15, max_m=3.0):
+    """spots.cloud's points (base frame) of every `stride`-th pixel each way: at 2, 7 mm apart at 1 m on the scene
+    camera, still finer than the 1 cm grid, a quarter of the work."""
+    d = np.asarray(depth_m, dtype=np.float32)[::stride, ::stride]
+    v, u = np.nonzero((d > min_m) & (d < max_m))
+    z = d[v, u].astype(float)
+    u, v = u * stride, v * stride
+    x = (u - K[0, 2]) / K[0, 0] * z
+    y = (v - K[1, 2]) / K[1, 1] * z
+    return np.stack([x, y, z], axis=1) @ T[:3, :3].T + T[:3, 3]
+
+
+def fit_plane(points, max_tilt_deg=20.0, tol=0.012, iters=96, sample=2000, seed=0):
+    """spots.fit_plane's plane (z = a x + b y + c, the most points within `tol` among planes tilted at most
+    `max_tilt_deg`, refined by least squares on its inliers), with every candidate scored at once on a sample:
+    spots.fit_plane's one-candidate-at-a-time loop took 2.5 s a frame on the Orin. None if there is no such plane."""
+    p = np.asarray(points, dtype=float)
+    if len(p) < 3:
+        return None
+    rng = np.random.default_rng(seed)
+    s = p[rng.choice(len(p), min(sample, len(p)), replace=False)]
+    tri = s[rng.integers(0, len(s), (iters, 3))]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    good = np.abs(n[:, 2]) > 1e-9
+    n, tri = n[good], tri[good]
+    a, b = -n[:, 0] / n[:, 2], -n[:, 1] / n[:, 2]
+    c = tri[:, 0, 2] - a * tri[:, 0, 0] - b * tri[:, 0, 1]
+    level = np.hypot(a, b) <= np.tan(np.radians(max_tilt_deg))
+    if not level.any():
+        return None
+    a, b, c = a[level], b[level], c[level]
+    res = np.abs(s[None, :, 2] - (a[:, None] * s[None, :, 0] + b[:, None] * s[None, :, 1] + c[:, None]))
+    k = int(np.argmax((res < tol).sum(axis=1)))
+    plane = (a[k], b[k], c[k])
+    for _ in range(2):  # least squares on the inliers among all the points
+        inl = p[np.abs(p[:, 2] - spots.plane_z(plane, p[:, 0], p[:, 1])) < tol]
+        if len(inl) < 3:
+            return None
+        A = np.c_[inl[:, 0], inl[:, 1], np.ones(len(inl))]
+        plane = tuple(float(v) for v in np.linalg.lstsq(A, inl[:, 2], rcond=None)[0])
+    if spots.tilt_deg(plane) > max_tilt_deg:
+        return None
+    return plane
+
+
+def _rays(view, u, v):
+    """Rays (N, 3) in arm_mount through pixels (u, v) of the scene camera, and its position."""
+    K, T = view.K, view.T
+    d = np.stack([(np.asarray(u, float) - K[0, 2]) / K[0, 0], (np.asarray(v, float) - K[1, 2]) / K[1, 1]], -1)
+    d = np.concatenate([d, np.ones(d.shape[:-1] + (1,))], -1)
+    return d @ T[:3, :3].T, T[:3, 3]
+
+
+def _on_plane(view, u, v):
+    """(x, y, range along the ray) where pixels (u, v) meet the table's plane; nan where they don't (above it)."""
+    ray, eye = _rays(view, u, v)
+    a, b, c = view.plane
+    denom = ray[..., 2] - a * ray[..., 0] - b * ray[..., 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = (a * eye[0] + b * eye[1] + c - eye[2]) / denom
+    s = np.where(s > 0, s, np.nan)
+    return eye[0] + s * ray[..., 0], eye[1] + s * ray[..., 1], s
+
+
+def _nearest_pick(pmap, view, x, y):
+    """Index of the pickable map spot at (x, y)'s grid cell per point (-1 where there is none), and its distance."""
+    k = pmap.at(x, y)
+    k = np.where((k >= 0) & view.pick[np.maximum(k, 0)], k, -1)
+    dist = np.where(
+        k >= 0, np.hypot(np.asarray(x) - pmap.x[np.maximum(k, 0)], np.asarray(y) - pmap.y[np.maximum(k, 0)]), np.inf
+    )
+    return k, dist
+
+
+def pickable_pixels(pmap, view, depth_tol=0.04, window=None):
+    """HxW bool (or the `window` (u0, v0, u1, v1) of it, integer pixels): the camera's pixels showing table where a
+    pickable spot is (within 0.75 grid step), not hidden behind something nearer the camera."""
+    w, h = view.size
+    u0, v0, u1, v1 = window if window is not None else (0, 0, w, h)
+    v, u = np.mgrid[v0:v1, u0:u1]
+    x, y, s = _on_plane(view, u, v)
+    k, dist = _nearest_pick(pmap, view, x, y)
+    hit = (k >= 0) & (dist <= pmap.step * 0.75)
+    # what the camera sees there is the table (or no depth), not something in front of it
+    ray, _ = _rays(view, u, v)
+    zc = s * (ray @ view.T[:3, 2])  # the plane's depth along the camera's optical axis
+    d = view.depth[v0:v1, u0:u1]
+    return hit & ((d <= 0) | (np.abs(d - zc) < depth_tol + 0.03 * np.nan_to_num(zc)))
+
+
+def crop_box(pmap, view, footprint_r, aspect=OUT_SIZE[0] / OUT_SIZE[1], pad=0.6):
+    """(u0, v0, u1, v1) of the camera image: the map's planned area on the table (its corners projected), padded,
+    widened to `aspect`, clipped to the image."""
+    sel = view.pick if view.pick.any() else pmap.ok
+    xs, ys = pmap.x[sel], pmap.y[sel]
+    r = footprint_r
+    corners = np.array(
+        [
+            [x, y, float(spots.plane_z(view.plane, x, y))]
+            for x in (xs.min() - r, xs.max() + r)
+            for y in (ys.min() - r, ys.max() + r)
+        ]
+    )
+    uv, z = spots.project(corners, view.K, view.T)
+    uv = uv[z > 0.05]
+    w, h = view.size
+    if not len(uv):
+        return 0.0, 0.0, float(w), float(h)
+    u0, v0 = uv.min(axis=0)
+    u1, v1 = uv.max(axis=0)
+    du, dv = (u1 - u0) * 0.08 + 10, (v1 - v0) * pad + 10
+    u0, u1, v0, v1 = u0 - du, u1 + du, v0 - dv, v1 + dv
+    cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+    bw = max(u1 - u0, (v1 - v0) * aspect)
+    bh = bw / aspect
+    bw, bh = min(bw, w), min(bh, h)
+    if bw / bh > aspect:
+        bw = bh * aspect
+    else:
+        bh = bw / aspect
+    u0 = float(np.clip(cu - bw / 2, 0, w - bw))
+    v0 = float(np.clip(cv - bh / 2, 0, h - bh))
+    return u0, v0, u0 + bw, v0 + bh
+
+
+def _resample(image, box, size):
+    """`image` (HxWx3) cut to box (u0, v0, u1, v1) and resized to size (w, h), bilinear."""
+    u0, v0, u1, v1 = box
+    w, h = size
+    H, W = image.shape[:2]
+    us = np.clip(u0 + (np.arange(w) + 0.5) * (u1 - u0) / w - 0.5, 0, W - 1)
+    vs = np.clip(v0 + (np.arange(h) + 0.5) * (v1 - v0) / h - 0.5, 0, H - 1)
+    a, b = np.floor(us).astype(int), np.floor(vs).astype(int)
+    a1, b1 = np.minimum(a + 1, W - 1), np.minimum(b + 1, H - 1)
+    fu, fv = (us - a).astype(np.float32)[None, :, None], (vs - b).astype(np.float32)[:, None, None]
+    rows = image[np.r_[b, b1]].astype(np.float32)  # the two rows each output row reads, once
+    top, bot = rows[:h], rows[h:]
+    top = top[:, a] * (1 - fu) + top[:, a1] * fu
+    bot = bot[:, a] * (1 - fu) + bot[:, a1] * fu
+    return (top * (1 - fv) + bot * fv).astype(np.uint8)
+
+
+def _nearest(mask, box, size):
+    """A bool image cut to box and resized to size, nearest pixel."""
+    u0, v0, u1, v1 = box
+    w, h = size
+    H, W = mask.shape
+    us = np.clip(np.floor(u0 + (np.arange(w) + 0.5) * (u1 - u0) / w).astype(int), 0, W - 1)
+    vs = np.clip(np.floor(v0 + (np.arange(h) + 0.5) * (v1 - v0) / h).astype(int), 0, H - 1)
+    return mask[vs[:, None], us[None, :]]
+
+
+def render(pmap, view, box, footprint_r, ring=None, ring_ok=True, size=OUT_SIZE):
+    """The overlay picture: the camera's image cut to `box` and scaled to `size`, the pickable table in full colour
+    with a white outline, everything else dimmed and grey; with `ring` (x, y) the container's outline there (yellow,
+    or red with a cross if not `ring_ok`)."""
+    rgb = view.rgb if view.rgb is not None else np.full(view.depth.shape + (3,), 128, np.uint8)
+    # only the box's pixels: the picture shows nothing else
+    H, W = view.depth.shape
+    u0, v0 = max(int(np.floor(box[0])), 0), max(int(np.floor(box[1])), 0)
+    u1, v1 = min(int(np.ceil(box[2])) + 1, W), min(int(np.ceil(box[3])) + 1, H)
+    local = (box[0] - u0, box[1] - v0, box[2] - u0, box[3] - v0)
+    out = rgb[v0:v1, u0:u1].astype(np.float32)
+    grey = out.mean(axis=-1, keepdims=True) * DIM
+    if view.plane is not None and view.pick.any():
+        mask = pickable_pixels(pmap, view, window=(u0, v0, u1, v1))
+        mask = ndimage.binary_opening(mask, iterations=1)
+    else:
+        mask = np.zeros(out.shape[:2], bool)
+    out = np.where(mask[..., None], out, grey)
+    image = _resample(out.clip(0, 255).astype(np.uint8), local, size)
+    # the outline, drawn at the output's resolution so it stays thin
+    m = _nearest(mask, local, size)
+    edge = m & ~ndimage.binary_erosion(m, iterations=2)
+    image[edge] = OUTLINE
+    if ring is not None and view.plane is not None:
+        _draw_ring(image, view, box, size, ring, footprint_r, RING_OK if ring_ok else RING_BAD, cross=not ring_ok)
+    return image
+
+
+def _to_out(view, box, size, pts):
+    uv, z = spots.project(pts, view.K, view.T)
+    u0, v0, u1, v1 = box
+    return np.stack([(uv[:, 0] - u0) * size[0] / (u1 - u0), (uv[:, 1] - v0) * size[1] / (v1 - v0)], 1), z
+
+
+def _draw_ring(image, view, box, size, xy, radius, colour, cross=False, width=5):
+    x, y = xy
+    z = float(spots.plane_z(view.plane, x, y)) + 0.003
+    a = np.linspace(0, 2 * np.pi, 1440)
+    pts = np.stack([x + radius * np.cos(a), y + radius * np.sin(a), np.full_like(a, z)], 1)
+    uv, depth = _to_out(view, box, size, pts)
+    uv = uv[depth > 0.05]
+    h, w = image.shape[:2]
+    inside = np.zeros((h, w), bool)
+    if len(uv) > 2:  # filled, translucent: the output pixels whose ray meets the table inside the circle
+        u_lo, v_lo = np.floor(uv.min(axis=0)).astype(int)
+        u_hi, v_hi = np.ceil(uv.max(axis=0)).astype(int)
+        u_lo, v_lo, u_hi, v_hi = max(u_lo, 0), max(v_lo, 0), min(u_hi, w - 1), min(v_hi, h - 1)
+        if u_hi > u_lo and v_hi > v_lo:
+            pv, pu = np.mgrid[v_lo : v_hi + 1, u_lo : u_hi + 1]
+            b0, b1, b2, b3 = box
+            cu_ = b0 + (pu + 0.5) * (b2 - b0) / size[0] - 0.5
+            cv_ = b1 + (pv + 0.5) * (b3 - b1) / size[1] - 0.5
+            px, py, _ = _on_plane(view, cu_, cv_)
+            inside[v_lo : v_hi + 1, u_lo : u_hi + 1] = np.nan_to_num(np.hypot(px - x, py - y), nan=np.inf) <= radius
+    image[inside] = (image[inside] * 0.6 + colour * 0.4).astype(np.uint8)
+    for du in range(-(width // 2), width // 2 + 1):
+        for dv in range(-(width // 2), width // 2 + 1):
+            u = np.round(uv[:, 0]).astype(int) + du
+            v = np.round(uv[:, 1]).astype(int) + dv
+            m = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            image[v[m], u[m]] = colour
+    (c,), _ = _to_out(view, box, size, np.array([[x, y, z]]))
+    cu, cv = int(round(c[0])), int(round(c[1]))
+    n = 14 if cross else 4
+    for t in range(-n, n + 1):
+        for dd in range(-2, 3):
+            for a_, b_ in (
+                ((cu + t, cv + t + dd), (cu + t, cv - t + dd)) if cross else ((cu + t, cv + dd), (cu + dd, cv + t))
+            ):
+                if 0 <= a_ < w and 0 <= b_ < h:
+                    image[b_, a_] = colour
+
+
+def tap_xy(view, box, event, size=OUT_SIZE):
+    """(x, y) on the table's plane under a tap (RunUI.ask's on_image_tap event) on the overlay picture or the scene
+    camera's own image; (None, why) when it isn't on the table."""
+    try:
+        tu, tv = (float(c) for c in event["tap_point"])
+        wi, hi = (float(c) for c in event["image_size"])
+    except (KeyError, TypeError, ValueError):
+        return None, "the tap came without a point on the picture"
+    stream = event.get("stream_id", OVERLAY_STREAM)
+    if stream == OVERLAY_STREAM:
+        u0, v0, u1, v1 = box
+        u, v = u0 + tu / wi * (u1 - u0), v0 + tv / hi * (v1 - v0)
+    elif stream == SCENE_STREAM:
+        u, v = tu / wi * view.size[0], tv / hi * view.size[1]
+    else:
+        return None, f"a tap on {stream!r}, which the picker doesn't read: tap the table's picture"
+    x, y, s = _on_plane(view, np.array([u]), np.array([v]))
+    if not np.isfinite(s[0]):
+        return None, "that tap isn't on the table"
+    return (float(x[0]), float(y[0])), ""
+
+
+def tapped(pmap, view, box, event, snap=None, size=OUT_SIZE):
+    """(index of the map spot under a tap, "") -- the pickable spot nearest where it meets the table, within `snap`
+    (default 1.5 grid steps) -- or (None, why) for the user."""
+    xy, why = tap_xy(view, box, event, size)
+    if xy is None:
+        return None, why
+    x, y = xy
+    snap = 1.5 * pmap.step if snap is None else snap
+    # the grid cells round the tap (the lookup table), the nearest pickable one within snap
+    i0, j0 = pmap.cell(x, y)
+    r = int(np.ceil(snap / pmap.step))
+    best, best_d = None, np.inf
+    for i in range(i0 - r, i0 + r + 1):
+        for j in range(j0 - r, j0 + r + 1):
+            if 0 <= i < pmap.grid.shape[0] and 0 <= j < pmap.grid.shape[1]:
+                k = int(pmap.grid[i, j])
+                if k >= 0 and view.pick[k]:
+                    d = float(np.hypot(pmap.x[k] - x, pmap.y[k] - y))
+                    if d <= snap and d < best_d:
+                        best, best_d = k, d
+    if best is not None:
+        return best, ""
+    j = int(pmap.at(x, y))
+    if j < 0:
+        return None, "the arm can't reach there"
+    if not pmap.ok[j]:
+        return None, "the arm can't put the container down there"
+    return None, "that's too near the table's edge"

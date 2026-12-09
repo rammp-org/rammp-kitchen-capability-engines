@@ -135,6 +135,22 @@ VIEW_TAPPED = (
 )
 
 
+LOOKING_MAP = "Looking at the table with the scene camera."
+MAP_PICK = (
+    "Tap where to put the container: the bright part of the table is where the arm can put it down. Then press "
+    "Place here."
+)
+MAP_TAPPED = (
+    "The yellow circle is where the container will go. Press Place here, or tap somewhere else in the bright part."
+)
+MAP_GONE = "The camera no longer sees the table there. Tap another spot in the bright part. "
+
+
+def map_tap_refused(why):
+    """The map picker's text after a tap it can't use: `why` (place_map.tapped), then what to do."""
+    return f"{why[:1].upper()}{why[1:]}. Tap inside the bright part of the table."
+
+
 def view_message(note=""):
     """The picture picker's text (node._pick_spot_view): `note` (why it is asking again) first."""
     return f"{note}{VIEW}"
