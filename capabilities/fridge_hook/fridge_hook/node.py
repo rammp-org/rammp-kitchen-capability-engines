@@ -582,6 +582,7 @@ class Capability(CapabilityEngine):
                 return self._ui_run(action_id, ctx)
             finally:
                 self._ui = None  # a direct goal after it shows nothing
+                self._line_up_ui = None  # ... nor waits on this press's line-up (a UI open that failed before it)
         if action_id == "close_base":
             return self._close_base(params, ctx)
         return self._execute(action_id, params, ctx)
@@ -650,9 +651,18 @@ class Capability(CapabilityEngine):
                 leg[0] = "go_to_start"
                 self._execute("go_to_start", {"execute": True, "speed": UI_START_SPEED}, ctx)
                 leg[0] = action_id
-            # ui_line_up: the open lines the chair up at the start pose first (_line_up), once per press
-            line_up = action_id == "open" and self.cfg.get("ui_line_up", False) and not self.mock
-            self._line_up_ui = ui if line_up and not params.get("chair_moved") else None
+            # ui_line_up: the open lines the chair up at the start pose first (_line_up), once per press. Not without
+            # a UI session (no one could press), not when the open drives the wheelchair itself (drive_base), and not
+            # when the press continues an open whose pull is done (chair_moved)
+            line_up = (
+                action_id == "open"
+                and self.cfg.get("ui_line_up", False)
+                and not self.mock
+                and ui.connected is not False
+                and not params.get("drive_base")
+                and not params.get("chair_moved")
+            )
+            self._line_up_ui = ui if line_up else None
             if action_id == "close_base":
                 return self._ui_close_base(params, ctx)
             return self._execute(action_id, dict(params), ctx)
@@ -702,8 +712,9 @@ class Capability(CapabilityEngine):
 
     def _line_up(self, ctx, ui, camera):
         """At the start pose, before the open's looks: the line-up guide on the UI (line_up.run) until Open the door
-        (or Open anyway) is pressed, then the open goes on as it would have. Refused, nothing moved since the start
-        pose, if no one presses within line_up_timeout_s."""
+        (or Open anyway) is pressed, then the open goes on as it would have. Refused (recoverable: the UI offers the
+        open again), nothing moved since the start pose, if no one presses within line_up_timeout_s or the wrist
+        camera has no TF."""
         from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg = self.cfg
@@ -721,8 +732,8 @@ class Capability(CapabilityEngine):
                 cfg["line_up_timeout_s"],
                 self.get_logger().info,
             )
-        except TimeoutError as error:
-            raise dc.Refused(f"{error} -- nothing moved since the start pose.") from None
+        except (TimeoutError, RuntimeError) as error:  # not lined up in time; no TF for the camera: nothing moved
+            raise EngineError("refused", f"{error} -- nothing moved since the start pose.", recoverable=True) from None
         finally:
             ui.hide_overlay()
         ui.moving(UI_MOVING["open"])
