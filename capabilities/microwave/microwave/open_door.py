@@ -442,7 +442,10 @@ def _plan_push_open(ai, door, ee, q, loud=False):
     return None, None, f"push-open: none of {len(whys)} variants passes every move (first: {whys[0]})"
 
 
-PUSH_LAST_VARIANT = None  # (tilt deg, clearance m) of the push-open variant that last passed _plan_push_open
+# (tilt deg, clearance m) of the push-open variant that last passed _plan_push_open; to start with, the one that
+# passed on gen_1_5 (12-08): straight down (0 deg) found no joints for 'up and back' at any clearance, and a node's
+# first open after a restart asked those three first (12-09 05:08: 4 s more holding the hand at the handle)
+PUSH_LAST_VARIANT = (30, 0.08)
 PUSH_REUSE_PLANS = True  # after the swing, the push-open's plans made before the grasp run again where they still fit
 PUSH_REUSE_HAND_M = 0.025  # ... the swing left the hand this close to where they start (12-07/08: 0.1 to 2.0 cm),
 PUSH_REUSE_SHORT_M = 0.01  # ... and no more than this further out from the door than that (the kept moves turn the hand

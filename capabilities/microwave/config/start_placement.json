@@ -1,31 +1,50 @@
 {
-  "description": "Where the chair (the arm's base) stood relative to the microwave for an open + close that worked: the target a later step guides the user to. Frame (microwave/placement.py): origin at the closed door's handle, x straight out of the door toward the chair, z up, y to the right of someone facing the microwave.",
-  "source": {
-    "robot": "gen_1_5 (snorlax)",
-    "open_run": "20261209_042047_open",
-    "close_run": "20261209_042144_close",
-    "time": "2026-12-08 23:20 EST",
-    "outcome": "open OK, close OK",
-    "detection": "learned handle detector (TensorRT), wrist camera at the view pose, two looks agreeing to 0.1 cm"
-  },
   "chair_in_microwave": {
-    "out_m": 0.690,
+    "out_m": 0.69,
     "right_m": -0.151,
     "up_m": -0.322,
     "yaw_deg": -2.2
   },
+  "description": "Where the chair (the arm's base) stood relative to the microwave for an open + close that worked: the target a later step guides the user to. Frame (microwave/placement.py): origin at the closed door's handle, x straight out of the door toward the chair, z up, y to the right of someone facing the microwave.",
+  "hinge_in_microwave_m": [
+    -0.021,
+    -0.303,
+    -0.002
+  ],
+  "measured_in_arm_base_m": {
+    "door_outward_normal": [
+      -0.9992,
+      0.0387,
+      0.0
+    ],
+    "door_z": [
+      0.2379,
+      0.4419
+    ],
+    "handle": [
+      0.6833,
+      -0.1779,
+      0.3215
+    ],
+    "hinge_edge": [
+      0.7159,
+      0.1238,
+      0.3198
+    ]
+  },
   "notes": {
+    "hinge_in_microwave_m": "the door's hinge edge 30.3 cm to the left of the handle",
     "out_m": "the arm base's distance out from the door face at the handle",
     "right_m": "negative: the arm base is 15.1 cm to the left of the handle, seen facing the microwave",
     "up_m": "the arm base is 32.2 cm below the handle",
-    "yaw_deg": "the arm base's forward axis turned 2.2 deg from pointing straight at the door, to the left seen facing the microwave",
-    "hinge_in_microwave_m": "the door's hinge edge 30.3 cm to the left of the handle"
+    "yaw_deg": "the arm base's forward axis turned 2.2 deg from pointing straight at the door, to the left seen facing the microwave"
   },
-  "hinge_in_microwave_m": [-0.021, -0.303, -0.002],
-  "measured_in_arm_base_m": {
-    "handle": [0.6833, -0.1779, 0.3215],
-    "door_outward_normal": [-0.9992, 0.0387, 0.0],
-    "hinge_edge": [0.7159, 0.1238, 0.3198],
-    "door_z": [0.2379, 0.4419]
+  "source": {
+    "close_run": "20261209_042144_close",
+    "detection": "learned handle detector (TensorRT), wrist camera at the view pose, two looks agreeing to 0.1 cm",
+    "open_run": "20261209_042047_open",
+    "outcome": "open OK, close OK",
+    "robot": "gen_1_5 (snorlax)",
+    "time": "2026-12-08 23:20 EST"
   }
 }
