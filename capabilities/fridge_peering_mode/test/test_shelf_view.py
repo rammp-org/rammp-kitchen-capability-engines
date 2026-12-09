@@ -291,11 +291,48 @@ def test_a_dropped_joystick_does_not_count_as_centred():
     assert io.handed_back[0] >= 4.5 - 1e-6
 
 
-def test_nothing_found_exits():
-    out, views, io = run(views=FakeViews(items=[]))
+def test_nothing_found_holds_at_the_look_and_exit_goes_home():
+    """Reviewer 12-09: nothing found no longer goes home at once: the arm holds at the look with
+    the live feed and Retry / Exit; Exit goes home as before."""
+    io = FakeIo(buttons=[(0.5, sv.EXIT)])
+    out, views, io = run(views=FakeViews(items=[]), io=io)
     assert out["ended"] == "exit" and out["why"] == "nothing_found"
+    held = [s for _, s in io.screens if s.phase == sv.NOTHING_HELD]
+    assert held[0].buttons == (sv.RETRY, sv.EXIT) and held[0].still is None  # the live feed
     assert any(s.message == sv.NOTHING for _, s in io.screens if s.phase == sv.EXITING)
     assert views.calls == [("scan",), ("home",)] and io.handed_back
+
+
+def test_nothing_found_retry_scans_again_and_goes_on_with_what_it_finds():
+    class Later(FakeViews):
+        def scan(self):
+            self.calls.append(("scan",))
+            return [] if len(self.calls) == 1 else self.items
+
+    io = FakeIo(buttons=[(0.5, sv.RETRY), (2.0, sv.GRAB)])
+    out, views, io = run(views=Later(), io=io)
+    assert out["ended"] == "grab" and views.calls[:2] == [("scan",), ("scan",)]
+
+
+def test_nothing_found_tilt_when_the_views_can_and_rescans_are_bounded():
+    class Tilting(FakeViews):
+        def tilt(self):
+            self.calls.append(("tilt",))
+
+    io = FakeIo(buttons=[(0.5, sv.TILT), (1.0, sv.RETRY), (1.5, sv.RETRY), (2.0, sv.EXIT)])
+    out, views, io = run(views=Tilting(items=[]), io=io)
+    assert out["why"] == "nothing_found"
+    assert views.calls == [("scan",), ("tilt",), ("scan",), ("scan",), ("home",)]
+    held = [s for _, s in io.screens if s.phase == sv.NOTHING_HELD]
+    assert held[0].buttons == (sv.RETRY, sv.TILT, sv.EXIT) and held[-1].buttons == (sv.EXIT,)
+
+
+def test_nothing_found_the_stick_held_to_a_side_exits():
+    io = FakeIo(stick=script((0.5, (0, 0)), (3.0, (1.0, 0))))  # pushed right 0.5 to 3 s
+    out, views, io = run(views=FakeViews(items=[]), io=io)
+    assert out["why"] == "nothing_found" and views.calls == [("scan",), ("home",)]
+    home_t = next(t for t, s in io.screens if s.phase == sv.EXITING)
+    assert home_t == pytest.approx(2.0, abs=0.05)  # held 1.5 s
 
 
 def test_an_unreachable_row_is_dropped_with_a_note():

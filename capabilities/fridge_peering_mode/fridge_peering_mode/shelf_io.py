@@ -48,7 +48,7 @@ from . import annotate, pan
 from . import drive_guide as dg
 from . import items as itm
 from .shelf_grab import shown_name
-from .shelf_view import ADJUST, BACK_OUT, EXIT, GRAB, RETRY, SCANNING
+from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, SCANNING, TILT
 
 STOP_ID = "stop"
 BUTTONS = {
@@ -57,6 +57,9 @@ BUTTONS = {
     RETRY: {"button_id": RETRY, "label": "Retry"},
     ADJUST: {"button_id": ADJUST, "label": "Adjust"},
     BACK_OUT: {"button_id": BACK_OUT, "label": "Back out"},
+    PICK: {"button_id": PICK, "label": "Pick on screen"},
+    CARRY: {"button_id": CARRY, "label": "Carry home"},
+    TILT: {"button_id": TILT, "label": "Tilt"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
 PAN_EASE_S = 0.25  # the digital pan's ease from one item (or row) to the next
@@ -659,9 +662,12 @@ class ShelfFeed:
             layers = (TapRipple(xy, (now - t) / RIPPLE_S, hit, in_frame=True),)
         ov = annotate.Overlay(layers=layers)
         if screen is not None:
-            sel = screen.selected
+            sel, labels = screen.selected, dict(getattr(screen, "labels", ()) or ())
             ov = annotate.Overlay(
-                boxes=tuple(annotate.Box(b, shown_name(i), i.item_id == sel) for i, b in boxes),
+                boxes=tuple(
+                    annotate.Box(b, labels.get(i.item_id) or shown_name(i), i.item_id == sel)
+                    for i, b in boxes
+                ),
                 title=screen.title,
                 hints=tuple(screen.hints),
                 message=screen.message,

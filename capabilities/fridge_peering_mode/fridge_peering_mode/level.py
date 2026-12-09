@@ -189,6 +189,25 @@ class Level:
         out = type(plan)(success=plan.success, message=plan.message, t=t, q=q2, qd=qd)
         return Levelled(out, before, after, "", j7_max)
 
+    def clearance(self, qs, boxes) -> tuple[float, str]:
+        """(the least distance (m) of the tool's cylinder (blocked's) from any of `boxes` at any of
+        joints `qs`, that box's name); (inf, '') with no boxes. blocked() is this under CLEAR_M."""
+        T = self.chain.fk(np.atleast_2d(np.asarray(qs, dtype=float)))
+        along = np.linspace(-TOOL_BACK_M, TOOL_FRONT_M, 15)
+        pts = T[:, None, :3, 3] + along[None, :, None] * T[:, None, :3, 2]
+        pts = pts.reshape(-1, 3)
+        reach = TOOL_RADIUS_M + 0.5 * (along[1] - along[0])
+        best, name = math.inf, ""
+        for box in boxes:
+            c = np.asarray(box["position"], dtype=float)
+            R = kin.rot_xyz(np.radians(box["rpy_deg"]))
+            half = 0.5 * np.asarray(box["dims"], dtype=float)
+            d = np.linalg.norm(np.maximum(np.abs((pts - c) @ R) - half, 0.0), axis=1)
+            m = float(np.min(d)) - reach
+            if m < best:
+                best, name = m, str(box.get("name", "a fridge box"))
+        return best, name
+
     def blocked(self, qs, boxes) -> str:
         """The name of the first fridge box the tool's cylinder (round J7's axis) comes within
         CLEAR_M of at any of joints `qs`, or ''."""

@@ -494,6 +494,10 @@ PARAMS = {
     # every last look saved here (frame with its detections and where the item was expected,
     # .png and .json); "" saves nothing
     "grab_refine_debug_dir": "/tmp/fpm_refine",
+    # a grab refused or failed at the pre-look recovers by itself first, each way at most once
+    # (recovery.py): a look and a retarget, a better view, Pick on screen, the chair's drive, one
+    # more grasp after a miss; false: the hold's Retry / Adjust / Back out at once
+    "grab_recover_auto": True,
     # A cup (cup_grab.py): the drinking task's handle finder at the last look, the handle pointing
     # left, its window turned within grab_cup_turn_ok_deg (deg, + anticlockwise from above) of
     # facing the arm; Grab ready with its grasp point grab_cup_reach_min_m .. grab_cup_reach_max_m

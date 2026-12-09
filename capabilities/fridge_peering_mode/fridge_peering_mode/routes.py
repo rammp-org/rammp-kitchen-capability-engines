@@ -151,6 +151,30 @@ AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
 
 
+@dataclass(frozen=True)
+class Variant:
+    """One way of following the guided route (plan): its own joints up to `level_from` of the way,
+    the gripper rolled level over `roll_span` more, the route ending `lead_m` short of the pre-look
+    pose along the arm's x (then a straight leg)."""
+
+    name: str
+    level_from: float
+    roll_span: float
+    lead_m: float
+
+
+# the route and its alternatives (recovery: a route the body check refuses, or with no local IK,
+# is replaced by the next before Grab is pressed; each is planned and checked like the first):
+# the guided joints kept longer (offline from run 7's look-at: levelling from 0.5 solves), the roll
+# spread over more of the way, a longer straight leg at the end
+VARIANTS = (
+    Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
+    Variant("guided joints to 50%", 0.5, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
+    Variant("slow roll", DIRECT_LEVEL_FROM, 0.6, PRE_LOOK_LEAD_M),
+    Variant("long leg", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, 0.08),
+)
+
+
 def _wrapped(dq):
     """A joint step with the continuous joints' wrapped to (-pi, pi]."""
     dq = np.array(dq, dtype=float)
@@ -219,6 +243,8 @@ class Route:
     length_m: float = 0.0
     checked: object = None  # the guard's check of path.q (body_layers.PathCheck)
     seconds: float = 0.0  # to plan and check
+    variant: str = VARIANTS[0].name  # the Variant it follows
+    tried: list = field(default_factory=list)  # [(variant, why)] of the ones refused before it
 
 
 def plan(
@@ -231,13 +257,17 @@ def plan(
     checkpoint=lambda: None,
     log=lambda s: None,
     pace: Pace | None = None,
+    variant: Variant | None = None,
 ):
     """The route from joints q0 to the tool pose T_pre_S (arm_mount; module docstring). `lv`: the
     arm chain (level.Level; its "camera" T_cam_G from the tool), T_B_S: arm_mount in the chain's
     base frame, fwd_S the chair's forward axis in arm_mount; `pace` its tool speeds (Pace()'s by
-    default). Pure: nothing moves, nothing is checked against the body (RouteCache does that)."""
+    default); `variant` how the guided route is followed (VARIANTS[0] by default). Pure: nothing
+    moves, nothing is checked against the body (RouteCache does that)."""
     from .base_follow import paced_path
 
+    var = VARIANTS[0] if variant is None else variant
+    lead, level_from, roll_span = var.lead_m, var.level_from, var.roll_span
     t0 = time.monotonic()
     q0 = np.asarray(q0, dtype=float)
     T_cam_G = np.asarray(T_cam_G, dtype=float)
@@ -248,9 +278,9 @@ def plan(
     path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
     tools = lv.cameras(path_q) @ T_cam_G
     fwd_B = np.asarray(T_B_S, dtype=float)[:3, :3] @ np.asarray(fwd_S, dtype=float)
-    reach_x = float(tools[-1, 0, 3]) + PRE_LOOK_LEAD_M
+    reach_x = float(tools[-1, 0, 3]) + lead
     excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
-    out = Route(q0=q0, excess_m=excess)
+    out = Route(q0=q0, excess_m=excess, variant=var.name)
     if excess > DIRECT_DRIVE_MIN_M:
         out.why = (
             f"the pre-look pose is {excess * 100:.0f} cm past the guided route's reach: the "
@@ -260,7 +290,7 @@ def plan(
         return out
     # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
     # shelf in float: the can taken at its foot twisted and fell): it stops short of the pose
-    m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - PRE_LOOK_LEAD_M)))
+    m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - lead)))
     pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3]])
     s_all = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
     total = float(s_all[-1])
@@ -273,7 +303,7 @@ def plan(
     # roll. Up to DIRECT_LEVEL_FROM of the way the guided path's own joints; from there the guided
     # tool's orientation rolled level over the next DIRECT_ROLL_SPAN of the rest, the chain's
     # local IK every FREE_KNOT_M seeded on the guided joints' own step
-    j = max(1, min(int(np.searchsorted(s_all, DIRECT_LEVEL_FROM * total)), m))
+    j = max(1, min(int(np.searchsorted(s_all, level_from * total)), m))
     knots = [(0.0, q0.copy())]
     for i in range(1, j + 1):
         prev = knots[-1][1]
@@ -288,7 +318,7 @@ def plan(
         sk = s0 + (total - s0) * k / n_k
         p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
         R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
-        f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * DIRECT_ROLL_SPAN))
+        f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * roll_span))
         R_k = Slerp([0.0, 1.0], Rotation.from_matrix([R_p, rolled(R_p)]))(f).as_matrix()
         seed = q + (pq_at(sk) - pq_at(sp))
         got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, seed)

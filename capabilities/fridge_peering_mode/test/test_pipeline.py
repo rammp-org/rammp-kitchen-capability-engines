@@ -381,11 +381,13 @@ def fail_after_moving(arm, ctx):
 
 
 def test_a_grasp_that_fails_after_moving_reverses_to_the_pre_look_holds_then_backs_out():
+    """The gripper empty and the arm back at the look after Back out: shelf view's choice again,
+    not home and a new start (reviewer 12-09: ~20 s)."""
     io = FakeIo(buttons=[(0.3, BACK_OUT)])
     r = rig(strategy=Strategy(grasp=fail_after_moving), io=io)
     route = prepared(r)
     got = r.a.grab(CAN)
-    assert got == {"ended": "exit", "why": "grab_failed"}
+    assert got == {"ended": "back"}
     held = [(t, sc) for t, sc in io.screens if sc.phase == pl.HELD]
     assert held[0][1].message == "the gripper met something (14 N): Retry or Back out"
     # held at the pre-look (its own path reversed) before the choice, then the route back
@@ -465,7 +467,9 @@ def test_adjust_drives_the_chair_with_the_guide_then_retries_from_there(monkeypa
         return real(item, front, cfg, arm, ctx, log, env)
 
     strat.grasp = grasp_seen
-    r = rig(monkeypatch, strategy=strat, io=io, base=True)
+    # the hold's Adjust itself (recovery off: with it on, the drive starts with no press:
+    # test_recovery)
+    r = rig(monkeypatch, strategy=strat, io=io, base=True, cfg={"grab_recover_auto": False})
     monkeypatch.setattr(r.a.pipeline, "_back_off", lambda *a: True)
     prepared(r)
     drives = []

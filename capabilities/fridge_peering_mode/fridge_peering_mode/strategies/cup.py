@@ -61,8 +61,9 @@ class CupStrategy:
 
     route = CUP
 
-    def __init__(self, libs=None, world=None, execute=True, **_):
+    def __init__(self, libs=None, world=None, execute=True, robot_description=None, **_):
         self.libs, self.world, self.execute = libs, world, bool(execute)
+        self.robot_description = robot_description
         self.wrist = None  # the newest GrabEnv's wrist (warm's or grasp's)
         self._lock = threading.Lock()
         self._started = False
@@ -151,6 +152,17 @@ class CupStrategy:
             raise GrabRefused(str(e)) from e
         return {**out, "motion_route": out.get("route"), "route": self.route,
                 "item_id": item.item_id}  # fmt: skip
+
+    # ---------------------------------------------------------------- recovery's reach model
+
+    def feasible_at(self, item, front, cfg, env=None) -> tuple:
+        """(ok, why): some arm shape takes the cup by its handle where `item` is, as the arm would
+        see it with the chair driven (the item and the front moved): cup_grab.feasible, the grab's
+        own checks without the camera and cuRobo's plan. recovery.py's drive search asks it."""
+        cfg = {**PARAMS, **cfg}
+        urdf = self.robot_description() if self.robot_description is not None else None
+        above = None if env is None else env.above
+        return cup_grab.feasible(item, front, cfg, above, urdf=urdf, libs=self.libs)
 
 
 def make(**deps) -> CupStrategy:

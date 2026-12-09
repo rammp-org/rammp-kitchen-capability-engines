@@ -262,6 +262,7 @@ params:
   grab_can_height_frac: 0.6
   grab_refine_tol_m: 0.05
   grab_refine_debug_dir: /tmp/fpm_refine
+  grab_recover_auto: true
   grab_cup_lift_m: 0.02
   grab_cup_turn_ok_deg: [-5.0, 35.0]
   grab_cup_reach_min_m: 0.6
