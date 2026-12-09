@@ -313,7 +313,9 @@ PARAMS = {
     "obstacle_cabinet_top_m": 0.06,
     "obstacle_cabinet_front_m": 0.0545,
     "door_hinge_side": "left",
-    "door_open_deg": 95.0,
+    # demo 12-09 (Alex: "fridge door constantly stopping me ... this space is always free"): the
+    # door modelled folded flat back (180), out of every approach; 95 was its measured opening
+    "door_open_deg": 180.0,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,
