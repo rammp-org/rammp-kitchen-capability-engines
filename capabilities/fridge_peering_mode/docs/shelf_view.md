@@ -183,7 +183,11 @@ hooks in `node.py` and `shelf_view._grab`.
     arm than the grab reaches) and the chair's room, at most `approach_base_max_m` (0.40).
   - Contact: where the arm, its joints held, comes within `approach_corridor_clear_m` of the
     fridge's boxes (`approach.ride_check` on the sim, 1 cm steps, to 3 cm past where it stops;
-    the user and the seat by the body check's distances, below). There `chair_fence.allowed_speed` caps the speed by the
+    the user and the seat by the body check's distances, below), or where the grab's planner
+    would refuse to start from the held joints (`shelf_grab.start_check`: cuRobo's spheres
+    `world_padding` + 5 mm off the boxes the grab gives it, the shelves under and over the item
+    included; the spheres reach up to ~5 cm past the gripper's hull, twin 12-08: the hull 49 mm
+    over the shelf, cuRobo's start 15 mm into it). There `chair_fence.allowed_speed` caps the speed by the
     distance left, its lag (odometry's age and the twist in flight) and `MARGIN_COLLISION_M`, so
     it stops short even if the twist is its last. Under that clamp `chair_fence.ramp_speed`
     slows the command down ahead of it, so the chair eases into the stop instead of being cut
@@ -226,7 +230,9 @@ hooks in `node.py` and `shelf_view._grab`.
   - the intermediate (`approach.corridor`): IK every 2 cm along the line, each step continuous and
     within the 180-deg guard;
   - the ride (`approach.ride_check`): the line's end joints held while the chair closes in, every
-    1 cm of `b`, against the fridge's boxes moved `b` toward the arm.
+    1 cm of `b`, against the fridge's boxes moved `b` toward the arm, and in cuRobo's spheres
+    against the grab's own world (`shelf_grab.start_check`), so the chair never stops where the
+    grab's first plan would be refused.
     Every configuration needs `approach_corridor_clear_m` (0.02 m) from every box, the door
     included. A failure refuses the grab; nothing has moved.
 - **Every arm move is body-checked** (`move_guard`: the session runs on a `GuardedArm`). Its whole

@@ -9,6 +9,7 @@ import math
 import sys
 import types
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -913,3 +914,95 @@ def test_the_guarded_push_fails_on_12N_before_its_last_3cm_and_runs_through_with
     got = move(arm, path, None, 0.03, "push", print)
     assert "arrived_early" not in got and state["arrived_early"] is False
     assert any("reached its end" in m for m in logs)
+
+
+# ------------------------------------------------------------------ the drive-in's stop, the grab
+# Twin 12-08, 336f671, 25-chair-drive: the can (bottom estimated 0.364, true 0.354), the front
+# 0.969 m out before the drive-in, the arm holding the line's end joints while the chair drove 39.1
+# cm in. The ride check (true size, the fridge's boxes, no shelves) said "clear to 43 cm"; the twin
+# measured the gripper's hull 48.6 mm from the real shelf; cuRobo refused the grab's start: "start
+# collides with fridge_peering_shelf_under (15 mm)" (its spheres into the padded box).
+URDF_TEXT = (Path(__file__).parent / "gen_1_5_arm.urdf").read_text()
+RIDE_FRONT = {**FRONT, "origin": np.array([0.969, 0.0, 0.277])}
+RIDE_CAN = item(
+    "can", depth=0.25, lateral=-0.06, bottom=0.364 - 0.277, size=(0.066, 0.066, 0.115),
+    front=RIDE_FRONT,
+)  # fmt: skip
+RIDE_HOLD = np.array([0.1644, -0.8040, 3.0090, -2.2344, -0.5465, 0.0297, 1.9710])
+
+
+def test_the_grabs_start_check_is_curobos_refusal_of_the_twins_drive_in_stop():
+    start = sg.start_check(RIDE_CAN, RIDE_FRONT, CFG, None, URDF_TEXT, N)
+    need = sg.CUROBO_PADDING_M + sg.CUROBO_START_SLACK_M
+    g, why = start(RIDE_HOLD, 0.391)
+    # the spheres 14 mm into the shelf padded by world_padding (cuRobo said 15), 19 short of need
+    assert g + need - sg.CUROBO_PADDING_M == pytest.approx(-0.0144, abs=0.002)
+    assert "arm_robotiq_85_base_link vs fridge_peering_shelf_under" in why
+    # 30 cm in the base link's ring is still outside the shelf's front: cuRobo starts from there
+    assert start(RIDE_HOLD, 0.30)[0] > 0.015
+    # the true size at 39.1 cm: 39 mm over the estimated shelf (the twin: 48.6 over the real one,
+    # 1 cm lower): the two disagree by the spheres' 53 mm reach past the hull across the jaw
+    from fridge_peering_mode import pre_grasp as pg
+
+    true = pg.Spheres(URDF_TEXT, pg.TRUE_SIZE, buffer=0.0)
+    moved = {**RIDE_FRONT, "origin": RIDE_FRONT["origin"] - 0.391 * N}
+    shelf = sg.shelf_boxes(replace(RIDE_CAN), moved, CFG)
+    assert pg.clearance(true, RIDE_HOLD, shelf)[0] == pytest.approx(0.0395, abs=0.002)
+
+
+def _ride_views(cfg=None, arm=None):
+    from fridge_peering_mode import base_follow as bf
+
+    a = object.__new__(bf.ApproachViews)
+    a._own_cfg = {**CFG, **(cfg or {})}
+    a._v = types.SimpleNamespace(
+        _front=RIDE_FRONT,
+        _cfg={},
+        _arm=arm or types.SimpleNamespace(robot_description=lambda: URDF_TEXT),
+    )
+    a.min_clear, a._log, a.warned = 0.02, types.SimpleNamespace(), []
+    a._log.warning = a.warned.append
+    return a
+
+
+def test_the_drive_in_stops_where_the_grabs_planner_starts():
+    """The ride check with the grab's start in it: the chair stops at 32 cm, not 40, and with
+    chair_fence's 3 cm margin short of that, cuRobo's spheres 2.3 cm off the padded shelf."""
+    from fridge_peering_mode import approach as ap
+    from fridge_peering_mode import chair_fence as cf
+
+    a = _ride_views()
+    true_size = lambda q, b: (0.04, "the fridge, true size")  # noqa: E731 -- clear all the way
+    ride = ap.ride_check(RIDE_HOLD, 0.43, a._with_grab_start(RIDE_CAN, N, None)(true_size), 0.02)
+    assert ride.why.startswith("arm_robotiq_85_base_link vs fridge_peering_shelf_under")
+    assert "cuRobo's spheres" in ride.why and ride.b_max == pytest.approx(0.32)
+    b_stop = ride.b_max - cf.MARGIN_COLLISION_M  # base_follow._session's b_goal
+    start = sg.start_check(RIDE_CAN, RIDE_FRONT, CFG, None, URDF_TEXT, N)
+    assert start(RIDE_HOLD, b_stop)[0] + sg.CUROBO_START_SLACK_M == pytest.approx(0.023, abs=0.002)
+    # where the grab's start passes, the true-size figure stands
+    assert a._with_grab_start(RIDE_CAN, N, None)(true_size)(RIDE_HOLD, 0.0) == (
+        0.04,
+        true_size(0, 0)[1],
+    )
+
+
+def test_the_ride_check_is_true_size_alone_without_a_grab_or_a_robot_model():
+    true_size = lambda q, b: (0.04, "the fridge")  # noqa: E731
+    view = _ride_views({"grab_mode": "view"})._with_grab_start(RIDE_CAN, N, None)
+    assert view(true_size) is true_size
+    mug = _ride_views()._with_grab_start(item("mug"), N, None)
+    assert mug(true_size) is true_size
+
+    def no_model():
+        raise RuntimeError("no robot_description")
+
+    a = _ride_views(arm=types.SimpleNamespace(robot_description=no_model))
+    assert a._with_grab_start(RIDE_CAN, N, None)(true_size) is true_size
+    assert a.warned and "true size only" in a.warned[0]
+
+
+def test_the_grab_pushes_the_boxes_its_start_check_models():
+    world = World()
+    grab(CAN, world=world)
+    ((_, names),) = world.pushed
+    assert names == [b["name"] for b in sg.curobo_boxes(CAN, at(CAN), CFG)]

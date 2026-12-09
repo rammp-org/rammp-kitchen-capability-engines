@@ -743,6 +743,9 @@ class ApproachViews:
         # chair (its joints held at the line's end) as the chair drives in to b_max
         q_back = np.asarray(arm.raw_joints(), dtype=float)  # the look-at: where back returns
         b_ride = b_max + cf.MARGIN_COLLISION_M  # past where it stops: a chair's overrun checked too
+        # the ride also stops where the grab's planner would refuse to start from (its spheres in
+        # the grab's own world, shelves included): the grab starts from the joints the ride holds
+        ride_clear = self._with_grab_start(item, fwd, above)
         check = SimCorridor(
             v._front,
             self._cfg,
@@ -759,7 +762,9 @@ class ApproachViews:
             c = ap.corridor(line, 0.0, self.p, check.ik, check.clearance, self.min_clear, b_max=0.0)
             line_ok = c.ok and c.s_max >= line.s_end - 0.005
             if line_ok:
-                ride = ap.ride_check(c.joints[-1][1], b_ride, check.clearance, self.min_clear)
+                ride = ap.ride_check(
+                    c.joints[-1][1], b_ride, ride_clear(check.clearance), self.min_clear
+                )
         finally:
             check.close()
         log.info(
@@ -808,7 +813,9 @@ class ApproachViews:
                 forearm_goal_m=self.guard.forearm_goal_m,
             )
             try:
-                ride = ap.ride_check(planned.q[-1], b_ride, check.clearance, self.min_clear)
+                ride = ap.ride_check(
+                    planned.q[-1], b_ride, ride_clear(check.clearance), self.min_clear
+                )
             finally:
                 check.close()
         # where the chair stops: the gripper at the pre-grasp distance, or as near it as the
@@ -1463,6 +1470,44 @@ class ApproachViews:
             )
 
         return ap.chair_window(ok_at, room, self.p)
+
+    def _with_grab_start(self, item, fwd, above):
+        """clearance(q, b) -> the ride check's clearance(q, b): the true-size one (SimCorridor's),
+        or less where the grab's planner would refuse to start from q with the chair b in:
+        shelf_grab.start_check (cuRobo's spheres in the world the grab gives it, the shelves under
+        and over the item included), counted as the corridor's min_clear when it just passes. The
+        two disagree by up to the spheres' reach past the gripper's hull (twin 12-08, 336f671:
+        the hull 49 mm over the shelf, the spheres 15 mm into it, cuRobo refused the start).
+        Without a grab (grab_mode "view", an item it has no grab for) or a robot model: the
+        true-size one alone (the grab's planner still refuses a start in collision)."""
+        if self._cfg.get("grab_mode") != "grasp":
+            return lambda clearance: clearance
+        from . import shelf_grab
+
+        if shelf_grab.route_of(item) is None:
+            return lambda clearance: clearance
+        try:
+            start = shelf_grab.start_check(
+                item, self._v._front, self._cfg, above, self._v._arm.robot_description(), fwd
+            )
+        except Exception as exc:  # noqa: BLE001 -- the true-size check still runs
+            self._log.warning(
+                f"approach: the ride check can't model the grab's start in cuRobo's spheres "
+                f"({exc!r}): true size only"
+            )
+            return lambda clearance: clearance
+
+        def wrap(clearance):
+            def both(q, b):
+                d, where = clearance(q, b)
+                g, why = start(q, b)
+                if g + self.min_clear < d:
+                    return g + self.min_clear, why
+                return d, where
+
+            return both
+
+        return wrap
 
     def _grab_here(self, item, fwd, b, recorder=None):
         """The last look (the wrapped Views' refine_item, when it has one), then its grab

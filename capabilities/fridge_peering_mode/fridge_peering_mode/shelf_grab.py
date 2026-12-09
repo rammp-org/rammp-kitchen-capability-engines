@@ -39,11 +39,17 @@ Our item is not the input either PR was tuned on, so the mapping is ours (docs/s
 The planner's world: the fridge's carcass, cabinet and door (obstacles.py) plus the shelf under the
 item and the one over it (shelf_boxes), each shelf in cuRobo's world lowered / raised by
 curobo_shelf_clear_m (cuRobo's gripper spheres reach past the hull, as collision_world's sphere
-compensation says). The take-out's in-fridge lines (in, lift, the planned
+compensation says; curobo_boxes). The take-out's in-fridge lines (in, lift, the planned
 withdrawal) are also checked in PyBullet against the true-size boxes (collision_world
 .check_local_path, its own gate), with the fingers at the opening they reach in with and closed, as
 #146's cavity take-out checks them (not fully open: open, the lower fingertip reads 5.7 mm into the
 shelf at the brim). #142's push and raise are streamed: checked as predicted at true size.
+
+start_check(): cuRobo's start-state test for the grab, on joints the arm will hold when the grab
+starts: the drive-in's ride check stops the chair where it passes, so the grab's planner never
+starts in collision with the world the grab gives it (twin 12-08, 336f671: the chair stopped 39 cm
+in, the gripper's hull 49 mm over the shelf, and cuRobo refused the start, its gripper spheres
+15 mm into the padded shelf under the can).
 
 can_reach(): the "Grab ready" check (geometry only, no arm): the class has a grab, the grasp point
 is at most reach_max_m from the arm's base and it (the take-out: its nearest pre-grasp, 0.15 m back)
@@ -124,6 +130,13 @@ PARAMS = {
     "grab_can_height_frac": 0.6,
 }
 GRAB_MODES = ("grasp", "view")
+# cuRobo's start-state test (RAMMP-CuRobo planner._colliding_boxes): a start is refused when one of
+# its spheres (pre_grasp.SPHERES, with their buffer) reaches into a box grown by the planner's
+# world_padding (RAMMP-CuRobo's default; gen_1_5's layers say padding_assumed_m 0.02). start_check
+# wants the spheres this much clear of it as well (the driver's hold, odometry between ticks); the
+# chair's own overrun is chair_fence.MARGIN_COLLISION_M of travel on top
+CUROBO_PADDING_M = 0.02
+CUROBO_START_SLACK_M = 0.005
 
 
 class GrabRefused(Exception):
@@ -518,6 +531,59 @@ def shelf_boxes(item, front, cfg, above=None, clear=0.0) -> list:
     return out
 
 
+def curobo_boxes(item, front, cfg, above=None) -> list:
+    """The boxes the grab gives cuRobo (unpadded: the planner pads them): the fridge's and the
+    shelves', each shelf moved grab_curobo_shelf_clear_m away from the item."""
+    from .obstacles import fridge_boxes
+
+    clear = float(cfg["grab_curobo_shelf_clear_m"])
+    return fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, clear)
+
+
+@lru_cache(maxsize=2)
+def _spheres(urdf: str):
+    from .pre_grasp import Spheres
+
+    return Spheres(urdf)
+
+
+def start_check(item, front, cfg, above, urdf: str, forward):
+    """check(q, b) -> (m, where): how far cuRobo's spheres (pre_grasp.SPHERES, the gripper locked
+    open, with their buffer) at joints q are past what its start-state test for this grab needs:
+    CUROBO_PADDING_M + CUROBO_START_SLACK_M off the grab's boxes (curobo_boxes, as grab_selected
+    pushes them), the boxes moved b along `forward` toward the arm (the chair driven b). Negative:
+    cuRobo would refuse the grab's first plan from q, INVALID_START_STATE_WORLD_COLLISION. The
+    spheres reach well past the gripper's hull (pre_grasp.TRUE_SIZE: the base link's ring 45 mm out
+    across the jaw), so this is not the true-size clearance; it is the planner's verdict."""
+    from .pre_grasp import box_distance
+
+    sph = _spheres(urdf)
+    boxes = curobo_boxes(item, front, cfg, above)
+    u = np.asarray(forward, dtype=float)
+    need = CUROBO_PADDING_M + CUROBO_START_SLACK_M
+    held = {}
+
+    def check(q, b):
+        key = tuple(np.round(np.asarray(q, dtype=float), 9))
+        if key not in held:
+            held.clear()  # the ride check holds one q
+            held[key] = sph.centres(q)
+        c = held[key]
+        best, where = math.inf, ""
+        for box in boxes:
+            moved = {**box, "position": (np.asarray(box["position"], float) - b * u).tolist()}
+            d = box_distance(moved, c) - sph.radii
+            i = int(np.argmin(d))
+            if d[i] < best:
+                best, where = float(d[i]), f"{sph.links[i]} vs {box['name']}"
+        return best - need, (
+            f"{where} {best * 1000:.0f} mm in cuRobo's spheres (the grab's start needs "
+            f"{need * 1000:.0f}: world_padding + {CUROBO_START_SLACK_M * 1000:.0f})"
+        )
+
+    return check
+
+
 # ------------------------------------------------------------------ the grab (their code)
 
 
@@ -581,8 +647,6 @@ def grab_selected(
     refused after the arm moved (it holds there); a cancel (Cancelled) and the arm's own errors
     propagate as they are. `presolve`: the can's pre-grasp IK (presolve_pres, in its own process,
     by default with the real libraries; None with injected `libs`: theirs, in this one)."""
-    from .obstacles import fridge_boxes
-
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
@@ -598,10 +662,7 @@ def grab_selected(
     if moved:
         log(f"grab: {moved}")
     route = route_of(item)
-    clear = float(cfg["grab_curobo_shelf_clear_m"])
-    if world is not None and not world.push(
-        fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, clear), "grab"
-    ):
+    if world is not None and not world.push(curobo_boxes(item, front, cfg, above), "grab"):
         raise GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
     base_ok()
     ctx.checkpoint()
@@ -837,11 +898,9 @@ def pre_scene(item, front, cfg, above) -> dict:
     moved grab_curobo_shelf_clear_m), the true-size ones for the streamed push and raise."""
     from .obstacles import fridge_boxes
 
-    body = fridge_boxes(front, cfg)
-    clear = float(cfg["grab_curobo_shelf_clear_m"])
     return {
-        "goal_boxes": body + shelf_boxes(item, front, cfg, above, clear),
-        "path_boxes": body + shelf_boxes(item, front, cfg, above, 0.0),
+        "goal_boxes": curobo_boxes(item, front, cfg, above),
+        "path_boxes": fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.0),
         "path_clear_m": PATH_CLEAR_M,
         "clear_m": PRE_CLEAR_M,
         "keep": PRE_KEEP,
