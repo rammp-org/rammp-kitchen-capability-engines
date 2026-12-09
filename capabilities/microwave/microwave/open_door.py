@@ -167,14 +167,16 @@ VIEW_AT_JOINTS_DEG = 20.0  # ... with every joint this close to the view pose's 
 # arm folded the other way (J1 -105, toward the user), and every plan seeded from it put the forearm in the lap
 
 # --- push-open (after the swing): let go, up and back, over to the inside of the door, down, push it further open ---
+VIEW_MOVE_FASTER = 1.25  # the move to the view pose runs this much faster than the other free moves (12-09, the user:
+#   a little faster; 0.75 x cuRobo's speed at CUROBO_SPEED 0.6 -- too fast for every move on 12-03, asked for this one)
 PUSH_OPEN_SWING_DEG = 50  # the swing before the push-open
 PUSH_CLEAR_TRY_M = (
-    0.08,
     0.065,
     0.05,
 )  # after letting go, cuRobo lifts the hand to cross the door with its fingertips
 #   (pointing down) this far over the door top, the first that plans (12-03: was 5 / 3.75 / 2.5 cm, half of 11-02's
-#   10 cm; the hand hit the door's top edge dropping in behind it); the door top is a depth-fit estimate ...
+#   10 cm; the hand hit the door's top edge dropping in behind it; then 8 / 6.5 / 5; 12-09, the user: a little lower
+#   than 8); the door top is a depth-fit estimate ...
 PUSH_BACK_M = 0.08  # first, before going up, straight back this far from the handle, level, along the open door's
 #   outward normal (toward where the swing came from), the hand held: the open fingers come off the handle bar
 PUSH_BEHIND_DOOR_M = 0.08  # then the tool goes down this far behind the door's inner face, at the handle (12-03: was
@@ -442,10 +444,10 @@ def _plan_push_open(ai, door, ee, q, loud=False):
     return None, None, f"push-open: none of {len(whys)} variants passes every move (first: {whys[0]})"
 
 
-# (tilt deg, clearance m) of the push-open variant that last passed _plan_push_open; to start with, the one that
-# passed on gen_1_5 (12-08): straight down (0 deg) found no joints for 'up and back' at any clearance, and a node's
-# first open after a restart asked those three first (12-09 05:08: 4 s more holding the hand at the handle)
-PUSH_LAST_VARIANT = (30, 0.08)
+# (tilt deg, clearance m) of the push-open variant that last passed _plan_push_open; to start with, the tilt that
+# passed on gen_1_5 (12-08, at 8 cm): straight down (0 deg) found no joints for 'up and back' at any clearance, and a
+# node's first open after a restart asked those three first (12-09 05:08: 4 s more holding the hand at the handle)
+PUSH_LAST_VARIANT = (30, PUSH_CLEAR_TRY_M[0])
 PUSH_REUSE_PLANS = True  # after the swing, the push-open's plans made before the grasp run again where they still fit
 PUSH_REUSE_HAND_M = 0.025  # ... the swing left the hand this close to where they start (12-07/08: 0.1 to 2.0 cm),
 PUSH_REUSE_SHORT_M = 0.01  # ... and no more than this further out from the door than that (the kept moves turn the hand
@@ -1009,7 +1011,14 @@ def _view_step(view_only, mock, ai, scene, rb, execute):
     try:
         moved = (
             # from wherever the arm was left, a start under the floor too
-            dc.checked_curobo_move(ai, q_view, "to view pose", keep_shape=False, from_under_floor=True)
+            dc.checked_curobo_move(
+                ai,
+                q_view,
+                "to view pose",
+                speed_scale=rammp_arm.GO_TO_SPEED_SCALE * VIEW_MOVE_FASTER,
+                keep_shape=False,
+                from_under_floor=True,
+            )
             if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
             else ai.go_to_joint_config(q_view, "to view pose")
         )

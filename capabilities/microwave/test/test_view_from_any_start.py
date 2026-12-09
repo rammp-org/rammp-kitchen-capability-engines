@@ -118,6 +118,8 @@ def test_both_view_steps_may_start_under_the_floor(monkeypatch, step):
     }
     if step is od._view_step:
         assert step(False, False, arm, *sim.make_sim(), True) is False
+        # the open's, a little faster than the other free moves (12-09)
+        assert asked.pop("speed_scale") == pytest.approx(od.rammp_arm.GO_TO_SPEED_SCALE * od.VIEW_MOVE_FASTER)
     else:
         assert step(arm, True) == ""
     assert asked == {"keep_shape": False, "from_under_floor": True}
