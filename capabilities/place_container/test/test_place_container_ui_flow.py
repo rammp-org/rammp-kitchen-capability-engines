@@ -642,3 +642,52 @@ def test_placed_but_not_back_at_the_start_is_said_not_retried():
     said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
     assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
     assert pui.placed_message(None) == pui.PLACED
+
+
+# -- which rule orders the spots: the microwave's where it is seen (the kitchen counter), the preferred spot elsewhere
+
+
+def _look_args(make, microwave_points, preferred):
+    """(avoid, prefer) _look_with hands _fuse, with the segmenter seeing the microwave or not."""
+    node, _ = make()
+    node.cfg.update(place_away_from="microwave", place_away_gap=0.15, preferred_spot=preferred)
+    camera = Mock()
+    camera.grab.side_effect = lambda *a, **k: SimpleNamespace(stamp=time.time())
+    camera.object_points.return_value = microwave_points
+    node._fuse = Mock(return_value=SimpleNamespace())
+    node._look_with(SimpleNamespace(camera=camera, checkpoint=lambda: None), None)
+    camera.object_points.assert_called_once_with("microwave")
+    _, avoid, prefer = node._fuse.call_args.args
+    return avoid, prefer
+
+
+def test_where_the_microwave_is_seen_its_rule_orders_the_spots_even_with_a_preferred_spot(make):
+    points = np.array([[0.9, 0.3], [0.95, 0.35]])
+    avoid, prefer = _look_args(make, points, [0.49, -0.17])
+    assert avoid is points and prefer is None
+
+
+def test_where_the_microwave_is_not_seen_the_preferred_spot_orders_them(make):
+    assert _look_args(make, None, [0.49, -0.17]) == (None, (0.49, -0.17))
+
+
+def test_no_preferred_spot_and_no_microwave_the_spots_nearest_the_arm(make):
+    assert _look_args(make, None, [0.0, 0.0]) == (None, None)
+
+
+def test_the_preferred_spot_uses_preferred_reach_and_the_microwave_rule_reach(make):
+    """The feeding spot (0.52 m out) is closer than the counter's reach starts: offered only with preferred_reach."""
+    node, _ = make(mock=False)
+    node.cfg.update(preferred_reach=[0.45, 1.10], reach_filter=False, reach_filter_greedy=True)
+    near = (0.49, -0.17)
+    scene = spots.synthetic_scene()
+    node._hand_exclusion = lambda: ()
+    v_pref = node._fuse([scene], None, near)
+    v_away = node._fuse([scene], np.array([[2.0, 2.0]]), None)
+
+    def r_min(v):
+        ii, jj = np.nonzero(v.free)
+        return float(np.hypot(v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell).min()) if len(ii) else None
+
+    assert r_min(v_away) is None or r_min(v_away) >= 0.70 - 0.01
+    assert r_min(v_pref) is not None and r_min(v_pref) < 0.70
