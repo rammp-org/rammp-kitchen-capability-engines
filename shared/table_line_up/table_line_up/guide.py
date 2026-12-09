@@ -7,9 +7,11 @@ joystick while the scene camera's feed shows where to go; nothing here moves the
 - Measuring: odom3d's 3D objects (/perception/object_detections, boxes in the camera's optical frame at the message's
   stamp, moved into base_link by TF there): the table's box gives its front as ramms_ui_tools' Face (face_from_box,
   the side facing the chair), the item (the food container, or the place spot) is a point on its top.
-- Pinned in odom: each look goes into odom by the chair's wheel odometry when its frame was taken; the median of the
-  last LOOK_MEDIAN_N is the table and the item there, and the chair's pose comes from odom every frame, so the guide
-  follows the chair between looks. Without odom, the last fresh look is the pose.
+- Fixed in odom (the microwave's guide on the chair, 12-09, #173): the table and the item are the median of LOCK_N
+  looks, each moved into odom by the chair's wheel odometry at its frame's stamp; while the chair drives, odometry
+  alone moves them (an outline moved by every look, the estimator's drift, made the chair hard to line up). Once the
+  chair has stood still STILL_S, LOCK_N new looks fix them again (odometry drifts a few cm over a drive). Without
+  odom, the last fresh look is the pose.
 - The goal: the chair square to the table's front, the item at `sweet` in arm_mount (the arm's best reach for the
   task). ParkModel (ramms_ui_tools example 10, a chair that drives and turns, never sideways) turns the chair's offset
   from it into "^ 5 cm forward", "< turn a little left", with hysteresis.
@@ -52,7 +54,10 @@ from ramms_ui_tools.render import Z_LAYER
 
 # The chair's outline in base_link: ramms_ui_tools' Gen1.5 stand-in (as the microwave's guide). Not measured
 FOOTPRINT = Footprint()
-LOOK_MEDIAN_N = 7  # the table and the item in odom: the median of this many last looks
+LOCK_N = 3  # with odom: the table and the item are fixed in odom at the median of this many looks ...
+# ... and taken again (LOCK_N looks) once the chair has stood this still this long (the microwave's guide, 12-09: wheel
+# odometry 2-4 cm off along after a 0.5 m, 45 deg drive; the camera isn't)
+STILL_S, STILL_M, STILL_DEG = 0.6, 0.005, 0.5
 REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the goal is re-taken when that median moves this far ...
 HELD_M, HELD_DEG = (
     0.05,
@@ -103,7 +108,9 @@ PLACE = Task(
     "Place anyway",
     -10.0,
 )
-TOLERANCE = Tolerance(along=0.05, across=0.06, yaw_deg=8.0)  # provisional: one success each; to check on the chair
+# Provisional and loose, as the microwave's guide found on the chair (12-09: a tight box made the chair hard to line
+# up; its opens worked 8 cm to the side): the task's own checks still refuse a bad parking
+TOLERANCE = Tolerance(along=0.06, across=0.08, yaw_deg=8.0)
 
 
 # ---------------------------------------------------------------------------- geometry
@@ -564,11 +571,19 @@ class Guide:
         self.src_size = src_size
         sb = apply(self.T_base_arm, [task.sweet[0], task.sweet[1], 0.0])[0]
         self.sweet_base = (float(sb[0]), float(sb[1]))
-        self.faces, self.items, self.top_z = [], [], None  # in W (odom): (x, y, yaw) / (x, y)
+        self.faces, self.items, self.top_z = (
+            [],
+            [],
+            None,
+        )  # looks toward the next fix, in W (odom): (x, y, yaw) / (x, y)
+        self.fixed = None  # (face (x, y, yaw), item (x, y) or None): the fix in W, moved by odometry alone
+        self.wants_looks = True
+        self._still = None  # (pose, since, looked again): the chair's pose since it last moved
         self.last = None  # (Look, monotonic time)
         self.use_odom = None
         self.model = self.model_face = None
         self.state = None  # the last view's ParkModel state
+        self.parking = None  # the last update's Parking
 
     # -- measurements
     def measured(self, look: Look | None, P: Pose2D | None) -> None:
@@ -579,12 +594,34 @@ class Guide:
         if self.use_odom is None:
             self.use_odom = P is not None
         self.top_z = look.top_z
-        if self.use_odom and P is not None:
+        if self.use_odom and P is not None and self.wants_looks:
             f = look.face.moved(P)
-            self.faces = (self.faces + [(f.x, f.y, f.yaw)])[-LOOK_MEDIAN_N:]
+            self.faces.append((f.x, f.y, f.yaw))
             if look.item is not None:
                 it = P.points([look.item[:2]])[0]
-                self.items = (self.items + [(float(it[0]), float(it[1]))])[-LOOK_MEDIAN_N:]
+                self.items.append((float(it[0]), float(it[1])))
+            if len(self.faces) >= LOCK_N:
+                item = None
+                if self.items:
+                    item = (statistics.median(i[0] for i in self.items), statistics.median(i[1] for i in self.items))
+                self.fixed, self.faces, self.items, self.wants_looks = (_median_pose(self.faces), item), [], [], False
+                if self._still is not None:
+                    self._still = (*self._still[:2], True)  # this still spell is measured
+
+    def watch(self, P: Pose2D | None, now: float) -> None:
+        """The chair's odom pose now: once it has stood still STILL_S since it last moved, look again."""
+        if not self.use_odom or P is None:
+            return
+        s0 = self._still
+        if s0 is None or (
+            math.hypot(P.x - s0[0].x, P.y - s0[0].y) > STILL_M
+            or abs(math.degrees(math.atan2(math.sin(P.yaw - s0[0].yaw), math.cos(P.yaw - s0[0].yaw)))) > STILL_DEG
+        ):
+            self._still = (P, now, False)
+            return
+        if not s0[2] and self.fixed is not None and now - s0[1] >= STILL_S:
+            self.wants_looks, self.faces, self.items = True, [], []
+            self._still = (*s0[:2], True)
 
     def _W(self):
         """(face, item) in W, or (None, None)."""
@@ -593,15 +630,9 @@ class Guide:
         look = self.last[0]
         if not self.use_odom:  # W = base_link at the last look
             return look.face, None if look.item is None else look.item[:2]
-        if not self.faces:
+        if self.fixed is None:
             return None, None
-        x, y, yaw = _median_pose(self.faces)
-        item = None
-        if self.items:
-            item = (
-                statistics.median(i[0] for i in self.items),
-                statistics.median(i[1] for i in self.items),
-            )
+        (x, y, yaw), item = self.fixed
         return replace(look.face, x=x, y=y, yaw=yaw), item
 
     def pose(self) -> Pose2D | None:
@@ -676,10 +707,16 @@ class Guide:
                 out.append((tuple(map(tuple, uv)), closed))
         return tuple(out)
 
-    def view(self) -> View:
+    def view(self, at: Pose2D | None = None) -> View:
+        """The View now. `at`: draw the live outline for the chair at this odom pose (the shown camera frame's, so it
+        moves with the image, not ahead of it), keeping the words as the last update left them."""
         model = self._ensure_model()
-        pose = self.pose() if model is not None else None
-        parking = Parking(NO_POSE, footprint=FOOTPRINT) if model is None else model.update(pose, self.clock())
+        if at is not None and model is not None and self.parking is not None:
+            pose, parking = at, self.parking
+        else:
+            pose = self.pose() if model is not None else None
+            parking = Parking(NO_POSE, footprint=FOOTPRINT) if model is None else model.update(pose, self.clock())
+            self.parking = parking
         self.state = parking.state
         if model is None:
             return View(parking, (), None, None, None)

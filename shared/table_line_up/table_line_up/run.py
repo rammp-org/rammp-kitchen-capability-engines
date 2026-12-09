@@ -104,8 +104,10 @@ def run(
     lock = threading.Lock()  # the guide is read on the feed's thread every frame and fed looks on this one
 
     def frame(_now):
+        src = feed.source  # the Image on screen: the outline drawn for the chair where it was then
+        at = odom(_stamp(src)) if g.use_odom and src is not None else None
         with lock:
-            return G.overlay(g.view(), task)
+            return G.overlay(g.view(at=at) if at is not None else g.view(), task)
 
     feed.set_overlay(frame)
     feed.start()
@@ -119,8 +121,9 @@ def run(
             if now - beat >= BEAT_S:
                 ctx.progress("line_up", 0.0, "lining up the chair")
                 beat = now
+            g.watch(odom(), time.monotonic())  # still long enough: look again (odometry drifts over a drive)
             m = latest.get("obj")
-            if m is not None and m is not last_obj:
+            if m is not None and m is not last_obj and (g.use_odom is None or g.wants_looks):
                 last_obj, st = m, _stamp(m)
                 objs = [
                     dict(
