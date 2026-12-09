@@ -653,14 +653,14 @@ def test_drive_in_without_limits_is_ready_once_still_where_the_grab_reaches():
 
 
 def test_drive_in_auto_grab_holds_the_chair_in_the_window_and_grabs_once_still():
-    # Alex 12-09: one Grab press; the chair driven into the window is held there and grabs
+    # With limits=True (fenced), the chair driven into the window is held there and grabs
     d = ap.ChairDrive(
         (0.0, 0.0, 0.0),
         0.40,
         0.20,
         0.03,
         b_need=0.08,
-        limits=False,
+        limits=True,
         auto_grab=True,
         grab_range=0.10,
     )
@@ -674,10 +674,33 @@ def test_drive_in_auto_grab_holds_the_chair_in_the_window_and_grabs_once_still()
     assert all(r[2] == 0.0 for r in rows if r[1] >= 0.13 and r[0] > grabs[0][0] - 1e-9)
 
 
+def test_drive_in_auto_grab_without_limits_never_brakes_forward_and_grabs_on_release():
+    # Alex 12-09: with limits=False, never brake forward driving; grab once user lets go in window
+    d = ap.ChairDrive(
+        (0.0, 0.0, 0.0),
+        0.40,
+        0.20,
+        0.03,
+        b_need=0.08,
+        limits=False,
+        auto_grab=True,
+        grab_range=0.10,
+    )
+    # While pushing forward even inside the window (b=0.18), v matches stick_twist with zero braking
+    tk = d.tick(0.05, (0.0, 0.6), 0, (0.18, 0.0, 0.0), 0.0)
+    assert tk.v == pytest.approx(ap.stick_twist(0.0, 0.6, 0)[0], abs=1e-12)
+    assert not d.holding and not tk.grab_now
+    # Once user releases the stick and chair is still in window, grab_now fires
+    d.v_meas = 0.0
+    tk = d.tick(0.05, (0.0, 0.0), 0, (0.18, 0.0, 0.0), 0.0)
+    assert d.holding and tk.grab_now
+
+
 def test_drive_in_auto_grab_pulled_back_leaves_the_window_and_no_window_never_grabs():
-    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, 0.20, 0.03, b_need=0.08, limits=False, auto_grab=True)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, 0.20, 0.03, b_need=0.08, limits=True, auto_grab=True)
     d.tick(0.05, (0.0, 0.5), 0, (0.20, 0.0, 0.0), 0.0)
     assert d.holding
+    d.v_meas = 0.0
     tk = d.tick(0.05, (0.0, -1.0), 0, (0.20, 0.0, 0.0), 0.0)
     assert not d.holding and tk.v < 0.0 and not tk.grab_now
     # contact before the grab reaches: no window

@@ -81,7 +81,9 @@ CARRY_JOINT_SPEED_RAD_S = 0.4  # the carry's joint line (no cuRobo plan): its la
 # hold a drink) stays at CARRY_JOINT_SPEED_RAD_S. The tool's CARRY_SPEED_MPS holds for both
 CARRY_JOINT_SPEED_CLOSED_RAD_S = 0.65
 CARRY_YAW_TRIES = 5  # each of the carry's level searches tries this many turns, nearest first
-CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
+CARRY_CENTRED_S = (
+    0.25  # the stick centred this long, the arm at its carry pose: driving handed back
+)
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
 DEEPER_LOOKAT_M = (
     0.01  # a tied look-at is gone back to when the chair goes this much deeper from it
@@ -299,6 +301,34 @@ LINE_DT_S = 0.02  # a joint path built here has a point this often (cuRobo's int
 LINE_JOINT_RAD_S = 0.5  # ... and no joint faster than this (the line, the way back along a path)
 
 
+PACE_RAMP_S = 1.0  # paced_path: from rest to its limits (and back) over this, min-jerk shaped
+PACE_SMOOTH_S = 0.10  # zero-phase Gaussian smoothing sigma (s): kills knot-corner accel/jerk
+FORCE_HOLD_TICKS = (
+    3  # consecutive ticks above force_stop before halting (ignores 1-tick wrench jitter)
+)
+
+
+def _smooth_joints(q: np.ndarray, t: np.ndarray, q0: np.ndarray, q1: np.ndarray) -> np.ndarray:
+    """Zero-phase Gaussian smoothing of joint samples `q` on uniform grid `t` with exact endpoints.
+    Eliminates piecewise-linear knot-corner acceleration/jerk spikes without exceeding peak."""
+    if PACE_SMOOTH_S <= 0.0 or len(q) < 5:
+        return q
+    dt_eff = float(t[1] - t[0])
+    rad = max(1, int(round(3.0 * PACE_SMOOTH_S / max(dt_eff, 1e-4))))
+    k = np.arange(-rad, rad + 1, dtype=float)
+    w = np.exp(-0.5 * (k * dt_eff / PACE_SMOOTH_S) ** 2)
+    w /= w.sum()
+    pad = np.vstack([np.repeat(q[:1], rad, axis=0), q, np.repeat(q[-1:], rad, axis=0)])
+    q_sm = np.column_stack([np.convolve(pad[:, j], w, mode="valid") for j in range(q.shape[1])])
+    e0, e1 = q0 - q_sm[0], q1 - q_sm[-1]
+    z = np.linspace(0.0, 1.0, len(q))
+    return (
+        q_sm
+        + np.outer((1.0 - z) ** 3 * (1.0 + 3.0 * z + 6.0 * z * z), e0)
+        + np.outer(z**3 * (1.0 + 3.0 * (1.0 - z) + 6.0 * (1.0 - z) ** 2), e1)
+    )
+
+
 def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
     """Joints `qs` at path parameter `u` (non-decreasing; repeats dropped) as one JointPath of
     `duration` s, at rest at both ends: u(t) min-jerk, each joint linear in u between two points
@@ -313,13 +343,11 @@ def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
     tau = t / T
     s = u[0] + (u[-1] - u[0]) * (10 * tau**3 - 15 * tau**4 + 6 * tau**5)
     q = np.column_stack([np.interp(s, u, qs[:, j]) for j in range(qs.shape[1])])
+    q = _smooth_joints(q, t, qs[0], qs[-1])
     q[0], q[-1] = qs[0], qs[-1]
     qd = np.gradient(q, t, axis=0)
     qd[0] = qd[-1] = 0.0
     return JointPath(True, "", t, q, qd)
-
-
-PACE_RAMP_S = 1.0  # paced_path: from rest to its limits (and back) over this, min-jerk shaped
 
 
 def paced_path(qs, u, ramp_s: float = PACE_RAMP_S, dt: float = LINE_DT_S):
@@ -353,6 +381,7 @@ def paced_path(qs, u, ramp_s: float = PACE_RAMP_S, dt: float = LINE_DT_S):
     )
     s = u[0] + s
     q = np.column_stack([np.interp(s, u, qs[:, j]) for j in range(qs.shape[1])])
+    q = _smooth_joints(q, t, qs[0], qs[-1])
     q[0], q[-1] = qs[0], qs[-1]
     qd = np.gradient(q, t, axis=0)
     qd[0] = qd[-1] = 0.0
@@ -979,6 +1008,8 @@ def _auto_grab_text(item, tk, b0) -> tuple:
         )
     if tk.holding:
         return f"Grabbing the {item.cls}", "Hold still: grabbing.", 1.0
+    if lo <= b <= hi:
+        return "In range: let go to grab", f"Let go of the joystick to grab the {item.cls}.", 1.0
     go, most = max(lo - b, 0.0), max(hi - b, 0.0)
     frac = min(max((b - b0) / (lo - b0), 0.0), 1.0) if lo > b0 else 1.0
     return (
@@ -1863,23 +1894,35 @@ class ApproachViews:
         )
         self._run(path, label, "back-out")
 
-    def _wheels_back(self, f, item, done, home=False, front=None, remaining=None):
+    def _wheels_back(
+        self,
+        f,
+        item,
+        done,
+        home=False,
+        front=None,
+        remaining=None,
+        b_start=None,
+        stop_on_done: bool = True,
+    ):
         """The chair backs while the stick is pulled back (y past -approach_deadzone), at
         |y| x approach_base_speed_mps at most, and stops when it is let go; the stick's turn and
-        forward are not used. The arm is held still: no stream (the driver holds its joints).
-        Returns b (the chair's progress from f's anchor, odometry) once done(b, d) is true, d how
-        far it has backed. `home`: braking to stop at f's anchor (b = 0). Stale odometry, losing
-        SHARED or a cancel stop the chair (raises). `remaining(b, d)`: how far (m) it still has to
-        back, shown on the panel and on the UI's back-off guide (io.show_backoff)."""
+        forward are not used (or full stick_twist when drive_limits is False). The arm is held
+        still: no stream (the driver holds its joints). Returns b (the chair's progress from f's
+        anchor, odometry) once done(b, d) is true, d how far it has backed. `home`: braking to stop
+        at f's anchor (b = 0). `stop_on_done`: False hands directly into _carry without braking.
+        Stale odometry, losing SHARED or a cancel stop the chair (raises). `remaining(b, d)`: how
+        far (m) it still has to back, shown on the panel and on the UI's back-off guide."""
         base, p, io, v = self._base, self.p, self._io, self._v
         if base is None or not p.base_enabled:
             return f.chair_progress()
         x0, y0, h0 = f.odom0
         fwd0 = np.array([math.cos(h0), math.sin(h0)])
-        dt, v_cmd, b_start = 1.0 / BACK_RATE_HZ, 0.0, None
+        dt, v_cmd = 1.0 / BACK_RATE_HZ, 0.0
         name = item.cls.capitalize()
         beat = _Beat(io)
         d_front = self._front_m(front) if remaining is not None else None  # at b_start
+        finished = False
         try:
             while True:
                 v._ctx.checkpoint()
@@ -1890,6 +1933,7 @@ class ApproachViews:
                 b = f.b0 + float(np.array([x - x0, y - y0]) @ fwd0)
                 b_start = b if b_start is None else b_start
                 if done(b, b_start - b):
+                    finished = True
                     return b
                 beat(
                     ap.RETREATING,
@@ -1928,7 +1972,8 @@ class ApproachViews:
                 io.show(self._plain(ap.RETREATING, f"{name}: backing out", msg, panel))
                 time.sleep(dt)
         finally:
-            base.stop()
+            if not (finished and not stop_on_done):
+                base.stop()
             if remaining is not None:
                 self._ui("clear_guide")
 
@@ -1970,7 +2015,7 @@ class ApproachViews:
             f"retreat: wheels first: the {item.cls} and the fingertips reach {d0 * 100:.0f} cm "
             f"into the fridge; the chair backs on the stick until they are {clear * 100:.0f} cm out"
         )
-        b_out = self._wheels_back(f2, item, done, front=front_grab)
+        b_out = self._wheels_back(f2, item, done, front=front_grab, stop_on_done=False)
         backed = b_grab - b_out
         v._front = ap.shifted_front(front_grab, backed * fwd)  # where the arm sees it now
         log.info(f"retreat: the {item.cls} is out ({backed * 100:.0f} cm backed): the carry")
@@ -2584,7 +2629,7 @@ class ApproachViews:
         hold = ap.SideHold(self.p)
         beat = _Beat(io)
         f0 = np.asarray(arm.ee_state().force, dtype=float)[:3]
-        stop, k = {}, [0]
+        stop, k, force_hits = {}, [0], [0]
         t0, T = time.monotonic(), float(path.t[-1])
         log.info(
             f"{label}: {len(path.t)} points over {T:.1f} s, from {move_joints_text(path.q[0])} to "
@@ -2598,7 +2643,11 @@ class ApproachViews:
             df = float(np.linalg.norm(np.asarray(ee.force, dtype=float)[:3] - f0))
             if not why and ee.age_s > EE_STALE_S:
                 why = f"/ee_state is {ee.age_s:.2f} s old"
-            if not why and df > self.p.force_stop:
+            if df > self.p.force_stop:
+                force_hits[0] += 1
+            else:
+                force_hits[0] = 0
+            if not why and (df > 2.0 * self.p.force_stop or force_hits[0] >= FORCE_HOLD_TICKS):
                 why, stop["relief"] = f"a force of {df:.0f} N on the gripper", True
             if why:
                 stop["why"] = why
@@ -2659,8 +2708,15 @@ class ApproachViews:
         f0 = np.asarray(arm.ee_state().force, dtype=float)[:3]
         log.info(
             f"approach: the drive-in: the arm holds {move_joints_text(q0)} rad and rides with the "
-            f"chair; it stops by itself with the chair {d.b_ready * 100:.0f} cm in"
-            + (f", and short of {d.b_stop * 100:.0f} cm" if math.isfinite(d.b_stop) else "")
+            + (
+                f"chair; it stops by itself with the chair {d.b_ready * 100:.0f} cm in"
+                + (f", and short of {d.b_stop * 100:.0f} cm" if math.isfinite(d.b_stop) else "")
+                if d.limits
+                else (
+                    "chair; the user drives and stops the chair "
+                    f"(no braking, target {d.b_ready * 100:.0f} cm in)"
+                )
+            )
         )
         last, k = time.monotonic(), 0
         self._drive_b0 = d.chair_progress()

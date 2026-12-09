@@ -164,19 +164,23 @@ BLEND_JOINT_RAD_S = 0.3  # ... and long enough that the fade's own peak joint sp
 class Variant:
     """One way of following the guided route (plan): its own joints up to `level_from` of the way,
     the gripper rolled level over `roll_span` more, the route ending `lead_m` short of the pre-look
-    pose along the arm's x (then a straight leg)."""
+    pose along the arm's x (then a straight leg). `aim`: after `level_from` (once past the user's
+    forearm), smoothly blend lateral y and vertical z onto the target pre-look pose instead of
+    swinging right along DIRECT_PATH_Q and veering left at the end."""
 
     name: str
     level_from: float
     roll_span: float
     lead_m: float
+    aim: bool = False
 
 
 # the route and its alternatives (recovery: a route the body check refuses, or with no local IK,
 # is replaced by the next before Grab is pressed; each is planned and checked like the first):
-# the guided joints kept longer (offline from run 7's look-at: levelling from 0.5 solves), the roll
-# spread over more of the way, a longer straight leg at the end
+# aimed (Alex 12-09: smoothly aims at the item's y/z after clearing the forearm so the arm never
+# swings right into the fridge edge and veers left), then the original guided route fallbacks
 VARIANTS = (
+    Variant("aimed", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, aim=True),
     Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
     Variant("guided joints to 50%", 0.5, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
     Variant("slow roll", DIRECT_LEVEL_FROM, 0.6, PRE_LOOK_LEAD_M),
@@ -252,7 +256,14 @@ class Pace:
 
         def clearance(q):
             got = guard.measure([q])
-            return min(float(got.person_m), float(getattr(got, "forearm_m", math.inf)))
+            person = float(got.person_m)
+            # The upper shoulder (arm_half_arm_1_link) stays ~10.5 cm from person/lap along the
+            # whole route, which pinned min(person_m, forearm_m) below CLEAR_FROM_M (0.15 m) so
+            # fast speeds never engaged. Once person_m meets the 10 cm floor (body check's own
+            # margin), use forearm_m (when present) to ramp up as the arm extends clear of the user.
+            if hasattr(got, "forearm_m") and person >= 0.10:
+                return float(got.forearm_m)
+            return min(person, float(getattr(got, "forearm_m", math.inf)))
 
         v_fast = float(cfg.get("approach_route_fast_mps", DIRECT_SPEED_MPS))
         w_fast = float(cfg.get("approach_route_fast_joint_rad_s", JOINT_SPEED_RAD_S))
@@ -349,12 +360,26 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
         knots.append((float(s_all[i]), prev + _wrapped(np.asarray(pq[i]) - prev)))
     q = knots[-1][1].copy()
     s0 = float(s_all[j])
-    n_k = max(2, int(math.ceil((total - s0) / FREE_KNOT_M)))
+    # Blend lateral y smoothly onto the target (eliminates the rightward swing & left veer) and
+    # only lift z upward for higher shelves (never pulling z down early toward the lap/singularity).
+    dyz = (
+        np.array([0.0, p_t[1] - pts[-1, 1], max(0.0, p_t[2] - pts[-1, 2])])
+        if var.aim
+        else np.zeros(3)
+    )
+    span_m = math.hypot(total - s0, float(np.linalg.norm(dyz))) if var.aim else (total - s0)
+    n_k = max(2, int(math.ceil(span_m / FREE_KNOT_M)))
+    prev_p = (lv.cameras(q[None])[0] @ T_cam_G)[:3, 3]
+    arc = s0
     sp = s0
     for k in range(1, n_k + 1):
         checkpoint()
-        sk = s0 + (total - s0) * k / n_k
+        u = k / n_k
+        sk = s0 + (total - s0) * u
         p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
+        if var.aim:
+            w = 3.0 * u * u - 2.0 * u * u * u
+            p_k = p_k + w * dyz
         R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
         f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * roll_span))
         R_k = Slerp([0.0, 1.0], Rotation.from_matrix([R_p, rolled(R_p)]))(f).as_matrix()
@@ -371,11 +396,13 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
                 f"{math.degrees(float(jump.max())):.0f} deg {sk / total:.0%} of the way"
             )
             break
-        knots.append((sk, got_q))
-        q, sp = got_q, sk
+        arc = arc + float(np.linalg.norm(p_k - prev_p)) if var.aim else sk
+        knots.append((arc, got_q))
+        q, sp, prev_p = got_q, sk, p_k
+    end_s = arc if var.aim else total
     logs.append(
-        f"route: the guided route, level: {total * 100:.0f} cm through {m} of its "
-        f"{len(path_q)} knots" + (f": {out.why}" if out.why else "")
+        f"route: the {'aimed' if var.aim else 'guided'} route, level: {end_s * 100:.0f} cm through "
+        f"{m} of its {len(path_q)} knots" + (f": {out.why}" if out.why else "")
     )
     if out.why:
         return out, knots, logs
@@ -384,7 +411,8 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
     # IK, a flip): the route ends where the guided route does (the strategy's own search from there)
     T_last = lv.cameras(q[None])[0] @ T_cam_G
     L = float(np.linalg.norm(T_pre[:3, 3] - T_last[:3, 3]))
-    n_l = max(2, int(math.ceil(L / KNOT_M)))
+    ang = math.degrees(Rotation.from_matrix(T_last[:3, :3].T @ T_pre[:3, :3]).magnitude())
+    n_l = max(2, int(math.ceil(L / KNOT_M)), int(math.ceil(ang / 3.0)))
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix([T_last[:3, :3], T_pre[:3, :3]]))
     leg, qq = [], q.copy()
     for k in range(1, n_l + 1):
@@ -400,7 +428,7 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
         if math.degrees(jump) > DIRECT_KNOT_JUMP_DEG:
             out.leg_why = f"a joint jumps {math.degrees(jump):.0f} deg {f:.0%} of the way"
             break
-        leg.append((total + L * f, got_q))
+        leg.append((end_s + L * f, got_q))
         qq = got_q
     if out.leg_why:
         logs.append(

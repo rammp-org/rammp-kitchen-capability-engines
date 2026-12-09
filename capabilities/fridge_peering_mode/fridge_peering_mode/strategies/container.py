@@ -725,6 +725,9 @@ class ContainerStrategy:
                     f"{empty:g}), reopened; nothing lifted"
                 )
             log(f"grab: the gripper closed on the brim at {pos:.3f}")
+            on_closed = getattr(ctx, "gripper_closed", None)
+            if on_closed is not None:
+                on_closed()
 
         q_start = np.asarray(arm.raw_joints(), dtype=float)
         try:

@@ -551,6 +551,7 @@ class User:
 
     def set_mode(self, mode):
         self.mode, self.mode_t = mode, CLOCK.now()
+        self._drive_stick = 1.0
 
     def now(self):
         return CLOCK.now()
@@ -586,11 +587,19 @@ class User:
         if screen.phase == gr.PICKING and self.picking is None:  # the first candidate tapped
             self.picking = (now, screen.items[0].item_id)
             TL.mark("pick on screen: the user taps (human)", "human", "main")
+        if self.mode == "drive" and screen.phase == "approaching":
+            msg = str(screen.message or "")
+            if msg.startswith(("In range", "Grabbing")):
+                self._drive_stick = 0.0
+            elif msg.startswith("Too close"):
+                self._drive_stick = -0.3
+            elif msg.startswith("Forward"):
+                self._drive_stick = 0.5
 
     def stick(self):
         late = CLOCK.now() - self.mode_t >= self.lat["user_reaction"].s
         if self.mode == "drive" and late:
-            return (0.0, 1.0)
+            return (0.0, getattr(self, "_drive_stick", 1.0))
         if self.mode == "back" and late:
             return (0.0, -1.0)
         return (0.0, 0.0)

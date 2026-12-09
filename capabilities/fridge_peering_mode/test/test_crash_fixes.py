@@ -367,16 +367,16 @@ def test_pipeline_overshoot_rechecks_route_from_real_position_and_logs_honestly(
 
 
 def test_chair_overshoot_logged_numbers_stops_inside_window():
-    """Replay the logged 2026-12-09 chair run (target 4.6 cm, window 3.6-7.6 cm, limits=False,
-    auto_grab=True, ~4 cm coasting from 0.10 m/s with 0.25 s wheel lag): commanded speed is capped
-    on short drives, braking begins early, and the chair stops cleanly inside 3.6-7.6 cm."""
+    """Replay the logged 2026-12-09 chair run with fenced braking (limits=True, auto_grab=True):
+    commanded speed is capped on short drives, braking begins early, and the chair stops cleanly
+    inside 3.6-7.6 cm."""
     d = ap.ChairDrive(
         (0.0, 0.0, 0.0),
         b_stop=math.inf,
         b_ready=0.046,
         ready_tol=0.03,
         b_need=0.036,
-        limits=False,
+        limits=True,
         auto_grab=True,
         grab_range=0.05,
     )
@@ -460,3 +460,66 @@ def test_route_cache_does_no_work_while_paused_for_grab():
         assert set(finished) == {"can_1", "cup_2", "container_3"}
     finally:
         cache.stop()
+
+
+# ------------------------------------------------------------------ 6. smooth route & early backup
+
+
+def test_aimed_route_avoids_right_swing_and_gaussian_smoothing_cuts_accel_spikes():
+    """Aimed route smoothly tracks the can's lateral y without swinging negative-y (right),
+    and paced_path's zero-phase Gaussian smoothing keeps joint accel well under 5 rad/s^2."""
+    from fridge_peering_mode import routes
+    from scipy.spatial.transform import Rotation
+
+    T_cam_G = np.eye(4)
+    T_cam_G[2, 3] = 0.16
+    T_pre = np.eye(4)
+    T_pre[:3, 3] = [0.76, 0.11, 0.44]
+    T_pre[:3, :3] = Rotation.from_euler("xyz", [90, 0, 90], degrees=True).as_matrix()
+    q0 = np.array([0.4743, -2.0408, -2.9611, -2.1910, -0.4352, -1.2246, 1.7656])
+
+    aimed = routes.plan(
+        LV, T_cam_G, q0, np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), variant=routes.VARIANTS[0]
+    )
+    guided = routes.plan(
+        LV, T_cam_G, q0, np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), variant=routes.VARIANTS[1]
+    )
+    assert aimed.path is not None and aimed.at_pre_look
+    assert aimed.length_m < guided.length_m - 0.08
+    pts = (LV.cameras(aimed.path.q) @ T_cam_G)[:, :3, 3]
+    assert pts[:, 1].min() > 0.0, f"aimed route still swung right to y={pts[:, 1].min():.3f}"
+
+    dt = float(aimed.path.t[1] - aimed.path.t[0])
+    qdd = np.diff(aimed.path.q, n=2, axis=0) / (dt * dt)
+    assert np.max(np.abs(qdd)) < 5.0, f"jittery accel spike: {np.max(np.abs(qdd)):.1f} rad/s^2"
+
+
+def test_early_backup_forwards_reverse_stick_immediately_on_gripper_closed(monkeypatch):
+    """The millisecond ctx.gripper_closed() fires (before the arm lift returns), pulling the
+    joystick back immediately drives the chair in reverse without waiting for grasp() to exit."""
+    backed_during_lift = []
+
+    def grasp_with_lift(arm, ctx):
+        ctx.gripper_closed()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.25:
+            time.sleep(0.02)
+        arm.grip = 0.5
+        return {"executed": True}
+
+    io = FakeIo(stick=lambda _t: (0.0, -0.8), limit=30.0)
+    r = rig(monkeypatch, strategy=Strategy(grasp=grasp_with_lift), io=io, base=True)
+    orig_drive = r.base.drive
+
+    def spy_drive(v, w=0.0):
+        if v < 0.0:
+            backed_during_lift.append(v)
+        return orig_drive(v, w)
+
+    r.base.drive = spy_drive
+    r.a._wheels_back = lambda f, item, done, home=False, front=None, remaining=None: 0.0
+    r.a._carry = lambda item, planned=None: True
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert got["home_after"] and got["carried"]
+    assert len(backed_during_lift) >= 2, "reverse joystick was not forwarded right after close"

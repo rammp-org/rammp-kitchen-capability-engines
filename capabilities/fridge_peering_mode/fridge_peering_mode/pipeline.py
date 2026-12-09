@@ -84,7 +84,7 @@ class _GrabCtx:
         return getattr(self._ctx, name)
 
     def gripper_closed(self):
-        self._on_closed()
+        self._on_closed(True)
 
     def preview(self, *args, **kw):
         if self._on_preview is not None:
@@ -94,7 +94,7 @@ class _GrabCtx:
         try:
             self._on_phase(phase, message)
             if phase == "grasp" and "clos" in str(message):
-                self._on_closed()
+                self._on_closed(False)
         except Exception:  # noqa: BLE001, S110 -- the panel's text must not stop the grab
             pass
         return self._ctx.progress(phase, pct, message, *args, **kw)
@@ -433,14 +433,68 @@ class Pipeline(Recovering):
         closed = {}
         clear = float(cfg.get("approach_retreat_clear_m", 0.10))
         p_tool0 = routes.tool_pose(v._arm)[:3, 3]
+        early_drive = {}  # {"stop": Event, "thread": Thread, "odom0": (x,y,h), "p_tool": ndarray}
 
-        def on_closed():
-            if "t" in closed:
+        def stop_early_drive(halt_base: bool = True) -> None:
+            ev = early_drive.pop("stop", None)
+            th_e = early_drive.pop("thread", None)
+            if ev is not None:
+                ev.set()
+            if th_e is not None:
+                th_e.join(0.3)
+            if halt_base and ev is not None and a._base is not None:
+                a._base.stop()
+
+        def start_early_drive() -> None:
+            if "thread" in early_drive or a._base is None or not a.p.base_enabled:
                 return
-            closed["t"] = time.monotonic()
-            self._search_carry(it)  # reviewer 12-09: from the close, not after the raise
-            a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear),
-                  a._front_m(front), panel=False)  # fmt: skip
+            try:
+                (x0, y0, h0), _ = a._odom_now()
+                early_drive["odom0"] = (x0, y0, h0)
+            except Exception:  # noqa: BLE001 -- _back_off falls back to its own odom anchor
+                pass
+            try:
+                early_drive["p_tool"] = routes.tool_pose(v._arm)[:3, 3]
+            except Exception:  # noqa: BLE001
+                early_drive["p_tool"] = p_tool0
+            stop_ev = threading.Event()
+            early_drive["stop"] = stop_ev
+
+            def forward_back():
+                from .base_follow import BACK_RATE_HZ
+
+                dt = 1.0 / BACK_RATE_HZ
+                while not stop_ev.is_set():
+                    if a._lost() or getattr(v._ctx, "is_cancelled", lambda: False)():
+                        a._base.stop()
+                        return
+                    sample = io.stick()
+                    sy = 0.0 if sample is None else float(sample[1])
+                    if sy < -a.p.deadzone:
+                        if not a.p.drive_limits:
+                            v_cmd, _ = ap.stick_twist(0.0, sy, a._base.profile())
+                            v_cmd = min(0.0, float(v_cmd))
+                        else:
+                            v_cmd = sy * a.p.base_speed
+                        a._base.drive(v_cmd, 0.0)
+                    else:
+                        a._base.drive(0.0, 0.0)
+                    stop_ev.wait(dt)
+
+            th_e = threading.Thread(target=forward_back, name="early_backup", daemon=True)
+            early_drive["thread"] = th_e
+            th_e.start()
+            log.info("pipeline: gripper closed -- reverse joystick live now")
+
+        def on_closed(confirmed: bool = True):
+            if "t" not in closed:
+                closed["t"] = time.monotonic()
+                self._search_carry(it)  # reviewer 12-09: from the close, not after the raise
+                a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear),
+                      a._front_m(front), panel=False)  # fmt: skip
+            if confirmed and not closed.get("confirmed"):
+                closed["confirmed"] = True
+                start_early_drive()
 
         def on_phase(phase, message):
             a._grab_phase(it, phase, message)
@@ -455,6 +509,8 @@ class Pipeline(Recovering):
         auto = bool(cfg.get("grab_recover_auto", True))
         while True:
             tries += 1
+            stop_early_drive(halt_base=True)
+            early_drive.clear()
             closed.clear()  # a miss's close showed the back-off guide: the next close shows it
             grec = a.recorder()
             lines = []
@@ -466,18 +522,24 @@ class Pipeline(Recovering):
             try:
                 with grec:
                     got = strat.grasp(it, front, cfg, v._arm, gctx, tee, env)
+                stop_early_drive(halt_base=False)  # hand seamlessly into _back_off with no brake
                 break
             except st.GrabRefused as exc:
+                stop_early_drive(halt_base=True)
                 failed, err = False, exc
                 log.warning(f"pipeline: the grab of {item.item_id} was refused: {exc}: the arm "
                             "holds at the pre-look")  # fmt: skip
             except (st.GrabFailed, EngineError) as exc:
+                stop_early_drive(halt_base=True)
                 if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
                     raise
                 if not a.moved(grec):
                     raise
                 failed, err = True, exc
                 a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
+            except BaseException:
+                stop_early_drive(halt_base=True)
+                raise
             self._drop_carry()  # searched from a close that did not hold: not this carry
             reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
                                   strat=strat, env=env, front=front, held=True, moved=failed,
@@ -562,9 +624,15 @@ class Pipeline(Recovering):
         got = dict(got or {})
         if got.get("executed") is False:  # grab_execute false: planned only, the arm stays
             return got
-        on_closed()  # the grab ended holding it: the guide now if it was not shown at the close
+        on_closed(
+            False
+        )  # the grab ended holding it: the guide now if it was not shown at the close
         # 4: the stick to the user; home by itself once the chair is out
-        carried = self._back_off(it, front, fwd, f2, b, got)
+        self._early_backup = dict(early_drive)
+        try:
+            carried = self._back_off(it, front, fwd, f2, b, got)
+        finally:
+            self._early_backup = {}
         got.update(home_after=True, carried=carried, route_in="pipeline", pipeline=self.last)
         a._held = None if carried else item
         return got
@@ -805,6 +873,9 @@ class Pipeline(Recovering):
 
     def _back_off(self, item, front, fwd, f2, b, got) -> bool:
         a, v, log = self.a, self.a._v, self.a._log
+        early = getattr(self, "_early_backup", None) or {}
+        early_odom = early.get("odom0")
+        early_p_tool = early.get("p_tool")
         self._search_carry(item)  # the close's, or now
         th, found, stop = self._carry_search
         self._carry_search = None
@@ -815,13 +886,25 @@ class Pipeline(Recovering):
 
         try:
             if a._base is not None and a.p.base_enabled:
-                p_tool = routes.tool_pose(v._arm)[:3, 3]
+                p_tool = (
+                    np.asarray(early_p_tool, dtype=float)
+                    if early_p_tool is not None
+                    else routes.tool_pose(v._arm)[:3, 3]
+                )
                 clear = float(a._cfg["approach_retreat_clear_m"])
                 anchor = f2
+                b_start_override = None
                 if anchor is None:
-                    (x, y, h), _ = a._odom_now()
+                    (x, y, h) = early_odom if early_odom is not None else a._odom_now()[0]
                     anchor = types.SimpleNamespace(odom0=(x, y, h), b0=0.0,
                                                    chair_progress=lambda: 0.0)  # fmt: skip
+                    b_start_override = 0.0
+                elif early_odom is not None:
+                    x0, y0, h0 = anchor.odom0
+                    fwd0 = np.array([math.cos(h0), math.sin(h0)])
+                    b_start_override = anchor.b0 + float(
+                        np.array([early_odom[0] - x0, early_odom[1] - y0]) @ fwd0
+                    )
 
                 def remaining(_b, d):
                     return ap.held_depth(ap.shifted_front(front, d * fwd), p_tool, item) + clear
@@ -831,10 +914,17 @@ class Pipeline(Recovering):
                     f"pipeline: the stick is the user's: back up "
                     f"{max(0.0, remaining(0.0, 0.0)) * 100:.0f} cm and the arm goes home"
                 )
+                wb_kw = {}
+                if getattr(a._wheels_back, "__func__", None) is type(a)._wheels_back:
+                    wb_kw = {"b_start": b_start_override, "stop_on_done": False}
                 b_out = a._wheels_back(
-                    anchor, item, lambda bb, d: remaining(bb, d) <= 0.0, front=front,
+                    anchor,
+                    item,
+                    lambda bb, d: remaining(bb, d) <= 0.0,
+                    front=front,
                     remaining=remaining,
-                )  # fmt: skip
+                    **wb_kw,
+                )
                 backed = b - b_out  # b: the drive-in's (0 without one), b_out: where it ended
                 v._front = ap.shifted_front(front, backed * fwd)
                 self.last["backoff_s"] = round(time.monotonic() - t0, 1)

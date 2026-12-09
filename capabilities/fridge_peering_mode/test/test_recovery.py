@@ -520,8 +520,11 @@ def test_cant_reach_drives_the_computed_distance_then_grasps_with_no_press(monke
     assert got["home_after"] and len(strat.items) == 2
     assert asked == [0.0, 0.05, -0.05, 0.1]
     assert drives == [pytest.approx(0.10 + routes.DIRECT_DRIVE_EXTRA_M)]
-    np.testing.assert_allclose(strat.items[1].center, np.asarray(CAN.center) - [0.11, 0, 0],
-                               atol=1e-9)  # fmt: skip
+    np.testing.assert_allclose(
+        strat.items[1].center,
+        np.asarray(CAN.center) - [0.10 + routes.DIRECT_DRIVE_EXTRA_M, 0, 0],
+        atol=1e-9,
+    )
     rec = got["pipeline"]["recovery"]
     assert (rec["moves"], rec["looks"], rec["drives"]) == (0, 0, 1)
     assert not [sc for _, sc in io.screens if sc.phase == pl.HELD]
@@ -570,7 +573,7 @@ def test_the_reasons_own_drive_goes_straight_to_the_drive_guide(monkeypatch):
         ),
     )
     got = r.a.grab(CAN)
-    assert got["home_after"] and drives == [pytest.approx(0.08)]
+    assert got["home_after"] and drives == [pytest.approx(0.07 + routes.DIRECT_DRIVE_EXTRA_M)]
     assert r.a.pipeline.looker.calls == []
 
 
@@ -725,7 +728,7 @@ def test_no_variant_passing_refuses_with_the_first_reason_and_nothing_moves():
             if len(q) > 5 else "")  # fmt: skip
     route = prepared(r)
     assert not route.checked.ok and len(route.tried) == len(routes.VARIANTS)
-    assert "(and 3 other route(s))" in route.why
+    assert f"(and {len(routes.VARIANTS) - 1} other route(s))" in route.why
     assert r.a.grab(CAN) is None and r.arm.sent == []
 
 

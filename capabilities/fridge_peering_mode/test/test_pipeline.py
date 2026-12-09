@@ -765,7 +765,8 @@ def test_the_gripper_closing_shows_the_back_off_and_the_stick_drives_until_the_c
     path, label, tilt, why = carried[0][1]
     assert path is not None and tilt < 0.5, why
     assert got["retreat"]["wheels_m"] >= shown[0][1] - 0.01
-    assert r.base.twists[-1][1] == 0.0
+    # _wheels_back hands directly into _carry without calling base.stop() (no mid-backup brake)
+    assert r.base.twists[-1][1] <= 0.0
 
 
 # ------------------------------------------------------------------ the carry (J4's limit)

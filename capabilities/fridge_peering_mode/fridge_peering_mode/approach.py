@@ -695,7 +695,7 @@ class ChairDrive:
                 self.holding = False  # pulled back: it may leave the window
             if want > 0.0:
                 self.pushed = True
-                if lo <= hi:
+                if self.limits and lo <= hi:
                     if self.b_ready - self.b0 < SHORT_DRIVE_M:
                         v = min(v, SHORT_DRIVE_CAP_MPS)
                     b_aim = (
@@ -712,17 +712,27 @@ class ChairDrive:
                         rem = max(b_aim - b - v_pos * lag, 0.0)
                         v_env = math.sqrt(2.0 * AUTO_GRAB_DECEL_MPS2 * rem)
                         v = min(v, max(v_env, AUTO_GRAB_CREEP_MPS))
-            # held in the window once the user has driven (snorlax 12-09: in it from the start,
-            # the grab began before the stick was touched), or with nothing to drive
-            if (
-                want >= 0.0
-                and lo <= hi
-                and b >= lo
-                and (self.pushed or self.b_ready - self.b0 <= 0.01)
-            ):
-                self.holding = True
-            if self.holding or (want > 0.0 and lo <= hi and b >= lo):
-                v = 0.0
+            # With limits=True (fenced), hold the chair still in the window automatically.
+            # With limits=False (Alex 12-09: "do NOT brake for me when driving forward to grab
+            # something"), never brake or zero forward commands; hold/grab only once the user
+            # releases the stick (want == 0.0) in the window or short of contact.
+            if self.limits:
+                if (
+                    want >= 0.0
+                    and lo <= hi
+                    and b >= lo
+                    and (self.pushed or self.b_ready - self.b0 <= 0.01)
+                ):
+                    self.holding = True
+                if self.holding or (want > 0.0 and lo <= hi and b >= lo):
+                    v = 0.0
+            else:
+                self.holding = (
+                    want == 0.0
+                    and lo <= hi
+                    and b >= lo
+                    and (self.pushed or self.b_ready - self.b0 <= 0.01)
+                )
         if abs(v) < DRIVE_MIN_MPS:
             v = 0.0
         # held at a fence while the stick stays forward, once the chair is still (a 0 while it

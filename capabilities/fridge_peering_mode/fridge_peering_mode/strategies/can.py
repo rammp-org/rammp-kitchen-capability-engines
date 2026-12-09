@@ -78,14 +78,15 @@ class CanStrategy:
         return sg.grab_selected(
             item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=log, world=self.world,
             execute=self.execute, above=above, base_ok=self.base_ok, presolve=presolve,
-            held=miss_check(arm, cfg, log),
+            held=miss_check(arm, cfg, log, on_held=getattr(ctx, "gripper_closed", None)),
         )  # fmt: skip
 
 
-def miss_check(arm, cfg, log):
+def miss_check(arm, cfg, log, on_held=None):
     """#142's `held` (called right after its close): the gripper closed to
     grab_container_empty_grip or more is nothing between the fingers: reopened to #142's GRIP_OPEN
-    and grasp.Abort with shelf_grab.MISSED (the module's docstring)."""
+    and grasp.Abort with shelf_grab.MISSED (the module's docstring). When holding, calls `on_held()`
+    immediately so the pipeline can hand back reverse joystick right away."""
     empty = float({**sg.PARAMS, **cfg}["grab_container_empty_grip"])
 
     def held():
@@ -94,6 +95,8 @@ def miss_check(arm, cfg, log):
         pos = float(arm.gripper_state().position)
         if pos < empty:
             log(f"grab: the gripper closed on the can at {pos:.3f}")
+            if on_held is not None:
+                on_held()
             return
         arm.gripper(grasp.GRIP_OPEN, timeout_s=grasp.GRIP_SETTLE_S, force=grasp.GRIP_FORCE,
                     speed=grasp.GRIP_SPEED)  # fmt: skip
