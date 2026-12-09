@@ -1,6 +1,8 @@
 """shelf_view.py's state machine, driven by fake views and a fake io on a virtual clock: scan ->
 navigate -> grab | exit | stop."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from fridge_peering_mode import shelf_view as sv
@@ -31,7 +33,7 @@ FOOD1, CAN, FOOD2 = (
     item("can_1", 0.0, 0.11),
     item("food_2", -0.12, 0.09),
 )
-CUP = item("cup_1", 0.05, -0.25)
+CUP = replace(item("cup_1", 0.05, -0.25), handle=True)  # the drinking cup (its blue handle seen)
 ITEMS = [FOOD1, CAN, FOOD2, CUP]
 
 
@@ -192,6 +194,17 @@ def test_the_choosing_screen():
     assert "^ v row" in s.hints and "< > item" not in s.hints  # one item in that row
     assert [i.item_id for i in s.items] == ["cup_1"]
     assert io.screens[0][1].phase == sv.SCANNING
+
+
+def test_a_plain_cup_shows_no_grab_button_and_a_grab_press_is_ignored():
+    plain = replace(CUP, handle=False)
+    views = FakeViews(items=[FOOD1, CAN, FOOD2, plain])
+    io = FakeIo(buttons=[(0.5, sv.GRAB), (1.0, sv.EXIT)])
+    run(views=views, io=io)
+    s = next(s for _, s in io.screens if s.phase == sv.CHOOSING)
+    assert s.selected == "cup_1" and s.buttons == (sv.EXIT,)
+    assert not [c for c in views.calls if c[0] == "grab"]
+    assert sv.grabbable(CUP) and sv.grabbable(CAN) and not sv.grabbable(plain)
 
 
 def test_left_right_does_not_move_the_arm_and_no_auto_repeat():

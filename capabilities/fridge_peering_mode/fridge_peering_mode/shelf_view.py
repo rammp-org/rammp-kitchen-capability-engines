@@ -43,6 +43,7 @@ from . import rows as rw
 from .annotate import row_title
 from .gestures import Centred, GestureParams, StickInput
 from .items import missing
+from .shelf_grab import ROUTES, route_of
 
 # phases (the Screen's and progress()'s)
 SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
@@ -54,6 +55,12 @@ SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
     "let_go",
 )
 GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
+
+
+def grabbable(item) -> bool:
+    """False for an item whose class has a grab its look rules out (shelf_grab.route_of: a cup
+    without the blue handle beside it): no Grab button for it, and a Grab press is ignored."""
+    return ROUTES.get(item.cls) is None or route_of(item) is not None
 
 NOTHING = "Nothing to grab in the fridge"
 GRAB_PLANNED = "Grab planned (arm not moved in this test build)"
@@ -169,7 +176,7 @@ class ShelfView:
             if got is not None and self._redetected(*got):
                 return self._exit("nothing_left", NOTHING)
             button = io.button()
-            if button == GRAB and (out := self._grab()) is not None:
+            if button == GRAB and grabbable(self.shelf.selected) and (out := self._grab()) is not None:
                 return out
             if button == EXIT:
                 return self._exit("exit_button")
@@ -366,7 +373,11 @@ class ShelfView:
                 countdown=self.stick.countdown(self.io.now()) if phase == CHOOSING else None,
                 still=still,
                 crop=crop,
-                buttons=(GRAB, EXIT) if phase == CHOOSING else (),
+                buttons=(
+                    ((GRAB, EXIT) if grabbable(sh.selected) else (EXIT,))
+                    if phase == CHOOSING
+                    else ()
+                ),
                 panel=panel or ((note or CHOOSE_TEXT) if phase == CHOOSING else message),
             )
         )
