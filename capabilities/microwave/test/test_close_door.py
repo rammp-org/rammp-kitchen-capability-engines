@@ -3,6 +3,7 @@
 make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,3 +130,31 @@ def test_a_non_finite_force_stops_the_stream(fk):
     line = _seat(fk, arm)
     assert not line.done and line.why == "stale or invalid arm state"
     assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypatch):
+    """No gripper call of its own while the arm stands still: the reach above the door carries the gripper's target."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
+    arm = FakeArm(fk)
+    arm.calls = []
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": fk.pose(arm.q)[0], "gripper_pos": 1.0}
+    arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
+    arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
+    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    assert arm.calls == [("reach", "close: above the door", {"gripper": 1.0})]
+
+
+def test_the_plan_from_its_own_process_is_the_same_plan(fk):
+    df = cd.door_frame(DOOR, 90.0)
+    here, apart = cd.plan(fk, df, VIEW), cd.plan_apart(fk, df, VIEW)
+    assert here.keys() == apart.keys()
+    for k in here:
+        np.testing.assert_array_equal(np.asarray(here[k]), np.asarray(apart[k]))
+
+
+def test_a_refusal_comes_back_from_the_plan_process(fk):
+    df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
+    with pytest.raises(cd.Refused, match="door too small"):
+        cd.plan_apart(fk, df, VIEW)

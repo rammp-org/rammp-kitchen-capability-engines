@@ -18,6 +18,8 @@ shares. The capability sets what differs at startup (`configure`) and says what 
 Refusals raise common.Refused: the arm holds where it is.
 """
 
+import multiprocessing
+import signal
 import time
 
 import numpy as np
@@ -140,7 +142,9 @@ BACK_OFF_M = 0.20
 # --- what differs per appliance ---
 MAKE_DETECTOR = None  # () -> the detector (perception.HandleDetector's detect()); one per detect_handle
 FIND_HINGE = None  # hinge_detected(...) or hinge_measured(...)
-HANDLE_SOURCE = "depth"  # the node's handle_source: "depth" (what sticks out of the door) or "sam3" (SAM 3's mask)
+HANDLE_SOURCE = "depth"  # the node's handle_source: "depth" (what sticks out of the door), "sam3" (SAM 3's mask) or
+#   "model" (the detector's own learned model, its model_handle_mask; a look it finds no handle on goes to SAM 3)
+SAM3_ELSE_DEPTH = False  # handle_source "sam3": a look SAM 3 gives no mask for takes the handle from depth instead
 PLACEMENT_NOTE = None  # (handle, door normal, start joints) -> how to place the appliance, printed after detection and
 #   added to the refusals. None: nothing
 DOOR_MODEL = {}  # door-model geometry written into the door file (common.door_dims). Empty: common's defaults
@@ -241,6 +245,7 @@ class _CuroboFirst(AfterSwing):
 
     def __init__(self, ai, inner):
         self.ai, self.inner = ai, inner
+        self._line_ups_asked = set()  # (side, tilt, swing) whose cuRobo line-ups _other_approach has been through
 
     def check(self, scene, rb, geom, cand, explain):
         why = self._refused(cand)
@@ -256,7 +261,8 @@ class _CuroboFirst(AfterSwing):
         """Why cuRobo can't run the candidate's move to the line-up (previewed as checked_curobo_move will run it),
         straight-in or swing, or None."""
         if hasattr(self.ai, "raw_joints") and hasattr(self.ai, "plan_to_joints"):
-            _, why = dc.free_move_problem(self.ai, self.ai.raw_joints(), cand["q_pre"])
+            pl, why = dc.free_move_problem(self.ai, self.ai.raw_joints(), cand["q_pre"])
+            cand["to_line_up"] = None if why else pl  # checked from where the arm is: open_task runs it as it is
             direct = dc.direct_move_problem(self.ai.raw_joints(), cand["q_pre"]) if why else ""
             if direct:  # neither cuRobo's path nor the direct one (checked_curobo_move runs whichever passes)
                 return f"the move to the line-up: {why}; {direct}"
@@ -271,13 +277,26 @@ class _CuroboFirst(AfterSwing):
         grasp and swing from a closer line-up (further from the user), then from line-up joints cuRobo's own IK picks
         (_curobo_line_up). The candidate's new approach and swing, or None."""
         closer = [(s, False) for s in PREGRASP_STANDOFFS if s < cand["standoff"]]
-        # (standoff, cuRobo's line-up): asked CUROBO_LINE_UP_TRIES times each, its IK varies; every one checked
-        tries = closer + [(s, True) for s in PREGRASP_STANDOFFS for _ in range(CUROBO_LINE_UP_TRIES)]
+        # (standoff, cuRobo's line-up): asked CUROBO_LINE_UP_TRIES times each, its IK varies; every one checked.
+        # Its line-up, the straight-in from it and the swing after depend on the grasp and the swing alone, not on
+        # the candidate's own joints: once every one was asked and none passed, not asked again for that (side, tilt,
+        # swing). 12-08: ten candidates of two tilts each asked the same twelve plans, 13 s a candidate, and the open
+        # ran out its two minutes
+        key = (cand["side"], cand["pitch"], cand["swing"])
+        again = _direct() or key not in self._line_ups_asked  # _direct: the approach ends on the candidate's joints
+        tries = closer + [(s, True) for s in PREGRASP_STANDOFFS for _ in range(CUROBO_LINE_UP_TRIES) if again]
+        no_joints = set()  # standoffs where cuRobo finds no joints at the line-up (IK_FAIL): the same answer again
         for standoff, curobos in tries:
             _checkpoint()
-            q_pre = _curobo_line_up(self.ai, scene, rb, cand["grasp"], standoff, cand["q0"]) if curobos else None
-            if curobos and q_pre is None:
-                continue
+            q_pre = None
+            if curobos:
+                if standoff in no_joints:
+                    continue
+                q_pre, ik_fail = _curobo_line_up(self.ai, scene, rb, cand["grasp"], standoff, cand["q0"])
+                if ik_fail:
+                    no_joints.add(standoff)
+                if q_pre is None:
+                    continue
             with quiet():
                 appr = _approach_from(scene, rb, cand["grasp"], cand["q_g"], (standoff,), q_pre)
                 new = None if appr is None else _with_approach(scene, rb, cand, appr)
@@ -288,6 +307,8 @@ class _CuroboFirst(AfterSwing):
                     f"({why.split(': ', 1)[-1][:80]}); {standoff * 100:.0f} cm out, {how}, passes"
                 )
                 return new
+        if again:
+            self._line_ups_asked.add(key)
         return None
 
     def recheck(self, scene, rb, geom, cand, advice):
@@ -396,11 +417,22 @@ def detect_handle(mock=False):
 
     def look(tag):
         for attempt in range(1, MAX_EMPTY_RETRIES + 1):
-            instances = None
-            if HANDLE_SOURCE == "sam3" and hasattr(cam, "sam3_detect"):
+            instances, source, own = None, HANDLE_SOURCE, None
+            if source == "model":  # the detector's own model, on the newest frame
+                f = cam.grab()
+                own = detector.model_handle_mask(f)
+                if own is None:
+                    say(f"  no handle from the detector's model on look {tag}: SAM 3's")
+                    source = "sam3"
+            if own is not None:
+                pass
+            elif source == "sam3" and hasattr(cam, "sam3_detect"):
                 # SAM 3 segments the newest image when asked: detect on that very frame (its depth, its camera pose)
                 instances, f = cam.sam3_detect()
-                if f is None:
+                if f is None and SAM3_ELSE_DEPTH:
+                    say(f"  no SAM 3 mask with its RGB-D frame on look {tag}: the handle from depth")
+                    instances, source, f = None, "depth", cam.grab()
+                elif f is None:
                     say(f"  no SAM 3 mask with its RGB-D frame on look {tag} (retry {attempt}/{MAX_EMPTY_RETRIES})")
                     time.sleep(0.5)
                     continue
@@ -412,14 +444,16 @@ def detect_handle(mock=False):
                 # handle_source "sam3": SAM 3 masks the handle on the wrist image (the door still comes from depth).
                 # A detector with pick_handle_mask chooses among SAM 3's instances (with the frame: its depth); else the
                 # best-scoring one
-                mask = None
-                if instances is not None:  # SAM 3's instances on this frame (sam3_detect)
+                mask = own
+                if own is not None:
+                    pass
+                elif instances is not None:  # SAM 3's instances on this frame (sam3_detect)
                     if hasattr(detector, "pick_handle_mask"):
                         mask = detector.pick_handle_mask(instances, f)
                     elif instances:  # the best-scoring, as sam3_handle_mask
                         score, mask, label = instances[0]
                         say(f"  SAM 3: '{label}' {score:.2f} (best of {len(instances)})")
-                elif HANDLE_SOURCE == "sam3":
+                elif source == "sam3":
                     if hasattr(detector, "pick_handle_mask") and hasattr(cam, "sam3_handle_instances"):
                         mask = detector.pick_handle_mask(cam.sam3_handle_instances(), f)
                     else:
@@ -427,7 +461,7 @@ def detect_handle(mock=False):
                 f["handle_mask"] = mask  # kept with the saved frame
                 det = (
                     None
-                    if HANDLE_SOURCE == "sam3" and mask is None
+                    if source == "sam3" and mask is None
                     else detector.detect(
                         f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=f.get("box"), handle_mask=mask
                     )
@@ -729,6 +763,9 @@ def _approach_from(scene, rb, grasp, q_g, standoffs=PREGRASP_STANDOFFS, q_pre_gi
     return None
 
 
+LINE_UP_AT_START_DEG = (
+    0.5  # the line-up's plan checked while planning runs as it is with the arm this close to its start
+)
 CUROBO_LINE_UP_TRIES = 3  # cuRobo's IK varies: its line-up is asked this many times per standoff (11-10)
 CUROBO_LINE_UP_TOL_M, CUROBO_LINE_UP_TOL_DEG = 0.01, 5.0  # cuRobo's line-up must end this close to the asked pose
 # (it can fall back to another goal and end elsewhere, 11-10)
@@ -736,22 +773,23 @@ CUROBO_LINE_UP_TOL_M, CUROBO_LINE_UP_TOL_DEG = 0.01, 5.0  # cuRobo's line-up mus
 
 def _curobo_line_up(ai, scene, rb, grasp, standoff, q0):
     """Line-up joints `standoff` out from `grasp` chosen by cuRobo's own IK (plan_to_pose from `q0`, nothing moves):
-    its arm and world, so clear of its padded person/lap. None without a planner, on a failed plan, or when the
-    plan ends off the asked pose."""
+    its arm and world, so clear of its padded person/lap. Returns (the joints, or None without a planner, on a failed
+    plan, or when the plan ends off the asked pose; whether cuRobo found no joints at the pose at all -- IK_FAIL,
+    from none of its seeds: asking again gives the same)."""
     if not hasattr(ai, "plan_to_pose"):
-        return None
+        return None, False
     pre_p, g_q = pregrasp_point(grasp, standoff), np.asarray(grasp.orientation)
     pl = ai.plan_to_pose(pre_p, g_q, q0)
     if not pl.success or len(pl.q) == 0:
-        return None
+        return None, "IK_FAIL" in str(pl.message)
     if dc.path_below_floor(pl.q):  # its way there dips toward the table: not this line-up
-        return None
+        return None, False
     q = np.asarray(pl.q[-1], dtype=float)
     pos, quat = sim.tool_pose(scene, rb, q)
     off_deg = np.degrees(2 * np.arccos(min(1.0, abs(float(np.dot(quat, g_q))))))
     if np.linalg.norm(pos - pre_p) > CUROBO_LINE_UP_TOL_M or off_deg > CUROBO_LINE_UP_TOL_DEG:
-        return None
-    return q
+        return None, False
+    return q, False
 
 
 def _with_approach(scene, rb, cand, appr):
@@ -823,6 +861,151 @@ def _after_swing_result(after_swing, scene, rb, geom, cand, explain, force):
     return after_swing.check(scene, rb, geom, cand, explain)
 
 
+def _tilt_candidates(scene, rb, geom, q0, side, pitch, swings, quick, ai_planner, face_pt, explained):
+    """plan_open's search for one grasp tilt (`pitch`) and side angle: every arm configuration, its approach and the
+    largest swing that fits. Prints the tilt's line. Returns (candidates, explained, how many configurations)."""
+    h_raw, orient, n, hinge = geom["h_raw"], geom["orient"], geom["n"], geom["hinge"]
+    cands = []
+    _checkpoint()
+    tag = f"tilt {pitch:2d} deg" + (f", {side} deg from the left" if side else "")
+    try:
+        with quiet():
+            h, g = grasp_pose(h_raw, orient, n, pitch, side)
+    except Refused as e:
+        say(f"  {tag}: {e}")
+        return [], explained, 0
+    g_p, g_q = np.asarray(g.position), np.asarray(g.orientation)
+    configs = []
+    aim = float(np.degrees(np.arctan2(g_p[1], g_p[0])))
+    extra = [] if quick else [np.radians([aim if v is None else v for v in s]) for s in GRASP_EXTRA_SEEDS_DEG]
+    for seed in _config_seeds(q0, quick) + extra:
+        q_g, _ = dc._ik_within_guards(scene, rb, g_p, g_q, seed)
+        if q_g is not None and all(np.degrees(np.max(np.abs(short_delta(c, q_g)))) > SAME_CONFIG_DEG for c in configs):
+            if not side or _fingers_in_front(rb, q_g, face_pt, n) >= GRASP_SIDE_FACE_CLEAR_M:
+                configs.append(q_g)
+    from_curobo = 0
+    if not quick and ai_planner is not None and not configs:  # cuRobo's own IK: where the sim's seeds miss
+        with quiet():
+            for q_c in _curobo_grasp_shapes(ai_planner, scene, rb, g, q0):
+                if side and _fingers_in_front(rb, q_c, face_pt, n) < GRASP_SIDE_FACE_CLEAR_M:
+                    continue
+                if all(np.degrees(np.max(np.abs(short_delta(c, q_c)))) > SAME_CONFIG_DEG for c in configs):
+                    configs.append(q_c)
+                    from_curobo += 1
+    best, why = None, "no grasp configuration within the J4/J6 guards"
+    for q_g in configs:
+        _checkpoint()
+        with quiet():
+            appr = _approach_from(scene, rb, g, q_g)
+        if appr is None:
+            why = "no line-up + straight-in passes"
+            if not explained:  # once, out loud: which standoff, step and check fail
+                say(f"  {tag}: no line-up + straight-in passes -- why, the first configuration's:")
+                _approach_from(scene, rb, g, q_g)
+                explained = True
+            continue
+        standoff, pre_p, q_pre, leg = appr
+        for d in swings:
+            wps = _swing_waypoints(g, hinge, d)
+            ok, q_end, msg, arc = _check_arc(scene, rb, wps, leg[-1])
+            ko = _swing_keep_out(leg[-1], arc) if ok else None
+            if ko is not None:  # every waypoint passed, but the arm would refuse the trajectory between them
+                ok, msg = False, f"the trajectory: {ko}"
+            if ok:
+                c = dict(
+                    pitch=pitch,
+                    side=side,
+                    swing=d,
+                    grasp=g,
+                    h=h,
+                    standoff=standoff,
+                    pre_p=pre_p,
+                    q_pre=q_pre,
+                    leg=leg,
+                    wps=wps,
+                    arc=arc,
+                    margin=_guard_margin([q_pre, *leg, *arc]),
+                    msg=msg,
+                    q_g=q_g,
+                    q0=q0,
+                    in_front=(g_p, n, IN_FRONT_TOL_M),
+                )
+                cands.append(c)
+                if best is None or (c["swing"], c["margin"]) > (best["swing"], best["margin"]):
+                    best = c
+                break
+            why = f"swing: {msg}"
+    say(
+        f"  {tag}: {len(configs)} arm configuration(s)"
+        + (f" ({from_curobo} from cuRobo)" if from_curobo else "")
+        + " -> "
+        + (f"swing {best['swing']} deg fits, {best['margin']:.0f} deg from the J4/J6 guards" if best else why)
+    )
+    return cands, explained, len(configs)
+
+
+PLAN_WORKERS = 1  # plan_open searches its tilts in this many forked processes (each a copy of the sim); 1: in this one
+PLAN_RESULT_TIMEOUT_S = 60.0  # no tilt's result from the workers for this long: one is lost (the pool never says)
+
+
+def _worker_init():
+    """A forked worker dies on SIGTERM, which is how the pool ends it: the node's own handler, inherited, only begins
+    the node's stop."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def _tilt_in_worker(job):
+    """_tilt_candidates in a forked worker, without cuRobo (only the parent can call the planner) and without the cancel
+    hook (the parent checks it while it waits): (candidates, configurations, the tilt's say() lines)."""
+    global CHECKPOINT
+    CHECKPOINT = None
+    kw, side, pitch = job
+    lines = []
+    dc.set_output(lines.append)
+    try:
+        cands, _, n_cfg = _tilt_candidates(side=side, pitch=pitch, ai_planner=None, explained=True, **kw)
+    finally:
+        dc.set_output(None)
+    return cands, n_cfg, lines
+
+
+def _search_tilts(tilts, kw, ai_planner, explained):
+    """Every (side, pitch) of `tilts` through _tilt_candidates, in PLAN_WORKERS processes when that's more than one.
+    The candidates come back in `tilts` order either way, so the pick is the same. In parallel, a tilt that finds no
+    configuration with the sim is searched again here when there is a planner (cuRobo's IK fallback), and the full
+    explanation of the first failing approach isn't printed."""
+    cands = []
+    if PLAN_WORKERS <= 1 or len(tilts) < 2:
+        for side, pitch in tilts:
+            found, explained, _ = _tilt_candidates(
+                side=side, pitch=pitch, ai_planner=ai_planner, explained=explained, **kw
+            )
+            cands += found
+        return cands
+    with multiprocessing.get_context("fork").Pool(min(PLAN_WORKERS, len(tilts)), _worker_init) as pool:
+        results = pool.imap(_tilt_in_worker, [(kw, sd, pt) for sd, pt in tilts])
+        for side, pitch in tilts:
+            asked = time.monotonic()
+            while True:  # a cancel raises here, and leaving the block ends the workers
+                _checkpoint()
+                try:
+                    found, n_cfg, lines = results.next(timeout=0.2)
+                    break
+                except multiprocessing.TimeoutError:
+                    if time.monotonic() - asked > PLAN_RESULT_TIMEOUT_S:
+                        raise Refused(
+                            f"the plan search stopped answering ({PLAN_RESULT_TIMEOUT_S:.0f} s without a tilt's "
+                            "result: a worker lost?) -- nothing moved."
+                        ) from None
+            if n_cfg == 0 and ai_planner is not None:
+                found, _, _ = _tilt_candidates(side=side, pitch=pitch, ai_planner=ai_planner, explained=True, **kw)
+            else:
+                for line in lines:
+                    say(line)
+            cands += found
+    return cands
+
+
 def plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, quick=False, mock=False):
     """Plan the whole open before any motion, searching the arm's configurations: for each nose-down tilt
     (GRASP_PITCHES_DEG), each distinct grasp configuration from _config_seeds, its approach and the largest swing that
@@ -831,112 +1014,53 @@ def plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, quick=Fals
     MOCK_AFTER_SWING (forces `after_swing`'s result instead of asking it for real) when set and `quick` is False --
     `quick`'s own re-plans (_placement_advice) are never forced, so the advice they give stays real. Prints a
     line per tilt. Returns (plan dict, or None; the reason when None)."""
-    h_raw, orient, n, hinge = geom["h_raw"], geom["orient"], geom["n"], geom["hinge"]
     swings = list(range(max_swing, min(min_swing, max_swing) - 1, -10 if quick else -5))
     if swings[-1] != min(min_swing, max_swing):
         swings.append(min(min_swing, max_swing))
-    cands, explained = [], quick  # explained: the first failing approach has been printed in full
+    explained = quick  # explained: the first failing approach has been printed in full
     ai_planner = getattr(after_swing, "ai", None)  # _CuroboFirst carries the arm; plain AfterSwing has none
     face_pt = geom.get("hinge_seen")  # on the door face (the detected edge): angled grasps need it
     sides = (0,) if quick or face_pt is None else GRASP_SIDES_DEG
-    for side, pitch in [(sd, pt) for sd in sides for pt in GRASP_PITCHES_DEG]:
-        _checkpoint()
-        tag = f"tilt {pitch:2d} deg" + (f", {side} deg from the left" if side else "")
-        try:
-            with quiet():
-                h, g = grasp_pose(h_raw, orient, n, pitch, side)
-        except Refused as e:
-            say(f"  {tag}: {e}")
-            continue
-        g_p, g_q = np.asarray(g.position), np.asarray(g.orientation)
-        configs = []
-        aim = float(np.degrees(np.arctan2(g_p[1], g_p[0])))
-        extra = [] if quick else [np.radians([aim if v is None else v for v in s]) for s in GRASP_EXTRA_SEEDS_DEG]
-        for seed in _config_seeds(q0, quick) + extra:
-            q_g, _ = dc._ik_within_guards(scene, rb, g_p, g_q, seed)
-            if q_g is not None and all(
-                np.degrees(np.max(np.abs(short_delta(c, q_g)))) > SAME_CONFIG_DEG for c in configs
-            ):
-                if not side or _fingers_in_front(rb, q_g, face_pt, n) >= GRASP_SIDE_FACE_CLEAR_M:
-                    configs.append(q_g)
-        from_curobo = 0
-        if not quick and ai_planner is not None and not configs:  # cuRobo's own IK: where the sim's seeds miss
-            with quiet():
-                for q_c in _curobo_grasp_shapes(ai_planner, scene, rb, g, q0):
-                    if side and _fingers_in_front(rb, q_c, face_pt, n) < GRASP_SIDE_FACE_CLEAR_M:
-                        continue
-                    if all(np.degrees(np.max(np.abs(short_delta(c, q_c)))) > SAME_CONFIG_DEG for c in configs):
-                        configs.append(q_c)
-                        from_curobo += 1
-        best, why = None, "no grasp configuration within the J4/J6 guards"
-        for q_g in configs:
-            _checkpoint()
-            with quiet():
-                appr = _approach_from(scene, rb, g, q_g)
-            if appr is None:
-                why = "no line-up + straight-in passes"
-                if not explained:  # once, out loud: which standoff, step and check fail
-                    say(f"  {tag}: no line-up + straight-in passes -- why, the first configuration's:")
-                    _approach_from(scene, rb, g, q_g)
-                    explained = True
-                continue
-            standoff, pre_p, q_pre, leg = appr
-            for d in swings:
-                wps = _swing_waypoints(g, hinge, d)
-                ok, q_end, msg, arc = _check_arc(scene, rb, wps, leg[-1])
-                ko = _swing_keep_out(leg[-1], arc) if ok else None
-                if ko is not None:  # every waypoint passed, but the arm would refuse the trajectory between them
-                    ok, msg = False, f"the trajectory: {ko}"
-                if ok:
-                    c = dict(
-                        pitch=pitch,
-                        side=side,
-                        swing=d,
-                        grasp=g,
-                        h=h,
-                        standoff=standoff,
-                        pre_p=pre_p,
-                        q_pre=q_pre,
-                        leg=leg,
-                        wps=wps,
-                        arc=arc,
-                        margin=_guard_margin([q_pre, *leg, *arc]),
-                        msg=msg,
-                        q_g=q_g,
-                        q0=q0,
-                        in_front=(g_p, n, IN_FRONT_TOL_M),
-                    )
-                    cands.append(c)
-                    if best is None or (c["swing"], c["margin"]) > (best["swing"], best["margin"]):
-                        best = c
-                    break
-                why = f"swing: {msg}"
-        say(
-            f"  {tag}: {len(configs)} arm configuration(s)"
-            + (f" ({from_curobo} from cuRobo)" if from_curobo else "")
-            + " -> "
-            + (f"swing {best['swing']} deg fits, {best['margin']:.0f} deg from the J4/J6 guards" if best else why)
+    kw = dict(scene=scene, rb=rb, geom=geom, q0=q0, swings=swings, quick=quick, face_pt=face_pt)
+    free = ai_planner is not None and hasattr(ai_planner, "raw_joints") and hasattr(ai_planner, "plan_to_joints")
+
+    def best_first(c):
+        if PREFER_NEAR_START:  # largest swing; then least reconfiguration (in NEAR_START_BUCKET_DEG steps); then margin
+            return (-c["swing"], c["side"], _joint_dist_deg(q0, c["q_pre"]) // NEAR_START_BUCKET_DEG, -c["margin"])
+        # the least turn wins a tie; then, with cuRobo to ask, a line-up the arm reaches in the shape it has: cuRobo's
+        # free move refuses the others outright (dc.reconfiguration), and finding each another line-up is a dozen
+        # plans. 12-08: the ten tried were all such, the five that kept the shape never reached
+        return (-c["swing"], c["side"], bool(free and dc.reconfiguration(q0, c["q_pre"])), -c["margin"])
+
+    # The straight-on grasps (the first side) are searched first, and those with the largest swing asked for what
+    # follows: whatever the angled grasps would find sorts after them, so the pick is the same, and the angled ones
+    # are searched only when none of those passes (12-08: 3 s for the first side, 5 to 6 for all three)
+    cands, asked, reason, limit = [], [], None, 3 if quick else SEARCH_AFTER_SWING_MAX
+    for k, group in enumerate((sides[:1], sides[1:]) if len(sides) > 1 else (sides,)):
+        last = k > 0 or len(sides) == 1
+        cands += _search_tilts(
+            [(sd, pt) for sd in group for pt in GRASP_PITCHES_DEG], kw, ai_planner, explained or k > 0
         )
+        cands.sort(key=best_first)
+        for c in cands[:limit]:
+            if not last and c["swing"] < swings[0]:  # an angled grasp may swing further than this one: search them
+                break
+            if any(c is a for a in asked):
+                continue
+            if len(asked) >= limit:  # the angled ones sorted in among the first ten: ten asked in all
+                break
+            asked.append(c)
+            ok, m = _after_swing_result(
+                after_swing, scene, rb, geom, c, reason is None and not quick, mock and not quick
+            )
+            c["after"] = m
+            if ok:
+                return c, None
+            reason = reason or f"tilt {c['pitch']} deg, swing {c['swing']} deg fits but {m}"
+        if len(asked) >= limit:
+            break
     if not cands:
         return None, "no tilt and arm configuration gives a grasp + swing that passes the sim checks"
-    if PREFER_NEAR_START:  # largest swing; then least reconfiguration (in NEAR_START_BUCKET_DEG steps); then margin
-        cands.sort(
-            key=lambda c: (
-                -c["swing"],
-                c["side"],
-                _joint_dist_deg(q0, c["q_pre"]) // NEAR_START_BUCKET_DEG,
-                -c["margin"],
-            )
-        )
-    else:
-        cands.sort(key=lambda c: (c["swing"], -c["side"], c["margin"]), reverse=True)  # the least turn wins a tie
-    reason = None
-    for c in cands[: 3 if quick else SEARCH_AFTER_SWING_MAX]:
-        ok, m = _after_swing_result(after_swing, scene, rb, geom, c, reason is None and not quick, mock and not quick)
-        c["after"] = m
-        if ok:
-            return c, None
-        reason = reason or f"tilt {c['pitch']} deg, swing {c['swing']} deg fits but {m}"
     return None, reason
 
 
@@ -1024,7 +1148,9 @@ def open_task(
 
     # --- plan everything before any motion: tilts x arm configurations x swings, then what follows the swing ---
     geom = dict(h_raw=h_raw, orient=orient, n=n, hinge=hinge, hinge_seen=hinge_seen, door_z=door_z)
+    t0 = time.perf_counter()
     plan, why = plan_open(scene, rb, geom, q0, max_swing, min_swing, after_swing, mock=mock)
+    say(f"planned in {time.perf_counter() - t0:.2f} s ({PLAN_WORKERS} process(es))")
     if plan is None:
         say(f"  (refused -- looking for a {dc.APPLIANCE} placement that works ...)")
         advice += _placement_advice(scene, rb, geom, q0, max_swing, min_swing, plain_after_swing)
@@ -1051,7 +1177,14 @@ def open_task(
     # --- grasp: cuRobo to the planned line-up JOINTS, then through the planned straight-in joints ---
     if CUROBO_PATHS and hasattr(ai, "go_to_joint_configs"):  # the line-up checked and run as planned, then in
         checked = hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
-        if checked and not dc.checked_curobo_move(ai, plan["q_pre"], "to line-up"):
+        pl = plan.get("to_line_up")  # _CuroboFirst's checked plan, if the arm is still where it was planned from
+        if pl is not None and _joint_dist_deg(ai.raw_joints(), np.asarray(pl.q, dtype=float)[0]) > LINE_UP_AT_START_DEG:
+            pl = None
+        if checked and not (
+            dc.run_checked_plan(ai, pl, "to line-up")
+            if pl is not None
+            else dc.checked_curobo_move(ai, plan["q_pre"], "to line-up")
+        ):
             raise Refused("Did not reach the line-up point -- ABORT before touching the handle, gripper untouched.")
         rest = [plan["leg"][-1]] if _direct() else curobo_knots(plan["leg"])
         knots = ([] if checked else [plan["q_pre"]]) + rest
@@ -1094,11 +1227,11 @@ def open_task(
     if before_grasp is not None:
         before_grasp()
     if hasattr(ai, "gripper"):
-        ai.gripper(1.0, force=GRASP_FORCE)  # looser hold (sheppy)
+        ai.gripper(1.0, force=GRASP_FORCE)  # looser hold (sheppy); returns once the fingers stop, or its time is up
     else:
         ai.execute_command(CloseGripperCommand())
+        time.sleep(0.6)
     t0, last = time.time(), -1.0
-    time.sleep(0.6)
     while time.time() - t0 < 3.5:  # until the fingers stop closing
         g = float(ai.get_state()["gripper_pos"])
         if abs(g - last) < 0.003:

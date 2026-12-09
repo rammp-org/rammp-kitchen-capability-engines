@@ -105,13 +105,9 @@ params:
   # runs/console-<stamp>.log of the state folder, and the console is the flight view)
   full_console: false
   # the run's measured table handed to the planner while a way HOME is planned, and at no other time
-  # (docs/interface.md, "The planner's world"). `planner_worlds_as` is the folder the PLANNER's container
-  # mounts read-only for it, as that container names it, e.g. /box_opening for a planner volume
-  #   - <state_dir on the host>/planner_worlds:/box_opening:ro
-  # "" (the default): box opening sends the planner no world. `planner_worlds_dir` is the same folder as
-  # this node writes it; "" = planner_worlds under state_dir
-  planner_worlds_as: ""
-  planner_worlds_dir: ""
+  # (docs/interface.md, "The planner's world"): one box through /rammp_curobo/update_scene, cleared when
+  # the plans are made. false (the default): box opening sends the planner nothing
+  planner_table_box: false
   # how the arm flies the free air before the press: "impedance" (the default: every leg in the driver's
   # joint impedance, one motion to under the button, as flown 2026-11-12) or "position" (the look and the
   # way in's free-air lines in position control and slower, about a second's stand while the springs come

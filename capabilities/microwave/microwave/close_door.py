@@ -3,9 +3,9 @@
 Where the door is comes from the door file the open saved (DOOR_FILE: the hinge, the closed door's face and normal, the
 door's height, how far it is open). The motion, all in arm_mount:
 
-1. Above: the gripper closed (a narrower hand), then one cuRobo joint move to a point above the open door's outer
-   side, the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point ABOVE_TOP_M over the
-   door's top.
+1. Above: one cuRobo joint move to a point above the open door's outer side, the gripper closing on the way (a
+   narrower hand), the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point
+   ABOVE_TOP_M over the door's top.
 2. Down: a straight line down beside the door's outer face, PRE_M off it, between the hinge and the handle (the handle
    sticks out of that face, so the hand stays U_FROM_HANDLE_M inside it), to the push height.
 3. Sweep: a straight line from there to SEAT_FROM_M short of the closed door's front at that distance from the
@@ -24,13 +24,16 @@ over them (joints kept LIMIT_MARGIN_DEG inside their limits), and the arm kept A
 handle and the microwave body (boxes from the door file) on the way down, and of the body and the door where the hand
 has it during the sweep and the seat. The hand's tilt, the way it leans, the distance from the hinge and the push
 height are searched in that order of preference; the first that passes is run.
+The search runs in a forked process of its own (plan_apart), off the node's callbacks.
 """
 
 import contextlib
 import itertools
 import json
 import math
+import multiprocessing
 import re
+import signal
 import time
 
 import numpy as np
@@ -341,6 +344,24 @@ def plan(fk, df, q0, push_z=None):
     raise Refused(f"no plan passes every gate -- refusing, arm untouched. Most common: {worst}")
 
 
+def _worker_init():
+    """A forked worker dies on SIGTERM, which is how the pool ends it: the node's own handler, inherited, only begins
+    the node's stop."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def plan_apart(fk, df, q0, push_z=None):
+    """plan() in a forked process of its own (as the open's plan search): in the node the search shares the
+    interpreter with the callbacks of the arm's state. On snorlax (12-08) it ran 0.55 s alone, 0.89 s beside the
+    arm's state and 1.36 s beside a wrist camera too; forked, 0.66 s beside either. Returns and raises what plan()
+    does; Refused too when the process gives no answer."""
+    with multiprocessing.get_context("fork").Pool(1, _worker_init) as pool:
+        try:
+            return pool.apply_async(plan, (fk, df, q0, push_z)).get(PLAN_BUDGET_S + 10.0)
+        except multiprocessing.TimeoutError:
+            raise Refused("the plan search stopped answering (its process lost?) -- nothing moved.") from None
+
+
 # -- the stream -------------------------------------------------------------------------------------------------------
 class Line:
     """Tool along a straight line, one tick at a time (tick()), orientation held; no I/O (stream_lines or a test feeds
@@ -466,7 +487,7 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             raise Refused(f"door file incomplete ({e!r}) -- refusing.") from e
         if df["deg"] < 30.0:
             raise Refused(f"the door file says the door is open only {df['deg']:.0f} deg -- nothing to push from.")
-        p = plan(fk, df, np.asarray(ai.joint_states().position, float), s["push_z"])
+        p = plan_apart(fk, df, np.asarray(ai.joint_states().position, float), s["push_z"])
         say(
             f"close: door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)}, handle {100 * df['u_h']:.0f} cm out;"
             f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, hand tilted {p['tilt']:.0f} deg (toward"
@@ -478,14 +499,14 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
-        if not ai.gripper(1.0):  # closed: the narrowest hand
-            say("close: the gripper did not close -- stopping before the arm moves.")
-            return False
         over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
         over.append(JointTarget(p["knots"][-1], speed_scale=speed))
-        if not ai.go_to_joint_configs(over, "close: above the door"):
+        # the gripper closes (the narrowest hand) as the arm starts to move: the move returns once the arm is there
+        # and the fingers have stopped, so they are closed before the way down
+        if not ai.go_to_joint_configs(over, "close: above the door", gripper=1.0):
             say("close: did not reach the point above the door -- stopping.")
             return False
+        log.event("gripper", cmd=1.0, force=None, measured=float(ai.get_state()["gripper_pos"]))
         if mock:  # the mock driver doesn't move under a stream: the lines are planned, not run
             ok = True
             return ok

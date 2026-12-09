@@ -59,7 +59,7 @@ def test_hybrid_goes_to_the_nearest_pre_grasp_joints_pushes_straight_in_and_lift
     (p_label, push, p_quat, p_speed, p_kw, p_stop), (r_label, lift, r_quat, r_speed, r_kw, r_stop) = pushed
     assert (p_label, r_label, p_kw, r_kw) == ("push", "raise", {}, {})  # both ee_twist
     assert p_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.STREAM_APPROACH_SPEED_MPS)
-    assert r_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS)
+    assert r_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.HYBRID_RAISE_SPEED_MPS)
     approach = np.asarray(out["approach"])
     assert np.allclose(push.p1, out["grasp_point"]) and np.allclose(push.p0, asked[0])
     assert np.allclose((push.p1 - push.p0) / grasp.HYBRID_STANDOFF_M, approach)  # 8 cm straight in along the approach
@@ -137,3 +137,14 @@ def test_hybrid_dry_run_plans_the_pre_grasp_only():
     assert not out["executed"] and arm.moves == [] and arm.grips == []
     gp, a = np.asarray(out["grasp_point"]), np.asarray(out["approach"])
     assert np.allclose(arm.planned, gp - grasp.HYBRID_STANDOFF_M * a)
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0, 1.6, 1.66])
+def test_a_stream_speed_scale_that_keeps_every_streamed_move_within_5_cm_s_is_taken(scale):
+    grasp.check_stream_speed_scale(scale)
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0, 1.67, 1.7, 2.5, 3.0])
+def test_a_stream_speed_scale_that_overspeeds_a_streamed_move_is_refused(scale):
+    with pytest.raises(ValueError, match=r"must be in \(0, 1\.66\]: at 1\.66 the hybrid raise streams at 4\.98 cm/s"):
+        grasp.check_stream_speed_scale(scale)

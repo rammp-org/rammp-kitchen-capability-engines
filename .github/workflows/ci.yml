@@ -46,17 +46,13 @@ jobs:
           echo "capabilities=$(find capabilities -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
             | sort | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
-  # self.arm: pure-Python and rclpy tests in the x86 test image (docker/test.Dockerfile).
-  arm-tests:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build the test image and run the arm tests
-        run: make test-arm
-
-  smoke:
+  # Builds each capability's arm64 image and pushes it to ghcr, on pushes to
+  # dev/main and v* tags only. PRs skip it: the image build and the smoke test
+  # (4-6 min per capability) are local steps now, `make build` / `make smoke`
+  # on the Jetson, as are the arm tests (`make test-arm`, 12 min in CI).
+  publish:
     needs: checks
+    if: github.event_name != 'pull_request'
     # Native arm64: rammp-base is arm64-only, and so are abra and the demo machine.
     runs-on: ubuntu-22.04-arm
     strategy:
@@ -69,22 +65,11 @@ jobs:
       - name: Build the image
         run: docker build -f "capabilities/${{ matrix.capability }}/Dockerfile" -t capability:ci .
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Publishes what it declares, and exits on SIGTERM
-        run: |
-          pip install pyyaml
-          python3 scripts/smoke.py "${{ matrix.capability }}" capability:ci
-
       - id: repo
-        if: github.event_name != 'pull_request'
         name: Compute lowercase image name
         run: echo "name=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       - id: meta
-        if: github.event_name != 'pull_request'
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ steps.repo.outputs.name }}/${{ matrix.capability }}
@@ -93,16 +78,13 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,format=long
 
-      - if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Push the exact image that just passed smoke, rather than rebuilding it.
-      - if: github.event_name != 'pull_request'
-        name: Publish
+      - name: Publish
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -114,12 +96,12 @@ jobs:
   # The single check the branch rulesets require, so adding a capability (a
   # new matrix entry) never needs a ruleset edit.
   ci-ok:
-    needs: [checks, arm-tests, smoke]
+    needs: [checks, publish]
     if: always()
     runs-on: ubuntu-22.04
     steps:
+      # publish is skipped on PRs, so a PR passes on checks alone.
       - name: All capability jobs passed
         run: |
           [ "${{ needs.checks.result }}" = success ] \
-            && [ "${{ needs.arm-tests.result }}" = success ] \
-            && [ "${{ needs.smoke.result }}" = success ]
+            && { [ "${{ needs.publish.result }}" = success ] || [ "${{ needs.publish.result }}" = skipped ]; }

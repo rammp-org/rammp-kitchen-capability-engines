@@ -10,6 +10,7 @@ node._mock_outcome are loaded through `ast`, as test_place_container_ui_flow.py 
 import ast
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -160,3 +161,33 @@ def test_mark_retreat_reset_always_succeed_in_mock(scope):
     n, ctx = node(scope), FakeCtx()
     for action_id in ("mark", "retreat", "reset"):
         assert run(n, ctx, action_id=action_id) == {"executed": False, "mock": True}
+
+
+@pytest.mark.parametrize(
+    "refusal,fails",
+    [
+        ("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)", False),  # refused, nothing moved
+        ("STOPPED in reset: ABORTED -- the arm stopped on the way back", True),  # it moved and was stopped (e-stop)
+    ],
+)
+def test_place_here_after_the_place_a_stopped_reset_fails_a_refused_one_is_placed_not_back(refusal, fails):
+    EngineError, _ = engine_classes()
+
+    class Refused(Exception):
+        pass
+
+    plan = SimpleNamespace(Refused=Refused, Model=lambda *a: "model")
+    scope = load(NODE, [], ["_act"], plan=plan, EngineError=EngineError, ArmError=RuntimeError)
+    node = scope["Capability"].__new__(scope["Capability"])
+    node.cfg = {"allow_execute": True, "return_mode": "legacy", "tip_past_tool": 0.06, "pitch_deg": 5.0}
+    node.mock = False
+    node.get_logger = lambda: SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+    node._place = lambda *a: {"executed": True}
+    node._reset = Mock(side_effect=Refused(refusal))
+    ctx = SimpleNamespace(progress=lambda *a, **k: None)
+    if fails:
+        with pytest.raises(EngineError, match="STOPPED in reset"):
+            node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, ctx)
+    else:
+        result = node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, ctx)
+        assert result["executed"] and "173 deg" in result["not_back"]

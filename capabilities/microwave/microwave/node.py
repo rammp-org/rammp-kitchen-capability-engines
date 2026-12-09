@@ -16,7 +16,11 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
+import math
+import threading
+
 import rammp_arm
+import yaml
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as dc
@@ -25,7 +29,7 @@ from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import close_door, open_door, recording, ui_text
+from . import close_door, handle_model, open_door, recording, ui_text
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -80,6 +84,22 @@ PARAMS = {
     # box wasn't accurate enough on snorlax) = the scene camera places the view pose.
     "box_topic": "",
     "box_class": "microwave",
+    # where the handle comes from. "model": the learned detector's mask of it (handle_model: a TensorRT engine from
+    # handle_engine_dir, else torch), with the door fitted to the points on its mask of the microwave; a look it
+    # finds no handle on is SAM 3's. "sam3": SAM 3's mask of it on the wrist image (sam3_service) -- of its handle
+    # instances the one on its mask of the microwave -- with the door fitted to the points on the microwave's mask;
+    # a look SAM 3 gives no mask for takes the handle from depth. "depth": the vertical bar standing out of the door
+    # plane, alone (12-08 on gen_1_5: it took the cabinet's side panel beside the microwave for the handle)
+    "handle_source": "model",
+    "sam3_service": "/perception/sam3/detect",
+    # handle_source "model": its weights ("": those installed with the package), and where its TensorRT engine is
+    # kept (`ros2 run microwave build_handle_engine` builds it, once per robot; "" or none built: torch)
+    "handle_model_path": "",
+    "handle_engine_dir": handle_model.ENGINE_DIR,
+    # the robot's arm presets, the arm driver's own file (ROS params format): its presets.home is where the open's
+    # way back from the door ends, in the same blended motion (open_door.HOME_JOINTS). Not there, or with no
+    # presets.home of seven angles: the way back ends over the door and the driver's go_to_preset goes home from it
+    "arm_presets": "/config/robot/arm_presets.yaml",
     # the view pose in front of the box (open_door.VIEW_*): camera distances out from its front face, offsets along it
     # away from the user (+y) and heights above its middle (m), every combination tried, sides first. Per setup.
     "view_dists": list(open_door.VIEW_DISTS),
@@ -95,6 +115,10 @@ PARAMS = {
     # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
     # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
     # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
+    # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
+    # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
+    "plan_workers": 8,
     "record_bag": True,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -111,10 +135,24 @@ PARAMS = {
     # opens, J6 5.8 at most as the gripper closed (3.4 from then until it let go) and J5 3.3; J1..J4 at most 3.6,
     # 8.6, 6.7, 5.2
     "open_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
-    # ... and the close's streamed push (never recorded). From the plan's joints, the seat's 20 N (push_force_n) on
-    # the tool along the door's normal is 5.0 N.m on J6 and 6.7 on J4; its 25 N stop (force_stop_n) 6.2 and 8.4
-    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0],
+    # ... and the close's streamed push, J6 at 8: over the driver's default ceiling, so the arm driver must run with
+    # contact_thresholds_ceiling at 8 or more on J6 (the deployment's manifest), or it refuses all seven values and
+    # the close runs on the default. 12-08, one close: the driver stopped the seat with J6 at 7, J6 at 7.7 and J4 at
+    # 8.6 at the stop, the others under half their thresholds. J6's motor was then at 8.5 of the stream's 9 N.m
+    # torque limit (close_door.GAINS), so the seat can load J6 to about 7.8 at most
+    "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0],
 }
+
+
+def home_joints(path):
+    """The driver's `home` preset (rad) from the robot's arm presets file `path` (ROS params format, presets.home), or
+    None where the file isn't there or doesn't give seven angles."""
+    try:
+        with open(path) as f:
+            q = [float(v) for v in yaml.safe_load(f)["/**"]["ros__parameters"]["presets.home"]]
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError):
+        return None
+    return q if len(q) == 7 and all(math.isfinite(v) for v in q) else None
 
 
 # The UI actions (one press each, no settings): what they run.
@@ -126,6 +164,7 @@ UI_ACTIONS = {
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
+UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -263,6 +302,27 @@ class Capability(CapabilityEngine):
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
+        shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
+        open_door.HOME_JOINTS = home_joints(self.cfg["arm_presets"])
+        self.get_logger().info(
+            f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home"
+            if open_door.HOME_JOINTS is not None
+            else f"no presets.home in {self.cfg['arm_presets']}: the open goes home from over the door (go_to_preset)"
+        )
+        if self.cfg["handle_source"] not in ("depth", "sam3", "model"):
+            raise ValueError(f"handle_source must be 'depth', 'sam3' or 'model', not {self.cfg['handle_source']!r}")
+        handle_model.WEIGHTS_PATH = self.cfg["handle_model_path"]
+        handle_model.ENGINE_AT = self.cfg["handle_engine_dir"]
+        if self.cfg["handle_source"] == "model" and not self.mock:
+            threading.Thread(target=self._warm_handle_model, daemon=True).start()
+        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], SAM3_ELSE_DEPTH=True)
+        # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
+        self.sam3 = None
+        if self.cfg["handle_source"] in ("sam3", "model") and not self.mock:
+            from rammp_perception_interfaces.srv import Detect
+            from rclpy.callback_groups import ReentrantCallbackGroup
+
+            self.sam3 = self.create_client(Detect, self.cfg["sam3_service"], callback_group=ReentrantCallbackGroup())
         mock_plan = {"": None, "pass": True, "fail": False}.get(self.cfg["mock_plan"])
         if self.cfg["mock_plan"] and mock_plan is None:
             raise ValueError(f"mock_plan: '{self.cfg['mock_plan']}' -- must be '', 'pass' or 'fail'")
@@ -277,6 +337,14 @@ class Capability(CapabilityEngine):
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
+
+    def _warm_handle_model(self):
+        """Load the handle model at start, not on the first open's first look (it waits for this one, LOCK)."""
+        log = self.get_logger()
+        try:
+            handle_model.warm(log.info)
+        except Exception as e:  # noqa: BLE001 -- the open says so too, and takes the handle from SAM 3
+            log.warning(f"handle model: not loaded ({e}): the open takes the handle from SAM 3")
 
     def _set_up_bag(self):
         from .bag import RunBag  # here, not at import: rosbag2, which the planning tests don't have
@@ -354,7 +422,8 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(action_id, error, bool(getattr(self, "_holding_handle", False))))
                 raise
-            ui.done(UI_DONE[action_id], mock=bool(result.get("mock")))
+            not_home = UI_NOT_HOME if result.get("returned_home") is False else ""
+            ui.done(UI_DONE[action_id] + not_home, mock=bool(result.get("mock")))
             return result
 
     def _say(self, text):
@@ -422,8 +491,11 @@ class Capability(CapabilityEngine):
             # exact point the real ones would be read (open_door.MOCK_DOOR_FACE/door_common's MOCK_HANDLE etc.)
             execute = True
             note = ""
-        else:
-            # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends
+        elif action_id == "open":
+            # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends.
+            # Only the open looks at the door: the close plans from the door file, and its plan search runs about
+            # twice as long with the camera's callbacks sharing the interpreter (12-08, snorlax), so it has none
+            # and its run log no frames
             camera = WristCamera(
                 self,
                 self.cfg["color_topic"],
@@ -433,9 +505,10 @@ class Capability(CapabilityEngine):
                 self.cfg["camera_frame"],
                 self.cfg["box_topic"],
                 self.cfg["box_class"],
+                sam3=self.sam3,
             )
             dc.set_camera(camera)
-            if action_id == "open" and not self.cfg["box_topic"]:
+            if not self.cfg["box_topic"]:
                 open_door.set_scene_camera(
                     WristCamera(
                         self,
@@ -451,6 +524,7 @@ class Capability(CapabilityEngine):
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
         holding = self._holding_handle = False
+        returned_home = None  # the open's return home: None when the run didn't get as far as going there
 
         def on_hold(now):
             """From the grasp until the push-open lets go the hand is on the handle: a pause or cancel there would
@@ -494,11 +568,14 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     view_only=bool(params.get("view_only", False)),
                     on_hold=on_hold,
+                    # the door is open before the arm goes home: a stop on the way there must not leave it "closed"
+                    on_opened=lambda: ctx.update_object(self.instance_id, opened=True),
                     mock=self.mock,
                     before_grasp=None  # the mock has no driver to ask
                     if self.mock
                     else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
                 )
+                returned_home = open_door.RETURNED_HOME
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
                 # no camera dependency (just the view pose's joints + dc.DOOR_FILE, a prior open's geometry): runs
@@ -543,6 +620,8 @@ class Capability(CapabilityEngine):
         if execute:
             ctx.update_object(self.instance_id, opened=action_id == "open")
         extra = {"mock": True} if self.mock else {}
+        if returned_home is not None:
+            extra["returned_home"] = returned_home
         return {**extra, "executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR), "holding_handle": holding}
 
 

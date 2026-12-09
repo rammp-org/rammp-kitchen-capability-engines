@@ -55,43 +55,6 @@ def motion(monkeypatch):
     return module, pm
 
 
-WORLD = "world set (31 boxes: scene 0 | config layers: platform 16, seat 10, person 4 | scene layers: floor 1)"
-
-
-def test_world_requires_persistent_layers_and_floor(motion):
-    take, _ = motion
-    arm = Mock()
-    arm.set_world.return_value = True, WORLD
-    assert take.set_approach_world(arm, "/config/robot/curobo/world.yaml", Mock()) == WORLD
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "world set",
-        WORLD.replace("person 4", "person 0"),
-        WORLD.replace("seat 10", "seat 0"),
-        WORLD.replace("platform 16", "platform 0"),
-        WORLD.replace("floor 1", "floor 0"),
-        WORLD.replace("config layers:", "scene layers:"),
-    ],
-)
-def test_world_missing_layers_refused(motion, message):
-    take, pm = motion
-    arm = Mock()
-    arm.set_world.return_value = True, message
-    with pytest.raises(pm.Refused):
-        take.set_approach_world(arm, "world.yaml", Mock())
-
-
-def test_world_load_failure_refused(motion):
-    take, pm = motion
-    arm = Mock()
-    arm.set_world.return_value = False, "missing file"
-    with pytest.raises(pm.Refused, match="missing file"):
-        take.set_approach_world(arm, "world.yaml", Mock())
-
-
 def test_planner_failure_never_falls_back_to_local_ik(motion):
     take, pm = motion
     arm, model = Mock(), Mock()

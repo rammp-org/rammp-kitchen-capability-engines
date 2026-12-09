@@ -11,7 +11,7 @@ def test_protocol_surface():
         "plan_to_pose": ["xyz", "quat_xyzw", "start_joints"],
         "plan_to_joints": ["q7", "start_joints"],
         "execute": ["traj", "speed", "guard"],
-        "set_world": ["path_or_name"],
+        "set_world": ["world"],
         "motion_enabled": [],
         "gripper_cmd": ["position"],
         "gripper_send": ["position"],

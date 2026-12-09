@@ -263,12 +263,6 @@ def test_an_instance_without_depth_is_not_the_handle(perception):
     assert "no depth" in det.last_miss
 
 
-def test_the_microwave_picks_sam3s_best_instance_as_before(perception):
-    from microwave import perception as microwave_perception
-
-    assert not hasattr(microwave_perception.HandleDetector, "pick_handle_mask")
-
-
 def test_the_fridge_detector_reports_no_hinge(perception, monkeypatch):
     dp, fp = perception
     look = {

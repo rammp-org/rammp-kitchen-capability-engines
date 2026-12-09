@@ -95,6 +95,29 @@ def _so3_left_jacobian_inv(r):
     return np.eye(3) - 0.5 * K + (1.0 / th**2 - (1.0 + np.cos(th)) / (2.0 * th * np.sin(th))) * (K @ K)
 
 
+NEWTON_STEPS = 6
+NEWTON_DONE = 1e-5  # rad: a step this small has converged (the sim's FK noise moves the answer ~5e-7)
+NEWTON_MAX = 0.2  # rad: a bigger step is no small move from the seed
+
+
+def _newton(linear, x, lo, hi):
+    """Model.ik's least-squares problem by Gauss-Newton from x (`linear`: x -> residual, Jacobian), or None unless
+    it settles, in small steps, inside the limits (lo, hi): least_squares then solves it. For a goal one waypoint
+    from the seed's pose it takes 3 steps and gives least_squares' joints to 0.03 deg, at a fraction of its ~18
+    residuals and 5 Jacobians -- most of what a straight line cost to plan (7 ms a waypoint on the AGX Orin alone,
+    several times that inside the node, where its callbacks share the interpreter)."""
+    for _ in range(NEWTON_STEPS):
+        r, J = linear(x)
+        dx = np.linalg.lstsq(J, -r, rcond=None)[0]
+        x = x + dx
+        size = float(np.max(np.abs(dx)))
+        if size > NEWTON_MAX or np.any(x <= lo) or np.any(x >= hi):
+            return None
+        if size < NEWTON_DONE:
+            return x
+    return None
+
+
 class Model:
     """FK and IK of the arm on the process's shared sim copy (capability_engine.sim: the driver's
     model, rooted at arm_mount). fk() gives 4x4 poses in arm_mount of the tool frame (the sim's ee
@@ -121,17 +144,21 @@ class Model:
 
     def jacobian(self, q):
         """(3x7 linear, 3x7 angular) Jacobian of the tool frame at arm joints q, in arm_mount (PyBullet's)."""
+        return self._fk_jacobian(q)[1:]
+
+    def _fk_jacobian(self, q):
+        """(fk(q), linear Jacobian, angular Jacobian) from one pass over the sim."""
         import pybullet as p
 
         cid, rid = self.rb.physics_client_id, self.rb.robot_id
-        self.fk(q)  # sets the arm joints
+        T = self.fk(q)  # sets the arm joints
         qa = [float(p.getJointState(rid, j, physicsClientId=cid)[0]) for j in self._movable]
         zero = [0.0] * len(qa)
         lin, ang = p.calculateJacobian(
             rid, self.rb.end_effector_id, [0.0, 0.0, 0.0], qa, zero, zero, physicsClientId=cid
         )
         lin, ang = np.asarray(lin)[:, self._arm_cols], np.asarray(ang)[:, self._arm_cols]
-        return self._R_base_inv @ lin, self._R_base_inv @ ang
+        return T, self._R_base_inv @ lin, self._R_base_inv @ ang
 
     def fk(self, q, link="tool"):
         pos, quat = sim.tool_pose(self.scene, self.rb, q)
@@ -164,12 +191,18 @@ class Model:
             rot = (Rotation.from_matrix(T[:3, :3]) * target.inv()).as_rotvec()
             return np.concatenate([T[:3, 3] - pos, rot_weight * rot, stay * wrap(x - seed)])
 
-        def jac(x):
+        def linear(x):
+            """(residual, its Jacobian) at x."""
             # d(rotvec of R(x) target^-1)/dx = Jl^-1(r) @ angular Jacobian (R changes by [w]x R)
-            lin, ang = self.jacobian(x)
-            T = self.fk(x)
+            T, lin, ang = self._fk_jacobian(x)
             r = (Rotation.from_matrix(T[:3, :3]) * target.inv()).as_rotvec()
-            return np.vstack([lin, rot_weight * (_so3_left_jacobian_inv(r) @ ang), stay * np.eye(len(x))])
+            return (
+                np.concatenate([T[:3, 3] - pos, rot_weight * r, stay * wrap(x - seed)]),
+                np.vstack([lin, rot_weight * (_so3_left_jacobian_inv(r) @ ang), stay * np.eye(len(x))]),
+            )
+
+        def jac(x):
+            return linear(x)[1]
 
         lo = np.array([a if a < b else -2 * np.pi for a, b in self.limits])
         hi = np.array([b if a < b else 2 * np.pi for a, b in self.limits])
@@ -181,9 +214,11 @@ class Model:
                 if k == 0
                 else rng.uniform(np.maximum(lo, -np.pi), np.minimum(hi, np.pi))
             )
-            # 1e-8: the same poses as tighter tolerances (PyBullet's single-precision FK limits them to ~0.1 mm)
-            r = least_squares(residual, x0, jac=jac, bounds=(lo, hi), xtol=1e-8, ftol=1e-8, gtol=1e-8)
-            q = r.x.copy()
+            # restarts=0 is a waypoint on from the seed (plan_line, plan_descent, the tilt): try the short way first
+            q = _newton(linear, x0, lo, hi) if restarts == 0 else None
+            if q is None:
+                # 1e-8: the same poses as tighter tolerances (PyBullet's single-precision FK limits them to ~0.1 mm)
+                q = least_squares(residual, x0, jac=jac, bounds=(lo, hi), xtol=1e-8, ftol=1e-8, gtol=1e-8).x.copy()
             q[CONTINUOUS] = wrap(q[CONTINUOUS])
             T = self.fk(q)
             err = np.linalg.norm(T[:3, 3] - pos)
@@ -249,15 +284,25 @@ def check_line(model, qs, a, b, axis, name):
             )
 
 
-def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP):
+def plan_line(model, q_start, delta, name="line", step=RETREAT_STEP, *, pitch_deg=0.0):
     """Joint waypoints every `step` along the straight line `delta` (m) from q_start's tool pose,
-    orientation kept; the first entry is q_start. Refused where the arm can't follow it."""
+    optionally pitching about the horizontal left axis. The first entry is q_start."""
     T = model.fk(q_start)
-    quat = Rotation.from_matrix(T[:3, :3]).as_quat()
+    initial = Rotation.from_matrix(T[:3, :3])
+    quat = initial.as_quat()
     length = float(np.linalg.norm(delta))
     n = max(1, int(np.ceil(length / step)))
+    if pitch_deg:
+        forward = np.r_[T[:2, 2], 0.0]
+        norm = float(np.linalg.norm(forward))
+        if norm < 1e-6:
+            raise Refused(f"{name}: a vertical tool has no level heading for pitch")
+        pitch = np.radians(pitch_deg) * np.cross(UP, forward / norm)
+        n = max(n, int(np.ceil(abs(pitch_deg) / (TILT_STEP_DEG / 2))))
     qs, seed = [np.asarray(q_start, dtype=float)], np.asarray(q_start, dtype=float)
     for k in range(1, n + 1):
+        if pitch_deg:
+            quat = (Rotation.from_rotvec(k / n * pitch) * initial).as_quat()
         q = model.ik(T[:3, 3] + k / n * np.asarray(delta, dtype=float), quat, seed, restarts=0, stay=0.01)
         if q is None or np.max(np.abs(wrap_deg(q - seed))) > 3.0 * step / PATH_STEP:
             raise Refused(f"{name}: the arm can't go straight {k / n * length * 100:.0f} cm of {length * 100:.0f}")
@@ -469,7 +514,7 @@ def wait_still(arm, timeout_s, hold_s=0.2, rec=None):
 def exit_impedance(arm, log):
     """Back to POSITION control without a jump: in impedance the arm sits a few cm off its
     setpoint, so switching on that setpoint would pull it there. Wait until still, then a POSITION
-    goal whose setpoint IS the current joints."""
+    goal whose setpoint IS the current joints. Returns whether the driver took that goal."""
     wait_still(arm, EXIT_SETTLE_S)
     q = arm.raw_joints()
     res = arm.execute_joint_trajectory(
@@ -479,6 +524,7 @@ def exit_impedance(arm, log):
         "impedance off: position setpoint = the current joints"
         + ("" if res.error_code == SUCCESSFUL else f" ({res.error_string})")
     )
+    return res.error_code == SUCCESSFUL
 
 
 def lower(arm, model, descent, cfg, rec, log):
@@ -694,20 +740,33 @@ def _box_body(model, box):
     return p.createMultiBody(0, shape, basePosition=pos, baseOrientation=orn, physicsClientId=cid)
 
 
-def finger_clearance(rb, q, bodies, closed):
-    """sim.clearance with `closed` True/False, or with the fingers at the angle `closed` (rad, 0 = open)."""
-    if isinstance(closed, bool):
+CHECK_WITHIN = 0.05  # m: a path check asks only for links this near a box: the same smallest distance as
+# sim.CLEARANCE_QUERY_M (0.5 m) wherever anything is nearer, in a third of the time (12-07 paths, Orin: 1.0 -> 0.3 s)
+
+
+def finger_clearance(rb, q, bodies, closed, within=None):
+    """sim.clearance with `closed` True/False, or with the fingers at the angle `closed` (rad, 0 = open). `within`
+    (m): links farther than this from every box are not measured, and (9.0, "") comes back when none is nearer
+    (default sim.CLEARANCE_QUERY_M)."""
+    if isinstance(closed, bool) and within is None:
         return sim.clearance(rb, q, bodies, closed=closed)
     import pybullet as p
 
+    within = sim.CLEARANCE_QUERY_M if within is None else within
     cid = rb.physics_client_id
     for j, jj in enumerate(sim.ARM):
         p.resetJointState(rb.robot_id, jj, float(q[j]), physicsClientId=cid)
     for jj in sim.FINGER_JOINTS:
-        p.resetJointState(rb.robot_id, jj, sim.FINGER_CLOSE_SIGN[jj] * float(closed), physicsClientId=cid)
+        if closed is True:
+            angle = sim.FINGER_CLOSE_SIGN[jj] * sim.FINGER_CLOSED_RAD
+        elif closed is False:
+            angle = sim.FINGERTIP_OPEN_RAD
+        else:
+            angle = sim.FINGER_CLOSE_SIGN[jj] * float(closed)
+        p.resetJointState(rb.robot_id, jj, angle, physicsClientId=cid)
     best = (9.0, "")
     for bid, name in bodies:
-        for pt in p.getClosestPoints(rb.robot_id, bid, sim.CLEARANCE_QUERY_M, physicsClientId=cid):
+        for pt in p.getClosestPoints(rb.robot_id, bid, within, physicsClientId=cid):
             if pt[8] < best[0]:
                 ln = p.getJointInfo(rb.robot_id, pt[3], physicsClientId=cid)[12].decode() if pt[3] >= 0 else "base"
                 best = (float(pt[8]), f"{ln} vs {name}")
@@ -717,10 +776,10 @@ def finger_clearance(rb, q, bodies, closed):
 class Checker:
     """The obstacle boxes as bodies in the shared sim, for clearance checks (the arm and gripper; the held
     container is not checked). close()
-    removes them; use it in a finally."""
+    removes them; use it in a finally. `within`: finger_clearance's."""
 
-    def __init__(self, model, boxes):
-        self.model, self.bodies = model, []
+    def __init__(self, model, boxes, within=None):
+        self.model, self.bodies, self.within = model, [], within
         try:
             for b in boxes:
                 self.bodies.append((_box_body(model, b), b["name"]))
@@ -731,7 +790,7 @@ class Checker:
     def clearance(self, q, closed=True):
         """(smallest distance, "link vs box") at joints q from every arm and gripper link (`closed`: True closed,
         False fully open, a number: the fingers at that angle in rad) to every box."""
-        return finger_clearance(self.model.rb, q, self.bodies, closed)
+        return finger_clearance(self.model.rb, q, self.bodies, closed, self.within)
 
     def closest_points(self, q, closed=True):
         """Closest arm/obstacle contact coordinates in arm_mount, for inspection only."""
@@ -806,15 +865,6 @@ def microwave_obstacles(oven, depth_m, K, world_T_cam, mw_mask):
         up_cm=[cm(lo[2]), cm(hi[2])],
     )
     return [box], [box], info
-
-
-def write_world(path, boxes, frame):
-    """cuRobo's world file (set_world): the boxes in `frame`."""
-    import yaml
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        yaml.safe_dump(dict(base_frame=frame, obstacles=boxes), f, sort_keys=False)
 
 
 def heading_pose(model, q0, oven, offset_deg, above, closer=0.0):
@@ -1161,7 +1211,7 @@ def search_place(arm, model, checker, q0, oven, cfg, log):
     )
 
 
-def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, attempts, cfg):
+def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, cfg):
     """(the dry run's summary, the plan record written to state_dir) for the chosen heading."""
     c = cfg
     Qs, ts, line = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float), res["line"]
@@ -1181,7 +1231,7 @@ def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, a
             spread_cm=cm(loc["spread_m"]),
             spread_deg=round(loc["spread_deg"], 1),
         ),
-        world=dict(file=str(world), boxes=len(boxes), **world_info),
+        world=dict(boxes=len(boxes), **world_info),
         heading=dict(offset_deg=cand["offset_deg"], vector=np.round(cand["heading"], 3).tolist()),
         side_shift_cm=cand["shift_cm"],
         target=np.round(cand["target"], 3).tolist(),
@@ -1231,7 +1281,6 @@ def summarize(model, q0, loc, oven, world, world_info, boxes, cand, plan, res, a
         floor_z=oven.floor_z,
         fit=loc["fit"],
         boxes=boxes,
-        world=str(world),
         box=dict(
             side=BOX_SIDE,
             below=BOX_BELOW,
@@ -1282,6 +1331,8 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
         f"{sum(path_lengths(model, line)) * 100:.0f} cm; {sum(lengths) * 100:.0f} cm of tool path at "
         f"{c['insert_speed'] * 100:.0f} cm/s peak (position control)"
     )
+    ctx.checkpoint()
+    c.get("before_command", lambda: None)()
     try:
         ok = arm.move_joints(knots, cart_lengths=lengths, speed_scale=c["insert_speed"] / rammp_arm.CART_SPEED)
     except EStopped as e:

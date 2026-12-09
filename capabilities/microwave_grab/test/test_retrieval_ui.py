@@ -3,6 +3,7 @@ are in test_ui_flow.py."""
 
 import ast
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,8 @@ from unittest.mock import Mock
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "capabilities/microwave_grab"))
+from microwave_grab import dock_zone  # noqa: E402
 
 
 def load_class(path, name, methods=None, **scope):
@@ -28,20 +31,17 @@ def load_class(path, name, methods=None, **scope):
 EngineError = load_class(ROOT / "capability_engine/capability_engine/engine.py", "EngineError")
 
 
-@pytest.mark.parametrize("stage", ["world", "home"])
 @pytest.mark.parametrize("driver_error", [False, True])
-def test_home_refusal_prevents_camera_detection(stage, driver_error):
+def test_home_refusal_prevents_camera_detection(driver_error):
     refused = type("Refused", (Exception,), {})
     arm_refused = type("ArmRefused", (Exception,), {})
     error_type = arm_refused if driver_error else refused
-    take = SimpleNamespace(set_approach_world=Mock(), prepare_home=Mock())
-    failure = take.set_approach_world if stage == "world" else take.prepare_home
-    failure.side_effect = error_type("no home plan")
+    take = SimpleNamespace(prepare_home=Mock(side_effect=error_type("no home plan")))
     camera = Mock()
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=arm_refused,
         take_out=take,
@@ -50,14 +50,13 @@ def test_home_refusal_prevents_camera_detection(stage, driver_error):
         _site_words=lambda text, site: text,
     )
     node = cls()
-    node.cfg = {"take_approach_world": "world", "take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
+    node.cfg = {"take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
     node.arm = Mock()
     with pytest.raises(EngineError) as error:
         node._take_out(Mock(), True, Mock(), Mock())
     assert error.value.error_code == "home_failed"
     assert error.value.recoverable
-    if stage == "world":
-        take.prepare_home.assert_not_called()
+    node.arm.set_obstacles.assert_not_called()
     camera.WristCamera.assert_not_called()
 
 
@@ -105,12 +104,12 @@ def test_closed_run_never_opens_a_new_panel(bridge):
 
 def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
     refused = type("Refused", (Exception,), {})
-    take = SimpleNamespace(set_approach_world=Mock(), prepare_home=Mock(side_effect=refused("home refused")))
+    take = SimpleNamespace(prepare_home=Mock(side_effect=refused("home refused")))
     camera = Mock()
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=refused,
         take_out=take,
@@ -119,10 +118,153 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
         _site_words=lambda text, site: text,
     )
     node = cls()
-    node.cfg = {"take_approach_world": "base.yaml", "take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
+    node.cfg = {"take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
     node.arm = Mock()
     with pytest.raises(EngineError):
         node._take_out(Mock(), True, Mock(), Mock(), scene={"message": "microwave already loaded"})
-    take.set_approach_world.assert_not_called()
+    node.arm.set_obstacles.assert_not_called()
     take.prepare_home.assert_called_once()
     camera.WristCamera.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["success", "planning", "aborted", "estop", "control", "cancel", "endpoint"])
+def test_take_out_carry_skips_only_a_failed_plan(outcome):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    goal = np.arange(7.0) / 10
+    pose = np.eye(4)
+    pose[:3, 3] = [0.3, 0.1, 0.4]
+    take = SimpleNamespace(
+        near_home=Mock(return_value=goal), Rotation=Rotation, stopped_at=Mock(return_value=outcome != "endpoint")
+    )
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home"},
+        HOLD_LEVEL="hold level",
+        take_out=take,
+        place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),
+        np=np,
+        rammp_arm=SimpleNamespace(JOINTS=["joint"]),
+        EngineError=EngineError,
+    )
+    node = cls()
+    node.arm = Mock()
+    node.arm.raw_joints.return_value = [0.0] * 7
+    plan = SimpleNamespace(
+        success=outcome != "planning",
+        message="PLANNING_FAILED",
+        q=[np.zeros(7), goal],
+        t=[0.0, 1.0],
+        qd=[np.zeros(7)] * 2,
+    )
+    node.arm.plan_to_pose.return_value = plan
+    node.arm.execute_joint_trajectory.return_value = SimpleNamespace(
+        error_code=-1 if outcome == "aborted" else 0, error_string="motion aborted"
+    )
+    raised = type("ArmFailure", (Exception,), {})
+    if outcome in ("estop", "control", "cancel"):
+        node.arm.execute_joint_trajectory.side_effect = raised(outcome)
+    model, ctx, log = Mock(fk=Mock(return_value=pose)), Mock(), Mock()
+    if outcome in ("aborted", "endpoint"):
+        with pytest.raises(EngineError) as error:
+            node._return_home(model, [0.5] * 7, 0.3, ctx, log)
+        assert error.value.error_code == "carry_failed"
+    elif outcome in ("estop", "control", "cancel"):
+        with pytest.raises(raised, match=outcome):
+            node._return_home(model, [0.5] * 7, 0.3, ctx, log)
+    else:
+        assert node._return_home(model, [0.5] * 7, 0.3, ctx, log) is (outcome == "success")
+    pos, quat, start = node.arm.plan_to_pose.call_args.args
+    np.testing.assert_allclose(pos, [0.3, 0.1, 0.4])
+    np.testing.assert_allclose(quat, [0, 0, 0, 1])
+    assert node.arm.plan_to_pose.call_args.kwargs == {"hold": "hold level"}
+    if outcome == "planning":
+        node.arm.execute_joint_trajectory.assert_not_called()
+    else:
+        assert node.arm.execute_joint_trajectory.call_args.kwargs == {"speed_scale": 0.3}
+    assert any("return skipped" in call.args[0] for call in log.call_args_list) is (outcome == "planning")
+
+
+def test_no_carry_when_no_wrist_turn_gives_the_tilt():
+    import numpy as np
+
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home"},
+        take_out=SimpleNamespace(near_home=Mock(return_value=None)),
+        place_motion=SimpleNamespace(wrap_deg=np.degrees),
+        np=np,
+    )
+    node = cls()
+    node.arm = Mock()
+    assert node._return_home(Mock(), [0.5] * 7, 0.3, Mock(), Mock()) is False
+    node.arm.go_to_ee_pose.assert_not_called()
+
+
+def test_fitted_mouth_selects_home_before_camera_detection():
+    refused = type("Refused", (Exception,), {})
+    shifted = [0.1] * 7
+    take = SimpleNamespace(follow_view=Mock(return_value=shifted), prepare_home=Mock(side_effect=refused("no transit")))
+    camera = Mock()
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_take_out", "_clear_stopped_grasp"},
+        EngineError=EngineError,
+        ArmRefused=refused,
+        take_out=take,
+        place_motion=SimpleNamespace(Refused=refused),
+        rim_detection=camera,
+        dock_zone=dock_zone,
+        _site_words=lambda text, site: text,
+    )
+    node = cls()
+    home = [0.0] * 7
+    reference = [0.85, 0.35]
+    node.cfg = {"take_home_joints": home, "take_home_dock_m": reference, "take_approach_speed_scale": 0.3}
+    node.arm = Mock()
+    model, ctx, log, check = Mock(), Mock(), Mock(), Mock()
+    scene = {
+        "cavity": {"fitted": True},
+        "check_path": check,
+        "metadata": {
+            "opening_corners": [[0.90, 0.20, 0.25], [0.90, 0.50, 0.25], [0.90, 0.50, 0.40], [0.90, 0.20, 0.40]],
+            "insertion_axis": [1.0, 0.0, 0.0],
+        },
+    }
+    with pytest.raises(EngineError, match="no transit"):
+        node._take_out(model, True, ctx, log, scene=scene)
+    take.follow_view.assert_called_once_with(model, home, reference, (0.90, 0.35), check, log)
+    take.prepare_home.assert_called_once_with(
+        node.arm, shifted, True, 0.3, ctx, log, before_command=node._clear_stopped_grasp
+    )
+    camera.WristCamera.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["_finish_grasp", "_move_to_grasp"])
+@pytest.mark.parametrize("cavity_model", [False, True])
+def test_staged_grasp_refuses_missing_or_incompatible_plan_before_arm_calls(tmp_path, method, cavity_model):
+    refused = type("Refused", (Exception,), {})
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {method, "_staged_plan"},
+        json=json,
+        place_motion=SimpleNamespace(Refused=refused),
+    )
+    node = cls()
+    node.arm = Mock()
+    node.state_dir = tmp_path
+    node.cfg = {"cavity_model": cavity_model}
+    if cavity_model:
+        # A prior legacy staging record must not make this cavity action resumable.
+        plan = tmp_path / "plans/first_insertion_latest.json"
+        plan.parent.mkdir()
+        plan.write_text(json.dumps({"summary": {"cavity_model": False}}))
+    reason = "cannot resume a cavity-model take-out" if cavity_model else "no staged first-insertion plan"
+    with pytest.raises(refused, match=reason):
+        getattr(node, method)(Mock(), True, Mock(), Mock())
+    assert node.arm.mock_calls == []

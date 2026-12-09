@@ -46,6 +46,13 @@ def reason(raw, where="microwave"):
     """(what happened, what to do or None) for the failure message `raw` of a run at `where` ("microwave",
     "fridge", or "any": the UI's grab, which names no place)."""
     text = " ".join(str(raw or "").split())
+    if text.startswith(
+        ("Move the chair ", "Turn the chair ", "Time ran out while lining up", "The arm's vision is not working")
+    ):
+        return text, None
+    dock_planner_refusal = "The chair is in the zone; the planner refused:"
+    if dock_planner_refusal in text:
+        return text[text.index(dock_planner_refusal) :], None
     at = _places(where)
 
     def why(inner):
@@ -119,18 +126,17 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"planner did not confirm (?:config layer (\S+)|the floor scene layer)",
+            r"cuRobo refused microwave(?: door)? obstacles|update_scene",
             lambda m: (
-                "The planner's model of the wheelchair, you and the floor isn't loaded, so the path couldn't be "
-                "checked.",
-                "Check that the planner is running with the robot's setup loaded.",
+                "The planner couldn't load the microwave's collision boxes.",
+                "An operator has to check the collision model and planner.",
             ),
         ),
         (
-            r"set_world\(.*?\) failed|worlds_dir|can't write cuRobo's world|can't save \S+ in",
+            r"can't save \S+ in",
             lambda m: (
-                "The planner couldn't be given the microwave's model (a file couldn't be written or read).",
-                "An operator has to check that the capability and the planner share the planner-world folder.",
+                "The microwave capability couldn't save its local state.",
+                "An operator has to check the capability's state directory.",
             ),
         ),
         (
@@ -181,7 +187,7 @@ def reason(raw, where="microwave"):
             lambda m: (
                 "No safe way to put the container in the microwave was found from here (every side shift and "
                 "heading tried failed).",
-                "Move the wheelchair so the microwave is straight ahead and within " "reach, with its door fully open.",
+                "Move the wheelchair so the microwave is straight ahead and within reach, with its door fully open.",
             ),
         ),
         (
@@ -221,7 +227,7 @@ def reason(raw, where="microwave"):
         (
             r"the gripper only closed to ([\d.]+)",
             lambda m: (
-                f"The gripper closed less than expected ({m[1]}): it may not have the container, so it didn't " "lift.",
+                f"The gripper closed less than expected ({m[1]}): it may not have the container, so it didn't lift.",
                 None,
             ),
         ),

@@ -31,15 +31,19 @@ again when the contact ends and when the action ends, whether that finished, fai
 cancelled. If the default does not come back, the node logs an error and asks again when the
 next action starts. Every other move runs on the default.
 
-| Action  | Raised                                                                                                | Thresholds (N·m)                                        | Chosen from                                                                                                                                                                                                 |
-| ------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `open`  | From just before the gripper closes on the handle until it lets go. The push-open runs on the default | `open_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]`  | Six opens on 2026-11-19. Joint 6 peaked at 5.8 as the gripper closed and 3.4 from then until it let go, joint 5 at 3.3, joints 1–4 at 3.6, 8.6, 6.7 and 5.2, joint 7 at 0.8                                 |
-| `close` | The streamed push: down, sweep, seat and back-off                                                     | `close_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]` | No close has been recorded. On the planned joints, the seat's 20 N (`push_force_n`) on the tool along the door's normal is 5.0 on joint 6 and 6.7 on joint 4; the 25 N stop (`force_stop_n`) is 6.2 and 8.4 |
+| Action  | Raised                                                                                                | Thresholds (N·m)                                        | Chosen from                                                                                                                                                                                                                                                                                        |
+| ------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `open`  | From just before the gripper closes on the handle until it lets go. The push-open runs on the default | `open_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]`  | Six opens on 2026-11-19. Joint 6 peaked at 5.8 as the gripper closed and 3.4 from then until it let go, joint 5 at 3.3, joints 1–4 at 3.6, 8.6, 6.7 and 5.2, joint 7 at 0.8                                                                                                                        |
+| `close` | The streamed push: down, sweep, seat and back-off                                                     | `close_contact_thresholds`: `[16, 16, 12, 12, 7, 8, 4]` | One close on 2026-12-08, which the driver stopped in the seat with joint 6 at 7. At the stop joint 6 was at 7.7 and joint 4 at 8.6, the other joints under half their thresholds. Joint 6's motor was at 8.5 of the stream's 9 N·m torque limit, so the seat can load joint 6 to about 7.8 at most |
 
 The measured peaks are the driver's observer replayed over each run's joint states at about
-23 Hz; the driver's own 1 kHz monitor can see higher ones. Joints 5 and 6 are at the driver's
-`contact_thresholds_ceiling` of 7. The driver refuses a value above its ceiling, and one it
-refuses or doesn't answer never stops the action: it runs on the thresholds the driver has.
+23 Hz; the driver's own 1 kHz monitor can see higher ones. The driver's
+`contact_thresholds_ceiling` is 7 on joints 5 and 6 by default. The open's joints 5 and 6 and
+the close's joint 5 are at it. The close's joint 6 is over it, so the arm driver has to be
+started with its ceiling at 8 or more on joint 6 (`contact_thresholds_ceiling`, in the
+deployment's manifest). The driver refuses all seven values when one is above its ceiling, and
+a request it refuses or doesn't answer never stops the action: it runs on the thresholds the
+driver has, which for a refused close is the default.
 An open that ends with the hand on the handle (one that failed there, or one with `push_open`
 false) has the default back while the door still loads the wrist. The driver's contact stop
 also watches a still arm: if that load is over the default, the arm stops on contact and
@@ -64,7 +68,8 @@ needs `/clear_faults` before the gripper can open.
 | `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | without boxer | The scene segmenter's (RF-DETR's) 2D `box_class` box on the scene camera (`scene_detections_topic`) |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
-The camera subscriptions (and boxer's `box_topic`, when set) exist only while an action runs;
+The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
+`close` plans from the door file and has none, so its run log has no camera frames);
 the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
@@ -90,11 +95,12 @@ that stretch, the error says the hand is still on the handle and `holding_handle
 move the arm, so the node logs it); release it with `python3 -m microwave.open_door --release --execute`. An open
 with `push_open: false` ends holding the handle by design.
 
-`close` reaches over the open door's top to its outer side, the gripper closed and pointing down (tilted so the
+`close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
 seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
 (as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked
-on the arm's model before anything moves (`close_door.py`). It needs the door file the open saved, and the door not
+on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
+search. It needs the door file the open saved, and the door not
 moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
@@ -161,11 +167,12 @@ passes them as a params file.
 | `view_sides`              | `[0.10, 0.15, 0.05, 0.0]`            | View pose: offsets along the face away from the user (+y, m), tried first                                                                                                   |
 | `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch |
 | `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m` |
+| `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same              |
 | `record_bag`              | `true`                               | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
 | `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                           |
 | `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                           |
 | `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                            |
-| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_` (see Contact thresholds)                                                                    |
+| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_`; `close_` has 8 on joint 6 (see Contact thresholds)                                         |
 
 Per-rig constants that are not parameters yet, in `microwave/constants.py`: the park pose
 (`PARK_JOINTS`, hand-placed on the Jetson rig 2026-10-07), the grasp corrections (`GRIP_EXT`,

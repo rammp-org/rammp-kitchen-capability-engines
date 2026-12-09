@@ -1207,6 +1207,18 @@ def test_each_goal_reads_the_params_as_they_are_then(engine):
     assert engine._env()["BOX_OPENING_VIDEO"] == "1" and engine._env()["BOX_OPENING_MISSION_FRAMES"] == "1"
 
 
+def test_the_table_box_is_off_unless_the_deployment_switches_it_on(engine):
+    """#88: the run's table goes to the planner as a box, never a file; one boolean, off by default."""
+    from box_opening import worlds
+
+    assert node.PARAMS["planner_table_box"] is False and not {"planner_worlds_as", "planner_worlds_dir"} & set(
+        node.PARAMS
+    )
+    assert engine._env()[worlds.PLANNER_TABLE_BOX_ENV] == "0" and not worlds.table_box_on(engine._env())
+    engine.set_parameters([Parameter("planner_table_box", value=True)])
+    assert engine._env()[worlds.PLANNER_TABLE_BOX_ENV] == "1" and worlds.table_box_on(engine._env())
+
+
 def test_a_run_is_told_on_stdout_one_short_line_a_step_beside_its_full_lines(engine, monkeypatch, capsys):
     """The flight view (flight_view.py; the owner 2026-11-12: "easier to read in flight terminal logs so I know
     if and what things are working or not working"): the run's lines, logged as ever through the node's logger

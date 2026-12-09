@@ -3,8 +3,8 @@
 Two containers answer it, sheppy's arm module. The kinova-gen3-ros2 driver
 executes (/execute_joint_trajectory), reports (/joint_states, the gripper
 knuckle included) and takes gripper commands on /setpoint/gripper. The
-RAMMP-CuRobo v1.0.0 planner plans (/rammp_curobo/plan_to_pose,
-plan_to_joints, set_world) and never moves anything. TF comes from
+RAMMP-CuRobo v2.1.0 planner plans (/rammp_curobo/plan_to_pose,
+plan_to_joints, update_scene) and never moves anything. TF comes from
 kinova_gen3_description's robot_state_publisher, which the launch starts.
 
 The spec §6 hardening stands: the guard is ARMED by execution feedback
@@ -66,11 +66,11 @@ from box_opening.runtime.stamps import set_stamp
 # parsing) does not fail — instantiating PlannerClient still requires them.
 try:
     from rammp_arm_interfaces.action import ExecuteJointTrajectory
-    from rammp_arm_interfaces.msg import GripperSetpoint
+    from rammp_arm_interfaces.msg import CollisionBox, GripperSetpoint
     from rammp_curobo_interfaces.action import PlanToJoints, PlanToPose
-    from rammp_curobo_interfaces.srv import SetWorld
+    from rammp_curobo_interfaces.srv import UpdateScene
 except ImportError:
-    ExecuteJointTrajectory = GripperSetpoint = PlanToJoints = PlanToPose = SetWorld = None
+    CollisionBox = ExecuteJointTrajectory = GripperSetpoint = PlanToJoints = PlanToPose = UpdateScene = None
 
 
 _GRIPPER_JOINT_HINTS = ("robotiq", "knuckle", "finger")
@@ -171,6 +171,11 @@ def fill_gains(msg, spec):
         msg.profile = int(spec)
 
 
+def _asked(abort):
+    """Whether a Ctrl+C has been asked for (`abort`: an AbortFlag, or None)."""
+    return abort is not None and abort.requested
+
+
 def spin_until_done(node, future, timeout_s, abort=None):
     """Spin `node` until `future` resolves; None on timeout — or at once
     when `abort` has been requested, so a plan hosted inside an execution
@@ -260,7 +265,7 @@ class PlannerClient:
         self._gripper_pos = None
         self._gripper_at = 0.0  # monotonic stamp of the last joint_states message that carried the knuckle
         self._gripper_target = None  # driver setpoint (0..1) re-sent while pending
-        self.world_held = None  # path of the world the planner holds
+        self.world_held = None  # the world the planner holds, as a leg names it (set_world)
         self.compliant = False  # joint impedance, nothing read stops a leg (execute); a run sets it
         # the ImpedanceGains spec a compliant goal that names none flies
         # (constants.COMPLIANT_RUN_GAINS, RIGID); the driver's own is MEDIUM
@@ -301,7 +306,7 @@ class PlannerClient:
         self._plan_pose = ActionClient(node, PlanToPose, NODE_NAMESPACE + "/plan_to_pose")
         self._plan_joints = ActionClient(node, PlanToJoints, NODE_NAMESPACE + "/plan_to_joints")
         self._execute = ActionClient(node, ExecuteJointTrajectory, EXECUTE_ACTION)
-        self._set_world = node.create_client(SetWorld, NODE_NAMESPACE + "/set_world")
+        self._update_scene = node.create_client(UpdateScene, NODE_NAMESPACE + "/update_scene")
         # latest-wins, best-effort depth 1: the driver subscribes exactly so
         self._gripper_pub = node.create_publisher(
             GripperSetpoint,
@@ -624,15 +629,15 @@ class PlannerClient:
         return None
 
     def planner_reachable(self, timeout_s=5.0):
-        """True when both planner actions AND its set_world service respond.
+        """True when both planner actions AND its update_scene service respond.
 
-        set_world is advertised only once cuRobo has finished loading, so
-        an action that answers before it does is not a planner that can plan
-        yet (box opening never calls it: worlds.py)."""
+        Its services are advertised only once cuRobo has finished loading, so
+        an action that answers before they do is not a planner that can plan
+        yet."""
         return (
             self._plan_pose.wait_for_server(timeout_sec=timeout_s)
             and self._plan_joints.wait_for_server(timeout_sec=2.0)
-            and self._set_world.wait_for_service(timeout_sec=2.0)
+            and self._update_scene.wait_for_service(timeout_sec=2.0)
         )
 
     def driver_reachable(self, timeout_s=5.0):
@@ -1595,72 +1600,98 @@ class PlannerClient:
         return "failed", info
 
     # -- services / gripper ------------------------------------------------
-    def set_world(self, path_or_name):
+    def set_world(self, world, exit_s=None):
         """Box opening sends the planner no world (worlds.py): it plans in
-        the one its deployment started it with, world_empty.yaml on flatbot,
-        and refuses an empty scene sent at runtime anyway. Kept as the one
-        place every plan and replan asks, so nothing sneaks a SetWorld in;
-        `path_or_name` (worlds.PLANNER_WORLD) is what it records as held.
+        the one its deployment started it with, world_empty.yaml on flatbot.
+        Kept as the one place every plan and replan asks, so nothing is
+        handed to the planner anywhere else; `world` (worlds.PLANNER_WORLD)
+        is what it records as held.
 
-        The one world it does send (owner 2026-11-12, worlds.PlannerTable):
-        the run's measured table while a way HOME is planned, where the
-        deployment shares a folder with the planner. `path_or_name` is then
-        that file as the planner reads it, sent by SetWorld; any other name
-        puts the planner's own world back, by SetWorld of the name its
-        config gives it (answered, so the next plan is made in it). The
-        first call puts the planner's own back whatever it holds: a run
-        that died while it held a table leaves none behind. A table world
-        the planner refuses (the folder not mounted, say) is said once and
-        the planner keeps its own: HOME is planned as without one."""
+        The one thing it does hand the planner (owner 2026-11-12, worlds.py),
+        where the deployment switches it on (worlds.table_box_on): the run's
+        measured table while a way HOME is planned. `world` is then a table
+        world's name, and its box (worlds.table_box) is sent through the
+        planner's update_scene, replacing the boxes added to its world; any
+        other name clears them, by an empty update_scene (answered, so the
+        next plan is made without it). The first call clears whatever the
+        planner holds: a run that died while it held a table leaves none
+        behind. A table box the planner refuses (another planning frame,
+        say) is said once and HOME is planned as without one. So is one that
+        gets no answer, which may still land: it counts as held, and is
+        cleared when the plans are made (planner_own_world). `exit_s` is
+        _send_boxes's."""
         from box_opening import worlds
 
-        want = str(path_or_name)
-        table = worlds.planner_table()
-        if table is None:
+        want = str(world)
+        if not worlds.table_box_on():
             self.world_held = want
-            return True, "box opening sends no world: the planner plans in the one it was started with"
+            return True, "box opening sends the planner nothing: it plans in the world it was started with"
         if want == self.world_held:
             return True, "held"
-        if table.ours(want):
-            if self.world_held is None:  # unknown what the planner holds: its own first, so a refusal leaves that
-                if self._send_world(table.boot_world)[0]:
-                    self.world_held = worlds.PLANNER_WORLD
-            ok, msg = self._send_world(want)
-            if ok:
-                self.world_held = want
+        box = worlds.table_box(want)
+        if box is not None:
+            # held from before it is sent: should the wait for its answer raise, the box is still cleared
+            was, self.world_held = self.world_held, want
+            ok, msg = self._send_boxes([box], exit_s)
+            if not ok and not getattr(self, "_table_box_refused", False):
+                self._table_box_refused = True
+                log.info("[client] the planner did not take the table box (%s): HOME is planned without it" % msg)
+            if ok is not False:
                 return True, msg
-            if not getattr(self, "_table_world_refused", False):
-                self._table_world_refused = True
-                log.info("[client] the planner did not take the table world (%s): it keeps its own" % msg)
-            want = worlds.PLANNER_WORLD
+            self.world_held = was
+            want = worlds.PLANNER_WORLD  # refused: the planner keeps the boxes it had
             if want == self.world_held:
                 return True, "the planner keeps its own world: %s" % msg
-        ok, msg = self._send_world(table.boot_world)
+        ok, msg = self._send_boxes([], exit_s)
         if ok:
             self.world_held = want
             return True, msg
         # the planner may still hold the table: said, and asked again before the next plan
-        log.info("[client] the planner's own world was not put back (%s): its plans may still know the table" % msg)
+        log.info("[client] the table box was not cleared (%s): the planner's plans may still know the table" % msg)
         return True, msg
 
-    def _send_world(self, world, timeout_s=10.0):
-        """(ok, message) of the planner's SetWorld for `world` (a path as it reads it, or a name beside its
-        config)."""
-        if SetWorld is None or not self._set_world.wait_for_service(timeout_sec=2.0):
-            return False, "no set_world service"
-        res = spin_until_done(self.node, self._set_world.call_async(SetWorld.Request(world=str(world))), timeout_s)
+    def _send_boxes(self, boxes, exit_s=None):
+        """(ok, message) of the planner's update_scene with `boxes` (world obstacles' dicts, upright, in the
+        planning frame) as ALL the boxes added to its world: an empty list clears them. Its own world stays,
+        and it pads each box as it pads that. ok False: refused, or never sent (no service), and the planner
+        keeps the boxes it had; None: no answer, and the request may still land. A service call and nothing
+        else: no goal goes to the arm.
+
+        During a run the service is waited for 2 s and its answer 10 s, and neither once a Ctrl+C is asked for
+        (the abort flag): a lookahead's scene call is made while a motion flies, and that motion's cancel is
+        sent only when the lookahead returns (execute). The request still goes out where the service is there,
+        and the answer is then None. `exit_s` (the exit clear's, which runs after any Ctrl+C): both waits are
+        that long, whatever the flag."""
+        wait_s, answer_s, abort = (2.0, 10.0, self._abort) if exit_s is None else (exit_s, exit_s, None)
+        if UpdateScene is None:
+            return False, "no update_scene service"
+        while not self._update_scene.wait_for_service(timeout_sec=0.0 if _asked(abort) else min(0.25, wait_s)):
+            wait_s -= 0.25
+            if wait_s <= 0.0 or _asked(abort):
+                return False, "no update_scene service"
+        req = UpdateScene.Request(frame_id=self._base_frame, replace=True)
+        for b in boxes:
+            box = CollisionBox(name=str(b["name"]))
+            p, d = box.pose.position, box.dims
+            p.x, p.y, p.z = (float(v) for v in b["position"])
+            d.x, d.y, d.z = (float(v) for v in b["dims"])
+            box.pose.orientation.w = 1.0
+            req.boxes.append(box)
+        res = spin_until_done(self.node, self._update_scene.call_async(req), answer_s, abort=abort)
         if res is None:
-            return False, "set_world did not answer in %.0f s" % timeout_s
+            if _asked(abort):
+                return None, "update_scene's answer was not waited for (a Ctrl+C)"
+            return None, "update_scene did not answer in %.0f s" % answer_s
         return bool(res.success), str(res.message or "")
 
-    def planner_own_world(self):
-        """Put the planner's own world back if this client may have left another in it (after a way HOME is
-        planned or re-planned, and as a run ends). Nothing is sent where box opening sends no world."""
+    def planner_own_world(self, exit_s=None):
+        """Clear the table box if this client may have left it in the planner (after a way HOME is planned or
+        re-planned, and as a run ends: cli_common.init_runtime, with an `exit_s` that fits the node's kill).
+        Nothing is sent where the planner holds none of box opening's."""
         from box_opening import worlds
 
-        table = worlds.planner_table()
-        if table is not None and self.world_held is not None and table.ours(self.world_held):
-            self.set_world(worlds.PLANNER_WORLD)
+        if worlds.table_box_on() and worlds.table_box(self.world_held) is not None:
+            self.set_world(worlds.PLANNER_WORLD, exit_s)
 
     def gripper_cmd(self, position):
         """Command the gripper and wait (knuckle rad: 0.0 open .. 0.8 closed);

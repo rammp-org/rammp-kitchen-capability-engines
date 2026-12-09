@@ -90,10 +90,12 @@ params:
   # go_to_joint_config to our checked joints first (if cuRobo swings the hand for the pose), then
   # lift -> transit.
   adjust_mode: pose
-  # With blend: joints = the carrying motion through our planned joints (go_to_joint_configs), so the
-  # arm keeps the start's posture; pose = hand poses, cuRobo picks the joints (it chose another posture
-  # at the spot on 2026-11-10, and reset could not undo it).
-  carry_targets: joints
+  # level (the engine's default) = the carry starts from however the start holds the container: straight to
+  # above the spot at the lowest height that plans, the hand only turning about vertical, the elbow kept clear of
+  # the chair and its user, then straight down; every sample is checked before anything moves. joints = through
+  # our planned joints (go_to_joint_configs); after a grab (arm at home) it couldn't lower the container to most
+  # of the table on 2026-12-08. pose = hand poses, cuRobo picks the joints (another posture on 2026-11-10).
+  carry_targets: level
   # After the gripper opens, the hand goes this far (m) straight down before the retreat, which then
   # doesn't lift; 0.0 = off (the retreat lifts by hold_press).
   release_drop: 0.01
@@ -153,6 +155,16 @@ params:
   # above at an angle, where the container fits shaded green, its outline at the spot with the most room; Place
   # here places there. false = the tappable spots on the camera image. view_frames: frames fused for it.
   picker_view: true
+  # The picker's green only where the place plans from the arm's current pose (the place's own dry run, cuRobo off;
+  # Place here still checks the chosen spot in full). greedy: the spots nearest the arm first, stopping at the first
+  # that plans: the green is that spot and the place goes exactly there (one check took ~25 s on the Jetson).
+  reach_filter: true
+  reach_filter_greedy: true
+  reach_filter_greedy_s: 60.0
+  reach_filter_budget_s: 25.0
+  # greedy: [x, y] (m, arm_mount) where the container should ideally go, checked first; [0.0, 0.0] = none (the
+  # spots nearest the arm first). Only the same place on the table if the chair parks where it did when it was taken.
+  preferred_spot: [0.0, 0.0]
   scene_color_topic: /scene_camera/color/image_raw
   view_frames: 5
   # No spot from odom3d's or the segmenter's table (no mask: a counter seen edge-on; or a bad one): the picture again from

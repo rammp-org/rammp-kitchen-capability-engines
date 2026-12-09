@@ -264,7 +264,7 @@ or none, as the capability needs:
 | Method                                                                                | What it does                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `update_user_panel(panel_json=None, objects=None, selected_instance_id=None) -> bool` | Pushes panel content to the UI. Non-blocking: opens a `RequestUserInput` goal lazily on first call (or again once the previous one has ended), or refreshes the open one. Each argument left `None` means "leave unchanged"; at least one of `panel_json`/`objects` is required the first time it's called in a run                                                                                               |
-| `poll_ui_event() -> dict \| None`                                                     | Non-blocking: returns (and consumes) the most recent event since the last call -- `{"type": "button", "button_id": ...}` or `{"type": "object_tapped", "instance_id": ...}` -- or `None` if nothing new. A button event ends the panel's goal; the next `update_user_panel()` call transparently opens a fresh one                                                                                                |
+| `poll_ui_event() -> dict \| None`                                                     | Non-blocking: returns (and consumes) the most recent event since the last call -- `{"type": "button", "button_id": ...}`, `{"type": "object_tapped", "instance_id": ...}` or `{"type": "image_tapped", "tap_point": [x, y], ...}` -- or `None` if nothing new. A button event ends the panel's goal; the next `update_user_panel()` call transparently opens a fresh one                                          |
 | `publish_overlay_image(image) -> bool`                                                | Publishes one frame (a `sensor_msgs/Image`, e.g. from a wrist camera) of this capability's own camera to the UI bridge's shared overlay topic, stamped with this run's session token                                                                                                                                                                                                                              |
 | `set_overlay_visible(visible: bool) -> bool`                                          | Shows/hides this capability's overlay camera view in UE -- independent of `publish_overlay_image()`: frames keep flowing either way; this calls UE's parameterless `Open Camera Feed`/`Close Camera Feed` Remote Control function via the bridge. The orchestrator already hides it automatically once this run's `execute_action` ends, so call this yourself only to show/hide it at some other specific moment |
 
@@ -507,7 +507,7 @@ capabilities/<name>/             one ament_python package per capability (`make 
   launch/<name>.launch.py       what both the native build and the image run
   Dockerfile                    FROM a pinned rammp-base / rammp-cuda tag (2.4.0-jp6), built from the repo root
   rammp-alternative.yaml        the real alternative: sheppy's schema plus `tier`
-  rammp-alternative.mock.yaml   same topics, no hardware — CI smoke-tests this one
+  rammp-alternative.mock.yaml   same topics, no hardware — `make smoke` tests this one
   docs/interface.md             the page rammp-docs pulls; keep its headings
 ```
 
@@ -519,12 +519,13 @@ plus an owner line in `.github/CODEOWNERS`.
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pre-commit`               | Ruff (lint + format, no `print`), clang-format, hadolint, mdformat, actionlint, file hygiene, no large files or keys                          |
 | `checks`                   | the files above exist; fragments are schema-valid; mock topics equal real topics; pinned base; owner in CODEOWNERS; **sheppy loads the node** |
-| `smoke (<capability>)`     | on arm64, the mock stays up, every declared `publishes` topic appears, and it exits on SIGTERM within 5 s                                     |
 | `tier: demo-ready` (extra) | image pinned to a release tag or digest (never `:dev`/`:main`/`:latest`), and a `/…/status` health topic                                      |
 
 Not machine-checkable, so it is on the PR author and the owner: a
 hardware-in-the-loop pass (attended, human on the e-stop) before a capability
 is marked `demo-ready`, and an on-call owner for the demo.
 
-Merges to `dev` and `main` publish images tagged with the branch name and commit
-SHA. A `v*` tag publishes semver tags for demo profiles to pin.
+PRs run only `checks` and `pre-commit` (under a minute). Run the image build,
+`make smoke CAP=<name>` and, when you touch `capability_engine/`, `make test-arm`
+yourself before asking for review, and say so in the PR. Merges to `dev` and
+`main` build and publish images tagged with the branch name and commit SHA. A `v*` tag publishes semver tags for demo profiles to pin.

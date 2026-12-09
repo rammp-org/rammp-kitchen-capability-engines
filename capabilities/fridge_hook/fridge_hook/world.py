@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 import yaml
+from capability_engine.driver_state import Refused as ArmRefused
 from scipy.spatial.transform import Rotation as R
 
 from fridge_hook._door import timing
@@ -298,9 +299,12 @@ class PlannerWorld:
         t0 = time.monotonic()
         self.sent = True  # an unanswered request may still land
         self.loaded = None  # unknown until the planner accepts it
-        ok, msg = self.arm.set_obstacles(
-            [dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles], deadline=deadline
-        )
+        try:
+            ok, msg = self.arm.set_obstacles(
+                [dict(box, name=OBSTACLE_PREFIX + box["name"]) for box in obstacles], deadline=deadline
+            )
+        except ArmRefused as e:  # the planner's service is not up, or did not answer in time
+            ok, msg = False, str(e)
         if not ok:
             raise Refused(f"the cuRobo planner refused the fridge's collision boxes ({label}): {msg}")
         self.loaded = obstacles
