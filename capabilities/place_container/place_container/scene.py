@@ -157,23 +157,47 @@ class SceneCamera:
         """(N, 2) x, y (m, base frame) of the newest segmenter frame's visible `perception_class` masks scored at
         least `min_score` (the raw segmenter also gives low-score masks of that class on other things), on the depth
         frame they were computed on; None when there is none (not detected, no depth of that stamp, no tf)."""
+        got = self._class_points(perception_class, min_score)
+        if got is None:
+            return None
+        pts = got[0]
+        return pts[:: max(1, len(pts) // max_points), :2]
+
+    def object_centres(self, perception_class, min_score=0.5, min_points=30):
+        """[(x, y, score)] (m, base frame): each visible `perception_class` mask of the newest segmenter frame scored
+        at least `min_score`, at the median of its depth points (the faces the camera sees); [] when there is none."""
+        got = self._class_points(perception_class, min_score)
+        if got is None:
+            return []
+        pts, labels, scores = got
+        out = []
+        for mask_id, score in scores.items():
+            mine = pts[labels == mask_id]
+            if len(mine) >= min_points:
+                x, y = np.median(mine[:, :2], axis=0)
+                out.append((float(x), float(y), float(score)))
+        return out
+
+    def _class_points(self, perception_class, min_score):
+        """(points (N, 3) base frame, each point's mask id, {mask id: score}) of the newest segmenter frame's visible
+        `perception_class` masks scored at least `min_score`; None when there is none."""
         from rclpy.time import Time
 
         with self._lock:
             dets, depths, info = self._detections, list(self._depths), self._info
         if dets is None or info is None:
             return None
-        ids = [
-            int(o.mask_id)
+        scores = {
+            int(o.mask_id): float(o.score)
             for o in dets.objects
             if o.perception_class == perception_class
             and o.score >= min_score
             and o.mask_id
             and o.state == o.STATE_VISIBLE
-        ]
+        }
         t = stamp_s(dets.header)
         depth = next((d for d in reversed(depths) if abs(stamp_s(d.header) - t) <= PAIR_TOL_S), None)
-        if not ids or depth is None:
+        if not scores or depth is None:
             return None
         frame = depth.header.frame_id.lstrip("/") or info.header.frame_id.lstrip("/")
         try:
@@ -181,10 +205,11 @@ class SceneCamera:
         except Exception:  # tf2's own exceptions
             return None
         pts, idx = spots.cloud(depth_metres(depth), np.asarray(info.k).reshape(3, 3), T)
-        pts = pts[np.isin(label_array(dets.label_image).ravel()[idx], ids)]
-        if not len(pts):
+        labels = label_array(dets.label_image).ravel()[idx]
+        keep = np.isin(labels, list(scores))
+        if not keep.any():
             return None
-        return pts[:: max(1, len(pts) // max_points), :2]
+        return pts[keep], labels[keep], scores
 
     def _add_depth(self, msg):
         with self._lock:

@@ -39,6 +39,7 @@ METHODS = {
     "_fuse",
     "_hand_exclusion",
     "_preferred_spot",
+    "_preferred_target",
     "_table_z",
     "_marked_spot",
 }
@@ -187,6 +188,7 @@ def make():
             threading=threading,
             SimpleNamespace=SimpleNamespace,
             _image_msg=lambda image: image,
+            np=np,
         )
         node = scope["Capability"]()
         node.test_ctx = ctx
@@ -642,3 +644,87 @@ def test_placed_but_not_back_at_the_start_is_said_not_retried():
     said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
     assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
     assert pui.placed_message(None) == pui.PLACED
+
+
+# -- which rule orders the spots: the microwave's where it is seen (the kitchen counter), the preferred spot elsewhere
+
+
+def _look_args(make, microwave_points, preferred, cups=(), **cfg):
+    """(avoid, prefer) _look_with hands _fuse, with the segmenter seeing the microwave or not, and `cups`
+    [(x, y, score)] of the drink cup class."""
+    node, _ = make()
+    node.cfg.update(place_away_from="microwave", place_away_gap=0.15, preferred_spot=preferred, **cfg)
+    camera = Mock()
+    camera.object_centres.return_value = list(cups)
+    camera.grab.side_effect = lambda *a, **k: SimpleNamespace(stamp=time.time())
+    camera.object_points.return_value = microwave_points
+    node._fuse = Mock(return_value=SimpleNamespace())
+    node._look_with(SimpleNamespace(camera=camera, checkpoint=lambda: None), None)
+    camera.object_points.assert_called_once_with("microwave")
+    _, avoid, prefer = node._fuse.call_args.args
+    return avoid, prefer
+
+
+def test_where_the_microwave_is_seen_its_rule_orders_the_spots_even_with_a_preferred_spot(make):
+    points = np.array([[0.9, 0.3], [0.95, 0.35]])
+    avoid, prefer = _look_args(make, points, [0.49, -0.17])
+    assert avoid is points and prefer is None
+
+
+def test_where_the_microwave_is_not_seen_the_preferred_spot_orders_them(make):
+    assert _look_args(make, None, [0.49, -0.17]) == (None, (0.49, -0.17))
+
+
+def test_no_preferred_spot_and_no_microwave_the_spots_nearest_the_arm(make):
+    assert _look_args(make, None, [0.0, 0.0]) == (None, None)
+
+
+def test_the_preferred_spot_uses_preferred_reach_and_the_microwave_rule_reach(make):
+    """The feeding spot (0.52 m out) is closer than the counter's reach starts: offered only with preferred_reach."""
+    node, _ = make(mock=False)
+    node.cfg.update(preferred_reach=[0.45, 1.10], reach_filter=False, reach_filter_greedy=True)
+    near = (0.49, -0.17)
+    scene = spots.synthetic_scene()
+    node._hand_exclusion = lambda: ()
+    v_pref = node._fuse([scene], None, near)
+    v_away = node._fuse([scene], np.array([[2.0, 2.0]]), None)
+
+    def r_min(v):
+        ii, jj = np.nonzero(v.free)
+        return float(np.hypot(v.lo[0] + (ii + 0.5) * v.cell, v.lo[1] + (jj + 0.5) * v.cell).min()) if len(ii) else None
+
+    assert r_min(v_away) is None or r_min(v_away) >= 0.70 - 0.01
+    assert r_min(v_pref) is not None and r_min(v_pref) < 0.70
+
+
+# -- the feeding spot beside the fork holder (a "drink cup" to the segmenter), wherever the chair parks
+
+HOLDER, OFFSET = (0.548, 0.013), [-0.054, -0.181]  # 2026-12-08: the holder, and the container beside it from it
+FEED = dict(
+    preferred_next_to="drink cup",
+    preferred_offset=OFFSET,
+    preferred_next_to_radius=0.25,
+    preferred_next_to_min_score=0.5,
+)
+SPOT = [HOLDER[0] + OFFSET[0], HOLDER[1] + OFFSET[1]]
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (0.12, -0.08), (-0.10, 0.15)])
+def test_the_feeding_spot_follows_the_fork_holder_wherever_the_chair_parks(make, shift):
+    """The chair parked `shift` off (the table, holder and cup all move by it in arm_mount): the container's target
+    is the holder's offset, not the fixed spot; the real cup further along the table is not taken for the holder."""
+    holder = (HOLDER[0] + shift[0], HOLDER[1] + shift[1], 0.71)
+    cup = (0.892 + shift[0], -0.375 + shift[1], 0.48)
+    _, prefer = _look_args(make, None, SPOT, cups=[cup, holder], **FEED)
+    assert prefer == pytest.approx((holder[0] + OFFSET[0], holder[1] + OFFSET[1]), abs=1e-3)
+
+
+def test_no_fork_holder_near_where_it_was_falls_back_to_the_fixed_spot(make):
+    _, prefer = _look_args(make, None, SPOT, cups=[(0.892, -0.375, 0.9)], **FEED)
+    assert prefer == tuple(SPOT)
+
+
+def test_the_microwave_still_wins_over_the_fork_holder(make):
+    points = np.array([[0.9, 0.3]])
+    avoid, prefer = _look_args(make, points, SPOT, cups=[(*HOLDER, 0.7)], **FEED)
+    assert avoid is points and prefer is None

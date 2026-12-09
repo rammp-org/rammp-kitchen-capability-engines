@@ -238,14 +238,28 @@ PARAMS = {
     "reach_filter_greedy": True,
     "reach_filter_greedy_s": 60.0,  # greedy: at most this long a look; no spot planned by then: none offered
     "reach_filter_budget_s": 25.0,  # spread: at most this long a look; free spots not checked in time are not green
-    # greedy: [x, y] (m, arm_mount) where the container should ideally go -- checked first if it is free, else the
-    # free cell nearest it, then the free spots nearest it. [0.0, 0.0] (the arm's base, never on the table) = none:
-    # the spots nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the
-    # chair parks where it was when the spot was taken
+    # greedy, on a table where the segmenter doesn't see place_away_from (the feeding table, not the kitchen counter):
+    # [x, y] (m, arm_mount) where the container should ideally go -- checked first if it is free, else the free cell
+    # nearest it, then the free spots nearest it. [0.0, 0.0] (the arm's base, never on the table) = none: the spots
+    # nearest the arm first. arm_mount moves with the chair: it is the same place on the table only if the chair parks
+    # where it was when the spot was taken. Where place_away_from is seen, that rule orders the spots instead
     "preferred_spot": [0.0, 0.0],
-    # greedy, with no preferred_spot: the free spots whose container edge leaves place_away_gap (m) from what the
-    # segmenter calls this class (its mask's depth points) first, nearest the arm; then the rest, the most room from it
-    # first. So the container doesn't go down against the microwave, where it is hard to grab again. "" = off
+    # the feeding table's fork holder: the segmenter class of the object the container goes beside ("" = off: the
+    # fixed preferred_spot). The container's centre goes preferred_offset (m, arm_mount axes) from that object's centre
+    # (the median of its mask's depth points), so it follows the object wherever the chair parks. With several of that
+    # class seen (a fork holder and a real cup are both "drink cup"), the one nearest where it was when preferred_spot
+    # was measured (preferred_spot - preferred_offset), within preferred_next_to_radius; none that near: the fixed
+    # preferred_spot. Scores under preferred_next_to_min_score are not counted
+    "preferred_next_to": "",
+    "preferred_offset": [0.0, 0.0],
+    "preferred_next_to_radius": 0.25,
+    "preferred_next_to_min_score": 0.5,
+    # the picture's reach (m from the arm's base axis) while preferred_spot is in use, in place of `reach`: the feeding
+    # spot is closer to the user than the counter's. The place's own plan still decides what the arm can do
+    "preferred_reach": [0.45, 1.10],
+    # greedy, where the segmenter sees this class: the free spots whose container edge leaves place_away_gap (m) from
+    # it (its mask's depth points) first, nearest the arm; then the rest, the most room from it first. So the
+    # container doesn't go down against the microwave, where it is hard to grab again. "" = off
     "place_away_from": "microwave",
     "place_away_gap": 0.15,
     "scene_color_topic": "/scene_camera/color/image_raw",
@@ -805,19 +819,23 @@ class Capability(CapabilityEngine):
         except RuntimeError as e:
             problem, mask_problem = f"the scene camera isn't ready ({e})", False
         else:
+            # the kitchen counter (the microwave seen): its rule; any other table: the preferred spot, if one is set
             away = self.cfg.get("place_away_from") or ""
-            avoid = pctx.camera.object_points(away) if away and not self._preferred_spot() else None
-            if away and not self._preferred_spot():
-                gap_cm = float(self.cfg.get("place_away_gap", 0.15)) * 100
-                self.get_logger().info(
-                    f"place_here: {away}: "
-                    + (
-                        f"{len(avoid)} points, the spots {gap_cm:.0f} cm from it first"
-                        if avoid is not None
-                        else "not seen: the spots nearest the arm first"
-                    )
+            avoid = pctx.camera.object_points(away) if away else None
+            prefer = self._preferred_target(pctx.camera) if avoid is None else None
+            gap_cm = float(self.cfg.get("place_away_gap", 0.15)) * 100
+            first = (
+                f"{away}: {len(avoid)} points, the spots {gap_cm:.0f} cm from it first"
+                if avoid is not None
+                else (f"{away} not seen: " if away else "")
+                + (
+                    f"the preferred spot x={prefer[0]:.3f} y={prefer[1]:.3f} first"
+                    if prefer
+                    else "the spots nearest the arm first"
                 )
-            view = self._fuse(scenes, avoid)
+            )
+            self.get_logger().info(f"place_here: {first}")
+            view = self._fuse(scenes, avoid, prefer)
             view.source = source
             return view
         return SimpleNamespace(
@@ -857,9 +875,9 @@ class Capability(CapabilityEngine):
         n_done = sum(1 for a in out if a is not None)
         first = (
             "nearest the preferred spot"
-            if self._preferred_spot()
+            if getattr(self, "_prefer_now", None)
             else f"away from the {self.cfg['place_away_from']}, nearest the arm"
-            if self.cfg.get("place_away_from")
+            if getattr(self, "_avoid_now", False)
             else "nearest the arm"
         )
         mode = f" (greedy: {first} first, stop at the first that plans)" if greedy else ""
@@ -871,25 +889,56 @@ class Capability(CapabilityEngine):
         )
         return out
 
+    def _preferred_target(self, camera):
+        """Where the container should ideally go on a table without the microwave: preferred_offset from the
+        preferred_next_to object nearest where it was when preferred_spot was measured, or preferred_spot itself
+        (none set, none seen near): (x, y) or None."""
+        spot = self._preferred_spot()
+        cls = self.cfg.get("preferred_next_to") or ""
+        if spot is None or not cls:
+            return spot
+        offset = np.array([float(v) for v in self.cfg.get("preferred_offset") or (0.0, 0.0)][:2])
+        expected = np.array(spot) - offset
+        seen = camera.object_centres(cls, float(self.cfg.get("preferred_next_to_min_score", 0.5)))
+        near = [(float(np.hypot(*(np.array(c[:2]) - expected))), c) for c in seen]
+        near = [n for n in near if n[0] <= float(self.cfg.get("preferred_next_to_radius", 0.25))]
+        if not near:
+            self.get_logger().info(
+                f"place_here: no {cls} within {float(self.cfg.get('preferred_next_to_radius', 0.25)) * 100:.0f} cm of "
+                f"x={expected[0]:.3f} y={expected[1]:.3f} ({len(seen)} seen): the fixed preferred spot"
+            )
+            return spot
+        d, (x, y, score) = min(near)
+        target = (round(x + offset[0], 4), round(y + offset[1], 4))
+        self.get_logger().info(
+            f"place_here: the {cls} at x={x:.3f} y={y:.3f} (score {score:.2f}, {d * 100:.0f} cm from where it was "
+            f"measured, {len(seen)} seen): the container beside it at x={target[0]:.3f} y={target[1]:.3f}"
+        )
+        return target
+
     def _preferred_spot(self):
         p = [float(v) for v in (self.cfg.get("preferred_spot") or [])]
         return (p[0], p[1]) if len(p) == 2 and (p[0], p[1]) != (0.0, 0.0) else None
 
-    def _fuse(self, scenes, avoid=None):
+    def _fuse(self, scenes, avoid=None, prefer=None):
+        """The picker's view of `scenes`: the spots `avoid`'s gap away first (the microwave's points), else nearest
+        `prefer` ([x, y], with preferred_reach in place of reach), else nearest the arm."""
         feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
         greedy = bool(self.cfg.get("reach_filter_greedy"))
+        self._prefer_now, self._avoid_now = prefer, avoid is not None  # for the reach filter's log
+        reach = self.cfg["preferred_reach"] if prefer else self.cfg["reach"]
         view = table_view.fuse(
             scenes,
             feasible=feasible,
             feasible_greedy=greedy,
-            feasible_prefer=self._preferred_spot(),
+            feasible_prefer=prefer,
             feasible_avoid=avoid,
             feasible_avoid_gap=float(self.cfg.get("place_away_gap", 0.15)),
             feasible_radius=0.015 if greedy else 0.08,
             footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
             edge_margin=float(self.cfg["spot_edge_margin"]),
             clearance=float(self.cfg["spot_clearance"]),
-            reach=tuple(float(v) for v in self.cfg["reach"]),
+            reach=tuple(float(v) for v in reach),
             max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
             exclude=self._hand_exclusion(),
         )
