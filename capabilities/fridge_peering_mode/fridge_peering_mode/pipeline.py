@@ -317,6 +317,7 @@ class Pipeline:
             self._chair_back(f2, item)
             return None
         env = self.env(it, front, b)
+        env.q_pre = np.asarray(route.path.q[-1], dtype=float) if route.at_pre_look else None
         # 1 + 2: the move out, the strategy warming in a thread meanwhile
         warm = {}
 

@@ -6,8 +6,9 @@ pre_look  #142's pre-grasp (shelf_grab.can_pre_pose): its first, longest stand-o
           and the fridge's model together, so the wall checks see the can where the gripper
           will). The move out ends on it.
 warm      #142's and #146's code imported, the arm's tool model (#142's IK and FK) and the
-          gripper's hulls (the push's wall check) built, the pre-grasp pose solved: what the
-          grab's first second did, done while the arm moves.
+          gripper's hulls (the push's wall check) built, the pre-grasp pose solved, and the
+          push and raise followed from the move out's end joints (shelf_grab.presolve_ahead):
+          what the grab's first seconds did, done while the arm moves.
 grasp     shelf_grab.grab_selected (#142's push to the palm's touch, close, raise). Standing
           on the pre-grasp (within routes.AT_POSE_M / AT_POSE_DEG), #142's pre-grasp IK search
           is skipped (shelf_grab.presolve_here: snorlax 12-09, 2 s idle, over 10 s at load 20);
@@ -45,6 +46,8 @@ class CanStrategy:
             sg.tool_model(urdf)
             sg._gripper(urdf)
         self.warmed[_key(item)] = self.pre_look(item, front, cfg)
+        if self.robot_description is not None and getattr(env, "q_pre", None) is not None:
+            sg.presolve_ahead(item, front, cfg, env.q_pre, self.robot_description(), env.above)
 
     def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:
         T_pre = self.warmed.get(_key(item))

@@ -645,6 +645,18 @@ class Grasps:
 
     def __init__(self, lat, cpu, outcomes=()):
         self.lat, self.cpu, self.outcomes, self.calls = lat, cpu, list(outcomes), 0
+        self.here = []  # shelf_grab._HERE: (item_id, joints) of each push/raise follow solved
+
+    def solved(self, item, q):
+        q = np.asarray(q, dtype=float)
+        return any(i == item.item_id and float(np.max(np.abs(q - qs))) <= sg.HERE_TOL_RAD
+                   for i, qs in self.here)  # fmt: skip
+
+    def presolve_ahead(self, item, front, cfg, q_pre, urdf, above=None, libs=None):
+        """shelf_grab.presolve_ahead in the can's warm: the follow's cost, in warm's thread."""
+        CLOCK.work(self.lat["can_wrist_follow"].s * self.cpu)
+        self.here.append((item.item_id, np.asarray(q_pre, dtype=float)))
+        return ""
 
     def _outcome(self):
         self.calls += 1
@@ -669,8 +681,10 @@ class Grasps:
         if route == sg.CAN:
             phase("grasp: checks", L["can_checks"].s, "compute")
             if getattr(presolve, "here", False):
-                phase("grasp: push/raise IK follow", L["can_wrist_follow"].s * self.cpu,
-                      "compute")  # fmt: skip
+                if not self.solved(item, arm.raw_joints()):  # presolve_ahead's, a Retry's
+                    phase("grasp: push/raise IK follow", L["can_wrist_follow"].s * self.cpu,
+                          "compute")  # fmt: skip
+                    self.here.append((item.item_id, np.asarray(arm.raw_joints(), dtype=float)))
             else:
                 phase("grasp: pre-grasp IK (child)", 9.8, "compute")
             phase("grasp: body check push+raise", 203 * L["body_check_per_pt"].s, "compute")
@@ -932,6 +946,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         patch(sg, "tool_model", lambda urdf: CLOCK.work(L["can_warm"].s / 2))
         patch(sg, "_gripper", lambda urdf: CLOCK.work(L["can_warm"].s / 2))
         patch(sg, "presolve_here", _presolve_here)
+        patch(sg, "presolve_ahead", grasps.presolve_ahead)
         patch(bf, "SimCorridor", Corridor)
         write = failures.write
         patch(
