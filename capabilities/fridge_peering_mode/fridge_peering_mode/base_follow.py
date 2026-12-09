@@ -91,6 +91,94 @@ DIRECT_START_Q = (0.277, -1.587, -3.006, -2.264, -0.007, -0.472, 1.496)
 DIRECT_STANDOFF_M = 0.18  # the pre-grasp this far short of the grasp point along the arm's x
 DIRECT_SPEED_MPS, DIRECT_IN_SPEED_MPS = 0.12, 0.06  # the legs' tool speeds (min-jerk mean)
 DIRECT_EMPTY_GRIP = 0.95  # closed past this: nothing between the fingers
+# Alex's hand-guided path 12-09 (bag jog2, float): the look-at to the can on its shelf, the
+# fingers round it; joints (rad) every <= 0.03 rad. The direct reach replays it (ApproachViews._direct)
+DIRECT_PATH_Q = (
+    (0.4824, -1.9891, -2.9968, -2.1127, -0.3492, -1.3539, 1.6739),
+    (0.5007, -1.9574, -3.0117, -2.1127, -0.3541, -1.3319, 1.6739),
+    (0.5077, -1.9271, -3.0145, -2.1127, -0.3558, -1.3176, 1.6739),
+    (0.5106, -1.8947, -3.0147, -2.1127, -0.3567, -1.3021, 1.6739),
+    (0.5106, -1.8600, -3.0146, -2.1127, -0.3579, -1.2860, 1.6739),
+    (0.5105, -1.8280, -3.0135, -2.1127, -0.3586, -1.2710, 1.6739),
+    (0.5104, -1.7954, -3.0121, -2.1127, -0.3596, -1.2559, 1.6739),
+    (0.5100, -1.7617, -3.0111, -2.1127, -0.3606, -1.2406, 1.6739),
+    (0.5088, -1.7269, -3.0103, -2.1125, -0.3623, -1.2245, 1.6739),
+    (0.5070, -1.6952, -3.0103, -2.1104, -0.3642, -1.2100, 1.6739),
+    (0.5064, -1.6628, -3.0103, -2.1060, -0.3674, -1.1956, 1.6740),
+    (0.5059, -1.6298, -3.0103, -2.1007, -0.3713, -1.1809, 1.6740),
+    (0.5056, -1.5966, -3.0103, -2.0954, -0.3757, -1.1663, 1.6740),
+    (0.5056, -1.5624, -3.0105, -2.0901, -0.3804, -1.1517, 1.6743),
+    (0.5056, -1.5296, -3.0115, -2.0855, -0.3849, -1.1377, 1.6745),
+    (0.5056, -1.4967, -3.0132, -2.0818, -0.3892, -1.1240, 1.6753),
+    (0.5056, -1.4644, -3.0158, -2.0790, -0.3933, -1.1106, 1.6767),
+    (0.5056, -1.4324, -3.0191, -2.0761, -0.3973, -1.0980, 1.6786),
+    (0.5056, -1.4002, -3.0230, -2.0722, -0.4015, -1.0851, 1.6812),
+    (0.5057, -1.3677, -3.0284, -2.0667, -0.4065, -1.0724, 1.6839),
+    (0.5057, -1.3356, -3.0350, -2.0602, -0.4123, -1.0595, 1.6867),
+    (0.5057, -1.3026, -3.0424, -2.0528, -0.4188, -1.0465, 1.6894),
+    (0.5057, -1.2696, -3.0499, -2.0451, -0.4256, -1.0339, 1.6919),
+    (0.5057, -1.2369, -3.0570, -2.0368, -0.4323, -1.0214, 1.6943),
+    (0.5056, -1.2050, -3.0638, -2.0284, -0.4390, -1.0099, 1.6965),
+    (0.5056, -1.1734, -3.0706, -2.0197, -0.4455, -0.9989, 1.6985),
+    (0.5048, -1.1420, -3.0769, -2.0105, -0.4518, -0.9878, 1.7004),
+    (0.5036, -1.1104, -3.0820, -2.0004, -0.4578, -0.9768, 1.7018),
+    (0.5023, -1.0791, -3.0859, -1.9898, -0.4634, -0.9661, 1.7030),
+    (0.5008, -1.0482, -3.0900, -1.9792, -0.4686, -0.9557, 1.7040),
+    (0.4992, -1.0168, -3.0949, -1.9683, -0.4738, -0.9453, 1.7051),
+    (0.4986, -0.9839, -3.1009, -1.9573, -0.4790, -0.9346, 1.7057),
+    (0.4985, -0.9502, -3.1078, -1.9457, -0.4841, -0.9239, 1.7059),
+    (0.4980, -0.9187, -3.1138, -1.9345, -0.4888, -0.9141, 1.7060),
+    (0.4977, -0.8843, -3.1203, -1.9212, -0.4930, -0.9028, 1.7064),
+    (0.4977, -0.8508, -3.1278, -1.9073, -0.4971, -0.8915, 1.7065),
+    (0.4977, -0.8204, -3.1349, -1.8958, -0.5005, -0.8817, 1.7065),
+    (0.4977, -0.7900, -3.1426, -1.8853, -0.5038, -0.8733, 1.7065),
+    (0.4976, -0.7555, -3.1514, -1.8740, -0.5070, -0.8656, 1.7065),
+    (0.4967, -0.7230, -3.1611, -1.8626, -0.5099, -0.8596, 1.7064),
+    (0.4967, -0.6904, -3.1673, -1.8431, -0.5116, -0.8514, 1.7058),
+    (0.4967, -0.6569, -3.1679, -1.8253, -0.5119, -0.8428, 1.7050),
+    (0.4967, -0.6256, -3.1722, -1.8138, -0.5119, -0.8366, 1.7041),
+    (0.4967, -0.5947, -3.1745, -1.8018, -0.5120, -0.8270, 1.7025),
+    (0.4967, -0.5637, -3.1770, -1.7808, -0.5159, -0.7975, 1.6979),
+    (0.4951, -0.5398, -3.1889, -1.7670, -0.5224, -0.7671, 1.6948),
+    (0.4906, -0.5143, -3.2061, -1.7595, -0.5298, -0.7351, 1.6931),
+    (0.4857, -0.4890, -3.2255, -1.7568, -0.5370, -0.7020, 1.6922),
+    (0.4804, -0.4658, -3.2448, -1.7558, -0.5431, -0.6691, 1.6922),
+    (0.4740, -0.4420, -3.2653, -1.7551, -0.5490, -0.6344, 1.6922),
+    (0.4688, -0.4209, -3.2827, -1.7541, -0.5534, -0.6027, 1.6922),
+    (0.4639, -0.4002, -3.3002, -1.7506, -0.5570, -0.5694, 1.6924),
+    (0.4589, -0.3819, -3.3174, -1.7442, -0.5599, -0.5349, 1.6929),
+    (0.4544, -0.3629, -3.3357, -1.7362, -0.5619, -0.5006, 1.6938),
+    (0.4518, -0.3457, -3.3504, -1.7281, -0.5628, -0.4702, 1.6946),
+    (0.4503, -0.3246, -3.3655, -1.7188, -0.5628, -0.4359, 1.6954),
+    (0.4502, -0.2996, -3.3778, -1.7109, -0.5616, -0.4018, 1.6964),
+    (0.4500, -0.2757, -3.3899, -1.7013, -0.5593, -0.3686, 1.6971),
+    (0.4492, -0.2519, -3.4030, -1.6888, -0.5560, -0.3352, 1.6977),
+    (0.4473, -0.2289, -3.4163, -1.6748, -0.5521, -0.3032, 1.6983),
+    (0.4443, -0.2043, -3.4301, -1.6608, -0.5467, -0.2717, 1.6985),
+    (0.4409, -0.1770, -3.4435, -1.6472, -0.5407, -0.2405, 1.6987),
+    (0.4364, -0.1486, -3.4579, -1.6330, -0.5336, -0.2100, 1.6989),
+    (0.4302, -0.1185, -3.4727, -1.6154, -0.5260, -0.1792, 1.6989),
+    (0.4246, -0.0872, -3.4857, -1.5961, -0.5177, -0.1490, 1.6990),
+    (0.4197, -0.0568, -3.4967, -1.5752, -0.5090, -0.1196, 1.6990),
+    (0.4141, -0.0227, -3.5072, -1.5494, -0.4988, -0.0864, 1.6990),
+    (0.4080, 0.0106, -3.5158, -1.5254, -0.4884, -0.0555, 1.6990),
+    (0.4009, 0.0423, -3.5229, -1.5041, -0.4779, -0.0270, 1.6990),
+    (0.3917, 0.0758, -3.5291, -1.4821, -0.4661, 0.0014, 1.6990),
+    (0.3815, 0.1068, -3.5352, -1.4599, -0.4544, 0.0268, 1.6989),
+    (0.3693, 0.1381, -3.5391, -1.4327, -0.4418, 0.0536, 1.6989),
+    (0.3578, 0.1697, -3.5398, -1.4022, -0.4288, 0.0844, 1.6989),
+    (0.3488, 0.2000, -3.5397, -1.3805, -0.4190, 0.1106, 1.6989),
+    (0.3356, 0.2315, -3.5386, -1.3556, -0.4113, 0.1378, 1.6989),
+    (0.3238, 0.2625, -3.5347, -1.3287, -0.4060, 0.1650, 1.6989),
+    (0.3143, 0.2898, -3.5304, -1.2975, -0.4041, 0.1894, 1.6989),
+    (0.3042, 0.3174, -3.5292, -1.2669, -0.4040, 0.2082, 1.6989),
+    (0.2942, 0.3475, -3.5275, -1.2367, -0.4023, 0.2188, 1.6988),
+    (0.2798, 0.3611, -3.5205, -1.2285, -0.3997, 0.2497, 1.6987),
+    (0.2619, 0.3913, -3.5212, -1.2154, -0.4007, 0.2752, 1.6987),
+    (0.2580, 0.4214, -3.5217, -1.2194, -0.4013, 0.2850, 1.6975),
+    (0.2593, 0.4212, -3.5204, -1.2378, -0.3938, 0.2857, 1.6974),
+)
+DIRECT_PATH_STANDOFF_M = 0.12  # the replay stops this far short of the grasp point along x
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -842,56 +930,39 @@ class ApproachViews:
             log.info(f"direct: the grasp point is {out.max() * 100:.0f} cm past the swept box ({axis})")
         lift = float(self._cfg.get("grab_raise_m", GRAB_LIFT_M))
         arm.gripper(0.0)
-        # to the jog's start by a joint line (checked), unless already there
-        from . import twitch as tw
-
-        def joint_line(label):
-            q = np.asarray(arm.raw_joints(), dtype=float)
-            qs = q + _wrapped(np.asarray(DIRECT_START_Q, dtype=float) - q)
-            change = float(np.max(np.abs(qs - q)))
-            if change <= math.radians(2.0):
-                return ""
-            pts = tw.min_jerk(q, qs, max(1.0, 1.875 * change / CARRY_JOINT_SPEED_RAD_S))
-            line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
-            got = self.guard.measure(line.q)
-            if not got.ok:
-                return got.why
-            with self._labelled("line", label):
-                v._execute(line, label, speed_scale=1.0)
-            return ""
-
-        # run 6: the joint line from the look-at passed the user's forearm; then via home (as the
-        # jog came back), then cuRobo's plan (it has the seat and the person)
-        why = joint_line("direct: to the jog's start")
-        if why:
-            log.info(f"direct: to the jog's start from here: {why}; via home")
-            v.home()
-            why = joint_line("direct: home to the jog's start")
-        if why:
-            log.info(f"direct: home to the jog's start by a joint line: {why}; cuRobo's plan")
-            try:
-                ok = arm.go_to_joint_config(list(DIRECT_START_Q))
-                why = "" if ok is not False else f"cuRobo: {getattr(arm, 'last_error', '')}"
-            except EngineError as exc:
-                why = f"cuRobo: {exc}"
-        if why:
-            log.warning(f"direct: no way to the jog's start: {why}")
-            self._refused(f"direct: no way to the jog's start: {why}")
+        # run 6, Alex hand-guided the arm (float) from the look-at to the can: that path replayed
+        # (its joints, as one checked trajectory) up to DIRECT_PATH_STANDOFF_M short of the grasp
+        # point along x, then straight in to it, the last knot's orientation held
+        path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
+        path_q = path_q + _wrapped(path_q[0] - q0) - (path_q[0] - q0)  # on q0's turns
+        tools = lv.cameras(path_q) @ T_cam_G
+        n = int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M))
+        n = max(2, n)
+        qs = np.vstack([q0, path_q[:n]])
+        u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
+        replay = timed_path(qs, u, max(1.0, 1.875 * float(u[-1]) / CARRY_JOINT_SPEED_RAD_S))
+        log.info(
+            f"direct: the guided path to knot {n} of {len(path_q)} (the tool to "
+            f"{np.round(tools[n - 1][:3, 3], 3).tolist()}), then straight in"
+        )
+        got = self.guard.measure(replay.q) if replay is not None else None
+        if got is not None and not got.ok:
+            why = f"direct: the guided path: {got.why}"
+            log.warning(why)
+            self._refused(why)
             return None
-        q0 = np.asarray(arm.raw_joints(), dtype=float)
-        T0 = lv.cameras(q0[None])[0] @ T_cam_G
-        x_pre = max(T0[0, 3], p_t[0] - DIRECT_STANDOFF_M)
-        p_pre = np.array([x_pre, p_t[1], p_t[2]])
-        legs = [  # as the jog went: forward at its height, then across and down, then in
-            ("direct: forward", np.array([x_pre, T0[1, 3], T0[2, 3]]), DIRECT_SPEED_MPS),
-            ("direct: to the pre-grasp", p_pre, DIRECT_SPEED_MPS),
-            ("direct: straight in", p_t, DIRECT_IN_SPEED_MPS),
-        ]
+        if replay is not None:
+            with self._labelled("line", "direct: the guided path"):
+                v._execute(replay, "direct: the guided path", speed_scale=1.0)
+        q1 = np.asarray(arm.raw_joints(), dtype=float)
+        T0 = lv.cameras(q1[None])[0] @ T_cam_G  # the straight-in's orientation, held
+        p_pre = T0[:3, 3].copy()
+        legs = [("direct: straight in", p_t, DIRECT_IN_SPEED_MPS)]
 
         def leg(label, p_goal, speed):
             q = np.asarray(arm.raw_joints(), dtype=float)
             T = lv.cameras(q[None])[0] @ T_cam_G
-            T[:3, :3] = T0[:3, :3]  # the look-at's orientation, held
+            T[:3, :3] = T0[:3, :3]
             knots, why, _ = level_carry(lv, T_cam_G, q, T, p_goal, 0.0)
             if knots is None:
                 return f"{label}: {why}"
@@ -910,15 +981,20 @@ class ApproachViews:
                 return str(exc)
             return ""
 
+        def back():
+            self._back_out_direct(leg, T0)
+            if replay is not None:
+                rev = back_along(replay, np.asarray(arm.raw_joints(), dtype=float))
+                if rev is not None and self.guard.measure(rev.q).ok:
+                    with self._labelled("back-out", "direct: the guided path reversed"):
+                        v._execute(rev, "direct: the guided path reversed", speed_scale=1.0)
+
         for label, p_goal, speed in legs:
             why = leg(label, p_goal, speed)
             if why:
-                log.warning(f"direct: {why}: back to the look-at")
-                self._back_out_direct(leg, T0)
-                d = float(np.linalg.norm(p_t - T0[:3, 3]))
-                self._refused(
-                    why, f"Can't reach the {item.cls} from here ({d * 100:.0f} cm): drive closer"
-                )
+                log.warning(f"direct: {why}: backing out")
+                back()
+                self._refused(why, f"Can't reach the {item.cls}: drive closer")
                 return None
         arm.gripper(1.0)
         pos = float(arm.gripper_state().position)
@@ -926,7 +1002,7 @@ class ApproachViews:
         if pos < GRIP_HOLDING or pos > DIRECT_EMPTY_GRIP:
             log.warning(f"direct: the gripper closed at {pos:.2f}: no {item.cls} held; backing out")
             arm.gripper(0.0)
-            self._back_out_direct(leg, T0)
+            back()
             self._refused(f"missed the {item.cls} (the gripper closed at {pos:.2f})")
             return None
         for label, p_goal, speed in (
