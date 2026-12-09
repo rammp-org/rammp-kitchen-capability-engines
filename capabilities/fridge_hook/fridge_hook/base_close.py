@@ -19,7 +19,9 @@ distance and is not corrected after. The hand's room speed along the line never 
 slow it), so it never backs off the door. Once the force passes hold_force_n (the door seating) or the line ends, the
 hand stops advancing and holds its room position while the base finishes its ramp, then the push ends. Stops: force over
 force_stop_n for 50 ms,
-no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseError).
+no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseError). The base alone stops (the hand goes
+on) where the chair, the base CLEAR_STOP_S further on, would come within CHAIR_MARGIN_M of the door as the hand has it
+now. The controller steps by the time each tick took: the loop does not hold 100 Hz (12-06 ~80, 12-08 ~48).
 """
 
 import csv
@@ -68,6 +70,10 @@ CHAIR_MARGIN_M = 0.08
 CLEAR_ODOM_PAD_S = 0.15
 # Allow the actual hand to trail its nominal room-frame progress.
 CLEAR_HAND_LAG_M = 0.02
+# The push's live check looks this far ahead at the base's speed: its stop (zero twists at 20 Hz, the plant's lag).
+# The base ran on ~2 cm after its zero at ~0.1 m/s (12-06 and 12-08 runs, at base_cap); 0.5 s stopped the 12-06 run
+# that shut the door (10 cm from the door at the closest), replayed on its log.
+CLEAR_STOP_S = 0.25
 # the push's joint impedance (the 12-01 chair pull's stiff set) and its lead cap
 KQ = [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
 GAINS = {"kq": KQ, "zeta": 1.0, "torque_limit": [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]}
@@ -78,7 +84,8 @@ BACK_OFF_M = 0.06
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
-DT = 0.01
+DT = 0.01  # the loop's period; the controller steps by the time each tick actually took (12-08: 48 Hz), up to DT_MAX
+DT_MAX = 0.1
 HAND_ACCEL = 0.3  # m/s^2
 BASE_ACCEL = 0.08  # m/s^2, the base's commanded trapezoid (0.04 never reached 10 cm/s in a 14 cm drive)
 MOVED_M = 0.005  # the base has started once odometry shows this
@@ -418,17 +425,17 @@ class BaseEstimate:
     def __init__(self, x, y, h):
         self.x, self.y, self.h, self.v = x, y, h, 0.0
 
-    def step(self, v_model, odom, odom_age):
-        """v_model: the model's forward speed now; odom (x, y, yaw), odom_age (s since it was measured). Returns the
-        estimate's forward speed (m/s)."""
-        self.v += (v_model - self.v) * DT / (TAU_PLANT + DT)
+    def step(self, v_model, odom, odom_age, dt=DT):
+        """v_model: the model's forward speed now; odom (x, y, yaw), odom_age (s since it was measured); dt (s) since
+        the last step. Returns the estimate's forward speed (m/s)."""
+        self.v += (v_model - self.v) * dt / (TAU_PLANT + dt)
         ox = odom[0] + self.v * math.cos(self.h) * odom_age
         oy = odom[1] + self.v * math.sin(self.h) * odom_age
-        dx = self.v * math.cos(self.h) * DT + (ox - self.x) * DT / TAU_POS
-        dy = self.v * math.sin(self.h) * DT + (oy - self.y) * DT / TAU_POS
+        dx = self.v * math.cos(self.h) * dt + (ox - self.x) * dt / TAU_POS
+        dy = self.v * math.sin(self.h) * dt + (oy - self.y) * dt / TAU_POS
         self.x, self.y = self.x + dx, self.y + dy
-        self.h += math.remainder(odom[2] - self.h, 2 * math.pi) * DT / TAU_YAW
-        return (dx * math.cos(self.h) + dy * math.sin(self.h)) / DT
+        self.h += math.remainder(odom[2] - self.h, 2 * math.pi) * dt / TAU_YAW
+        return (dx * math.cos(self.h) + dy * math.sin(self.h)) / dt
 
 
 def _rot_z(h):
@@ -443,8 +450,12 @@ class Close:
     base's pose when made. With base_m the base drives that far at base_speed (a Trapezoid); the hand waits until
     odometry shows the base moving (MOVED_M), then goes at the speed that reaches the seat as the base ends."""
 
-    def __init__(self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None, base_cap=None):
+    def __init__(
+        self, fk, start, goal, quat, odom, base_m, base_speed, force_stop, hold_force=None, base_cap=None, door=None
+    ):
         self.fk, self.force_stop, self.goal = fk, force_stop, np.asarray(goal, float)
+        self.door = door  # the look's door: the chair's clearance from it is checked every tick (none: not checked)
+        self.base_stop = None  # why the base stopped before the hand ended (the chair's clearance)
         # The base cruises on past base_m (which only times the hand) until contact or the line's end; base_cap stops it
         # if neither comes.
         self.base_cap = base_m if base_cap is None else max(base_cap, base_m)
@@ -459,6 +470,7 @@ class Close:
         self.base = Trapezoid(base_m, base_speed) if base_m > 0 else None
         self.anchor(start, quat)
         self.t_cmd = None  # when the base was first commanded
+        self.t_prev = None  # the last tick's time
         self.lag = None  # the base's start-up lag (s), once it moved
         self.moving = self.base is None
         self.s_cmd = self.v = 0.0
@@ -483,10 +495,13 @@ class Close:
         return R_, np.array([self.est.x, self.est.y, 0.0]) + R_ @ M_IN_BASE
 
     def tick(self, now, odom, odom_age, q, force):
-        """One DT: odom (x, y, yaw) and its age (s), joints q, the tool's force (3,). Returns (qd (7,), base forward
-        speed to command). Sets self.why when it should stop (then qd holds the hand and the base is zero)."""
+        """One tick (DT nominal; it steps by the time since the last): odom (x, y, yaw) and its age (s), joints q, the
+        tool's force (3,). Returns (qd (7,), base forward speed to command). Sets self.why when it should stop (then qd
+        holds the hand and the base is zero)."""
         if self.t_cmd is None:
             self.t_cmd = now
+        dt = DT if self.t_prev is None else min(max(now - self.t_prev, 1e-3), DT_MAX)
+        self.t_prev = now
         if self.prog is None:
             self.prog = (now, 0.0)
         x0, y0, h0 = self.odom0
@@ -504,13 +519,19 @@ class Close:
         )
         if self.why or self.base_done:
             v_model = 0.0
-        vb = self.est.step(v_model, odom, odom_age)
+        vb = self.est.step(v_model, odom, odom_age, dt)
         Rm, pm = self.mount_pose()
         pos, quat = self.fk.pose(q)
         f = np.asarray(force, float)
         self.f0 = f.copy() if self.f0 is None else self.f0
         fmag = float(np.linalg.norm(f - self.f0))
         s = float((Rm @ pos + pm - self.start_o) @ self.u_o)
+        if self.door is not None and self.base and not self.base_done:
+            # the chair's clearance from the door where the hand has it now (the plan's frame: the mount at odom0),
+            # the base CLEAR_STOP_S further on: the plan's check assumed the hand on time and stopped at base_m
+            hand = _rot_z(h0).T @ (Rm @ pos + pm - self.p0)
+            if not _chair_clear_at(self.door, hand, sb + max(vb, 0.0) * CLEAR_STOP_S):
+                self.base_done, self.base_stop = True, f"chair clearance at {100 * sb:.1f} cm of base travel"
         if not self.why:
             self.over = self.over + 1 if fmag > self.force_stop else 0
             self.touch = self.touch + 1 if fmag > self.hold_force else 0
@@ -534,8 +555,8 @@ class Close:
                 self.s_cmd = min(self.s_cmd, s)
         if self.moving and not self.why and self.hold is None:
             v_to = self.v_hand if s < self.L_seat else min(self.v_hand, V_SEAT)
-            self.v = min(v_to, self.v + HAND_ACCEL * DT)
-            self.s_cmd = min(self.s_cmd + self.v * DT, s + LEAD_M, self.L)
+            self.v = min(v_to, self.v + HAND_ACCEL * dt)
+            self.s_cmd = min(self.s_cmd + self.v * dt, s + LEAD_M, self.L)
         else:
             self.v = 0.0
         target = Rm.T @ (self.start_o + self.u_o * self.s_cmd - pm)
@@ -554,10 +575,10 @@ class Close:
         Jq = self.fk.jacobian(q)[:6]
         qd = np.clip(Jq.T @ np.linalg.solve(Jq @ Jq.T + 1e-4 * np.eye(6), np.r_[lin, ang]), -QD_MAX, QD_MAX)
         cmd = 0.0
-        if self.base and not self.why:
+        if self.base and not self.why and not self.base_done:
             if self.lag is None:  # ramp up and hold cruise until it has moved (12-03: ~1.2 s start-up)
                 cmd = min(self.base.v, self.base.a * (now - self.t_cmd))
-            elif not self.base_done:  # then cruise on until the arm has the door shut
+            else:  # then cruise on until the arm has the door shut
                 cmd = v_model
         self.trace.append(
             (now, s, self.s_cmd, fmag, sb, vb, self.est.x, self.est.y, self.est.h, *odom, cmd, *pos, *target, *lin)
@@ -779,6 +800,7 @@ def run(
             force_stop_n,
             hold_force_n,
             base_cap=base_max_m,
+            door=door,
         )
         node._drove = True
         with node._contact_expected(execute, "close_base"):  # the push, and the back-off off the door it pressed on
@@ -786,6 +808,7 @@ def run(
             threading.Thread(target=keep_still, daemon=True).start()
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
+            report["base_stop"] = close.base_stop
             go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
             if go_home:
                 ctx.checkpoint()

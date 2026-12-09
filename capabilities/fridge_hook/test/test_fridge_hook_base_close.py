@@ -158,6 +158,69 @@ def test_base_cruises_past_its_distance_until_the_hand_shuts_the_door():
     assert close.base_done
 
 
+def _push(hz, seconds, base_m=0.25, base_cap=None, door=None, goal_dy=0.30):
+    """Close on a simple plant, ticked at `hz` for `seconds`; the arm follows qd exactly, the base lags TAU_PLANT."""
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    goal = start + [0.0, goal_dy, 0.0]
+    close = bc.Close(fk, start, goal, quat, (0.0, 0.0, 0.0), base_m, 0.10, 12.0, base_cap=base_cap, door=door)
+    x = vb = 0.0
+    dt = 1.0 / hz
+    for tick in range(round(seconds * hz)):
+        qd, cmd = close.tick(tick * dt, (x, 0.0, 0.0), 0.0, q, [0.0, 0.0, 0.0])
+        vb += (cmd - vb) * dt / (bc.TAU_PLANT + dt)
+        x += vb * dt
+        q = q + qd * dt
+        if close.why:
+            break
+    return close, x
+
+
+def test_the_hand_keeps_time_with_the_base_at_any_loop_rate():
+    """12-08 close_base: the loop ran at 48 Hz and the hand, stepped DT per tick, went at half its speed while the
+    base kept the clock; the chair came within 1 cm of the door it had not yet shut."""
+    fast, x_fast = _push(100, 2.5)
+    slow, x_slow = _push(50, 2.5)
+    assert fast.s_cmd > 0.1
+    assert slow.s_cmd == pytest.approx(fast.s_cmd, abs=0.01)
+    assert x_slow == pytest.approx(x_fast, abs=0.005)
+
+
+def test_the_base_estimate_holds_the_odometry_speed_at_a_slow_loop():
+    """12-08: at 48 Hz the estimate's speed read 0.20-0.26 m/s with the base at 0.10; the arm backed off for it."""
+    est = bc.BaseEstimate(0.0, 0.0, 0.0)
+    dt, speeds = 0.02, []
+    for tick in range(200):
+        speeds.append(est.step(0.10, (0.10 * tick * dt, 0.0, 0.0), 0.0, dt))
+    assert np.max(np.abs(np.array(speeds[100:]) - 0.10)) < 0.005
+
+
+def test_the_base_stops_where_the_chair_would_meet_the_door_and_the_hand_goes_on(monkeypatch, door):
+    """The chair's clearance from the door, as the hand has it now, is checked on every tick (12-08: the base drove
+    to 42 cm, past the 34 cm the plan had checked, with the door half shut)."""
+    calls = []
+
+    def clear_at(door_, hand, dx):
+        calls.append((hand.copy(), dx))
+        return dx < 0.10
+
+    monkeypatch.setattr(bc, "_chair_clear_at", clear_at)
+    close, x = _push(100, 6.0, base_m=0.25, base_cap=0.40, door=door)
+    assert close.base_done and close.base_stop.startswith("chair clearance")
+    assert 0.03 < x < 0.10  # stopped short of where the check fails, the stop's look-ahead and lag included
+    assert all(c[1] >= 0.0 for c in calls)
+    assert close.trace[-1][12] == 0.0  # the base command is zero
+    assert close.s_cmd > 0.25  # the hand went on along its line
+    assert not close.why or not close.why.startswith("chair")
+
+
+def test_without_a_door_nothing_is_checked(monkeypatch):
+    monkeypatch.setattr(bc, "_chair_clear_at", lambda *a: pytest.fail("checked without a door"))
+    close, x = _push(100, 2.0)
+    assert close.base_stop is None and x > 0.05
+
+
 class _Arm:
     """Records what the planner's world held around each planned move."""
 
