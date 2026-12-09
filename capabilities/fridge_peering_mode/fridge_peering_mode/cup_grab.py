@@ -196,6 +196,30 @@ def grasp_point(item, front, cfg) -> np.ndarray:
     return p + R @ off
 
 
+def scene_offset(h, cfg):
+    """None, or the move (arm frame, m) of what the camera saw for the cup's grab: cfg
+    grab_cup_scene_offset_m in the handle's frame (drinking's Handle.R: x up, y to the robot's
+    left, z out of the window toward the arm), from a float demonstration (tools/float_offset.py).
+    As the can's (shelf_grab.scene_offset, snorlax 12-09 run 22) it moves the handle, the cup and
+    the fridge's model together, not the grasp alone."""
+    off = cfg.get("grab_cup_scene_offset_m")
+    if not off or not any(float(v) for v in off):
+        return None
+    return np.asarray(h.R, dtype=float) @ np.asarray(off, dtype=float)
+
+
+def moved_scene(h, item, front, d):
+    """(the handle, the item, the front) moved `d` (arm frame, m)."""
+    from copy import copy
+    from dataclasses import replace
+
+    d = np.asarray(d, dtype=float)
+    moved = copy(h)
+    moved.p = np.asarray(h.p, dtype=float) + d
+    item = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
+    return moved, item, {**front, "origin": np.asarray(front["origin"], dtype=float) + d}
+
+
 def headroom_need(cfg) -> float:
     """Room (m) the cup needs between its shelf and the next one's underside: its top (the
     straw's, grab_cup_height_m) lifted grab_cup_lift_m, plus grab_headroom_margin_m."""
@@ -553,6 +577,12 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
         raise GrabRefused(f"the last look for the cup's handle: {why}")
     ctx.checkpoint()
     h = find_handle(item, front, cfg, seg, log, lib)
+    d = scene_offset(h, cfg)
+    if d is not None:
+        h, item, front = moved_scene(h, item, front, d)
+        log(f"grab: the scene moved {np.round(d * 100, 1).tolist()} cm (grab_cup_scene_offset_m "
+            f"{list(cfg['grab_cup_scene_offset_m'])}: up, left, out of the handle's window; the "
+            f"handle, the cup and the fridge together)")  # fmt: skip
     P = lib.handle.grasp_poses(h)
     p_pre, R = (np.asarray(v, dtype=float) for v in P["pre"])
     p_in = np.asarray(P["inside_top"][0], dtype=float)

@@ -161,10 +161,10 @@ class Arm:
         return types.SimpleNamespace(force=np.zeros(3), torque=np.zeros(3), age_s=0.0)
 
 
-def _start(model, c, front, cfg=None, fridge=True):
-    """Where the approach leaves the arm: the tool level at drinking's pre, in an arm shape clear
-    of the user (body_layers) and (`fridge`) 1 cm off the fridge and its door, as the approach's
-    own checks leave it."""
+def _start(model, c, front, cfg=None, fridge=True, at=None):
+    """Where the approach leaves the arm: the tool level at drinking's pre (or `at`, a 4x4 tool
+    pose), in an arm shape clear of the user (body_layers) and (`fridge`) 1 cm off the fridge and
+    its door, as the approach's own checks leave it."""
     from fridge_peering_mode import body_layers
     from fridge_peering_mode.obstacles import fridge_boxes
     from scipy.spatial.transform import Rotation
@@ -172,6 +172,8 @@ def _start(model, c, front, cfg=None, fridge=True):
     lib = cg.drinking()
     p, R = cg.nominal_handle(c, front, cfg=cfg)
     pre, Rt = lib.handle.grasp_poses(types.SimpleNamespace(p=p, R=R))["pre"]
+    if at is not None:
+        pre, Rt = np.asarray(at)[:3, 3], np.asarray(at)[:3, :3]
     quat = Rotation.from_matrix(Rt).as_quat()
     seed = np.radians([0, 40, 0, 110, 0, -60, 90])
     checker = pm.Checker(model, fridge_boxes(front, {**sg.PARAMS, **CFG, **(cfg or {})}))
@@ -211,6 +213,26 @@ def test_the_staged_cup_top_shelf_right_of_centre_door_95_is_grabbed(model):
     ]
     lifted = model.fk(arm.q)[:3, 3]
     assert lifted[2] == pytest.approx(out["inside"][2] + 0.02, abs=0.003)
+
+
+def test_the_strategy_grabs_the_staged_cup_from_its_pre_look(model):
+    """strategies/cup.py: the arm at its pre-look (an arm shape there clear of the user and the
+    fridge), the handle seen from about where the wrist camera is there (0.33 m out of the window:
+    the pre-look 19.5 cm out, the camera about 13 cm behind the tool point), then the grab."""
+    from fridge_peering_mode.strategies.cup import CupStrategy
+
+    front = near(0.2)
+    c = cup(lateral=-0.06, front=front)
+    s = CupStrategy(world=World())
+    T = s.pre_look(c, front, CFG)
+    arm = Arm(model, _start(model, c, front, CFG, at=T))
+    assert np.allclose(model.fk(arm.q)[:3, 3], T[:3, 3], atol=1e-3)
+    look, _ = render(c, front, back=0.33, rise=0.03)
+    s.warm(c, front, CFG, lambda prompts, thr: (look, ""))
+    out = s.grasp(c, front, CFG, arm, Ctx(), print)
+    assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
+    assert [m[0] for m in arm.moves] == ["gripper", "trajectory", "trajectory", "trajectory",
+                                         "gripper", "trajectory"]  # fmt: skip
 
 
 def test_the_cup_on_the_floor_with_the_door_at_95_is_refused_nothing_moved(model):

@@ -147,6 +147,8 @@ PARAMS = {
     "grab_cup_reach_max_m": 0.90,
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
+    "grab_cup_scene_offset_m": [0.0, 0.0, 0.0],
+    "grab_cup_look_back_m": 0.05,
 }
 GRAB_MODES = ("grasp", "view")
 # cuRobo's start-state test (MotionGen.check_start_state: the constraint rollout, activation
@@ -223,6 +225,11 @@ def problems(cfg) -> list:
             "grab_cup_handle_above_bottom_m and grab_cup_height_m must be "
             "0 < handle < height <= 0.5"
         )
+    off = cfg["grab_cup_scene_offset_m"]
+    if len(off) != 3 or max(abs(float(v)) for v in off) > 0.10:
+        out.append("grab_cup_scene_offset_m must be [up, left, out] (m), each within 0.10")
+    if not 0.0 <= cfg["grab_cup_look_back_m"] <= 0.20:
+        out.append("grab_cup_look_back_m must be in [0, 0.20]")
     if abs(cfg["grab_can_lateral_m"]) > 0.05 or not -0.05 <= cfg["grab_can_depth_m"] <= 0.10:
         out.append(
             "grab_can_depth_m must be in [-0.05, 0.10] and grab_can_lateral_m in [-0.05, 0.05] "

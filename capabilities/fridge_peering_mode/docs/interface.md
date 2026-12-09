@@ -431,6 +431,11 @@ planning to it. The panel's note names the reason: the staging hint, the user's 
 forearm link), the user or the seat, or "Can't reach past the fridge's door". The cup's box in the checks: its axis from the
 handle seen, its bottom the scan's, its body to the scan's top and the straw on to `grab_cup_height_m`. The lines are checked at true size with 1 cm to the fridge and
 the shelves and no contact with the cup; the cuRobo plan and the lines against the user before anything moves.
+`grab_cup_scene_offset_m` (m: up, left, out of the window, in the handle's frame) is the cup's float-demo correction
+(`tools/float_offset.py`): the handle drinking's finder measured, the cup's box and the fridge's model all move by it
+before the grasp is planned, as `grab_can_scene_offset_m` moves the can's scene. In the grab pipeline
+(`strategies/cup.py`) the move ends `grab_cup_look_back_m` (m) further out than drinking's pre on the handle where the
+scan's cup puts it, the tool already in the grasp's level orientation; the wrist camera looks there, the arm still.
 
 | Name                             | Default             |
 | -------------------------------- | ------------------- |
@@ -468,6 +473,8 @@ the shelves and no contact with the cup; the cuRobo plan and the lines against t
 | `grab_cup_reach_max_m`           | `0.9`               |
 | `grab_cup_handle_above_bottom_m` | `0.058`             |
 | `grab_cup_height_m`              | `0.17`              |
+| `grab_cup_scene_offset_m`        | `[0.0, 0.0, 0.0]`   |
+| `grab_cup_look_back_m`           | `0.05`              |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

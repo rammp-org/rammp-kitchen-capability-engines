@@ -498,6 +498,12 @@ PARAMS = {
     "grab_cup_reach_max_m": 0.90,
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
+    # The cup's float-demo correction (tools/float_offset.py): up, left, out of the handle's
+    # window (m, its frame), moving the handle, the cup and the fridge's model together as the
+    # can's grab_can_scene_offset_m does. The grab pipeline's move ends grab_cup_look_back_m (m)
+    # further out than drinking's pre (strategies/cup.py pre_look), where the wrist camera looks
+    "grab_cup_scene_offset_m": [0.0, 0.0, 0.0],
+    "grab_cup_look_back_m": 0.05,
 }
 
 
