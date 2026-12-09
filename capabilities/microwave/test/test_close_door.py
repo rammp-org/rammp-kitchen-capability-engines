@@ -16,6 +16,7 @@ from capability_engine.arm_messages import GripperTarget, Plan
 
 from microwave import close_door as cd
 from microwave.kinematics import Chain
+from microwave.open_door import VIEW_JOINTS_DEG
 
 URDF = Path("/fixtures/urdf/gen_1_5.urdf")  # rammp-arm-test's fixture
 VIEW = np.radians((21.5, -43.7, -92.4, -110.6, -58.7, -93.8, -165.6))  # open_door's view pose
@@ -415,6 +416,37 @@ def test_holding_plans_a_way_over_clear_of_the_chair(fk, monkeypatch):
     assert "armrest" in cd._chair_keep_out(fk, CARRY_1209, blind["knots"])
     p = cd.plan_apart(fk, df, CARRY_1209, holding=True)
     assert p["toward"] != blind["toward"] and cd._chair_keep_out(fk, CARRY_1209, p["knots"]) == ""
+
+
+def _streamed(fk, df, p):
+    """A plan's streamed lines' joints: down, sweep, seat, back-off, as follow() samples them."""
+    down, _ = cd.follow(fk, p["knots"][-1], p["above"], p["pre"], p["quat"])
+    sweep, _ = cd.follow(fk, down[-1], p["pre"], p["near"], p["quat"])
+    seat, _ = cd.follow(fk, sweep[-1], p["near"], p["end"], p["quat"])
+    back, _ = cd.follow(fk, seat[-1], p["end"], p["end"] + np.r_[df["n"], 0.0] * cd.BACK_OFF_M, p["quat"])
+    return [*down, *sweep, *seat, *back]
+
+
+def test_empty_hand_plans_lines_clear_of_the_chair(fk, monkeypatch):
+    """The 12-08 9 pm door (with its door_mid) with its handle at (0.725, -0.50): the first empty-hand plan from the
+    view pose ends its seat with half_arm_1 under the chair's 1.5 cm margin from the user's lap, and the stream doesn't
+    check the chair. With the keep-out on (as the node runs), the plan takes another way whose lines clear it."""
+    door = dict(DOOR_1208, door_mid=[0.74412, -0.12782, 0.348])
+    dx, dy = np.r_[0.725, -0.50] - door["closed_handle"][:2]
+    door = {
+        k: [v[0] + dx, v[1] + dy, *v[2:]] if k in ("closed_handle", "hinge", "hinge_pivot", "door_mid") else v
+        for k, v in door.items()
+    }
+    df = cd.door_frame(door)
+    view = np.radians(VIEW_JOINTS_DEG)
+    blind = cd.plan(fk, df, view)  # no keep-out on: the chair isn't seen
+    monkeypatch.setattr(sim, "_KEEP_OUT", sim._KEEP_OUT)
+    sim.make_sim(str(URDF))
+    cd.dc.enable_chair_collision()
+    assert "person/lap" in cd._chair_streamed(_streamed(fk, df, blind))
+    p = cd.plan_apart(fk, df, view)
+    assert cd._chair_streamed(_streamed(fk, df, p)) == ""
+    assert (p["u"], p["z"], p["tilt"], p["toward"]) != (blind["u"], blind["z"], blind["tilt"], blind["toward"])
 
 
 def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):

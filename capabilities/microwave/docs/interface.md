@@ -114,7 +114,8 @@ past the microwave's back (`close_door.WALL_*`); the open's move home has it in 
 (as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
 (through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
-search. It needs the door file the open saved, and the door not
+search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
+candidate that grazes the chair or its user gives way to the next. It needs the door file the open saved, and the door not
 moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |

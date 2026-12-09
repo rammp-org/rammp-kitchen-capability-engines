@@ -23,7 +23,8 @@ Before anything moves, the whole plan is checked on the arm's own model (/arm/ro
 way by local IK from where the arm is (it keeps its shape), the lines by running the stream's own resolved-rate law
 over them (joints kept LIMIT_MARGIN_DEG inside their limits), and the arm kept ARM_CLEAR_M clear of the open door, its
 handle, the microwave body and the wall beside it (boxes from the door file; WALL_*) on the way down, and of the body,
-the wall and the door where the hand has it during the sweep and the seat. The hand's tilt, the way it leans, the
+the wall and the door where the hand has it during the sweep and the seat; and the lines (down, sweep, seat, back-off)
+clear of the chair's keep-out (the stream doesn't check it). The hand's tilt, the way it leans, the
 distance from the hinge and the push height are searched in that order of preference; the first that passes is run.
 The search runs in a forked process of its own (plan_apart), off the node's callbacks.
 
@@ -57,6 +58,7 @@ import signal
 import time
 
 import numpy as np
+from capability_engine import sim
 from capability_engine.arm import GripperTarget, JointTarget
 from door_common import common as dc
 from door_common.common import Refused, say
@@ -593,7 +595,23 @@ def _check(fk, df, approach, above, pre, near, end, quat, holding=False):
             gap = _container_clearance(fk, q, handle)
             if gap < clear:
                 return f"the push takes the container {100 * gap:.1f} cm from the handle"
+    back, _ = follow(fk, seat[-1], end, end + np.r_[df["n"], 0.0] * BACK_OFF_M, quat)
+    why = _chair_streamed([*down, *sweep, *seat, *(back or [])])
+    if why:
+        return f"the streamed lines: {why}"
     return ""
+
+
+def _chair_streamed(path):
+    """Why the streamed lines' joints (down, sweep, seat, back-off, as follow() samples them) come into the chair's
+    keep-out (dc.keep_out_message, CHAIR_SIM_MARGIN_M); "" when they don't, or no keep-out is on. Both hands: the
+    stream runs the lines as planned and nothing checks them on the way, so the plan does and the search moves on.
+    Offline (12-09, the 12-08 door moved; data/mw_close_level/feasible), 7 of 512 empty-hand plans that passed took
+    half_arm_1 or half_arm_2 1.4-1.5 cm from the user's lap or torso at the end of the sweep and the seat."""
+    if not sim.keep_out_enabled():
+        return ""
+    rb = sim.make_sim()[1]
+    return next((m for q in path if (m := dc.keep_out_message(rb, q))), "")
 
 
 def way_back(fk, df, q, over, above, pre, quat):
