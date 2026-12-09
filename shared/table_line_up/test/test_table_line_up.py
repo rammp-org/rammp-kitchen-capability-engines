@@ -1,0 +1,137 @@
+"""The table line-up guide without ROS: where the goal puts the item, the table's edge from depth, which table and
+item a look takes, the guide following the chair by odometry, and every frame drawing and pickling."""
+
+import math
+import pickle
+
+import numpy as np
+import pytest
+
+ramms_ui_tools = pytest.importorskip("ramms_ui_tools")
+from ramms_ui_tools.parking import PARKED, Face, Pose2D  # noqa: E402
+from ramms_ui_tools.render import render  # noqa: E402
+
+from table_line_up import guide as G  # noqa: E402
+
+T_BASE_ARM = G.mat((0.077, 0.344, 0.502))  # gen_1_5
+# the scene camera on gen_1_5: about 0.4 m ahead of base_link, 1.2 m up, looking forward and down 35 deg
+_c, _s = math.cos(math.radians(35)), math.sin(math.radians(35))
+T_BASE_CAM = np.eye(4)
+T_BASE_CAM[:3, :3] = np.array([[0, -_s, _c], [-1, 0, 0], [0, -_c, -_s]])  # optical: z forward-down, x right, y down
+T_BASE_CAM[:3, 3] = (0.40, 0.10, 1.20)
+K = np.array([[300.0, 0, 320], [0, 300.0, 200], [0, 0, 1]])
+TOP_Z = 0.75
+
+
+def depth_of(points, shape=(400, 640)):
+    T = np.linalg.inv(T_BASE_CAM)
+    P = points @ T[:3, :3].T + T[:3, 3]
+    P = P[P[:, 2] > 0.1]
+    u = np.round(K[0, 0] * P[:, 0] / P[:, 2] + K[0, 2]).astype(int)
+    v = np.round(K[1, 1] * P[:, 1] / P[:, 2] + K[1, 2]).astype(int)
+    ok = (u >= 0) & (u < shape[1]) & (v >= 0) & (v < shape[0])
+    d = np.full(shape, np.inf)
+    np.minimum.at(d, (v[ok], u[ok]), P[ok, 2])
+    d[~np.isfinite(d)] = 0
+    return d
+
+
+def table_top(edge_x, yaw_deg=0.0):
+    """A table's top (base_link points), its front edge at x = edge_x where y = 0, turned yaw_deg."""
+    g = np.arange(0.0, 0.8, 0.005)
+    w = np.arange(-0.9, 0.9, 0.005)
+    xs, ys = np.meshgrid(g, w)
+    a = math.radians(yaw_deg)
+    x = edge_x + xs * math.cos(a) - ys * math.sin(a)
+    y = xs * math.sin(a) + ys * math.cos(a)
+    return np.c_[x.ravel(), y.ravel(), np.full(x.size, TOP_Z)]
+
+
+def test_goal_puts_the_item_at_the_sweet_spot():
+    face = Face(1.0, 0.0, math.pi, 1.6, 0.6, "table")  # the edge 1 m ahead, square, its normal toward the chair
+    item = (1.3, -0.2)
+    sweet = G.apply(T_BASE_ARM, [*G.GRAB.sweet, 0.0])[0][:2]
+    goal = G.goal_for(face, item, sweet, heading_deg=0.0)
+    seen = goal.inverse().points([item])[0]
+    assert seen == pytest.approx(sweet, abs=1e-9)
+    assert goal.yaw == pytest.approx(0.0, abs=1e-9)  # facing the table square
+    turned = G.goal_for(face, item, sweet, heading_deg=-10.0)
+    assert math.degrees(turned.yaw) == pytest.approx(-10.0)
+    assert turned.inverse().points([item])[0] == pytest.approx(sweet, abs=1e-9)
+
+
+@pytest.mark.parametrize("yaw_deg", [0.0, 8.0, -12.0])
+def test_edge_from_depth_finds_the_front_edge_and_its_turn(yaw_deg):
+    d = depth_of(table_top(1.10, yaw_deg))
+    face = G.edge_from_depth(d, K, T_BASE_CAM, TOP_Z)
+    assert face is not None
+    # the normal points back toward the chair (about 180 deg), turned as the edge is
+    off = math.degrees(math.atan2(math.sin(face.yaw - math.pi), math.cos(face.yaw - math.pi)))
+    assert off == pytest.approx(yaw_deg, abs=1.5)
+    x_at_y = 1.10 - math.tan(math.radians(yaw_deg)) * face.y  # the true edge's x at the fit's middle
+    assert face.x == pytest.approx(x_at_y, abs=0.015)
+
+
+def test_edge_from_depth_none_when_no_table_is_seen():
+    assert G.edge_from_depth(np.zeros((400, 640)), K, T_BASE_CAM, TOP_Z) is None
+
+
+def _box(cls, c, size, yaw=0.0):
+    return dict(cls=cls, p=list(c), q=[0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)], size=list(size))
+
+
+def test_look_takes_the_table_the_container_is_on():
+    objs = [
+        _box("table", (1.4, 0.0, TOP_Z - 0.02), (0.8, 1.8, 0.04)),
+        _box("table", (0.6, -1.5, 0.4), (0.6, 0.6, 0.04)),  # nearer, a low side table
+        _box("food container", (1.3, -0.25, TOP_Z + 0.03), (0.17, 0.17, 0.06)),
+    ]
+    look = G.look_from(objs, np.eye(4), G.GRAB)
+    assert look is not None and look.item == pytest.approx((1.3, -0.25, TOP_Z + 0.03))
+    assert look.face.x == pytest.approx(1.0) and look.top_z == pytest.approx(TOP_Z)
+
+
+def test_look_without_a_table_is_none():
+    assert G.look_from([_box("food container", (1.3, 0, 0.8), (0.1, 0.1, 0.1))], np.eye(4), G.GRAB) is None
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_guide_follows_odometry_and_parks_at_the_goal():
+    """The chair drives from short of the goal to it; the looks come from the start only (the guide is pinned in
+    odom); at the goal it is lined up, and the overlay draws and pickles at every state."""
+    clock, odom = Clock(), {"P": Pose2D(0.0, 0.0, 0.0)}
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=clock)
+    face = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table")
+    item = (1.75, -0.05)
+    for _ in range(G.LOOK_MEDIAN_N):
+        g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
+    v = g.view()
+    assert v.parking.state != PARKED and v.target_px and v.live_px
+    goal = g.goal_W
+    seen = goal.inverse().points([item])[0]
+    assert seen == pytest.approx(g.sweet_base, abs=1e-6)
+    frames = []
+    for k in range(40):  # drive straight to the goal, then hold still
+        u = min(1.0, k / 25)
+        odom["P"] = Pose2D(goal.x * u, goal.y * u, goal.yaw * u)
+        clock.t += 0.1
+        v = g.view()
+        frames.append(render(np.zeros((400, 640, 3), np.uint8), G.overlay(v, G.GRAB), bgr=True))
+        pickle.dumps(G.overlay(v, G.GRAB))
+    assert v.parking.state == PARKED
+    assert G.sentence(v.parking, G.GRAB)[0].startswith("Lined up")
+    assert all(f.shape[0] > 0 for f in frames)
+
+
+def test_guide_no_pose_before_any_look():
+    g = G.Guide(G.PLACE, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: None, clock=Clock())
+    v = g.view()
+    assert v.parking.state == "no_pose" or v.target_px == ()
+    assert G.overlay(v, G.PLACE).message == "Looking for the table"

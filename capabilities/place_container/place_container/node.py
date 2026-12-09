@@ -73,6 +73,16 @@ MAP_STALE_S = 2.0
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
     "allow_execute": False,
+    # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
+    # until the tapped spot sits where the place has worked, guided by the scene camera, then presses Place (or Place
+    # anyway).
+    # Off by default; needs ramms_ui_tools in the image. Targets and tolerances: provisional, from one success
+    # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
+    "ui_line_up": False,
+    "line_up_along_m": 0.05,
+    "line_up_across_m": 0.06,
+    "line_up_yaw_deg": 8.0,
+    "line_up_timeout_s": 300.0,
     # flange face to the closed fingertips (m): sets where the container centre lands
     "tip_past_tool": plan.TIP_PAST_TOOL,
     # the hand points this many deg down while placing, so the container touches first
@@ -591,6 +601,11 @@ class Capability(CapabilityEngine):
         note = ""
         while True:
             choice = given or self._pick_spot(pctx, run_ui, note)
+            if self.cfg.get("ui_line_up", False) and not self.mock and not given and choice:
+                # the tapped spot stays where it is on the table; the line-up says where it is after the drive
+                spot = self._line_up(pctx, run_ui, (choice["x"], choice["y"], choice["table_z"]))
+                if spot is not None:
+                    choice = {**choice, "x": float(spot[0]), "y": float(spot[1])}
             try:
                 result = run_ui.motion(
                     ui.MOVING,
@@ -616,6 +631,33 @@ class Capability(CapabilityEngine):
                 raise
         run_ui.done(ui.placed_message(result.get("not_back")), mock=self.mock)
         return result
+
+    def _line_up(self, ctx, ui, spot_arm=None):
+        """The line-up guide before the place (ui_line_up): until the person presses Place or Place anyway. Returns the
+        spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
+        lines up within line_up_timeout_s."""
+        from table_line_up import guide as line_up_guide
+        from table_line_up import run as line_up_run
+
+        c = self.cfg
+        tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        try:
+            _, spot = line_up_run.run(
+                self,
+                ctx,
+                ui,
+                line_up_guide.PLACE,
+                (c["scene_color_topic"], c["scene_depth_topic"], c["scene_info_topic"]),
+                self.get_logger().info,
+                spot_arm=spot_arm,
+                timeout_s=c["line_up_timeout_s"],
+                tolerance=tolerance,
+            )
+        except TimeoutError as error:
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+        return spot
 
     def _place_here_run(self, pctx, choice):
         """The place itself (recorded): at `choice` (x, y, table_z), or {} for the marked spot."""
