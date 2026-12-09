@@ -444,7 +444,9 @@ PARAMS = {
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
     "grab_can_depth_m": 0.015,
-    "grab_can_lateral_m": 0.0,
+    # snorlax 12-09 run 16 (Alex floated the gripper to the right grasp): 2.3 cm right of and
+    # 2.1 cm under #142's push end, the depth right (+0.1 cm), the approach within 0.4 deg
+    "grab_can_lateral_m": -0.023,
     "grab_min_raise_m": 0.01,
     "grab_raise_m": 0.015,
     "grab_palm_contact_n": 5.0,
@@ -469,7 +471,7 @@ PARAMS = {
     # highest that keeps J4 grab_min_elbow_deg (deg) from straight (the arm stretched)
     "grab_min_elbow_deg": 20.0,
     # a can grasped this fraction of its height above its bottom (the shelf)
-    "grab_can_height_frac": 0.6,
+    "grab_can_height_frac": 0.42,  # 0.6 less 2.1 cm of the 11.5 cm can (run 16, floated)
     "grab_min_wrist_deg": 10.0,
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
