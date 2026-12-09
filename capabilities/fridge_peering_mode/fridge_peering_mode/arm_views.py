@@ -263,6 +263,9 @@ def apply_back_wall(cfg, measured, log) -> dict:
     }
 
 
+# the front's slide when an item lies outside it (ArmViews._slide_front), m
+SLIDE_GAP_M, SLIDE_MIN_GAP_M, SLIDE_MAX_M = 0.06, 0.02, 0.20
+
 class Scanner:
     """SAM 3's items on the wrist camera. Make it inside execute(): its subscriptions are the
     action's."""
@@ -771,7 +774,7 @@ class _ArmMoves:
 
     def scan(self) -> list:
         if self.scan_mode == "lookat":
-            return self._scan_lookat()
+            return self._slide_front(self._scan_lookat())
         self.setup()
         self._push_world("scan")
         hfov, vfov = self._fov()
@@ -973,6 +976,41 @@ class _ArmMoves:
             + (f"; cut by the image's edge: {', '.join(_place(i) for i in parts)}" if parts else "")
         )
         return self._merge_cut(itm.merge(got, self._scanner.merge_m), parts)
+
+    def _slide_front(self, found: list) -> list:
+        """Snorlax 12-09: with the door open the front's lateral came out ~10 cm left, a cup 4.9 cm
+        past the right wall and every grab refused. An item outside the interior (the walls
+        obstacle_wall_m in from the front's width) proves the lateral wrong: the front slides
+        sideways (its width kept, at most SLIDE_MAX_M) until that side's outermost item is
+        SLIDE_GAP_M off its wall, the other side's at least SLIDE_MIN_GAP_M; the span centred when
+        both can't hold. The held front (shared by every user of it) is moved in place and the
+        items' laterals redone."""
+        import dataclasses
+
+        f = self._front
+        if not found or f is None:
+            return found
+        inside = float(f["width"]) / 2.0 - float(self._cfg.get("obstacle_wall_m", 0.04))
+        lefts = [float(i.lateral) + float(i.size[1]) / 2.0 for i in found]
+        rights = [float(i.lateral) - float(i.size[1]) / 2.0 for i in found]
+        hi, lo = max(lefts), min(rights)
+        if lo >= -inside and hi <= inside:
+            return found
+        if hi - lo > 2.0 * inside - 2.0 * SLIDE_MIN_GAP_M:
+            s = (hi + lo) / 2.0
+        elif lo < -inside:  # past the right wall: slide right (s < 0)
+            s = max(lo + inside - SLIDE_GAP_M, hi - inside + SLIDE_MIN_GAP_M)
+        else:  # past the left wall
+            s = min(hi - inside + SLIDE_GAP_M, lo + inside - SLIDE_MIN_GAP_M)
+        s = float(np.clip(s, -SLIDE_MAX_M, SLIDE_MAX_M))
+        a = itm.front_basis(f)[1][:, 1]
+        f["origin"] = np.asarray(f["origin"], dtype=float) + s * a
+        self._log.warning(
+            f"front: items reach {lo * 100:+.1f} to {hi * 100:+.1f} cm across, the interior "
+            f"+-{inside * 100:.1f}: the front slides {s * 100:+.1f} cm "
+            f"({'left' if s > 0 else 'right'}), its width kept"
+        )
+        return [dataclasses.replace(i, lateral=float(i.lateral) - s) for i in found]
 
     def _lookat_speed_scale(self) -> float:
         return max(0.01, rammp_arm.GO_TO_SPEED_SCALE * self.lookat_speed)
