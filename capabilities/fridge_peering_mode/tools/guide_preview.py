@@ -55,7 +55,7 @@ def _stub_ros() -> None:
 
 def load(stem: Path):
     from fridge_peering_mode import pan
-    from fridge_peering_mode.items import Item
+    from fridge_peering_mode.items import Item, merge
 
     d = json.loads(stem.with_suffix(".json").read_text())
     front = {k: (np.asarray(v) if isinstance(v, list) else v) for k, v in d["front"].items()}
@@ -63,6 +63,7 @@ def load(stem: Path):
         Item(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in i.items()})
         for i in d["items"]
     ]
+    items = merge(items, 0.05)  # the scan's dedupe (item_merge_m) as it is now, not as recorded
     rgb = cv2.cvtColor(cv2.imread(str(stem.with_suffix(".png"))), cv2.COLOR_BGR2RGB)
     s = d["still"]
     still = pan.Still(_Img(rgb), np.asarray(s["T_cam_S"]), np.asarray(s["K"]), rgb.shape[1],

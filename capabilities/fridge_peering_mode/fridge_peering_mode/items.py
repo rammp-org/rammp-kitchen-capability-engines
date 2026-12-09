@@ -347,13 +347,40 @@ def part_of(part: Item, whole: Item, margin: float = PART_MARGIN_M) -> bool:
     return bool(np.all(gap <= np.asarray(whole.size, dtype=float) / 2.0 + margin))
 
 
+SAME_IOU = 0.3  # two same-class boxes on one image overlapping this much (at one depth): one item
+
+
+def same_object(a: Item, b: Item, merge_m: float) -> bool:
+    """Whether two detections are one object: centres within merge_m, or the same class with
+    centres within the larger one's radius, or with boxes on the same image overlapping SAME_IOU
+    and faces within merge_m in depth (snorlax 12-09: the drinking cup found twice, once with its
+    handle, centres 6.8 cm apart, boxes 0.52 IoU, faces 8 mm apart)."""
+    gap = float(np.linalg.norm(np.asarray(a.center) - np.asarray(b.center)))
+    if gap <= merge_m:
+        return True
+    if a.cls != b.cls:
+        return False
+    if gap <= max(a.size[1], b.size[1]) / 2.0:
+        return True
+    return (
+        a.stamp_ns == b.stamp_ns
+        and _iou(a.box, b.box) >= SAME_IOU
+        and abs(a.depth - b.depth) <= merge_m
+    )
+
+
 def merge(items, merge_m: float) -> list:
-    """`items` without duplicates: of two whose centres lie within merge_m, the higher score."""
+    """`items` without duplicates (same_object): the higher score's, its image box grown to the
+    union of both (its 3D box stays its own: a cup's centre is its axis, not its handle's)."""
     out = []
     for it in sorted(items, key=lambda i: -i.score):
-        c = np.asarray(it.center)
-        if all(np.linalg.norm(c - np.asarray(o.center)) > merge_m for o in out):
+        k = next((k for k, o in enumerate(out) if same_object(it, o, merge_m)), None)
+        if k is None:
             out.append(it)
+        elif it.stamp_ns == out[k].stamp_ns:
+            a, b = out[k].box, it.box
+            box = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+            out[k] = replace(out[k], box=box)
     return out
 
 

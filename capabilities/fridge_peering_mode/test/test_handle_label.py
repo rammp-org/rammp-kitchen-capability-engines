@@ -129,3 +129,19 @@ def test_the_check_is_cheap():
     for _ in range(10):
         hl.mark(items, [still], front, as_array)
     assert (time.perf_counter() - t0) / 10 < 0.05
+
+
+def test_the_drinking_cup_found_twice_is_one_item():
+    # snorlax 12-09: SAM 3 found the drinking cup as cup_3 (the cup, 0.71) and cup_4 (cup and
+    # handle, 0.58): centres 6.8 cm apart, past item_merge_m; one item now, cup_3's, its image
+    # box the union of both
+    from fridge_peering_mode.items import merge
+
+    front, items, still = scan()
+    merged = merge(items, 0.05)
+    ids = {i.item_id for i in merged}
+    assert ids == {"can_1", "cup_1", "cup_2", "cup_3", "food_container_1"}
+    cup = next(i for i in merged if i.item_id == "cup_3")
+    assert cup.box == (338.0, 63.75, 408.0, 134.0) and cup.score > 0.7
+    assert cup.center == next(i for i in items if i.item_id == "cup_3").center
+    assert marked(front, merged, still)["cup_3"] is True
