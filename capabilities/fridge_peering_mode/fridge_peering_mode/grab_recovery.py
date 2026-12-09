@@ -68,8 +68,24 @@ class Recovering:
         for k, var in enumerate(routes.VARIANTS):
             checkpoint()
             self._preview(item, guided, TRYING, "path", k, n)
-            route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log,
-                                pace, variant=var)  # fmt: skip
+            use_fork = (
+                bool(a._cfg.get("route_fork", True))
+                and a.guard._measure is None
+                and threading.current_thread().name != "route_cache"
+            )
+            route = routes.plan(
+                v._level,
+                v._T_cam_G,
+                q0,
+                T_B_S,
+                T_pre,
+                fwd,
+                checkpoint,
+                log,
+                pace,
+                variant=var,
+                fork=use_fork,
+            )
             if route.path is not None:
                 checkpoint()
                 t0 = time.monotonic()

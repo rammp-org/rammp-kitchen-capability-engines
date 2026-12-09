@@ -558,6 +558,8 @@ class ContainerStrategy:
     GrabEnv."""
 
     route = sg.TAKE_OUT
+    # pre-open the fingers to grab_container's GRIP_OPEN (0.35) in parallel with the move-out
+    move_out_gripper = 0.35
 
     def __init__(self, detector, libs=None, presolve="default", execute=True, world=None,
                  base_ok=None, take_out=None, **_):  # fmt: skip

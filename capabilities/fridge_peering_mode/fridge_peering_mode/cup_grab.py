@@ -531,9 +531,9 @@ SEEDS_DEG = (
 def margins(lib, G) -> tuple:
     """(drinking.grasp.arm_shape.min_margin_deg, drinking.grasp.min_limit_margin_deg): an arm shape
     whose whole way keeps the first is taken nearest first; else the roomiest of those keeping the
-    second (actions._arm_shape's rule)."""
+    second (actions._arm_shape's rule; 0.0 on rammp_drinking >= 0.2.29 where it was dropped)."""
     A = lib.checks.setting(G, "arm_shape")
-    return float(A["min_margin_deg"]), float(G.min_limit_margin_deg)
+    return float(A["min_margin_deg"]), float(getattr(G, "min_limit_margin_deg", 0.0))
 
 
 def shapes(cands, judge, roomy_deg, floor_deg, why):
@@ -595,7 +595,9 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
     closing, before = None, None
     if execute:
         before = _fingers_at(arm)
-        closing = _Closing(_grip(arm, lib, ctx), float(G.gripper_closed))
+        target_closed = float(G.gripper_closed)
+        if before is None or abs(before - target_closed) > 0.03:
+            closing = _Closing(_grip(arm, lib, ctx), target_closed)
     try:
         return _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib,
                                place_motion, collision_world, take_out, seg, closing,
@@ -991,6 +993,17 @@ def hold(lib, robot, dar, h, grip, ctx) -> tuple:
     out, MoveError). -> (the handle as re-seated, drinking's session values the lift's checks read,
     {at, kind, openings, shift_m})."""
     A, checks, G = lib.actions, lib.checks, lib.D().grasp
+    # rammp_drinking >= 0.2.29 simplified hold to a single _open_in_handle(robot, arm, h, grip)
+    if not hasattr(A, "_on"):
+        at = A._open_in_handle(robot, dar, h, grip)
+        s = {"holding": True, "held_at": at, "held_open": False}
+        seat = {
+            "at": None if at is None else round(float(at), 3),
+            "kind": "seated",
+            "openings": 1,
+            "shift_m": 0.0,
+        }
+        return h, s, seat
     felt = A._on("touch_bar") or A._on("lift_check") or A._grasp_on("seat")
     tries, depths, jiggles, last, shift = 0, 1, 0, None, 0.0
     while True:
@@ -1041,7 +1054,7 @@ def _lift(lib, robot, dar, h, grip, s, lift):
     MoveError = _move_error()
     up = np.array([0.0, 0.0, 1.0])
     T0, R0 = dar.tool()
-    if s.get("held_open"):
+    if s.get("held_open") and hasattr(A, "_lift_still"):
         try:
             A._lift_still(robot, dar, up, s)
         except MoveError as e:
@@ -1053,7 +1066,13 @@ def _lift(lib, robot, dar, h, grip, s, lift):
                 f"missed the handle: the fingers opened fully and {str(e).split(' -- ')[0]} -- "
                 f"closed again and backed out"
             ) from e
-    elif A._on("lift_check") and not A._on("touch_bar") and bool(D.lift_check.get("still", True)):
+    elif (
+        hasattr(A, "_on")
+        and hasattr(A, "_lift_still")
+        and A._on("lift_check")
+        and not A._on("touch_bar")
+        and bool(getattr(D, "lift_check", {}).get("still", True))
+    ):
         A._lift_still(robot, dar, up, s)
     try:
         dar.straight(T0 + lift * up, R0, float(G.lift_mps), "the lift", inside=("table",),

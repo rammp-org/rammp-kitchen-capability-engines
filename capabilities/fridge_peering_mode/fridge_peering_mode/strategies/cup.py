@@ -68,6 +68,8 @@ class CupStrategy:
     # STILL_S of them: the look's SAM 3 takes the frame after its request, its depth the frames
     # paired with it (the can's "capture on the first still frame", 12-09)
     settle_s = 0.0
+    # pre-close the fingers in parallel with the move-out trajectory (drinking's gripper_closed)
+    move_out_gripper = 0.9
 
     def __init__(self, libs=None, world=None, execute=True, robot_description=None, **_):
         self.libs, self.world, self.execute = libs, world, bool(execute)

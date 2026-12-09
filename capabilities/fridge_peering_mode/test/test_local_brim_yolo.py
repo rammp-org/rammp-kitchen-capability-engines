@@ -13,7 +13,7 @@ import test_lookat  # noqa: F401
 from fridge_peering_mode import base_follow as bf
 from fridge_peering_mode import strategies as st
 from fridge_peering_mode.strategies import container as ct
-from test_container_strategy import CFG_C, FOOD, Arm, Ctx, FRONT, libs
+from test_container_strategy import CFG_C, FOOD, FRONT, Arm, Ctx, libs
 
 
 def test_ee_stale_threshold_tolerates_jetson_jitter():

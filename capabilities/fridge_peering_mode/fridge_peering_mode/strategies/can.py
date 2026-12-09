@@ -35,6 +35,8 @@ class CanStrategy:
     # no settle after the move out: the can's grasp reads no camera, and #142 streams its push
     # right after its own move to the pre-grasp with none (reviewer 12-09: 0.32 s of waiting)
     settle = False
+    # pre-open the fingers in parallel with the move-out trajectory (self.arm gripper=, PR #126)
+    move_out_gripper = 0.0
 
     def __init__(self, *, world=None, base_ok=None, execute=True, robot_description=None, **_):
         self.world, self.execute = world, bool(execute)

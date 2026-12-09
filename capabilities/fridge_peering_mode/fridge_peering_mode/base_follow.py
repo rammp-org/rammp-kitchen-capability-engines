@@ -41,6 +41,7 @@ the shared sim. The allocation and the line are approach.py's (pure).
 
 from __future__ import annotations
 
+import inspect
 import math
 import time
 from dataclasses import dataclass, replace
@@ -1799,11 +1800,18 @@ class ApproachViews:
         self._back_to_look(planned)
         got["retreat"] = info
 
-    def _run(self, path, label, kind="back-out", monitor=None):
+    def _run(self, path, label, kind="back-out", monitor=None, gripper=None):
         """_execute (the 180-degree guard; the guard's body check, logged as `kind`) at the path's
-        own pace; `monitor` as _execute's. A stop part way (the driver aborts, the arm holding
-        where it stopped): RELIEF_S of the path back the way it came, then the stop goes up."""
+        own pace; `monitor` as _execute's; `gripper` moves the fingers in parallel (self.arm PR
+        #126). A stop part way (the driver aborts, the arm holding where it stopped): RELIEF_S of
+        the path back the way it came, then the stop goes up."""
         extra = {} if monitor is None else {"monitor": monitor}
+        if gripper is not None:
+            params = inspect.signature(self._v._execute).parameters
+            if "gripper" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                extra["gripper"] = gripper
         try:
             with self._labelled(kind, label):
                 self._v._execute(path, label, speed_scale=1.0, **extra)
@@ -2564,7 +2572,7 @@ class ApproachViews:
 
     # -------------------------------------------------------------- the loop
 
-    def _run_in(self, path, item, label, kind) -> str:
+    def _run_in(self, path, item, label, kind, gripper=None) -> str:
         """`path` (a JointPath from where the arm is) run by _run, logged as `kind`; while it runs
         (the driver's monitor, ~100 Hz) the panel shows the move with Exit, and it stops where it
         is on Exit or the stick held sideways (EXIT: the caller backs out along it); "arrived" at
@@ -2611,7 +2619,7 @@ class ApproachViews:
             k[0] += 1
             return False
 
-        self._run(path, label, kind, monitor=monitor)
+        self._run(path, label, kind, monitor=monitor, gripper=gripper)
         if "why" in stop:
             if stop.get("relief"):
                 self._relief(path, label)

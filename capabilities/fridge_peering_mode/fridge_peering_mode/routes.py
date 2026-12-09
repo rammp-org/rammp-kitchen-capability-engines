@@ -25,6 +25,7 @@ the same route, but planned and checked while the user is still choosing.
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
-from . import body_layers
+from . import body_layers, forked
 from . import geometry as geo
 
 # Alex's hand-guided path 12-09 (bag jog2, float): the look-at to the can on its shelf, the
@@ -300,28 +301,11 @@ class Route:
     tried: list = field(default_factory=list)  # [(variant, why)] of the ones refused before it
 
 
-def plan(
-    lv,
-    T_cam_G,
-    q0,
-    T_B_S,
-    T_pre_S,
-    fwd_S,
-    checkpoint=lambda: None,
-    log=lambda s: None,
-    pace: Pace | None = None,
-    variant: Variant | None = None,
-):
-    """The route from joints q0 to the tool pose T_pre_S (arm_mount; module docstring). `lv`: the
-    arm chain (level.Level; its "camera" T_cam_G from the tool), T_B_S: arm_mount in the chain's
-    base frame, fwd_S the chair's forward axis in arm_mount; `pace` its tool speeds (Pace()'s by
-    default); `variant` how the guided route is followed (VARIANTS[0] by default). Pure: nothing
-    moves, nothing is checked against the body (RouteCache does that)."""
-    from .base_follow import paced_path
-
-    var = VARIANTS[0] if variant is None else variant
+def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
+    """Pure-NumPy IK phase of plan() (no ROS, no PyBullet, no logging): safe to run in a forked
+    child process off the node's GIL. Returns (Route, knots, log_lines)."""
+    logs: list[str] = []
     lead, level_from, roll_span = var.lead_m, var.level_from, var.roll_span
-    t0 = time.monotonic()
     q0 = np.asarray(q0, dtype=float)
     T_cam_G = np.asarray(T_cam_G, dtype=float)
     T_G_cam = geo.invert_transform(T_cam_G)
@@ -339,8 +323,7 @@ def plan(
             f"the pre-look pose is {excess * 100:.0f} cm past the guided route's reach: the "
             f"chair drives in first"
         )
-        out.seconds = time.monotonic() - t0
-        return out
+        return out, [], logs
     # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
     # shelf in float: the can taken at its foot twisted and fell): it stops short of the pose
     m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - lead)))
@@ -387,13 +370,12 @@ def plan(
             break
         knots.append((sk, got_q))
         q, sp = got_q, sk
-    log(
+    logs.append(
         f"route: the guided route, level: {total * 100:.0f} cm through {m} of its "
         f"{len(path_q)} knots" + (f": {out.why}" if out.why else "")
     )
     if out.why:
-        out.seconds = time.monotonic() - t0
-        return out
+        return out, knots, logs
     # Alex 12-09 ("why does the IK take so long? just use stream velocity"): on to the pre-look
     # pose itself, the chain's local IK every KNOT_M, the orientation turned to its own. No leg (no
     # IK, a flip): the route ends where the guided route does (the strategy's own search from there)
@@ -418,12 +400,65 @@ def plan(
         leg.append((total + L * f, got_q))
         qq = got_q
     if out.leg_why:
-        log(f"route: no leg to the pre-look pose ({out.leg_why}): it ends at the guided route's")
+        logs.append(
+            f"route: no leg to the pre-look pose ({out.leg_why}): it ends at the guided route's"
+        )
     else:
         ang = math.degrees(Rotation.from_matrix(T_last[:3, :3].T @ T_pre[:3, :3]).magnitude())
-        log(f"route: on {L * 100:.1f} cm to the pre-look pose, the gripper turning {ang:.0f} deg")
+        logs.append(
+            f"route: on {L * 100:.1f} cm to the pre-look pose, the gripper turning {ang:.0f} deg"
+        )
         knots += leg
         out.at_pre_look = True
+    return out, knots, logs
+
+
+def plan(
+    lv,
+    T_cam_G,
+    q0,
+    T_B_S,
+    T_pre_S,
+    fwd_S,
+    checkpoint=lambda: None,
+    log=lambda s: None,
+    pace: Pace | None = None,
+    variant: Variant | None = None,
+    fork: bool = False,
+):
+    """The route from joints q0 to the tool pose T_pre_S (arm_mount; module docstring). `lv`: the
+    arm chain (level.Level; its "camera" T_cam_G from the tool), T_B_S: arm_mount in the chain's
+    base frame, fwd_S the chair's forward axis in arm_mount; `pace` its tool speeds (Pace()'s by
+    default); `variant` how the guided route is followed (VARIANTS[0] by default); `fork`: run
+    the pure-NumPy IK phase in a forked child off the ROS node's GIL (fridge_hook PR #162). Pure:
+    nothing moves, nothing is checked against the body (RouteCache does that)."""
+    from .base_follow import paced_path
+
+    var = VARIANTS[0] if variant is None else variant
+    t0 = time.monotonic()
+    use_fork = (
+        fork
+        and hasattr(os, "fork")
+        and type(lv).__name__ == "Level"
+        and "goal" not in getattr(lv, "__dict__", {})
+    )
+    if use_fork:
+        try:
+            out, knots, logs = forked.run(
+                lambda: _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, lambda: None, var),
+                poll=checkpoint,
+            )
+        except forked.NoAnswer as exc:
+            log(f"route: forked IK fallback ({exc})")
+            out, knots, logs = _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var)
+    else:
+        out, knots, logs = _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var)
+    for line in logs:
+        log(line)
+    if out.why:
+        out.seconds = time.monotonic() - t0
+        return out
+    T_cam_G = np.asarray(T_cam_G, dtype=float)
     # paced knot by knot (offline: one uniform pace stretched it all to 54 s for its two fast
     # knots by the wrist's singularity): each stretch the time its slower limit needs; then
     # trapezoidal (paced_path: each stretch at its limits, not min-jerk's 1/1.875 of them)

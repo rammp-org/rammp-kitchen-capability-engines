@@ -56,8 +56,8 @@ COPY capabilities/microwave_grab/ src/microwave_grab/
 # rammp_drinking at a pinned commit, and the rammp_feeding source it is built on at the commit its own
 # Dockerfile pins (FEEDING_REF), as rammp-drinking's image vendors it. CPU only; no mediapipe (the face
 # code is never imported).
-ARG DRINKING_REF=40697ba38fb16d16360f71631b2807f9bb7638ac
-ARG FEEDING_REF=8b2d7f029f12e7df61a885664315f3e15160c816
+ARG DRINKING_REF=3622376ad33c7acbdcc771398ad2e4e15c6f594d
+ARG FEEDING_REF=697fd13c690ff01b0e2a12975ab03e41790e963d
 ADD https://github.com/rammp-org/rammp-drinking/archive/${DRINKING_REF}.tar.gz /tmp/drinking.tar.gz
 ADD https://github.com/rammp-org/rammp-feeding/archive/${FEEDING_REF}.tar.gz /tmp/feeding.tar.gz
 RUN mkdir -p src/rammp_drinking src/rammp_feeding \
@@ -85,6 +85,8 @@ RUN . /opt/ros/humble/setup.sh \
 # glibc keeps a frame's memory instead of page-faulting it in again every frame: the feed's render
 # worker draws ~35% faster on abra (ramms_ui_tools docs/performance.md, "Allocation"). The worker sets
 # it too (malloc.tune_malloc); here it covers the whole process from its start.
+# One OpenBLAS thread (microwave PR #164): ~2x faster 6x6/7x7 local-IK solves on the loaded Orin.
+ENV OPENBLAS_NUM_THREADS=1
 ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 
 STOPSIGNAL SIGINT

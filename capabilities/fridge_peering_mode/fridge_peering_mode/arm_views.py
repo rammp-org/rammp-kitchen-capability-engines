@@ -717,7 +717,7 @@ class _ArmMoves:
         pos, quat = self.tool_goal(q_front)
         return self._arm.plan_to_pose(pos, quat, start)
 
-    def _execute(self, plan, label: str, speed_scale=None, monitor=None):
+    def _execute(self, plan, label: str, speed_scale=None, monitor=None, gripper=None):
         """Run a cuRobo plan on the driver (at speed_scale, default arm.go_to_speed_scale). Seconds
         from the call to the first feedback of the moving arm (None if none came). Raises
         EngineError on a failure. `monitor`: polled while it runs (arm.execute_joint_trajectory's);
@@ -747,6 +747,8 @@ class _ArmMoves:
                 return False
 
             extra["monitor"] = watch
+        if gripper is not None:
+            extra["gripper"] = gripper
         t0 = time.monotonic()
         with self._label("plan", label):
             res = self._arm.execute_joint_trajectory(

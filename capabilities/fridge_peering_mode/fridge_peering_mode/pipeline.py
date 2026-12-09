@@ -404,8 +404,9 @@ class Pipeline(Recovering):
             f"pipeline: Grab {item.item_id}: the move out ({how}) sent "
             f"{(t_send - t_press) * 1000:.0f} ms after the press, {route.path.t[-1]:.1f} s long"
         )
+        move_grip = getattr(strat, "move_out_gripper", None)
         try:
-            out = a._run_in(route.path, it, "grab: the move out", "line")
+            out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
         except EngineError:
             if not a.guard.last_refused:
                 raise
