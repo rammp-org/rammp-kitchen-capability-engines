@@ -15,18 +15,17 @@ import flow_timing as ft  # noqa: E402
 SLACK = 1.3  # a phase's budget: the reviewer's target (flow_timing.REVIEW_PHASES) x this
 # over the budget now, each with what is left to cut (strict: a cut that brings one under fails
 # here until it is taken off the list). Totals, machine s (pessimistic CPU):
-OVER_60 = {
-    "cup (blue handle)": "64.8: the cup's grasp 29 s (its handle look, IK and cuRobo 8.6 from "
-    "run 6's old flow), the carry 11.1 at the tool's 0.10 m/s",
-    "can: refused, Back out, Grab": "62.2: the move out twice (9.3 each) and back along it (7.8)",
-}
+OVER_60 = {}
 # the nominal can's phases over target x SLACK: what binds each
 OVER_PHASE = {
     "Base SHARED + scene capture": "the front's SAM 3 (2.9 s) before the look-at moves",
-    "Look-at move || scene SAM 3": "the look-at's move (4.4 s) after the front, not during it",
+    "Look-at move || scene SAM 3": "setup, ranking and cuRobo (1.35 s) before the move (1.43 s at "
+    "lookat_joint_speed_rad_s 0.6); the overlap with the front is Alex's call",
     "Settle + wrist SAM 3 + items": "SAM 3's 2.2 s and the items' 0.9 s, measured",
-    "Grab press -> motion": "the twitch back to the route's start (0.4) and the route's wait",
-    "Carry home + release": "CARRY_SPEED_MPS 0.10 binds: 11.9 s of ~1.1 m",
+    "Grab press -> motion": "the route's wait (0.47) and the blend's check of its first "
+    "50 points (0.14)",
+    "Carry home + release": "the joints' 0.65 rad/s bind 44% and the tool's 0.20 m/s 39% of "
+    "the 6.8 s path; the plan wait and the hand-back",
 }
 
 

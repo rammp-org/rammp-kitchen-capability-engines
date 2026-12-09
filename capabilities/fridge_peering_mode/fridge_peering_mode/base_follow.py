@@ -506,6 +506,70 @@ def paced_joint_path(knots, q_start, speed: float, joint_speed: float):
     return paced_path(q, np.r_[0.0, np.cumsum(dt)])
 
 
+def carry_path(knots, q_start, speed: float, joint_speed: float, accel: float):
+    """(JointPath, binds) for line_joint_path's knots ((s, q): s the tool's distance along them):
+    each stretch at most `speed` for the tool and `joint_speed` for every joint, the tool's speed
+    changing by at most `accel` (m/s^2: from rest, to rest, and wherever the binding limit changes;
+    trapezoidal, a forward and a backward pass over the knots). `binds`: the share of the path's
+    time each limit set: "tool", "joints", "accel" (below both, ramping), and the seconds. None,
+    {} for fewer than 2 knots."""
+    s = np.array([k[0] for k in knots], dtype=float)
+    if len(s) < 2 or s[-1] - s[0] <= 0.0:
+        return None, {}
+    q = np.array([k[1] for k in knots], dtype=float)
+    q[0] = np.asarray(q_start, dtype=float)
+    q = body_layers.unwrap(q)
+    ds = np.diff(s)
+    dt_tool = ds / max(speed, 1e-3)
+    dt_joint = np.max(np.abs(np.diff(q, axis=0)), axis=1) / max(joint_speed, 1e-3)
+    dt_lim = np.maximum(dt_tool, dt_joint)
+    v_lim = np.where(dt_lim > 0.0, ds / np.maximum(dt_lim, 1e-9), speed)  # each stretch's own
+    n = len(s)
+    v = np.empty(n)
+    v[1:-1] = np.minimum(v_lim[:-1], v_lim[1:])
+    v[0] = v[-1] = 0.0
+    a = max(accel, 1e-3)
+    for i in range(1, n):  # from rest, at most `accel`
+        v[i] = min(v[i], math.sqrt(v[i - 1] ** 2 + 2.0 * a * ds[i - 1]))
+    for i in range(n - 2, -1, -1):  # to rest
+        v[i] = min(v[i], math.sqrt(v[i + 1] ** 2 + 2.0 * a * ds[i]))
+    vs = v[:-1] + v[1:]
+    ramp = 2.0 * np.sqrt(ds / a)
+    dt = np.maximum(dt_lim, np.where(vs > 1e-9, 2.0 * ds / np.maximum(vs, 1e-9), ramp))
+    tk = np.r_[0.0, np.cumsum(dt)]
+    T = float(tk[-1])
+    t = np.linspace(0.0, T, max(2, int(math.ceil(T / LINE_DT_S))) + 1)
+    # within a stretch the tool at a constant acceleration from v[i], covering it in dt[i]
+    i = np.clip(np.searchsorted(tk, t, side="right") - 1, 0, n - 2)
+    tau = t - tk[i]
+    acc = 2.0 * (ds[i] - v[i] * dt[i]) / np.maximum(dt[i], 1e-9) ** 2
+    frac = np.clip((v[i] * tau + 0.5 * acc * tau**2) / np.maximum(ds[i], 1e-12), 0.0, 1.0)
+    x = i + frac  # the knot index, fractional
+    k = np.arange(n, dtype=float)
+    qs = np.column_stack([np.interp(x, k, q[:, j]) for j in range(q.shape[1])])
+    qs[0], qs[-1] = q[0], q[-1]
+    qd = np.gradient(qs, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    slow = dt > dt_lim * 1.02
+    tool = ~slow & (dt_tool >= dt_joint)
+    binds = {
+        "tool": float(np.sum(dt[tool]) / T),
+        "joints": float(np.sum(dt[~slow & ~tool]) / T),
+        "accel": float(np.sum(dt[slow]) / T),
+        "seconds": T,
+    }
+    return JointPath(True, "", t, qs, qd), binds
+
+
+def binds_text(binds, speed, joint_speed, accel) -> str:
+    """carry_path's binds, one phrase for the log."""
+    return (
+        f"the tool at most {speed:.2f} m/s binds {binds['tool']:.0%} of its {binds['seconds']:.1f}"
+        f" s, the joints' {joint_speed:.2f} rad/s {binds['joints']:.0%}, the {accel:.2f} m/s^2 "
+        f"ramps {binds['accel']:.0%}"
+    )
+
+
 def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_RAD_S):
     """From q_now back to the start of `path` (a JointPath it ran, all or part of) along its own
     joints: the point nearest q_now, then every point before it, reversed; min-jerk over the
@@ -2012,12 +2076,29 @@ class ApproachViews:
             return float(np.degrees(np.max(np.arccos(np.clip(ups @ up_now, -1.0, 1.0)))))
 
         def found(path, label):
-            log.info(f"{label}: found in {time.monotonic() - t0:.1f} s")
+            how = (
+                binds_text(lim["binds"], speed, joint_speed, accel)
+                if lim.get("binds")
+                else f"the tool at most {speed:.2f} m/s, the joints {joint_speed:.2f} rad/s"
+            )
+            log.info(f"{label}: found in {time.monotonic() - t0:.1f} s; carry: {how}")
             return path, label, tilt_deg(path.q), ""
 
         whys = []
         closed = "cup" not in str(item.cls)  # a cup may hold a drink: its pace as before
         joint_speed = CARRY_JOINT_SPEED_CLOSED_RAD_S if closed else CARRY_JOINT_SPEED_RAD_S
+        cfg = self._cfg
+        speed = float(cfg.get("carry_speed_mps" if closed else "carry_speed_cup_mps",
+                              CARRY_SPEED_MPS))  # fmt: skip
+        accel = float(cfg.get("carry_accel_mps2", 0.0))
+        lim = {}
+
+        def paced(knots):
+            if accel <= 0.0:
+                return paced_joint_path(knots, q_now, speed, joint_speed)
+            path, lim["binds"] = carry_path(knots, q_now, speed, joint_speed, accel)
+            return path
+
         for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3])[:CARRY_YAW_TRIES]:
             if stop():
                 return None, "", 0.0, "stopped"
@@ -2025,7 +2106,7 @@ class ApproachViews:
             if knots is None:
                 whys.append(f"home's joints, {yaw:+d} deg: {why}")
                 continue
-            path = paced_joint_path(knots, q_now, CARRY_SPEED_MPS, joint_speed)
+            path = paced(knots)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
                 return found(
@@ -2042,7 +2123,7 @@ class ApproachViews:
             if knots is None:
                 whys.append(f"{yaw:+d} deg: {why}")
                 continue
-            path = paced_joint_path(knots, q_now, CARRY_SPEED_MPS, joint_speed)
+            path = paced(knots)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
                 return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")
@@ -2078,6 +2159,14 @@ class ApproachViews:
         path, label, tilt, why = planned
         if path is None:
             return False, why
+        q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+        off = float(np.max(np.abs(_wrapped(q_now - np.asarray(path.q[0], dtype=float)))))
+        if off > routes.START_TOL_RAD:  # searched from the close: the raise moved the arm since
+            blended = routes.blended(path, q_now)
+            if blended is None:
+                return False, f"the carry was found {math.degrees(off):.1f} deg from here"
+            self._log.info(f"{label}: blended in from {math.degrees(off):.1f} deg off its start")
+            path = blended
         try:
             with self._labelled("line", label):
                 self._v._execute(path, label, speed_scale=1.0)

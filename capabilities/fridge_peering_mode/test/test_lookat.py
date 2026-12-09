@@ -567,3 +567,18 @@ def test_the_measured_back_wall_is_used_past_2_cm_capped_at_8_cm():
     assert apply_back_wall(cfg, (None, 3, "too few"), log) is cfg and cfg == {
         "obstacle_body_depth_m": 0.3683, "obstacle_wall_m": 0.02,
     }  # fmt: skip
+
+
+def test_the_look_at_runs_with_its_largest_joint_at_lookat_joint_speed_rad_s():
+    plan = types.SimpleNamespace(
+        t=np.linspace(0.0, 4.0, 41), q=np.outer(np.linspace(0.0, 1.0, 41), np.full(7, 0.4))
+    )
+    arm = types.SimpleNamespace()
+    v = views(arm, lookat_joint_speed_rad_s=0.6)
+    scale = v._lookat_run_scale(plan)  # the plan peaks at 0.1 rad/s at scale 1
+    assert scale == pytest.approx(1.0)  # capped at the driver's 1.0: the plan's own limits
+    v = views(arm, lookat_joint_speed_rad_s=0.05)
+    assert v._lookat_run_scale(plan) == pytest.approx(0.5)
+    assert any("lookat_joint_speed_rad_s 0.05" in m for m in v._log.lines)
+    v = views(arm, lookat_joint_speed_rad_s=0.0)  # off: lookat_speed's scale, as before
+    assert v._lookat_run_scale(plan) == pytest.approx(v._lookat_speed_scale())

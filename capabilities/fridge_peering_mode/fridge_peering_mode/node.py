@@ -223,6 +223,9 @@ PARAMS = {
     "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.5,
+    # the look-at's move timed so its largest joint peaks at this (rad/s; Alex 12-09, a trial:
+    # 0.6, the look-at turned at ~0.19 before), its plan as before; 0 keeps lookat_speed's pace
+    "lookat_joint_speed_rad_s": 0.6,
     "lookat_max_joint_deg": 90.0,
     "lookat_home_tol_deg": 3.0,
     "lookat_backoff_m": 0.10,
@@ -437,6 +440,14 @@ PARAMS = {
     # the retreat with the chair: the held item and the fingertips this far out of the front before
     # the chair goes on to the carry (driving as in ENABLED, the arm home holding the item level)
     "approach_retreat_clear_m": 0.10,
+    # the carry home (Alex 12-09, a trial): the held item's tool speed (m/s; 0.10 before), the
+    # cup's own (carry_speed_cup_mps: 0.15 if it sloshes), and the tool's acceleration cap (m/s^2,
+    # trapezoid ramps: ~2 deg of liquid tilt); a can's and a food container's joints at most 0.65
+    # rad/s, a cup's 0.4 (base_follow.CARRY_JOINT_SPEED_*). Logged with each carry, with the limit
+    # that binds
+    "carry_speed_mps": 0.20,
+    "carry_speed_cup_mps": 0.20,
+    "carry_accel_mps2": 0.35,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
     # Grab (shelf_grab.py), grab_mode "grasp": a can by grab_container's grab_can (#142), a cup by
@@ -665,6 +676,8 @@ def _problems(cfg) -> list[str]:
         out.append('scan_mode "lookat" pans within its one image: row_views must be "pan"')
     if not 0.0 <= cfg["lookat_max_shift_m"] <= 0.3:
         out.append(f"lookat_max_shift_m must be in [0, 0.3], got {cfg['lookat_max_shift_m']}")
+    if not 0.0 <= cfg["lookat_joint_speed_rad_s"] <= 1.0:
+        out.append("lookat_joint_speed_rad_s must be in [0, 1]")
     if not 0.0 < cfg["lookat_speed"] <= 1.0:
         out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
     if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:
@@ -719,6 +732,12 @@ def _problems(cfg) -> list[str]:
             out.append("approach_max_joint_turn_deg must be in (0, 180]")
         if not cfg["approach_corridor_clear_m"] >= 0.0:
             out.append("approach_corridor_clear_m must be >= 0")
+        if not 0.05 <= cfg["carry_speed_mps"] <= 0.25:
+            out.append("carry_speed_mps must be in [0.05, 0.25]")
+        if not 0.05 <= cfg["carry_speed_cup_mps"] <= 0.25:
+            out.append("carry_speed_cup_mps must be in [0.05, 0.25]")
+        if not 0.05 <= cfg["carry_accel_mps2"] <= 1.0:
+            out.append("carry_accel_mps2 must be in [0.05, 1.0]")
         if not 0.03 <= cfg["approach_retreat_clear_m"] <= 0.5:
             out.append("approach_retreat_clear_m must be in [0.03, 0.5]")
         if not 0.0 <= cfg["approach_forearm_goal_min_m"] <= 0.10:

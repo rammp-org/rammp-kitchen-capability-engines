@@ -598,6 +598,7 @@ class _ArmMoves:
         self.lookat_target = lookat_target
         self.lookat_max_shift = float(c.get("lookat_max_shift_m", 0.10))
         self.lookat_speed = float(c.get("lookat_speed", 0.5))
+        self.lookat_joint_speed = float(c.get("lookat_joint_speed_rad_s", 0.0))
         self.lookat_max_joint = math.radians(float(c.get("lookat_max_joint_deg", 90.0)))
         self.grab_execute = bool(c.get("grab_execute", True))
         self.lookat_home_tol = math.radians(float(c.get("lookat_home_tol_deg", 3.0)))
@@ -1073,7 +1074,7 @@ class _ArmMoves:
         lap("plan")
         self._lookat_start = np.asarray(start, dtype=float).copy()
         try:
-            self._execute(plan, "look at the fridge", self._lookat_speed_scale())
+            self._execute(plan, "look at the fridge", self._lookat_run_scale(plan))
         except EngineError:
             if kept:  # the driver refused it: planned afresh next time
                 self._lookat_cache.clear()
@@ -1210,6 +1211,25 @@ class _ArmMoves:
 
     def _lookat_speed_scale(self) -> float:
         return max(0.01, rammp_arm.GO_TO_SPEED_SCALE * self.lookat_speed)
+
+    def _lookat_run_scale(self, plan) -> float:
+        """The speed scale the look-at's move runs at: its largest joint peaking at
+        lookat_joint_speed_rad_s (at most the driver's 1.0: the plan's own limits), else (0)
+        _lookat_speed_scale's. Logged."""
+        base = self._lookat_speed_scale()
+        if self.lookat_joint_speed <= 0.0:
+            return base
+        q, t = np.asarray(plan.q, dtype=float), np.asarray(plan.t, dtype=float)
+        if len(t) < 2:
+            return base
+        peak = float(np.max(np.abs(np.diff(q, axis=0)) / np.maximum(np.diff(t), 1e-6)[:, None]))
+        scale = min(1.0, self.lookat_joint_speed / max(peak, 1e-6))
+        self._log.info(
+            f"look-at: run at speed scale {scale:.3f} ({float(t[-1]) / scale:.1f} s): its largest "
+            f"joint peaks at {peak * scale:.2f} rad/s (lookat_joint_speed_rad_s "
+            f"{self.lookat_joint_speed:g}; {base:.3f}, {peak * base:.2f} rad/s, at lookat_speed)"
+        )
+        return scale
 
     def _scan_view(self, label, cands, pct, found, cut, why_not) -> bool:
         """One scan view: plan, move, settle, detect; its items into found / cut (in place), its

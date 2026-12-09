@@ -78,3 +78,22 @@ def test_the_carry_is_paced_knot_by_knot_under_both_its_limits(joint_speed):
     assert rate <= min(joint_speed, 0.03 / 0.1) * 1.001
     tool = np.interp(path.t, path.t, np.interp(path.q[:, 1], q[:, 1], s))
     assert np.max(np.diff(tool) / np.diff(path.t)) <= bf.CARRY_SPEED_MPS * 1.001
+
+
+def test_the_carry_holds_its_tool_speed_joint_speed_and_acceleration_and_says_which_binds():
+    s = np.linspace(0.0, 1.0, 201)  # 1 m of tool travel in 5 mm knots
+    q = np.zeros((201, 7))
+    q[:, 0] = np.where(s < 0.5, s * 0.2, 0.1 + (s - 0.5) * 6.0)  # the second half turns J1 fast
+    knots = list(zip(s, q, strict=True))
+    path, binds = bf.carry_path(knots, q[0], 0.20, 0.65, 0.35)
+    t = path.t
+    tool = np.interp(path.q[:, 0], q[:, 0], s)  # the tool's s along the path, by J1's monotone turn
+    v = np.gradient(tool, t)
+    assert np.max(v) <= 0.20 + 1e-3
+    assert np.max(np.abs(path.qd[:, 0])) <= 0.65 + 1e-3
+    a = np.diff(v) / np.diff(t)
+    assert np.max(np.abs(a)) <= 0.35 * 1.1  # trapezoid ramps (the grid's differences)
+    assert path.qd[0, 0] == 0.0 and path.qd[-1, 0] == 0.0 and v[0] < 0.01
+    assert binds["tool"] > 0.2 and binds["joints"] > 0.3 and binds["accel"] > 0.0
+    assert abs(binds["tool"] + binds["joints"] + binds["accel"] - 1.0) < 1e-9
+    assert "the tool at most 0.20 m/s binds" in bf.binds_text(binds, 0.20, 0.65, 0.35)

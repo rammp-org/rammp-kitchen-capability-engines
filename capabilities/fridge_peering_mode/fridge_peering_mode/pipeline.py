@@ -143,6 +143,7 @@ class Pipeline(Recovering):
         self._strategies = {}
         self._frames = None  # (T_B_S, fwd_S) at prepare
         self.last = {}  # the last run's numbers (the result's "pipeline")
+        self._carry_search = None  # (thread, found, stop): the carry searched from the close
 
     # ------------------------------------------------------------------ set-up
 
@@ -268,6 +269,7 @@ class Pipeline(Recovering):
         to shelf view's exit; else the grab's result with home_after."""
         t_press = time.monotonic()
         a, v, io, log = self.a, self.a._v, self.a._io, self.a._log
+        self._drop_carry()  # a search left from an earlier grab
         cfg = a._cfg
         tw = getattr(v, "_twitch", None)
         if tw is not None:  # no twitch from here on; the arm stays where the twitch held it
@@ -382,6 +384,7 @@ class Pipeline(Recovering):
             if "t" in closed:
                 return
             closed["t"] = time.monotonic()
+            self._search_carry(it)  # reviewer 12-09: from the close, not after the raise
             a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear),
                   a._front_m(front), panel=False)  # fmt: skip
 
@@ -420,6 +423,7 @@ class Pipeline(Recovering):
                     raise
                 failed, err = True, exc
                 a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
+            self._drop_carry()  # searched from a close that did not hold: not this carry
             reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
                                   strat=strat, env=env, front=front, held=True, moved=failed,
                                   lines=lines)  # fmt: skip
@@ -657,15 +661,31 @@ class Pipeline(Recovering):
             return None, out, 0.0
         return f3, out, float(f3.chair_progress())
 
-    def _back_off(self, item, front, fwd, f2, b, got) -> bool:
-        a, v, log = self.a, self.a._v, self.a._log
+    def _search_carry(self, item):
+        """The carry home searched in a thread from where the arm is (the close): started once per
+        close (_drop_carry forgets one); the carry blends its path in from where the raise left
+        the arm (ApproachViews._carry_run)."""
+        if getattr(self, "_carry_search", None) is not None:
+            return
         found, stop = {}, threading.Event()
 
         def search():
-            found["plan"] = a._carry_plan(item, stop=stop.is_set)
+            found["plan"] = self.a._carry_plan(item, stop=stop.is_set)
 
         th = threading.Thread(target=search, name="carry_search", daemon=True)
         th.start()
+        self._carry_search = (th, found, stop)
+
+    def _drop_carry(self):
+        got, self._carry_search = getattr(self, "_carry_search", None), None
+        if got is not None:
+            got[2].set()
+
+    def _back_off(self, item, front, fwd, f2, b, got) -> bool:
+        a, v, log = self.a, self.a._v, self.a._log
+        self._search_carry(item)  # the close's, or now
+        th, found, stop = self._carry_search
+        self._carry_search = None
 
         def planned():
             th.join()

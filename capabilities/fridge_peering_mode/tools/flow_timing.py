@@ -69,6 +69,11 @@ CODE = {
     "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
     "twitch_background": True,  # the twitch's cuRobo checks in its thread (Twitcher.prepare)
 }
+# what is not the code's: Alex's calls still open, for what-if runs (run(opts=)); off by default
+WHAT_IF = {
+    "lookat_overlap": False,  # the look-at starts at the front's capture, before SAM 3 answers
+    "near_person_mps": None,  # the move out's tool speed near the person (routes.Pace's 0.12)
+}
 LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
 BUDGET_S = 60.0  # Alex 12-09: the whole task, failures included, under a minute of machine time
 URDF = (CAP / "test" / "gen_1_5_arm.urdf").read_text()
@@ -111,6 +116,13 @@ LATENCY = {
     ),
     "curobo_plan": Lat(0.58, "measured", "log: plan_to_joints answered 0.41-0.63 s (median .56)"),
     "lookat_move": Lat(4.36, "measured", "log scan times: move 4.31-4.37 s (31 points, 4.1 s)"),
+    "lookat_travel": Lat(
+        0.419, "measured", "rad: the look-at's largest joint turn, 24 deg (reviewer-6 on the log)"
+    ),
+    "lookat_points": Lat(31, "measured", "log: the look-at trajectory's points (31)"),
+    "front_capture": Lat(
+        0.3, "assumed", "the front's SAM 3 image taken this long into front_measure"
+    ),
     "settle": Lat(0.30, "measured", "log scan times: settle 0.30-0.31"),
     "sam3_detect": Lat(2.24, "measured", "log scan times: detect 1.76-2.66 s (sam3_wait ~1)"),
     "scan_items": Lat(0.9, "measured", "log scan times: depth 0.0-0.42 + items 0.59-0.97"),
@@ -553,7 +565,7 @@ class ScanViews:
 
     moves_arm = False
 
-    def __init__(self, arm, lv, front, items, cfg, lat, io, opts):
+    def __init__(self, arm, lv, front, items, cfg, lat, io, opts, kept=False):
         self._arm, self._level, self._T_cam_G = arm, lv, np.eye(4)
         self._raw = arm  # the driver (ApproachViews wraps _arm in the guard)
         self._front, self._items, self.lat, self.opts = front, items, lat, opts
@@ -565,6 +577,8 @@ class ScanViews:
                                           cancelled=lambda: False)  # fmt: skip
         self._lookup = lambda a, b: np.eye(4)
         self.lookat_q = np.asarray(routes.DIRECT_PATH_Q[0], dtype=float)
+        self.lookat_joint_speed = float(cfg.get("lookat_joint_speed_rad_s", 0.0))
+        self.kept = kept
 
     def _execute(self, plan, label, speed_scale=None, monitor=None):
         res = self._arm.execute_joint_trajectory(
@@ -574,16 +588,33 @@ class ScanViews:
         if res.error_code != 0:
             raise bf.EngineError("refused", f"{label}: {res.error_string}")
 
+    def lookat_move_s(self) -> float:
+        """The look-at's move: the logged 4.36 s at lookat_speed, or (lookat_joint_speed_rad_s)
+        its largest joint's min-jerk travel at that peak (arm_views._lookat_run_scale)."""
+        L = self.lat
+        if self.lookat_joint_speed <= 0.0:
+            return L["lookat_move"].s
+        go = 1.875 * L["lookat_travel"].s / self.lookat_joint_speed
+        return min(go, L["lookat_move"].s - L["exec_overhead"].s) + L["exec_overhead"].s
+
     def scan(self):
         L = self.lat
+        t_look = CLOCK.now()
         phase("look-at: setup, world", L["lookat_setup"].s, "compute")
-        if self.opts["lookat_lazy"]:  # arm_views._lookat_attempts: candidate 0 ranked first
+        if self.kept:  # lookat_cache: why_not and the guard's body check of the kept path
+            n = int(L["lookat_points"].s)
+            phase("look-at: the kept plan verified", n * L["body_check_per_pt"].s, "compute")
+        elif self.opts["lookat_lazy"]:  # arm_views._lookat_attempts: candidate 0 ranked first
             n = LOOKAT_CANDIDATES
             phase("look-at: plan (goal search)", L["lookat_rank"].s / n, "compute")
+            phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
         else:
             phase("look-at: plan (goal search)", L["lookat_rank"].s, "compute")
-        phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
-        phase("look-at: move", L["lookat_move"].s, "arm")
+            phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
+        phase("look-at: move", self.lookat_move_s(), "arm")
+        if self.opts.get("lookat_overlap"):  # what-if: the front's SAM 3 went on meanwhile
+            rest = L["front_measure"].s - L["front_capture"].s - (CLOCK.now() - t_look)
+            phase("look-at: the front's SAM 3 (overlapped)", max(0.0, rest), "perception")
         self._raw.q = self.lookat_q.copy()
         phase("scan: settle", L["settle"].s, "arm")
         phase("scan: SAM 3 detect", L["sam3_detect"].s, "perception")
@@ -906,6 +937,7 @@ class Scenario:
     choices: tuple = ()  # at each hold
     select_s: float = 5.0  # log: first row to Grab, median 5.0 s
     choice_s: float = 2.0
+    lookat_kept: bool = False  # the session's look-at done before: its plan kept (lookat_cache)
 
 
 SCENARIOS = (
@@ -967,7 +999,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
     from fridge_peering_mode.strategies import container as s_box
     from fridge_peering_mode.strategies import cup as s_cup
 
-    opts = {**CODE, **(opts or {})}
+    opts = {**CODE, **WHAT_IF, **(opts or {})}
     L = {**LATENCY, **(lat or {})}
     scale = CPU_SCALE[cpu]
     clock, tl = Clock(), Timeline()
@@ -1004,7 +1036,13 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         home = np.asarray(cfg["home_joints_rad"], dtype=float)
         arm = Arm(lv, home, L)
         user = User(scn.target, L, scn.select_s, scn.choice_s, scn.choices)
-        views = ScanViews(arm, lv, front, items, cfg, L, user, opts)
+        views = ScanViews(arm, lv, front, items, cfg, L, user, opts, kept=scn.lookat_kept)
+        if opts.get("near_person_mps"):  # what-if: the move out's speed near the person
+            patch(routes, "DIRECT_SPEED_MPS", float(opts["near_person_mps"]))
+            patch(routes, "NEAR_ITEM_MPS", float(opts["near_person_mps"]))
+            cfg["approach_route_fast_mps"] = max(
+                float(cfg["approach_route_fast_mps"]), float(opts["near_person_mps"])
+            )
         base = Base(L["chair_tau"].s)
         log = types.SimpleNamespace(lines=[])
         log.info = log.warning = log.error = lambda s: log.lines.append(s)
@@ -1043,7 +1081,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         TL.mark("base SHARED", "node")
         clock.advance(L["base_shared"].s)
         TL.mark("front measure (SAM 3)", "perception")
-        clock.advance(L["front_measure"].s)
+        clock.advance(L["front_capture"].s if opts["lookat_overlap"] else L["front_measure"].s)
         out = sv.ShelfView(a, user, sv.Settings(redetect=False)).run()
         p.cache.draw()
         tl.end("main")
@@ -1057,6 +1095,7 @@ def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
         "machine_s": round(total - human, 2), "pipeline": out.get("grab", {}).get("pipeline"),
         "spans": [s.__dict__ for s in tl.spans], "human": user.human,
         "grasp_calls": grasps.calls, "log": log.lines,
+        "carry": next((ln.split("; carry: ", 1)[1] for ln in log.lines if "; carry: " in ln), ""),
     }  # fmt: skip
 
 
@@ -1234,6 +1273,8 @@ def table(res) -> str:
     ]
     for name, s, cat in phases(res):
         rows.append(f"  {s:6.2f}  {cat:10s} {name}")
+    if res.get("carry"):
+        rows.append(f"  carry's limits: {res['carry']}")
     return "\n".join(rows)
 
 

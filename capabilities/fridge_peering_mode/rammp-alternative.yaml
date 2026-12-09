@@ -140,6 +140,7 @@ params:
   lookat_ahead_offset_m: 0.0
   lookat_max_shift_m: 0.1
   lookat_speed: 0.5
+  lookat_joint_speed_rad_s: 0.6
   lookat_max_joint_deg: 90.0
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
@@ -231,6 +232,9 @@ params:
   approach_corridor_clear_m: 0.02
   approach_exit_speed_mps: 0.05
   approach_retreat_clear_m: 0.1
+  carry_speed_mps: 0.2
+  carry_speed_cup_mps: 0.2
+  carry_accel_mps2: 0.35
   approach_forearm_box_m: [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08]
   approach_forearm_goal_min_m: 0.045
   approach_route_fast_mps: 0.12
