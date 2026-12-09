@@ -444,6 +444,16 @@ before the grasp is planned, as `grab_can_scene_offset_m` moves the can's scene.
 (`strategies/cup.py`) the move ends `grab_cup_look_back_m` (m) further out than drinking's pre on the handle where the
 scan's cup puts it, the tool already in the grasp's level orientation; the wrist camera looks there, the arm still.
 
+The grab pipeline's food container (`strategies/container.py`, not yet the Grab button's route): the pipeline's move
+ends on the look, the wrist camera `grab_container_look_back_m` (m, level) out of the fridge from the brim's centre as
+the scan placed it and `grab_container_look_up_m` (m) over it, lower when the shelf over the container would cut the
+sight line to the brim's far edge (grab_container's view pose, `scene.view_pose`, with those two numbers).
+grab_container's node finds the brim there (its YOLO brim detector and ring fit, through a `detect_brim` action proposed
+to it; nothing moves). The brim point nearest the gripper, moved `grab_container_brim_offset_m` (m: in, left, up of the
+front; a float demo's correction), is grabbed by grab_container's hybrid route (`grasp.grab`), its pre-grasp solved and
+its push and raise checked as the can's are; a close to `grab_container_empty_grip` or more reopens the gripper before
+the raise and fails the grab.
+
 | Name                             | Default                   |
 | -------------------------------- | ------------------------- |
 | `grab_mode`                      | `grasp`                   |
@@ -482,6 +492,9 @@ scan's cup puts it, the tool already in the grasp's level orientation; the wrist
 | `grab_cup_height_m`              | `0.17`                    |
 | `grab_cup_scene_offset_m`        | `[0.008, -0.011, -0.005]` |
 | `grab_cup_look_back_m`           | `0.05`                    |
+| `grab_container_brim_offset_m`   | `[0.0, 0.0, 0.0]`         |
+| `grab_container_look_back_m`     | `0.3`                     |
+| `grab_container_look_up_m`       | `0.15`                    |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.
