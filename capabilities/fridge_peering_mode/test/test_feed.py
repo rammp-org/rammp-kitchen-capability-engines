@@ -181,6 +181,7 @@ def test_back_to_live_only_after_two_fresh_frames_in_a_row():
 # ------------------------------------------------------------------ drawing, taps, the guides
 
 from fridge_peering_mode import drive_guide as dg  # noqa: E402
+from fridge_peering_mode import grab_progress as gp  # noqa: E402
 
 
 class _Img:
@@ -333,7 +334,8 @@ def _io(feed):
     io._feed, io._log, io._lock = feed, _Log(), threading.Lock()
     io._buttons, io._taps, io._panel = deque(), deque(), None
     io._closed, io._panels_done = threading.Event(), threading.Event()
-    io._guides, io._guide_said, io.sent = dg.Guides(), None, []
+    io._guides, io._guide_said, io._guide_last, io.sent = dg.Guides(), None, None, []
+    io.grab = gp.GrabTracker()
     io._send = lambda text, buttons, bar=None, again=False: io.sent.append((text, buttons))
     return io
 

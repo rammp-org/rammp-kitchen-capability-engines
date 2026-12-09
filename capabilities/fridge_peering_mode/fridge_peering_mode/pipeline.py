@@ -340,7 +340,7 @@ class Pipeline:
             f"{(t_send - t_press) * 1000:.0f} ms after the press, {route.path.t[-1]:.1f} s long"
         )
         try:
-            out = a._run_in(route.path, item, "grab: the move out", "line")
+            out = a._run_in(route.path, it, "grab: the move out", "line")
         except EngineError:
             if not a.guard.last_refused:
                 raise

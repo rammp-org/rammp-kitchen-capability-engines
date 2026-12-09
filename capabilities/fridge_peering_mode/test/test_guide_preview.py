@@ -22,3 +22,16 @@ def test_the_preview_renders_every_guide(tmp_path):
     assert done.returncode == 0, done.stderr
     for name in ("shelf.png", "drive.gif", "drive.png", "backoff.gif", "backoff.png"):
         assert (tmp_path / name).stat().st_size > 0, name
+
+
+def test_the_progress_preview_renders_the_grab_and_times_it(tmp_path):
+    if not SCAN.exists():
+        pytest.skip(f"the recorded scan {SCAN.name} is not in test/data (git ignores it)")
+    tool = TOOL.parent / "progress_preview.py"
+    done = subprocess.run(
+        [sys.executable, str(tool), str(tmp_path)], capture_output=True, text=True, timeout=180
+    )
+    assert done.returncode == 0, done.stderr
+    for name in ("grab.gif", "drive.gif", "backoff.gif", "grab_reach.png", "drive.png"):
+        assert (tmp_path / name).stat().st_size > 0, name
+    assert "render: median" in (tmp_path / "draw_times.txt").read_text()

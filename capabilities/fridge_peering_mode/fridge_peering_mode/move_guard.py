@@ -75,6 +75,8 @@ class MoveGuard:
         self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
         self.last_refused = ""  # why the last refused move was refused
         self._known = {}  # path key -> PathCheck: checked ahead (measure(remember=True)), passed
+        # (seconds, label, kind) of every trajectory passed, as it is sent (the feed's grab ETA)
+        self.on_move = None
 
     def _check(self, q):
         if self._measure is not None:
@@ -154,6 +156,11 @@ class MoveGuard:
         self._log.info(line)
         if kind == "stream":
             self.permits += 1
+        elif seconds is not None and self.on_move is not None:
+            try:
+                self.on_move(float(seconds), label, kind)
+            except Exception as exc:  # noqa: BLE001 -- a picture only: never the move's problem
+                self._log.warning(f"move guard: on_move failed ({exc!r})")
         return got
 
     def take_permit(self, label: str) -> None:
