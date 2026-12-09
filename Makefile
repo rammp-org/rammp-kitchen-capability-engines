@@ -16,7 +16,7 @@ LAUNCH_ARGS = use_orchestrator:=$(if $(filter 1,$(STANDALONE)),false,true) \
 ACTION ?=
 PARAMS ?= {}
 
-.PHONY: new build run action check smoke lint test test-arm sync-chair
+.PHONY: new build run action check smoke lint test test-arm sync-chair sync-ui-tools
 
 # Start a capability from the example: make new CAP=button_press
 new:
@@ -100,3 +100,21 @@ sync-chair:
 		echo "$(CHAIR_REPO)@$$sha:$(CHAIR_SRC)" > $$d/SOURCE; \
 		echo "$$d: $$(cat $$d/SOURCE)"; \
 	done
+
+# The demo's UI toolkit (rammp-org/ramms-demo-ui-tools, private), vendored as shared/ramms_ui_tools so
+# an image builds in CI without a token for the private repo. Run this to take a newer version
+# (UI_TOOLS_REF: a branch, tag or commit); SOURCE records the commit. Change the toolkit upstream.
+UI_TOOLS_REPO = rammp-org/ramms-demo-ui-tools
+UI_TOOLS_REF ?= main
+UI_TOOLS_DIR = shared/ramms_ui_tools
+sync-ui-tools:
+	@set -e; sha=$$(gh api repos/$(UI_TOOLS_REPO)/commits/$(UI_TOOLS_REF) --jq .sha); \
+	tmp=$$(mktemp -d); \
+	gh api "repos/$(UI_TOOLS_REPO)/tarball/$$sha" > $$tmp/src.tar.gz; \
+	tar -xzf $$tmp/src.tar.gz -C $$tmp --strip-components=1; \
+	rm -rf $(UI_TOOLS_DIR)/ramms_ui_tools; \
+	cp -R $$tmp/src/ramms_ui_tools $(UI_TOOLS_DIR)/ramms_ui_tools; \
+	find $(UI_TOOLS_DIR)/ramms_ui_tools -name __pycache__ -prune -exec rm -rf {} +; \
+	rm -rf $$tmp; \
+	echo "$(UI_TOOLS_REPO)@$$sha:src/ramms_ui_tools" > $(UI_TOOLS_DIR)/SOURCE; \
+	echo "$(UI_TOOLS_DIR): $$(cat $(UI_TOOLS_DIR)/SOURCE)"

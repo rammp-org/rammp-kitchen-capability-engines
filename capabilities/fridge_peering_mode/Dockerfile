@@ -35,6 +35,8 @@ RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wi
 
 COPY capability_engine/ src/capability_engine/
 COPY shared/capability_ui/ src/capability_ui/
+# The feed's drawing (annotate.py, shelf_io.py): the demo's UI toolkit, vendored (shared/ramms_ui_tools/SOURCE)
+COPY shared/ramms_ui_tools/ src/ramms_ui_tools/
 # Grab runs grab_container's grab_can and microwave_grab's take-out as libraries (shelf_grab.py): their packages
 # are built here too. Neither needs the GPU for this: the can's grasp point and the container's rim come from shelf
 # view's own scan (no YOLO, no TensorRT, no GPD), so the image stays on rammp-base.
@@ -70,5 +72,10 @@ RUN . /opt/ros/humble/setup.sh \
 # SIGTERM `docker stop` (and `sheppy woof`) sends and is SIGKILLed after the
 # grace period, leaving the node no chance to stop cleanly. On SIGINT it shuts
 # its nodes down properly, so make that the stop signal.
+# glibc keeps a frame's memory instead of page-faulting it in again every frame: the feed's render
+# worker draws ~35% faster on abra (ramms_ui_tools docs/performance.md, "Allocation"). The worker sets
+# it too (malloc.tune_malloc); here it covers the whole process from its start.
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
+
 STOPSIGNAL SIGINT
 CMD ["ros2", "launch", "fridge_peering_mode", "fridge_peering_mode.launch.py"]
