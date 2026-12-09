@@ -250,7 +250,15 @@ hooks in `node.py` and `shelf_view._grab`.
   it, and its reverse the same. Too close: refused, nothing
   sent. The intermediate's line, the aim, cuRobo's plan to #142's pre-grasp (a candidate too close
   is passed over), #142's push and raise (their predicted joints; a stream opens only after its
-  prediction passed), the back-outs and the carry are all checked. Every move is logged with its
+  prediction passed), the back-outs and the carry are all checked. The pre-grasp's elbow decides
+  whether the line after it clears the lap (half_arm_1 turns with J1 toward it), so the pre-grasp
+  is chosen for the whole line, not just the move to it: the can's candidates (`pick_pre`, up to
+  10 per stand-off) by the guard's measure of the pre-grasp, the push and the raise, those under
+  the rules dropped before any plan, the rest from the most clearance (twin run 27, 229d2a3: the
+  nearest three leaned to 9.7-9.9 cm, the next 11.1); the take-out's (`BodyAwareApproach`)
+  by #146's own line in, lift and withdrawal from cuRobo's IK goal, else from other elbows of the
+  same pose (twin run 28, 7e6f540: the goal 10.8 cm off, the line in 9.6). The take-out's
+  planned paths are checked by the guard's rules before anything moves. Every move is logged with its
   kind (stream, plan, aim, back-out, relief, line), start and end joints and least distance to the
   user, so a run can be replayed. `go_to_ee_pose(s)`, `go_to_preset` and other moves the driver
   plans unseen are refused. A plan from cuRobo's own IK (`plan_to_pose`) is checked like any

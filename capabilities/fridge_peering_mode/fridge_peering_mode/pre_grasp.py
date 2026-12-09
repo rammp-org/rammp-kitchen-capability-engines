@@ -233,12 +233,13 @@ def candidates(grasp, model, pre, quat, q_ref, free_j7=True, rng=None) -> list:
 
 
 class Gripper:
-    """The gripper at true size (TRUE_SIZE: its meshes' hulls, open) fixed in the tool frame:
-    where it is depends on the tool's pose alone, no IK. `tool_fk(q)` -> (position, scipy
-    Rotation), the tool's pose in arm_mount (route_check.ToolModel.fk's first two)."""
+    """The gripper at true size (TRUE_SIZE: its meshes' hulls, open; `spheres` SPHERES with
+    buffer SPHERE_BUFFER_M: as cuRobo sees it) fixed in the tool frame: where it is depends on
+    the tool's pose alone, no IK. `tool_fk(q)` -> (position, scipy Rotation), the tool's pose in
+    arm_mount (route_check.ToolModel.fk's first two)."""
 
-    def __init__(self, urdf: str, tool_fk, buffer=0.0, links=("robotiq",)):
-        sp = Spheres(urdf, TRUE_SIZE, buffer=buffer)
+    def __init__(self, urdf: str, tool_fk, buffer=0.0, links=("robotiq",), spheres=None):
+        sp = Spheres(urdf, TRUE_SIZE if spheres is None else spheres, buffer=buffer)
         q0 = np.zeros(7)
         keep = np.array([any(k in link for k in links) for link in sp.links])
         p, rot = tool_fk(q0)[:2]

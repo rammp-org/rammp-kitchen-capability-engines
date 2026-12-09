@@ -385,7 +385,7 @@ those joints on `joint_velocity` (#142's checked mode) instead, if J5 and J7 swi
 (deg) along them; otherwise the grab is refused before anything moves. The raise is cut to the highest (1 cm steps)
 that keeps J4 at least `grab_min_elbow_deg` (deg) from straight all along (the arm stretched: the elbow singularity),
 and refused under `grab_min_raise_m`. A can is grasped `grab_can_height_frac` (0.6) of its height above its bottom (the
-shelf); the shelf boxes are built from the lower of the scan's and the last look's bottom.
+shelf), or at the lowest height up to 0.7 (1 % steps, no IK) where the gripper fixed on the tool clears the pre-grasp search's own checks on it (its true size on the push, its cuRobo spheres 3 cm off cuRobo's boxes at a pre-grasp); the shelf boxes are built from the lower of the scan's and the last look's bottom.
 The last look (`refine_item`, at Grab ready, the chair still): one wrist SAM 3 Detect with its depth; the item is the
 nearest of its class (or a synonym: cup / mug / coffee cup / drink cup, can / soda can / drink can) within
 `grab_refine_tol_m` (m) of where it was expected, else the grab is refused, nothing moved, with where the item should

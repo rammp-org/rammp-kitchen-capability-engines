@@ -402,28 +402,93 @@ RUN27_FRONT = {**FRONT, "origin": np.array([0.689, 0.0, 0.270])}
 RUN27_AIM = [0.2685, -0.7892, 2.9153, -2.2646, -0.5980, 0.1819, 1.9179]
 
 
-def test_twin_run_27s_can_by_the_back_wall_gets_a_pre_grasp_with_margins(model, monkeypatch):
-    """Twin 12-08, 185af02, run 27: the chair 28.1 cm in, can_1's back 0.315 m in, the wall's face
-    0.328. 185af02 moved the wall to the open gripper's reach + 1 cm and every push was then
-    checked on its threshold, "10 mm (needs 10)", at 60, 65 and 70 %: refused. With the grasp 1.4
-    cm shallower and the wall where it is, 60 % is still under PRE_CLEAR_M at every stand-off (its
-    gripper spheres off the lowered shelf_under) and 65 % keeps a pre-grasp 35 mm clear of
-    cuRobo's boxes (15 over its own test), the push 15 mm off the wall."""
+def _run27(model, monkeypatch, guarded, frac=0.6):
     can = item("can", depth=0.249, lateral=-0.061, bottom=0.095, size=(0.066, 0.066, 0.115),
                front=RUN27_FRONT)  # fmt: skip
-    cfg = {**CFG, "grab_can_height_frac": 0.6, "back_wall_measured_m": 0.328}
-    out, arm, logs, pushed, _ = _grab_from(
-        model, np.array(RUN27_AIM), can, monkeypatch, front=RUN27_FRONT, cfg=cfg
+    cfg = {**CFG, "grab_can_height_frac": frac, "back_wall_measured_m": 0.328}
+    if not guarded:
+        out, arm, logs, pushed, _ = _grab_from(
+            model, np.array(RUN27_AIM), can, monkeypatch, front=RUN27_FRONT, cfg=cfg
+        )
+        return can, cfg, out, arm, logs, pushed, None
+    from fridge_peering_mode import move_guard as mg
+
+    CHECKED.clear()
+    logs, pushed, glog = [], [], types.SimpleNamespace(lines=[])
+    glog.info = glog.warning = glog.error = glog.lines.append
+    monkeypatch.setattr(
+        grasp.stream,
+        "stream_move",
+        lambda arm, path, quat, speed, label, log, **k: pushed.append(label) or {},
     )
+    raw = Arm(model, np.array(RUN27_AIM))
+    guard = mg.MoveGuard(glog)
+    arm = mg.GuardedArm(raw, guard, joints=list(rammp_arm_joints()))
+    try:
+        out = sg.grab_selected(can, front=RUN27_FRONT, cfg=cfg, arm=arm, ctx=Ctx(), log=logs.append,
+                               world=World(), execute=True)  # fmt: skip
+    except sg.GrabRefused as e:
+        out = e
+    return can, cfg, out, raw, logs, pushed, guard
+
+
+def rammp_arm_joints():
+    import rammp_arm
+
+    return getattr(rammp_arm, "JOINTS", [f"joint_{k + 1}" for k in range(7)])
+
+
+def test_twin_run_27s_can_by_the_back_wall_gets_a_pre_grasp_with_margins(model, monkeypatch):
+    """Twin 12-08, run 27: the chair 28.1 cm in, can_1's back 0.315 m in, the wall's face 0.328.
+    185af02 moved the wall to the open gripper's reach + 1 cm and every push was then checked on
+    its threshold, "10 mm (needs 10)". With the grasp 1.4 cm shallower and the wall where it is,
+    60 % puts every candidate's gripper spheres 29.6 mm off the lowered shelf_under (229d2a3: "30
+    mm, needs 30"): the height is now chosen with no IK, the lowest that clears both gripper
+    checks, 61 % (30.8 mm), and the search runs there only."""
+    can, cfg, out, arm, logs, pushed, _ = _run27(model, monkeypatch, guarded=False)
     assert isinstance(out, dict), (out, logs)
     assert any("the grasp pulled 1.4 cm back" in m for m in logs), logs
     assert not any("the back wall moved" in m for m in logs), logs
-    assert any(m.startswith("grab: 60% up the can: no usable pre-grasp") for m in logs), logs
-    assert any("the can grasped 65% up" in m for m in logs), logs
+    assert any("61% up clears them (15 mm, 30.8 mm)" in m for m in logs), logs
+    assert not any("60% up the can: no usable pre-grasp" in m for m in logs), logs
+    assert any(m.startswith("grab: pre-grasp IK 61% up") for m in logs), logs
     fit, _ = sg.back_wall_fit(can, RUN27_FRONT, cfg, 0.0304)
     scene = sg.pre_scene(can, RUN27_FRONT, fit, None)
     c = _sphere_clearance(np.asarray(arm.planned[0]), scene["goal_boxes"])
-    assert c[0] >= sg.PRE_CLEAR_M + 0.005, c
+    assert c[0] >= sg.PRE_CLEAR_M, c
+    assert pushed == ["push", "raise"]
+
+
+@pytest.mark.parametrize("frac", [0.6, 0.65, 0.7])
+def test_twin_run_27s_pre_grasp_is_chosen_for_the_line_that_clears_the_lap(
+    model, monkeypatch, frac
+):
+    """Twin run 27 (229d2a3): at 65 and 70 % the pre-grasp candidates nearest the arm's joints
+    lean half_arm_1 over the lap, J1 -0.8 to -0.93 rad: 9.7-9.9 cm from person/lap at the goal,
+    under the move guard's 10 cm, so every plan to them was refused. Further down the list (J1
+    near the aim's 0.27) the arm stays 11 cm off. pick_pre now scores each candidate by the body
+    clearance of the pre-grasp and the push and raise after it, drops those the guard would
+    refuse and plans to the most clear; the 10 cm rule is the guard's, unchanged."""
+    from fridge_peering_mode import body_layers as bl
+
+    from capability_engine import sim
+
+    _, _, out0, raw0, _, _, _ = _run27(model, monkeypatch, guarded=False, frac=frac)
+    # without the body check: the nearest candidate, and the plan to it (here a joint line)
+    # passes half_arm_1 under 10 cm from the lap, which the guard refuses; at 65 and 70 % the
+    # goal itself is (the twin's 9.7-9.9 cm)
+    blind = bl.check_path(np.linspace(RUN27_AIM, raw0.planned[0], 20), sim.make_sim())
+    assert blind.person_m < bl.PERSON_CLEAR_M and "half_arm_1" in blind.person_at, blind
+    goal = bl.check_path(np.atleast_2d(raw0.planned[0]), sim.make_sim()).person_m
+    if frac >= 0.65:
+        assert 0.096 < goal < bl.PERSON_CLEAR_M, goal
+    can, cfg, out, arm, logs, pushed, guard = _run27(model, monkeypatch, guarded=True, frac=frac)
+    assert isinstance(out, dict), (out, logs)
+    q_pre = np.asarray(arm.planned[0])
+    assert abs(q_pre[0] - RUN27_AIM[0]) < 0.6, q_pre  # the aim's side of J1, not over the lap
+    line = [m for m in logs if m.startswith("grab: pre-grasp ") and "from the person" in m]
+    assert line and "the line after it 11." in line[0], logs
+    assert guard.moves and all(m[5] >= bl.PERSON_CLEAR_M for m in guard.moves), guard.moves
     assert pushed == ["push", "raise"]
 
 
@@ -545,3 +610,59 @@ def test_a_gripper_stopped_too_open_is_checked_again_and_never_goes_in(model):
         )  # fmt: skip
     T = model.fk(arm.q)
     assert T[0, 3] == pytest.approx(0.564, abs=0.005)  # at the pre-grasp, 19.5 cm out of the front
+
+
+# twin run 28 (7e6f540)'s kind of pre-grasp: cuRobo's IK put the elbow where the arm at the
+# pre-grasp is 10.9 cm from the lap and the line in passes it at 9.7 (twin: 10.8 and 9.6)
+LAP_ELBOW = np.array([-0.06, -0.9, 3.14, -2.32, -1.2, 0.06, 1.2])
+
+
+def test_the_take_outs_pre_grasp_elbow_is_chosen_for_the_line_in_lift_and_out(model):
+    """cuRobo's IK goal for the take-out's pre-grasp clears the guard (10.9 cm) but the straight
+    line in from it would not (9.7 cm, half_arm_1 vs the lap): the take-out plans with
+    BodyAwareApproach, which scores the whole line after the pre-grasp (#146's own line in, lift
+    and withdrawal) and takes another elbow of the same pose whose line keeps 10 cm. Every move
+    sent passes the guard; the 10 cm rule is the guard's own."""
+    from fridge_peering_mode import body_layers as bl
+    from fridge_peering_mode import move_guard as mg
+
+    from capability_engine import sim
+
+    class LapIK(Arm):
+        def plan_to_pose(self, pos, quat, start, hold=None):
+            if hold is None:  # the approach: cuRobo's IK, here the run-28 elbow
+                return self._plan(start, self.model.ik(pos, quat, LAP_ELBOW, restarts=0))
+            return super().plan_to_pose(pos, quat, start, hold)
+
+    food, logs = _food(), []
+    glog = types.SimpleNamespace(lines=[])
+    glog.info = glog.warning = glog.error = glog.lines.append
+    raw = LapIK(model, FOOD_AIM)
+    guard = mg.MoveGuard(glog)
+    arm = mg.GuardedArm(raw, guard, joints=list(rammp_arm_joints()))
+    cfg = {**CFG, "door_open_deg": 180.0}
+    # what cuRobo's own goal gives: the goal clear, the line in under 10 cm
+    planner = sg.BodyAwareApproach(arm, model, take_out, sg.take_out_cfg(cfg), None, logs.append)
+    point = sg.container_point(food, FOOD_FRONT, cfg)
+    cand = take_out.grasp_pose(model, FOOD_AIM, point, 0.30, cfg["grab_container_depth_m"], 0.0,
+                               20.0, sg.heading(FOOD_FRONT))  # fmt: skip
+    pre = cand["target"] - 0.30 * cand["heading"]
+    planner._cand = cand
+    q_lap = model.ik(pre, cand["quat"], LAP_ELBOW, restarts=0)
+    at = bl.check_path(np.atleast_2d(q_lap), sim.make_sim())
+    whole, _ = planner.score(q_lap, pre)
+    assert at.person_m >= bl.PERSON_CLEAR_M > whole.person_m > 0.095, (at, whole)
+    assert "half_arm_1" in whole.person_at
+    logs.clear()
+    try:
+        out = sg.grab_selected(
+            food, front=FOOD_FRONT, cfg=cfg, arm=arm, ctx=Ctx(), log=logs.append, world=World(),
+            execute=True,
+        )  # fmt: skip
+    except sg.GrabRefused as e:
+        raise AssertionError((str(e), logs)) from e
+    assert out["lifted"], logs
+    assert any("other elbows of the same pose" in m for m in logs), logs
+    chosen = [m for m in logs if m.startswith("grab: the take-out's pre-grasp with J1")]
+    assert chosen and "cm from the person" in chosen[0], logs
+    assert guard.moves and all(m[5] >= bl.PERSON_CLEAR_M for m in guard.moves), guard.moves

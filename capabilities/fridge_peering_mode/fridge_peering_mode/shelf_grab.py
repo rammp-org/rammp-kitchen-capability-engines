@@ -87,6 +87,7 @@ GUARD_LAST_M = 0.03
 PATH_CLEAR_M = 0.01
 CAN_HEIGHT_FRAC_MAX = 0.7  # height_fracs
 CAN_HEIGHT_FRAC_STEP = 0.05
+CAN_HEIGHT_FIT_STEP = 0.01  # gripper_fit's grid: no IK, 1 % of the can's height a step
 CAN_STANDOFF_M = 0.08  # grab_container grasp.HYBRID_STANDOFF_M: the streamed push
 # The can's pre-grasp as cuRobo takes a goal (pre_grasp.py): its spheres at least PRE_CLEAR_M off
 # its boxes, up to PRE_KEEP candidates per stand-off, at most PRE_PLANS cuRobo plans tried before
@@ -96,7 +97,10 @@ CAN_STANDOFF_M = 0.08  # grab_container grasp.HYBRID_STANDOFF_M: the streamed pu
 # lowered shelf; the same for every IK solution of a stand-off: the gripper's spheres, fixed on the
 # tool pose, are the nearest)
 PRE_CLEAR_M = 0.03
-PRE_KEEP = 3
+# PRE_KEEP: enough candidates that the body check (pick_pre) has a choice of elbow: twin run 27
+# (229d2a3), the nearest three of 65 % all leaned half_arm_1 within 9.7-9.9 cm of the lap, the
+# 4th-10th (J1 near the aim's) 11 cm off it; 10 found in 2.4 s offline, 3 in 0.9 s
+PRE_KEEP = 10
 PRE_PLANS = 3
 # the open gripper's cuRobo spheres reach this far along the jaw axis from the tool axis
 # (pre_grasp.SPHERES on gen_1_5: the finger links, 0.052 + 0.035); the fingers open across the
@@ -370,37 +374,55 @@ def can_centre(item, front, cfg) -> np.ndarray:
 
 
 def gripper_fit(grasp, arm, item, front, cfg, yaw, lift, fracs, scene, log) -> list:
-    """`fracs` from the lowest whose push and raise keep the gripper (its meshes' hulls, fixed
-    on the tool: no IK) PATH_CLEAR_M off the true boxes: the pre-grasp search at a height where
-    the gripper can't pass is seconds spent for nothing (twin cp4 at 60 %: 1.3 s). All of them
-    when none does (the search says why)."""
+    """The heights the pre-grasp search tries, lowest first: from the lowest, on a
+    CAN_HEIGHT_FIT_STEP grid between fracs[0] and CAN_HEIGHT_FRAC_MAX, at which the gripper, fixed
+    on the tool (no IK), clears both checks the search makes on it: its true size (pre_grasp.
+    TRUE_SIZE) PATH_CLEAR_M off the true boxes along the push and raise, and its cuRobo spheres
+    PRE_CLEAR_M off cuRobo's boxes at one of #142's pre-grasp stand-offs; then `fracs` above it.
+    The search is never run at a height whose gripper can't pass (twin 12-08, run 27 on 229d2a3:
+    60 % up, every candidate's gripper spheres 29.6 mm off the lowered shelf, "needs 30"; 61 %
+    clears it). All of `fracs` when none does (the search says why)."""
     try:
         from grab_container import route_check
 
-        from .pre_grasp import Gripper
+        from .pre_grasp import SPHERE_BUFFER_M, SPHERES, Gripper
 
-        g = Gripper(arm.robot_description(), route_check.ToolModel(arm.robot_description()).fk)
+        urdf = arm.robot_description()
+        fk = route_check.ToolModel(urdf).fk
+        g = Gripper(urdf, fk)
+        gs = Gripper(urdf, fk, buffer=SPHERE_BUFFER_M, spheres=SPHERES)
     except Exception as exc:  # noqa: BLE001 -- the search checks it all anyway
         log(f"grab: no gripper check before the pre-grasp search ({exc!r})")
         return fracs
     worst = []
-    for k, frac in enumerate(fracs):
+    n = int(round((CAN_HEIGHT_FRAC_MAX - fracs[0]) / CAN_HEIGHT_FIT_STEP))
+    grid = [round(fracs[0] + k * CAN_HEIGHT_FIT_STEP, 3) for k in range(n + 1)]
+    for k, frac in enumerate(grid):
         centre = can_centre(item, front, {**cfg, "grab_can_height_frac": frac})
         _, p_grasp, _, R = grasp.can_targets(centre, yaw)
         pre = p_grasp - max(grasp.HYBRID_STANDOFFS_M) * R[:, 2]
         ps = [pre + (p_grasp - pre) * s for s in np.linspace(0.0, 1.0, 9)]
         ps.append(p_grasp + np.array([0.0, 0.0, float(lift)]))
         d, where = min((g.clearance(p, R, scene["path_boxes"]) for p in ps), key=lambda c: c[0])
-        if d >= PATH_CLEAR_M:
+        goal = max(
+            (gs.clearance(p_grasp - s * R[:, 2], R, scene["goal_boxes"])
+             for s in grasp.HYBRID_STANDOFFS_M),
+            key=lambda c: c[0],
+        )  # fmt: skip
+        if d >= PATH_CLEAR_M and goal[0] >= PRE_CLEAR_M:
             if k:
                 log(
-                    f"grab: {', '.join(worst)}: the gripper's true size under "
-                    f"{PATH_CLEAR_M * 1000:.0f} mm on the push; {frac:.0%} up clears it "
-                    f"({d * 1000:.0f} mm)"
+                    f"grab: {'; '.join(worst[-2:])}: under the gripper's checks (its true size "
+                    f"{PATH_CLEAR_M * 1000:.0f} mm on the push, its cuRobo spheres "
+                    f"{PRE_CLEAR_M * 1000:.0f} mm at a pre-grasp); {frac:.0%} up clears them "
+                    f"({d * 1000:.0f} mm, {goal[0] * 1000:.1f} mm)"
                 )
-            return fracs[k:]
-        worst.append(f"{frac:.0%} up: {where} {d * 1000:.0f} mm")
-    log(f"grab: no height clears the gripper on the push ({'; '.join(worst)})")
+            return [frac] + [f for f in fracs if f > frac + 1e-6]
+        worst.append(
+            f"{frac:.0%} up: {where} {d * 1000:.0f} mm on the push, {goal[1]} "
+            f"{goal[0] * 1000:.1f} mm at the best pre-grasp"
+        )
+    log(f"grab: no height clears the gripper ({'; '.join(worst[::5])})")
     return fracs
 
 
@@ -1008,13 +1030,37 @@ def pre_scene(item, front, cfg, above) -> dict:
     }
 
 
+def line_body_check(arm, q, w):
+    """(PathCheck, why) of the arm at pre-grasp joints q and #142's push and raise that follow
+    (w: pre_grasp.wrist's, their predicted joints) against the user, the seat and the forearm, as
+    the move guard checks every move (the guard's measure; nothing logged, no permit); the way
+    back runs the same joints reversed. (None, '') without a guard on the arm."""
+    guard = getattr(arm, "guard", None)
+    measure = getattr(guard, "measure", None)
+    if measure is None:
+        return None, ""
+    goal, why = guard.goal(q)
+    if why:
+        return goal, f"the pre-grasp: {why}"
+    paths = [np.atleast_2d(np.asarray(q, dtype=float))]
+    for k in ("push", "raise"):
+        path = (w or {}).get(k)
+        if path and len(path) >= 2 and len(path[1]):
+            paths.append(np.asarray(path[1], dtype=float))
+    got = measure(np.vstack(paths))
+    return got, ("" if got.ok else f"the pre-grasp and its push and raise: {got.why}")
+
+
 def pick_pre(arm, found, targets, q_now, log) -> list:
     """`found` (presolve_pres') as solved_pre and wrist_policy read it: per target (joints, change,
-    wrist) or why not. The first candidate, in stand-off order, that cuRobo plans to from q_now
-    (arm.plan_to_joints, at most PRE_PLANS tried) is the one #142 gets; the stand-offs before it
-    answer why they were passed over. With a body check on the arm (move_guard.GuardedArm: the
-    approach), a plan that comes too near the user or the seat is passed over too. GrabRefused,
-    nothing moved, when none is."""
+    wrist) or why not. With a body check on the arm (move_guard.GuardedArm: the approach), each
+    stand-off's candidates are scored by the body clearance of the whole line that follows the
+    pre-grasp (line_body_check: the pre-grasp, the push, the raise; the way back reverses them):
+    those that break the move guard's rules are dropped before any plan, the rest tried from the
+    most clearance (whole cm), nearest first within a cm. The first candidate, in stand-off order,
+    that cuRobo plans to from q_now (arm.plan_to_joints, at most PRE_PLANS tried) with a plan the
+    body check passes is the one #142 gets; the stand-offs before it answer why they were passed
+    over. GrabRefused, nothing moved, when none is."""
     out, why, tried, chosen = [], [], 0, False
     from .move_guard import MoveRefused
 
@@ -1032,8 +1078,18 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
             out.append(got)
             chosen = True
             continue
-        passed = []
-        for q, change, w, (c, where) in got:
+        passed, scored = [], []
+        for k, (q, change, w, c) in enumerate(got):
+            pc, bad = line_body_check(arm, q, w)
+            if bad:
+                passed.append(f"the body check: {bad}")
+                continue
+            d = math.inf if pc is None else float(pc.person_m)
+            scored.append(
+                (-math.floor(d * 100.0) if math.isfinite(d) else 0, k, q, change, w, c, d)
+            )
+        scored.sort(key=lambda r: r[:2])
+        for _, _, q, change, w, (c, where), d in scored:
             if plan_to is not None:
                 if tried >= PRE_PLANS:
                     passed.append(f"no more cuRobo plans tried ({PRE_PLANS})")
@@ -1053,13 +1109,19 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
                         continue
             log(
                 f"grab: pre-grasp {np.degrees(change):.0f} deg from the arm's joints, "
-                f"{c * 100:.1f} cm clear ({where})" + (", cuRobo plans to it" if plan_to else "")
+                f"{c * 100:.1f} cm clear ({where})"
+                + (
+                    f", the line after it {d * 100:.1f} cm from the person"
+                    if math.isfinite(d)
+                    else ""
+                )
+                + (", cuRobo plans to it" if plan_to else "")
             )
             out.append((q, change, w))
             chosen = True
             break
         if not chosen:
-            text = "; ".join(passed) or "no candidate"
+            text = "; ".join(dict.fromkeys(passed)) or "no candidate"
             out.append(f"approach: no planned pre-grasp ({text}) -- HOLDING HERE")
             why.append(text)
     if not chosen:
@@ -1304,6 +1366,119 @@ def clear_note(worst) -> str:
     return "; ".join(out) or "no path checked"
 
 
+# the take-out's pre-grasp elbow postures tried besides cuRobo's own (BodyAwareApproach): the
+# seeds round its joints, J1 (the arm's turn toward or away from the lap) and J3 (the elbow's
+# swivel) moved, rad; at most TAKE_OUT_PLANS cuRobo plans to the best of them
+TAKE_OUT_SEED_J1 = (0.0, 0.2, 0.4, -0.2)
+TAKE_OUT_SEED_J3 = (0.0, -0.5, 0.5, -1.0, 1.0)
+TAKE_OUT_PLANS = 3
+
+
+class BodyAwareApproach:
+    """The arm #146's take-out plans with (plan_cavity_take_out): everything is the arm's but the
+    approach, plan_to_pose to a pre-grasp with no hold. cuRobo's own IK picks that pre-grasp's
+    joints, and with them the elbow the whole line after it keeps: twin run 28 (7e6f540) reached
+    the pre-grasp 10.8 cm from the lap and the line in was refused at 9.6. Here the approach's
+    goal is chosen for the body clearance of the whole line that follows it (#146's own
+    plan_from_pregrasp and plan_withdrawal from those joints: in, lift, back out), as the move
+    guard measures it: cuRobo's plan when its line passes; else the IK solutions of the same pose
+    from seeds round its joints (TAKE_OUT_SEED_J1 / _J3, place_motion.Model.ik), those whose line
+    passes tried from the most clearance (whole cm), nearest first within a cm, by plan_to_joints
+    (at most TAKE_OUT_PLANS), the plan itself checked too. None passes: cuRobo's own, and the
+    take-out's checks refuse it (check_body). Without a guard, the arm as it is."""
+
+    def __init__(self, arm, model, take_out, cfg, cand, log):
+        self._arm, self._model, self._to, self._cfg = arm, model, take_out, cfg
+        self._cand, self._log = cand, log
+        guard = getattr(arm, "guard", None)
+        self._measure = getattr(guard, "measure", None)
+
+    def __getattr__(self, name):
+        return getattr(self._arm, name)
+
+    def follow(self, q_pre, pre, checked=False):
+        """The joints of the line in, the lift and the withdrawal from q_pre (#146's planners;
+        `checked`: with the take-out's own collision_check, the fridge and the body)."""
+        to, model = self._to, self._model
+        cfg = (
+            self._cfg if checked else {k: v for k, v in self._cfg.items() if k != "collision_check"}
+        )
+        cand = {**self._cand, "pre": np.asarray(pre, dtype=float)}
+        cand.setdefault("minimum_withdrawal_m", 0.0)
+        legs = to.plan_from_pregrasp(model, q_pre, cand, cfg, arm=self._arm)
+        goal = getattr(to, "_withdrawal_goal", lambda _m, _q, c: c["pre"])(
+            model, legs["lift"][0], cand
+        )
+        out = to.plan_withdrawal(None, model, legs["lift"][-1], goal, cfg)["out"]
+        return np.vstack([legs["line"], legs["lift"], out])
+
+    def score(self, q_pre, pre):
+        """(PathCheck of the pre-grasp and the whole line after it, '' or why not)."""
+        try:
+            path = self.follow(q_pre, pre)
+        except Exception as exc:  # noqa: BLE001 -- pm.Refused or an IK failure: not this one
+            return None, f"no line from it ({exc})"
+        got = self._measure(np.vstack([np.atleast_2d(q_pre), path]))
+        return got, ("" if got.ok else got.why)
+
+    def plan_to_pose(self, pos, quat, start, *a, **kw):
+        if self._measure is None or a or kw.get("hold") is not None:
+            return self._arm.plan_to_pose(pos, quat, start, *a, **kw)
+        log = self._log
+        plan = self._arm.plan_to_pose(pos, quat, start)
+        if not getattr(plan, "success", False) or len(plan.q) < 2:
+            return plan
+        q_cu = np.asarray(plan.q[-1], dtype=float)
+        got, why = self.score(q_cu, pos)
+        path_ok = self._measure(np.asarray(plan.q, dtype=float)).ok
+        if not why and path_ok:
+            log(f"grab: the take-out's pre-grasp by cuRobo's IK: the line after it "
+                f"{got.person_m * 100:.1f} cm from the person")  # fmt: skip
+            return plan
+        log(f"grab: the take-out's pre-grasp by cuRobo's IK: {why or 'its plan: too near'}; "
+            f"other elbows of the same pose")  # fmt: skip
+        found = []
+        for d1 in TAKE_OUT_SEED_J1:
+            for d3 in TAKE_OUT_SEED_J3:
+                seed = q_cu.copy()
+                seed[0] += d1
+                seed[2] += d3
+                q = self._model.ik(pos, quat, seed, restarts=0)
+                if q is None:
+                    continue
+                # the free-spinning joints the short way from the start (IK wraps them to
+                # [-pi, pi)): the goal cuRobo plans to, as its own IK's would be
+                q = np.asarray(q, dtype=float).copy()
+                s0 = np.asarray(start, dtype=float)
+                for j in (0, 2, 4, 6):
+                    q[j] = s0[j] + (q[j] - s0[j] + math.pi) % (2.0 * math.pi) - math.pi
+                if any(np.allclose(q, f[2], atol=0.02) for f in found):
+                    continue
+                pc, bad = self.score(q, pos)
+                if bad:
+                    continue
+                move = float(np.max(np.abs(np.asarray(q) - np.asarray(start, dtype=float))))
+                found.append((-math.floor(pc.person_m * 100.0), move, np.asarray(q), pc))
+        found.sort(key=lambda f: f[:2])
+        for _, _, q, pc in found[:TAKE_OUT_PLANS]:
+            try:
+                self.follow(q, pos, checked=True)  # the fridge too, as #146 will check it
+            except Exception:  # noqa: BLE001, S112 -- not this one
+                continue
+            alt = self._arm.plan_to_joints(q, start)
+            if not getattr(alt, "success", False) or len(alt.q) < 2:
+                continue
+            if not self._measure(np.asarray(alt.q, dtype=float)).ok:
+                continue
+            log(f"grab: the take-out's pre-grasp with J1 {q[0]:+.2f}, J3 {q[2]:+.2f} rad: the "
+                f"line after it {pc.person_m * 100:.1f} cm from the person ({len(found)} "
+                f"elbows clear)")  # fmt: skip
+            return alt
+        log(f"grab: no other elbow of the take-out's pre-grasp clears the person ({len(found)} "
+            f"whose line does, none planned and checked)")  # fmt: skip
+        return plan
+
+
 def _take_out(
     item, front, cfg, arm, ctx, log, execute, above, take_out, place_motion, collision_world
 ) -> dict:
@@ -1335,8 +1510,15 @@ def _take_out(
     fingers = [float(cfg["grab_container_grip_open"]) * place_motion.GRIPPER_FULL_RAD, True]
     worst = {}
     try:
+        guard = getattr(arm, "guard", None)
 
         def check(phase, qs):
+            if guard is not None and hasattr(guard, "measure"):
+                # the move guard's rules on every planned path, before anything moves (twin run
+                # 28: the line in refused by the guard at the pre-grasp, the arm already there)
+                got = guard.measure(np.asarray(list(qs), dtype=float))
+                if not got.ok:
+                    raise place_motion.Refused(f"{phase}: the body check: {got.why}")
             collision_world.check_local_path(
                 checker,
                 qs,
@@ -1363,8 +1545,9 @@ def _take_out(
         # the cavity take-out's planner: the longest pre-grasp stand-off (reach_in, then 0.25 / 0.20
         # / 0.15 m) with a whole checked plan. No minimum withdrawal: the joystick backs the item
         # out, not the take-out
+        planner = BodyAwareApproach(arm, model, take_out, c, cand, log)
         cand, legs = take_out.plan_cavity_take_out(
-            arm, model, q0, cand, c, 0.0, ctx.checkpoint, log
+            planner, model, q0, cand, c, 0.0, ctx.checkpoint, log
         )
         log(
             f"grab: the take-out's checked paths, gripper at {c['grip_open']:.2f}: "
