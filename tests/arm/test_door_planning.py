@@ -796,3 +796,131 @@ def test_a_way_back_that_swings_a_joint_wide_is_asked_of_curobo(door_sim, monkey
     ee = np.concatenate(sim.tool_pose(scene, rb, q))
     _, plans, why = microwave_open._plan_push_open(None, door, ee, q)
     assert why is None and len(plans) == 8 and len(asked) == 6  # 'back over the door' asked afresh
+
+
+class _Check(open_door.AfterSwing):
+    """What follows the swing as a fake: answers `ok`, and says when it was asked."""
+
+    def __init__(self, ok, ran, asked=None):
+        self.ok, self.ran, self.asked = ok, ran, asked
+
+    def check(self, scene, rb, geom, cand, explain):
+        self.ran.append("check")
+        if self.asked is not None:
+            self.asked.set()
+        return self.ok, "the push-open plans" if self.ok else "no push-open"
+
+
+class _AtRest:
+    def raw_joints(self):
+        return np.zeros(7)
+
+
+def _line_up(monkeypatch, ok, moved=True, kept=True, again=None):
+    """What _line_up_while_checking runs and returns for a check answering `ok`. The move to the
+    line-up answers `moved`, and ends only once the check has been asked (within 5 s): a move run
+    BEFORE the check fails here. `kept`: the plan has its checked plan to the line-up. `again`:
+    plan_again's (plan, why)."""
+    ran, asked = [], threading.Event()
+    leg = Plan(True, "ok", q=np.zeros((2, 7)))
+    monkeypatch.setattr(open_door, "say", lambda *a, **k: None)
+    monkeypatch.setattr(
+        dc, "run_checked_plan", lambda *a: ran.append("move") or (asked.wait(5.0) and moved)
+    )
+    monkeypatch.setattr(
+        dc,
+        "checked_curobo_move",
+        lambda ai, q, label, **kw: ran.append(("then", float(q[0]))) or True,
+    )
+
+    def plan_again():
+        ran.append("again")
+        return np.ones(7), again
+
+    plan = {"q_pre": np.full(7, 0.1), "to_line_up": leg if kept else None}
+    out = open_door._line_up_while_checking(
+        _AtRest(), None, None, {}, np.zeros(7), plan, _Check(ok, ran, asked), plan_again
+    )
+    return ran, plan, out
+
+
+def test_what_follows_the_swing_is_checked_while_the_arm_goes_to_the_line_up(monkeypatch):
+    ran, plan, (q0, chosen) = _line_up(monkeypatch, True)
+    assert sorted(ran) == ["check", "move"]  # one move, nothing planned again
+    assert chosen is plan and plan["after"] == "the push-open plans"
+    np.testing.assert_allclose(q0, np.zeros(7))
+
+
+def test_a_failed_check_plans_again_from_the_line_up_and_goes_to_the_new_one(monkeypatch):
+    other = {"q_pre": np.full(7, 0.3)}
+    ran, _, (q0, chosen) = _line_up(monkeypatch, False, again=(other, ""))
+    assert ran[-2:] == ["again", ("then", 0.3)]
+    assert chosen is other
+    np.testing.assert_allclose(q0, np.ones(7))  # the joints the new plan starts from
+
+
+def test_a_failed_check_with_no_other_plan_stops_at_the_line_up(monkeypatch):
+    with pytest.raises(
+        dc.Refused,
+        match="no handle in reach -- stopping at the line-up, before touching the handle",
+    ):
+        _line_up(monkeypatch, False, again=(None, "no handle in reach"))
+
+
+def test_a_line_up_not_reached_is_refused_whatever_the_check_said(monkeypatch):
+    with pytest.raises(dc.Refused, match="Did not reach the line-up point"):
+        _line_up(monkeypatch, True, moved=False)
+
+
+def test_without_a_plan_to_the_line_up_the_check_comes_first(monkeypatch):
+    ran, plan, (_, chosen) = _line_up(monkeypatch, True, kept=False)
+    assert ran == ["check", ("then", 0.1)]  # checked_curobo_move asks again, and refuses or runs it
+    assert chosen is plan
+    with pytest.raises(dc.Refused, match="stopping where it started"):
+        _line_up(
+            monkeypatch,
+            False,
+            kept=False,
+            again=(None, "no handle in reach"),
+        )
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_a_deferred_check_asks_only_curobos_part_of_a_candidate(monkeypatch, defer):
+    ran, cand = [], {}
+    monkeypatch.setattr(open_door._CuroboFirst, "_refused", lambda self, cand: "")
+    ok, _ = open_door._CuroboFirst(None, _Check(False, ran), defer=defer).check(
+        None, None, {}, cand, False
+    )
+    assert (ok, ran) == ((True, []) if defer else (False, ["check"]))
+    assert cand["curobo_ok"]
+
+
+def test_only_the_microwaves_push_open_is_checked_on_the_way():
+    assert microwave_open.PushOpen.ON_THE_WAY and not open_door.AfterSwing.ON_THE_WAY
+
+
+def test_the_push_open_backs_off_as_soon_as_the_fingers_are_clear(door_sim, monkeypatch):
+    ran = []
+    monkeypatch.setattr(microwave_open, "say", lambda *a, **k: None)
+    monkeypatch.setattr(microwave_open.time, "sleep", lambda s: ran.append(("sleep", s)))
+    monkeypatch.setattr(
+        microwave_open, "_run_push_exact", lambda ai, P, label, *a: ran.append(label)
+    )
+    monkeypatch.setattr(microwave_open, "_run_push_blended", lambda *a, **kw: None)
+    monkeypatch.setattr(microwave_open, "_blend_ahead", lambda *a, **kw: lambda: None)
+    monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
+    monkeypatch.setattr(dc, "gripper_on_the_move", lambda *a, **kw: lambda: None)
+
+    class Arm:
+        def gripper(self, position, **kw):
+            ran.append(("gripper", position, kw))
+            return True
+
+    legs = [(label, None) for label in ("back off the handle", "push open")]
+    microwave_open._run_push_plans(Arm(), None, legs, None, lambda: ran.append("released"))
+    assert ran[:3] == [
+        ("gripper", 0.0, {"open_threshold": microwave_open.PUSH_RELEASE_CLEAR}),
+        "released",
+        "back off the handle",
+    ]

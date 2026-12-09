@@ -11,8 +11,12 @@ wrist camera (the scene camera's door → door-plane fit → the vertical bar st
 edge), grasps the handle squared to the door, swings the door open (the largest swing, 75 down
 to 45°, whose whole arc passes the sim gates), lets go and pushes the door further open by
 replaying the user's push-open demo relative to the door. Every leg is planned and sim-gated
-before anything moves; a failed check stops the run with the arm holding where it is. Without
-it, no kitchen task can put anything in the microwave.
+before anything moves; a failed check stops the run with the arm holding where it is. One check
+runs later, to save the wait: cuRobo's plans for the push-open are asked while the arm goes to the
+line-up point in front of the handle. If they fail, the arm stops there, the gripper open and off
+the handle, and the open is planned again from there with every check done before it moves on. A
+closed gripper opens during the move to the view pose. Without it, no kitchen task can put anything
+in the microwave.
 
 **The arm moves only if the node runs with `allow_execute: true` and the goal sets
 `execute`.** Otherwise every goal is a dry run: detect, plan and gate, nothing commanded.

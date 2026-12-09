@@ -503,6 +503,9 @@ def _push_plans_after_swing(ai, door, ee, q, cand):
     return P, [(plans[0][0], pl), *plans[1:]], None
 
 
+PUSH_RELEASE_CLEAR = 0.2  # the gripper (0 open .. 1 closed) this far open has let go of the handle (0.78 closed on it)
+
+
 def _door_after_swing(geom, cand):
     """The door file as the open will have saved it after candidate `cand`'s swing (detection `geom`), or None without
     a detected door height."""
@@ -574,7 +577,11 @@ def _save_plan(ai, run_dir, push):
 class PushOpen(shared.AfterSwing):
     """Asks cuRobo for the push-open with the swing, against the door as the open will have saved it then, so a
     push-open cuRobo can't plan refuses BEFORE the grasp; `push_open` asks again from where the swing really ends.
-    Without cuRobo (no plan_to_pose: the bench's mock) it can't check, and says so."""
+    Without cuRobo (no plan_to_pose: the bench's mock) it can't check, and says so.
+    ON_THE_WAY: a real run asks while the arm goes to the line-up (the planner is free then), so a push-open cuRobo
+    can't plan stops there, before the hand touches the handle, and the open is planned again from the line-up."""
+
+    ON_THE_WAY = True
 
     def __init__(self, ai):
         self.ai = ai
@@ -913,12 +920,27 @@ def _view_step(view_only, mock, ai, scene, rb, execute):
         )
         VIEW_STOP = "dry run, not at the view pose"
         return True
-    moved = (
-        # from wherever the arm was left, a start under the floor too
-        dc.checked_curobo_move(ai, q_view, "to view pose", keep_shape=False, from_under_floor=True)
-        if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
-        else ai.go_to_joint_config(q_view, "to view pose")
-    )
+    # a closed gripper opens on the way (the grasp needs it open; open_task opens it once there otherwise): not on a
+    # view_only goal, which only moves the arm
+    opening = None
+    if not view_only and hasattr(ai, "gripper") and float(st["gripper_pos"]) > 0.2:
+        opening = dc.gripper_on_the_move(ai, 0.0, "to view pose: the gripper opens")
+    try:
+        moved = (
+            # from wherever the arm was left, a start under the floor too
+            dc.checked_curobo_move(ai, q_view, "to view pose", keep_shape=False, from_under_floor=True)
+            if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
+            else ai.go_to_joint_config(q_view, "to view pose")
+        )
+    except BaseException:
+        if opening is not None:
+            try:  # never left running; the move's own error is the one raised
+                opening()
+            except BaseException:  # noqa: BLE001
+                pass
+        raise
+    if opening is not None:
+        opening()
     if not moved:
         raise Refused("Did not reach the view pose -- stopping before detection.")
     time.sleep(1.0)  # let the camera frames catch up with the arm
@@ -1221,10 +1243,9 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     push_speed = rammp_arm.GO_TO_SPEED_SCALE * PUSH_OPEN_SPEED_SCALE
     over = dict.fromkeys(PUSH_BLENDED[0], rammp_arm.GO_TO_SPEED_SCALE * PUSH_OVER_SPEED_SCALE)
     say("opening the gripper ...")
-    ai.gripper(0.0)  # returns once the fingers have stopped: no fixed wait after it, unless they aren't open yet
-    t0 = time.time()
-    while float(ai.get_state()["gripper_pos"]) > 0.2 and time.time() - t0 < 0.5:
-        time.sleep(0.02)
+    # back as soon as the fingers are clear of the handle (they go on opening): no wait for them to stop
+    if not ai.gripper(0.0, open_threshold=PUSH_RELEASE_CLEAR):
+        say(f"  the gripper is not open past {PUSH_RELEASE_CLEAR:g} yet -- going on, as before")
     if on_release is not None:
         on_release()
     ahead = _blend_ahead(ai, P, plans, PUSH_BLENDED[0], over, PUSH_OVER_BLEND_M)
