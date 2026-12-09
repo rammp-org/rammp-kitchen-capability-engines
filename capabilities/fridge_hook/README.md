@@ -76,7 +76,9 @@ A close that can't plan refuses before searching in two cases:
 - **The arm's start collides with the chair, the user or the floor.** These are
   cuRobo's own layers, checked without the fridge. They move with the
   wheelchair, so no move clears them. On the same day the hand, holding the
-  container, started 13 mm into the user's torso layer.
+  container, started 13 mm into the user's torso layer. With an empty hand the
+  refusal suggests `go_to_start`. Holding the container it doesn't: that joint
+  move has no level hold and would tip the container.
 - The door-clearance geometry the search computes for every push start is
   batched over the door's boxes and the contact bisection's points. Its values
   are the same as computing them one at a time. IK is the faster one in

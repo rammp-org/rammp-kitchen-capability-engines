@@ -547,9 +547,15 @@ def test_a_close_from_a_start_inside_the_chairs_layers_refuses_before_searching(
     arm, planner, _ = fridge
     assert open_door.run(arm, planner, False, save_door=True)
     arm.start_blocked = True
-    with pytest.raises(planning.StartNotClear, match="even without the fridge"):
+    with pytest.raises(planning.StartNotClear, match="even without the fridge") as refused:
         close_door.run(arm, planner, False)
+    assert "go_to_start action" in str(refused.value)  # an empty hand may take the joint move out
     assert not close_door.LAST_MOVE_WHY and not close_door.TRIED  # no move, no push start tried
+    arm.gripper_pos = 0.965  # holding the container: go_to_start's joint move would tip it
+    with pytest.raises(planning.StartNotClear, match="keeping the container upright") as refused:
+        close_door.run(arm, planner, False)
+    assert "go_to_start action" not in str(refused.value)
+    arm.gripper_pos = 0.0
     arm.start_blocked = False
     assert close_door.run(arm, planner, False)
 

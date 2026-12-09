@@ -1070,10 +1070,16 @@ def run(
         planner.search()
         blocked = _start_not_clear(planner, st)
         if blocked:
+            # go_to_start is a joint move with no level hold: holding, it would tip the container (as close_base's home)
             raise pl.StartNotClear(
                 f"the arm's start pose is not clear in cuRobo's world even without the fridge: {blocked} -- no plan "
-                "can start from it, with any wheelchair move. Move the arm out first (e.g. the go_to_start action: the "
-                "web app's Fridge pose)"
+                "can start from it, with any wheelchair move. "
+                + (
+                    "Move the arm clear first, keeping the container upright (not go_to_start: its joint move would "
+                    "tip it)"
+                    if holding(settings)
+                    else "Move the arm out first (e.g. the go_to_start action: the web app's Fridge pose)"
+                )
             )
         t_search, timed = time.monotonic(), []
         for move in moves:
