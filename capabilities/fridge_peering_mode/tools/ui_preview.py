@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared" / "ramms_ui_tools"))
 
 from fridge_peering_mode import annotate as an  # noqa: E402
 from fridge_peering_mode import pan  # noqa: E402
@@ -68,7 +69,8 @@ def scan_frames(img, seconds=3.0, period=1.5):
     out = []
     for k in range(int(seconds * HZ)):
         t = k / HZ
-        out.append(an.render(img, an.Overlay(scanning=(t % period) / period), bgr=False, **FRAME))
+        ov = an.Overlay(scanning=(t % period) / period, scan_text=an.SCANNING_TEXT)
+        out.append(an.render(img, ov, bgr=False, **FRAME))
     return out
 
 
@@ -103,7 +105,7 @@ def countdown_frames(img, boxes, hold_s=1.5):
                 boxes=tuple(an.Box(b, c, i == 0) for i, (b, c) in enumerate(items)),
                 title=an.row_title(1, 2),
                 hints=HINTS,
-                countdown=(side, k / (hold_s * HZ)),
+                countdown=an.countdown(side, k / (hold_s * HZ)),
             )
             out.append(an.render(img, ov, bgr=False, **FRAME))
     return out
@@ -141,11 +143,12 @@ def timing(w: int, h: int, n: int = 60) -> dict:
         boxes=tuple(an.Box(b, c, i == 1) for i, (b, c) in enumerate(items)),
         title=an.row_title(0, 2),
         hints=HINTS,
-        countdown=("right", 0.5),
+        countdown=an.countdown("right", 0.5),
         crop=pan.crop(xyxys, xyxys[1], w, h, 2.0, 0.05),
     )
     out = {}
-    for name, ov in (("scan", an.Overlay(scanning=0.4)), ("navigate", nav)):
+    scan = an.Overlay(scanning=0.4, scan_text=an.SCANNING_TEXT)
+    for name, ov in (("scan", scan), ("navigate", nav)):
         an.render(img, ov, bgr=True, **FRAME)
         t0 = time.perf_counter()
         for _ in range(n):

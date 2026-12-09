@@ -8,9 +8,11 @@ exit (docs/shelf_view.md has the user flow and the requirements R1-R6).
               dropped ("Can't reach the bottom row"). The first row shown is the one closest to the
               arm's base, with its middle item selected.
     navigate  a flick left / right moves the selection in the row; up / down moves to the next
-              row (Views.show_row: the view changes). Views.view() is the part of which image is
-              shown for the row and the selected item. Pushing toward a side with no next item
-              starts the exit countdown; held exit_hold_s, it exits. Each row reached may be
+              row (Views.show_row: the view changes). A tap on an item's box on the feed selects
+              it (Io.tapped, the item's id; optional: an Io without it has no taps). Views.view()
+              is the part of which image is shown for the row and the selected item. Pushing
+              toward a side with no next item starts the exit countdown; held exit_hold_s, it
+              exits. Each row reached may be
               re-detected (Views.start_redetect); items gone are dropped, a neighbour selected,
               and a row that empties disappears.
     grab      the panel's Grab: Views.grab() moves the camera level and centred on the selected
@@ -106,7 +108,7 @@ class Settings:
 class ShelfView:
     """One run. `views`: Views (moves_arm, scan, prepare, show_row, view, start_redetect,
     take_redetect, grab, home); `io`: Io (now, sleep, checkpoint, progress, stick, button,
-    base_lost, show, info, warn, hand_back)."""
+    base_lost, show, info, warn, hand_back; tapped, optional)."""
 
     def __init__(self, views, io, settings: Settings | None = None):
         self.views, self.io = views, io
@@ -171,6 +173,14 @@ class ShelfView:
                 return out
             if button == EXIT:
                 return self._exit("exit_button")
+            tapped = io.tapped() if hasattr(io, "tapped") else None
+            if tapped is not None and tapped != self.shelf.selected.item_id:
+                row_changed = self.shelf.select(tapped)
+                if row_changed is not None:
+                    io.info(f"shelf view: tap -> {tapped}")
+                    self.stick.disarm()  # a stick held while tapping must not step off it
+                    if row_changed:
+                        self._go_row(now)
             event = self.stick.update(io.stick(), now, self.shelf.can_step)
             if event is not None and event.kind == "exit":
                 io.info(f"shelf view: held {event.direction} past the last item: exit")

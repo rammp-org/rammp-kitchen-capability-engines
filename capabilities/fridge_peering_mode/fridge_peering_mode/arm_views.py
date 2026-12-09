@@ -57,9 +57,9 @@ import rammp_arm
 from capability_engine import EngineError
 
 from . import geometry as geo
+from . import handle_label, pan, poses, shelf_grab
 from . import items as itm
 from . import level as lvl
-from . import pan, poses, shelf_grab
 from . import twitch as tw
 from .obstacles import fridge_boxes
 
@@ -265,6 +265,7 @@ def apply_back_wall(cfg, measured, log) -> dict:
 
 # the front's slide when an item lies outside it (ArmViews._slide_front), m
 SLIDE_GAP_M, SLIDE_MIN_GAP_M, SLIDE_MAX_M = 0.06, 0.02, 0.20
+
 
 class Scanner:
     """SAM 3's items on the wrist camera. Make it inside execute(): its subscriptions are the
@@ -824,6 +825,20 @@ class _ArmMoves:
         self._log.info(f"scan: the model recorded to {stem}.json")
 
     def scan(self) -> list:
+        return self._label_handles(self._scan())
+
+    def _label_handles(self, found: list) -> list:
+        """The cups with a blue handle beside them in the scan image: the drinking cup
+        (handle_label.py; its label on the feed says so). A failure leaves every cup unmarked."""
+        try:
+            from ramms_ui_tools.ros import image_array
+
+            return handle_label.mark(found, self.stills, self._front, image_array, self._log.info)
+        except Exception as exc:  # noqa: BLE001 -- a label only
+            self._log.warning(f"scan: the blue handle check failed: {exc!r}")
+            return found
+
+    def _scan(self) -> list:
         if self.scan_mode == "lookat":
             found = self._slide_front(self._scan_lookat())
             try:
