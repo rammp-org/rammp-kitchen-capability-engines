@@ -932,6 +932,9 @@ class ApproachViews:
         p_S = np.asarray(ee.position) + R_S @ np.array([0.0, 0.0, rammp_arm.TOOL_Z])
         T_B_S = T0 @ geo.invert_transform(geo.make_transform(R_S, p_S))  # S -> the base frame
         c_S = shelf_grab.can_centre(item, v._front, self._cfg)
+        d_S = shelf_grab.scene_offset(item, v._front, self._cfg)
+        if d_S is not None:
+            c_S = c_S + d_S
         p_t = (T_B_S @ np.r_[c_S, 1.0])[:3]
         lo, hi = np.array(DIRECT_BOX[0]), np.array(DIRECT_BOX[1])
         out = np.maximum(lo - p_t, 0.0) + np.maximum(p_t - hi, 0.0)

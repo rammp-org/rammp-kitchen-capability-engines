@@ -397,6 +397,19 @@ def above_note(item, front, cfg, above) -> str:
     )
 
 
+def scene_offset(item, front, cfg):
+    """None, or the move (arm frame, m) of what the camera saw for a can's grab: cfg
+    grab_can_scene_offset_m (in, left, up of the fridge's front). Alex floated the gripper to where
+    the grasp should have been (snorlax 12-09 run 16: 2.3 cm right, 2.1 cm down); moving the grasp
+    alone moved it 2.3 cm nearer the right wall in the model, which the camera saw shifted with the
+    can (run 22: the finger 14 mm off it, refused). The can and the fridge's model move together."""
+    off = cfg.get("grab_can_scene_offset_m")
+    if route_of(item) != CAN or not off or not any(float(v) for v in off):
+        return None
+    n, a, up = front_axes(front)
+    return float(off[0]) * n + float(off[1]) * a + float(off[2]) * up
+
+
 def can_centre(item, front, cfg) -> np.ndarray:
     """The centre #142's grab is given for a can: the item's centre moved up to
     grab_can_height_frac of its height above its bottom (the shelf; Alex, 12-08: cans flex there
@@ -841,6 +854,14 @@ def grab_selected(
     by default with the real libraries; None with injected `libs`: theirs, in this one). `look`:
     the cup's last look for its handle (arm_views.Scanner.segment); `cup_libs`: cup_grab's
     stand-ins."""
+    d = scene_offset(item, front, cfg)
+    if d is not None:
+        from dataclasses import replace as _replace
+
+        item = _replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
+        front = {**front, "origin": np.asarray(front["origin"], dtype=float) + d}
+        log(f"grab: the scene moved {np.round(d * 100, 1).tolist()} cm (grab_can_scene_offset_m: "
+            f"the can and the fridge together)")  # fmt: skip
     ok, why = can_reach(item, front, cfg, above)
     if not ok:
         raise GrabRefused(why)
