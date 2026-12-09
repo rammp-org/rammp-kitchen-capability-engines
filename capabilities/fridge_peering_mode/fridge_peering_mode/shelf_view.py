@@ -84,6 +84,7 @@ class Screen:
     crop: tuple | None = None  # (b) digital pan: the part of the image shown
     buttons: tuple = ()  # the panel's buttons besides Stop
     panel: str = ""  # the panel's sentence
+    progress: float | None = None  # the panel's progress bar, 0-1 (None: no bar)
 
 
 @dataclass

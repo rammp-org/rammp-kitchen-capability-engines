@@ -187,18 +187,22 @@ class RosIo:
     def show(self, screen) -> None:
         if self._feed is not None:
             self._feed.set(screen)
-        panel = (screen.panel, tuple(screen.buttons))
+        # the bar in 5% steps: a panel update per step, not per frame
+        bar = None if screen.progress is None else round(min(max(screen.progress, 0.0), 1.0) * 20) / 20
+        panel = (screen.panel, tuple(screen.buttons), bar)
         if screen.panel and panel != self._panel:
             self._panel = panel
             self._send(*panel)
 
-    def _send(self, text, buttons, again=False) -> None:
+    def _send(self, text, buttons, bar=None, again=False) -> None:
         from capability_ui import STOP
 
         if self._panels_done.is_set():
             return
 
-        self._ui.send(text, [BUTTONS[b] for b in buttons] + [STOP])
+        # bar: the panel's progress bar (a 0-1 fraction: the UI's ProgressBar.Percent)
+        progress = None if bar is None else {"phase": "drive", "pct": float(bar), "pausable": False}
+        self._ui.send(text, [BUTTONS[b] for b in buttons] + [STOP], progress)
 
     def info(self, msg) -> None:
         self._log.info(msg)

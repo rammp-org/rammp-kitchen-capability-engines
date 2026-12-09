@@ -704,25 +704,32 @@ def gauge(frac: float, n: int = 12) -> str:
 
 
 def _auto_grab_text(item, tk, b0) -> tuple:
-    """(banner, panel) for the drive-in with auto_grab: how far forward to the grab's window and
-    how far at most, a live gauge, then the grab."""
+    """(banner, panel, bar) for the drive-in with auto_grab: how far forward to the grab's window
+    and how far at most, a live gauge (in the banner and the panel's progress bar, 0-1: full at
+    the window), then the grab."""
     lo, hi, b = tk.lo, tk.hi, tk.b
     if lo > hi:
         return (
             f"Can't get close enough to the {item.cls}",
             "Pull the joystick back to back out.",
+            None,
         )
     if tk.holding:
-        return f"Grabbing the {item.cls}", "Hold still: grabbing."
+        return f"Grabbing the {item.cls}", "Hold still: grabbing.", 1.0
     if b > hi:
         back = max(1, round((b - hi) * 100))
-        return f"Too close: back up {back} cm", f"Back up {back} cm to grab the {item.cls}."
+        return (
+            f"Too close: back up {back} cm",
+            f"Too close: back up {back} cm to grab the {item.cls}.",
+            1.0,
+        )
     go, most = max(lo - b, 0.0), max(hi - b, 0.0)
-    frac = (b - b0) / (lo - b0) if lo > b0 else 1.0
+    frac = min(max((b - b0) / (lo - b0), 0.0), 1.0) if lo > b0 else 1.0
     return (
         f"Forward {go * 100:.0f} cm  {gauge(frac)}",
-        f"Drive forward {go * 100:.0f} cm, no more than {most * 100:.0f}: "
-        f"the {item.cls} is grabbed once you're there.",
+        f"Drive forward {go * 100:.0f} cm (no more than {most * 100:.0f}). "
+        f"The {item.cls} is grabbed when you get there.",
+        frac,
     )
 
 
@@ -2145,7 +2152,7 @@ class ApproachViews:
 
         name = item.cls.capitalize()
         if self.p.auto_grab:
-            msg, panel = _auto_grab_text(item, tk, self._drive_b0)
+            msg, panel, bar = _auto_grab_text(item, tk, self._drive_b0)
             return Screen(
                 ap.APPROACHING,
                 title=f"{name}: drive up to it",
@@ -2154,6 +2161,7 @@ class ApproachViews:
                 countdown=hold.countdown(now),
                 buttons=(EXIT,),
                 panel=panel,
+                progress=bar,
             )
         # stopped at a fence, a new push may still creep on: say how far (never a plain "push to
         # drive closer" under "Can't get closer")

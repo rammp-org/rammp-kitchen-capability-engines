@@ -243,6 +243,7 @@ def test_drive_in_screen_with_auto_grab_says_how_far_and_how_far_at_most():
     s = drive_screen(tk, auto_grab=True)
     assert s.message.startswith("Forward 8 cm") and "[" in s.message
     assert "no more than 18" in s.panel and s.buttons == (bf.EXIT,)
+    assert s.progress == pytest.approx(0.05 / 0.13)
     s = drive_screen(
         ap.DriveTick(0.0, 0.15, 0.05, False, False, "", lo=0.13, hi=0.23, holding=True),
         auto_grab=True,
