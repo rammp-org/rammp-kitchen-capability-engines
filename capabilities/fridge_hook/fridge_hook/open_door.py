@@ -2294,6 +2294,10 @@ class HookBackOff(_AfterPull):
     """Clear the bar along the insertion axis on the exterior side."""
 
     title = "back off after hook pull"
+    # The way home's speed_scale, as the approach's (run(): the hook's free speed); None: go_to_preset's own
+    # (GO_TO_SPEED_SCALE, 0.21 at the UI's speed 0.7). On the chair 2026-12-09 that took 7.0 s home against the
+    # approach's 4.6 s at a fifth of its joint speed.
+    home_speed = None
 
     def __init__(self, distance=HOOK_BACK_OFF_M):
         super().__init__()
@@ -2331,7 +2335,9 @@ class HookBackOff(_AfterPull):
         planner.join(self.motion, model.cabinet())
         home = None
         if HOOK_HOME_PRESET and PRESET_JOINTS is not None:
-            home = HomeAhead(planner, model, float(door["door_open_deg"]), self.motion.joined.q[-1])
+            home = HomeAhead(
+                planner, model, float(door["door_open_deg"]), self.motion.joined.q[-1], speed=self.home_speed
+            )
         # in position control, as release_only's: under the pull's soft wrist the hand ended 1.6 cm off this 5 cm move
         # (2026-12-01, run 118) and the open was called stopped short with the hand clear of the bar
         try:
@@ -2349,7 +2355,8 @@ class HookBackOff(_AfterPull):
                 say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
                 # The withdrawn hand starts inside the padding around the handle.
                 planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
-                ok = bool(ai.go_to_preset(HOOK_HOME_PRESET))
+                fast = {} if self.home_speed is None else {"speed_scale": self.home_speed}
+                ok = bool(ai.go_to_preset(HOOK_HOME_PRESET, **fast))
             say(f"PRESET {HOOK_HOME_PRESET.upper()} {'DONE' if ok else 'NOT REACHED'}")
         return ok
 
@@ -2378,12 +2385,12 @@ class HomeAhead:
     """The way to HOOK_HOME_PRESET planned while the back-off runs (the planner node is idle then; nothing here commands
     the arm): from the joints the back-off ends on, to the arm node's joints for the preset (PRESET_JOINTS), against
     the open door with no handle (the withdrawn hand starts inside the handle's padding) -- the world go_to_preset is
-    asked in, at go_to_preset's speed (GO_TO_SPEED_SCALE)."""
+    asked in, at `speed` (the approach's: HookBackOff.home_speed), or go_to_preset's (GO_TO_SPEED_SCALE) if None."""
 
     WORLD = "the open door, no handle"
 
-    def __init__(self, planner, model, door_deg, q_from):
-        self.planner, self.q_from = planner, np.asarray(q_from, float)
+    def __init__(self, planner, model, door_deg, q_from, speed=None):
+        self.planner, self.q_from, self.speed = planner, np.asarray(q_from, float), speed
         self.motion, self.message, self.thread = None, "not finished", None
         try:
             q = PRESET_JOINTS(HOOK_HOME_PRESET)
@@ -2406,7 +2413,7 @@ class HomeAhead:
             if motion is None:
                 self.message = why
                 return
-            self.planner.join(motion, self.goal.world, self.WORLD)
+            self.planner.join(motion, self.goal.world, self.WORLD, speed=self.speed)
             self.motion, self.message = motion, "planned"
         except BaseException as e:  # noqa: BLE001 -- go_to_preset then (a cancel is the action's own to see)
             self.motion, self.message = None, f"{type(e).__name__}: {e}"
@@ -2878,6 +2885,7 @@ def run(
         getattr(planner, "confirm_plan", bool)()  # stop_after look (node._step_open_phase); nothing without it
         h, n = geom["h_raw"], geom["n"]
         start = f"Start joints {np.round(np.degrees(q0), 1)}."
+        hook_free_speed = min(1.0, speed / HOOK_DEFAULT_SPEED)
         try:
             plan = timing.timed("final_preflight")(_select_open_plan)(
                 planner,
@@ -2896,11 +2904,12 @@ def run(
                     progress=progress,
                     prediction=prediction,
                 ),
-                hook_free_speed=min(1.0, speed / HOOK_DEFAULT_SPEED),
+                hook_free_speed=hook_free_speed,
                 hook_only=not hook_fallback,
             )
             if plan["cand"].get("hook"):
                 after = plan["after"]
+                after.home_speed = hook_free_speed  # home as fast as the approach came in
             if hook and push and swing_deg is None:
                 took = plan["cand"].get("hook")
                 LAST_CHECKS["route"] = f"hook, lag {plan['lag']:g} deg" if took else "push-open (hook declined)"

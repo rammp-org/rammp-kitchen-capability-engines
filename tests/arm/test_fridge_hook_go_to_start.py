@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import rammp_arm
 
 from capability_engine import EngineError
 from capability_engine.driver_state import Refused as ArmRefused
@@ -48,19 +47,21 @@ def _cap(go_to=True):
     return cap, ctx, world
 
 
-def test_an_executed_move_is_planned_once_by_the_driver(node):
+@pytest.mark.parametrize("speed, scale", [(1.0, 1.0), (0.7, 1.0), (0.35, 0.5)])
+def test_an_executed_move_is_planned_once_by_the_driver(node, speed, scale):
     cap, ctx, world = _cap()
-    result = node.Capability._go_to_start(cap, ctx, True, 1.0, "")
+    result = node.Capability._go_to_start(cap, ctx, True, speed, "")
     assert result == {"executed": True, "note": ""}
     cap.arm.plan_to_joints.assert_not_called()
     (target,), kw = cap.arm.go_to_joint_config.call_args
     np.testing.assert_allclose(target, np.radians(START_DEG))
-    assert kw == {"label": "go_to_start", "speed_scale": rammp_arm.GO_TO_SPEED_SCALE}
+    # as fast as the hook's approach at that speed (12-09: 0.3 was a third of it)
+    assert kw == {"label": "go_to_start", "speed_scale": pytest.approx(scale)}
     world.push.assert_called_once()
     world.clear.assert_called_once()
 
 
-def test_the_ui_runs_it_at_the_deployments_go_to_speed(node):
+def test_the_ui_runs_it_as_fast_as_the_approach(node):
     assert node.UI_START_SPEED == 1.0
     assert node.UI_ACTIONS["open_door"][:2] == ("open", "Open Fridge")
     # one open, one close (close_base; holding, the flick with the base driving)

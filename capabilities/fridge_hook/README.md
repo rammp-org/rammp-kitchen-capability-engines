@@ -20,6 +20,10 @@ first; there is no separate button for it. `go_to_start` stays a direct goal,
 and a direct `open` still plans from wherever the arm is. In commissioning
 (`open_step_through`) the button does not move to the start pose by itself.
 
+The move to the start pose and the hook open's way home run as fast as the
+approach to the handle: cuRobo's full speed (`speed_scale` 1) at any `speed` of
+0.7 or more, slower below it.
+
 Both closes from `fridge` are available. `close` pushes the door most of the
 way shut with the arm. `close_base` looks with the scene camera, reaches round
 the door's free edge and pushes it shut while the base drives forward (its
