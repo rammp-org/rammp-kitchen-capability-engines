@@ -219,17 +219,20 @@ def test_the_strategy_grabs_the_staged_cup_from_its_pre_look(model):
     """strategies/cup.py: the arm at its pre-look (an arm shape there clear of the user and the
     fridge), the handle seen from about where the wrist camera is there (0.33 m out of the window:
     the pre-look 19.5 cm out, the camera about 13 cm behind the tool point), then the grab."""
+    from fridge_peering_mode.strategies import GrabEnv
     from fridge_peering_mode.strategies.cup import CupStrategy
 
     front = near(0.2)
     c = cup(lateral=-0.06, front=front)
     s = CupStrategy(world=World())
-    T = s.pre_look(c, front, CFG)
-    arm = Arm(model, _start(model, c, front, CFG, at=T))
+    cfg = {**CFG, "grab_cup_scene_offset_m": [0.0, 0.0, 0.0]}  # the staged cup, no float offset
+    T = s.pre_look(c, front, cfg)
+    arm = Arm(model, _start(model, c, front, cfg, at=T))
     assert np.allclose(model.fk(arm.q)[:3, 3], T[:3, 3], atol=1e-3)
     look, _ = render(c, front, back=0.33, rise=0.03)
-    s.warm(c, front, CFG, lambda prompts, thr: (look, ""))
-    out = s.grasp(c, front, CFG, arm, Ctx(), print)
+    env = GrabEnv(wrist=lambda prompts, thr: (look, ""))
+    s.warm(c, front, cfg, env)
+    out = s.grasp(c, front, cfg, arm, Ctx(), print, env)
     assert out["route"] == sg.CUP and out["lifted"] and out["seat"]["kind"] == "seated"
     assert [m[0] for m in arm.moves] == ["gripper", "trajectory", "trajectory", "trajectory",
                                          "gripper", "trajectory"]  # fmt: skip

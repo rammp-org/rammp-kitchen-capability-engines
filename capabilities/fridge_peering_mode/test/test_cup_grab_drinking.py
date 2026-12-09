@@ -170,7 +170,9 @@ def staged(lib, opens=(0.52,), force=None):
     arm = PointArm(start, opens, force(h) if force else None)
     libs = motion_libs(lib, h, P["pre"][1], arm)
     logs = []
-    kw = dict(front=front, cfg={**sg.PARAMS, **CFG}, arm=arm, ctx=Ctx(), log=logs.append,
+    # drinking's own poses on the handle: without the cup's float-demo offset (node.py's default)
+    cfg = {**sg.PARAMS, **CFG, "grab_cup_scene_offset_m": [0.0, 0.0, 0.0]}
+    kw = dict(front=front, cfg=cfg, arm=arm, ctx=Ctx(), log=logs.append,
               world=World(), execute=True, libs=fake_libs(arm), cup_libs=libs,
               look=lambda prompts, thr: (look_at(c, [], front), ""))  # fmt: skip
     return (lambda: sg.grab_selected(c, **kw)), arm, h, P, logs
