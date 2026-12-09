@@ -185,13 +185,18 @@ hooks in `node.py` and `shelf_view._grab`.
     fridge's boxes (`approach.ride_check` on the sim, 1 cm steps, to 3 cm past where it stops;
     the user and the seat by the body check's distances, below). There `chair_fence.allowed_speed` caps the speed by the
     distance left, its lag (odometry's age and the twist in flight) and `MARGIN_COLLISION_M`, so
-    it stops short even if the twist is its last.
-  - Stopped at either while the stick is held forward, it stays stopped (no creeping on).
+    it stops short even if the twist is its last. Under that clamp `chair_fence.ramp_speed`
+    slows the command down ahead of it, so the chair eases into the stop instead of being cut
+    from full speed to 0 (the twin 12-08: cut at 23 cm, stopped 5 cm short).
+  - Stopped at either while the stick is held forward, it stays stopped (no creeping on). Let
+    go and pushed again, it may creep a little closer: each twist is still safe as the last.
     Pulled back, it brakes to stop where the drive-in started; pulled back there: back to the
     look pose, choosing again.
-- **"Grab ready"** once the chair is within `approach_grab_ready_m` (3 cm) of where it stops, the
-  grab reaches from there, and the chair is still. Until then the screen says "Drive forward: N
-  cm"; stopped by contact short of it, "Can't get closer".
+- **"Grab ready"** once the chair is within `approach_grab_ready_m` (3 cm) of where it stops, or
+  has stopped at either stop, with the grab reaching from there (`b_need` on) and the chair still;
+  the panel adds how much closer a new push may get, if any. Until then the screen says "Drive
+  forward: N cm"; stopped short of where the grab reaches, "Stopped short of the cup" (a new push
+  may get N cm closer) or "Can't get closer".
 - **Refused before anything moves** when the grab reaches the item only with the chair past the
   pre-grasp distance, or the arm riding in would meet the fridge first; the log says which.
 - **A hard stop** (chair 12-08: the chair drove 21 cm against a 15 cm limit). Both stops clamp
@@ -338,8 +343,8 @@ centred.
 ### What the UI shows
 
 - **To the intermediate:** "Cup: moving to it", the hint "hold \< or > to exit", Exit.
-- **The drive-in:** "Cup: drive up to it"; the banner "Drive forward: N cm", "Grab ready" or
-  "Can't get closer to the cup"; hints "^ drive forward", "v back", "hold \< or > to exit". The panel
+- **The drive-in:** "Cup: drive up to it"; the banner "Drive forward: N cm", "Grab ready",
+  "Stopped short of the cup" or "Can't get closer to the cup"; hints "^ drive forward", "v back", "hold \< or > to exit". The panel
   shows Exit, and Grab once ready.
 - **The grab:** "Cup: reaching in", "Cup: closing on it", "Cup: lifting it".
 - **The retreat:** "Cup: backing out", "Pull the joystick back to back the chair out with the

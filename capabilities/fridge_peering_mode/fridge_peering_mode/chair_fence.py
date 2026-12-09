@@ -76,6 +76,11 @@ class ChairResponse:
 
 
 MIB_LOW = ChairResponse()
+# ramp_speed's lead on top of the in-flight window: base_close's 0.25 s first-order wheel lag
+# (TAU_PLANT), which stopping_distance folds into WHEEL_LAG_S's dead time. A chair with both (a
+# first-order lag behind the dead time) runs on longer than the clamp's model; ramping down this
+# much earlier keeps it easing in, and its overrun with stale odometry inside the margins
+RAMP_LAG_S = 0.25
 # how far back the twists sent count as in flight (allowed_speed's in_flight): the stale limit,
 # the MIB's pipeline, the wheels' lag and one twist period
 IN_FLIGHT_S = ODOM_AGE_MAX_S + MIB_PIPELINE_S + WHEEL_LAG_S + TWIST_PERIOD_S
@@ -125,3 +130,30 @@ def allowed_speed(
         if v < 0.0:
             return 0.0
     return max(0.0, min(float(v_max), v))
+
+
+def in_flight_window(odom_age_s: float = 0.0, resp: ChairResponse = MIB_LOW) -> float:
+    """s back over which a twist sent can still move the wheels after odometry `odom_age_s` old was
+    measured: the in-flight time and one twist period (the state task's pick-up). allowed_speed's
+    in_flight is the fastest twist sent over it (and the chair's measured speed, which covers the
+    MIB's planner still braking from older ones); IN_FLIGHT_S is it at the stale limit."""
+    return resp.in_flight_time(odom_age_s) + TWIST_PERIOD_S
+
+
+def ramp_speed(
+    remaining_m: float,
+    odom_age_s: float = 0.0,
+    margin_m: float = 0.0,
+    v_max: float = math.inf,
+    resp: ChairResponse = MIB_LOW,
+) -> float:
+    """A command that comes down smoothly toward a fence: allowed_speed with nothing faster in
+    flight and the in-flight time longer by in_flight_window and RAMP_LAG_S. Clamped by
+    allowed_speed alone, a command stays at full speed until the twists in flight (all at full
+    speed) leave no v that fits, then drops to 0 (from 0.15 m/s: over the last 5 cm before the
+    8.6 cm they need), and the chair stops wherever its real braking takes it. Under this ramp the
+    command falls ahead of the clamp, so the twists in flight stay near it and the clamp keeps a
+    speed to the end. Not a bound on its own: use it under allowed_speed, never in place of it."""
+    age = float(odom_age_s)
+    lead = in_flight_window(age, resp) + RAMP_LAG_S
+    return allowed_speed(remaining_m, age + lead, 0.0, margin_m, v_max, resp)

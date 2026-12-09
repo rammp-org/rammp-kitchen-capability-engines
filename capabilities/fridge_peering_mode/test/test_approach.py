@@ -588,11 +588,15 @@ def test_drive_in_the_arm_rides_with_the_chair_to_the_pre_grasp_distance():
 
 def test_drive_in_stops_short_of_contact_even_at_full_stick():
     # the ride check stops it short (b_stop 6 cm) of the pre-grasp distance (10 cm): never past it,
-    # the fence's margin kept, never ready
-    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, 0.03)
+    # the fence's margin kept; never ready when the grab reaches only from 8 cm (b_need)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, 0.03, b_need=0.08)
     rows = drive(d, lambda t: (0.0, 1.0), 6.0, profile=2)
     assert max(b for _, b, *_ in rows) <= 0.06 - ap.cf.MARGIN_COLLISION_M + 0.005
     assert rows[-1][4].at_fence and not any(r[4].ready for r in rows)
+    # the grab reaching from 2 cm: stopped at the contact fence, Grab ready (twin 12-08)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, 0.03, b_need=0.02)
+    rows = drive(d, lambda t: (0.0, 1.0), 6.0, profile=2)
+    assert rows[-1][4].ready and not rows[-1][4].at_fence
 
 
 @pytest.mark.parametrize(
@@ -681,10 +685,134 @@ def test_drive_in_never_overshoots_the_pre_grasp_distance_on_the_mib(b_ready, pr
 
 def test_drive_in_contact_fence_on_the_mib():
     # contact 6 cm ahead, the pre-grasp distance past it: stops MARGIN_COLLISION_M short of contact
+    # (the grab reaching only from 8 cm: never ready)
     from test_chair_fence import Mib
 
     for last in [*range(0, 60, 3), None]:
-        d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, P.grab_ready)
+        d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, P.grab_ready, b_need=0.08)
         rows = drive_mib(d, lambda t: (0.0, 1.0), 6.0, Mib(), 2, last)
         assert max(r[1] for r in rows) <= 0.06 - cf.MARGIN_COLLISION_M + 1e-9
     assert rows[-1][3].at_fence and not any(r[3].ready for r in rows)
+
+
+# ------------------------------------------------------------------ the drive-in ramp (twin 12-08)
+# The twin, 12-08 (rammp-demo-evidence 2026-12-08-shelf-view-twin/22-chair-e84d68c): contact 34
+# cm, stop 31 cm, the grab reaching from 12 cm, full stick (0.15 m/s). The clamp alone held 0.15 m/s
+# until the twists in flight left no speed that fits, then cut to 0 at 23.4 cm; the twin's chair
+# stopped at 25.6, short of Grab ready's 28, the fence latched: "Can't get closer", never ready.
+
+# the chair: a first-order lag on the MIB's twist, its decel capped, behind a dead time (the MIB's
+# pipeline and the wheels' lag), the MIB's 300 ms twist timeout; odometry 20 ms old
+BRIEF = {"tau": 0.25, "dead": 0.37, "decel": 0.4, "accel": 0.5}  # slower than chair_fence's model
+TWIN = {"tau": 0.05, "dead": 0.10, "decel": 0.5, "accel": 0.5}  # quicker: braked 0.14 m/s in 2 cm
+PLANT_DT = 0.002
+
+
+def drive_plant(d, stick, seconds, plant, odom_lag=0.02, last_tick=None, stale=None):
+    """ChairDrive on a first-order chair (`plant`), a twist every 50 ms, none after `last_tick`;
+    odometry odom_lag s old, frozen over `stale` (t0, t1). Returns (rows of (t, x, v, tick),
+    where the chair came to rest, the time it came to rest)."""
+    t, x, v, k, tick = 0.0, 0.0, 0.0, 0, 0
+    past, sent, rows, frozen = [(0.0, 0.0)], [], [], None
+    per_tick = round(cf.TWIST_PERIOD_S / PLANT_DT)
+    while t < seconds:
+        if k % per_tick == 0 and (last_tick is None or tick <= last_tick):
+            xo = next(xs for ts, xs in reversed(past) if ts <= t - odom_lag + 1e-9) if t else 0.0
+            age = odom_lag
+            if stale and stale[0] <= t < stale[1]:
+                frozen = frozen or (xo, t - odom_lag)
+                xo, age = frozen[0], t - frozen[1]
+            tk = d.tick(cf.TWIST_PERIOD_S, stick(t), 0, (xo, 0.0, 0.0), age)
+            sent.append((t, tk.v))
+            rows.append((t, x, v, tk))
+            tick += 1
+        # the MIB's target: the last twist `dead` s ago, 0 once it is TWIST_TIMEOUT_S old
+        u = next(
+            (c if t - plant["dead"] - ts < cf.TWIST_TIMEOUT_S else 0.0
+             for ts, c in reversed(sent) if ts <= t - plant["dead"]),
+            0.0,
+        )  # fmt: skip
+        a = (u - v) / plant["tau"]
+        cap = plant["decel"] if abs(u) < abs(v) else plant["accel"]
+        v += max(-cap, min(cap, a)) * PLANT_DT
+        x += v * PLANT_DT
+        t += PLANT_DT
+        k += 1
+        past.append((t, x))
+        if len(past) > 400:
+            del past[:200]
+    t_rest = max((r[0] for r in rows if abs(r[2]) >= 2e-3), default=0.0)
+    return rows, x, t_rest
+
+
+def fence_of(b_stop, b_ready):
+    return min(b_ready - ap.READY_MARGIN_M, b_stop - cf.MARGIN_COLLISION_M)
+
+
+@pytest.mark.parametrize("plant", [BRIEF, TWIN], ids=["brief", "twin"])
+@pytest.mark.parametrize("b_stop", [0.34, math.inf], ids=["contact34", "nocontact"])
+def test_drive_in_eases_into_its_stop_and_offers_grab(plant, b_stop):
+    # one push from rest at full stick: at rest within about a centimetre of the nearer fence, never
+    # past it, Grab ready (the twin: 5 cm short, never ready)
+    d = ap.ChairDrive((0.0, 0.0, 0.0), b_stop, 0.31, P.grab_ready, b_need=0.12)
+    rows, x, t_rest = drive_plant(d, lambda t: (0.0, 1.0), 8.0, plant)
+    fence = fence_of(b_stop, 0.31)
+    assert max(r[1] for r in rows) <= fence + 1e-3  # odometry's 20 ms: under a millimetre
+    assert fence - x < 0.012, f"{(fence - x) * 1000:.1f} mm short"
+    assert t_rest < 6.0
+    last = rows[-1][3]
+    assert last.ready and not last.at_fence and last.v == 0.0
+    # the command comes down under the clamp: no step from cruise to 0
+    cmds = [r[3].v for r in rows]
+    top = cmds.index(max(cmds))
+    falls = [a - b for a, b in zip(cmds[top:], cmds[top + 1 :], strict=False)]
+    assert max(falls) < 0.02  # before: 0.066 (BRIEF), 0.044 (TWIN)
+
+
+def test_drive_in_contact_before_the_grab_reaches_is_never_ready():
+    # contact at 10 cm (fence 7 cm), the grab reaching only from 20 cm: stops at the fence, never
+    # ready; held, then let go: the fence message, never "push to drive closer"
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.10, 0.31, P.grab_ready, b_need=0.20)
+    rows, x, _ = drive_plant(d, lambda t: (0.0, 1.0) if t < 5.0 else None, 8.0, BRIEF)
+    assert max(r[1] for r in rows) <= fence_of(0.10, 0.31) + 1e-3
+    assert not any(r[3].ready for r in rows)
+    held = [r[3] for r in rows if 4.0 < r[0] < 5.0]
+    let_go = [r[3] for r in rows if r[0] > 5.5]
+    assert all(tk.at_fence and tk.v == 0.0 for tk in held + let_go)
+
+
+def test_drive_in_let_go_at_a_fence_stays_ready_and_a_new_push_creeps_on():
+    # stopped at the contact fence 6 cm in (the grab reaching from 2 cm): ready held and let go;
+    # pushed again it may creep on, each twist still safe as the last, and is ready again
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.34, 0.31, P.grab_ready, b_need=0.12)
+
+    def stick(t):
+        return (0.0, 1.0) if t < 6.0 or 7.0 <= t < 10.0 else None
+
+    rows, x, _ = drive_plant(d, stick, 12.0, TWIN)
+    for lo, hi in ((5.5, 6.0), (6.5, 7.0), (11.5, 12.0)):
+        assert all(r[3].ready for r in rows if lo < r[0] < hi), (lo, hi)
+    assert max(r[1] for r in rows) <= fence_of(0.34, 0.31) + 1e-3
+
+
+@pytest.mark.parametrize("b_stop, b_ready", [(0.34, 0.31), (math.inf, 0.31), (0.10, 0.31)])
+def test_drive_in_node_dies_at_the_worst_tick_with_stale_odometry(b_stop, b_ready):
+    # the node's last twist at every tick, alone or after odometry froze for the loop's stale
+    # limit: the chair may overrun its fence by less than the fence's margin (never past contact
+    # or the pre-grasp distance). On BRIEF, slower than chair_fence's model: the ramp's lead
+    # covers it
+    fence = fence_of(b_stop, b_ready)
+    hard = min(b_stop, b_ready)
+    worst = -math.inf
+    for last in range(10, 110, 2):
+        d = ap.ChairDrive((0.0, 0.0, 0.0), b_stop, b_ready, P.grab_ready, b_need=0.0)
+        _, x, _ = drive_plant(d, lambda t: (0.0, 1.0), 8.0, BRIEF, last_tick=last)
+        worst = max(worst, x)
+        t1 = last * cf.TWIST_PERIOD_S
+        d = ap.ChairDrive((0.0, 0.0, 0.0), b_stop, b_ready, P.grab_ready, b_need=0.0)
+        _, x, _ = drive_plant(
+            d, lambda t: (0.0, 1.0), 8.0, BRIEF, last_tick=last, stale=(t1 - 0.24, t1 + 0.1)
+        )
+        worst = max(worst, x)
+    assert worst < hard, f"{(worst - hard) * 1000:.1f} mm past {hard}"
+    assert worst - fence < hard - fence

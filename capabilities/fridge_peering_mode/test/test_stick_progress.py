@@ -216,3 +216,33 @@ def test_shelf_view_choosing_and_let_go_with_the_stick_held(stick, buttons):
     io = FakeIo(stick=stick, buttons=buttons, limit=HELD_S + 10.0)
     sv.ShelfView(FakeViews(), io, sv.Settings()).run()
     assert io.t >= HELD_S and gaps(io, 0.0, io.t) <= MAX_GAP_S
+
+
+def drive_screen(tk):
+    return bf.ApproachViews._drive_screen(None, CAN, tk, ap.SideHold(ap.ApproachParams()), 0.0)
+
+
+def test_drive_in_screen_at_a_fence_never_says_push_to_drive_closer():
+    # twin 12-08: "Can't get closer / Stop here." held, then "Push the joystick to drive closer"
+    # once let go. Stopped at a fence: Grab ready where the grab reaches, else the fence message,
+    # and how much closer a new push may get
+    tk = ap.DriveTick(0.0, 0.30, 0.01, True, False, "", closer=0.02)
+    s = drive_screen(tk)
+    assert s.message == "Grab ready" and bf.GRAB in s.buttons and "2 cm closer" in s.panel
+    s = drive_screen(ap.DriveTick(0.0, 0.30, 0.01, True, False, ""))
+    assert s.panel == "Grab ready: press Grab to pick up the can."
+    s = drive_screen(ap.DriveTick(0.0, 0.05, 0.26, False, True, "", closer=0.012))
+    assert s.message == "Stopped short of the can" and "1 cm closer" in s.panel
+    assert bf.GRAB not in s.buttons
+    s = drive_screen(ap.DriveTick(0.0, 0.05, 0.26, False, True, ""))
+    assert s.message == "Can't get closer to the can" and s.panel == "Stop here."
+    # a drive-in held at contact short of the grab's reach (b_need 20 cm), then let go
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.10, 0.31, 0.03, b_need=0.20)
+    x = 0.0
+    for k in range(200):
+        stick = (0.0, 1.0) if k < 120 else None
+        tk = d.tick(0.05, stick, 0, (x, 0.0, 0.0), 0.02)
+        x += tk.v * 0.05  # a chair that does what it's told
+        if tk.at_fence:
+            assert "Push the joystick to drive closer" not in drive_screen(tk).panel
+    assert tk.at_fence and not tk.ready

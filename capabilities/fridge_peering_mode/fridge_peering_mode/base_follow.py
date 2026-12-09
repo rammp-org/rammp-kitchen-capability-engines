@@ -1767,10 +1767,21 @@ class ApproachViews:
         from .shelf_view import Screen
 
         name = item.cls.capitalize()
+        # stopped at a fence, a new push may still creep on: say how far (never a plain "push to
+        # drive closer" under "Can't get closer")
+        cm = max(1, round(tk.closer * 100)) if tk.closer >= 0.005 else 0
         if tk.ready:
-            msg, panel = "Grab ready", f"Grab ready: press Grab to pick up the {item.cls}."
+            msg, panel = (
+                "Grab ready",
+                f"Grab ready: press Grab to pick up the {item.cls}."
+                + (f" A new push gets up to {cm} cm closer." if cm else ""),
+            )
         elif tk.at_fence:
-            msg, panel = f"Can't get closer to the {item.cls}", "Stop here."
+            if cm:
+                msg = f"Stopped short of the {item.cls}"
+                panel = f"Let go and push again to get up to {cm} cm closer."
+            else:
+                msg, panel = f"Can't get closer to the {item.cls}", "Stop here."
         elif tk.to_go > 0.0:
             msg = f"Drive forward: {tk.to_go * 100:.0f} cm"
             panel = f"Push the joystick to drive closer to the {item.cls}."
