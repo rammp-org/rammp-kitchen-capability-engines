@@ -186,7 +186,8 @@ DIRECT_PATH_STANDOFF_M = 0.12  # the replay stops this far short of the grasp po
 DIRECT_PATH_CAN = (1.043, -0.006, 0.306)
 # the wrist levelled between these fractions of the guided route (offline from run 7's look-at:
 # from the start J4 met its limit at 22%; 0.5-0.8 solves with at most 1.7 deg a 5 mm knot, J6 42)
-DIRECT_LEVEL_FROM, DIRECT_LEVEL_TO = 0.5, 0.8
+DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN = 0.3, 0.3  # the guided joints to 30%; level over 30% more
+DIRECT_KNOT_JUMP_DEG = 10.0  # a 5 mm knot turning a joint more than this: a flip, not this route
 DIRECT_CORRECT_M = 0.015
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
@@ -947,44 +948,60 @@ class ApproachViews:
         tools = lv.cameras(path_q) @ T_cam_G
         m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - DIRECT_PATH_STANDOFF_M)))
         pts = np.vstack([T_look[:3, 3], tools[:m, :3, 3], p_t])
-        R_j = (lv.cameras(np.asarray([DIRECT_START_Q], dtype=float)) @ T_cam_G)[0][:3, :3]
-        z, z_h = R_j[:, 2], np.array([R_j[0, 2], R_j[1, 2], 0.0])
-        z_h /= np.linalg.norm(z_h)
-        axis = np.cross(z, z_h)
-        ang = math.asin(min(1.0, float(np.linalg.norm(axis))))
-        R_lvl = (
-            Rotation.from_rotvec(axis / np.linalg.norm(axis) * ang).as_matrix() @ R_j
-            if ang > 1e-6
-            else R_j
-        )
         seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
         s_all = np.r_[0.0, np.cumsum(seg)]
         total = float(s_all[-1])
-        n_k = max(2, int(math.ceil(total / CARRY_KNOT_M)))
+        pq = np.vstack([q0, path_q[:m], path_q[m - 1]])  # the guided joints at pts
+
+        def pq_at(sk):
+            return np.array([np.interp(sk, s_all, pq[:, i]) for i in range(pq.shape[1])])
+
+        def rolled(R):  # turned about the tool's z until its x is level (Alex's first jog: x level)
+            z, x = R[:, 2], R[:, 0]
+            h = np.cross(np.array([0.0, 0.0, 1.0]), z)
+            h /= np.linalg.norm(h)
+            h = h if float(x @ h) >= 0.0 else -h
+            ang = math.atan2(float(np.cross(x, h) @ z), float(x @ h))
+            return Rotation.from_rotvec(z * ang).as_matrix() @ R
+
+        # run 8: levelling the pitch too took the elbow onto the lap; Alex's twisted wrist is its
+        # roll. Up to DIRECT_LEVEL_FROM of the way the guided path's own joints; from there the
+        # guided tool's orientation rolled level over the next DIRECT_ROLL_SPAN of the rest, the
+        # chain's local IK every 5 mm seeded on the guided joints' own step. Offline from run 8's
+        # look-at: clears the chair and its user (2 knots over 5 deg, at most 6.1)
+        j = max(1, min(int(np.searchsorted(s_all, DIRECT_LEVEL_FROM * total)), m))
+        knots = [(0.0, q0.copy())]
+        for i in range(1, j + 1):
+            prev = knots[-1][1]
+            knots.append((float(s_all[i]), prev + _wrapped(np.asarray(pq[i]) - prev)))
+        q = knots[-1][1].copy()
+        s0 = float(s_all[j])
         from scipy.spatial.transform import Slerp
 
-        turn = Slerp([0.0, 1.0], Rotation.from_matrix([T_look[:3, :3], R_lvl]))
         T_G_cam = geo.invert_transform(T_cam_G)
-        knots, q, why = [(0.0, q0.copy())], q0.copy(), ""
+        n_k = max(2, int(math.ceil((total - s0) / CARRY_KNOT_M)))
+        why, sp = "", s0
         for k in range(1, n_k + 1):
-            sk = total * k / n_k
-            p_k = np.array([np.interp(sk, s_all, pts[:, j]) for j in range(3)])
-            f = (sk / total - DIRECT_LEVEL_FROM) / (DIRECT_LEVEL_TO - DIRECT_LEVEL_FROM)
-            R_k = turn(min(1.0, max(0.0, f))).as_matrix()
-            got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, q)
+            sk = s0 + (total - s0) * k / n_k
+            p_k = np.array([np.interp(sk, s_all, pts[:, jj]) for jj in range(3)])
+            R_p = (lv.cameras(pq_at(sk)[None])[0] @ T_cam_G)[:3, :3]
+            f = min(1.0, (sk - s0) / max(1e-6, (total - s0) * DIRECT_ROLL_SPAN))
+            R_k = Slerp([0.0, 1.0], Rotation.from_matrix([R_p, rolled(R_p)]))(f).as_matrix()
+            seed = q + (pq_at(sk) - pq_at(sp))
+            got_q, gwhy = lv.goal(geo.make_transform(R_k, p_k) @ T_G_cam, seed)
             if got_q is None:
                 why = f"no local IK {sk / total:.0%} of the way ({gwhy})"
                 break
             got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
             jump = np.abs(got_q - q)
-            if math.degrees(float(jump.max())) > CARRY_KNOT_JUMP_DEG:
+            if math.degrees(float(jump.max())) > DIRECT_KNOT_JUMP_DEG:
                 why = (
                     f"J{int(jump.argmax()) + 1} jumps {math.degrees(float(jump.max())):.0f} deg "
                     f"{sk / total:.0%} of the way"
                 )
                 break
             knots.append((sk, got_q))
-            q = got_q
+            q, sp = got_q, sk
         log.info(
             f"direct: the guided route, level: {total * 100:.0f} cm through {m} of the path's "
             f"{len(path_q)} knots to the grasp point" + (f": {why}" if why else "")
@@ -998,7 +1015,16 @@ class ApproachViews:
             log.warning(why)
             self._refused(why)
             return None
-        replay = line_joint_path(knots, q0, DIRECT_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+        # paced knot by knot (offline: one uniform pace stretched it all to 54 s for its two fast
+        # knots by the wrist's singularity): each stretch the time its slower limit needs
+        a_k = np.array([k[0] for k in knots])
+        q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
+        dt_k = np.maximum(
+            np.diff(a_k) / DIRECT_SPEED_MPS,
+            np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / CARRY_JOINT_SPEED_RAD_S,
+        )
+        u_k = np.r_[0.0, np.cumsum(dt_k)]
+        replay = timed_path(q_k, u_k, max(1.0, 1.875 * float(u_k[-1])))
         with self._labelled("line", "direct: the guided route, level"):
             v._execute(replay, "direct: the guided route, level", speed_scale=1.0)
         q1 = np.asarray(arm.raw_joints(), dtype=float)
