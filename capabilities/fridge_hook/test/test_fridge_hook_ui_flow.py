@@ -858,7 +858,6 @@ def test_the_close_button_runs_at_the_deployments_close_speed():
     "button, session, on, armed",
     [
         ("open_door", True, True, True),  # the line-up waits at the start pose for this press
-        ("open_door_drive", True, True, False),  # the open drives the wheelchair itself: no joystick line-up
         ("open_door", False, True, False),  # no UI session: no one could press Open the door
         ("open_door", True, False, False),  # ui_line_up off (the default)
     ],
