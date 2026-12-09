@@ -26,8 +26,8 @@ fridge moves the plane toward the robot: the error is to the safe side (more bac
 
 odom3d's front is biased (85-417 mm toward the robot, its centre toward the hinge: see
 front_measure.py), so shelf view no longer moves on it: a run measures its own front
-(front_measure.FrontMeasure) and uses odom3d's fridge only for its 2D box (where to look for the
-fridge's face) and, when nothing better is seen, its lateral centre (prior()). While a run holds a
+(front_measure.FrontMeasure) and uses odom3d's fridge only in that front's report (prior()): not
+its 2D box, not its lateral centre (74-195 mm toward the hinge). While a run holds a
 front, that front is the one published as TF (hold_for_run).
 
 Node-level, not per action (the plane is wanted between actions and in RViz): its subscription,

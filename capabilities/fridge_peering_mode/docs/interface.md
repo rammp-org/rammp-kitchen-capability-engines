@@ -157,7 +157,7 @@ Frames: /ee_state reports driver_ee_frame (the flange); camera_frame (the wrist 
 | `up_axis`             | `"+z"`                               |
 | `scene_forward_axis`  | `"+x"`                               |
 
-The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the best front_class object (has_pose, score >= front_min_score) on front_detections_topic, its front plane: level normal front_normal ("robot_forward": scene_forward_axis of base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s (s) old. With front_source odom3d_unsafe, a run averages up to front_hold_frames estimates seen within front_hold_wait_s (s) and holds that; otherwise odom3d's fridge only gives the depth cross-check's 2D box and, failing better, the front's lateral centre.
+The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the best front_class object (has_pose, score >= front_min_score) on front_detections_topic, its front plane: level normal front_normal ("robot_forward": scene_forward_axis of base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s (s) old. With front_source odom3d_unsafe, a run averages up to front_hold_frames estimates seen within front_hold_wait_s (s) and holds that; otherwise odom3d's fridge is only reported beside the measured front.
 
 | Name                     | Default                           |
 | ------------------------ | --------------------------------- |
@@ -176,24 +176,25 @@ The fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3
 | `front_hold_frames`      | `5`                               |
 | `front_hold_wait_s`      | `3.0`                             |
 
-The front a run holds (front_measure.py). front_source "sam3_checked": one SAM 3 Detect on scene_color_topic with the fridge, door and interior prompts, lifted with the registered depth (scene_depth_topic) of its stamp: the door taken out, the 5th percentile of the fridge's points along forward (door closed: its face + front_door_face_ahead_m, m), cross-checked by the level plane facing the robot (the cabinet's face frame) in front_check_frames depth frames inside odom3d's 2D box (yaw within front_check_yaw_deg of forward, deg) + front_check_plane_ahead_m (m); more than front_max_disagreement_m (m) apart, or either failing, refuses the run with nothing moved. The front's normal is forward; its width and height the fridge's fridge_width_m x fridge_height_m (m, the ARCTIC CHEF's body, taped). "odom3d_unsafe": odom3d's box front as before (85-417 mm toward the robot on the chair: only for a fridge the arm can't reach).
+The front a run holds (front_measure.py). front_source "sam3_checked": one SAM 3 Detect on scene_color_topic with the fridge, door and interior prompts, lifted with the registered depth (scene_depth_topic) of its stamp: the door taken out, the 5th percentile of the fridge's points along forward (door closed: its face + front_door_face_ahead_m, m), cross-checked by the level plane facing the robot (the cabinet's face frame) in front_check_frames depth frames, looked for only round SAM 3's fridge and never on its door (yaw within front_check_yaw_deg of forward, deg) + front_check_plane_ahead_m (m); more than front_max_disagreement_m (m) apart, or either failing, refuses the run with nothing moved. The front's normal is forward; its width and height the fridge's fridge_width_m x fridge_height_m (m, the ARCTIC CHEF's body, taped). Its lateral centre: door open, the middle of the opening's rim (the interior's outline cast onto the front plane, both sides, where the body's face is seen beside it); door closed, the middle of the door's face edges. It is checked by the body's outer edge on the side away from the door (door open) or by each door edge (closed), + or - fridge_width_m / 2; more than front_max_lateral_disagreement_m (m) apart, or no check, refuses the run with nothing moved. The report (`front.measured` in the result) has `lateral_m`, `lateral_from` (`opening`, `door`), `lateral_checks_m`, `lateral_gap_mm`, `edges_m` and `odom3d_lateral_m`. "odom3d_unsafe": odom3d's box front as before (85-417 mm toward the robot on the chair: only for a fridge the arm can't reach).
 
-| Name                        | Default                             |
-| --------------------------- | ----------------------------------- |
-| `front_source`              | `"sam3_checked"`                    |
-| `scene_color_topic`         | `"/scene_camera/color/image_raw"`   |
-| `scene_depth_topic`         | `"/scene_camera/depth/image_raw"`   |
-| `scene_camera_info_topic`   | `"/scene_camera/color/camera_info"` |
-| `front_fridge_prompt`       | `"refrigerator"`                    |
-| `front_door_prompt`         | `"refrigerator door"`               |
-| `front_interior_prompt`     | `"refrigerator interior"`           |
-| `front_door_face_ahead_m`   | `0.0505`                            |
-| `front_check_plane_ahead_m` | `0.055`                             |
-| `front_check_frames`        | `15`                                |
-| `front_check_yaw_deg`       | `5.0`                               |
-| `front_max_disagreement_m`  | `0.03`                              |
-| `fridge_width_m`            | `0.4477`                            |
-| `fridge_height_m`           | `0.8262`                            |
+| Name                               | Default                             |
+| ---------------------------------- | ----------------------------------- |
+| `front_source`                     | `"sam3_checked"`                    |
+| `scene_color_topic`                | `"/scene_camera/color/image_raw"`   |
+| `scene_depth_topic`                | `"/scene_camera/depth/image_raw"`   |
+| `scene_camera_info_topic`          | `"/scene_camera/color/camera_info"` |
+| `front_fridge_prompt`              | `"refrigerator"`                    |
+| `front_door_prompt`                | `"refrigerator door"`               |
+| `front_interior_prompt`            | `"refrigerator interior"`           |
+| `front_door_face_ahead_m`          | `0.0505`                            |
+| `front_check_plane_ahead_m`        | `0.055`                             |
+| `front_check_frames`               | `15`                                |
+| `front_check_yaw_deg`              | `5.0`                               |
+| `front_max_disagreement_m`         | `0.03`                              |
+| `front_max_lateral_disagreement_m` | `0.03`                              |
+| `fridge_width_m`                   | `0.4477`                            |
+| `fridge_height_m`                  | `0.8262`                            |
 
 The wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none).
 

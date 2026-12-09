@@ -129,8 +129,11 @@ PARAMS = {
     # front_check_plane_ahead_m (m); more than front_max_disagreement_m (m)
     # apart, or either failing, refuses the run with nothing moved. The front's normal is
     # forward; its width and height the fridge's fridge_width_m x fridge_height_m (m, the
-    # ARCTIC CHEF's body, taped). "odom3d_unsafe": odom3d's box front as before (85-417 mm toward
-    # the robot on the chair: only for a fridge the arm can't reach)
+    # ARCTIC CHEF's body, taped). Its lateral centre: the middle of the opening's rim (door
+    # open) or of the door's edges (closed), checked by the body's outer edge away from the door
+    # (or each door edge) + or - fridge_width_m / 2; more than front_max_lateral_disagreement_m
+    # (m) apart, or no check, refuses the run too. "odom3d_unsafe": odom3d's box front as
+    # before (85-417 mm toward the robot on the chair: only for a fridge the arm can't reach)
     "front_source": "sam3_checked",
     "scene_color_topic": "/scene_camera/color/image_raw",
     "scene_depth_topic": "/scene_camera/depth/image_raw",
@@ -143,6 +146,7 @@ PARAMS = {
     "front_check_frames": 15,
     "front_check_yaw_deg": 5.0,
     "front_max_disagreement_m": 0.03,
+    "front_max_lateral_disagreement_m": 0.03,
     "fridge_width_m": 0.4477,
     "fridge_height_m": 0.8262,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the
@@ -509,6 +513,7 @@ def _problems(cfg) -> list[str]:
         "unwind_max_rad",
         "feed_live_max_age_s",
         "front_max_disagreement_m",
+        "front_max_lateral_disagreement_m",
         "fridge_width_m",
         "fridge_height_m",
     ):

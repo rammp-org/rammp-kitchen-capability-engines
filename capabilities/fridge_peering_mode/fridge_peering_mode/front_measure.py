@@ -24,15 +24,35 @@ rammp-demo-evidence 2026-12-08-fridge-front-estimator, errors of the held front 
 The front: SAM 3's, if the depth plane is within front_max_disagreement_m of it; else, or if
 either fails, none (the run is refused). Its normal is the robot's forward axis, level: no yaw is
 fitted (a free yaw fits the door or a wall; forward was within 0.8-3.3 deg of the truth). Its
-lateral centre comes from the interior's pixels (door open), else the door's (closed), else
-odom3d's box; its height centre from SAM 3's points within FACE_BAND_M of the front; its width
-and height are the fridge's known dims (fridge_width_m, fridge_height_m), not measured.
+height centre comes from SAM 3's points within FACE_BAND_M of the front; its width and height are
+the fridge's known dims (fridge_width_m, fridge_height_m), not measured.
+
+Its lateral centre places the fridge's side walls and cabinet in every clearance check, so it is
+measured from edges, both sides, and checked like the front:
+
+  door open    the middle of the opening's rim: the interior's outline, row by row, cast onto the
+               front plane (rim_edges). What is seen through a hole lies behind it, so its outline
+               is its rim on both sides, whichever inside wall the camera can't see. A side counts
+               in a row only where the body's face is seen beside the outline (not where the door
+               hides it). Checked by the body's outer edge on the side away from the door (the
+               face round the opening, its points within BODY_NEAR_M of the front) + or -
+               fridge_width_m / 2.
+  door closed  the middle of the door's face edges (its points on the face plane, largest part).
+               Checked by each edge + or - fridge_width_m / 2: the door is the fridge's width.
+
+More than front_max_lateral_disagreement_m between the centre and a check, or no check, refuses
+the run; there is no fallback (odom3d's centre is 74-195 mm toward the hinge). The earlier centre,
+the 8-92 percentile middle of the interior's points, was +67 mm toward the hinge in the twin
+(chair's park, door at 95 deg): the scene camera, 0.6 m to the right, sees the left inside wall
+whole and none of the right one, and the right half of the back wall is behind the carcass, so
+88% of the points lie left of centre. The door's points (closed) were -22 mm: the near side has
+more pixels per metre.
 
 SAM 3's label image gives each pixel to one mask, the higher score winning where masks overlap: a
 lower-scored mask loses its overlap (a duplicate, or the door under the fridge's mask, can be left
 with no pixels at all). So a region is the union of every mask of its role, and a mask left with
 under LOST_FRAC of its box also takes the fridge's pixels inside its box (the door to take out,
-the interior for the lateral centre).
+the interior for the opening's rim).
 
 Pure (numpy, cv2) above FrontMeasure, which is the ROS side.
 """
@@ -59,10 +79,14 @@ DOOR_DILATE_PX = 2  # the door's pixels grown by this (5 x 5) before they are re
 DOOR_ERODE_PX = 4  # the closed door's pixels shrunk by this (9 x 9): its face only
 NEAR_PCT, NEAR_BAND_M = 30.0, 0.6  # SAM 3 points kept within this of this percentile's range
 FRONT_PCT = 5.0  # the front: this percentile of the points' offsets along forward
-EXTENT_PCT = (8.0, 92.0)  # a centre: the middle of these percentiles
+EXTENT_PCT = (8.0, 92.0)  # the height centre: the middle of these percentiles
 FACE_BAND_M = 0.05  # the height centre: from the points this close behind the front (not the top)
 MIN_POINTS = 200  # depth points a SAM 3 estimate needs
-MIN_CENTRE_POINTS = 300  # ... a lateral centre from the interior or the door
+MIN_CENTRE_POINTS = 300  # ... the height centre from the front face
+EDGE_ROWS = (0.15, 0.85)  # an edge: from the image rows of this part of its region's height
+EDGE_MIN_ROWS = 15  # image rows an edge needs
+BODY_NEAR_M = (-0.02, 0.03)  # the body's front face: points this near the front plane (m, + = in)
+RIM_SEEK_PX = 6  # the opening's rim is seen in a row if the face is this near its outline (px)
 Z_RANGE = (0.15, 4.0)  # usable depth, m
 FRAME_REACH_M = 0.12  # the depth plane's ROI: SAM 3's fridge grown by this (the face frame)
 PLANE_STRIDE = 2  # px
@@ -141,6 +165,25 @@ def _shrink(mask, r):
     return cv2.erode(mask.astype(np.uint8), k).astype(bool)
 
 
+def _parts(mask, keep):
+    """The 8-connected parts of `mask` for which keep(part mask) is true, as one mask."""
+    count, lab = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+    out = np.zeros(mask.shape, bool)
+    for i in range(1, count):
+        part = lab == i
+        if keep(part):
+            out |= part
+    return out
+
+
+def _largest(mask):
+    """`mask`'s largest 8-connected part."""
+    count, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    if count < 2:
+        return mask.astype(bool)
+    return lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+
+
 def box_mask(box, shape, pad=0.0):
     """Pixels inside box (x0, y0, x1, y1), grown by `pad` of its size on each side."""
     x0, y0, x1, y1 = (float(v) for v in box)
@@ -161,6 +204,113 @@ def _inside(a, b):
 def _mid(x):
     lo, hi = np.percentile(x, EXTENT_PCT)
     return float((lo + hi) / 2.0)
+
+
+# ------------------------------------------------------------------ edges: the lateral centre
+
+
+def cast(u, v, K, T_S_cam, n, offset):
+    """(k, 3) points in S where the rays of pixels (u, v) (pixel coordinates, centres at
+    integers) cross the plane n . p = offset; NaN where a ray doesn't reach it."""
+    K, T = np.asarray(K, dtype=float), np.asarray(T_S_cam, dtype=float)
+    u, v = np.asarray(u, dtype=float), np.asarray(v, dtype=float)
+    d = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u)], -1)
+    d = d @ T[:3, :3].T
+    o = T[:3, 3]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (float(offset) - float(o @ n)) / (d @ n)
+    t[~(t > 0)] = np.nan
+    return o + t[:, None] * d
+
+
+def _edge_rows(mask):
+    """The image rows of EDGE_ROWS of the mask's height that hold any of its pixels."""
+    rows = np.nonzero(mask.any(1))[0]
+    if not len(rows):
+        return rows
+    lo, hi = rows[0], rows[-1]
+    keep = (rows >= lo + EDGE_ROWS[0] * (hi - lo)) & (rows <= lo + EDGE_ROWS[1] * (hi - lo))
+    return rows[keep]
+
+
+@dataclass(frozen=True)
+class Edges:
+    """A region's left and right edges along a (m, None: under EDGE_MIN_ROWS rows)."""
+
+    left: float | None
+    right: float | None
+    rows: int
+
+    @property
+    def centre(self):
+        return None if self.left is None else (self.left + self.right) / 2.0
+
+    @property
+    def width(self):
+        return None if self.left is None else self.left - self.right
+
+
+def _edges(left, right):
+    """Edges from each row's leftmost and rightmost a (NaN: not seen in that row): the median
+    over the rows that saw it; an edge seen in under EDGE_MIN_ROWS rows is none (both are)."""
+    left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+    left, right = left[np.isfinite(left)], right[np.isfinite(right)]
+    rows = min(len(left), len(right))
+    if rows < EDGE_MIN_ROWS:
+        return Edges(None, None, int(rows))
+    return Edges(float(np.median(left)), float(np.median(right)), int(rows))
+
+
+def rim_edges(mask, P, K, T_S_cam, axes, offset) -> Edges:
+    """The rim of a hole in the front plane n . p = offset (the fridge's opening), from the
+    pixels seen through it (`mask`, the interior): in each row of its middle rows, the outer
+    borders of its outermost pixels cast onto the plane. Whatever is seen through a hole lies
+    behind it, so its outline on the image is its rim, both sides, even where an inside wall is
+    hidden; the rim pixels' depth (the far wall's, or a mix) isn't used. A side counts in a row
+    only where the face round the hole is seen there (a point of P, (rows, cols, 3) in S, within
+    BODY_NEAR_M of the plane within RIM_SEEK_PX of it): where the door, or anything in front,
+    hides the rim, the outline there is its silhouette, not the rim."""
+    n, a, _ = axes
+    rows = _edge_rows(mask)
+    if not len(rows):
+        return Edges(None, None, 0)
+    m = mask[rows]
+    first = m.argmax(1)
+    last = m.shape[1] - 1 - m[:, ::-1].argmax(1)
+    with np.errstate(invalid="ignore"):
+        s = P[rows] @ n
+        near = (s >= offset + BODY_NEAR_M[0]) & (s <= offset + BODY_NEAR_M[1])
+    cols = np.arange(m.shape[1])[None, :]
+    out, raw = [], []
+    for c, step in ((first, -1), (last, 1)):
+        win = near & (np.abs(cols - c[:, None]) <= RIM_SEEK_PX)
+        at = s[np.arange(len(rows)), c]
+        seen = win.any(1) & ~(at < offset + BODY_NEAR_M[0])  # not on something in front of it
+        # cast on the face's own depth next to the outline (its outer side where seen), not on
+        # the front's offset: an error in that (bleed onto the cabinet) doesn't move the rim
+        beside = win & ((cols - c[:, None]) * step >= 0)
+        face = s[beside] if beside.any() else s[win]
+        plane = float(np.median(face)) if len(face) else float(offset)
+        aa = cast(c + 0.5 * step, rows, K, T_S_cam, n, plane) @ a
+        raw.append(aa.copy())
+        aa[~seen] = np.nan
+        out.append(aa)
+    if np.nanmedian(raw[0] - raw[1]) < 0:  # the image's left is the robot's right (rolled)
+        out = out[::-1]
+    return _edges(*out)
+
+
+def face_edges(P, mask, axes) -> Edges:
+    """A face's outer edges from its points: P (rows, cols, 3) in S, `mask` the pixels on the
+    face. In each row of its middle rows, the farthest left and right a; the median over rows.
+    Points, not casts: where a side of the box is seen too, its points have the edge's a."""
+    _, a, _ = axes
+    rows = _edge_rows(mask)
+    if not len(rows):
+        return Edges(None, None, 0)
+    A = np.where(mask[rows], P[rows] @ a, np.nan)
+    with np.errstate(invalid="ignore"):
+        return _edges(np.nanmax(A, 1), np.nanmin(A, 1))
 
 
 # ------------------------------------------------------------------ SAM 3's estimate
@@ -226,17 +376,24 @@ class SamFront:
     lateral: float | None  # its centre along a, m (None: not measured)
     height: float  # its centre along up, m
     closed: bool  # the door is shut
-    lateral_from: str  # "interior", "door" or ""
+    lateral_from: str  # "opening" (door open), "door" (closed) or ""
     points: int
     roi: np.ndarray = field(repr=False)  # the fridge's pixels less the door's: where its face is
     door: np.ndarray = field(repr=False)  # the door's pixels (grown): never its face
+    edges: Edges | None = None  # the edges `lateral` is the middle of
+    checks: tuple = ()  # (name, centre) lateral centres measured another way (lateral_check)
 
 
-def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
+def _from_edges(edges: Edges, width, side):
+    """The centre a fridge `width` wide has if its `side` ("left", "right") edge is at edges'."""
+    return edges.left - width / 2.0 if side == "left" else edges.right + width / 2.0
+
+
+def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead, width) -> tuple:
     """(SamFront, '') or (None, why): SAM 3's front from one detection on a camera and the depth
     frame of its stamp (registered to its image: same size, its intrinsics K), the camera at
     T_S_cam; axes from robot_axes; face_ahead: how far the closed door's face is in front of
-    the body's front (m)."""
+    the body's front (m); width: the fridge's (m), for the lateral checks."""
     depth_m = np.asarray(depth_m, dtype=float)
     labels = itm.resample_mask(np.asarray(labels), depth_m.shape)
     reg, why = regions(labels, dets)
@@ -246,7 +403,7 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
     P = lift(depth_m, K, T_S_cam)
     valid = np.isfinite(P).all(-1)
     if reg.closed:
-        face = _shrink(reg.door, DOOR_ERODE_PX) & valid
+        face = _shrink(_shrink(_grow(reg.door, 2), 2), DOOR_ERODE_PX) & valid  # holes closed
         pts = P[face]
         if len(pts) < MIN_POINTS:
             return None, f"only {len(pts)} depth points on the closed door's face"
@@ -256,15 +413,26 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
         h = np.convolve(h, [1, 1, 1], "same")
         peak = (e[np.argmax(h)] + e[np.argmax(h) + 1]) / 2.0
         on = np.abs(s - peak) < PLANE_BAND_M
+        # the lateral: the door's edges, from all its pixels on its face (not the eroded ones);
+        # checked by its width: the door is the fridge's width
+        with np.errstate(invalid="ignore"):
+            on_face = reg.door & valid & (np.abs(P @ n - float(np.median(s[on]))) < PLANE_BAND_M)
+        # its largest part: not a mask's bleed onto a cabinet wall that crosses the door's plane
+        edges = face_edges(P, _largest(on_face), axes)
+        checks = ()
+        if edges.left is not None:
+            checks = tuple((f"door_{k}", _from_edges(edges, width, k)) for k in ("left", "right"))
         return SamFront(
             offset=float(np.median(s[on])) + float(face_ahead),
-            lateral=_mid(pts[on] @ a) if on.sum() >= MIN_CENTRE_POINTS else None,
+            lateral=edges.centre,
             height=_mid(pts[on] @ up),
             closed=True,
-            lateral_from="door" if on.sum() >= MIN_CENTRE_POINTS else "",
+            lateral_from="door" if edges.left is not None else "",
             points=int(on.sum()),
             roi=reg.fridge | reg.door,  # the closed door is the fridge's face
             door=np.zeros(reg.door.shape, bool),
+            edges=edges,
+            checks=checks,
         ), ""
     gone = _grow(reg.door, DOOR_DILATE_PX)
     roi = reg.fridge & ~gone
@@ -276,21 +444,58 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead) -> tuple:
     pts = pts[near]
     if len(pts) < MIN_POINTS:
         return None, f"only {len(pts)} depth points near the fridge's front"
-    inner = P[reg.interior & ~gone & valid]
-    lat = _mid(inner @ a) if len(inner) >= MIN_CENTRE_POINTS else None
     s = pts @ n
     offset = float(np.percentile(s, FRONT_PCT))
     face = pts[s <= offset + FACE_BAND_M]  # the body's front face: not its top seen from above
+    # the lateral: the opening's rim on the front plane; checked by the body's outer edge on the
+    # side away from the door (the door hides or touches the other) and the fridge's width
+    edges = rim_edges(reg.interior, P, K, T_S_cam, axes, offset)
+    checks = ()
+    if edges.left is not None:
+        with np.errstate(invalid="ignore"):
+            ds = P @ n - offset
+            body = roi & ~reg.interior & valid & (ds >= BODY_NEAR_M[0]) & (ds <= BODY_NEAR_M[1])
+        # the face round the opening: its parts that touch the interior, nothing beside it
+        rim = _grow(reg.interior, RIM_SEEK_PX)
+        outer = face_edges(P, _parts(body, lambda part: (part & rim).any()), axes)
+        if outer.left is not None:
+            side = ("left", "right")
+            if reg.door.any():  # which side the door is on: its pixels cast on the front plane
+                v, u = np.nonzero(reg.door)
+                door_a = cast([u.mean()], [v.mean()], K, T_S_cam, n, offset)[0] @ a
+                if np.isfinite(door_a):
+                    side = ("right",) if door_a > edges.centre else ("left",)
+            checks = tuple((f"body_{k}", _from_edges(outer, width, k)) for k in side)
     return SamFront(
         offset=offset,
-        lateral=lat,
+        lateral=edges.centre,
         height=_mid((face if len(face) >= MIN_CENTRE_POINTS else pts) @ up),
         closed=False,
-        lateral_from="interior" if lat is not None else "",
+        lateral_from="opening" if edges.left is not None else "",
         points=int(len(pts)),
         roi=roi,
         door=gone,
+        edges=edges,
+        checks=checks,
     ), ""
+
+
+def lateral_check(lateral, checks, max_gap):
+    """('', gap) if every check's centre is within max_gap (m) of `lateral` and there is one;
+    else (why, gap or None). checks: (name, centre)."""
+    if lateral is None:
+        return "the fridge's sides weren't seen (no lateral centre)", None
+    if not checks:
+        return "no second measure of the fridge's lateral centre to check it by", None
+    name, c = max(checks, key=lambda nc: abs(nc[1] - lateral))
+    gap = abs(c - lateral)
+    if gap > max_gap:
+        return (
+            f"the fridge's lateral centre from its {'door' if 'door' in name else 'opening'} "
+            f"and from its {name.replace('_', ' ')} edge are {gap * 1000:.0f} mm apart "
+            f"(more than {max_gap * 1000:.0f} mm)"
+        ), gap
+    return "", gap
 
 
 # ------------------------------------------------------------------ the depth plane
@@ -476,6 +681,7 @@ class FrontMeasure:
         self.plane_ahead = float(cfg["front_check_plane_ahead_m"])
         self.frames = int(cfg["front_check_frames"])
         self.max_gap = float(cfg["front_max_disagreement_m"])
+        self.max_lateral_gap = float(cfg["front_max_lateral_disagreement_m"])
         self.yaw_deg = float(cfg["front_check_yaw_deg"])
         self.width, self.tall = float(cfg["fridge_width_m"]), float(cfg["fridge_height_m"])
         self.depth = float(cfg["obstacle_body_depth_m"])
@@ -555,7 +761,8 @@ class FrontMeasure:
         return m if abs(_ns(m.header.stamp) - stamp_ns) * 1e-9 <= SYNC_S else None
 
     def measure(self, axes, prior: Odom3dPrior) -> tuple:
-        """(front, report) or raises MeasureError. axes: robot_axes in S."""
+        """(front, report) or raises MeasureError. axes: robot_axes in S; prior: odom3d's
+        fridge, for the report only (its centre is 74-195 mm toward the hinge)."""
         t0 = time.monotonic()
         fut, done, deadline = self._detect()
         frames, info = self._wait_frames(t0, FRAMES_WAIT_S)  # while SAM 3 works
@@ -584,14 +791,31 @@ class FrontMeasure:
             labels = itm.image_array(li)
         depth, K = itm.depth_metres(depth_msg), self._K(info, depth_msg)
         T = self._pose(depth_msg.header.frame_id, depth_msg.header.stamp)
-        sam, why = sam_front(labels, objs, depth, K, T, axes, self.face_ahead)
+        sam, why = sam_front(labels, objs, depth, K, T, axes, self.face_ahead, self.width)
         if sam is None:
             raise MeasureError(why)
-        lateral, lat_from = sam.lateral, sam.lateral_from
+        lateral = sam.lateral
+        lat_why, lat_gap = lateral_check(lateral, sam.checks, self.max_lateral_gap)
+        report = {
+            "sam3_m": round(sam.offset, 4),
+            "door": "closed" if sam.closed else "open",
+            "lateral_m": None if lateral is None else round(lateral, 4),
+            "lateral_from": sam.lateral_from,
+            "lateral_checks_m": {k: round(c, 4) for k, c in sam.checks},
+            "lateral_gap_mm": None if lat_gap is None else round(lat_gap * 1000.0, 1),
+            "edges_m": None
+            if sam.edges is None or sam.edges.left is None
+            else [round(sam.edges.left, 4), round(sam.edges.right, 4)],
+            "edge_rows": 0 if sam.edges is None else sam.edges.rows,
+            "odom3d_lateral_m": None
+            if prior.front is None
+            else round(float(np.asarray(prior.front["origin"]) @ axes[1]), 4),
+            "sam3_points": sam.points,
+            "sam3_found": {r: sum(1 for o in objs if o[1] == r) for r in ROLES},
+            "sam3_s": round(t_sam, 2),
+        }
         if lateral is None:
-            if prior.front is None:
-                raise MeasureError("no lateral centre: no inside or door seen, and no odom3d box")
-            lateral, lat_from = float(np.asarray(prior.front["origin"]) @ axes[1]), "odom3d"
+            raise MeasureError(lat_why, report)
         roi = plane_roi(sam, depth, K)
         fits = [self._plane(m, info, roi, axes) for m in frames]
         checks = [
@@ -600,20 +824,16 @@ class FrontMeasure:
         ]
         yaws = [float(np.degrees(np.arctan2(p[0] @ axes[1], p[0] @ axes[0]))) for p in fits if p]
         med, why = cross_check(sam.offset, checks, len(frames), self.max_gap)
-        report = {
-            "sam3_m": round(sam.offset, 4),
-            "depth_check_m": None if med is None else round(med, 4),
-            "gap_mm": None if med is None else round(abs(med - sam.offset) * 1000.0, 1),
-            "check_frames": f"{sum(c is not None for c in checks)}/{len(frames)}",
-            "check_yaw_deg": round(float(np.median(yaws)), 1) if yaws else None,
-            "door": "closed" if sam.closed else "open",
-            "lateral_m": round(lateral, 4),
-            "lateral_from": lat_from,
-            "sam3_points": sam.points,
-            "sam3_found": {r: sum(1 for o in objs if o[1] == r) for r in ROLES},
-            "sam3_s": round(t_sam, 2),
-            "total_s": round(time.monotonic() - t0, 2),
-        }
+        report.update(
+            {
+                "depth_check_m": None if med is None else round(med, 4),
+                "gap_mm": None if med is None else round(abs(med - sam.offset) * 1000.0, 1),
+                "check_frames": f"{sum(c is not None for c in checks)}/{len(frames)}",
+                "check_yaw_deg": round(float(np.median(yaws)), 1) if yaws else None,
+                "total_s": round(time.monotonic() - t0, 2),
+            }
+        )
+        why = "; ".join(w for w in (why, lat_why) if w)
         if why:
             raise MeasureError(why, report)
         front = front_dict(sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth)

@@ -101,33 +101,35 @@ def test_open_door_front_and_interior_centre():
     labels, dets, depth = sam("open")
     # the door is scored under the fridge: it owns no pixels, only its box tells where it is
     assert not (labels == 2).any()
-    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert why == ""
     assert not got.closed
     assert got.offset == pytest.approx(FRONT_X, abs=0.015)
-    assert got.lateral_from == "interior" and got.lateral == pytest.approx(0.0, abs=0.03)
+    assert got.lateral_from == "opening" and got.lateral == pytest.approx(0.0, abs=0.005)
+    assert fm.lateral_check(got.lateral, got.checks, 0.03)[0] == ""
     assert got.height == pytest.approx((Z0 + Z1) / 2, abs=0.02)  # not raised by the top
 
 
 def test_door_left_in_biases_the_front_toward_the_robot():
     labels, dets, depth = sam("open", door_found=False)
-    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert got.offset < FRONT_X - 0.1  # why the depth cross-check is there
 
 
 def test_closed_door_face_plus_its_thickness():
     labels, dets, depth = sam("closed")
-    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert why == ""
     assert got.closed and got.lateral_from == "door"
     assert got.offset == pytest.approx(FRONT_X, abs=0.01)
-    assert got.lateral == pytest.approx(0.0, abs=0.03)
+    assert got.lateral == pytest.approx(0.0, abs=0.005)
+    assert got.edges.width == pytest.approx(2 * HW, abs=0.01)
 
 
 def test_closed_door_found_only_as_a_box_under_the_fridge():
     labels, dets, depth = sam("closed", scores={"door": 0.5})
     assert not (labels == 2).any()
-    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert why == "" and got.closed
     assert got.offset == pytest.approx(FRONT_X, abs=0.01)
 
@@ -135,9 +137,9 @@ def test_closed_door_found_only_as_a_box_under_the_fridge():
 def test_no_door_and_no_inside_refused():
     labels, dets, depth = sam("none")
     dets = [d for d in dets if d[1] == "fridge"]
-    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, why = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert got is None and "neither" in why
-    got, why = fm.sam_front(labels, [], depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, why = fm.sam_front(labels, [], depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert got is None and "no fridge" in why
 
 
@@ -145,14 +147,14 @@ def test_interior_inside_the_door_box_is_the_door():
     labels, dets, depth = sam("closed")
     door_box = next(d[3] for d in dets if d[1] == "door")
     dets = dets + [(0, "interior", 0.9, door_box)]  # a closed door called "interior"
-    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     assert got.closed
 
 
 @pytest.mark.parametrize("door", ["open", "closed"])
 def test_depth_plane_is_the_face_frame(door):
     labels, dets, depth = sam(door)
-    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     roi = fm.plane_roi(got, depth, K)
     plane, why = fm.depth_plane(depth, K, T_S_CAM, roi, AXES, 5.0)
     assert why == ""
@@ -162,7 +164,7 @@ def test_depth_plane_is_the_face_frame(door):
 
 def test_depth_roi_leaves_out_the_door():
     labels, dets, depth = sam("open")
-    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE)
+    got, _ = fm.sam_front(labels, dets, depth, K, T_S_CAM, AXES, DOOR_FACE, 2 * HW)
     roi = fm.plane_roi(got, depth, K)
     _, lab = render(BODY + FRAME + [OPEN_DOOR])
     door_px = lab == len(BODY) + len(FRAME) + 1
@@ -197,3 +199,227 @@ def test_front_dict():
     assert np.allclose(f["origin"], [0.6, 0.02, 0.45])
     assert np.allclose(f["R"][:, 2], [1, 0, 0]) and np.allclose(f["R"][:, 1], [0, 0, -1])
     assert (f["width"], f["height"], f["depth"]) == (0.4477, 0.8262, 0.3683)
+
+
+def test_lateral_check():
+    assert fm.lateral_check(0.0, [("body_right", 0.004)], 0.03) == ("", pytest.approx(0.004))
+    why, gap = fm.lateral_check(0.0, [("door_left", -0.01), ("door_right", 0.04)], 0.03)
+    assert "40 mm apart" in why and "door right edge" in why and gap == pytest.approx(0.04)
+    assert "no second measure" in fm.lateral_check(0.0, [], 0.03)[0]
+    assert "sides weren't seen" in fm.lateral_check(None, [("body_right", 0.0)], 0.03)[0]
+
+
+# ------------------------------------------------------------------ the twin's fridge (12-08)
+# The fridge and cabinet as the twin builds them (demo-twin ws11-fridge/scene/build.py and
+# fridge_cabinet.yaml): carcass 0.4477 x 0.8262 x 0.3683 m with 40 mm walls, white liner inside,
+# two shelves 66 mm behind the front; door slab 44.5 mm, 50.5 mm in front of the body, liner and
+# bins behind it, hinged on the left at a pin 19 mm behind its face; cabinet walls 32 mm clear of
+# the fridge, their front 10 mm proud of the door's face. The body's front centre is the twin's
+# truth, (0.970, 0.000, 0.2505) in arm_mount. The scene camera: gen_1_5's calibrated mount
+# (rammp-deployments cameras.yaml), moved (+82, -39 mm), turned -1.6 deg and tilted 2.1 deg, with
+# f 267 px on 640 x 400, the fit that puts this scene's boxes within 2 px of those SAM 3 returned
+# in the twin's runs (29-front-sam3-c9d62cc sfa and sfc detect.jsonl).
+
+TW_X, TW_Z, TW_W, TW_H, TW_D, TW_WALL = 0.970, 0.2505, 0.4477, 0.8262, 0.3683, 0.04
+TW_SHAPE = (400, 640)
+TW_K = np.array([[267.18, 0, 320.0], [0, 267.18, 200.0], [0, 0, 1.0]])
+
+
+def _rot_z(deg):
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+
+
+def _twin_camera():
+    body = geo.quat_to_matrix((0.0137645, 0.0170993, 0.2148372, 0.9764032))  # x fwd, z up
+    optical = np.column_stack([-body[:, 1], -body[:, 2], body[:, 0]])
+    c, s = np.cos(np.radians(2.107)), np.sin(np.radians(2.107))
+    tilt = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    xyz = np.array([0.151329, -0.571954, 0.391385]) + [0.0823, -0.0386, 0.0]
+    return geo.make_transform(_rot_z(-1.569) @ optical @ tilt, xyz)
+
+
+TW_CAM = _twin_camera()
+
+
+def _obb(lo, hi, role):
+    lo, hi = np.array(lo, float), np.array(hi, float)
+    return (lo + hi) / 2, np.eye(3), (hi - lo) / 2, role
+
+
+def twin_scene(door_deg, y0=0.0):
+    """[(centre, R, half size, role)]: role fridge, interior (the liner), door, or "" (the
+    cabinet, the room)."""
+    x0, x1 = TW_X, TW_X + TW_D
+    yl, yr, zb, zt = y0 + TW_W / 2, y0 - TW_W / 2, TW_Z - TW_H / 2, TW_Z + TW_H / 2
+    w, skin = TW_WALL, 0.003
+    boxes = [
+        _obb((x0, yl - w, zb), (x1, yl, zt), "fridge"),
+        _obb((x0, yr, zb), (x1, yr + w, zt), "fridge"),
+        _obb((x0, yr, zb), (x1, yl, zb + w), "fridge"),
+        _obb((x0, yr, zt - w), (x1, yl, zt), "fridge"),
+        _obb((x1 - w, yr, zb), (x1, yl, zt), "fridge"),
+    ]
+    a, b, c, d, back = yr + w, yl - w, zb + w, zt - w, x1 - w
+    boxes += [
+        _obb((x0, b - skin, c), (back, b, d), "interior"),
+        _obb((x0, a, c), (back, a + skin, d), "interior"),
+        _obb((x0, a, c), (back, b, c + skin), "interior"),
+        _obb((x0, a, d - skin), (back, b, d), "interior"),
+        _obb((back - skin, a, c), (back, b, d), "interior"),
+    ]
+    boxes += [
+        _obb((x0 + 0.066, a, z), (back, b, z + 0.006), "interior") for z in (c + 0.3, c + 0.52)
+    ]
+    face, dz0, dz1 = x0 - 0.0505, zb + 0.019, zt - 0.012
+    door = [
+        _obb((face, yr, dz0), (face + 0.0445, yl, dz1), "door"),
+        _obb(
+            (face + 0.0445, yr + 0.048, dz0 + 0.06), (face + 0.07, yl - 0.048, dz1 - 0.06), "door"
+        ),
+    ]
+    for k in range(4):
+        z = dz0 + 0.12 + 0.17 * k
+        door.append(
+            _obb((face + 0.07, yr + 0.055, z), (face + 0.1067, yl - 0.055, z + 0.07), "door")
+        )
+    pin, R = np.array([face + 0.019, yl, 0.0]), _rot_z(-door_deg)  # the free edge swings out
+    boxes += [(pin + R @ (c_ - pin), R @ r, h, role) for c_, r, h, role in door]
+    cf, cl, cr = face - 0.010, yl + 0.032, yr - 0.032
+    boxes += [
+        _obb((cf, cl, -0.6), (cf + 0.61, cl + 0.0476, 1.3), ""),
+        _obb((cf, cr - 0.0476, -0.6), (cf + 0.61, cr, 1.3), ""),
+        _obb((cf, cr, zb - 0.05), (cf + 0.61, cl, zb), ""),
+        _obb((cf, cr, zt + 0.06), (cf + 0.61, cl, zt + 0.108), ""),
+        _obb((cf + 0.6, cr, -0.6), (cf + 0.61, cl, 1.3), ""),
+        _obb((2.5, -3, -1), (2.6, 3, 3), ""),
+    ]
+    return boxes
+
+
+def twin_render(boxes):
+    """(depth m, role of the nearest box per pixel) on the twin's scene camera."""
+    v, u = np.mgrid[0 : TW_SHAPE[0], 0 : TW_SHAPE[1]]
+    rays = np.stack(
+        [(u - TW_K[0, 2]) / TW_K[0, 0], (v - TW_K[1, 2]) / TW_K[1, 1], np.ones(u.shape)], -1
+    )
+    D, o = rays @ TW_CAM[:3, :3].T, TW_CAM[:3, 3]
+    best, role = np.full(u.shape, np.inf), np.full(u.shape, "", dtype=object)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for c, R, h, r in boxes:
+            ol, dl = R.T @ (o - c), D @ R
+            t1, t2 = (-h - ol) / dl, (h - ol) / dl
+            tmin = np.nanmax(np.minimum(t1, t2), axis=-1)
+            tmax = np.nanmin(np.maximum(t1, t2), axis=-1)
+            hit = (tmax >= tmin) & (tmin > 1e-6) & (tmin < best)
+            best[hit], role[hit] = tmin[hit], r
+    return np.where(np.isfinite(best), best, 0.0), role
+
+
+def twin_sam(door_deg, grow_px=0, drop=0.0, y0=0.0):
+    """(labels, dets, depth, role): the twin's SAM 3 answer (each mask its geoms' pixels, score
+    0.9), its sfd degradation optionally: every mask grown grow_px and `drop` of its pixels
+    dropped, painted interior, door, fridge (the order that gives sfd's pixel counts)."""
+    depth, role = twin_render(twin_scene(door_deg, y0))
+    rng = np.random.default_rng(0)
+    labels, dets = np.zeros(TW_SHAPE, np.uint16), []
+    for mid, r in enumerate(("interior", "door", "fridge"), start=1):
+        m = fm._grow(role == r, grow_px)
+        if drop:
+            m &= rng.random(m.shape) >= drop
+        labels[m] = mid
+    for mid, r in enumerate(("interior", "door", "fridge"), start=1):
+        if (labels == mid).any():
+            dets.append((mid, r, 0.9, _det_box(labels == mid)))
+    return labels, dets, depth, role
+
+
+def old_centre(labels, dets, depth):
+    """c9d62cc's lateral centre: the 8-92 percentile middle of the interior's points (door
+    open), else of the closed door's face points."""
+    reg, _ = fm.regions(labels, dets)
+    n, a, _ = AXES
+    P = fm.lift(depth, TW_K, TW_CAM)
+    valid = np.isfinite(P).all(-1)
+    if not reg.closed:
+        return fm._mid(P[reg.interior & ~fm._grow(reg.door, fm.DOOR_DILATE_PX) & valid] @ a)
+    pts = P[fm._shrink(reg.door, fm.DOOR_ERODE_PX) & valid]
+    s = pts @ n
+    h, e = np.histogram(s, np.arange(s.min() - 0.02, s.max() + 0.03, 0.01))
+    i = int(np.argmax(np.convolve(h, [1, 1, 1], "same")))
+    return fm._mid(pts[np.abs(s - (e[i] + e[i + 1]) / 2) < fm.PLANE_BAND_M] @ a)
+
+
+TWIN_CASES = {  # case: (door deg, grow px, drop, the twin's old centre, c9d62cc's here)
+    "sfa": (95.0, 0, 0.0, 0.0668, 0.0696),
+    "sfc": (0.0, 0, 0.0, -0.0216, -0.0250),
+    "sfd": (95.0, 4, 0.1, 0.0732, 0.0829),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TWIN_CASES))
+def test_twin_lateral_before_and_after(case):
+    """Before (c9d62cc): +67, -22, +73 mm in the twin, +70, -25, +83 mm here. After: within 5 mm,
+    and the check agrees within 7 mm."""
+    deg, grow, drop, _, before = TWIN_CASES[case]
+    labels, dets, depth, _ = twin_sam(deg, grow, drop)
+    assert old_centre(labels, dets, depth) == pytest.approx(before, abs=0.002)
+    got, why = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
+    assert why == "" and got.closed == (deg == 0.0)
+    assert got.lateral_from == ("door" if deg == 0.0 else "opening")
+    assert abs(got.lateral) < 0.005
+    why, gap = fm.lateral_check(got.lateral, got.checks, 0.03)
+    assert why == "" and gap < 0.007
+
+
+def test_twin_why_the_interior_points_were_biased():
+    """The camera, 0.6 m to the right, sees the left inside wall whole and only the right one's
+    3 mm edge; the right half of the back wall is behind the carcass: 88% of the interior's
+    points lie left of the centre, and its 92nd percentile is the left wall."""
+    depth, role = twin_render(twin_scene(95.0))
+    P = fm.lift(depth, TW_K, TW_CAM)
+    a = P[role == "interior"] @ AXES[1]
+    assert np.mean(a > 0) > 0.85
+    assert np.percentile(a, 92) == pytest.approx(TW_W / 2 - TW_WALL, abs=0.004)
+    assert np.percentile(a, 8) > -0.05  # the right side of the opening is 0.184 m out
+
+
+def test_twin_rim_seen_both_sides():
+    labels, dets, depth, _ = twin_sam(95.0)
+    got, _ = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
+    inner = TW_W / 2 - TW_WALL
+    assert got.edges.left == pytest.approx(inner, abs=0.003)
+    assert got.edges.right == pytest.approx(-inner, abs=0.003)
+    assert [k for k, _ in got.checks] == ["body_right"]  # the door is on the left
+
+
+def test_twin_fridge_moved_sideways():
+    labels, dets, depth, _ = twin_sam(95.0, y0=0.05)
+    got, _ = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
+    assert got.lateral == pytest.approx(0.05, abs=0.005)
+    assert fm.lateral_check(got.lateral, got.checks, 0.03)[0] == ""
+
+
+def test_twin_wrong_width_refused():
+    labels, dets, depth, _ = twin_sam(95.0)
+    got, _ = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, 0.52)
+    why, gap = fm.lateral_check(got.lateral, got.checks, 0.03)
+    assert "apart" in why and gap > 0.03
+
+
+def test_twin_door_ajar_hides_the_rim_refused():
+    """At 30 deg the door stands in front of the opening's left side: its outline there is the
+    door's, not the rim, and no row counts for that side."""
+    labels, dets, depth, _ = twin_sam(30.0)
+    got, _ = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
+    assert got.lateral is None and got.lateral_from == ""
+    assert "sides weren't seen" in fm.lateral_check(got.lateral, got.checks, 0.03)[0]
+
+
+def test_twin_closed_door_degraded_masks():
+    """Grown masks reach the cabinet's left wall, which crosses the door's plane in the gap: only
+    the door face's largest part counts."""
+    labels, dets, depth, _ = twin_sam(0.0, 4, 0.1)
+    got, why = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
+    assert why == "" and got.closed
+    assert abs(got.lateral) < 0.005 and got.edges.width == pytest.approx(TW_W, abs=0.01)
