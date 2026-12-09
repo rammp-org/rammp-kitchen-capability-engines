@@ -121,6 +121,8 @@ params:
   ui_overlay_hz: 24.0
   ui_overlay_aspect: 1.0
   ui_overlay_height_px: 720
+  feed_draw_worker: true
+  feed_scan_sparkles: true
   item_prompts: ["food container", "cup", "mug", "can"]
   item_prompt_classes: ["food container", "cup", "cup", "can"]
   scan_depth_frames: 3

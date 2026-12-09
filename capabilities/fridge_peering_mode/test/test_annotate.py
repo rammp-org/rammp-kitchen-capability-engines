@@ -1,4 +1,5 @@
-"""annotate: shelf view's drawing on the wrist feed (RammpUI's look, a square frame). No ROS."""
+"""annotate: shelf view's drawing on the wrist feed (the demo's UI toolkit, ramms_ui_tools:
+RammpUI's look, a square frame). No ROS."""
 
 import time
 
@@ -9,6 +10,7 @@ pytest.importorskip("PIL")
 
 from fridge_peering_mode import annotate as an  # noqa: E402
 from fridge_peering_mode.annotate import Box, Overlay, render, row_title  # noqa: E402
+from ramms_ui_tools.canvas import Canvas  # noqa: E402
 
 YELLOW = (0xF4, 0xB2, 0x31)  # the selected item, the countdown's fill
 BLUE = (0x4B, 0x6A, 0xB3)  # every other item
@@ -117,20 +119,20 @@ def test_a_label_pill_stays_in_the_image_area():
         boxes=(Box((0, 0, 100, 120), "food container", True),), hints=HINTS, title="Row 1 of 2"
     )
     out = render(src(MAGENTA), ov, bgr=False, **SQ)
-    top, bottom = bands(out)
-    assert count(out[top : 720 - bottom], YELLOW) > 0
-    assert count(out[:top], YELLOW) == 0 and count(out[720 - bottom :], YELLOW) == 0
+    # the image area is between the 78 px bands (the toolkit may set a pill on the letterbox)
+    assert count(out[78:642], YELLOW) > 0
+    assert count(out[:78], YELLOW) == 0 and count(out[642:], YELLOW) == 0
 
 
 def test_every_hint_is_drawn_whole(monkeypatch):
     spans = []
-    real = an._Draw.blit
+    real = Canvas.blit
 
     def blit(self, alpha, x, y, rgb, split=None, rgb2=None):
         spans.append((x, x + alpha.shape[1], self.w))
         return real(self, alpha, x, y, rgb, split, rgb2)
 
-    monkeypatch.setattr(an._Draw, "blit", blit)
+    monkeypatch.setattr(Canvas, "blit", blit)
     for size in (
         {"aspect": 1.0, "height": 720},
         {"aspect": 1.0, "height": 360},
@@ -144,7 +146,7 @@ def test_every_hint_is_drawn_whole(monkeypatch):
 @pytest.mark.parametrize("side", ["left", "right", "up", "down"])
 def test_the_exit_countdown_fills_the_info_band_in_every_direction(side):
     def lit(f):
-        out = render(src(), Overlay(hints=HINTS, countdown=(side, f)), bgr=False, **SQ)
+        out = render(src(), Overlay(hints=HINTS, countdown=an.countdown(side, f)), bgr=False, **SQ)
         return count(out[650:], YELLOW)
 
     a, b, c = lit(0.0), lit(0.4), lit(0.9)
@@ -153,7 +155,8 @@ def test_the_exit_countdown_fills_the_info_band_in_every_direction(side):
 
 def test_unknown_countdown_direction():
     with pytest.raises(ValueError):
-        render(src(), Overlay(hints=HINTS, countdown=("sideways", 0.5)), bgr=False, **SQ)
+        an.countdown("sideways", 0.5)
+    assert an.countdown("down", 1.4) == an.Countdown(1.0, "Hold v to exit")
 
 
 def test_scan_line_glows_golden_down_the_image():
@@ -173,7 +176,8 @@ def test_scan_line_glows_golden_down_the_image():
 
 
 def test_scanning_title_and_message_in_the_band():
-    out = render(src(MAGENTA), Overlay(scanning=0.3), bgr=False, **SQ)
+    ov = Overlay(scanning=0.3, scan_text=an.SCANNING_TEXT)
+    out = render(src(MAGENTA), ov, bgr=False, **SQ)
     assert count(out[:78], (255, 255, 255), 10) > 50  # "Scanning the fridge"
     out = render(
         src(MAGENTA), Overlay(message="Let go of the joystick to drive. " * 4), bgr=False, **SQ
@@ -207,7 +211,7 @@ def test_render_720p_is_fast():
         title=row_title(1, 2),
         hints=HINTS,
         message="Can't reach the cup",
-        countdown=("down", 0.4),
+        countdown=an.countdown("down", 0.4),
         crop=(100, 60, 1180, 668),
     )
     render(img, ov, bgr=True, **SQ)  # warm up (text cached)

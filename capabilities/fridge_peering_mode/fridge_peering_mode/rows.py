@@ -113,6 +113,17 @@ class Shelf:
         self._go_row(self.row + (-1 if d == UP else 1), self.selected.lateral)
         return True
 
+    def select(self, item_id: str) -> bool | None:
+        """Select the item `item_id` (a tap on it): True when the row changed, False when not,
+        None when no shown row has it (nothing changes)."""
+        for r, row in enumerate(self.rows):
+            for c, item in enumerate(row.items):
+                if item.item_id == item_id:
+                    changed = r != self.row
+                    self.row, self.col = r, c
+                    return changed
+        return None
+
     def _go_row(self, row: int, lateral: float) -> None:
         self.row = row
         items = self.current.items

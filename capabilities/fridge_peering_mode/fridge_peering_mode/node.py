@@ -60,7 +60,7 @@ from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
 from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
-from .shelf_io import Heartbeat, RosIo, ShelfFeed
+from .shelf_io import FeedRenderer, Heartbeat, RosIo, ShelfFeed
 from .shelf_view import SessionError, Settings, ShelfView
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
@@ -169,6 +169,11 @@ PARAMS = {
     "ui_overlay_hz": 24.0,
     "ui_overlay_aspect": 1.0,
     "ui_overlay_height_px": 720,
+    # the feed drawn in a worker process (feed_draw_worker; false: in the engine's process, where
+    # its frames waited on the engine's busy threads: 50-60 ms, spikes of 400), with gold
+    # sparkles along the edges the scan line passes (feed_scan_sparkles; only in the worker)
+    "feed_draw_worker": True,
+    "feed_scan_sparkles": True,
     # items (items.py): SAM 3's item_prompts above item_sam3_threshold, each prompt's detections
     # of the item class at the same place in item_prompt_classes (shown on the feed and in the
     # result); each mask eroded item_mask_erode_px, its depth (the median of the
@@ -730,6 +735,11 @@ class Capability(UiGoalRetry, CapabilityEngine):
         bad = _problems(self.fpm_cfg)
         if bad:
             raise ValueError("fridge_peering_mode parameters: " + "; ".join(bad))
+        # the feed's render worker: one for the node, started now in the background (shelf_io)
+        self.fpm_renderer = FeedRenderer(
+            bool(self.fpm_cfg["feed_draw_worker"]) and self.fpm_cfg["ui_overlay_hz"] > 0,
+            self.get_logger(),
+        )
         from rammp_perception_interfaces.msg import ObjectDetections
         from rammp_perception_interfaces.srv import Detect
         from rclpy.callback_groups import ReentrantCallbackGroup

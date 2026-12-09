@@ -5,10 +5,13 @@
              a final notice can block the run's own loop longer than that period.
   RosIo      the joystick (XYTwist on joystick_topic, best effort; a sample older than
              joystick_timeout_s is none), the panel (capability_ui RunUI: Grab, Exit, Stop), the
-             base (SharedBase). One thread reads the UI's events for the whole run: Stop cancels
-             the run at once (the engine's own cancel: a move in flight stops), Grab and Exit go
-             to the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
-             for a run without the UI (standalone, the twin).
+             base (SharedBase). One thread reads the UI's events for the whole run, at 20 Hz
+             (poll_ui_event keeps only the latest: slower and a tap then a button lose the tap):
+             Stop cancels the run at once (the engine's own cancel: a move in flight stops), Grab
+             and Exit go to the session, a tap on the feed picks the item under it (ShelfFeed.tap)
+             for the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
+             for a run without the UI (standalone, the twin). show_drive / show_backoff: the grab
+             pipeline's chair guides (drive_guide.py) on the feed and the panel.
   ShelfFeed  the Screen drawn (annotate.py) on the newest wrist colour frame, or on the Screen's
              still (the digital pan: a scan image, cropped) -- with pan_live, the live frame
              instead, the row's boxes and the crop made on it every frame (pan.live_view), so the
@@ -17,7 +20,11 @@
              LIVE_RESUME_FRAMES fresh frames in a row -- on the UI's camera feed at
              ui_overlay_hz from its own thread. Items are boxed by projecting their 3D boxes with
              the camera's pose at the frame's stamp (TF; a still's own), so the boxes stay on
-             them while the arm moves, with no detection per frame.
+             them while the arm moves, with no detection per frame. Drawn by the demo's UI toolkit
+             (annotate.py) in a worker process (FeedRenderer, feed_draw_worker): drawn in the
+             engine's process, each of the frame's native calls waited for the GIL behind the
+             engine's busy threads (the 12-09 chair: 50-60 ms a frame, spikes of 400). A tap maps
+             through the layout of the last frame drawn to the item whose box is under it.
 
 Nothing here commands the arm.
 """
@@ -32,8 +39,12 @@ from dataclasses import replace
 
 import numpy as np
 import rammp_arm
+from ramms_ui_tools.ros import OVERLAY_STREAM_ID
+from ramms_ui_tools.ros import image_array as ros_image_array
+from ramms_ui_tools.taps import TapRipple, frame_point
 
 from . import annotate, pan
+from . import drive_guide as dg
 from . import items as itm
 from .shelf_grab import shown_name
 from .shelf_view import EXIT, GRAB, SCANNING
@@ -50,6 +61,10 @@ LIVE_FRAMES = 4  # pan_live: the newest frames kept; the newest TF has reached i
 LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (projection noise)
 STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
 STAGES_LOG_S = 10.0  # the per-stage times logged this often while the feed runs
+POLL_S = 0.05  # the UI's events read this often (poll_ui_event keeps only the latest)
+TAP_RADIUS_PX = 32.0  # a tap this close to a box (px of the 720 px frame) still picks it
+RIPPLE_S = 0.5  # a tap's ripple on the feed (ramms_ui_tools.taps.RIPPLE_S)
+WORKER_WAIT_S = 5.0  # the feed's first frames wait this long for the render worker to be up
 
 
 class Heartbeat:
@@ -107,7 +122,10 @@ class RosIo:
         self._lock = threading.Lock()
         self._joy = None  # (x, y, monotonic)
         self._buttons = deque()
+        self._taps = deque()  # item ids picked by taps on the feed
         self._panel = None
+        self._guides = dg.Guides(fridge_width_m=float(cfg.get("fridge_width_m", dg.FRIDGE_WIDTH_M)))
+        self._guide_said = None
         self._closed = threading.Event()
         # no more panels: set at the hand-back (the orchestrator takes the UI back with the chair:
         # chair 12-08, "RequestUserInput goal rejected ... ui_control was reclaimed") and at close
@@ -142,16 +160,36 @@ class RosIo:
     def _pump_ui(self) -> None:
         """The only reader of the UI's events while the run lasts. A button ends the panel's goal:
         the panel is sent again so the next one opens."""
-        while not self._closed.wait(0.1):
+        while not self._closed.wait(POLL_S):
             try:
                 event = self._ctx.poll_ui_event()
             except Exception as exc:  # noqa: BLE001 -- keep reading
                 self._log.warning(f"shelf view: UI event: {exc!r}", throttle_duration_sec=5.0)
                 continue
-            if event and event.get("type") == "button":
-                self._button(str(event.get("button_id")), "the panel")
-                if not self._closed.is_set() and self._panel is not None:
-                    self._send(*self._panel, again=True)
+            self.on_event(event)
+
+    def on_event(self, event) -> None:
+        """One UI event: a button (the panel is sent again: its goal ended), or a tap on the
+        feed."""
+        if not event:
+            return
+        if event.get("type") == "button":
+            self._button(str(event.get("button_id")), "the panel")
+            if not self._closed.is_set() and self._panel is not None:
+                self._send(*self._panel, again=True)
+        elif event.get("type") == "image_tapped" and self._feed is not None:
+            stream = event.get("stream_id") or OVERLAY_STREAM_ID
+            point, size = event.get("tap_point"), event.get("image_size")
+            if stream != OVERLAY_STREAM_ID or point is None:
+                return
+            item_id = self._feed.tap(point, size)
+            self._log.info(
+                f"shelf view: tap at ({float(point[0]):.0f}, {float(point[1]):.0f}) of {size}: "
+                + (item_id or "no item there")
+            )
+            if item_id:
+                with self._lock:
+                    self._taps.append(item_id)
 
     def close(self) -> None:
         """Stop reading the UI's events (before a final notice reads them itself) and sending
@@ -182,6 +220,43 @@ class RosIo:
         with self._lock:
             return self._buttons.popleft() if self._buttons else None
 
+    def tapped(self):
+        """The item id the user last tapped on the feed (None: no tap since the last call)."""
+        with self._lock:
+            got = self._taps[-1] if self._taps else None
+            self._taps.clear()
+        return got
+
+    # ------------------------------------------------------------------ the grab's chair guides
+
+    def show_drive(self, target_m: float, now_m: float, panel: bool = True) -> dg.DriveGuide:
+        """Step 2: drive until base_link is target_m from the fridge front (now now_m, m along its
+        normal). On the feed over the current screen; on the panel (with Stop) when `panel` and
+        the words changed. Returns the guide (.there: within tolerance)."""
+        return self._show_guide(self._guides.drive(target_m, now_m), panel)
+
+    def show_backoff(
+        self, remaining_m: float, fridge_m: float | None = None, panel: bool = True
+    ) -> dg.DriveGuide:
+        """Step 4: back up remaining_m more before the arm homes (fridge_m: base_link's distance
+        from the fridge front, for the map). As show_drive."""
+        return self._show_guide(self._guides.backoff(remaining_m, fridge_m), panel)
+
+    def clear_guide(self) -> None:
+        """No chair guide on the feed (the next show_drive / show_backoff starts afresh)."""
+        self._guides.reset()
+        self._guide_said = None
+        if self._feed is not None:
+            self._feed.set_guide(None)
+
+    def _show_guide(self, guide, panel: bool):
+        if self._feed is not None:
+            self._feed.set_guide(guide)
+        if panel and guide.say != self._guide_said:
+            self._guide_said = guide.say
+            self._send(guide.sentence, ())
+        return guide
+
     def base_lost(self) -> str:
         return self._engine.fpm_base_lost()
 
@@ -189,7 +264,11 @@ class RosIo:
         if self._feed is not None:
             self._feed.set(screen)
         # the bar in 5% steps: a panel update per step, not per frame
-        bar = None if screen.progress is None else round(min(max(screen.progress, 0.0), 1.0) * 20) / 20
+        bar = (
+            None
+            if screen.progress is None
+            else round(min(max(screen.progress, 0.0), 1.0) * 20) / 20
+        )
         panel = (screen.panel, tuple(screen.buttons), bar)
         if screen.panel and panel != self._panel:
             self._panel = panel
@@ -229,14 +308,72 @@ class RosIo:
 def image_array(msg):
     """(H x W x 3 uint8, bgr) of an rgb8 / bgr8 image, (H x W uint8, False) of mono8, else
     (None, False)."""
-    enc = msg.encoding.lower()
-    h, w = int(msg.height), int(msg.width)
-    if enc in ("rgb8", "bgr8"):
-        a = np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)[:, : w * 3]
-        return a.reshape(h, w, 3), enc == "bgr8"
-    if enc == "mono8":
-        return np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)[:, :w], False
-    return None, False
+    return ros_image_array(msg)
+
+
+class FeedRenderer:
+    """The feed's drawing in a worker process (ramms_ui_tools.ProcessRenderer), started in the
+    background when made (the node's start: the worker takes 0.2-2 s to import), shared by every
+    run. `worker` False, or a worker that fails to start or dies: drawn in the calling thread
+    (annotate.render) instead, logged once. close() at the node's end (the worker is a daemon:
+    it also goes with the process)."""
+
+    def __init__(self, worker: bool = True, log=None):
+        self._r = None
+        self._log = log
+        self.why = "" if worker else "feed_draw_worker false"
+        self._ready = threading.Event()
+        self._said = False
+        if worker:
+            threading.Thread(target=self._start, name="feed_renderer", daemon=True).start()
+        else:
+            self._ready.set()
+
+    def _start(self) -> None:
+        try:
+            from ramms_ui_tools import ProcessRenderer
+
+            r = ProcessRenderer(fallback=True)
+            if r.alive:
+                self._r = r
+            else:
+                self.why = f"the render worker did not start: {r.fallback_reason}"
+        except Exception as exc:  # noqa: BLE001 -- drawn here instead
+            self.why = f"the render worker did not start: {exc!r}"
+        finally:
+            self._ready.set()
+
+    @property
+    def in_worker(self) -> bool:
+        """Whether frames are drawn in the worker now (False before it is up)."""
+        r = self._r
+        return r is not None and r.alive
+
+    def render(self, image, overlay, *, bgr, aspect=None, height=None):
+        self._ready.wait(WORKER_WAIT_S)
+        r = self._r
+        if r is not None and r.alive:
+            return r.render(image, overlay, bgr=bgr, aspect=aspect, height=height)
+        if not self._said and self._log is not None:
+            self._said = True
+            why = self.why or (r.fallback_reason if r is not None else "not up yet")
+            self._log.warning(f"shelf view's feed: drawn in the engine's process ({why})")
+        return annotate.render(image, overlay, bgr=bgr, aspect=aspect, height=height)
+
+    def close(self) -> None:
+        r, self._r = self._r, None
+        if r is not None:
+            r.close()
+
+
+class InProcess:
+    """annotate.render in the calling thread (tests, offline tools)."""
+
+    in_worker = False
+
+    @staticmethod
+    def render(image, overlay, *, bgr, aspect=None, height=None):
+        return annotate.render(image, overlay, bgr=bgr, aspect=aspect, height=height)
 
 
 class ShelfFeed:
@@ -267,6 +404,13 @@ class ShelfFeed:
         self._tween = pan.CropTween(PAN_EASE_S, lead=1.0 / self._hz if self._hz > 0 else 0.0)
         self._follow = pan.CropFollow(PAN_EASE_S / 3.0, LIVE_DEADBAND_PX)  # the live crop
         self._was_live = False
+        # drawn in the node's render worker (node.py fpm_renderer), else here (tests, tools)
+        self._renderer = getattr(engine, "fpm_renderer", None) or InProcess()
+        self._sparkles = bool(cfg.get("feed_scan_sparkles", False))
+        self._guide = None  # a drive_guide.DriveGuide drawn over the screen (set_guide)
+        self._ripple = None  # (frame point, hit, monotonic) of the last tap
+        self._shown = None  # (Layout, ((item_id, xyxy source px), ...)) of the last frame drawn
+        self._decoded = (None, None, False)  # (source msg, array, bgr): a still decoded once
         self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
         self.stage_s = {k: deque(maxlen=240) for k in STAGES}  # the same, stage by stage
         self._logged = time.monotonic()
@@ -274,6 +418,30 @@ class ShelfFeed:
     def set(self, screen) -> None:
         with self._lock:
             self._screen = screen
+
+    def set_guide(self, guide) -> None:
+        """A chair guide (drive_guide.DriveGuide) drawn over every screen; None: none."""
+        with self._lock:
+            self._guide = guide
+
+    def tap(self, tap_point, image_size=None):
+        """The item id under a tap on the feed (RammpUI's tap_point in pixels of the frame it
+        shows, image_size that frame's (w, h)), or None: mapped through the last frame drawn to its
+        source's pixels; the smallest box containing it, else the nearest within a fingertip
+        (TAP_RADIUS_PX of the frame). A ripple shows where it landed."""
+        shown = self._shown
+        if shown is None:
+            return None
+        layout, boxes = shown
+        p = layout.to_source(tap_point, image_size)
+        radius = TAP_RADIUS_PX * layout.s / max(layout.scale[0], 1e-9)
+        got = None if p is None else pick_box(boxes, p, radius)
+        self._ripple = (
+            frame_point(layout, tap_point, image_size),
+            got is not None,
+            time.monotonic(),
+        )
+        return got
 
     def start(self) -> None:
         if self._hz <= 0 or self._thread is not None:
@@ -290,7 +458,8 @@ class ShelfFeed:
         self._log.info(
             f"shelf view's feed on the UI: {self._topics[0]} at {self._hz:g} Hz, frames "
             f"{self._height or 'source'} px tall, aspect {self._aspect or 'source'}, text in "
-            f"{annotate.font_name()}"
+            f"{annotate.font_name()}, drawn "
+            + ("in the render worker" if self._renderer.in_worker else "in the engine's process")
         )
 
     def stop(self) -> None:
@@ -335,9 +504,10 @@ class ShelfFeed:
             if time.monotonic() - due > period:  # fell behind (a slow render): no burst after it
                 due = time.monotonic()
             with self._lock:
-                image, info, screen = self._image, self._info, self._screen
+                image, info, screen, guide = self._image, self._info, self._screen, self._guide
             still = getattr(screen, "still", None)
-            if still is None and (image is None or (image is sent and not animated(screen))):
+            moving = animated(screen) or guide is not None or self._rippling()
+            if still is None and (image is None or (image is sent and not moving)):
                 continue
             sent = image  # an animated screen or a still is drawn every tick
             try:
@@ -448,20 +618,20 @@ class ShelfFeed:
             return (image, T, K, view), ""
         return None, f"no TF for any of the last {len(frames)} live frames' stamps"
 
-    def overlay(self, image, info, screen, T=None, K=None, on=None) -> annotate.Overlay:
-        """The Screen as annotate's Overlay on this image: the items' boxes projected (with T_cam_S
-        T and intrinsics K when given, else TF at its stamp and camera_info), or `on`'s
-        ({item_id: box}, already projected)."""
+    def boxes(self, image, info, screen, T=None, K=None, on=None) -> list:
+        """[(item, xyxy)]: the Screen's items boxed on this image, projected (with T_cam_S T and
+        intrinsics K when given, else TF at its stamp and camera_info), or `on`'s ({item_id:
+        box}, already projected)."""
         if screen is None:
-            return annotate.Overlay()
-        boxes = []
+            return []
+        out = []
         if on is not None:
             for item in screen.items:
                 box = on.get(item.item_id)
                 if box is not None:
-                    boxes.append(annotate.Box(box, shown_name(item), item.item_id == screen.selected))
-            T = K = None
-        elif T is None and screen.items and info is not None:
+                    out.append((item, box))
+            return out
+        if T is None and screen.items and info is not None:
             T = self._T_cam_S(image)
             K = np.asarray(info.k, dtype=float).reshape(3, 3).copy()
             K[0, :] *= image.width / float(info.width or image.width)
@@ -470,18 +640,45 @@ class ShelfFeed:
             for item in screen.items:
                 box = itm.project_box(item, self._front, T, K)
                 if box is not None:
-                    boxes.append(annotate.Box(box, shown_name(item), item.item_id == screen.selected))
-        return annotate.Overlay(
-            boxes=tuple(boxes),
-            title=screen.title,
-            hints=tuple(screen.hints),
-            message=screen.message,
-            countdown=screen.countdown,
-            scanning=(time.monotonic() % SCAN_PERIOD_S) / SCAN_PERIOD_S
-            if screen.phase == SCANNING
-            else None,
-            crop=screen.crop,
-        )
+                    out.append((item, box))
+        return out
+
+    def overlay(self, image, info, screen, T=None, K=None, on=None, boxes=None) -> annotate.Overlay:
+        """The Screen as annotate's Overlay on this image (boxes(): its items' boxes, labelled
+        with the grab each gets), with the chair guide and a tap's ripple."""
+        if boxes is None:
+            boxes = self.boxes(image, info, screen, T, K, on)
+        now = time.monotonic()
+        layers = ()
+        if self._ripple is not None and now - self._ripple[2] < RIPPLE_S:
+            xy, hit, t = self._ripple
+            layers = (TapRipple(xy, (now - t) / RIPPLE_S, hit, in_frame=True),)
+        ov = annotate.Overlay(layers=layers)
+        if screen is not None:
+            sel = screen.selected
+            ov = annotate.Overlay(
+                boxes=tuple(annotate.Box(b, shown_name(i), i.item_id == sel) for i, b in boxes),
+                title=screen.title,
+                hints=tuple(screen.hints),
+                message=screen.message,
+                countdown=None
+                if screen.countdown is None
+                else annotate.countdown(*screen.countdown),
+                scanning=(now % SCAN_PERIOD_S) / SCAN_PERIOD_S
+                if screen.phase == SCANNING
+                else None,
+                scan_text=annotate.SCANNING_TEXT,
+                # gold glints along the edges the line passes: only drawn off the engine's process
+                scan_sparkles=self._sparkles and self._renderer.in_worker,
+                crop=screen.crop,
+                layers=layers,
+            )
+        guide = self._guide
+        return ov if guide is None else guide.apply(ov)
+
+    def _rippling(self) -> bool:
+        r = self._ripple
+        return r is not None and time.monotonic() - r[2] < RIPPLE_S
 
     def frame(self, image, info, screen, times=None):
         """The Screen drawn on `image` (or on its still, see source()), as a new Image (the source's
@@ -490,11 +687,12 @@ class ShelfFeed:
         times = {} if times is None else times
         t = time.monotonic()
         image, T, K, view = self.source(image, info, screen)
-        arr, bgr = image_array(image)
+        arr, bgr = self._decode(image)
         if arr is None:
             return image
         times["source"], t = _lap(t)
-        ov = self.overlay(image, info, screen, T, K, None if view is None else view.boxes)
+        boxes = self.boxes(image, info, screen, T, K, None if view is None else view.boxes)
+        ov = self.overlay(image, info, screen, boxes=boxes)
         if screen is not None:
             full = (0, 0, arr.shape[1], arr.shape[0])
             if view is not None:  # live: the crop made on this frame, followed smoothly
@@ -509,7 +707,9 @@ class ShelfFeed:
             ov = replace(ov, crop=crop)
         self._was_live = view is not None
         times["boxes"], t = _lap(t)
-        out = annotate.render(arr, ov, bgr=bgr, aspect=self._aspect, height=self._height)
+        out = self._renderer.render(arr, ov, bgr=bgr, aspect=self._aspect, height=self._height)
+        layout = annotate.layout_for(arr.shape, ov, aspect=self._aspect, height=self._height)
+        self._shown = (layout, tuple((i.item_id, b) for i, b in boxes))  # for taps
         times["draw"], t = _lap(t)
         from sensor_msgs.msg import Image
 
@@ -522,6 +722,32 @@ class ShelfFeed:
         msg.data = image_data(out)
         times["message"], t = _lap(t)
         return msg
+
+    def _decode(self, image):
+        """(array, bgr) of a source Image, decoded once however many frames draw it (a still)."""
+        src, arr, bgr = self._decoded
+        if image is not src:
+            arr, bgr = image_array(image)
+            self._decoded = (image, arr, bgr)
+        return arr, bgr
+
+
+def pick_box(boxes, xy, radius: float = 0.0):
+    """The id of the box under source point `xy` among ((id, (x0, y0, x1, y1)), ...): the
+    smallest one containing it (an item in front of a bigger one), else the one whose edge is
+    nearest within `radius`, else None (ramms_ui_tools.taps.pick_mask's rule, on boxes)."""
+    x, y = float(xy[0]), float(xy[1])
+    best, best_key = None, None
+    for item_id, b in boxes:
+        x0, x1 = sorted((float(b[0]), float(b[2])))
+        y0, y1 = sorted((float(b[1]), float(b[3])))
+        d = float(np.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1)))
+        if d > radius:
+            continue
+        key = (d > 0.0, d, (x1 - x0) * (y1 - y0))  # inside first, then nearest, then smallest
+        if best_key is None or key < best_key:
+            best, best_key = item_id, key
+    return best
 
 
 def image_data(arr: np.ndarray) -> array.array:

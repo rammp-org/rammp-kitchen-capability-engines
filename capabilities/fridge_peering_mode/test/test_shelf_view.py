@@ -482,3 +482,41 @@ def test_approach_back_returns_to_choosing_then_its_exit_goes_home_and_hands_bac
     assert io.handed_back  # the stick was centred: driving handed back
     # no "Can't reach" note for a pull-back: choosing again, as it was
     assert not any("Can't reach" in (s.message or "") for _, s in io.screens)
+
+
+# ------------------------------------------------------------------ taps on the feed
+
+
+class TapIo(FakeIo):
+    """FakeIo with taps on the feed: [(t, item_id)] (RosIo.tapped: the item under the tap)."""
+
+    def __init__(self, taps=(), **kw):
+        super().__init__(**kw)
+        self.taps = sorted(taps)
+
+    def tapped(self):
+        if self.taps and self.taps[0][0] <= self.t:
+            return self.taps.pop(0)[1]
+        return None
+
+
+def test_a_tap_selects_the_item_in_the_row_shown_and_grab_takes_it():
+    # the bottom row first (cup_1); a tap on the top row's food_2 goes there; Grab takes it
+    io = TapIo(taps=[(1.0, "food_2")], buttons=[(2.0, sv.GRAB)])
+    out, views, io = run(io=io)
+    assert out["ended"] == "grab" and out["selected_item"]["item_id"] == "food_2"
+    assert views.rows_shown() == [1, 0]  # the tap moved to the top row
+    assert any("tap -> food_2" in m for m in io.logs)
+
+
+def test_a_tap_and_the_joystick_both_select():
+    # a tap on food_1 (top row), then a flick right: the can
+    io = TapIo(taps=[(1.0, "food_1")], stick=flicks("right", start=2.0), buttons=[(3.5, sv.GRAB)])
+    out, _, io = run(io=io)
+    assert out["selected_item"]["item_id"] == "can_1"
+
+
+def test_a_tap_on_nothing_known_changes_nothing():
+    io = TapIo(taps=[(1.0, "gone_9"), (1.2, "cup_1")], buttons=[(2.0, sv.GRAB)])
+    out, views, _ = run(io=io)
+    assert out["selected_item"]["item_id"] == "cup_1" and views.rows_shown() == [1]

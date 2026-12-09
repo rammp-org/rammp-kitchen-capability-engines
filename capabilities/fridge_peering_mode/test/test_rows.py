@@ -181,3 +181,13 @@ def test_grab_view_centres_on_the_item():
     c = R.T @ (np.asarray(BOTTOM[0].center) - p)
     assert c[0] == pytest.approx(0.0, abs=1e-9) and c[1] == pytest.approx(0.0, abs=1e-9)
     assert to_front(FRONT, p)[0] == pytest.approx(0.15 - 0.30)
+
+
+def test_select_by_id_moves_the_selection_and_says_whether_the_row_changed():
+    sh = rw.Shelf(rw.group_rows(TOP + BOTTOM, 0.08))
+    first = sh.current.row_id
+    other = next(i for r in sh.rows if r.row_id != first for i in r.items)
+    same = sh.current.items[-1]
+    assert sh.select(same.item_id) is False and sh.selected is same
+    assert sh.select(other.item_id) is True and sh.selected is other
+    assert sh.select("nothing_1") is None and sh.selected is other
