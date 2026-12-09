@@ -154,7 +154,7 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | ---------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                                                                      |
 | `dock_check`                                               | `true`                                        | Refuse microwave take-out outside the dock zone, including dry runs. Disable to record guidance and continue.                                                                      |
-| `dock_line_up_s`                                           | `120.0`                                       | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
+| `dock_line_up_s`                                           | `20.0`                                        | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
 | `dock_back_up_m`                                           | `0.17` (fragment)                             | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
 | `dock_depth_m`                                             | deployment fragment                           | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
 | `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
@@ -263,24 +263,25 @@ gates apply to this move.
 ## Validated Gen 1.5 test settings
 
 The real and mock alternative fragments override the node defaults with the attended
-2026-12-08 test configuration. These values are setup-specific and need validation on
-another robot or microwave installation.
+2026-12-08 motion configuration. The fragments now use shared SAM3 instead of the
+YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
+values are setup-specific and need validation on another robot or microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                    |
-| ---------------------------------------------------- | ----------------------------- | ---------------------------------------------------------- |
-| `container_detector`                                 | `brim_yolo`                   | Packaged YOLO brim segmentation, accelerated with TensorRT |
-| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                       |
-| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                       |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                       |
-| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                 |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                      |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                        |
-| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                   |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front            |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                       |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                 |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                   |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter     |
+| Parameter                                            | Fragment value                | Purpose                                                                               |
+| ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------- |
+| `container_detector`                                 | `sam3`                        | Shared SAM3 perception; brim YOLO requires idle-memory measurements before deployment |
+| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                                                  |
+| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                  |
+| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                  |
+| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                                            |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                 |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                   |
+| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                              |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                       |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                                  |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                            |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                              |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                                |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real
@@ -511,3 +512,19 @@ points can be projected onto the camera image or inspected as a 3D segment. They
 are model-space distances, not measured physical clearances. Insertion/lift/retreat
 remain locally generated paths checked against the microwave boxes; the held
 container is still not modelled.
+
+### Validation still required
+
+Before deploying `brim_yolo`, measure and report its idle CPU/GPU memory alongside
+`grab_container`; this engine loads a separate copy. Shared SAM3 remains the fragment default.
+
+The fragments use `impedance_in: 0.0`. Before enabling impedance insertion, verify on
+an attended arm that cancellation holds the measured joints safely and determine
+whether the driver stays in impedance. `exit_impedance` cannot submit its POSITION
+hold after cancellation, and `ArmInterface.end_action` only cancels goals and closes
+streams. If the driver remains compliant, add and validate the position hold in a
+separate shared-arm change before enabling this mode.
+
+The 20 s optional line-up budget leaves more of the orchestrator's 120 s for motion,
+but does not guarantee retrieval finishes within 120 s. Validate total duration on
+the deployment; previously measured retrievals ranged from 27 to 135 s.

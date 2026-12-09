@@ -126,7 +126,7 @@ PARAMS = {
     # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
     "cavity_model": True,
     "dock_check": True,
-    "dock_line_up_s": 120.0,
+    "dock_line_up_s": 20.0,
     "dock_back_up_m": 0.0,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
     # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
@@ -597,18 +597,13 @@ class Capability(CapabilityEngine):
         execute = params.get("execute", False) is True and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
-            ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
+            ctx.progress(action_id, 1.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
         site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
         if site not in SITES:
             raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}", recoverable=True)
         try:
-            if execute and (
-                action_id in ("take_out", "place")
-                or (action_id in ("finish_grasp", "move_to_grasp") and not self.cfg.get("cavity_model"))
-            ):
-                self._stopped_grasp = None
             if action_id == "release_and_back_out" and getattr(self, "_stopped_grasp", None) is None:
                 raise place_motion.Refused(
                     "release and back out requires a cavity take-out stopped during insertion or before lift"
@@ -944,6 +939,7 @@ class Capability(CapabilityEngine):
                     return {"executed": False, "lift_m": c["take_lift"], "speed_scale": 0.1}
                 ctx.checkpoint()
                 ctx.progress("close", 0.0)
+                self._clear_stopped_grasp()
                 pos = take_out.close_on_brim(self.arm, log)
                 ctx.checkpoint()
                 q = np.asarray(self.arm.raw_joints(), dtype=float)
@@ -1055,6 +1051,7 @@ class Capability(CapabilityEngine):
             ctx.checkpoint()
             ctx.progress("reach", 0.0)
             log("-> grasp point only: impedance, 10% maximum speed scale; gripper unchanged")
+            self._clear_stopped_grasp()
             try:
                 take_out.run_insertion_plan(
                     self.arm, model, plan, c["impedance_speed"], 0.1, "grasp continuation", gains=c["take_gains"]
@@ -1075,6 +1072,9 @@ class Capability(CapabilityEngine):
                 "actual": actual.tolist(),
                 "position_error_m": error,
             }
+
+    def _clear_stopped_grasp(self):
+        self._stopped_grasp = None
 
     def _place(self, model, execute, ctx, log):
         c = self.cfg
@@ -1109,7 +1109,7 @@ class Capability(CapabilityEngine):
                         oven,
                         cand,
                         plan,
-                        c,
+                        {**c, "before_command": self._clear_stopped_grasp},
                         ctx,
                         log,
                         self.state_dir / "descents",
@@ -1141,7 +1141,11 @@ class Capability(CapabilityEngine):
             log(f"take-out from the fridge settings. WARNING: {FRIDGE_DOOR_GAP.split('. Set')[0]}")
         motion_params = motion_params or {}
         cavity = scene and scene.get("cavity")
-        c = {**c, "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity)))}
+        c = {
+            **c,
+            "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity))),
+            "before_command": self._clear_stopped_grasp,
+        }
         if "motion_speed_scale" in motion_params:
             scale = float(motion_params["motion_speed_scale"])
             if not np.isfinite(scale) or not 0.01 <= scale <= 1.0:
@@ -1160,7 +1164,15 @@ class Capability(CapabilityEngine):
             if cavity and c.get("take_home_dock_m") is not None:
                 mouth_xy = dock_zone.pose_from_fit(scene["metadata"])[:2]
                 home = take_out.follow_view(model, home, c["take_home_dock_m"], mouth_xy, scene["check_path"], log)
-            q0 = take_out.prepare_home(self.arm, home, execute, c["take_approach_speed_scale"], ctx, log)
+            q0 = take_out.prepare_home(
+                self.arm,
+                home,
+                execute,
+                c["take_approach_speed_scale"],
+                ctx,
+                log,
+                before_command=self._clear_stopped_grasp,
+            )
         except (place_motion.Refused, ArmRefused) as error:
             message = _site_words(str(error), site)
             if inside_dock and message.startswith("take-out home failed:"):
@@ -1314,10 +1326,11 @@ class Capability(CapabilityEngine):
         # the oven and its open door are still in the planner's world
         if scene is not None and c.get("take_return_joints") is not None:
             result["returned"] = self._return_home(model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log)
+        ctx.progress("done", 1.0)
         return {**result, "plan": summary}
 
     def _return_home(self, model, shape, speed_scale, ctx, log):
-        """After the withdrawal, with the container: a level carry by cuRobo (go_to_ee_pose, HOLD_LEVEL: the hand
+        """After the withdrawal, with the container: a level carry planned by cuRobo (HOLD_LEVEL: the hand
         keeps the tilt it left the oven with) to near `shape` (take_return_joints: the home preset's joints), see
         take_out.near_home. The preset itself is refused from here: the hand's tilt at it is not this one. True if
         the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
@@ -1328,19 +1341,29 @@ class Capability(CapabilityEngine):
             log("return skipped (no wrist turn at take_return_joints gives the hand's tilt) -- holding in place")
             return False
         T = model.fk(goal)
-        ctx.progress("return", 0.0)
+        ctx.progress("return", 0.95)
         log(
             f"-> cuRobo level carry (HOLD_LEVEL) to near home: tool to {np.round(T[:3, 3], 3).tolist()}, the wrist "
             f"{np.round(place_motion.wrap_deg(goal[4:] - np.asarray(shape)[4:]), 0).tolist()} deg from "
             "take_return_joints'"
         )
         quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
-        returned = bool(
-            self.arm.go_to_ee_pose(T[:3, 3], quat, "level carry near home", speed_scale, orientation_hold=HOLD_LEVEL)
-        )
-        if not returned:
-            log(f"return skipped ({self.arm.last_error}) -- holding the container in place")
+        start = np.asarray(self.arm.raw_joints(), dtype=float)
+        plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
+        if not plan.success:
+            log(f"return skipped ({plan.message}) -- holding the container in place")
             return False
+        if len(plan.q) < 2:
+            raise EngineError("carry_failed", "Level carry planner returned no trajectory", recoverable=False)
+        ctx.checkpoint()
+        result = self.arm.execute_joint_trajectory(
+            rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
+        )
+        if result.error_code != place_motion.SUCCESSFUL:
+            raise EngineError("carry_failed", f"Level carry stopped: {result.error_string}", recoverable=False)
+        ctx.checkpoint()
+        if not take_out.stopped_at(self.arm, np.asarray(plan.q[-1]), "level carry", log):
+            raise EngineError("carry_failed", "Level carry endpoint was not reached", recoverable=False)
         end = np.asarray(self.arm.raw_joints(), dtype=float)
         log(
             "near home, holding the container: joints "
@@ -1562,7 +1585,7 @@ class Capability(CapabilityEngine):
     def _live_dock(self):
         return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
 
-    def _check_dock(self, fit, log, *, refuse=True):
+    def _check_dock(self, fit, log, *, refuse=True, persist=True):
         pose = dock_zone.pose_from_fit(fit)
         bounds = [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
         if not self.cfg["dock_check"] and all(pair is None for pair in bounds):
@@ -1570,8 +1593,9 @@ class Capability(CapabilityEngine):
         else:
             record = dock_zone.assess(pose, bounds)
         record["check_enabled"] = self.cfg["dock_check"]
-        log(f"dock: {json.dumps(record)}")
-        self._save("last_dock.json", record)
+        if persist:
+            log(f"dock: {json.dumps(record)}")
+            self._save("last_dock.json", record)
         if refuse and record["advice"] and record["check_enabled"]:
             raise EngineError(
                 "refused",
@@ -1609,6 +1633,7 @@ class Capability(CapabilityEngine):
                 return
             shown = message
             log(f"dock guide: {message}")
+            ctx.progress("dock", 0.0, message)
             if ui is not None:
                 buttons = [{"button_id": "stop", "label": "Stop"}]
                 if message == dock_guide.READY:
@@ -1690,11 +1715,12 @@ class Capability(CapabilityEngine):
                 show(guide.update(now, fault=fault, locating=waiting))
                 initial = False
                 continue
-            record = self._check_dock(loc["fit"], log, refuse=False)
+            record = self._check_dock(loc["fit"], log, refuse=False, persist=False)
             pose = tuple(record["pose"].values())
             steady_since = min(guide.anchor[0], fit_started) if guide.anchor else fit_started
             still = stillness.still_since(now, steady_since)
             if initial and record["inside"] and still:
+                self._save("last_dock.json", record)
                 return loc, record
             initial = False
             press = ctx.dock_press if ui is not None else None
@@ -1714,7 +1740,7 @@ class Capability(CapabilityEngine):
             now = time.monotonic()
             stationary = stillness.still_since(now, final_started) or (no_odometry and fit_only(now))
             if final is not None and now < guide.deadline and stationary:
-                final_record = self._check_dock(final["fit"], log, refuse=False)
+                final_record = self._check_dock(final["fit"], log, refuse=False, persist=False)
                 final_pose = tuple(final_record["pose"].values())
                 final_stamp = final.get("scene", {}).get("stamp")
                 if (
@@ -1722,6 +1748,7 @@ class Capability(CapabilityEngine):
                     and (stamp is None or final_stamp is None or final_stamp > stamp)
                     and guide.steady_agreement(pose, final_pose)
                 ):
+                    self._save("last_dock.json", final_record)
                     return final, final_record
             # Confirmation never carries over to a different or lost dock.
             guide.update(time.monotonic(), fault=fault, locating=waiting)

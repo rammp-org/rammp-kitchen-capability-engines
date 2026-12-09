@@ -329,3 +329,14 @@ def test_open_insertion_requires_the_hand_to_be_inside_the_cavity(back_out):
     assert not events
     pm.exit_impedance.assert_not_called()
     take.move_timed.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["take_out", "place"])
+def test_refused_new_run_preserves_previous_recovery(back_out, action):
+    node, _, _, _, _, _ = back_out
+    record = node._stopped_grasp
+    node._take_out = Mock(side_effect=Refused("before anything moved"))
+    node._place = Mock(side_effect=Refused("before anything moved"))
+    with pytest.raises(EngineError, match="before anything moved"):
+        node._execute_behavior(action, {"execute": True, "site": "fridge"}, Mock())
+    assert node._stopped_grasp is record

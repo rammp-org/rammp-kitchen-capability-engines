@@ -41,7 +41,7 @@ def test_home_refusal_prevents_camera_detection(driver_error):
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=arm_refused,
         take_out=take,
@@ -109,7 +109,7 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=refused,
         take_out=take,
@@ -127,37 +127,64 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
     camera.WristCamera.assert_not_called()
 
 
-@pytest.mark.parametrize("reached", [True, False])
-def test_take_out_carries_the_container_level_to_near_home(reached):
+@pytest.mark.parametrize("outcome", ["success", "planning", "aborted", "estop", "control", "cancel", "endpoint"])
+def test_take_out_carry_skips_only_a_failed_plan(outcome):
     import numpy as np
     from scipy.spatial.transform import Rotation
 
     goal = np.arange(7.0) / 10
     pose = np.eye(4)
     pose[:3, 3] = [0.3, 0.1, 0.4]
-    take = SimpleNamespace(near_home=Mock(return_value=goal), Rotation=Rotation)
+    take = SimpleNamespace(
+        near_home=Mock(return_value=goal), Rotation=Rotation, stopped_at=Mock(return_value=outcome != "endpoint")
+    )
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
         {"_return_home"},
         HOLD_LEVEL="hold level",
         take_out=take,
-        place_motion=SimpleNamespace(wrap_deg=np.degrees),
+        place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),
         np=np,
+        rammp_arm=SimpleNamespace(JOINTS=["joint"]),
+        EngineError=EngineError,
     )
     node = cls()
-    node.arm = Mock(last_error="PLANNING_FAILED")
+    node.arm = Mock()
     node.arm.raw_joints.return_value = [0.0] * 7
-    node.arm.go_to_ee_pose.return_value = reached
+    plan = SimpleNamespace(
+        success=outcome != "planning",
+        message="PLANNING_FAILED",
+        q=[np.zeros(7), goal],
+        t=[0.0, 1.0],
+        qd=[np.zeros(7)] * 2,
+    )
+    node.arm.plan_to_pose.return_value = plan
+    node.arm.execute_joint_trajectory.return_value = SimpleNamespace(
+        error_code=-1 if outcome == "aborted" else 0, error_string="motion aborted"
+    )
+    raised = type("ArmFailure", (Exception,), {})
+    if outcome in ("estop", "control", "cancel"):
+        node.arm.execute_joint_trajectory.side_effect = raised(outcome)
     model, ctx, log = Mock(fk=Mock(return_value=pose)), Mock(), Mock()
-    assert node._return_home(model, [0.5] * 7, 0.3, ctx, log) is reached
-    take.near_home.assert_called_once_with(model, [0.0] * 7, [0.5] * 7)
-    (pos, quat, _, speed), hold = node.arm.go_to_ee_pose.call_args
-    assert pos.tolist() == [0.3, 0.1, 0.4] and quat.tolist() == [0, 0, 0, 1] and speed == 0.3
-    assert hold == {"orientation_hold": "hold level"}
-    ctx.checkpoint.assert_called_once()  # a cancel after the withdrawal does not start the move
-    ctx.progress.assert_called_once_with("return", 0.0)
-    assert ("PLANNING_FAILED" in log.call_args.args[0]) is not reached
+    if outcome in ("aborted", "endpoint"):
+        with pytest.raises(EngineError) as error:
+            node._return_home(model, [0.5] * 7, 0.3, ctx, log)
+        assert error.value.error_code == "carry_failed"
+    elif outcome in ("estop", "control", "cancel"):
+        with pytest.raises(raised, match=outcome):
+            node._return_home(model, [0.5] * 7, 0.3, ctx, log)
+    else:
+        assert node._return_home(model, [0.5] * 7, 0.3, ctx, log) is (outcome == "success")
+    pos, quat, start = node.arm.plan_to_pose.call_args.args
+    np.testing.assert_allclose(pos, [0.3, 0.1, 0.4])
+    np.testing.assert_allclose(quat, [0, 0, 0, 1])
+    assert node.arm.plan_to_pose.call_args.kwargs == {"hold": "hold level"}
+    if outcome == "planning":
+        node.arm.execute_joint_trajectory.assert_not_called()
+    else:
+        assert node.arm.execute_joint_trajectory.call_args.kwargs == {"speed_scale": 0.3}
+    assert any("return skipped" in call.args[0] for call in log.call_args_list) is (outcome == "planning")
 
 
 def test_no_carry_when_no_wrist_turn_gives_the_tilt():
@@ -185,7 +212,7 @@ def test_fitted_mouth_selects_home_before_camera_detection():
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=refused,
         take_out=take,
@@ -211,7 +238,9 @@ def test_fitted_mouth_selects_home_before_camera_detection():
     with pytest.raises(EngineError, match="no transit"):
         node._take_out(model, True, ctx, log, scene=scene)
     take.follow_view.assert_called_once_with(model, home, reference, (0.90, 0.35), check, log)
-    take.prepare_home.assert_called_once_with(node.arm, shifted, True, 0.3, ctx, log)
+    take.prepare_home.assert_called_once_with(
+        node.arm, shifted, True, 0.3, ctx, log, before_command=node._clear_stopped_grasp
+    )
     camera.WristCamera.assert_not_called()
 
 

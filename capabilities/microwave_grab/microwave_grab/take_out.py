@@ -78,7 +78,7 @@ def follow_view(model, home, reference_dock, mouth_xy, collision_check, log):
     return target
 
 
-def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
+def prepare_home(arm, home_joints, execute, speed_scale, ctx, log, *, before_command=lambda: None):
     """Reach the configured viewing configuration before acquiring wrist images.
 
     A dry run cannot observe the future home camera view, so refuses off-home.
@@ -106,6 +106,7 @@ def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
     current = np.asarray(arm.raw_joints(), dtype=float)
     if np.max(np.abs(pm.wrap_deg(current - plan.q[0]))) > pm.START_TOL_DEG:
         raise pm.Refused("take-out home failed: measured joints differ from the planned start")
+    before_command()
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
     )
@@ -373,7 +374,7 @@ def execute_withdrawal(arm, model, pre, cfg, ctx, log, route=None):
     if route is None or not stopped_at(arm, route["out"][0], "withdrawal", log):
         q = np.asarray(arm.raw_joints(), dtype=float)
         route = plan_withdrawal(arm, model, q, pre, cfg)
-    ctx.progress("retract", 0.0)
+    ctx.progress("retract", 0.85)
     log("-> local straight retreat at lifted height (no cuRobo collision check)")
     move_timed(
         arm,
@@ -552,7 +553,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     if off > pm.START_TOL_DEG:
         raise pm.Refused(f"the arm is {off:.1f} deg from where the plan starts (max {pm.START_TOL_DEG:g}): re-plan")
 
-    ctx.progress("gripper", 0.0)
+    ctx.progress("gripper", 0.15)
     asked = c["grip_open"]
 
     def measured(pos, keys, where):
@@ -583,14 +584,18 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         except pm.Refused as error:
             log(f"the approach does not clear with the gripper at {widest:.2f} ({error}): opening it first")
             on_the_way = False
+    ctx.checkpoint()
     if not on_the_way:
+        c.get("before_command", lambda: None)()
         pos = set_gripper(arm, asked, log, "opened for the brim")
         measured(pos, ("approach", "line", "lift", "out"), "before the approach")
 
     # Execute the exact collision-checked samples, preserving cuRobo's timing and velocities.
     ctx.checkpoint()
-    ctx.progress("approach", 0.0)
+    ctx.progress("approach", 0.2)
     log("-> cuRobo approach to pre-grasp (position control, stops at pre-grasp)")
+    if on_the_way:
+        c.get("before_command", lambda: None)()
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS,
         zip(legs["approach_t"], legs["approach"], legs["approach_qd"], strict=True),
@@ -624,7 +629,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         ctx.checkpoint()
         if save_back_out is not None:
             save_back_out(insertion["insertion_plans"][0].q, insertion_aperture)
-        ctx.progress("reach", 0.0)
+        ctx.progress("reach", 0.4)
         run_insertion_plan(
             arm,
             model,
@@ -634,7 +639,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             "position insertion",
         )
         log("STOPPED as requested: first position insertion complete; gripper open, no impedance insertion")
-        ctx.progress("first_insertion_complete", 100.0)
+        ctx.progress("first_insertion_complete", 1.0)
         return {
             "executed": True,
             "stopped_at": "first_insertion",
@@ -651,7 +656,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     position_plan, *impedance_plan = insertion["insertion_plans"]  # impedance_in 0: the one line, to the grasp
     if save_back_out is not None:
         save_back_out(line, insertion_aperture)
-    ctx.progress("reach", 0.0)
+    ctx.progress("reach", 0.4)
     log(
         f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)"
         if impedance_plan
@@ -663,7 +668,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     if c.get("stop_after_first_insertion", False):
         log("STOPPED as requested: first position insertion complete; gripper open, no impedance insertion")
-        ctx.progress("first_insertion_complete", 100.0)
+        ctx.progress("first_insertion_complete", 1.0)
         return {
             "executed": True,
             "stopped_at": "first_insertion",
@@ -680,7 +685,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         ctx.checkpoint()
         gains = c["take_gains"]
         try:
-            ctx.progress("reach", 50.0)
+            ctx.progress("reach", 0.5)
             log(
                 f"-> line in the last {c['impedance_in'] * 100:.0f} cm (impedance, kq "
                 f"{gains['kq'][0]:g}/{gains['kq'][4]:g}, {c['impedance_speed'] * 100:.0f} cm/s peak)"
@@ -709,9 +714,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     # 3. close on the brim, 4. raise, 5. the level retract: position control
     ctx.checkpoint()
-    if save_back_out is not None:
-        save_back_out()
-    ctx.progress("close", 0.0)
+    ctx.progress("close", 0.6)
 
     def way_out(q):
         lift = _plan_lift(model, q, c, cand["target"])
@@ -725,7 +728,29 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     # uses no sim), checked with the fingers at the reach in's opening and closed: either side of where they stop.
     with ThreadPoolExecutor(1) as pool:
         ahead = pool.submit(way_out, q_in)
-        pos = close_on_brim(arm, log)
+        try:
+            pos = close_on_brim(arm, log)
+        except Exception:
+            if save_back_out is not None:
+                try:
+                    save_back_out(
+                        line,
+                        insertion_aperture,
+                        before_close=q_in,
+                        after_close=np.asarray(arm.raw_joints(), dtype=float),
+                        closure=float(arm.gripper_state().position),
+                    )
+                except Exception as error:
+                    log(f"Could not measure stopped close for recovery: {error}; operator assistance required")
+            raise
+    if save_back_out is not None:
+        save_back_out(
+            line,
+            insertion_aperture,
+            before_close=q_in,
+            after_close=np.asarray(arm.raw_joints(), dtype=float),
+            closure=pos,
+        )
     try:
         planned = ahead.result()
     except pm.Refused as error:
@@ -734,7 +759,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     if "grip_measured" in c:
         c["grip_measured"](pos)
     ctx.checkpoint()
-    ctx.progress("lift", 0.0)
+    ctx.progress("lift", 0.7)
     log("-> lift from measured grasp (position control)")
     q = np.asarray(arm.raw_joints(), dtype=float)
     try:
@@ -747,6 +772,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             save_back_out(line, insertion_aperture, before_close=q_in, after_close=q, closure=pos)
         raise
     ctx.checkpoint()
+    if save_back_out is not None:
+        save_back_out()
     move_timed(
         arm,
         model,
@@ -758,7 +785,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         settle_s=0.0,  # execute_withdrawal waits for the arm at the lift's end
     )
     ctx.checkpoint()
-    ctx.progress("retract", 0.0)
+    ctx.progress("retract", 0.85)
     exit_plan = execute_withdrawal(arm, model, withdrawal, c, ctx, log, route)
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
     log(f"Done: holding the container outside the oven, tool at {np.round(T[:3, 3], 3).tolist()}")

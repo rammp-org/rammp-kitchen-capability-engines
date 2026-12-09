@@ -205,3 +205,53 @@ def test_the_warm_up_at_start_runs_one_image_and_a_take_out_waits_for_it(monkeyp
     assert order == ["warm-up image (480, 640, 3)", "the take-out has the model"]
     sys.modules["ultralytics"].YOLO.assert_called_once()  # one model, loaded once
     assert "one image through it" in log.call_args.args[0]
+
+
+@pytest.mark.parametrize("outcome", ["ready", "error", "cancel", "timeout"])
+def test_cold_model_load_polls_stop_and_deadline(outcome):
+    import threading
+    import time
+
+    started, release = threading.Event(), threading.Event()
+    model = object()
+
+    class Cancelled(Exception):
+        pass
+
+    def load():
+        started.set()
+        assert release.wait(2)
+        if outcome == "error":
+            raise ValueError("invalid engine")
+        return model
+
+    def checkpoint():
+        assert started.wait(1)
+        if outcome == "cancel":
+            raise Cancelled("Stop")
+        if outcome in ("ready", "error"):
+            release.set()
+
+    camera = detection.WristCamera.__new__(detection.WristCamera)
+    camera._load_brim_model = load
+    camera._checkpoint = checkpoint
+    camera._brim_model = None
+    before = time.monotonic()
+    try:
+        if outcome == "cancel":
+            with pytest.raises(Cancelled, match="Stop"):
+                camera._wait_brim_model(before + 1)
+        elif outcome == "error":
+            with pytest.raises(detection.NotDetected, match="invalid engine"):
+                camera._wait_brim_model(before + 1)
+        elif outcome == "timeout":
+            assert not camera._wait_brim_model(before + 0.05)
+            assert camera._brim_model is None
+            assert not camera._brim_loading.done()
+        else:
+            assert camera._wait_brim_model(before + 1)
+            assert camera._brim_model is model
+        assert time.monotonic() - before < 0.5
+    finally:
+        release.set()
+        camera._brim_loading.result(timeout=1) if outcome != "error" else None

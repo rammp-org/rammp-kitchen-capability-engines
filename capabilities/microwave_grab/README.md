@@ -62,7 +62,7 @@ Stop after each instruction so the guide can use a fresh fit. Set
 
 A standalone goal logs the same instructions and proceeds automatically after
 the dock is inside and steady, followed by a fresh fit. The
-node default line-up budget is 120 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
+node default line-up budget is 20 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
 recoverable one-shot refusal, or set `dock_check` to `false` to record the
 pose and advice and continue. The deployment fragments supply the three bounds.
 Set them as double arrays for a standalone real run.
@@ -360,7 +360,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | ---------------------------------------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | false                                        | true lets `execute` goals move the arm (attended runs only)                                                                                                                        |
 | `dock_check`                                               | `true`                                       | Refuse take-out outside the zone. Disable to record guidance and continue.                                                                                                         |
-| `dock_line_up_s`                                           | `120.0`                                      | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
+| `dock_line_up_s`                                           | `20.0`                                       | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
 | `dock_back_up_m`                                           | `0.17` (fragment)                            | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
 | `dock_depth_m`                                             | deployment fragment                          | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
 | `dock_lateral_m`                                           | deployment fragment                          | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |

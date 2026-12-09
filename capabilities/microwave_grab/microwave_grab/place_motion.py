@@ -1331,6 +1331,8 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
         f"{sum(path_lengths(model, line)) * 100:.0f} cm; {sum(lengths) * 100:.0f} cm of tool path at "
         f"{c['insert_speed'] * 100:.0f} cm/s peak (position control)"
     )
+    ctx.checkpoint()
+    c.get("before_command", lambda: None)()
     try:
         ok = arm.move_joints(knots, cart_lengths=lengths, speed_scale=c["insert_speed"] / rammp_arm.CART_SPEED)
     except EStopped as e:

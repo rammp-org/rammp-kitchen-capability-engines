@@ -140,7 +140,7 @@ def test_inside_planner_refusal_reaches_panel_without_chair_advice():
     take = Mock()
     take.plan_take_out.side_effect = refused("take-out approach: cuRobo refused: IK_FAIL")
     cls = load_node(
-        {"_take_out"},
+        {"_take_out", "_clear_stopped_grasp"},
         take_out=take,
         place_motion=SimpleNamespace(Refused=refused),
         ArmRefused=type("ArmRefused", (Exception,), {}),

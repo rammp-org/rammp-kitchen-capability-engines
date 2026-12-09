@@ -190,6 +190,11 @@ def test_node_guides_from_pose_b_and_refits_before_planner(panel):
     assert "Move the chair to the right, about 30 cm" in messages
     frames_calls = [call.args[3] for call in detector.locate.call_args_list]
     assert frames_calls == [3] + [1] * (5 if panel else 4) + [3]
+    dock_saves = [call for call in node._save.call_args_list if call.args[0] == "last_dock.json"]
+    assert len(dock_saves) == 1
+    assert dock_saves[0].args[1]["inside"]
+    assert [call.args[2] for call in ctx.progress.call_args_list if call.args[0] == "dock"] == messages
+    assert not any(call.args[0].startswith("dock: ") for call in log.call_args_list)
     assert detector.SceneCamera.call_count == 1
     assert node.arm.set_obstacles.call_count == 2
     if panel:

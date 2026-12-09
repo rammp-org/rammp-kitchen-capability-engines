@@ -224,6 +224,36 @@ class WristCamera:
     def _load_brim_model(self):
         return load_brim_model(self._brim_model_path, self._brim_engine_dir, self._log.info)
 
+    def _wait_brim_model(self, deadline):
+        """Imports and engine loading may take 40 s; Stop must not wait for them."""
+        pending = getattr(self, "_brim_loading", None)
+        if pending is None:
+            from concurrent.futures import Future
+
+            pending = self._brim_loading = Future()
+            load = self._load_brim_model
+
+            def worker():
+                try:
+                    pending.set_result(load())
+                except Exception as error:  # propagate model errors on the action thread
+                    pending.set_exception(error)
+
+            threading.Thread(target=worker, daemon=True).start()
+        while not pending.done():
+            self._checkpoint()
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        self._checkpoint()
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            self._brim_model = pending.result()
+        except Exception as error:
+            raise NotDetected(f"brim YOLO failed to load: {error}") from error
+        return True
+
     def _brim_shot(self, deadline):
         # Count only new RGB-D pairs toward the mask agreement streak.
         while time.monotonic() < deadline:
@@ -244,9 +274,9 @@ class WristCamera:
             pose = self._pose(depth)
         except Exception as error:  # noqa: BLE001 -- tf2 lookup errors can recover on the next frame
             return None, f"no wrist TF for brim YOLO ({type(error).__name__})"
+        if self._brim_model is None and not self._wait_brim_model(deadline):
+            return None, None
         try:
-            if self._brim_model is None:
-                self._brim_model = self._load_brim_model()
             best = brim_mask(self._brim_model, self._bridge.imgmsg_to_cv2(color, "bgr8"), pose)
         except Exception as error:  # noqa: BLE001 -- surface model, image and runtime errors as an action refusal
             raise NotDetected(f"brim YOLO failed: {error}") from error

@@ -50,7 +50,7 @@ GLOBALS = {
     "UI_RETRYABLE",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "_live_dock", "availability", "_take_out"}
+METHODS = {"_clear_stopped_grasp", "_ui_run", "_live_dock", "availability", "_take_out"}
 
 
 class Cancelled(Exception):

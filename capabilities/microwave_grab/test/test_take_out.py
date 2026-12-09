@@ -867,7 +867,8 @@ def test_cavity_rechecks_the_planned_paths_at_the_reported_opening(motion, monke
 
 
 @pytest.mark.parametrize("checked_lift_refused", [True, False])
-def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, checked_lift_refused):
+@pytest.mark.parametrize("close_outcome", ["success", "refused", "cancelled", "after_close_cancelled"])
+def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, checked_lift_refused, close_outcome):
     take, pm = motion
     q = np.zeros(7)
     arm = Mock()
@@ -879,7 +880,19 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     monkeypatch.setattr(take, "set_gripper", Mock(return_value=0.49))
     monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.49))
     arm.gripper_state.return_value = SimpleNamespace(position=1.0)
-    monkeypatch.setattr(take, "close_on_brim", Mock(return_value=0.95))
+
+    class Cancelled(Exception):
+        pass
+
+    close_error = pm.Refused if close_outcome == "refused" else Cancelled
+
+    def close(*args):
+        arm.gripper_state.return_value = SimpleNamespace(position=0.95)
+        if close_outcome in ("refused", "cancelled"):
+            raise close_error("close stopped")
+        return 0.95
+
+    monkeypatch.setattr(take, "close_on_brim", close)
     monkeypatch.setattr(
         take, "plan_from_pregrasp", Mock(return_value=dict(line=line, lift=line, insertion_plans=plans))
     )
@@ -920,6 +933,22 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
     )
     legs = dict(approach_t=[0, 1], approach=line[:2], approach_qd=line[:2])
     cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
+    ctx = Mock()
+
+    def checkpoint():
+        if close_outcome == "after_close_cancelled" and recovery.call_args and recovery.call_args.kwargs:
+            raise Cancelled("close stopped")
+
+    ctx.checkpoint.side_effect = checkpoint
+    if close_outcome != "success":
+        with pytest.raises(close_error, match="close stopped"):
+            take.run_take_out(arm, Mock(), q, cand, legs, cfg, ctx, Mock())
+        move_lift.assert_not_called()
+        assert len(recovery.call_args_list) == 2
+        assert recovery.call_args.kwargs["closure"] == 0.95
+        np.testing.assert_array_equal(recovery.call_args.kwargs["before_close"], q)
+        np.testing.assert_array_equal(recovery.call_args.kwargs["after_close"], q)
+        return
     message = "clearance refused" if checked_lift_refused else "the lift started then stopped"
     with pytest.raises(pm.Refused, match=message):
         take.run_take_out(arm, Mock(), q, cand, legs, cfg, Mock(), Mock())
@@ -934,7 +963,7 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
         np.testing.assert_array_equal(insertion, line)
         assert aperture == 0.49
         assert not recovery.call_args_list[0].kwargs
-        assert not recovery.call_args_list[1].args
+        assert recovery.call_args_list[1].kwargs["closure"] == 0.95
         insertion, aperture = recovery.call_args.args
         np.testing.assert_array_equal(insertion, line)
         np.testing.assert_array_equal(recovery.call_args.kwargs["before_close"], q)
@@ -942,7 +971,7 @@ def test_cavity_saves_back_out_only_before_lift_commands(motion, monkeypatch, ch
         assert aperture == 0.49 and recovery.call_args.kwargs["closure"] == 0.95
     else:
         move_lift.assert_called_once()
-        assert len(recovery.call_args_list) == 2
+        assert len(recovery.call_args_list) == 3
         assert not recovery.call_args.args
 
 
@@ -1080,7 +1109,12 @@ def test_checked_paths_run_as_planned_unless_the_arm_stopped_somewhere_else(moti
     )
     cand = dict(pre=pre[:3], target=grasp[:3], heading=[1.0, 0.0, 0.0])
     log = Mock()
-    result = take.run_take_out(arm, model, view, cand, legs, cfg, Mock(checkpoint=Mock()), log)
+    ctx = Mock(checkpoint=Mock())
+    result = take.run_take_out(arm, model, view, cand, legs, cfg, ctx, log)
+    fractions = [call.args[1] for call in ctx.progress.call_args_list]
+    assert fractions == sorted(fractions)
+    assert all(0 <= value <= 1 for value in fractions)
+    assert dict(call.args[:2] for call in ctx.progress.call_args_list)["reach"] == 0.5
     assert result["executed"]
     from_joints = [call.args[2] for call in plan_withdrawal.call_args_list]
     if stops_off == "the approach":
@@ -1138,3 +1172,21 @@ def test_approach_streams_gripper_target_even_when_already_open(motion, monkeypa
     assert wait.call_count == int(approach_succeeds)
     insertion.assert_not_called()
     close.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["already_home", "plan_refused", "moving"])
+def test_recovery_is_invalidated_only_when_home_commands_arm(motion, outcome):
+    take, pm = motion
+    start, home = np.ones(7), np.zeros(7)
+    clear = Mock()
+    arm = Mock()
+    arm.raw_joints.side_effect = [home] if outcome == "already_home" else [start, start, home]
+    arm.plan_to_joints.return_value = joint_home_plan(start, home)
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    if outcome == "plan_refused":
+        arm.plan_to_joints.return_value = SimpleNamespace(success=False, message="no plan")
+        with pytest.raises(pm.Refused):
+            take.prepare_home(arm, home, True, 0.3, Mock(), Mock(), before_command=clear)
+    else:
+        take.prepare_home(arm, home, True, 0.3, Mock(), Mock(), before_command=clear)
+    assert clear.call_count == int(outcome == "moving")
