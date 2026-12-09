@@ -43,6 +43,13 @@ from capability_engine import (
 )
 from capability_engine.driver_state import Refused
 
+try:  # vendored in the image (Dockerfile, with the cup route); the offline tests run without it
+    from rammp_drinking.ui_goal import UiGoalRetry
+except ImportError:  # pragma: no cover
+
+    class UiGoalRetry:  # noqa: D101  (the library's own update and reopen, unchanged)
+        pass
+
 from . import body_layers, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
@@ -658,7 +665,12 @@ def _error_code(exc: ArmError) -> str:
     return next((code for cls, code in _ARM_ERROR_CODES if isinstance(exc, cls)), "arm_error")
 
 
-class Capability(CapabilityEngine):
+# UiGoalRetry: the shelf view's menu kept through the UI bridge's accept/execute window. The bridge accepts a
+# RequestUserInput goal before making it its active one; the panel's first update lands in between and is refused "no
+# active RequestUserInput goal", the library drops its goal and opens another, which the bridge rejects ("another
+# engine's goal is already active": our own first one), and the menu never fills (snorlax 12-08 night). rammp_drinking's
+# mixin (rammp_feeding 0.8.18's fix) sends that update again to the goal still held.
+class Capability(UiGoalRetry, CapabilityEngine):
     display_name = "Look inside the fridge"
     perception_classes = ["fridge"]
     required_resources = ["arm"]
