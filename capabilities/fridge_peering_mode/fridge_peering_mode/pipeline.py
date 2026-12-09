@@ -247,7 +247,8 @@ class Pipeline:
         T_pre = strat.pre_look(item, front, a._cfg, self.env(item, front, chair_b))
         q0 = self.start_joints(item) if q0 is None else np.asarray(q0, dtype=float)
         log = a._log.info
-        route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log)
+        pace = routes.Pace.of(a._cfg, a.guard)
+        route = routes.plan(v._level, v._T_cam_G, q0, T_B_S, T_pre, fwd, checkpoint, log, pace)
         if route.path is not None:
             t0 = time.monotonic()
             route.checked = a.guard.measure(route.path.q, remember=True)
@@ -278,6 +279,9 @@ class Pipeline:
         route, how = self.cache.get(item)
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
+            if off > routes.START_TOL_RAD and tw is not None and tw.go_to(route.q0):
+                q_now = np.asarray(v._arm.raw_joints(), dtype=float)  # the twitch's short move
+                off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             if off > routes.START_TOL_RAD:
                 log.info(
                     f"pipeline: the arm is {math.degrees(off):.1f} deg from where {item.item_id}'s "
@@ -313,6 +317,7 @@ class Pipeline:
             self._chair_back(f2, item)
             return None
         env = self.env(it, front, b)
+        env.q_pre = np.asarray(route.path.q[-1], dtype=float) if route.at_pre_look else None
         # 1 + 2: the move out, the strategy warming in a thread meanwhile
         warm = {}
 

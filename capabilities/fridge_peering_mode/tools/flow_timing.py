@@ -1,0 +1,1280 @@
+# ruff: noqa: T201 -- a command-line tool: it reports on stdout
+"""Flow timing: the whole shelf-view grab, start to hand-back, on a virtual clock (no ROS, no arm).
+
+The REAL state machine runs: shelf_view.ShelfView, base_follow.ApproachViews, pipeline.Pipeline
+(its route cache, warm thread, hold and back-off), routes.plan (gen_1_5's chain, the real local
+IK), base_follow's carry search, the move guard (move_guard.MoveGuard) and the item strategies
+(strategies/can.py, cup.py, container.py). Fakes stand in for what needs the robot, each costing
+virtual time from LATENCY (every entry says where its number comes from):
+
+    node      the run before shelf view: the arm home check, base SHARED, the fridge front (SAM 3)
+    views     the look-at scan (its plan, move, settle, SAM 3 detect) and the pan twitch's plans
+    arm       a joint trajectory takes its own duration (path.t[-1] / speed_scale) plus the
+              driver's overhead; its monitor is polled at 50 Hz, as the driver's
+    CPU       every local IK call (kin.Chain.ik) and every body check (per densified point)
+              costs what it cost on the robot under load (calibrated from the 12-09 log)
+    grasps    #142's can grab, drinking's cup grab, microwave_grab's take-out: their phases timed
+              from the log (or assumed, said so)
+    chair     odometry follows the commanded speed with a first-order lag
+    user      selects after `select_s`, chooses at a hold after `choice_s` (both human: excluded
+              from machine time), pulls the stick back when the back-off guide shows, centres it
+              when the carry starts
+
+Threads run on the clock as discrete events: a thread runs to its end when started, on its own
+copy of the clock; join() and is_alive() answer by that copy's end time.
+
+    uv run --no-project --with numpy --with scipy --with pytest --with pillow --with matplotlib \
+        python3 capabilities/fridge_peering_mode/tools/flow_timing.py [out_dir]
+
+prints each scenario's timeline and writes <out_dir>/flow_timing.png (a Gantt) and .json.
+test/test_flow_timing.py is the budget: every scenario's machine time under BUDGET_S.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import sys
+import threading
+import time as _time
+import types
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import numpy as np
+
+CAP = Path(__file__).resolve().parents[1]
+REPO = CAP.parents[1]
+for _p in (CAP / "test", CAP, REPO / "shared" / "ramms_ui_tools"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import test_lookat  # noqa: E402,F401 -- stubs rammp_arm and capability_engine when not installed
+from fridge_peering_mode import base_follow as bf  # noqa: E402
+from fridge_peering_mode import body_layers as bl  # noqa: E402
+from fridge_peering_mode import failures, routes  # noqa: E402
+from fridge_peering_mode import level as lvl  # noqa: E402
+from fridge_peering_mode import move_guard as mg  # noqa: E402
+from fridge_peering_mode import pipeline as pl  # noqa: E402
+from fridge_peering_mode import shelf_grab as sg  # noqa: E402
+from fridge_peering_mode import shelf_view as sv  # noqa: E402
+from fridge_peering_mode import strategies as st  # noqa: E402
+from fridge_peering_mode.items import Item  # noqa: E402
+
+# what the code does now where the harness models it rather than running it (arm_views' scan
+# and twitch are fakes here): each cut's flag, True since its commit; run(opts=) sets them back
+CODE = {
+    "lookat_lazy": True,  # _lookat_attempts ranks the least-shifted candidate's goals first
+    "twitch_background": True,  # the twitch's cuRobo checks in its thread (Twitcher.prepare)
+}
+LOOKAT_CANDIDATES = 13  # poses.lookat_candidates: p0, then 6 directions at 2 shifts
+BUDGET_S = 60.0  # Alex 12-09: the whole task, failures included, under a minute of machine time
+URDF = (CAP / "test" / "gen_1_5_arm.urdf").read_text()
+TOOL_Z = 0.134  # rammp_arm.TOOL_Z: the tool point past the flange
+# the 12-09 run-27 scan (snorlax 15:40:54, /tmp/fpm_model/20261209-154054.json): the fridge front
+# and the five items it found, as the robot logged them
+SCENE = CAP / "test" / "flow_scene_20261209-154054.json"
+
+
+# ------------------------------------------------------------------ latencies
+
+
+@dataclass(frozen=True)
+class Lat:
+    s: float
+    kind: str  # "measured" (robot log or here), "computed" (from code), "assumed"
+    source: str
+
+
+# Jetson under load (12-09: load average 20, the feed drawing in-process at 24 Hz): the
+# same CPU work against this Mac. Calibrated on the log: run 27's carry search (24 level_carry
+# yaws, 14.8 s on the robot) is 1.1 s here (13x); 12-09's pre-grasp IK in its own process, 2.0 s
+# idle and 9.8 s at load 20 (4.9x on the robot alone); run 27's guided route, 3.3 s on the robot
+# (with the gripper's open command before it) for 0.105 s here (31x, an upper bound).
+CPU_SCALE = {"central": 15.0, "pessimistic": 31.0}
+MAC_IK_CALL_S = 0.105 / 122  # routes.plan of run 27's can here: 0.105 s for 122 IK calls
+
+LATENCY = {
+    # the node, before shelf view (log: 'base SHARED in x s, front held in y s', 27 runs)
+    "home_check": Lat(0.0, "measured", "log: 23 of 27 runs start home (startup median 0.0 s)"),
+    "base_shared": Lat(0.42, "measured", "log: 'base SHARED in' 0.12-0.54 s, median 0.42"),
+    "front_measure": Lat(2.9, "measured", "log: 'front held in' 2.27-4.08 s, median 2.9"),
+    # the look-at scan (log: 'scan times (s)', 24 runs; runs 13/19/27)
+    "lookat_setup": Lat(0.3, "measured", "log scan times: setup 0.09-0.17 + world 0.05-0.22"),
+    "lookat_rank": Lat(
+        6.1,
+        "measured",
+        "log scan times: plan 5.3-9.0 s (median 6.7) less cuRobo; "
+        "lazy (CODE): 1/13 of it, computed",
+    ),
+    "curobo_plan": Lat(0.58, "measured", "log: plan_to_joints answered 0.41-0.63 s (median .56)"),
+    "lookat_move": Lat(4.36, "measured", "log scan times: move 4.31-4.37 s (31 points, 4.1 s)"),
+    "settle": Lat(0.30, "measured", "log scan times: settle 0.30-0.31"),
+    "sam3_detect": Lat(2.24, "measured", "log scan times: detect 1.76-2.66 s (sam3_wait ~1)"),
+    "scan_items": Lat(0.9, "measured", "log scan times: depth 0.0-0.42 + items 0.59-0.97"),
+    "twitch_plan": Lat(0.58, "measured", "log: pan twitch 'N of N item(s) in' 3.2-3.9 s"),
+    "twitch_back": Lat(0.4, "assumed", "twitch.duration_for: 0.3 s floor, 4 deg at 15 deg/s"),
+    # the arm
+    "exec_overhead": Lat(0.12, "measured", "log: a move's next event 0.1-0.15 s after its end"),
+    "home_move_a": Lat(1.68, "computed", "fit to log home moves: 2.07 s (7 deg), 8.5 s (123)"),
+    "home_move_per_deg": Lat(0.0556, "computed", "the same fit, s per degree of largest joint"),
+    # CPU per unit, on the robot
+    "body_check_per_pt": Lat(
+        0.0027,
+        "measured",
+        "log: run 13/19/27 route checks 818/669/647 pts in 2.2/1.8/1.36 s; "
+        "0.40 ms/pt here in the arm test image (6.8x)",
+    ),
+    # #142's can grab from its pre-grasp (presolve_here), log runs 19 and 27
+    "can_checks": Lat(0.1, "assumed", "can_reach, gripper_ahead (hulls built by warm)"),
+    "can_wrist_follow": Lat(
+        0.10,
+        "measured",
+        "presolve_here's push/raise follow: 0.10 s in the arm "
+        "test image (#142 e3ad20f), x CPU scale",
+    ),
+    "can_push": Lat(4.5, "measured", "log: ee_twist push opens-closes 4.5 s (8 cm at 2 cm/s)"),
+    "can_close": Lat(0.9, "measured", "log: 'fingers stopped on it' 0.8-0.9 s after the push"),
+    "can_raise": Lat(1.1, "measured", "log: raise stream 1.08-1.1 s"),
+    "can_pre_move": Lat(0.5, "assumed", "#142's view->pre-grasp plan when already there"),
+    "can_warm": Lat(2.5, "measured", "log: first gripper hull + tool model 2.45-2.9 s"),
+    # drinking's cup grab from the pre-look (log run 6, cup_2, the old corridor)
+    "cup_warm": Lat(3.0, "assumed", "rammp_drinking + microwave_grab imports"),
+    "cup_look": Lat(2.3, "measured", "log run 6: SAM 3 on the handle prompts 2.32 s"),
+    "cup_handle": Lat(2.7, "measured", "log run 6: drinking's handle.find 2.24 + 0.48 s"),
+    "cup_plan": Lat(8.6, "measured", "log run 6: world, IK seeds and two cuRobo plans 8.6 s"),
+    "cup_pre_move": Lat(1.5, "assumed", "the few cm from the pre-look to the measured pre"),
+    "cup_insert": Lat(8.3, "measured", "log run 6: 'into the handle and up' 35 points, 8.3 s"),
+    "cup_lock": Lat(2.6, "measured", "log run 6: insert end to 'the fingers opened' 2.6 s"),
+    "cup_lift": Lat(3.0, "assumed", "the lock hold, the 2 cm lift and drinking's held check"),
+    # microwave_grab's take-out (the container's fallback): no robot run in the log
+    "detect_probe": Lat(2.0, "computed", "container.SERVER_WAIT_S: detect_brim's server wait"),
+    "takeout_plan": Lat(5.0, "assumed", "3 cuRobo plans + cavity checks; README: 60-90 s action"),
+    "takeout_approach": Lat(3.0, "assumed", "the pre-look to the pre-grasp at go_to 0.3"),
+    "takeout_insert": Lat(2.0, "assumed", "reach_in at insert_speed 0.16 m/s, ramps"),
+    "takeout_close": Lat(1.0, "assumed", "GRIP_CLOSE at speed 1.0 (GRIP_WAIT_S 4 s at most)"),
+    "takeout_lift": Lat(1.5, "computed", "take_lift 2-4 cm at take_lift_speed 0.05 m/s peak"),
+    "bundle_write": Lat(
+        0.018, "measured", "failures.write here (640x400 wrist, 800-point path), " "x CPU scale"
+    ),
+    # the chair and the user
+    "chair_tau": Lat(0.25, "assumed", "the MIB follows a commanded speed, first order"),
+    "user_reaction": Lat(0.5, "assumed", "the user moves the stick this long after the guide"),
+    "hand_back": Lat(0.75, "measured", "log: 'base: released' to 'handed back' 0.6-0.9 s"),
+}
+
+
+# ------------------------------------------------------------------ the clock and its threads
+
+
+class Clock:
+    """Virtual time. fork() gives a thread its own copy (a stack: threads in threads)."""
+
+    def __init__(self):
+        self.t = 0.0
+        self._stack = []
+        self.free = 0  # >0: CPU costs not charged (a fake's own IK)
+        self.lane = ["main"]
+
+    def now(self) -> float:
+        return self._stack[-1] if self._stack else self.t
+
+    def advance(self, s: float) -> None:
+        s = max(0.0, float(s))
+        if self._stack:
+            self._stack[-1] += s
+        else:
+            self.t += s
+
+    sleep = advance
+
+    def work(self, s: float) -> None:
+        if not self.free:
+            self.advance(s)
+
+    def fork(self, lane: str) -> None:
+        self._stack.append(self.now())
+        self.lane.append(lane)
+
+    def unfork(self) -> float:
+        self.lane.pop()
+        return self._stack.pop()
+
+
+CLOCK: Clock | None = None  # the running harness's (VThread's)
+TL = None  # the running harness's Timeline
+
+
+class VThread:
+    """threading.Thread on the virtual clock: the target runs to its end at start()."""
+
+    def __init__(self, group=None, target=None, name=None, args=(), kwargs=None, daemon=None):
+        self._target, self._args, self._kw = target, args, kwargs or {}
+        self.name, self.daemon, self.done_at, self.error = name or "thread", daemon, None, None
+
+    def start(self):
+        c = CLOCK
+        c.fork(self.name)
+        t0 = c.now()
+        try:
+            if self._target is not None:
+                self._target(*self._args, **self._kw)
+        except BaseException as exc:  # noqa: BLE001 -- as a thread's: reported, not raised
+            self.error = exc
+        finally:
+            TL.span(self.name, self.name, t0, c.now(), "cpu")
+            self.done_at = c.unfork()
+
+    def is_alive(self) -> bool:
+        return self.done_at is None or CLOCK.now() < self.done_at - 1e-9
+
+    def join(self, timeout=None):
+        if self.done_at is None:
+            return
+        wait = max(0.0, self.done_at - CLOCK.now())
+        CLOCK.advance(wait if timeout is None else min(float(timeout), wait))
+
+
+# ------------------------------------------------------------------ the timeline
+
+CATS = ("node", "perception", "compute", "arm", "chair", "wait", "human")
+
+
+@dataclass
+class Span:
+    lane: str
+    name: str
+    t0: float
+    t1: float
+    cat: str
+
+
+@dataclass
+class Timeline:
+    spans: list = field(default_factory=list)
+    _open: dict = field(default_factory=dict)  # lane -> (name, t0, cat)
+
+    def mark(self, name: str, cat: str = "wait", lane: str | None = None) -> None:
+        """A new phase on the lane (the clock's current), ending the one before."""
+        lane = lane or CLOCK.lane[-1]
+        now = CLOCK.now()
+        self.end(lane, now)
+        self._open[lane] = (name, now, cat)
+
+    def end(self, lane: str, now: float | None = None) -> None:
+        now = CLOCK.now() if now is None else now
+        got = self._open.pop(lane, None)
+        if got is not None and now > got[1] + 1e-9:
+            self.spans.append(Span(lane, got[0], got[1], now, got[2]))
+
+    def span(self, lane, name, t0, t1, cat) -> None:
+        if t1 > t0 + 1e-9:
+            self.spans.append(Span(lane, name, t0, t1, cat))
+
+    def main(self) -> list:
+        return [s for s in self.spans if s.lane == "main"]
+
+
+# ------------------------------------------------------------------ fakes
+
+
+def phase(name, s, cat="arm"):
+    TL.mark(name, cat)
+    CLOCK.advance(s)
+
+
+def costed(fn, per_call):
+    def call(*a, **k):
+        out = fn(*a, **k)
+        CLOCK.work(per_call)
+        return out
+
+    return call
+
+
+@contextlib.contextmanager
+def free():
+    CLOCK.free += 1
+    try:
+        yield
+    finally:
+        CLOCK.free -= 1
+
+
+class Arm:
+    """The driver: a trajectory takes its duration (+ overhead), its monitor polled at 50 Hz (true
+    stops it where it is); ee_state by the chain's FK. Every point it ran is kept (the recorder)."""
+
+    POLL_S = 0.02
+
+    def __init__(self, lv, q0, lat):
+        self.lv, self.q, self.lat = lv, np.asarray(q0, dtype=float).copy(), lat
+        self.grip = 0.0
+        self.ran = []  # (t, q) as the arm went
+        self.label = lambda: ("", "")
+
+    def raw_joints(self):
+        return self.q.copy()
+
+    def tool(self, q=None):
+        return self.lv.cameras(np.asarray(self.q if q is None else q, dtype=float)[None])[0]
+
+    def ee_state(self):
+        from scipy.spatial.transform import Rotation
+
+        T = self.lv.chain.fk(self.q[None])[0]
+        return types.SimpleNamespace(
+            position=T[:3, 3], orientation=Rotation.from_matrix(T[:3, :3]).as_quat(),
+            force=(0.0, 0.0, 0.0), linear=(0.0, 0.0, 0.0), age_s=0.0,
+        )  # fmt: skip
+
+    def get_state(self):
+        from scipy.spatial.transform import Rotation
+
+        T = self.tool()
+        return {"ee_pos": [*T[:3, 3], *Rotation.from_matrix(T[:3, :3]).as_quat()], "q": self.q}
+
+    def robot_description(self):
+        return URDF
+
+    def gripper(self, v, *a, **k):
+        self.grip = float(v)
+        return True
+
+    def gripper_state(self):
+        return types.SimpleNamespace(position=self.grip)
+
+    def set_obstacles(self, boxes):
+        pass
+
+    def move_to(self, q, seconds):
+        """A streamed move (a fake grasp's push or raise): the joints to q over `seconds`."""
+        q0, q = self.q.copy(), np.asarray(q, dtype=float)
+        n = max(1, int(seconds / self.POLL_S))
+        for k in range(1, n + 1):
+            CLOCK.advance(seconds / n)
+            self.q = q0 + (q - q0) * k / n
+            self.ran.append((CLOCK.now(), self.q.copy()))
+
+    def execute_joint_trajectory(self, names, points, speed_scale=1.0, monitor=None, **kw):
+        points = list(points)
+        kind, label = self.label()
+        TL.mark(label or "a joint trajectory", "arm")
+        scale = float(speed_scale or 1.0)
+        t = np.array([float(p[0]) for p in points]) / max(scale, 1e-3)
+        q = np.array([np.asarray(p[1], dtype=float) for p in points])
+        T = float(t[-1])
+        tau = 0.0
+        while True:
+            tau = min(T, tau + self.POLL_S)
+            CLOCK.advance(self.POLL_S if tau < T else max(0.0, T - (tau - self.POLL_S)))
+            self.q = np.array([np.interp(tau, t, q[:, j]) for j in range(q.shape[1])])
+            self.ran.append((CLOCK.now(), self.q.copy()))
+            if tau >= T:
+                break
+            if monitor is not None and monitor():
+                break
+        CLOCK.advance(self.lat["exec_overhead"].s)
+        return types.SimpleNamespace(error_code=0, error_string="")
+
+
+class Corridor:
+    """base_follow.SimCorridor (pybullet) for the drive-in's ride check: clear everywhere, each
+    pose costing three body-check points (the fridge, the seat and the person; assumed)."""
+
+    def __init__(self, *a, **k):
+        pass
+
+    def clearance(self, q, b):
+        CLOCK.work(3 * LATENCY["body_check_per_pt"].s)
+        return 1.0, ""
+
+    def close(self):
+        pass
+
+
+class Recorder:
+    """base_follow.JointRecorder on the fake arm: the points it ran inside the block."""
+
+    def __init__(self, arm):
+        self.arm, self.rec = arm, []
+
+    def __enter__(self):
+        self._k = len(self.arm.ran)
+        return self
+
+    def __exit__(self, *exc):
+        self.rec = [(t, q, 0.0) for t, q in self.arm.ran[self._k :]]
+
+
+class Base:
+    """The chair: odometry follows the commanded forward speed (first order, chair_tau)."""
+
+    def __init__(self, tau):
+        self.tau, self.x, self.v, self.cmd, self.t = tau, 0.0, 0.0, 0.0, 0.0
+
+    def _step(self):
+        now = CLOCK.now()
+        dt = max(0.0, now - self.t)
+        a = 1.0 - math.exp(-dt / self.tau) if self.tau > 0 else 1.0
+        v1 = self.v + (self.cmd - self.v) * a
+        self.x += 0.5 * (self.v + v1) * dt
+        self.v, self.t = v1, now
+
+    def wait(self, ctx, timeout_s=2.0):
+        return True
+
+    def odometry(self):
+        self._step()
+        return (self.x, 0.0, 0.0), 0.0
+
+    def drive(self, vx, wz=0.0):
+        self._step()
+        self.cmd = float(vx)
+
+    def stop(self):
+        self.drive(0.0)
+
+    def profile(self):
+        return 0  # LOW (MIB_PROFILES[0]: 0.35 m/s either way)
+
+
+class User:
+    """shelf_view's Io and the user: a tap on `target` and Grab `select_s` after the items show;
+    at a hold, `choices` one by one after `choice_s`; the stick by `mode` (the harness sets it as
+    the flow changes): forward on a drive-in, back on a back-off, centred otherwise."""
+
+    def __init__(self, target, lat, select_s, choice_s, choices=()):
+        self.target, self.lat = target, lat
+        self.select_s, self.choice_s = float(select_s), float(choice_s)
+        self.choices = list(choices)
+        self.mode, self.mode_t = "", 0.0
+        self.choosing_since = self.held_since = None
+        self.pending, self.tap = [], None
+        self.armed = True  # the user selects once per visit to the shelf view
+        self.human = []  # (t0, t1, what): the user's decisions (not machine time)
+        self.screens = []
+
+    def set_mode(self, mode):
+        self.mode, self.mode_t = mode, CLOCK.now()
+
+    def now(self):
+        return CLOCK.now()
+
+    def sleep(self, s):
+        CLOCK.advance(s)
+        if CLOCK.now() > 600.0:
+            raise RuntimeError("the run did not end in 600 s")
+
+    def checkpoint(self):
+        pass
+
+    def progress(self, *a, **k):
+        pass
+
+    def info(self, msg):
+        pass
+
+    warn = info
+
+    def base_lost(self):
+        return ""
+
+    def show(self, screen):
+        now = CLOCK.now()
+        self.screens.append(screen.phase)
+        if screen.phase == sv.CHOOSING and self.armed and self.choosing_since is None:
+            self.choosing_since = now
+            TL.mark("choosing (human)", "human", "main")
+        if screen.phase == pl.HELD and self.held_since is None:
+            self.held_since = now
+            TL.mark("hold: the user chooses (human)", "human", "main")
+
+    def stick(self):
+        late = CLOCK.now() - self.mode_t >= self.lat["user_reaction"].s
+        if self.mode == "drive" and late:
+            return (0.0, 1.0)
+        if self.mode == "back" and late:
+            return (0.0, -1.0)
+        return (0.0, 0.0)
+
+    def button(self):
+        now = CLOCK.now()
+        if self.pending:
+            return self.pending.pop(0)
+        if self.choosing_since is not None and now - self.choosing_since >= self.select_s:
+            self.human.append((self.choosing_since, now, "selection"))
+            self.choosing_since, self.armed = None, False
+            self.tap = self.target
+            self.pending = [sv.GRAB]
+            return None
+        if self.held_since is not None and now - self.held_since >= self.choice_s:
+            self.human.append((self.held_since, now, "recovery choice"))
+            self.held_since = None
+            choice = self.choices.pop(0) if self.choices else sv.BACK_OUT
+            if choice == sv.BACK_OUT:  # then the shelf view again: the same item, Grab again
+                self.choosing_since, self.armed = None, True
+            return choice
+        return None
+
+    def tapped(self):
+        t, self.tap = self.tap, None
+        return t
+
+    def hand_back(self):
+        CLOCK.advance(self.lat["hand_back"].s)
+        return ""
+
+
+class ScanViews:
+    """arm_views' PanViews for the harness: the look-at scan and the twitch's plans cost their
+    logged times; home is cuRobo's plan and a move timed by the largest joint's travel."""
+
+    moves_arm = False
+
+    def __init__(self, arm, lv, front, items, cfg, lat, io, opts):
+        self._arm, self._level, self._T_cam_G = arm, lv, np.eye(4)
+        self._raw = arm  # the driver (ApproachViews wraps _arm in the guard)
+        self._front, self._items, self.lat, self.opts = front, items, lat, opts
+        self._cfg = {}
+        self.home_joints = np.asarray(cfg["home_joints_rad"], dtype=float)
+        self._world, self._base_ok, self.grab_execute = None, (lambda: None), True
+        self._rows, self._twitch, self._scanner, self.grab_why = [], None, None, ""
+        self._ctx = types.SimpleNamespace(checkpoint=io.checkpoint, progress=io.progress,
+                                          cancelled=lambda: False)  # fmt: skip
+        self._lookup = lambda a, b: np.eye(4)
+        self.lookat_q = np.asarray(routes.DIRECT_PATH_Q[0], dtype=float)
+
+    def _execute(self, plan, label, speed_scale=None, monitor=None):
+        res = self._arm.execute_joint_trajectory(
+            None, [(float(t), q, qd) for t, q, qd in zip(plan.t, plan.q, plan.qd, strict=True)],
+            speed_scale=speed_scale, monitor=monitor,
+        )  # fmt: skip
+        if res.error_code != 0:
+            raise bf.EngineError("refused", f"{label}: {res.error_string}")
+
+    def scan(self):
+        L = self.lat
+        phase("look-at: setup, world", L["lookat_setup"].s, "compute")
+        if self.opts["lookat_lazy"]:  # arm_views._lookat_attempts: candidate 0 ranked first
+            n = LOOKAT_CANDIDATES
+            phase("look-at: plan (goal search)", L["lookat_rank"].s / n, "compute")
+        else:
+            phase("look-at: plan (goal search)", L["lookat_rank"].s, "compute")
+        phase("look-at: plan (cuRobo)", L["curobo_plan"].s, "compute")
+        phase("look-at: move", L["lookat_move"].s, "arm")
+        self._raw.q = self.lookat_q.copy()
+        phase("scan: settle", L["settle"].s, "arm")
+        phase("scan: SAM 3 detect", L["sam3_detect"].s, "perception")
+        phase("scan: depth, items", L["scan_items"].s, "perception")
+        TL.mark("shelf view: rows", "compute")
+        return list(self._items)
+
+    def prepare(self, rows, order):
+        self._rows = list(rows)
+        n = sum(len(r.items) for r in rows)
+        if not self.opts["twitch_background"]:
+            phase(f"pan twitch: {n} cuRobo plans", n * self.lat["twitch_plan"].s, "compute")
+        else:  # checked in its thread; a route cached before its goal starts at the centre
+            self._twitch = _TwitchAtPress(self._raw, self.lookat_q, self.lat)
+        TL.mark("first row", "compute")
+        return {}
+
+    def show_row(self, row_id):
+        return 0.0
+
+    def view(self, row, selected):
+        return None, None
+
+    def start_redetect(self, row):
+        pass
+
+    def take_redetect(self):
+        return None
+
+    def close(self):
+        pass
+
+    def home(self):
+        q = self._raw.raw_joints()
+        turn = math.degrees(float(np.max(np.abs(routes._wrapped(self.home_joints - q)))))
+        if turn < 3.0:
+            return
+        phase("home: cuRobo plan", self.lat["curobo_plan"].s, "compute")
+        T = self.lat["home_move_a"].s + self.lat["home_move_per_deg"].s * turn
+        phase(f"home: move ({turn:.0f} deg)", T, "arm")
+        self._raw.q = self.home_joints.copy()
+
+
+class _TwitchAtPress:
+    """twitch.Twitcher in the background (CODE["twitch_background"]) as the press sees it: no
+    goals (the cache's routes start at the centre: the worst case), the arm turned toward the
+    selection (4 deg on the wrist), and brought back to the route's start by the twitch's own
+    short move (Twitcher.go_to) once the route is in hand."""
+
+    def __init__(self, arm, q_centre, lat):
+        self.arm, self.lat = arm, lat
+        self.q_centre, self.goals = np.asarray(q_centre, dtype=float), {}
+
+    def stop(self):
+        self.arm.q = self.q_centre + np.radians([0, 0, 0, 0, 0, 0, 4.0])
+
+    def go_to(self, q):
+        phase("press: the twitch back to the route's start", self.lat["twitch_back"].s, "arm")
+        self.arm.q = np.asarray(q, dtype=float).copy()
+        return True
+
+
+# ------------------------------------------------------------------ the grasps (their phases)
+
+
+def _ik_to(arm, p_to, steps=12):
+    """The arm's joints with the tool moved to p_to (the chain's local IK, uncharged)."""
+    with free():
+        T = arm.tool()
+        q = arm.q.copy()
+        for k in range(1, steps + 1):
+            G = T.copy()
+            G[:3, 3] = T[:3, 3] + (np.asarray(p_to) - T[:3, 3]) * k / steps
+            got, _ = arm.lv.goal(G, q)
+            if got is None:
+                return q
+            q = q + routes._wrapped(np.asarray(got) - q)
+        return q
+
+
+class Grasps:
+    """sg.grab_selected and cup_grab.grab_cup as their phases. `outcomes`: per call, "ok",
+    "refuse" (GrabRefused, nothing moved) or "fail" (GrabFailed after the push)."""
+
+    def __init__(self, lat, cpu, outcomes=()):
+        self.lat, self.cpu, self.outcomes, self.calls = lat, cpu, list(outcomes), 0
+        self.here = []  # shelf_grab._HERE: (item_id, joints) of each push/raise follow solved
+
+    def solved(self, item, q):
+        q = np.asarray(q, dtype=float)
+        return any(i == item.item_id and float(np.max(np.abs(q - qs))) <= sg.HERE_TOL_RAD
+                   for i, qs in self.here)  # fmt: skip
+
+    def presolve_ahead(self, item, front, cfg, q_pre, urdf, above=None, libs=None):
+        """shelf_grab.presolve_ahead in the can's warm: the follow's cost, in warm's thread."""
+        CLOCK.work(self.lat["can_wrist_follow"].s * self.cpu)
+        self.here.append((item.item_id, np.asarray(q_pre, dtype=float)))
+        return ""
+
+    def _outcome(self):
+        self.calls += 1
+        return self.outcomes.pop(0) if self.outcomes else "ok"
+
+    def _push_close_raise(self, arm, ctx, push_s, close_s, raise_s, out, fail_why):
+        T = arm.tool()
+        TL.mark("grasp: push", "arm")
+        arm.move_to(_ik_to(arm, T[:3, 3] + 0.08 * T[:3, 2]), push_s)
+        if out == "fail":
+            raise st.GrabFailed(fail_why)
+        ctx.progress("grasp", 60.0, "closing the gripper")
+        TL.mark("grasp: close", "arm")
+        CLOCK.advance(close_s)
+        arm.grip = 0.3
+        TL.mark("grasp: raise", "arm")
+        arm.move_to(_ik_to(arm, arm.tool()[:3, 3] + [0.0, 0.0, 0.015]), raise_s)
+
+    def grab_selected(self, item, *, front, cfg, arm, ctx, log, presolve=None, **_):
+        L, out = self.lat, self._outcome()
+        route = sg.route_of(item)
+        if route == sg.CAN:
+            phase("grasp: checks", L["can_checks"].s, "compute")
+            if getattr(presolve, "here", False):
+                if not self.solved(item, arm.raw_joints()):  # presolve_ahead's, a Retry's
+                    phase("grasp: push/raise IK follow", L["can_wrist_follow"].s * self.cpu,
+                          "compute")  # fmt: skip
+                    self.here.append((item.item_id, np.asarray(arm.raw_joints(), dtype=float)))
+            else:
+                phase("grasp: pre-grasp IK (child)", 9.8, "compute")
+            phase("grasp: body check push+raise", 203 * L["body_check_per_pt"].s, "compute")
+            if out == "refuse":
+                raise st.GrabRefused("the can is 7 cm from where the scan saw it (the last look)")
+            phase("grasp: cuRobo to the pre-grasp", L["curobo_plan"].s, "compute")
+            phase("grasp: to the pre-grasp", L["can_pre_move"].s, "arm")
+            self._push_close_raise(arm, ctx, L["can_push"].s, L["can_close"].s, L["can_raise"].s,
+                                   out, "a force of 14 N on the gripper")  # fmt: skip
+            return {"executed": True, "route": "hybrid"}
+        if route == sg.TAKE_OUT:
+            phase("grasp: take-out plan", L["takeout_plan"].s, "compute")
+            if out == "refuse":
+                raise st.GrabRefused("no take-out plan clears the shelf from here")
+            phase("grasp: take-out approach", L["takeout_approach"].s, "arm")
+            self._push_close_raise(
+                arm,
+                ctx,
+                L["takeout_insert"].s,
+                L["takeout_close"].s,
+                L["takeout_lift"].s,
+                out,
+                "a force of 14 N on the gripper",
+            )
+            return {"executed": True, "lifted": True}
+        raise AssertionError(f"no grasp fake for route {route}")
+
+    def grab_cup(self, item, front, cfg, arm, ctx, log, execute, above, look, world=None,
+                 libs=None):  # fmt: skip
+        L, out = self.lat, self._outcome()
+        phase("grasp: SAM 3 handle look", L["cup_look"].s, "perception")
+        phase("grasp: handle find", L["cup_handle"].s, "perception")
+        if out == "refuse":
+            raise st.GrabRefused("turn the cup so its handle faces the arm, then Retry")
+        phase("grasp: IK + cuRobo to the pre", L["cup_plan"].s, "compute")
+        phase("grasp: to the measured pre", L["cup_pre_move"].s, "arm")
+        self._push_close_raise(arm, ctx, L["cup_insert"].s, L["cup_lock"].s, L["cup_lift"].s,
+                               out, "the fingers did not lock in the cup's handle")  # fmt: skip
+        return {"executed": True, "route": "drinking"}
+
+    def ik_s(self):
+        return MAC_IK_CALL_S * self.cpu
+
+
+class GraspGeometry:
+    """#142's grasp module as the strategies use it: can_targets, HYBRID_STANDOFFS_M and
+    grasp_orientation (grab_container e3ad20f, the robot's; this repo's grab_container has no
+    can grab yet). test_flow_timing checks it against #142 where #142 imports."""
+
+    STANDOFF_M = 0.10
+    HYBRID_STANDOFFS_M = (0.08, 0.06, 0.04)
+    APPROACH_TILT_DEG = 80.0
+    FINGER_ROLL_DEG = 90.0
+    CAN_FINGER_ROLL_DEG = 0.0
+    CAN_DEPTH_M = 0.061
+    CAN_LATERAL_M = -0.021
+    RAISE_M = 0.06
+
+    def grasp_orientation(self, yaw_deg, roll_deg=None):
+        roll_deg = self.FINGER_ROLL_DEG if roll_deg is None else roll_deg
+        yaw, tilt, roll = np.radians([yaw_deg, self.APPROACH_TILT_DEG, roll_deg])
+        a = np.array([np.sin(tilt) * np.cos(yaw), np.sin(tilt) * np.sin(yaw), -np.cos(tilt)])
+        a /= np.linalg.norm(a)
+        up = np.array([0.0, 0.0, 1.0])
+        s0 = up - np.dot(up, a) * a
+        s0 /= np.linalg.norm(s0)
+        s = np.cos(roll) * s0 + np.sin(roll) * np.cross(a, s0)
+        s /= np.linalg.norm(s)
+        return np.column_stack([np.cross(s, a), s, a])
+
+    def can_targets(self, centre, yaw_deg):
+        R = self.grasp_orientation(yaw_deg, self.CAN_FINGER_ROLL_DEG)
+        a_h = np.array([R[0, 2], R[1, 2], 0.0]) / np.linalg.norm(R[:2, 2])
+        left = np.array([-a_h[1], a_h[0], 0.0])
+        p = np.asarray(centre, dtype=float) + self.CAN_DEPTH_M * R[:, 2] + self.CAN_LATERAL_M * left
+        return p - self.STANDOFF_M * R[:, 2], p, p + np.array([0.0, 0.0, self.RAISE_M]), R
+
+
+def _cup_libs():
+    """cup.CupStrategy's stand-ins: drinking's grasp_poses (its SITE offsets) and the two
+    exceptions it catches."""
+    from fridge_peering_mode import cup_grab as cg
+
+    def grasp_poses(h):
+        R = np.asarray(h.R) @ np.array([[0, 1.0, 0], [0, 0, -1.0], [-1.0, 0, 0]]).T
+        keys = ("pre", "inside_bottom", "inside_top", "lifted")
+        return {k: (h.p + h.R @ np.asarray(cg.SITE[f"drinking.grasp.{k}_m"]), R) for k in keys}
+
+    err = type("Refused", (Exception,), {})
+    return types.SimpleNamespace(
+        handle=types.SimpleNamespace(grasp_poses=grasp_poses),
+        pm=types.SimpleNamespace(Refused=err), cw=types.SimpleNamespace(InvalidGeometry=err),
+    )  # fmt: skip
+
+
+def _container_libs(geom):
+    from fridge_peering_mode.strategies import container as sc
+
+    VIEW = {"VIEW_BACK_M": 0.3, "VIEW_UP_M": 0.15}
+
+    def view_pose(c, R_grasp, tool_T_cam):  # grab_container scene.view_pose, the camera at the tool
+        from scipy.spatial.transform import Rotation
+
+        approach = R_grasp[:, 2]
+        back = np.array([approach[0], approach[1], 0.0])
+        back /= np.linalg.norm(back)
+        p_cam = np.asarray(c) - scene.VIEW_BACK_M * back + np.array([0.0, 0.0, scene.VIEW_UP_M])
+        z = np.asarray(c) - p_cam
+        z /= np.linalg.norm(z)
+        x = np.cross(z, [0.0, 0.0, 1.0])
+        x /= np.linalg.norm(x)
+        R_cam = np.column_stack([x, np.cross(z, x), z])
+        rolls = [
+            R_cam @ Rotation.from_euler("z", s * 90, degrees=True).as_matrix() for s in (1, -1)
+        ]
+        R = min(rolls, key=lambda R: Rotation.from_matrix(R_grasp.T @ R).magnitude())
+        return p_cam, Rotation.from_matrix(R).as_quat()
+
+    scene = types.SimpleNamespace(view_pose=view_pose, **VIEW)
+    del sc
+    return geom, scene, None
+
+
+class Probe:
+    """grab_container's detect_brim client with no detect_brim: its server wait, then NoDetector."""
+
+    def __init__(self, lat):
+        self.lat = lat
+
+    def warm(self):
+        pass
+
+    def detect(self, yaw_deg, checkpoint, log):
+        from fridge_peering_mode.strategies import container as sc
+
+        phase("grasp: detect_brim probe", self.lat["detect_probe"].s, "wait")
+        raise sc.NoDetector("grab_container's node has no detect_brim")
+
+
+# ------------------------------------------------------------------ the scene and the run
+
+
+def load_scene():
+    d = json.loads(SCENE.read_text())
+    f = d["front"]
+    front = {k: (np.asarray(v, dtype=float) if isinstance(v, list) else v) for k, v in f.items()}
+    items = [
+        Item(i["item_id"], i["cls"], i["score"], tuple(i["center"]), tuple(i["size"]),
+             i["depth"], i["lateral"], i["height"], i["bottom"], tuple(i["box"]), i["stamp_ns"])
+        for i in d["items"]
+    ]  # fmt: skip
+    return front, items, d["cfg"]
+
+
+def node_params():
+    return test_lookat_params()
+
+
+def test_lookat_params():
+    import ast
+
+    tree = ast.parse((CAP / "fridge_peering_mode" / "node.py").read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) == "PARAMS")  # fmt: skip
+    return ast.literal_eval(node.value)
+
+
+@dataclass
+class Scenario:
+    name: str
+    target: str  # item id
+    handle: bool = False  # mark the target the drinking cup (the blue handle)
+    outcomes: tuple = ()  # Grasps' per call
+    choices: tuple = ()  # at each hold
+    select_s: float = 5.0  # log: first row to Grab, median 5.0 s
+    choice_s: float = 2.0
+
+
+SCENARIOS = (
+    Scenario("can", "can_1"),
+    Scenario("cup (blue handle)", "cup_3", handle=True),
+    Scenario("container (take-out)", "food_container_1"),
+    Scenario("can: refused, Retry", "can_1", outcomes=("refuse",), choices=(sv.RETRY,)),
+    Scenario("can: refused, Adjust", "can_1", outcomes=("refuse",), choices=(sv.ADJUST,)),
+    Scenario(
+        "can: refused, Back out, Grab", "can_1", outcomes=("refuse",), choices=(sv.BACK_OUT,)
+    ),  # fmt: skip
+    Scenario(
+        "can: failed after the push, Retry", "can_1", outcomes=("fail",), choices=(sv.RETRY,)
+    ),  # fmt: skip
+)
+
+
+@contextlib.contextmanager
+def _patched(clock, tl, grasps, mods):
+    """time and threading of the flow's modules on the clock; the grasps' fakes in."""
+    global CLOCK, TL
+    import rammp_arm
+    from fridge_peering_mode import cup_grab
+
+    CLOCK, TL = clock, tl
+    vt = types.SimpleNamespace(monotonic=clock.now, sleep=clock.sleep, time=_time.time,
+                               strftime=_time.strftime, perf_counter=clock.now)  # fmt: skip
+    saved = []
+
+    def put(obj, name, value):
+        saved.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, value)
+
+    for m in mods:
+        if hasattr(m, "time"):
+            put(m, "time", vt)
+    put(threading, "Thread", VThread)
+    put(rammp_arm, "TOOL_Z", TOOL_Z)
+    put(sg, "grab_selected", grasps.grab_selected)
+    put(cup_grab, "grab_cup", grasps.grab_cup)
+    put(failures, "FAIL_DIR", str(Path(_tmp()) / "fpm_fail"))
+    try:
+        yield
+    finally:
+        for obj, name, value in reversed(saved):
+            setattr(obj, name, value)
+        CLOCK = TL = None
+
+
+def _tmp():
+    import tempfile
+
+    return tempfile.mkdtemp(prefix="flow_timing_")
+
+
+def run(scn: Scenario, cpu: str = "pessimistic", opts=None, lat=None) -> dict:
+    """One scenario: its timeline, total and machine time (s)."""
+    from fridge_peering_mode.strategies import can as s_can
+    from fridge_peering_mode.strategies import container as s_box
+    from fridge_peering_mode.strategies import cup as s_cup
+
+    opts = {**CODE, **(opts or {})}
+    L = {**LATENCY, **(lat or {})}
+    scale = CPU_SCALE[cpu]
+    clock, tl = Clock(), Timeline()
+    front, items, scene_cfg = load_scene()
+    if scn.handle:
+        items = [replace(i, handle=True) if i.item_id == scn.target else i for i in items]
+    cfg = {**test_lookat_params(), **scene_cfg, "approach_direct": True, "approach_chair": True}
+    geom = GraspGeometry()
+    grasps = Grasps(L, scale, scn.outcomes)
+    mods = [bf, pl, routes, s_cup, s_box, mg]
+    with _patched(clock, tl, grasps, mods), contextlib.ExitStack() as stack:
+        put = stack.enter_context(contextlib.ExitStack())
+        saved = []
+
+        def patch(obj, name, value):
+            saved.append((obj, name, getattr(obj, name)))
+            setattr(obj, name, value)
+
+        put.callback(lambda: [setattr(o, n, v) for o, n, v in reversed(saved)])
+        patch(sg, "_libs", lambda: (geom, None, None, None))
+        patch(sg, "tool_model", lambda urdf: CLOCK.work(L["can_warm"].s / 2))
+        patch(sg, "_gripper", lambda urdf: CLOCK.work(L["can_warm"].s / 2))
+        patch(sg, "presolve_here", _presolve_here)
+        patch(sg, "presolve_ahead", grasps.presolve_ahead)
+        patch(bf, "SimCorridor", Corridor)
+        write = failures.write
+        patch(
+            failures,
+            "write",
+            lambda *a_, **k_: (CLOCK.work(L["bundle_write"].s * scale), write(*a_, **k_))[1],
+        )
+        lv = lvl.Level(URDF, _T_tool())
+        lv.chain.ik = costed(lv.chain.ik, MAC_IK_CALL_S * scale)
+        home = np.asarray(cfg["home_joints_rad"], dtype=float)
+        arm = Arm(lv, home, L)
+        user = User(scn.target, L, scn.select_s, scn.choice_s, scn.choices)
+        views = ScanViews(arm, lv, front, items, cfg, L, user, opts)
+        base = Base(L["chair_tau"].s)
+        log = types.SimpleNamespace(lines=[])
+        log.info = log.warning = log.error = lambda s: log.lines.append(s)
+        a = bf.ApproachViews(views, user, cfg, base, lambda: "", log)
+
+        def measure(q):
+            n = len(bl.densify(np.atleast_2d(np.asarray(q, dtype=float))))
+            CLOCK.work(n * L["body_check_per_pt"].s)
+            return bl.PathCheck(True, "", 0.5, "", 0.5, "", n, 0.5, "", 0.0, 0.5)
+
+        a.guard = mg.MoveGuard(
+            log,
+            measure=measure,
+            forearm=a.forearm,
+            forearm_goal_m=float(cfg["approach_forearm_goal_min_m"]),
+        )
+        views._arm = mg.GuardedArm(arm, a.guard)
+        arm.label = lambda: views._arm._label
+        a.recorder = lambda: Recorder(arm)
+        p = a.pipeline
+        made = {
+            sg.CAN: s_can.CanStrategy(robot_description=arm.robot_description),
+            sg.CUP: s_cup.CupStrategy(libs=_cup_libs()),
+            sg.TAKE_OUT: s_box.ContainerStrategy(
+                Probe(L), libs=_container_libs(geom), presolve=None
+            ),  # fmt: skip
+        }
+        warm_cost = {sg.CAN: 0.0, sg.CUP: L["cup_warm"].s, sg.TAKE_OUT: 1.0}
+        for route, s in made.items():
+            s.warm = _costed_warm(s.warm, warm_cost[route])
+        p._strategies = dict(made)
+        _instrument(a, p, user, L)
+
+        TL.mark("open: the arm home check", "node")
+        clock.advance(L["home_check"].s)
+        TL.mark("base SHARED", "node")
+        clock.advance(L["base_shared"].s)
+        TL.mark("front measure (SAM 3)", "perception")
+        clock.advance(L["front_measure"].s)
+        out = sv.ShelfView(a, user, sv.Settings(redetect=False)).run()
+        tl.end("main")
+        for lane in list(tl._open):
+            tl.end(lane)
+    total = clock.t
+    human = sum(t1 - t0 for t0, t1, _ in user.human)
+    return {
+        "scenario": scn.name, "cpu": cpu, "opts": opts, "ended": out.get("ended"),
+        "why": out.get("why"), "total_s": round(total, 2), "human_s": round(human, 2),
+        "machine_s": round(total - human, 2), "pipeline": out.get("grab", {}).get("pipeline"),
+        "spans": [s.__dict__ for s in tl.spans], "human": user.human,
+        "grasp_calls": grasps.calls, "log": log.lines,
+    }  # fmt: skip
+
+
+def _T_tool():
+    T = np.eye(4)
+    T[2, 3] = TOOL_Z
+    return T
+
+
+def _presolve_here():
+    run = lambda *a, **k: ([], 0.0)  # noqa: E731 -- the fake grasp times its own follow
+    run.here = True
+    return run
+
+
+def _costed_warm(warm, s):
+    def call(*a, **k):
+        out = warm(*a, **k)
+        CLOCK.work(s)
+        return out
+
+    return call
+
+
+def _instrument(a, p, user, L):
+    """Phase marks on the main lane at the flow's steps, and the user's stick modes."""
+
+    def wrap(obj, name, before=None, after=None):
+        fn = getattr(obj, name)
+
+        def call(*args, **kw):
+            if before:
+                before(*args, **kw)
+            try:
+                return fn(*args, **kw)
+            finally:
+                if after:
+                    after(*args, **kw)
+
+        setattr(obj, name, call)
+
+    wrap(p, "run", before=lambda *a_, **k: TL.mark("press: the move out sent", "compute"))
+    wrap(a, "_settle", before=lambda: TL.mark("settle", "arm"),
+         after=lambda: TL.mark("warm: joined", "wait"))  # fmt: skip
+
+    def mode(m, name, cat):
+        def set_(*_a, **_k):
+            user.set_mode(m)
+            if name:
+                TL.mark(name, cat)
+
+        return set_
+
+    wrap(a, "drive_in", before=mode("drive", "chair: drive-in (user)", "chair"),
+         after=mode("", None, None))  # fmt: skip
+    wrap(a, "_wheels_back", before=mode("back", "chair: back-off (user)", "chair"),
+         after=mode("", "carry: plan wait", "wait"))  # fmt: skip
+    wrap(a, "_carry", before=mode("", "carry", "arm"))
+    wrap(p, "_back", before=lambda *a_, **k: TL.mark("back out along the route", "arm"))
+    wrap(a, "home", before=lambda: TL.mark("home", "arm"))
+    wrap(p.cache, "get", before=lambda item: TL.mark("press: route cache", "wait"))
+    for name in ("grasp",):
+        for s in p._strategies.values():
+            wrap(s, name, before=lambda *a_, **k: TL.mark("grasp", "compute"))
+    _cache_clock(p)
+
+
+def _cache_clock(p):
+    """The route cache as it runs on the robot: its thread computes the items one by one from
+    prepare (each its own compute's cost); a press waits for the item's route if the thread is on
+    it, else computes it itself (RouteCache.get)."""
+    cache = p.cache
+    when = {}  # item_id -> (t0, t1): the thread's compute of it
+    compute = cache._compute
+
+    def timed(item, *a, **k):
+        t0 = CLOCK.now()
+        try:
+            return compute(item, *a, **k)
+        finally:
+            if CLOCK.lane[-1] == "route_cache":
+                when[item.item_id] = (t0, CLOCK.now())
+                TL.span("route_cache", f"route {item.item_id}", t0, CLOCK.now(), "compute")
+
+    cache._compute = timed
+    get = cache.get
+
+    def get_(item):
+        now = CLOCK.now()
+        t = when.get(item.item_id)
+        route = cache._routes.get(item.item_id)
+        if t is None or route is None:
+            return get(item)
+        t0, t1 = t
+        if t1 <= now:
+            return route, "cached"
+        if t0 <= now:
+            CLOCK.advance(t1 - now)
+            return route, "waited for"
+        CLOCK.advance(t1 - t0)
+        return route, "planned at the press"
+
+    cache.get = get_
+
+
+# ------------------------------------------------------------------ reports
+
+
+def phases(res, lane="main") -> list:
+    """[(name, seconds, cat)] summed by name, in first-seen order."""
+    out = {}
+    for s in res["spans"]:
+        if s["lane"] != lane:
+            continue
+        k = s["name"]
+        got = out.setdefault(k, [0.0, s["cat"]])
+        got[0] += s["t1"] - s["t0"]
+    return [(k, round(v[0], 2), v[1]) for k, v in out.items()]
+
+
+def table(res) -> str:
+    rows = [
+        f"{res['scenario']}: machine {res['machine_s']:.1f} s "
+        f"(total {res['total_s']:.1f}, human {res['human_s']:.1f}), {res['ended']}"
+    ]
+    for name, s, cat in phases(res):
+        rows.append(f"  {s:6.2f}  {cat:10s} {name}")
+    return "\n".join(rows)
+
+
+# the 12-09 reviewer's nominal-can budget (review/reviewer-3.md (c)): (phase, target s, the main
+# lane's phases it sums, by their names' start)
+REVIEW_PHASES = (
+    ("Base SHARED + scene capture", 0.8, ("base SHARED", "front measure")),
+    ("Look-at move || scene SAM 3", 1.8, ("look-at:",)),
+    ("Settle + wrist SAM 3 + items", 2.5, ("scan:",)),
+    ("Pan twitch", 0.0, ("pan twitch",)),
+    ("Grab press -> motion", 0.1, ("press:",)),
+    ("Guided route || warm", 7.5, ("grab: the move out", "settle")),
+    ("Grasp", 5.5, ("grasp:",)),
+    ("Back-out || early carry search", 3.5, ("chair: back-off",)),
+    ("Carry home + release", 4.2, ("carry",)),
+)
+
+
+def review_phases(res) -> dict:
+    """{reviewer phase: seconds} for a run (REVIEW_PHASES), and "other" for the rest of its
+    machine time (recovery moves, home)."""
+    out = {name: 0.0 for name, _, _ in REVIEW_PHASES}
+    out["other"] = 0.0
+    for name, sec, cat in phases(res):
+        if cat == "human":
+            continue
+        key = next((n for n, _, pre in REVIEW_PHASES if name.startswith(pre)), "other")
+        out[key] += sec
+    return {k: round(v, 2) for k, v in out.items()}
+
+
+def top(res, n=3) -> list:
+    got = [p for p in phases(res) if p[2] != "human"]
+    return sorted(got, key=lambda p: -p[1])[:n]
+
+
+def gantt(results, path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    style = Path.home() / "code-stuff/alex-style-guide/matplotlib"  # alex_style, when there
+    style = Path(os.environ.get("FLOW_TIMING_STYLE", style))
+    ax_style = None
+    if style.exists():
+        sys.path.insert(0, str(style))
+        import alex_style as ax_style
+
+        pal = ax_style.use("dark")
+        colors = pal["series"]
+        muted = pal["muted"]
+    else:
+        colors = ["#2f62e8", "#e03a2f", "#0f9a66", "#a45ee0", "#1a9cc0", "#d9539a"]
+        muted = "#8a877e"
+    cat_color = {
+        "node": colors[4],
+        "perception": colors[3],
+        "compute": colors[1],
+        "arm": colors[0],
+        "chair": colors[2],
+        "wait": colors[5],
+        "human": muted,
+    }
+    fig, a = plt.subplots(figsize=(13, 0.55 * len(results) + 1.6))
+    for k, res in enumerate(results):
+        y = len(results) - 1 - k
+        human = [(t0, t1) for t0, t1, _ in res["human"]]
+
+        def machine(t, human=human):  # the time less the user's decisions before it
+            return t - sum(max(0.0, min(t, t1) - t0) for t0, t1 in human)
+
+        for s in res["spans"]:
+            if s["lane"] != "main" or s["cat"] == "human":
+                continue
+            t0, t1 = machine(s["t0"]), machine(s["t1"])
+            a.barh(y, t1 - t0, left=t0, height=0.6, color=cat_color.get(s["cat"], muted),
+                   linewidth=0)  # fmt: skip
+        a.text(res["machine_s"] + 0.5, y, f"{res['machine_s']:.0f} s", va="center",
+               fontsize=8, fontfamily="Roboto Mono", color=muted)  # fmt: skip
+    a.set_yticks(range(len(results)))
+    a.set_yticklabels([r["scenario"] for r in reversed(results)], fontsize=8)
+    a.axvline(BUDGET_S, color="#e6c229", linestyle=(0, (4, 3)), linewidth=1.2)
+    a.text(BUDGET_S, len(results) - 0.4, "60 s budget", fontsize=7.5, color="#e6c229")
+    a.set_xlabel("Machine time from opening the shelf view (the user's decisions left out), s")
+    a.set_ylabel("Scenario")
+    a.grid(axis="x", linestyle=(0, (2, 4)))
+    cats = [c for c in CATS if c != "human"]
+    handles = [plt.Rectangle((0, 0), 1, 1, color=cat_color[c]) for c in cats]
+    a.legend(handles, cats, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=len(CATS),
+             frameon=False, fontsize=8)  # fmt: skip
+    if ax_style is not None:
+        ax_style.title(
+            a,
+            "Shelf-view grab: timeline per scenario",
+            "Virtual clock, Jetson-under-load CPU costs (x31); the user's choices left out",
+        )
+        fig.tight_layout()
+        ax_style.save(fig, str(path))
+    else:
+        fig.tight_layout()
+        fig.savefig(str(path), dpi=150)
+    plt.close(fig)
+
+
+def main(argv) -> int:
+    out = Path(argv[1]) if len(argv) > 1 else Path(".")
+    out.mkdir(parents=True, exist_ok=True)
+    cpu = argv[2] if len(argv) > 2 else "pessimistic"
+    results = [run(s, cpu) for s in SCENARIOS]
+    for r in results:
+        print(table(r))
+        print()
+    print(f"latencies (CPU costs x {CPU_SCALE[cpu]:g}, the Jetson under load):")
+    for name, lat in LATENCY.items():
+        print(f"  {name:20s} {lat.s:7.4f} s  {lat.kind:9s} {lat.source}")
+    print("\nmachine s: " + ", ".join(f"{r['scenario']} {r['machine_s']:.1f}" for r in results))
+    (out / "flow_timing.json").write_text(
+        json.dumps(
+            {
+                "latency": {k: vars(v) for k, v in LATENCY.items()},
+                "runs": [{k: v for k, v in r.items() if k != "log"} for r in results],
+            },
+            indent=1,
+            default=str,
+        )
+    )
+    gantt(results, out / "flow_timing.png")
+    print(f"wrote {out / 'flow_timing.png'}")
+    return 0 if all(r["machine_s"] <= BUDGET_S for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

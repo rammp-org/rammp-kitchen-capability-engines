@@ -74,6 +74,10 @@ CARRY_KNOT_M, CARRY_KNOT_DEG = 0.005, 1.0  # a knot at least every 5 mm and 1 de
 CARRY_KNOT_JUMP_DEG = 5.0  # a joint turning more than this between knots: not this path
 CARRY_SPEED_MPS = 0.10  # the level path's tool speed (min-jerk peak 1.875 x this mean)
 CARRY_JOINT_SPEED_RAD_S = 0.4  # the carry's joint line (no cuRobo plan): its largest joint's pace
+# 12-09 reviewer: a can or a food container (closed) carried at this joint pace; a cup (it may
+# hold a drink) stays at CARRY_JOINT_SPEED_RAD_S. The tool's CARRY_SPEED_MPS holds for both
+CARRY_JOINT_SPEED_CLOSED_RAD_S = 0.65
+CARRY_YAW_TRIES = 5  # each of the carry's level searches tries this many turns, nearest first
 CARRY_CENTRED_S = 0.5  # the stick centred this long, the arm at its carry pose: driving handed back
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
 DEEPER_LOOKAT_M = (
@@ -294,6 +298,46 @@ def timed_path(qs, u, duration: float, dt: float = LINE_DT_S):
     return JointPath(True, "", t, q, qd)
 
 
+PACE_RAMP_S = 1.0  # paced_path: from rest to its limits (and back) over this, min-jerk shaped
+
+
+def paced_path(qs, u, ramp_s: float = PACE_RAMP_S, dt: float = LINE_DT_S):
+    """timed_path's joints, but trapezoidal in u: `u` is each point's time at its own limits (the
+    route's and the carry's knots, each stretch the time its slower limit needs), so u's rate 1
+    puts every stretch at its limit and never past it. The rate rises 0 -> 1 over ramp_s
+    (min-jerk shaped: no step in acceleration), holds 1, falls back to 0 over ramp_s: u[-1] +
+    ramp_s s in all, where timed_path's min-jerk at the same peak takes 1.875 x u[-1] (12-09
+    reviewer: the guided route's 15.5 s became 9.3). Shorter than 2 ramps: timed_path's min-jerk
+    at the same peak. None when it goes nowhere."""
+    qs, u = np.asarray(qs, dtype=float), np.asarray(u, dtype=float)
+    keep = np.r_[True, np.diff(u) > 1e-9]
+    qs, u = qs[keep], u[keep]
+    if len(u) < 2:
+        return None
+    U, tr = float(u[-1] - u[0]), float(ramp_s)
+    if U < 2.0 * tr:
+        return timed_path(qs, u, max(1.0, 1.875 * U), dt)
+    T = U + tr
+    t = np.linspace(0.0, T, max(2, int(math.ceil(T / dt))) + 1)
+
+    def ramp(x):  # u travelled after x of the ramp (rate 10x^3 - 15x^4 + 6x^5, integrated)
+        return tr * (2.5 * x**4 - 3.0 * x**5 + x**6)
+
+    x_up = np.clip(t / tr, 0.0, 1.0)
+    x_dn = np.clip((T - t) / tr, 0.0, 1.0)
+    s = np.where(
+        t <= tr,
+        ramp(x_up),
+        np.where(t >= T - tr, U - ramp(x_dn), 0.5 * tr + (t - tr)),
+    )
+    s = u[0] + s
+    q = np.column_stack([np.interp(s, u, qs[:, j]) for j in range(qs.shape[1])])
+    q[0], q[-1] = qs[0], qs[-1]
+    qd = np.gradient(q, t, axis=0)
+    qd[0] = qd[-1] = 0.0
+    return JointPath(True, "", t, q, qd)
+
+
 def level_carry(lv, T_cam_G, q_now, T_now, p_goal, yaw_deg: float):
     """The carry's level path: the tool (T_now, the arm at q_now) on a straight line to p_goal,
     turning yaw_deg about the vertical evenly, its tilt as at T_now on every knot (the held item
@@ -445,12 +489,29 @@ def line_joint_path(knots, q_start, speed: float, joint_speed: float = LINE_JOIN
     return path if peak <= joint_speed else timed_path(q, a, T * peak / joint_speed)
 
 
+def paced_joint_path(knots, q_start, speed: float, joint_speed: float):
+    """line_joint_path's knots paced knot by knot (each stretch the time its slower limit needs:
+    the tool at most `speed` along the knots' s, no joint past joint_speed), trapezoidal
+    (paced_path). None for fewer than 2."""
+    a = np.array([k[0] for k in knots], dtype=float)
+    if len(a) < 2 or a[-1] - a[0] <= 0.0:
+        return None
+    q = np.array([k[1] for k in knots], dtype=float)
+    q[0] = np.asarray(q_start, dtype=float)
+    q = body_layers.unwrap(q)
+    dt = np.maximum(
+        np.diff(a) / max(speed, 1e-3),
+        np.max(np.abs(np.diff(q, axis=0)), axis=1) / max(joint_speed, 1e-3),
+    )
+    return paced_path(q, np.r_[0.0, np.cumsum(dt)])
+
+
 def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_RAD_S):
     """From q_now back to the start of `path` (a JointPath it ran, all or part of) along its own
     joints: the point nearest q_now, then every point before it, reversed; min-jerk over the
     largest joint's travel, `slow` x as long as that part took going, no joint past joint_speed.
     Starts at q_now (on the path's turns: same_turn it before sending). None when it had not gone
-    anywhere."""
+    anywhere. Trapezoidal (paced_path) unless `slow` makes it longer."""
     q, t = np.asarray(path.q, dtype=float), np.asarray(path.t, dtype=float)
     k = nearest_point(q, q_now)
     if k == 0:
@@ -460,8 +521,11 @@ def back_along(path, q_now, slow: float = 1.0, joint_speed: float = LINE_JOINT_R
     u = np.r_[0.0, np.cumsum(np.max(np.abs(np.diff(qs, axis=0)), axis=1))]
     if u[-1] < 1e-6:
         return None
-    T = max(1.0, float(t[k] - t[0]) * slow, 1.875 * float(u[-1]) / joint_speed)
-    return timed_path(qs, u, T)
+    T_going = float(t[k] - t[0]) * slow
+    paced = paced_path(qs, u / joint_speed)  # every joint at most joint_speed, trapezoidal
+    if paced is not None and paced.t[-1] >= T_going:
+        return paced
+    return timed_path(qs, u, max(1.0, T_going, 1.875 * float(u[-1]) / joint_speed))
 
 
 def at_pace(plan, speed_scale: float):
@@ -1906,6 +1970,9 @@ class ApproachViews:
             tilt held, each turn in CARRY_YAWS_DEG whose end has a local IK goal.
           3 the joint line to one of those goals, tilting the item at most CARRY_TILT_DEG.
 
+        Each search tries CARRY_YAW_TRIES turns, nearest first; each path paced knot by knot
+        (paced_joint_path: the tool at CARRY_SPEED_MPS, a can or a food container's joints at
+        CARRY_JOINT_SPEED_CLOSED_RAD_S, a cup's at CARRY_JOINT_SPEED_RAD_S).
         `stop()` true: stops looking (the run is over). Twin park sweep 7e6f540 and run 33
         (6e92832): kept pointing into the fridge at home's tool point the wrist sits by the user;
         turned 15 to 90 deg toward the arm's side it clears. Snorlax 12-09 runs 17 and 24: every
@@ -1940,14 +2007,16 @@ class ApproachViews:
             return path, label, tilt_deg(path.q), ""
 
         whys = []
-        for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3]):
+        closed = "cup" not in str(item.cls)  # a cup may hold a drink: its pace as before
+        joint_speed = CARRY_JOINT_SPEED_CLOSED_RAD_S if closed else CARRY_JOINT_SPEED_RAD_S
+        for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3])[:CARRY_YAW_TRIES]:
             if stop():
                 return None, "", 0.0, "stopped"
             knots, why = level_home(lv, T_cam_G, q_now, home, yaw)
             if knots is None:
                 whys.append(f"home's joints, {yaw:+d} deg: {why}")
                 continue
-            path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+            path = paced_joint_path(knots, q_now, CARRY_SPEED_MPS, joint_speed)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
                 return found(
@@ -1955,7 +2024,7 @@ class ApproachViews:
                 )
             whys.append(f"home's joints, {yaw:+d} deg: {got.why}")
         goals = []
-        for yaw in CARRY_YAWS_DEG:
+        for yaw in CARRY_YAWS_DEG[:CARRY_YAW_TRIES]:
             if stop():
                 return None, "", 0.0, "stopped"
             knots, why, q_goal = level_carry(lv, T_cam_G, q_now, T_now, p_home, yaw)
@@ -1964,7 +2033,7 @@ class ApproachViews:
             if knots is None:
                 whys.append(f"{yaw:+d} deg: {why}")
                 continue
-            path = line_joint_path(knots, q_now, CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S)
+            path = paced_joint_path(knots, q_now, CARRY_SPEED_MPS, joint_speed)
             got = self.guard.measure(path.q, remember=True)
             if got.ok:
                 return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")

@@ -119,6 +119,9 @@ class GrabEnv:
     scene_offset: np.ndarray | None = None
     wrist: Wrist = field(default_factory=NoWrist)
     chair_b: float = 0.0  # the chair this far in since the scan (the item and front already moved)
+    # the joints the move out ends on (its last point) when it ends on the pre-look pose, else None:
+    # the can's warm solves the grasp's push and raise from them (shelf_grab.presolve_ahead)
+    q_pre: np.ndarray | None = None
 
 
 @runtime_checkable

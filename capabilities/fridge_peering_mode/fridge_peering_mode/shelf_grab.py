@@ -65,6 +65,7 @@ is and the gripper as it was (their code's own contract); a cancel stops the mot
 from __future__ import annotations
 
 import math
+import threading
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -814,18 +815,24 @@ def start_check(item, front, cfg, above, urdf: str, forward):
 # ------------------------------------------------------------------ the grab (their code)
 
 
+# constants() holds it: the route cache's can_pre_pose and the can's warm (presolve_ahead) set
+# grasp.py's constants from their own threads; interleaved, one would put back the other's
+_CONSTANTS = threading.RLock()
+
+
 @contextmanager
 def constants(module, **values):
     """Set `module`'s constants for one call and put them back, as grab_container's node sets
-    grasp.py's (CAN_PARAMS)."""
-    old = {k: getattr(module, k) for k in values}
-    try:
-        for k, v in values.items():
-            setattr(module, k, v)
-        yield
-    finally:
-        for k, v in old.items():
-            setattr(module, k, v)
+    grasp.py's (CAN_PARAMS). One thread at a time (_CONSTANTS)."""
+    with _CONSTANTS:
+        old = {k: getattr(module, k) for k in values}
+        try:
+            for k, v in values.items():
+                setattr(module, k, v)
+            yield
+        finally:
+            for k, v in old.items():
+                setattr(module, k, v)
 
 
 class _Lifted(Exception):
@@ -1129,32 +1136,115 @@ def can_pre_pose(item, front, cfg):
     return np.asarray(pre, dtype=float), np.asarray(R, dtype=float)
 
 
+# presolve_here's push and raise follows, solved ahead (presolve_ahead, the can's warm) or by an
+# earlier grasp from the same place (Retry): (joints, the call's other inputs, follow), newest last
+_HERE = []
+HERE_KEEP = 8
+HERE_TOL_RAD = 0.002  # the arm this near (every joint) the joints a follow was solved from: it
+_HERE_LOCK = threading.Lock()
+
+
+def _here_inputs(targets, p_grasp, raise_m, min_elbow) -> tuple:
+    pre, quat = targets[0]
+    return tuple(np.round(np.r_[pre, quat, np.asarray(p_grasp, dtype=float)], 5)) + (
+        round(float(raise_m), 5),
+        round(float(min_elbow), 3),
+    )
+
+
+def _here_solved(q_now, inputs):
+    q_now = np.asarray(q_now, dtype=float)
+    with _HERE_LOCK:
+        for q, key, w in reversed(_HERE):
+            if key == inputs and float(np.max(np.abs(q - q_now))) <= HERE_TOL_RAD:
+                return w
+    return None
+
+
 def presolve_here():
     """A presolve (presolve_pres' signature) for an arm already standing at #142's first
     stand-off (the direct route ends on it, can_pre_pose): no IK search and no child process
     (Alex 12-09: "why does the IK take so long?": 2 s idle, over 10 s on snorlax at load 20). The
     arm's own joints are the pre-grasp; the push and raise are followed from them here
-    (pre_grasp.wrist) for the wrist policy and the body check."""
+    (pre_grasp.wrist) for the wrist policy and the body check, or taken as solved ahead from
+    within HERE_TOL_RAD of them for the same targets (presolve_ahead; a Retry from where the last
+    grasp started)."""
 
     def run(urdf, targets, q_now, consts, checkpoint, timeout_s, p_grasp=None, raise_m=0.0,
             min_elbow=0.0, scene=None):  # fmt: skip
         import time as _time
 
-        from grab_container import grasp, route_check, stream
-
-        from . import pre_grasp
-
         t0 = _time.monotonic()
-        model = tool_model(urdf)
-        pre, quat = targets[0]
-        w = pre_grasp.wrist(grasp, route_check, stream, model, np.asarray(q_now, dtype=float),
-                            pre, quat, np.asarray(p_grasp, dtype=float), float(raise_m),
-                            float(min_elbow), lambda qs: "")  # fmt: skip
+        inputs = _here_inputs(targets, p_grasp, raise_m, min_elbow)
+        w = _here_solved(q_now, inputs)
+        if w is None:
+            from grab_container import grasp, route_check, stream
+
+            from . import pre_grasp
+
+            model = tool_model(urdf)
+            pre, quat = targets[0]
+            w = pre_grasp.wrist(grasp, route_check, stream, model, np.asarray(q_now, dtype=float),
+                                pre, quat, np.asarray(p_grasp, dtype=float), float(raise_m),
+                                float(min_elbow), lambda qs: "")  # fmt: skip
+            with _HERE_LOCK:
+                _HERE.append((np.asarray(q_now, dtype=float).copy(), inputs, w))
+                del _HERE[:-HERE_KEEP]
         first = ([float(v) for v in q_now], 0.0, w)
         return [first] + ["not needed"] * (len(targets) - 1), _time.monotonic() - t0
 
     run.here = True
     return run
+
+
+class _Ahead(Exception):
+    """presolve_ahead's stop: the follow is solved, nothing else is wanted."""
+
+
+def presolve_ahead(item, front, cfg, q_pre, urdf, above=None, libs=None) -> str:
+    """The can's grasp as grab_selected will start it from joints q_pre (the move out's end, the
+    arm still on its way there), up to its presolve_here: the push and raise followed from q_pre
+    and kept for that grasp (_HERE). grab_selected itself runs, on a stand-in arm reading q_pre
+    (no world, nothing sent), so its inputs are the grasp's own (`libs`: grab_selected's). '' when
+    solved, else why not (the grasp then solves it itself, as before)."""
+    q_pre = np.asarray(q_pre, dtype=float)
+    here = presolve_here()
+
+    def ahead(*a, **k):
+        here(*a, **k)
+        raise _Ahead()
+
+    ahead.here = True
+    arm = _PreArm(q_pre, urdf)
+    ctx = type("Ctx", (), {"checkpoint": staticmethod(lambda: None),
+                           "progress": staticmethod(lambda *a, **k: None)})()  # fmt: skip
+    try:
+        grab_selected(item, front=front, cfg=cfg, arm=arm, ctx=ctx, log=lambda s: None,
+                      execute=True, above=above, libs=libs, presolve=ahead)  # fmt: skip
+    except _Ahead:
+        return ""
+    except Exception as exc:  # noqa: BLE001 -- the grasp meets it again and says so
+        return repr(exc)
+    return "the grasp did not reach its presolve"
+
+
+class _PreArm:
+    """The arm as presolve_ahead's grab_selected reads it: standing at q_pre, moving nothing."""
+
+    def __init__(self, q, urdf):
+        self._q, self._urdf = q, urdf
+
+    def raw_joints(self):
+        return self._q.copy()
+
+    def robot_description(self):
+        return self._urdf
+
+    def get_state(self):
+        return {"ee_pos": [0.0, 0.0, 0.0]}  # the view: unused by the can's hybrid route
+
+    def __getattr__(self, name):  # anything that would move or plan: not here
+        raise AttributeError(f"presolve_ahead's arm has no {name}")
 
 
 def presolve_pres(
