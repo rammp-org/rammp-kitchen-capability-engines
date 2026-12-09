@@ -265,3 +265,35 @@ def test_measured_state_place_refuses_new_descent_collision_before_lowering(monk
     pm.lower.assert_not_called()
     pm.release_and_back_out.assert_not_called()
     assert arm.execute_joint_trajectory.call_count == 2
+
+
+def test_check_route_skips_only_samples_the_motion_bound_proves_clear():
+    """With joint_radii, the route check computes fewer samples but finds the same tightest one as the dense check."""
+    wall = 0.6  # a point at x = q0 (1 m per rad) and a wall at x = 0.6: clearance 0.6 - q0
+    calls = []
+
+    def clearance(rb, q, bodies, fingers):
+        calls.append(float(q[0]))
+        return (wall - float(q[0]), "arm vs wall")
+
+    def motion(with_radii):
+        m = SimpleNamespace(
+            Refused=RuntimeError,
+            StageFailed=lambda stage, why: RuntimeError(why),
+            LINE_STEP_DEG=0.5,
+            dense=lambda qs, step: [np.r_[v, np.zeros(6)] for v in np.linspace(qs[0][0], qs[-1][0], 200)],
+            finger_clearance=clearance,
+        )
+        if with_radii:
+            m.joint_radii = lambda model, q: np.r_[1.0, np.zeros(6)]
+            m.wrap = lambda d: d
+        return m
+
+    checker = SimpleNamespace(bodies=[])
+    legs = [("transit", [np.zeros(7), np.r_[0.55, np.zeros(6)]], True, False, False)]
+    dense = planner.check_route(motion(False), SimpleNamespace(rb=None), checker, None, legs, 0.01)
+    n_dense = len(calls)
+    calls.clear()
+    skipped = planner.check_route(motion(True), SimpleNamespace(rb=None), checker, None, legs, 0.01)
+    assert skipped["transit"][0] == pytest.approx(dense["transit"][0])  # the last sample, 5 cm off the wall
+    assert len(calls) < n_dense / 3
