@@ -5,7 +5,8 @@ package_name = "fridge_peering_mode"
 setup(
     name=package_name,
     version="0.1.0",
-    packages=[package_name],
+    # strategies/: the grab pipeline's per-item strategies (docs/grab-pipeline-spec.md)
+    packages=[package_name, f"{package_name}.strategies"],
     # the feed's font (annotate.py): Quicksand Bold, SIL Open Font License (fonts/OFL.txt)
     # the chair and user boxes cuRobo plans around (body_layers.py): the robot's planner layers,
     # copied by `make sync-chair` (chair/SOURCE)
