@@ -429,8 +429,11 @@ PARAMS = {
     "approach_forearm_goal_min_m": 0.045,
     # the move out's tool speed (m/s) where the arm is 25 cm or more from the person and the
     # forearm (routes.Pace: linear from routes.DIRECT_SPEED_MPS, 0.12, at 15 cm; the last 15 cm
-    # onto the item at most 0.10 whatever this is). Alex's call: 0.12 is today's speed throughout
-    "approach_route_fast_mps": 0.12,
+    # onto the item at most 0.10 whatever this is). Alex 12-09: 0.16, the microwave's
+    "approach_route_fast_mps": 0.16,
+    # ... and its joints' (rad/s), on the same ramp from routes.JOINT_SPEED_RAD_S (0.4) at 15 cm.
+    # Alex 12-09: both at the microwave capability's (arm.cart_speed 0.16, arm.joint_speed 0.85)
+    "approach_route_fast_joint_rad_s": 0.85,
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,
     "approach_force_stop_n": 12.0,
@@ -742,8 +745,10 @@ def _problems(cfg) -> list[str]:
             out.append("approach_retreat_clear_m must be in [0.03, 0.5]")
         if not 0.0 <= cfg["approach_forearm_goal_min_m"] <= 0.10:
             out.append("approach_forearm_goal_min_m must be in [0, 0.10]")
-        if not 0.12 <= cfg["approach_route_fast_mps"] <= cfg["approach_base_speed_mps"]:
-            out.append("approach_route_fast_mps must be in [0.12, approach_base_speed_mps]")
+        if not 0.12 <= cfg["approach_route_fast_mps"] <= 0.16:
+            out.append("approach_route_fast_mps must be in [0.12, 0.16] (the microwave's ceiling)")
+        if not 0.4 <= cfg["approach_route_fast_joint_rad_s"] <= 0.85:
+            out.append("approach_route_fast_joint_rad_s must be in [0.4, 0.85]")
         try:
             body_layers.forearm_boxes(cfg["approach_forearm_box_m"])
         except (TypeError, ValueError) as exc:

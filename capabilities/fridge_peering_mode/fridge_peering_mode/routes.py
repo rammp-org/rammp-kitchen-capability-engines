@@ -230,14 +230,17 @@ def rolled(R):
 
 @dataclass
 class Pace:
-    """The route's tool speed (plan): v_slow (DIRECT_SPEED_MPS) near the user, rising to v_fast
-    (approach_route_fast_mps; Alex's call: its default is v_slow, so no knot is faster than
-    today's) where `clearance(q)` (the least distance from the arm at q to the person's boxes and
-    the forearm, m) is CLEAR_FROM_M + CLEAR_RAMP_M or more; linear between."""
+    """The route's tool and joint speeds (plan): v_slow (DIRECT_SPEED_MPS) and w_slow
+    (JOINT_SPEED_RAD_S) near the user, rising to v_fast (approach_route_fast_mps) and w_fast
+    (approach_route_fast_joint_rad_s) where `clearance(q)` (the least distance from the arm at q to
+    the person's boxes and the forearm, m) is CLEAR_FROM_M + CLEAR_RAMP_M or more; linear between.
+    Alex 12-09: the ceiling the microwave capability runs at (0.16 m/s, 0.85 rad/s)."""
 
     v_slow: float = DIRECT_SPEED_MPS
     v_fast: float = DIRECT_SPEED_MPS
     clearance: object = None
+    w_slow: float = JOINT_SPEED_RAD_S
+    w_fast: float = JOINT_SPEED_RAD_S
 
     @classmethod
     def of(cls, cfg, guard):
@@ -248,18 +251,29 @@ class Pace:
             return min(float(got.person_m), float(getattr(got, "forearm_m", math.inf)))
 
         v_fast = float(cfg.get("approach_route_fast_mps", DIRECT_SPEED_MPS))
-        return cls(DIRECT_SPEED_MPS, max(DIRECT_SPEED_MPS, v_fast), clearance)
+        w_fast = float(cfg.get("approach_route_fast_joint_rad_s", JOINT_SPEED_RAD_S))
+        return cls(DIRECT_SPEED_MPS, max(DIRECT_SPEED_MPS, v_fast), clearance,
+                   JOINT_SPEED_RAD_S, max(JOINT_SPEED_RAD_S, w_fast))  # fmt: skip
 
     def speeds(self, q_k, a_k) -> np.ndarray:
         """Each stretch's tool speed (m/s) between knots q_k at path lengths a_k."""
-        v = np.full(len(a_k) - 1, float(self.v_slow))
-        if self.v_fast > self.v_slow and self.clearance is not None:
+        return self.limits(q_k, a_k)[0]
+
+    def limits(self, q_k, a_k) -> tuple:
+        """(tool speed m/s, joint speed rad/s) of each stretch between knots q_k at path lengths
+        a_k: the clearance ramp; the last NEAR_ITEM_M at most NEAR_ITEM_MPS and w_slow."""
+        n = len(a_k) - 1
+        v, w = np.full(n, float(self.v_slow)), np.full(n, float(self.w_slow))
+        fast = self.v_fast > self.v_slow or self.w_fast > self.w_slow
+        if fast and self.clearance is not None:
             d = np.array([self.clearance(q) for q in q_k])
             f = np.clip((np.minimum(d[:-1], d[1:]) - CLEAR_FROM_M) / CLEAR_RAMP_M, 0.0, 1.0)
             v = self.v_slow + (self.v_fast - self.v_slow) * f
+            w = self.w_slow + (self.w_fast - self.w_slow) * f
         near = np.asarray(a_k[1:]) > float(a_k[-1]) - NEAR_ITEM_M
         v[near] = np.minimum(v[near], NEAR_ITEM_MPS)
-        return v
+        w[near] = np.minimum(w[near], self.w_slow)
+        return v, w
 
 
 @dataclass
@@ -412,17 +426,18 @@ def plan(
     a_k = np.array([k[0] for k in knots])
     q_k = body_layers.unwrap(np.array([k[1] for k in knots]))
     pace = Pace() if pace is None else pace
-    v_k = pace.speeds(q_k, a_k)
+    v_k, w_k = pace.limits(q_k, a_k)
     dt_k = np.maximum(
         np.diff(a_k) / v_k,
-        np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / JOINT_SPEED_RAD_S,
+        np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / w_k,
     )
     u_k = np.r_[0.0, np.cumsum(dt_k)]
     out.path = paced_path(q_k, u_k)
     log(
         f"route: paced at {pace.v_slow:.2f} m/s, up to {float(v_k.max()):.2f} clear of the user "
         f"(approach_route_fast_mps {pace.v_fast:.2f}), {NEAR_ITEM_MPS:.2f} the last "
-        f"{NEAR_ITEM_M * 100:.0f} cm, joints at most {JOINT_SPEED_RAD_S} rad/s: "
+        f"{NEAR_ITEM_M * 100:.0f} cm, joints at most {pace.w_slow:g} rad/s, up to "
+        f"{float(w_k.max()):.2f} clear of the user: "
         f"{out.path.t[-1]:.1f} s"
     )
     out.knots, out.length_m = knots, float(a_k[-1])

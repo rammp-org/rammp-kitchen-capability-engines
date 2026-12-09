@@ -120,3 +120,21 @@ def test_an_empty_grippers_way_back_out_of_a_stopped_grab_is_paced_at_the_way_ba
     v = 0.5 * np.max(np.abs(np.diff(path.q[:, 0]) / np.diff(path.t)))
     assert v <= routes.NEAR_ITEM_MPS + 1e-3
     assert bf.replay_paced(rec, None, None) is None  # no chain: the slow replay, as before
+
+
+def test_the_joints_ramp_with_the_tool_from_0_4_near_the_user_to_0_85_clear_of_them():
+    a = np.linspace(0.0, 1.0, 101)
+    q = np.zeros((101, 7))
+    q[:, 0] = np.linspace(0.10, 0.40, 101)  # clearance 10 cm -> 40 cm along the way
+    pace = routes.Pace(0.12, 0.16, lambda qk: float(qk[0]), 0.4, 0.85)
+    v, w = pace.limits(q, a)
+    assert v[0] == 0.12 and w[0] == 0.4  # under 15 cm: today's
+    k = int(np.searchsorted(q[:, 0], 0.20))  # 20 cm: half way up the ramp
+    assert w[k] == pytest.approx(0.625, abs=0.02) and v[k] == pytest.approx(0.14, abs=0.003)
+    clear = (q[:-1, 0] >= 0.25) & (a[1:] <= a[-1] - routes.NEAR_ITEM_M)
+    assert np.all(w[clear] == 0.85) and np.all(v[clear] == 0.16)
+    near = a[1:] > a[-1] - routes.NEAR_ITEM_M  # the last 15 cm onto the item
+    assert np.all(v[near] <= routes.NEAR_ITEM_MPS) and np.all(w[near] == 0.4)
+    cfg = {"approach_route_fast_mps": 0.16, "approach_route_fast_joint_rad_s": 0.85}
+    got = routes.Pace.of(cfg, types.SimpleNamespace(measure=None))
+    assert (got.v_fast, got.w_fast, got.w_slow) == (0.16, 0.85, 0.4)
