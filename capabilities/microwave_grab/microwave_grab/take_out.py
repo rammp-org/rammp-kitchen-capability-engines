@@ -10,14 +10,15 @@ gripper open).
      short stop, and the rest of the line in in the driver's joint impedance (take_gains, at impedance_speed);
   3. impedance off (the position setpoint on the current joints), then the gripper closed on the brim (grab_container's
      force), checked: the fingers stopped and closed sufficiently;
-  4. straight up `take_lift`;
-  5. local fixed-heading level withdrawal to pre-grasp x/y at lifted height.
+  4. lift `take_lift`, pitching nose-up with a fitted cavity to raise the far side of the holder;
+  5. local fixed-heading level withdrawal at lifted height, past the mouth for a fitted cavity.
 Steps 3-5 use position control. HOME and approach use cuRobo collision checking;
 local insertion, lift and withdrawal retain IK and are gated against the microwave
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
 """
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import rammp_arm
@@ -34,9 +35,50 @@ SET_TOL = 0.05  # the gripper may end at most this much more closed than asked .
 OPEN_EXTRA = 0.15  # ... and at most this much more open
 LIFT_SPEED = 0.05  # m/s peak, the straight lift off the glass
 IMP_END_TOL = 0.03  # m: in impedance the hand lags its setpoint; this far off the grasp at most, or it does not close
+CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured reach_in
+CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
+CAVITY_MIN_LIFT_M = 0.010  # preserve a rise even when the measured grasp started above the target
+VIEW_SHIFT_LIMIT_M = 0.15
+VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians
 
 
-def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
+def follow_view(model, home, reference_dock, mouth_xy, collision_check, log):
+    """Select a nearby viewing goal with the reference orientation and height."""
+    if reference_dock is None:
+        return home
+    reference = np.asarray(reference_dock, dtype=float)
+    if reference.size == 0:
+        return home
+    if reference.shape != (2,) or not np.isfinite(reference).all():
+        log("take-out view: expected two finite dock coordinates, using the reference view")
+        return home
+    offset = np.asarray(mouth_xy) - reference
+    distance = np.linalg.norm(offset)
+    if distance < 1e-6:
+        return home
+    if not np.isfinite(distance) or distance > VIEW_SHIFT_LIMIT_M:
+        log(
+            f"take-out view: mouth offset {distance:.3f} m is outside the {VIEW_SHIFT_LIMIT_M:.2f} m bound, "
+            "using the reference view"
+        )
+        return home
+    seed = np.asarray(home, dtype=float)
+    if seed.shape != (7,) or not np.isfinite(seed).all():
+        return home  # prepare_home reports the invalid reference configuration
+    try:
+        target = pm.plan_line(model, seed, np.r_[offset, 0.0], "wrist view shift", step=pm.LINE_STEP)[-1]
+        for joint, (value, (lo, hi)) in enumerate(zip(target, model.limits, strict=True), start=1):
+            if lo < hi and min(value - lo, hi - value) < VIEW_JOINT_MARGIN_RAD:
+                raise pm.Refused(f"J{joint} is within {VIEW_JOINT_MARGIN_RAD:.2f} rad of its limit")
+        collision_check("shifted wrist view", [target])
+    except (pm.Refused, ValueError) as error:
+        log(f"take-out view: {error}, using the reference view")
+        return home
+    log(f"take-out view: following the mouth by ({offset[0]:+.3f}, {offset[1]:+.3f}) m in arm_mount")
+    return target
+
+
+def prepare_home(arm, home_joints, execute, speed_scale, ctx, log, *, before_command=lambda: None):
     """Reach the configured viewing configuration before acquiring wrist images.
 
     A dry run cannot observe the future home camera view, so refuses off-home.
@@ -55,8 +97,21 @@ def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
         raise pm.Refused(f"dry run: arm is {off:.1f} deg from take_home_joints; move home before detecting")
     ctx.progress("home", 0.0)
     log("-> cuRobo to configured take-out home, gripper unchanged")
-    if not arm.go_to_joint_config(home, "take-out home", speed_scale=speed_scale):
-        raise pm.Refused(f"take-out home failed: {arm.last_error}")
+    plan = arm.plan_to_joints(home, q)
+    if not plan.success:
+        raise pm.Refused(f"take-out home failed: {plan.message}")
+    if len(plan.q) < 2:
+        raise pm.Refused("take-out home failed: the planner returned no trajectory")
+    ctx.checkpoint()
+    current = np.asarray(arm.raw_joints(), dtype=float)
+    if np.max(np.abs(pm.wrap_deg(current - plan.q[0]))) > pm.START_TOL_DEG:
+        raise pm.Refused("take-out home failed: measured joints differ from the planned start")
+    before_command()
+    result = arm.execute_joint_trajectory(
+        rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
+    )
+    if result.error_code != pm.SUCCESSFUL:
+        raise pm.Refused(f"take-out home failed: {result.error_string}")
     ctx.checkpoint()
     q = np.asarray(arm.raw_joints(), dtype=float)
     off = float(np.max(np.abs(pm.wrap_deg(q - home))))
@@ -107,7 +162,9 @@ def straight_plan(model, qs):
     """Driver trajectory for a Cartesian path; nominal peak 0.16 m/s before speed scaling."""
     from types import SimpleNamespace
 
-    qs = np.asarray(qs, dtype=float)
+    # IK wraps continuous joints to ±pi. Differentiate the short joint path
+    # so the driver receives velocities consistent with the checked geometry.
+    qs = np.asarray(rammp_arm._unwrap_from(qs[0], qs), dtype=float)
     distances = np.asarray(pm.pose_lengths(model, qs))
     length = float(np.sum(distances))
     if length < 1e-6:
@@ -127,7 +184,9 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     """cuRobo insertion in two checked segments, followed by the existing local lift.
 
     Insertion may follow a curved cuRobo path within the orientation and collision bounds.
-    No local IK fallback is allowed if cuRobo cannot plan it.
+    No local IK fallback is allowed if cuRobo cannot plan it. With `straight_insertion` both
+    segments are local straight lines instead, under the same checks: cuRobo's held plan for
+    these short moves is often rejected (acceleration limit, hold bent past 2 deg).
     """
     T = model.fk(np.asarray(q_pre, dtype=float))
     distance = float(np.linalg.norm(T[:3, 3] - cand["pre"]))
@@ -141,10 +200,12 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     split = target - float(cfg["impedance_in"]) * np.asarray(cand["heading"])
     plans = []
     goals = (("position insertion", split), ("impedance insertion", target))
+    if not cfg["impedance_in"]:
+        goals = (("insertion", target),)  # one line, all of it in position control
     if cfg.get("stop_after_first_insertion", False):
         goals = goals[:1]
     for label, goal in goals:
-        if cfg.get("straight_insertion", False) and label == "impedance insertion":
+        if cfg.get("straight_insertion", False):
             begin = model.fk(start)[:3, 3]
             qs_line = pm.plan_line(model, start, goal - begin, label, step=pm.LINE_STEP)
             pm.check_line(model, qs_line, begin, goal, None, label)
@@ -173,14 +234,30 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
         if np.linalg.norm(endpoint - split) > pm.END_TOL:
             raise pm.Refused("first insertion endpoint misses its target")
         return dict(line=np.asarray(plans[0].q), insertion_plans=plans)
-    line = np.vstack([np.asarray(plans[0].q), np.asarray(plans[1].q)[1:]])
+    line = np.vstack([np.asarray(plans[0].q), *(np.asarray(plan.q)[1:] for plan in plans[1:])])
     end = pm.end_pose_error(model, line[-1], cand["target"], cand["heading"])
     if end[0] > pm.END_TOL or end[1] > pm.END_TOL_DEG:
         raise pm.Refused(f"the line in ends {end[0] * 100:.1f} cm / {end[1]:.1f} deg off the grasp")
-    lift = pm.plan_line(model, line[-1], np.r_[0.0, 0.0, cfg["take_lift"]], "lift", step=pm.LINE_STEP)
-    check_local(cfg, "insertion", line)
-    check_local(cfg, "lift", lift)
+    lift = _plan_lift(model, line[-1], cfg, cand["target"])
+    check_local(cfg, "lift", lift)  # the line in: checked above, a segment at a time
     return dict(line=line, lift=lift, end=end, insertion_plans=plans)
+
+
+def _plan_lift(model, q_grasp, cfg, grasp_target=None):
+    rise = cfg["take_lift"]
+    pitch = cfg.get("lift_pitch_deg", 0.0)
+    if not pitch:
+        return pm.plan_line(model, q_grasp, np.r_[0.0, 0.0, rise], "lift", step=pm.LINE_STEP)
+    if not np.isfinite(rise) or rise <= 0:
+        raise pm.Refused("cavity lift must be finite and positive")
+    start = model.fk(q_grasp)[:3, 3]
+    if grasp_target is not None:
+        lower = min(rise, CAVITY_MIN_LIFT_M)
+        rise = float(np.clip(grasp_target[2] + rise - start[2], lower, rise))
+    delta = np.r_[0.0, 0.0, rise]
+    lift = pm.plan_line(model, q_grasp, delta, "lift", step=pm.LINE_STEP, pitch_deg=pitch)
+    pm.check_line(model, lift, start, start + delta, None, "lift")
+    return lift
 
 
 def plan_exit(arm, model, q_start, pre, cfg):
@@ -260,6 +337,24 @@ def _execute_checked_exit(arm, model, q, exit_plan, ctx, log):
     return exit_plan
 
 
+REUSE_TOL_DEG = 0.1  # the arm stops within 0.02 deg of a position move's end in 0.2 s (gen_1_5, 2026-12-07)
+
+
+def stopped_at(arm, q, what, log):
+    """Whether the arm, just sent to joints q, is within REUSE_TOL_DEG of them inside pm.SETTLE_AFTER_S. The path
+    already planned and checked from q (`what`) then runs as it is, and nothing is planned again from the measured
+    joints (two lines in, a lift and a withdrawal, about 5 s on the chair, for a start under 0.1 deg away)."""
+    t0 = time.monotonic()
+    while True:
+        off = float(np.max(np.abs(pm.wrap_deg(np.asarray(arm.raw_joints(), dtype=float) - q))))
+        if off <= REUSE_TOL_DEG:
+            return True
+        if time.monotonic() - t0 >= pm.SETTLE_AFTER_S:
+            log(f"the arm is {off:.2f} deg from where the planned {what} starts: planning it again from here")
+            return False
+        time.sleep(0.02)
+
+
 def plan_withdrawal(arm, model, q_start, pre, cfg):
     """Local straight withdrawal, gated against microwave boxes when configured."""
     start = model.fk(np.asarray(q_start, dtype=float))[:3, 3]
@@ -272,13 +367,15 @@ def plan_withdrawal(arm, model, q_start, pre, cfg):
     return dict(out=qs, out_t=[0.0, duration], out_speed_scale=1.0, out_target=target, pullback=empty)
 
 
-def execute_withdrawal(arm, model, pre, cfg, ctx, log):
-    """Preserve fixed-heading local retreat to above pre-grasp, then stop."""
+def execute_withdrawal(arm, model, pre, cfg, ctx, log, route=None):
+    """Preserve fixed-heading local retreat to the checked target, then stop. `route`: the plan_withdrawal checked
+    from where the arm was sent; it runs if the arm stopped there, else one is planned from where the arm is."""
     ctx.checkpoint()
-    q = np.asarray(arm.raw_joints(), dtype=float)
-    route = plan_withdrawal(arm, model, q, pre, cfg)
-    ctx.progress("retract", 0.0)
-    log("-> local straight retreat to pre-grasp x/y at lifted height (no cuRobo collision check)")
+    if route is None or not stopped_at(arm, route["out"][0], "withdrawal", log):
+        q = np.asarray(arm.raw_joints(), dtype=float)
+        route = plan_withdrawal(arm, model, q, pre, cfg)
+    ctx.progress("retract", 0.85)
+    log("-> local straight retreat at lifted height (no cuRobo collision check)")
     move_timed(
         arm,
         model,
@@ -292,6 +389,46 @@ def execute_withdrawal(arm, model, pre, cfg, ctx, log):
     if np.linalg.norm(actual - route["out_target"]) > pm.END_TOL:
         raise pm.Refused("STOPPED holding container: local retreat endpoint tracking error")
     return route
+
+
+def _withdrawal_goal(model, q_grasp, cand):
+    if "minimum_withdrawal_m" not in cand:
+        return cand["pre"]
+    grasp = model.fk(np.asarray(q_grasp, dtype=float))[:3, 3]
+    heading = cand["heading"]
+    to_pre = float(np.dot(grasp - cand["pre"], heading))
+    return grasp - max(to_pre, cand["minimum_withdrawal_m"]) * heading
+
+
+def plan_cavity_take_out(arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log):
+    """Choose the longest stand-off with a complete checked plan before commanding any motion."""
+    configured = float(cfg["reach_in"])
+    impedance = float(cfg["impedance_in"])
+    if not np.isfinite([configured, impedance]).all() or not 0.0 <= impedance < configured:
+        raise pm.Refused("take-out requires 0 <= impedance_in < reach_in")
+    if not cfg.get("stop_after_first_insertion", False):
+        limit = max(configured, CAVITY_WITHDRAWAL_LIMIT)
+        if minimum_withdrawal_m > limit:
+            raise pm.Refused(
+                f"the holder needs {minimum_withdrawal_m * 100:.1f} cm to clear the mouth "
+                f"(withdrawal limit {limit * 100:.1f} cm)"
+            )
+        cand = {**cand, "minimum_withdrawal_m": minimum_withdrawal_m}
+    reaches = (configured, *(reach for reach in CAVITY_STAND_OFFS if impedance < reach < configured))
+    failures = []
+    for reach in reaches:
+        checkpoint()
+        candidate = {**cand, "pre": cand["target"] - reach * cand["heading"]}
+        try:
+            legs = plan_take_out(arm, model, q0, candidate, cfg)
+        except pm.Refused as error:
+            failure = f"{reach * 100:g} cm stand-off: {error}"
+            log(failure)
+            failures.append(failure)
+        else:
+            log(f"cavity take-out: {reach * 100:g} cm stand-off")
+            return candidate, legs
+    raise pm.Refused("no checked cavity take-out route. " + " | ".join(failures))
 
 
 def plan_take_out(arm, model, q0, cand, cfg):
@@ -311,12 +448,13 @@ def plan_take_out(arm, model, q0, cand, cfg):
     legs = plan_from_pregrasp(model, approach.q[-1], cand, cfg, arm=arm)
     if cfg.get("stop_after_first_insertion", False):
         return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
-    exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], cand["pre"], cfg)
+    withdrawal = _withdrawal_goal(model, legs["lift"][0], cand)
+    exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], withdrawal, cfg)
     return dict(
         approach=approach.q,
         approach_t=approach.t,
         approach_qd=approach.qd,
-        **{k: v for k, v in legs.items() if k != "insertion_plans"},
+        **legs,
         **exit_plan,
     )
 
@@ -326,6 +464,11 @@ def set_gripper(arm, position, log, what):
     as asked and at most OPEN_EXTRA more open (this 2F-85 reports ~0.21 for a 0.30 command), fingers still. Returns
     the position it reports."""
     arm.gripper(position)  # streams until the fingers stop
+    return gripper_at(arm, position, log, what)
+
+
+def gripper_at(arm, position, log, what, where="before moving"):
+    """set_gripper's wait and check, for a gripper already sent to `position`."""
     t0, pos = time.monotonic(), float(arm.gripper_state().position)
     while time.monotonic() - t0 < pm.OPEN_WAIT_S:
         time.sleep(STILL_CHECK_S)
@@ -336,14 +479,15 @@ def set_gripper(arm, position, log, what):
     log(f"gripper {what}: {pos:.2f} (asked {position:.2f})")
     if not position - OPEN_EXTRA <= pos <= position + SET_TOL:
         raise pm.Refused(
-            f"STOPPED before moving: the gripper is at {pos:.2f} for {position:.2f} asked "
+            f"STOPPED {where}: the gripper is at {pos:.2f} for {position:.2f} asked "
             f"(allowed {position - OPEN_EXTRA:.2f}..{position + SET_TOL:.2f})"
         )
     return pos
 
 
-def run_insertion_plan(arm, model, plan, speed, max_scale, label, gains=None):
-    """Execute the checked cuRobo samples and velocities without local retiming."""
+def run_insertion_plan(arm, model, plan, speed, max_scale, label, gains=None, settle_s=None):
+    """Execute the checked cuRobo samples and velocities without local retiming, then wait settle_s (default
+    pm.SETTLE_AFTER_S) before the arm's joints are read back; 0 where the caller waits for the arm itself."""
     q = np.asarray(arm.raw_joints(), dtype=float)
     if np.max(np.abs(pm.wrap_deg(q - np.asarray(plan.q)[0]))) > pm.START_TOL_DEG:
         raise pm.Refused(f"{label}: measured joints differ from the checked cuRobo start")
@@ -359,17 +503,17 @@ def run_insertion_plan(arm, model, plan, speed, max_scale, label, gains=None):
     )
     if res.error_code != pm.SUCCESSFUL:
         raise pm.Refused(f"{label}: {res.error_string}")
-    time.sleep(pm.SETTLE_AFTER_S)
+    time.sleep(pm.SETTLE_AFTER_S if settle_s is None else settle_s)
 
 
-def move_timed(arm, model, qs, what, speed, state, impedance=None, max_scale=None):
+def move_timed(arm, model, qs, what, speed, state, impedance=None, max_scale=None, settle_s=None):
     """move_joints through qs[1:], timed like the approach (pose_lengths: no joint, and no turn of the hand, faster
     than `speed` / ROT_LENGTH), not by the tool's travel alone: near the wrist singularity a straight line swings J5
     and J7 a long way for little tool travel. `impedance`: move_joints' impedance dict (None: position control).
-    Refused if it fails."""
+    Refused if it fails. `settle_s`: as run_insertion_plan's."""
     if max_scale is not None:
         plan = straight_plan(model, qs)
-        run_insertion_plan(arm, model, plan, speed, max_scale, what, gains=impedance)
+        run_insertion_plan(arm, model, plan, speed, max_scale, what, gains=impedance, settle_s=settle_s)
         return
     ok = arm.move_joints(
         qs[1:],
@@ -379,7 +523,7 @@ def move_timed(arm, model, qs, what, speed, state, impedance=None, max_scale=Non
     )
     if not ok:
         raise pm.Refused(f"STOPPED, {state}: {what} did not complete ({arm.last_error})")
-    time.sleep(pm.SETTLE_AFTER_S)
+    time.sleep(pm.SETTLE_AFTER_S if settle_s is None else settle_s)
 
 
 def close_on_brim(arm, log):
@@ -409,42 +553,83 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     if off > pm.START_TOL_DEG:
         raise pm.Refused(f"the arm is {off:.1f} deg from where the plan starts (max {pm.START_TOL_DEG:g}): re-plan")
 
-    ctx.progress("gripper", 0.0)
-    pos = set_gripper(arm, c["grip_open"], log, "opened for the brim")
-    if "grip_measured" in c:
+    ctx.progress("gripper", 0.15)
+    asked = c["grip_open"]
+
+    def measured(pos, keys, where):
         # the paths were checked at the asked opening; the gripper may have stopped more open (set_gripper's
         # OPEN_EXTRA): the planned ones checked again at the opening it reports, and every later check uses it
+        if "grip_measured" not in c:
+            return
         c["grip_measured"](pos)
         try:
-            for key in ("approach", "line", "lift", "out"):
+            for key in keys:
                 if key in legs:
                     check_local(c, f"{key}, gripper at {pos:.2f}", legs[key])
         except pm.Refused as error:
             raise pm.Refused(
-                f"STOPPED before the approach: the gripper stopped at {pos:.2f} for {c['grip_open']:.2f} asked, and "
-                f"the planned reach in fails its clearance check there ({error}); if it stops more open than asked, "
-                "raise cavity_grip_open"
+                f"STOPPED {where}: the gripper stopped at {pos:.2f} for {asked:.2f} asked, and the planned reach in "
+                f"fails its clearance check there ({error}); if it stops more open than asked, raise cavity_grip_open"
             ) from error
+
+    # The gripper opens while the arm approaches (about 1.7 s that the arm used to wait at the view), if the
+    # approach clears with the fingers as wide as they can be on the way: where they are now, or the most the
+    # gripper may stop past the opening asked. Its opening is measured at the pre-grasp, before the line in.
+    widest = max(0.0, min(float(arm.gripper_state().position), asked - OPEN_EXTRA))
+    on_the_way = True
+    if "grip_measured" in c:
+        c["grip_measured"](widest)
+        try:
+            check_local(c, f"approach, gripper at {widest:.2f}", legs["approach"])
+        except pm.Refused as error:
+            log(f"the approach does not clear with the gripper at {widest:.2f} ({error}): opening it first")
+            on_the_way = False
+    ctx.checkpoint()
+    if not on_the_way:
+        c.get("before_command", lambda: None)()
+        pos = set_gripper(arm, asked, log, "opened for the brim")
+        measured(pos, ("approach", "line", "lift", "out"), "before the approach")
 
     # Execute the exact collision-checked samples, preserving cuRobo's timing and velocities.
     ctx.checkpoint()
-    ctx.progress("approach", 0.0)
+    ctx.progress("approach", 0.2)
     log("-> cuRobo approach to pre-grasp (position control, stops at pre-grasp)")
+    if on_the_way:
+        c.get("before_command", lambda: None)()
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS,
         zip(legs["approach_t"], legs["approach"], legs["approach_qd"], strict=True),
         speed_scale=c["take_approach_speed_scale"],
+        # Stream with the accepted arm goal and wait for the fingers to stop. A clearance threshold alone
+        # can already be satisfied at the initial aperture (e.g. fully open when asking for 0.50).
+        gripper=asked if on_the_way else None,
     )
     if result.error_code != pm.SUCCESSFUL:
         raise pm.Refused(f"STOPPED before insertion: cuRobo approach failed ({result.error_string})")
+    if on_the_way:
+        ctx.checkpoint()
+        pos = gripper_at(arm, asked, log, "opened for the brim", where="at the pre-grasp")
+        measured(pos, ("line", "lift", "out"), "at the pre-grasp")
+    insertion_aperture = pos
 
-    # Re-seed from the measured endpoint rather than bridging into a path from assumed joints.
+    # The lines in, the lift and the withdrawal were planned and checked from the approach's last joints: they run
+    # as they are when the arm stopped there. Otherwise re-seed from the measured endpoint rather than bridging
+    # into a path from assumed joints.
     ctx.checkpoint()
-    q_pre = np.asarray(arm.raw_joints(), dtype=float)
-    insertion = plan_from_pregrasp(model, q_pre, cand, c, arm=arm)
+    as_planned = "insertion_plans" in legs and stopped_at(
+        arm, np.asarray(legs["insertion_plans"][0].q[0]), "line in", log
+    )
+    if as_planned:
+        insertion = legs
+    else:
+        q_pre = np.asarray(arm.raw_joints(), dtype=float)
+        insertion = plan_from_pregrasp(model, q_pre, cand, c, arm=arm)
+    save_back_out = c.get("save_back_out")
     if c.get("stop_after_first_insertion", False):
         ctx.checkpoint()
-        ctx.progress("reach", 0.0)
+        if save_back_out is not None:
+            save_back_out(insertion["insertion_plans"][0].q, insertion_aperture)
+        ctx.progress("reach", 0.4)
         run_insertion_plan(
             arm,
             model,
@@ -454,7 +639,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             "position insertion",
         )
         log("STOPPED as requested: first position insertion complete; gripper open, no impedance insertion")
-        ctx.progress("first_insertion_complete", 100.0)
+        ctx.progress("first_insertion_complete", 1.0)
         return {
             "executed": True,
             "stopped_at": "first_insertion",
@@ -462,21 +647,28 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             "joints": np.asarray(arm.raw_joints(), dtype=float).tolist(),
         }
 
-    # Refuse before insertion if the new local lift endpoint has no valid exit.
-    ctx.checkpoint()
-    plan_withdrawal(arm, model, insertion["lift"][-1], cand["pre"], c)
+    if not as_planned:
+        # Refuse before insertion if the new local lift endpoint has no valid exit.
+        ctx.checkpoint()
+        withdrawal = _withdrawal_goal(model, insertion["lift"][0], cand)
+        plan_withdrawal(arm, model, insertion["lift"][-1], withdrawal, c)
     line = [np.asarray(q, dtype=float) for q in insertion["line"]]
-    position_plan, impedance_plan = insertion["insertion_plans"]
-    k = len(position_plan.q) - 1
-    ctx.progress("reach", 0.0)
-    log(f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)")
-    run_insertion_plan(
-        arm, model, position_plan, c["insert_speed"], c["take_approach_speed_scale"], "position insertion"
+    position_plan, *impedance_plan = insertion["insertion_plans"]  # impedance_in 0: the one line, to the grasp
+    if save_back_out is not None:
+        save_back_out(line, insertion_aperture)
+    ctx.progress("reach", 0.4)
+    log(
+        f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)"
+        if impedance_plan
+        else "-> straight line in to the grasp (position control)"
+    )
+    run_insertion_plan(  # no wait after it: the impedance line in starts from the plan's joints, not measured ones
+        arm, model, position_plan, c["insert_speed"], c["take_approach_speed_scale"], "position insertion", settle_s=0.0
     )
 
     if c.get("stop_after_first_insertion", False):
         log("STOPPED as requested: first position insertion complete; gripper open, no impedance insertion")
-        ctx.progress("first_insertion_complete", 100.0)
+        ctx.progress("first_insertion_complete", 1.0)
         return {
             "executed": True,
             "stopped_at": "first_insertion",
@@ -484,63 +676,117 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
             "joints": np.asarray(arm.raw_joints(), dtype=float).tolist(),
         }
 
-    # 2b. joint impedance for the last `impedance_in` of the line in only (cfg take_gains); it ends before the close
-    ctx.checkpoint()
-    gains = c["take_gains"]
-    try:
-        log(f"impedance on (kq {gains['kq'][0]:g}/{gains['kq'][4]:g}): settle {c['settle_s']:.1f} s")
-        res = pm.hold_goal(arm, line[k], gains, hold_s=c["settle_s"])
-        if res.error_code != pm.SUCCESSFUL:
-            raise pm.Refused(f"STOPPED at the opening: the impedance hold ended {res.error_string}")
-        pm.wait_still(arm, pm.SETTLE_WAIT_S, pm.SETTLE_STILL_S)
-        ctx.progress("reach", 50.0)
-        log(
-            f"-> line in the last {c['impedance_in'] * 100:.0f} cm "
-            f"(impedance, {c['impedance_speed'] * 100:.0f} cm/s peak)"
-        )
-        run_insertion_plan(
-            arm,
-            model,
-            impedance_plan,
-            c["impedance_speed"],
-            c["take_approach_speed_scale"],
-            "impedance insertion",
-            gains=gains,
-        )
-        pm.wait_still(arm, pm.STILL_AFTER_S)
-    finally:
-        pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
+    if not impedance_plan:
+        stopped_at(arm, line[-1], "close", log)  # waits for the arm at the line's end
+    else:
+        # 2b. joint impedance for the last `impedance_in` of the line in only (cfg take_gains); it ends before the
+        # close. The goal itself switches the arm into impedance, with no hold first: at the driver's stiffest gains
+        # the switch moved no joint more than 0.24 deg (gen_1_5, 2026-12-07), inside the line's slow first half second
+        ctx.checkpoint()
+        gains = c["take_gains"]
+        try:
+            ctx.progress("reach", 0.5)
+            log(
+                f"-> line in the last {c['impedance_in'] * 100:.0f} cm (impedance, kq "
+                f"{gains['kq'][0]:g}/{gains['kq'][4]:g}, {c['impedance_speed'] * 100:.0f} cm/s peak)"
+            )
+            run_insertion_plan(
+                arm,
+                model,
+                impedance_plan[0],
+                c["impedance_speed"],
+                c["take_approach_speed_scale"],
+                "impedance insertion",
+                gains=gains,
+                settle_s=0.0,  # exit_impedance waits until the arm is still
+            )
+        finally:
+            in_position = pm.exit_impedance(arm, log)  # position control before anything else, whatever happened
+        if not in_position:
+            raise pm.Refused(
+                "STOPPED in the oven, gripper open: the arm did not return to position control -- not closing"
+            )
     q_in = np.asarray(arm.raw_joints(), dtype=float)
     d, turn = pm.end_pose_error(model, q_in, cand["target"], cand["heading"])
     log(f"at the grasp: {d * 100:.1f} cm, {turn:.1f} deg from it")
-    if d > IMP_END_TOL:
+    if d > (IMP_END_TOL if impedance_plan else pm.END_TOL):
         raise pm.Refused(f"STOPPED in the oven, gripper open: {d * 100:.1f} cm off the grasp -- not closing")
 
     # 3. close on the brim, 4. raise, 5. the level retract: position control
     ctx.checkpoint()
-    ctx.progress("close", 0.0)
-    pos = close_on_brim(arm, log)
+    ctx.progress("close", 0.6)
+
+    def way_out(q):
+        lift = _plan_lift(model, q, c, cand["target"])
+        check_local(c, "measured-start lift", lift)
+        # Account for impedance tracking error before committing to the lift.
+        ctx.checkpoint()
+        withdrawal = _withdrawal_goal(model, q, cand)
+        return lift, withdrawal, plan_withdrawal(arm, model, lift[-1], withdrawal, c)
+
+    # The way out is planned from here while the fingers close (the arm holds q_in in position control and the close
+    # uses no sim), checked with the fingers at the reach in's opening and closed: either side of where they stop.
+    with ThreadPoolExecutor(1) as pool:
+        ahead = pool.submit(way_out, q_in)
+        try:
+            pos = close_on_brim(arm, log)
+        except Exception:
+            if save_back_out is not None:
+                try:
+                    save_back_out(
+                        line,
+                        insertion_aperture,
+                        before_close=q_in,
+                        after_close=np.asarray(arm.raw_joints(), dtype=float),
+                        closure=float(arm.gripper_state().position),
+                    )
+                except Exception as error:
+                    log(f"Could not measure stopped close for recovery: {error}; operator assistance required")
+            raise
+    if save_back_out is not None:
+        save_back_out(
+            line,
+            insertion_aperture,
+            before_close=q_in,
+            after_close=np.asarray(arm.raw_joints(), dtype=float),
+            closure=pos,
+        )
+    try:
+        planned = ahead.result()
+    except pm.Refused as error:
+        log(f"the way out planned during the close was refused ({error}): planning it again with the fingers closed")
+        planned = None
+    if "grip_measured" in c:
+        c["grip_measured"](pos)
     ctx.checkpoint()
-    ctx.progress("lift", 0.0)
-    log(f"-> raise {c['take_lift'] * 100:.0f} cm (position control)")
+    ctx.progress("lift", 0.7)
+    log("-> lift from measured grasp (position control)")
     q = np.asarray(arm.raw_joints(), dtype=float)
-    lift = pm.plan_line(model, q, np.r_[0.0, 0.0, c["take_lift"]], "lift", step=pm.LINE_STEP)
-    check_local(c, "measured-start lift", lift)
-    # Account for impedance tracking error before committing to the lift.
+    try:
+        if planned is None or not stopped_at(arm, planned[0][0], "lift", log):
+            planned = way_out(q)
+        lift, withdrawal, route = planned
+    except pm.Refused:
+        if save_back_out is not None:
+            ctx.checkpoint()
+            save_back_out(line, insertion_aperture, before_close=q_in, after_close=q, closure=pos)
+        raise
     ctx.checkpoint()
-    plan_withdrawal(arm, model, lift[-1], cand["pre"], c)
+    if save_back_out is not None:
+        save_back_out()
     move_timed(
         arm,
         model,
         lift,
         "the raise",
-        LIFT_SPEED,
+        c.get("take_lift_speed", LIFT_SPEED),
         "holding the container in the oven",
         max_scale=c.get("motion_speed_scale"),
+        settle_s=0.0,  # execute_withdrawal waits for the arm at the lift's end
     )
     ctx.checkpoint()
-    ctx.progress("retract", 0.0)
-    exit_plan = execute_withdrawal(arm, model, cand["pre"], c, ctx, log)
+    ctx.progress("retract", 0.85)
+    exit_plan = execute_withdrawal(arm, model, withdrawal, c, ctx, log, route)
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
     log(f"Done: holding the container outside the oven, tool at {np.round(T[:3, 3], 3).tolist()}")
     return {
@@ -552,6 +798,40 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         "exit_target": exit_plan["out_target"].tolist(),
         "pullback_target": exit_plan["pullback"]["out_target"].tolist(),
     }
+
+
+RETURN_LIMIT_MARGIN = 0.15  # rad inside the wrist's joint limits (the planner keeps 0.1)
+
+
+def near_home(model, q, shape):
+    """Where a level carry can end near `shape` (seven joints, e.g. the driver's home preset): the arm in shape's
+    joints 1-4 and the wrist turned so the hand keeps the tilt it has at q. A level hold keeps the hand's tilt, so
+    a pose with another tilt (home's own) cannot be its goal; this one can. Of the wrists that give the tilt, the
+    one whose hand points most nearly where shape's does. Seven joints, or None when no wrist within its limits
+    gives the tilt."""
+    from scipy.optimize import least_squares
+
+    shape = np.asarray(shape, dtype=float)
+    up = model.fk(np.asarray(q, dtype=float))[2, :3]  # the vertical seen from the hand: its tilt
+    ahead = model.fk(shape)[:2, 2]  # where shape's hand points, seen from above
+    m = RETURN_LIMIT_MARGIN
+    lo, hi = np.array([(a + m, b - m) if a < b else (-2 * np.pi, 2 * np.pi) for a, b in model.limits[4:]]).T
+
+    def off(wrist):
+        T = model.fk(np.r_[shape[:4], wrist])
+        return np.r_[T[2, :3] - up, 0.01 * (T[:2, 2] - ahead)]  # the tilt, then the heading as far as it allows
+
+    found = []
+    for d5 in (0.0, np.pi / 2, -np.pi / 2, np.pi):
+        for flip in (1.0, -1.0):
+            seed = np.clip(shape[4:] * [1.0, flip, 1.0] + [d5, 0.0, 0.0], lo, hi)
+            res = least_squares(off, seed, bounds=(lo, hi), diff_step=1e-4)  # PyBullet FK: no finer step
+            if np.abs(res.fun[:3]).max() < 2e-3:
+                # equal headings: the wrist that turns least from shape's
+                found.append((round(res.cost, 9), float(np.abs(pm.wrap_deg(res.x - shape[4:])).sum()), res.x))
+    if not found:
+        return None
+    return np.r_[shape[:4], min(found, key=lambda f: f[:2])[2]]
 
 
 def check_local(cfg, phase, samples):

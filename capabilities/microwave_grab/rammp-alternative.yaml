@@ -11,6 +11,7 @@ id: microwave_grab_real
 tier: experimental
 kind: docker
 container:
+  gpus: all  # used by the optional brim YOLO detector
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs
   # a release tag or digest; `tier: demo-ready` is rejected without one.
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave_grab:dev
@@ -32,6 +33,17 @@ container:
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
 params:
+  dock_check: true
+  dock_line_up_s: 0.0
+  dock_back_up_m: 0.17
+  # Gen 1.5 dock validated on 2026-12-08: mouth 5-30 cm right of the arm in arm_mount.
+  dock_depth_m: [0.85, 0.95]
+  dock_lateral_m: [-0.3, -0.05]
+  dock_yaw_deg: [-5.0, 5.0]
+  container_detector: sam3
+  brim_model_path: ""  # empty: packaged weights
+  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
+  cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   door_geometry_file: /microwave_data/door.json
   planner_config: /config/robot/curobo/planner.yaml
@@ -45,10 +57,12 @@ params:
   # whole cavity"); false: the shell without floor and back. Reads the planner config and its robot.yaml (the
   # /config/robot mount above)
   cavity_model: true
-  cavity_pitch_deg: 20.0  # the hand nose-down for the reach in
+  cavity_pitch_deg: 16.0  # the hand nose-down for the reach in
+  cavity_brim_height_m: 0.060  # tool height over the fitted glass at the grasp
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
-  cavity_grasp_depth: -0.015  # the tool short of the brim's front edge
-  cavity_lift: 0.01  # the raise after the close
+  cavity_grasp_depth: -0.025  # tool 25 mm short of the detected brim front
+  cavity_lift: 0.024  # nominal vertical rise after closing
+  cavity_lift_pitch_deg: -22.0  # the nose-up turn during the rise
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
   cavity_brim_tol: 0.04  # detected container point vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
@@ -85,10 +99,10 @@ params:
   depth_topic: /scene_camera/depth/image_rect_raw
   camera_info_topic: /scene_camera/color/camera_info
   detections_topic: /perception/object_detections_3d
-  # detect continuously until `frames` consecutive detected frames lie within agree_m / agree_deg of their
-  # median (at most timeout_s)
+  # detect continuously until most of `frames` consecutive detected frames lie within agree_m / agree_deg of
+  # their median (at most timeout_s); the others are dropped and the median of the rest is used
   frames: 3
-  timeout_s: 20.0
+  timeout_s: 45.0
   agree_m: 0.01
   agree_deg: 2.0
   # SAM3's prompt for the whole oven (its outside, for the obstacles)
@@ -110,11 +124,15 @@ params:
   # (side shift + transit + line in, one motion) and the back-out
   insert_speed: 0.16
   # cuRobo approach and exit speeds as fractions of planned speed.
-  take_approach_speed_scale: 0.3
-  take_exit_speed_scale: 0.3
+  take_approach_speed_scale: 0.6
+  take_exit_speed_scale: 0.6
   take_pullback_m: 0.05
-  # Measured successful tupperware-detection pose, 2026-11-18.
-  take_home_joints: [0.5830700922169674, -0.746675268515478, -1.6893474753519921, -2.0094160288537477, -1.0276813740962787, -1.7364811655886498, -3.0368779584762042]
+  # Fixed Gen 1.5 viewing pose from the attended 2026-12-08 retrieval tests.
+  # take_home_dock_m is unset so cavity-fit jitter does not shift this pose.
+  take_home_joints: [1.0097753127942104, -0.8058890118003784, -1.9679719638363122, -2.132933528036511, -1.0633739398539523, -1.8560778317599416, 3.104728829056719]
+  # Where the microwave take-out carries the container to, level: the driver's home preset (gen_1_5), in joints.
+  # The arm ends in its joints 1-4 with the wrist turned to keep the container's tilt.
+  take_return_joints: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door
@@ -130,7 +148,7 @@ params:
   # SAM3 prompt: the whole container with its sleeve
   container_prompt: food container together with its blue sleeve
   sam3_threshold: 0.5
-  # Historical names: consecutive agreeing whole-container masks; no rim query.
+  # Consecutive agreeing masks from the selected detector.
   rim_frames: 3
   rim_mask_iou: 0.85
   rim_timeout_s: 60.0
@@ -138,15 +156,14 @@ params:
   grasp_depth: 0.0
   # ... and this far (m) above it
   grasp_up: 0.035
-  # the pre-grasp pose this far (m) back from the grasp along the hand's level heading: the line in's length
+  # pre-grasp stand-off in metres: the longest tried with a fitted cavity
   reach_in: 0.30
   # the gripper's opening for the reach in (0 = fully open .. 1 closed)
   grip_open: 0.0
-  # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it,
-  # and from the gripper's close on
-  impedance_in: 0.10
+  # Position-only reach validated on 2026-12-08; no impedance insertion segment.
+  impedance_in: 0.0
   # take_out's joint impedance (the driver caps kq at 400); torque limits: impedance_torque_limit
-  take_impedance_kq: [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0]
+  take_impedance_kq: [400.0, 400.0, 400.0, 400.0, 400.0, 400.0, 400.0]
   take_impedance_zeta: 0.7
   # the hand's peak speed (m/s) on that impedance part of the line in
   impedance_speed: 0.08
@@ -221,6 +238,7 @@ subscribes:
   - /rosout
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
+  - /base/odom
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw

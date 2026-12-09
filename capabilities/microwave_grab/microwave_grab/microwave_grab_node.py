@@ -13,7 +13,7 @@ Everything is in arm_mount (x forward, y left, z up).
 Action:
   place    the tupperware, gripped by its side (after grab_container), into the open microwave:
              1. locate (microwave_detection.locate): the opening's known size fitted to SAM3's cavity mask,
-                frame after frame until `frames` consecutive detected frames agree (agree_m / agree_deg);
+                frame after frame until most of `frames` consecutive detected frames agree (agree_m / agree_deg);
              2. obstacle (place_motion.microwave_obstacles): the microwave as one box, from the depth of SAM3's
                 "microwave" mask; only the first motion (side shift, transit to in front of the door) avoids it,
                 nothing after it is collision-checked;
@@ -53,7 +53,7 @@ microwave; from the line in on nothing is collision-checked. Any check that fail
              Direct goals only: the UI has no fridge grab.
 
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
-  retrieve              (tupperware tap: food_container) take_out, executing (take_home_joints' view)
+  retrieve              (microwave tap: microwave) take_out, executing (take_home_joints' view)
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
 hand was left holding.
@@ -63,17 +63,33 @@ hand was left holding.
 """
 
 import json
+import threading
 import time
 from contextlib import contextmanager
+from math import hypot
 from pathlib import Path
 
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine.arm import HOLD_LEVEL
+from capability_engine.base import ODOM_TOPIC
+from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
 
-from . import collision_world, microwave_detection, place_motion, rim_detection, take_out, ui_text
+from . import (
+    collision_world,
+    dock_guide,
+    dock_zone,
+    microwave_detection,
+    place_motion,
+    rim_detection,
+    take_out,
+    ui_text,
+)
 
 # the fridge take-out's own settings: take_out's setting <- this node's parameter
 FRIDGE_TAKE = {
@@ -89,6 +105,10 @@ FRIDGE_DOOR_GAP = (
 )
 
 GRIPPER_FULL_RAD = 0.8  # the 2F-85 knuckle's travel (the URDF's limit) = gripper position 1.0 (closed)
+BRIM_RELEASE_GAP_M = 0.003
+BRIM_RELEASE_STEP = 0.005
+BRIM_RELEASE_TRACKING_TOL = 0.04
+BRIM_RELEASE_SPEED = 0.15
 CAVITY_OBSTACLES_FILE = "last_cavity_obstacles.json"  # in state_dir: the boxes _cavity_world sends the planner
 
 # ROS parameter -> default.
@@ -105,6 +125,9 @@ PARAMS = {
     # take_out with the whole cavity in cuRobo's world (collision_world, "the whole cavity"): the floor, glass,
     # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
     "cavity_model": True,
+    "dock_check": True,
+    "dock_line_up_s": 20.0,
+    "dock_back_up_m": 0.0,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
     # the gripper's body off the glass (15 deg, grab_container's, leaves the hull 1 mm short of the 5 mm margin at the
     # holder's brim; 20 deg leaves 7.6 mm in the PyBullet check, twin run 2026-12-04)
@@ -116,12 +139,19 @@ PARAMS = {
     # ... the gripper closed to this (0 open .. 1 closed) before the reach in: 0.5 = knuckle 0.4 rad, fingertips
     # ~43 mm apart round the 3.8 mm brim
     "cavity_grip_open": 0.5,
-    # ... the raise after the close (m): 2 cm brings the closed hand within ~4 mm of the ceiling
-    "cavity_lift": 0.01,
+    # ... the tool's target height over the fitted turntable glass, in metres
+    "cavity_brim_height_m": 0.059,
+    # ... nominal vertical rise and relative pitch during the lift after close
+    "cavity_lift": 0.024,
+    "cavity_lift_pitch_deg": -14.0,
     # ... the hull at least this far (m) off the glass and the ceiling at the chosen tool height
     "cavity_margin": 0.005,
     # ... the detected container point at most this far (m) from the brim height the microwave model gives
     "cavity_brim_tol": 0.04,
+    # the scene camera's calibration error in height: the fitted oven is moved up by this (m) before anything is
+    # built on it (both collision models, the grasp height). gen_1_5, 2026-12-07: the fit put the oven about 2 cm
+    # high (the gripper closed over the brim; the wrist camera read the brim 1.9 cm under the model's)
+    "cavity_height_offset_m": 0.0,
     # ... the line in along the oven's axis ("oven") or the hand's heading at take_home_joints ("home")
     "cavity_heading": "oven",
     "record_bag": True,
@@ -152,8 +182,8 @@ PARAMS = {
     "depth_topic": "/scene_camera/depth/image_rect_raw",
     "camera_info_topic": "/scene_camera/color/camera_info",
     "detections_topic": "/perception/object_detections_3d",
-    # detect continuously until `frames` consecutive detected frames lie within agree_m / agree_deg of their
-    # median (at most timeout_s)
+    # detect continuously until most of `frames` consecutive detected frames lie within agree_m / agree_deg of
+    # their median (at most timeout_s); the others are dropped and the median of the rest is used
     "frames": 3,
     "timeout_s": 20.0,
     "agree_m": 0.01,
@@ -209,16 +239,21 @@ PARAMS = {
     # ... an executing fridge take-out is refused unless this is true: nothing it plans or runs knows the fridge, its
     # shelves or its open door (FRIDGE_DOOR_GAP). Attended runs only
     "fridge_accept_unmodeled_door": False,
-    # take_out: whole-container detection on the wrist camera (colour, aligned depth, camera_info)
+    # take_out: container detection on the wrist camera (colour, aligned depth, camera_info)
     "wrist_topics": [
         "/wrist_camera/color/image_raw",
         "/wrist_camera/depth/image_rect_raw",
         "/wrist_camera/color/camera_info",
     ],
+    "container_detector": "sam3",
+    "brim_model_path": "",  # empty: the weights installed in the package share directory
+    # brim_yolo runs the TensorRT engine built from those weights into this directory (brim_engine.py:
+    # `ros2 run microwave_grab build_brim_engine`, once per robot), else the weights on torch; empty: torch
+    "brim_engine_dir": "/config/microwave_grab/engines",
     # SAM3 prompt: the whole container with its sleeve
     "container_prompt": "food container together with its blue sleeve",
     "sam3_threshold": 0.5,
-    # Historical parameter names: agreement of whole-container masks; no rim detection.
+    # Agreement of consecutive masks from the selected detector.
     "rim_frames": 3,
     "rim_mask_iou": 0.85,
     "rim_timeout_s": 60.0,
@@ -228,21 +263,22 @@ PARAMS = {
     # placed by hand at the right height, tool z 0.332, over the rim the wrist camera found at z 0.302; +0.5 cm
     # after the first runs)
     "grasp_up": 0.035,
-    # the pre-grasp pose this far (m) back from the grasp along the hand's level heading: the line in's length
+    # pre-grasp stand-off in metres: the longest tried with a fitted cavity
     "reach_in": 0.30,
     # the gripper's opening for the reach in (0 = fully open .. 1 closed)
     "grip_open": 0.0,
     # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it, and
     # from the gripper's close on
     "impedance_in": 0.10,
-    # take_out's joint impedance: the driver's cap (kq <= 400); the place's (impedance_*, kq 80/30) let the arm sag
-    # under its own weight (2026-11-03). The torque limits are the place's (impedance_torque_limit)
-    "take_impedance_kq": [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0],
+    # take_out's joint impedance: the driver's cap (kq <= 400) on every joint; the place's (impedance_*, kq 80/30)
+    # let the arm sag under its own weight (2026-11-03). The torque limits are the place's (impedance_torque_limit)
+    "take_impedance_kq": [400.0] * 7,
     "take_impedance_zeta": 0.7,
     # the hand's peak speed (m/s) on that impedance part of the line in: half the approach's insert_speed
     "impedance_speed": 0.08,
     # after closing: straight up this far (m), then the place's level retract
     "take_lift": 0.02,
+    "take_lift_speed": take_out.LIFT_SPEED,  # m/s peak, that raise
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 PLACE = EXECUTE
@@ -252,7 +288,10 @@ TAKE_OUT = {
         "execute": {"type": "boolean", "default": False},
         "stop_after_first_insertion": {"type": "boolean", "default": False},
         "height_offset_m": {"type": "number", "default": -0.020},
-        "straight_insertion": {"type": "boolean", "default": False},
+        "straight_insertion": {
+            "type": "boolean",
+            "description": "Use local straight insertion. Default with a cavity.",
+        },
         "use_saved_scene": {"type": "boolean", "default": False},
         "motion_speed_scale": {"type": "number", "minimum": 0.01, "maximum": 1.0},
         # where from: the microwave's settings, or the fridge's (FRIDGE_TAKE)
@@ -260,15 +299,15 @@ TAKE_OUT = {
     },
 }
 
-# The tupperware's perception classes: "food container" is the scene segmenter's class; "food_container" the same
-# without its space, for a selection typed by hand (as box_opening's perception_classes)
-CONTAINER_CLASSES = ["food_container", "food container"]
+# The grab is offered on the microwave (the scene segmenter's class, as the microwave and button_press capabilities):
+# the oven is always in the scene camera's view, the tupperware inside it is not
+MICROWAVE_CLASSES = ["microwave"]
 
 # The UI's buttons (the orchestrator labels them with the id): what each runs, with fixed params, and on which tapped
-# class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
+# class it is offered. The grab is offered on the microwave and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
+    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
     "retrieve": "Grab tupperware",
@@ -306,6 +345,7 @@ def _hand_note(action_id, phase, site="microwave"):
             "close": "The gripper was closing on the tupperware: it may be holding it.",
             "lift": "The hand is holding the tupperware where it stood.",
             "retract": "The hand is holding the tupperware, part way back from where it stood.",
+            "return": "The hand is holding the tupperware, on its way home.",
         }
         return notes.get(phase, "Nothing has been grasped.")
     if action_id == "take_out":
@@ -314,6 +354,7 @@ def _hand_note(action_id, phase, site="microwave"):
             "close": f"The gripper was closing on the container in the {where}: it may be holding it.",
             "lift": f"The hand is holding the container in the {where}.",
             "retract": f"The hand is holding the container, part way out of the {where}.",
+            "return": f"The hand is holding the container, out of the {where}, on its way home.",
         }
         return notes.get(phase, "Nothing has been grasped.")
     notes = {
@@ -327,7 +368,7 @@ def _hand_note(action_id, phase, site="microwave"):
 
 
 @contextmanager
-def _started(what):
+def _started(what, inside_dock=False):
     """Around the part of an action that runs the arm: any refusal from it reads "STOPPED ..." (the arm may have
     moved, so a UI action never offers it again), whatever its own wording (e.g. a check after the approach)."""
     try:
@@ -335,7 +376,12 @@ def _started(what):
     except place_motion.Refused as e:
         if str(e).startswith("STOPPED"):
             raise
-        raise place_motion.Refused(f"STOPPED during the {what}: {e}") from e
+        detail = (
+            f"The chair is in the zone; the planner refused: {e}"
+            if inside_dock and "cuRobo refused:" in str(e)
+            else str(e)
+        )
+        raise place_motion.Refused(f"STOPPED during the {what}: {detail}") from e
 
 
 class _PhaseCtx:
@@ -344,6 +390,15 @@ class _PhaseCtx:
     def __init__(self, ctx):
         self._ctx = ctx
         self.phase = ""
+        self.dock_ui = None
+        self.dock_press = None
+
+    def poll_ui_event(self):
+        event = self._ctx.poll_ui_event()
+        if event and event.get("type") == "button" and event.get("button_id") == dock_guide.CONFIRM:
+            self.dock_press = time.monotonic()
+            return None
+        return event
 
     def progress(self, phase, *args, **kwargs):
         self.phase = phase
@@ -363,8 +418,8 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Grab from microwave"
-    # A tupperware tap offers retrieve; placement has no UI action in this engine.
-    perception_classes = list(CONTAINER_CLASSES)
+    # A microwave tap offers retrieve; placement has no UI action in this engine.
+    perception_classes = list(MICROWAVE_CLASSES)
     required_resources = ["arm", "gripper"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
@@ -374,6 +429,11 @@ class Capability(CapabilityEngine):
         Action("diagnose_grasp", "Diagnose saved grasp without moving", params_schema=EXECUTE),
         Action("finish_grasp", "Close, lift 2 cm, and retract from saved grasp", params_schema=EXECUTE),
         Action("move_to_grasp", "Continue to saved grasp point, leaving gripper open", params_schema=EXECUTE),
+        Action(
+            "release_and_back_out",
+            "Back out of the microwave after a stopped grasp or insertion",
+            params_schema=EXECUTE,
+        ),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
         *(
             Action(ui_id, label, perception_classes=list(classes))
@@ -383,6 +443,7 @@ class Capability(CapabilityEngine):
 
     def __init__(self, **node_kwargs):
         super().__init__("microwave_grab", **node_kwargs)
+        from rclpy.parameter import Parameter
         from rclpy.qos import DurabilityPolicy, QoSProfile
         from sensor_msgs.msg import Image
 
@@ -391,6 +452,14 @@ class Capability(CapabilityEngine):
             Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        for axis in dock_zone.AXES:
+            name = f"dock_{axis}"
+            # The deployment supplies the bounds. An unset typed parameter has no value.
+            self.cfg[name] = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
+        self.cfg["take_home_dock_m"] = self.declare_parameter("take_home_dock_m", Parameter.Type.DOUBLE_ARRAY).value
+        # where the microwave take-out carries the container to (rad, the driver's home preset); unset: it stays
+        # where the withdrawal ends
+        self.cfg["take_return_joints"] = self.declare_parameter("take_return_joints", Parameter.Type.DOUBLE_ARRAY).value
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -402,10 +471,20 @@ class Capability(CapabilityEngine):
             "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
         }
         self.state_dir = Path(self.cfg["state_dir"])
+        self._stopped_grasp = None
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
+        if not self.mock and self.cfg["container_detector"] == "brim_yolo":
+            threading.Thread(target=self._warm_brim_model, daemon=True).start()
+
+    def _warm_brim_model(self):
+        log = self.get_logger()
+        try:
+            rim_detection.warm_brim_model(self.cfg["brim_model_path"], self.cfg["brim_engine_dir"], log.info)
+        except Exception as error:  # noqa: BLE001 -- the take-out loads it itself and says why it cannot
+            log.warning(f"brim YOLO not loaded at start: {type(error).__name__}: {error}")
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
@@ -468,7 +547,8 @@ class Capability(CapabilityEngine):
         # the UI's grab is one action wherever the tupperware is: its notes name no place ("any"); place names the oven
         site = params.get("site", "any" if action_id == "take_out" else "microwave")
         title = UI_TITLE[ui_id]
-        ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ctx = _PhaseCtx(ctx)
+        ui = RunUI(run_ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         if not self.mock and not self.cfg["allow_execute"]:
             message = f"{title} is disabled: launch with allow_execute:=true for an attended run."
             ui.refuse(ui_text.disabled(title))
@@ -479,10 +559,12 @@ class Capability(CapabilityEngine):
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
         while True:
             ctx.checkpoint()
-            run_ctx = _PhaseCtx(ctx)
+            run_ctx.phase, run_ctx.dock_press = "", None
+            live_dock = not self.mock and site != "fridge" and self._live_dock()
+            run_ctx.dock_ui = ui if live_dock and getattr(self, "orchestrated", True) else None
             try:
                 result = ui.motion(
-                    UI_MOVING[ui_id],
+                    dock_guide.LOOKING if live_dock else UI_MOVING[ui_id],
                     lambda run_ctx=run_ctx: self.execute(action_id, dict(params), run_ctx),
                     stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase, site),
                 )
@@ -507,21 +589,28 @@ class Capability(CapabilityEngine):
             return result
 
     def availability(self, instance_id, world_state):
-        """Offer retrieve on a tupperware tap. `place` / `take_out` remain direct actions only."""
+        """Offer retrieve on a microwave tap. `place` / `take_out` remain direct actions only."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _execute_behavior(self, action_id, params, ctx):
-        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        # only a JSON true executes: a hand-written "false" (a string) must stay a dry run
+        execute = params.get("execute", False) is True and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
-            ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
+            ctx.progress(action_id, 1.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
         site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
         if site not in SITES:
             raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}", recoverable=True)
         try:
+            if action_id == "release_and_back_out" and getattr(self, "_stopped_grasp", None) is None:
+                raise place_motion.Refused(
+                    "release and back out requires a cavity take-out stopped during insertion or before lift"
+                )
             model = place_motion.Model(self.cfg["flange_to_tip"])
+            if action_id == "release_and_back_out":
+                return {**self._release_and_back_out(model, execute, ctx, log), "note": note}
             if action_id == "compare_alignment":
                 return self._compare_alignment(ctx, log)
             if action_id == "diagnose_grasp":
@@ -532,8 +621,12 @@ class Capability(CapabilityEngine):
                 return self._move_to_grasp(model, execute, ctx, log)
             if action_id == "take_out":
                 if site == "microwave":
-                    with self._grab_collision_world(ctx, log, bool(params.get("use_saved_scene", False))) as scene:
-                        checker = place_motion.Checker(model, scene["metadata"]["obstacles"])
+                    with self._grab_collision_world(
+                        ctx, log, bool(params.get("use_saved_scene", False)), check_dock=True
+                    ) as scene:
+                        checker = place_motion.Checker(
+                            model, scene["metadata"]["obstacles"], within=place_motion.CHECK_WITHIN
+                        )
                         try:
 
                             def report_clearance(record):
@@ -550,6 +643,10 @@ class Capability(CapabilityEngine):
                                     f"{record['phase']}: minimum checked clearance "
                                     f"{record['distance_mm']:.3f} mm, required {record['required_mm']:.3f} mm "
                                     f"({record['pair']})"
+                                    if record["pair"]
+                                    else f"{record['phase']}: nothing within "
+                                    f"{place_motion.CHECK_WITHIN * 1000:.0f} mm, required "
+                                    f"{record['required_mm']:.3f} mm"
                                 )
                                 self.get_logger().info(log_message)
 
@@ -694,9 +791,15 @@ class Capability(CapabilityEngine):
         return result
 
     def _staged_plan(self):
-        """The last take_out stop_after_first_insertion record. Refused if it was planned with the cavity model: the
-        staged actions rebuild a level, open-handed grasp and check it with padded boxes (cavity_model:=false only)."""
-        saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        """Load a deliberately staged legacy insertion. Cavity attempts cannot use the staged actions."""
+        if self.cfg.get("cavity_model"):
+            raise place_motion.Refused(
+                "the staged grasp actions require cavity_model:=false; cannot resume a cavity-model take-out"
+            )
+        try:
+            saved = json.loads((self.state_dir / "plans/first_insertion_latest.json").read_text())
+        except FileNotFoundError as error:
+            raise place_motion.Refused("no staged first-insertion plan to continue") from error
         if saved["summary"].get("cavity_model"):
             raise place_motion.Refused(
                 "the saved first insertion was planned with the cavity model (pitched hand, gripper part-closed): the "
@@ -836,6 +939,7 @@ class Capability(CapabilityEngine):
                     return {"executed": False, "lift_m": c["take_lift"], "speed_scale": 0.1}
                 ctx.checkpoint()
                 ctx.progress("close", 0.0)
+                self._clear_stopped_grasp()
                 pos = take_out.close_on_brim(self.arm, log)
                 ctx.checkpoint()
                 q = np.asarray(self.arm.raw_joints(), dtype=float)
@@ -947,6 +1051,7 @@ class Capability(CapabilityEngine):
             ctx.checkpoint()
             ctx.progress("reach", 0.0)
             log("-> grasp point only: impedance, 10% maximum speed scale; gripper unchanged")
+            self._clear_stopped_grasp()
             try:
                 take_out.run_insertion_plan(
                     self.arm, model, plan, c["impedance_speed"], 0.1, "grasp continuation", gains=c["take_gains"]
@@ -967,6 +1072,9 @@ class Capability(CapabilityEngine):
                 "actual": actual.tolist(),
                 "position_error_m": error,
             }
+
+    def _clear_stopped_grasp(self):
+        self._stopped_grasp = None
 
     def _place(self, model, execute, ctx, log):
         c = self.cfg
@@ -1001,7 +1109,7 @@ class Capability(CapabilityEngine):
                         oven,
                         cand,
                         plan,
-                        c,
+                        {**c, "before_command": self._clear_stopped_grasp},
                         ctx,
                         log,
                         self.state_dir / "descents",
@@ -1032,7 +1140,12 @@ class Capability(CapabilityEngine):
                 raise place_motion.Refused(f"refused before anything moved: {FRIDGE_DOOR_GAP}")
             log(f"take-out from the fridge settings. WARNING: {FRIDGE_DOOR_GAP.split('. Set')[0]}")
         motion_params = motion_params or {}
-        c = {**c, "straight_insertion": bool(motion_params.get("straight_insertion", False))}
+        cavity = scene and scene.get("cavity")
+        c = {
+            **c,
+            "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity))),
+            "before_command": self._clear_stopped_grasp,
+        }
         if "motion_speed_scale" in motion_params:
             scale = float(motion_params["motion_speed_scale"])
             if not np.isfinite(scale) or not 0.01 <= scale <= 1.0:
@@ -1044,17 +1157,39 @@ class Capability(CapabilityEngine):
                 insert_speed=0.16 * scale,
                 impedance_speed=0.16 * scale,
             )
+        inside_dock = bool(scene and scene.get("dock", {}).get("inside"))
+        home = c["take_home_joints"]
         ctx.checkpoint()
         try:
+            if cavity and c.get("take_home_dock_m") is not None:
+                mouth_xy = dock_zone.pose_from_fit(scene["metadata"])[:2]
+                home = take_out.follow_view(model, home, c["take_home_dock_m"], mouth_xy, scene["check_path"], log)
             q0 = take_out.prepare_home(
-                self.arm, c["take_home_joints"], execute, c["take_approach_speed_scale"], ctx, log
+                self.arm,
+                home,
+                execute,
+                c["take_approach_speed_scale"],
+                ctx,
+                log,
+                before_command=self._clear_stopped_grasp,
             )
         except (place_motion.Refused, ArmRefused) as error:
-            raise EngineError("home_failed", _site_words(str(error), site), recoverable=True) from error
+            message = _site_words(str(error), site)
+            if inside_dock and message.startswith("take-out home failed:"):
+                message = f"The chair is in the zone; the planner refused: {message}"
+            raise EngineError("home_failed", message, recoverable=True) from error
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(self, rammp_arm.FRAME, list(c["wrist_topics"]))
+        wrist = rim_detection.WristCamera(
+            self,
+            rammp_arm.FRAME,
+            c["wrist_topics"],
+            c["container_detector"],
+            c["brim_model_path"],
+            ctx.checkpoint,
+            c["brim_engine_dir"],
+        )
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -1070,7 +1205,7 @@ class Capability(CapabilityEngine):
         if not np.isfinite(height_offset_m):
             raise place_motion.Refused("height_offset_m must be finite")
         cavity_info = None
-        if scene and "cavity" in scene:
+        if cavity:
             cand, c, cavity_info = self._cavity_grasp(model, q0, rim, scene, c, log)
         else:
             log(f"grasp height: {c['grasp_up']:.3f} m + {height_offset_m:.3f} m offset")
@@ -1080,7 +1215,36 @@ class Capability(CapabilityEngine):
         ctx.progress("plan", 0.0)
         ctx.checkpoint()
         c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
-        legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
+        try:
+            if cavity:
+                minimum = collision_world.minimum_withdrawal(
+                    cavity["oven"], np.asarray(rim["point"]), cand["heading"], place_motion.END_TOL + 0.005
+                )
+                cand, legs = take_out.plan_cavity_take_out(self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log)
+            else:
+                legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
+        except place_motion.Refused as error:
+            if inside_dock:
+                raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
+            raise
+        if cavity and execute:
+
+            def save_back_out(line=None, aperture=None, **grasp):
+                if line is None:
+                    self._stopped_grasp = None
+                    return
+                record = dict(
+                    scene=scene["metadata"],
+                    insertion=line,
+                    aperture=aperture,
+                    speed=c["insert_speed"],
+                    speed_scale=c["take_approach_speed_scale"],
+                    **grasp,
+                )
+                self._stopped_grasp = record
+                self._run_save("stopped_grasp" if grasp else "open_insertion", record)
+
+            c["save_back_out"] = save_back_out
         if stop_after_first_insertion:
             summary = dict(
                 stopped_at="first_insertion",
@@ -1101,13 +1265,13 @@ class Capability(CapabilityEngine):
             )
             if not execute:
                 return {"executed": False, "plan": summary}
-            with _started("first-insertion"):
+            with _started("first-insertion", inside_dock):
                 result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
             return {**result, "plan": summary}
         T_pre = model.fk(legs["approach"][-1])
         summary = dict(
             site=site,
-            home_joints=list(c["take_home_joints"]),
+            home_joints=list(home),
             obstacle_update=scene["message"] if scene else None,
             microwave_collision_model=scene["metadata"] if scene else None,
             cavity_model=cavity_info,
@@ -1149,44 +1313,500 @@ class Capability(CapabilityEngine):
         )
         stamp = time.strftime("%Y%m%d_%H%M%S")
         name = "take_out" if site == "microwave" else f"take_out_{site}"
-        self._save(f"plans/{name}_{stamp}.json", dict(summary=summary, q0=q0, **legs))
+        self._save(
+            f"plans/{name}_{stamp}.json",
+            dict(summary=summary, q0=q0, **{key: value for key, value in legs.items() if key != "insertion_plans"}),
+        )
         log(f"take-out plan: {json.dumps(summary)}")
         if not execute:
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
-        c = {**c, "stop_after_first_insertion": bool(stop_after_first_insertion)}
-        with _started("take-out"):
+        with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
+        # the oven and its open door are still in the planner's world
+        if scene is not None and c.get("take_return_joints") is not None:
+            result["returned"] = self._return_home(model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log)
+        ctx.progress("done", 1.0)
         return {**result, "plan": summary}
 
+    def _return_home(self, model, shape, speed_scale, ctx, log):
+        """After the withdrawal, with the container: a level carry planned by cuRobo (HOLD_LEVEL: the hand
+        keeps the tilt it left the oven with) to near `shape` (take_return_joints: the home preset's joints), see
+        take_out.near_home. The preset itself is refused from here: the hand's tilt at it is not this one. True if
+        the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
+        left it and the take-out still stands."""
+        ctx.checkpoint()
+        goal = take_out.near_home(model, self.arm.raw_joints(), shape)
+        if goal is None:
+            log("return skipped (no wrist turn at take_return_joints gives the hand's tilt) -- holding in place")
+            return False
+        T = model.fk(goal)
+        ctx.progress("return", 0.95)
+        log(
+            f"-> cuRobo level carry (HOLD_LEVEL) to near home: tool to {np.round(T[:3, 3], 3).tolist()}, the wrist "
+            f"{np.round(place_motion.wrap_deg(goal[4:] - np.asarray(shape)[4:]), 0).tolist()} deg from "
+            "take_return_joints'"
+        )
+        quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
+        start = np.asarray(self.arm.raw_joints(), dtype=float)
+        plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
+        if not plan.success:
+            log(f"return skipped ({plan.message}) -- holding the container in place")
+            return False
+        if len(plan.q) < 2:
+            raise EngineError("carry_failed", "Level carry planner returned no trajectory", recoverable=False)
+        ctx.checkpoint()
+        result = self.arm.execute_joint_trajectory(
+            rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
+        )
+        if result.error_code != place_motion.SUCCESSFUL:
+            raise EngineError("carry_failed", f"Level carry stopped: {result.error_string}", recoverable=False)
+        ctx.checkpoint()
+        if not take_out.stopped_at(self.arm, np.asarray(plan.q[-1]), "level carry", log):
+            raise EngineError("carry_failed", "Level carry endpoint was not reached", recoverable=False)
+        end = np.asarray(self.arm.raw_joints(), dtype=float)
+        log(
+            "near home, holding the container: joints "
+            f"{np.round(place_motion.wrap_deg(end - goal), 0).tolist()} deg from the pose asked for"
+        )
+        return True
+
+    def _release_and_back_out(self, model, execute, ctx, log):
+        """Return from an interrupted insertion or pre-lift grasp along a checked reverse line."""
+        record = self._stopped_grasp
+        holding = "after_close" in record
+        advice = (
+            "Keep the chair still and ask an operator to support the container and back the arm out manually."
+            if holding
+            else "Keep the chair still and ask an operator to back the arm out manually."
+        )
+
+        def measured_grasp():
+            ctx.checkpoint()
+            try:
+                q = np.asarray(self.arm.joint_states().position, dtype=float)
+                jaw = float(self.arm.gripper_state().position)
+            except ArmError as error:
+                raise place_motion.Refused(f"cannot read the stopped grasp: {error}. {advice}") from error
+            if q.shape != (7,) or not np.isfinite(q).all() or not np.isfinite(jaw):
+                raise place_motion.Refused(f"the measured joints or aperture are unavailable. {advice}")
+            if holding:
+                if (
+                    abs(jaw - record["closure"]) > take_out.SET_TOL
+                    or jaw <= record["aperture"]
+                    or np.max(np.abs(place_motion.wrap_deg(q - record["after_close"]))) > place_motion.START_TOL_DEG
+                ):
+                    raise place_motion.Refused(f"the arm or gripper moved since the stopped grasp. {advice}")
+            elif not record["aperture"] - take_out.OPEN_EXTRA <= jaw <= record["aperture"] + take_out.SET_TOL:
+                raise place_motion.Refused(
+                    f"the gripper is no longer at the recorded open insertion aperture. {advice}"
+                )
+            return q, jaw
+
+        current, aperture = measured_grasp()
+        metadata = record["scene"]
+        boxes = metadata["obstacles"]
+        entrance = np.asarray(metadata["opening_corners"], dtype=float)[:2].mean(axis=0)
+        inward = np.asarray(metadata["insertion_axis"], dtype=float)
+        left = np.array([-inward[1], inward[0], 0.0])
+        target = model.fk(record["insertion"][0])[:3, 3]
+        checker = place_motion.Checker(model, boxes)
+        clearances = []
+
+        def check(phase, qs, openings):
+            collision_world.check_local_path(
+                checker,
+                qs,
+                place_motion.dense,
+                place_motion.LINE_STEP_DEG,
+                self.cfg["take_clear_min"],
+                ctx.checkpoint,
+                phase,
+                clearances.append,
+                fingers=tuple(float(value) * GRIPPER_FULL_RAD for value in openings),
+            )
+
+        def sweep(phase, qs, more_open, more_closed):
+            step = np.radians(place_motion.LINE_STEP_DEG) / GRIPPER_FULL_RAD
+            count = 1 + int(np.ceil((more_closed - more_open) / step))
+            check(phase, qs, np.linspace(more_open, more_closed, count))
+
+        def inside_cavity(start):
+            offset = start - entrance
+            width, height = microwave_detection.OPENING
+            return (
+                0 < offset @ inward < microwave_detection.DEPTH
+                and abs(offset @ left) < width / 2
+                and 0 < offset[2] < height
+            )
+
+        def reverse(q, openings):
+            start = model.fk(q)[:3, 3]
+            if not inside_cavity(start) or (target - entrance) @ inward >= 0:
+                raise place_motion.Refused("the arm is outside the recorded cavity or the saved pre-grasp is inside")
+            path = place_motion.plan_line(model, q, target - start, "back out", step=place_motion.LINE_STEP)
+            place_motion.check_line(model, path, start, target, None, "back out")
+            check("back out", path, openings)
+            return path
+
+        try:
+            if not inside_cavity(model.fk(current)[:3, 3]):
+                raise place_motion.Refused("the measured hand is outside the recorded cavity")
+            release = None
+            if holding:
+                lower = max(0.0, record["aperture"] - take_out.OPEN_EXTRA)
+                initial_gap = collision_world.finger_gap(model, current, aperture * GRIPPER_FULL_RAD)
+                for release in np.arange(aperture - BRIM_RELEASE_STEP, record["aperture"], -BRIM_RELEASE_STEP):
+                    gap = collision_world.finger_gap(model, current, release * GRIPPER_FULL_RAD)
+                    if gap - initial_gap >= BRIM_RELEASE_GAP_M:
+                        break
+                else:
+                    raise place_motion.Refused("cannot increase the finger gap enough to release the brim")
+                # Work down from a smaller command: the observed opening can travel past its setpoint.
+                first_command = min(aperture - BRIM_RELEASE_STEP, release + BRIM_RELEASE_TRACKING_TOL)
+                commands = np.linspace(
+                    first_command, release, 1 + int(np.ceil((first_command - release) / BRIM_RELEASE_STEP))
+                )
+                first_floor = max(0.0, first_command - BRIM_RELEASE_TRACKING_TOL)
+                if first_floor < record["aperture"]:
+                    raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+                sweep("initial brim release", [current, record["before_close"]], first_floor, aperture)
+                band = (lower, record["aperture"] + take_out.SET_TOL)
+            if not execute:
+                if holding:
+                    planned = reverse(record["before_close"], band)
+                    sweep("predicted insertion aperture", [record["before_close"]], lower, aperture)
+                else:
+                    planned = reverse(current, (aperture,))
+                result = dict(
+                    executed=False,
+                    target=target.tolist(),
+                    joints=np.asarray(planned).tolist(),
+                    clearances=clearances,
+                    brim_release=None if release is None else float(release),
+                    back_out_from_predicted_joints=holding,
+                )
+                self._run_save("back_out_plan", result)
+                return result
+            if not holding:
+                reverse(current, (aperture,))
+            place_motion.ready(self.arm)
+            ctx.checkpoint()
+            with collision_world.loaded_obstacles(self.arm, boxes, log):
+                rechecked, aperture_now = measured_grasp()
+                if np.max(np.abs(place_motion.wrap_deg(rechecked - current))) > place_motion.LINE_STEP_DEG or (
+                    abs(aperture_now - aperture) > take_out.STILL_TOL
+                ):
+                    raise place_motion.Refused("the stopped grasp changed during back-out planning")
+                released = None
+                if holding:
+                    current, released = rechecked, aperture_now
+                    for command in commands:
+                        if released <= release:
+                            break
+                        if command >= released:
+                            continue
+                        checked_opening = max(0.0, command - BRIM_RELEASE_TRACKING_TOL)
+                        if checked_opening < record["aperture"]:
+                            raise place_motion.Refused("the brim-release opening would exceed the insertion aperture")
+                        # Check the jaw range while loaded and as the tool rebounds toward its pre-close pose.
+                        sweep("brim release", [current, record["before_close"]], checked_opening, released)
+                        ctx.checkpoint()
+                        self._stopped_grasp = None
+                        ctx.progress("release-brim", 0.0)
+                        if not self.arm.gripper(float(command), speed=BRIM_RELEASE_SPEED):
+                            raise place_motion.Refused("the small opening to release the brim did not complete")
+                        ctx.checkpoint()
+                        if not place_motion.wait_still(
+                            self.arm, place_motion.SETTLE_WAIT_S, hold_s=take_out.STILL_CHECK_S
+                        ):
+                            raise place_motion.Refused("the arm did not settle after the small opening")
+                        ctx.checkpoint()
+                        released = float(self.arm.gripper_state().position)
+                        if not checked_opening <= released <= aperture + take_out.STILL_TOL:
+                            raise place_motion.Refused(
+                                f"the small opening reached {released:.3f} outside its checked "
+                                f"range {checked_opening:.3f}..{aperture + take_out.STILL_TOL:.3f}"
+                            )
+                        current = np.asarray(self.arm.joint_states().position, dtype=float)
+                        log(f"initial brim release reached {released:.3f} (asked {command:.3f})")
+                    if released > release:
+                        raise place_motion.Refused(
+                            f"the small opening did not free the brim: measured {released:.3f}, needs {release:.3f}"
+                        )
+                    log("initial brim release settled; checking the insertion aperture from measured joints")
+                    sweep("insertion aperture", [current], lower, released)
+                    reverse(current, band)
+                    ctx.checkpoint()
+                    ctx.progress("open", 0.0)
+                    opened = take_out.set_gripper(self.arm, record["aperture"], log, "opened for back-out")
+                    ctx.checkpoint()
+                    current = np.asarray(self.arm.joint_states().position, dtype=float)
+                else:
+                    reverse(rechecked, (aperture_now,))
+                    ctx.checkpoint()
+                    if not place_motion.exit_impedance(self.arm, log):
+                        raise place_motion.Refused("the driver did not accept a position hold for the open hand")
+                    current, opened = measured_grasp()
+                path = reverse(current, (opened,))
+                ctx.checkpoint()
+                self._stopped_grasp = None
+                ctx.progress("back-out", 0.0)
+                log("-> checked straight back-out to the saved pre-grasp (position control)")
+                take_out.move_timed(
+                    self.arm,
+                    model,
+                    path,
+                    "back out",
+                    record["speed"],
+                    "gripper open in the microwave",
+                    max_scale=record["speed_scale"],
+                )
+                ctx.checkpoint()
+                end = model.fk(np.asarray(self.arm.joint_states().position, dtype=float))[:3, 3]
+                if (end - entrance) @ inward >= 0 or np.linalg.norm(end - target) > place_motion.END_TOL:
+                    raise place_motion.Refused("the open hand did not reach the saved pre-grasp")
+            log(f"Done: open hand at the saved pre-grasp {np.round(end, 3).tolist()}")
+            result = dict(
+                executed=True,
+                target=target.tolist(),
+                joints=np.asarray(path).tolist(),
+                clearances=clearances,
+                brim_release=released,
+                gripper=opened,
+            )
+            self._run_save("back_out_plan", result)
+            return result
+        except (place_motion.Refused, collision_world.InvalidGeometry, ArmError) as error:
+            raise place_motion.Refused(f"back-out stopped: {error}. {advice}") from error
+        finally:
+            checker.close()
+
+    def _live_dock(self):
+        return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
+
+    def _check_dock(self, fit, log, *, refuse=True, persist=True):
+        pose = dock_zone.pose_from_fit(fit)
+        bounds = [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
+        if not self.cfg["dock_check"] and all(pair is None for pair in bounds):
+            record = dict(pose=dict(zip(dock_zone.AXES, pose, strict=True)), inside=None, margins=None, advice=None)
+        else:
+            record = dock_zone.assess(pose, bounds)
+        record["check_enabled"] = self.cfg["dock_check"]
+        if persist:
+            log(f"dock: {json.dumps(record)}")
+            self._save("last_dock.json", record)
+        if refuse and record["advice"] and record["check_enabled"]:
+            raise EngineError(
+                "refused",
+                record["advice"],
+                recoverable=True,
+                payload={"suggestions": [record["advice"]], "dock": record},
+            )
+        return record
+
+    def _line_up_dock(self, ctx, log, topics):
+        """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
+        cfg = self.cfg
+        bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
+        guide = dock_guide.Guide(
+            time.monotonic(),
+            cfg["dock_line_up_s"],
+            bounds,
+            cfg["agree_m"],
+            cfg["agree_deg"],
+            back_up_m=cfg.get("dock_back_up_m", 0.0),
+        )
+        ui = getattr(ctx, "dock_ui", None)
+        stillness = dock_guide.ChairStillness()
+        shown = None
+
+        def observe_odometry(msg):
+            twist = msg.twist.twist
+            stillness.observe(time.monotonic(), hypot(twist.linear.x, twist.linear.y), twist.angular.z)
+
+        self.create_action_subscription(Odometry, ODOM_TOPIC, observe_odometry, qos_profile_sensor_data)
+
+        def show(message):
+            nonlocal shown
+            if shown == message:
+                return
+            shown = message
+            log(f"dock guide: {message}")
+            ctx.progress("dock", 0.0, message)
+            if ui is not None:
+                buttons = [{"button_id": "stop", "label": "Stop"}]
+                if message == dock_guide.READY:
+                    buttons.insert(0, {"button_id": dock_guide.CONFIRM, "label": "Take out"})
+                ui.send(message, buttons)
+
+        warned_odom = False
+
+        def fit_only(now):
+            nonlocal warned_odom
+            lost = not stillness.available(now) and (
+                stillness.sample is not None or now - guide.start >= dock_guide.ODOM_START_WAIT_S
+            )
+            if lost and not warned_odom:
+                log(f"dock guide: {dock_guide.NO_ODOMETRY}")
+                warned_odom = True
+            return lost
+
+        def checkpoint():
+            ctx.checkpoint()
+            now = time.monotonic()
+            fit_only(now)
+            if guide.message == dock_guide.READY and now - guide.last_seen > guide.freshness:
+                show(guide.update(now, locating=True))
+
+        def locate(camera, frames, wait, min_span=0.0):
+            checkpoint()
+            start = time.monotonic()
+            remaining = guide.deadline - start
+            if remaining <= 0:
+                return None, False, True
+            try:
+                loc = microwave_detection.locate(
+                    self,
+                    rammp_arm.FRAME,
+                    topics,
+                    frames,
+                    min(wait, remaining),
+                    cfg["agree_m"],
+                    cfg["agree_deg"],
+                    log,
+                    camera=camera,
+                    checkpoint=checkpoint,
+                    min_span_s=min_span,
+                    max_sample_gap_s=guide.freshness,
+                )
+            except microwave_detection.NotLocated as error:
+                log(f"dock fit unavailable: {error}")
+                fault, waiting = guide.locate_problem(time.monotonic(), error)
+                return None, fault, waiting
+            ctx.checkpoint()
+            guide.observe_fit(time.monotonic() - start, loc.get("asked", frames))
+            return loc, False, False
+
+        show(dock_guide.LOOKING)
+        try:
+            camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        except microwave_detection.NotLocated as error:
+            log(f"dock camera unavailable: {error}")
+            raise EngineError("refused", dock_guide.FAULT, recoverable=True) from error
+
+        frames = int(cfg["frames"])
+        initial = True
+        stamp = None
+        while time.monotonic() < guide.deadline:
+            wait = cfg["timeout_s"] if initial else min(cfg["timeout_s"], guide.fit_wait)
+            fit_started = time.monotonic()
+            loc, fault, waiting = locate(camera, frames if initial else 1, wait)
+            if loc is not None:
+                new_stamp = loc.get("scene", {}).get("stamp")
+                if new_stamp is not None and stamp is not None and new_stamp <= stamp:
+                    loc = None
+                else:
+                    stamp = new_stamp
+            now = time.monotonic()
+            if now >= guide.deadline:
+                break
+            if loc is None:
+                show(guide.update(now, fault=fault, locating=waiting))
+                initial = False
+                continue
+            record = self._check_dock(loc["fit"], log, refuse=False, persist=False)
+            pose = tuple(record["pose"].values())
+            steady_since = min(guide.anchor[0], fit_started) if guide.anchor else fit_started
+            still = stillness.still_since(now, steady_since)
+            if initial and record["inside"] and still:
+                self._save("last_dock.json", record)
+                return loc, record
+            initial = False
+            press = ctx.dock_press if ui is not None else None
+            ready = guide.accepts(press, now) if press is not None else False
+            no_odometry = fit_only(now)
+            message = guide.update(now, pose, still=still or no_odometry, fit_only=no_odometry, stamp=stamp)
+            show(message)
+            if message != dock_guide.READY or (ui is not None and not ready):
+                continue
+            if ui is not None:
+                ctx.dock_press = None
+            show(dock_guide.HOLD)
+            final_started = time.monotonic()
+            final_frames = max(frames, dock_guide.FIT_ONLY_FRAMES) if no_odometry else frames
+            final_span = dock_guide.FIT_ONLY_SPAN_S if no_odometry else 0.0
+            final, fault, waiting = locate(camera, final_frames, cfg["timeout_s"], final_span)
+            now = time.monotonic()
+            stationary = stillness.still_since(now, final_started) or (no_odometry and fit_only(now))
+            if final is not None and now < guide.deadline and stationary:
+                final_record = self._check_dock(final["fit"], log, refuse=False, persist=False)
+                final_pose = tuple(final_record["pose"].values())
+                final_stamp = final.get("scene", {}).get("stamp")
+                if (
+                    final_record["inside"]
+                    and (stamp is None or final_stamp is None or final_stamp > stamp)
+                    and guide.steady_agreement(pose, final_pose)
+                ):
+                    self._save("last_dock.json", final_record)
+                    return final, final_record
+            # Confirmation never carries over to a different or lost dock.
+            guide.update(time.monotonic(), fault=fault, locating=waiting)
+
+        message = guide.timeout_message()
+        show(message)
+        raise EngineError("refused", message, recoverable=True)
+
     @contextmanager
-    def _grab_collision_world(self, ctx, log, use_saved_scene=False):
+    def _grab_collision_world(self, ctx, log, use_saved_scene=False, *, check_dock=False):
         """Observe the shell before HOME; keep it in cuRobo until retrieval ends."""
         c = self.cfg
         if use_saved_scene:
             metadata = collision_world.read_saved_scene(self.state_dir / "grasp_reached_scene.json")
             log("using verified static microwave scene")
+            dock = {}
+            if check_dock:
+                if "opening_corners" in metadata:
+                    fit = metadata
+                    if "insertion_axis" not in fit:
+                        # Legacy records retained the ordered bottom-right and bottom-left corners.
+                        right, left = fit["opening_corners"][:2]
+                        fit = {**fit, "insertion_axis": [left[1] - right[1], right[0] - left[0], 0.0]}
+                    dock = self._check_dock(fit, log)
+                else:
+                    log("dock pose unavailable: saved microwave scene has no opening corners")
             with collision_world.loaded_obstacles(self.arm, metadata["obstacles"], log) as message:
-                yield dict(message=message, metadata=metadata)
+                yield dict(message=message, metadata=metadata, dock=dock)
             return
         ctx.checkpoint()
         ctx.progress("microwave_model", 0.0)
         try:
             door = collision_world.read_door(c["door_geometry_file"])
             topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-            loc = microwave_detection.locate(
-                self,
-                rammp_arm.FRAME,
-                topics,
-                int(c["frames"]),
-                c["timeout_s"],
-                c["agree_m"],
-                c["agree_deg"],
-                log,
-                checkpoint=ctx.checkpoint,
-            )
+            if check_dock and self._live_dock():
+                loc, dock = self._line_up_dock(ctx, log, topics)
+            else:
+                loc = microwave_detection.locate(
+                    self,
+                    rammp_arm.FRAME,
+                    topics,
+                    int(c["frames"]),
+                    c["timeout_s"],
+                    c["agree_m"],
+                    c["agree_deg"],
+                    log,
+                    checkpoint=ctx.checkpoint,
+                )
+                dock = self._check_dock(loc["fit"], log) if check_dock else {}
             self._run_save("cavity_locate", loc)  # the fit and its frame: depth, SAM3 mask, K, camera pose
+            height_offset = float(c.get("cavity_height_offset_m", 0.0))
+            if height_offset:
+                log(f"oven height: the fit moved {height_offset * 100:+.1f} cm (cavity_height_offset_m)")
+                loc = {**loc, "fit": microwave_detection.raised(loc["fit"], height_offset)}
             ctx.checkpoint()
+            ui = getattr(ctx, "dock_ui", None)
+            if check_dock and self._live_dock() and ui is not None:
+                ui.moving(UI_MOVING["retrieve"])
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(
                 microwave_detection.OPENING,
@@ -1235,6 +1855,7 @@ class Capability(CapabilityEngine):
             metadata = dict(
                 outer_bounds=outer,
                 opening_corners=loc["fit"]["opening_corners"],
+                insertion_axis=loc["fit"]["insertion_axis"],
                 door_file=c["door_geometry_file"],
                 door_angle_deg=c["door_open_angle_deg"],
                 door_angle_source="configured assumption",
@@ -1242,7 +1863,7 @@ class Capability(CapabilityEngine):
                 exterior_source="configured dimensions: right panel, top/bottom border, left wall",
                 panel_width_m=c["microwave_panel_width_m"],
                 border_m=c["microwave_border_m"],
-                home_source="measured successful tupperware-detection pose, 2026-11-18",
+                home_source="configured take-out wrist view",
                 obstacles=boxes,
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1254,7 +1875,7 @@ class Capability(CapabilityEngine):
         )
         ctx.checkpoint()
         with collision_world.loaded_obstacles(self.arm, boxes, log) as message:
-            scene = dict(message=message, metadata=metadata)
+            scene = dict(message=message, metadata=metadata, dock=dock)
             if cavity:
                 scene["cavity"] = dict(oven=oven, outer=outer, door_box=door_box, **planner)
             yield scene
@@ -1284,9 +1905,7 @@ class Capability(CapabilityEngine):
             CAVITY_OBSTACLES_FILE,
             dict(obstacles=pushed, sphere_compensation_m=[comp_down, comp_up], planner_padding_m=padding),
         )
-        ok, message = self.arm.set_obstacles(pushed)
-        if not ok:
-            raise collision_world.InvalidGeometry(f"cuRobo refused microwave obstacles: {message}")
+        message = collision_world.install_obstacles(self.arm, pushed)
         log(
             f"cavity for cuRobo: floor -{comp_down * 100:.1f} cm, ceiling +{comp_up * 100:.1f} cm, unpadded via "
             f"-{padding * 100:.0f} cm per side ({message})"
@@ -1296,7 +1915,7 @@ class Capability(CapabilityEngine):
     def _cavity_grasp(self, model, q0, rim, scene, c, log):
         """The take-out's grasp with the whole cavity modelled: (cand, cfg, info).
 
-        The tool goes to the brim's mid-plane, BRIM_ABOVE_GLASS over the model's glass (the detection only checks that
+        The tool goes to cavity_brim_height_m over the model's glass (the detection only checks that
         height and gives the brim's front: wrist-camera depth on the black brim is too thin to trust for height), the
         hand pitched cavity_pitch_deg nose-down with the gripper closed to cavity_grip_open, the line in along the
         oven's axis. The hull of that hand must fit between the glass and the ceiling there with cavity_margin, and the
@@ -1306,13 +1925,17 @@ class Capability(CapabilityEngine):
         oven = scene["cavity"]["oven"]
         glass_z = float(oven.floor_z)
         ceiling_z = float(oven.b0[2] + microwave_detection.OPENING[1])
-        brim_z = glass_z + collision_world.BRIM_ABOVE_GLASS
+        brim_height = float(c["cavity_brim_height_m"])
+        lift_pitch = float(c["cavity_lift_pitch_deg"])
+        if not np.isfinite([brim_height, lift_pitch]).all() or brim_height <= 0:
+            raise place_motion.Refused("cavity grasp needs a positive finite brim height and a finite lift pitch")
+        brim_z = glass_z + brim_height
         point = np.asarray(rim["point"], dtype=float)
         off = float(point[2] - brim_z)
         if abs(off) > c["cavity_brim_tol"]:
             raise place_motion.Refused(
                 f"the container's detected point is {off * 100:+.1f} cm off the brim height the microwave model gives "
-                f"(glass + {collision_world.BRIM_ABOVE_GLASS * 100:.1f} cm): not standing on the glass, or a wrong "
+                f"(glass + {brim_height * 100:.1f} cm): not standing on the glass, or a wrong "
                 "microwave fit -- not reaching in"
             )
         heading = oven.n if c["cavity_heading"] == "oven" else None
@@ -1340,6 +1963,7 @@ class Capability(CapabilityEngine):
             brim_z=round(brim_z, 4),
             detected_point_minus_brim_m=round(off, 4),
             pitch_deg=float(c["cavity_pitch_deg"]),
+            lift_pitch_deg=lift_pitch,
             grip_open=float(c["cavity_grip_open"]),
             fingertip_gap_m=round(gap, 4),
             hull_down_up_m=[round(extent[0], 4), round(extent[1], 4)],
@@ -1368,14 +1992,15 @@ class Capability(CapabilityEngine):
         scene["fingers"] = (knuckle, True)
 
         def grip_measured(position):
-            # the gripper may stop more open than asked (take_out.set_gripper accepts OPEN_EXTRA more): from here on
-            # the in-cavity paths are checked at the opening it reports (run_take_out re-checks the planned ones)
+            # Use the reported aperture during insertion and the reported closure during lift and retreat.
+            # Also check full closure in case the fingers finish closing.
             scene["fingers"] = (float(position) * GRIPPER_FULL_RAD, True)
 
         c = {
             **c,
             "grip_open": float(c["cavity_grip_open"]),
             "take_lift": float(c["cavity_lift"]),
+            "lift_pitch_deg": lift_pitch,
             "grip_measured": grip_measured,
         }
         return cand, c, info
