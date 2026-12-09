@@ -144,3 +144,17 @@ def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypa
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
     assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
     assert arm.calls == [("reach", "close: above the door", {"gripper": 1.0})]
+
+
+def test_the_plan_from_its_own_process_is_the_same_plan(fk):
+    df = cd.door_frame(DOOR, 90.0)
+    here, apart = cd.plan(fk, df, VIEW), cd.plan_apart(fk, df, VIEW)
+    assert here.keys() == apart.keys()
+    for k in here:
+        np.testing.assert_array_equal(np.asarray(here[k]), np.asarray(apart[k]))
+
+
+def test_a_refusal_comes_back_from_the_plan_process(fk):
+    df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
+    with pytest.raises(cd.Refused, match="door too small"):
+        cd.plan_apart(fk, df, VIEW)
