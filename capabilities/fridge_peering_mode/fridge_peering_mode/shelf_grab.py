@@ -132,6 +132,7 @@ PARAMS = {
     "grab_container_reach_in_m": 0.30,
     "grab_container_lift_m": 0.02,
     "grab_container_clear_min_m": 0.005,
+    "grab_container_empty_grip": 0.97,
     "grab_pre_j2_max_deg": 20.0,
     "grab_ik_timeout_s": 10.0,
     "grab_refine_tol_m": 0.05,
@@ -181,6 +182,11 @@ def problems(cfg) -> list:
     ):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
+    if not 0.6 < cfg["grab_container_empty_grip"] <= 1.0:
+        out.append(
+            "grab_container_empty_grip must be in (0.6, 1] (microwave_grab's CLOSED_MIN .. fully "
+            f"closed), got {cfg['grab_container_empty_grip']}"
+        )
     if not -120.0 <= cfg["grab_pre_j2_max_deg"] <= 120.0:
         out.append("grab_pre_j2_max_deg must be in [-120, 120] (J2's limit)")
     if not 0.0 <= cfg["grab_min_wrist_deg"] < 90.0 or not cfg["grab_wrist_swing_max_deg"] > 0.0:
@@ -736,6 +742,40 @@ def stop_after_lift(take_out):
         raise _Lifted(route)
 
     with constants(take_out, execute_withdrawal=stop):
+        yield
+
+
+MISSED = "nothing between the fingers"  # in a take-out's miss (GrabFailed): the gripper reopened
+
+
+@contextmanager
+def miss_check(take_out, place_motion, empty_grip, grip_open, log):
+    """run_take_out's close (close_on_brim) for one call, then a miss check: the gripper closed
+    to `empty_grip` or more (0 open .. 1 closed) is a miss, not a grip on the brim. The gripper
+    then goes back to `grip_open`, the opening it reached in with (set_gripper: what the line in
+    was checked at) and the take-out stops before the lift (place_motion.Refused, with MISSED):
+    the caller backs out the way it went and reports grab_failed. #146's close_on_brim takes any
+    reading past its CLOSED_MIN (0.6), fully closed included (twin park sweep 7e6f540: 0.983 with
+    the pads in front of the lid, logged "holding")."""
+    close = take_out.close_on_brim
+
+    def checked(arm, log_):
+        pos = close(arm, log_)
+        if pos < empty_grip:
+            return pos
+        why = (
+            f"the gripper closed to {pos:.3f} (grab_container_empty_grip {empty_grip:g}): "
+            f"{MISSED}, not lifting"
+        )
+        log(f"grab: {why}: opening it again")
+        try:
+            opened = take_out.set_gripper(arm, grip_open, log_, "reopened after a miss")
+            why += f"; reopened to {opened:.2f}"
+        except place_motion.Refused as exc:
+            why += f"; reopening it failed ({exc})"
+        raise place_motion.Refused(why)
+
+    with constants(take_out, close_on_brim=checked):
         yield
 
 
@@ -1569,8 +1609,12 @@ def _take_out(
         }
         if not execute:
             return out
+        empty = float(cfg["grab_container_empty_grip"])
         try:
-            with stop_after_lift(take_out):
+            with (
+                stop_after_lift(take_out),
+                miss_check(take_out, place_motion, empty, float(c["grip_open"]), log),
+            ):
                 take_out.run_take_out(arm, model, q0, cand, legs, c, ctx, log)
         except _Lifted as lifted:
             out["withdrawal_planned_to"] = (
@@ -1578,7 +1622,11 @@ def _take_out(
             )
         out["lifted"] = True
         out["gripper"] = float(arm.gripper_state().position)
-        log(f"grab: holding the {item.cls}, lifted {c['take_lift'] * 100:.0f} cm in the fridge")
+        log(
+            f"grab: holding the {item.cls} (gripper {out['gripper']:.3f}, under "
+            f"grab_container_empty_grip {empty:g}), lifted {c['take_lift'] * 100:.0f} cm in the "
+            "fridge"
+        )
         return out
     finally:
         checker.close()

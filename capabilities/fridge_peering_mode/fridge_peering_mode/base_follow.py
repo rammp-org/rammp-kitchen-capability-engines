@@ -1732,18 +1732,23 @@ class ApproachViews:
     def _grab_stopped(self, item, grec, exc):
         """The grab stopped after it moved (grab_container's push force stop, a stall: the driver
         holds, pressed on what it met): back out instead of holding in the fridge. The gripper
-        open: the grab's recording reversed as it went (its first RELIEF_S the relief); closed on
+        open: the grab's recording reversed as it went (its first RELIEF_S the relief), as after a
+        take-out's miss (shelf_grab.MISSED: reopened to the opening it reached in with); closed on
         the item: approach.grab_return's way back (the lift kept). Then the aim reversed; the
         caller then takes the line back to the look-at. A failure here leaves the arm holding."""
         log = self._log
         rec = [(t, q) for t, q, _ in grec.rec]
         log.warning(f"approach: the grab stopped ({exc}): backing out the way it went")
         self._show_phase(item, "back")
+        from .shelf_grab import MISSED
+
         holding = False
         try:
             holding = float(self._v._arm.gripper_state().position) >= GRIP_HOLDING
         except Exception as e:  # noqa: BLE001 -- unknown: as open (the recording reversed)
             log.warning(f"approach: no gripper state ({e!r}): taken as open")
+        if holding and MISSED in str(exc):  # a take-out's miss: reopened, nothing in the fingers
+            holding = False
         if holding:
             way, info = ap.grab_return(
                 [r[0] for r in grec.rec],

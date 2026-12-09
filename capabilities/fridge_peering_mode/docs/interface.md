@@ -373,7 +373,10 @@ and raise are checked against the gripper's true size (its collision meshes' con
 without their buffer; within 0.1 mm of the twin) with 1 cm to the fridge's boxes; cuRobo's planned move to the pre-grasp keeps its 3 cm. A food container: the tool `grab_brim_height_m` (m) over its shelf (an item more than
 `grab_brim_tol_m` shorter is refused), `grab_container_depth_m` (m) along the line in from its face, the hand pitched
 `grab_container_pitch_deg` nose-down, the gripper at `grab_container_grip_open`, the pre-grasp
-`grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m); its lines in the fridge kept
+`grab_container_reach_in_m` (m) back, lifted `grab_container_lift_m` (m). A close to `grab_container_empty_grip` or
+more (0 open .. 1 closed; the twin's empty close reads 0.983, #146's hardware close on its 3.8 mm brim 0.935) is a miss:
+the gripper reopens to `grab_container_grip_open`, nothing is lifted, and the grab backs out and ends `grab_failed`. Its
+lines in the fridge kept
 `grab_container_clear_min_m` (m) off the fridge's and the shelves' boxes in PyBullet, with the fingers at `grab_container_grip_open` and closed, then at the opening the gripper reports at the pre-grasp, as #146's cavity take-out checks them (the brim at 6 cm and the 20 deg pitch leave 9 mm at 0.5; fully open, the lower fingertip would be 5.7 mm into the shelf). The shelf under the item and the
 one over it are boxes `grab_shelf_thickness_m` (m) thick; in cuRobo's world each is moved `grab_curobo_shelf_clear_m`
 (m) away from the item (cuRobo's gripper spheres reach past the hull). A can's pre-grasp is #142's IK solution nearest
@@ -435,6 +438,7 @@ the shelves and no contact with the cup; the cuRobo plan and the lines against t
 | `grab_container_reach_in_m`      | `0.3`               |
 | `grab_container_lift_m`          | `0.02`              |
 | `grab_container_clear_min_m`     | `0.005`             |
+| `grab_container_empty_grip`      | `0.97`              |
 | `grab_pre_j2_max_deg`            | `20.0`              |
 | `grab_ik_timeout_s`              | `10.0`              |
 | `grab_refine_tol_m`              | `0.05`              |

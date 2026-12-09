@@ -780,3 +780,34 @@ def test_a_zip_of_points_is_checked_and_sent_whole(fake_body):
     with arm.labelled("take-out", "the take-out's approach"):
         res = arm.execute_joint_trajectory([], zip(plan.t, plan.q, plan.qd, strict=True))
     assert res.error_code == 0 and len(raw.sent) == 1 and len(raw.sent[0]) == 5
+
+
+@pytest.mark.parametrize(
+    "why, holding",
+    [
+        ("the gripper closed to 0.983 (grab_container_empty_grip 0.97): nothing between the "
+         "fingers, not lifting; reopened to 0.50", False),
+        ("STOPPED in the oven: the fingers are still moving", True),
+    ],
+)  # fmt: skip
+def test_a_take_outs_miss_backs_out_the_way_it_went_not_as_holding(why, holding, monkeypatch):
+    """After a take-out's miss the gripper is back at the opening it reached in with (0.5, past
+    GRIP_HOLDING): the back-out is the grab's recording reversed, not grab_return's way with the
+    lift kept; any other stop with the fingers at 0.5 is taken as holding, as before."""
+    a = object.__new__(bf.ApproachViews)
+    arm = types.SimpleNamespace(gripper_state=lambda: types.SimpleNamespace(position=0.5))
+    a._v = types.SimpleNamespace(_arm=arm, _front=front(origin=(0.97, 0.0, 0.27)))
+    a._log, replayed = Log(), []
+    a._show_phase = lambda item, phase: None
+    a._unaim = lambda: None
+    a._lift = lambda: 0.02
+    a._replay = lambda way, label: replayed.append(label)
+    monkeypatch.setattr(bf.ap, "grab_return", lambda *a: ([(0.0, np.zeros(7))], ""))
+    grec = types.SimpleNamespace(
+        rec=[(0.0, np.zeros(7), np.zeros(3)), (1.0, np.ones(7), np.ones(3))]
+    )
+    a._grab_stopped(types.SimpleNamespace(cls="food container"), grec, Exception(why))
+    assert replayed == [
+        "approach: the stopped grab, reversed (holding)" if holding
+        else "approach: the stopped grab, reversed"
+    ]  # fmt: skip

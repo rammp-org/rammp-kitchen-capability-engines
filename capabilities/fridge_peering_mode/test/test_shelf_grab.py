@@ -189,8 +189,10 @@ class Arm:
     def get_state(self):
         return {"ee_pos": [0.3, 0.0, 0.4, 0, 0, 0, 1]}
 
+    grip, closes_to = 0.0, 0.7  # the take-out's close ends at closes_to
+
     def gripper_state(self):
-        return types.SimpleNamespace(position=0.7)
+        return types.SimpleNamespace(position=self.grip)
 
 
 class Ctx:
@@ -294,6 +296,7 @@ def fake_libs(arm, fail=None):
         arm.q[0] += 0.5
         cfg["grip_measured"](0.45)  # #146: the opening the gripper reports at the pre-grasp ...
         cfg["collision_check"]("line, gripper at 0.45", [q0])  # ... the line in checked again
+        to.close_on_brim(arm_, log)  # as #146's run_take_out calls it: the module's name
         step("lift", pm.Refused)
         to.execute_withdrawal(
             arm_, model, cand["pre"], cfg, ctx, log, {"out_target": np.array([0.7, 0, 0.3])}
@@ -302,6 +305,18 @@ def fake_libs(arm, fail=None):
 
     def execute_withdrawal(*a, **k):
         arm.events.append(("withdrew",))
+
+    def close_on_brim(arm_, log):
+        arm.events.append(("close",))
+        arm.grip = arm.closes_to
+        return arm.grip
+
+    def set_gripper(arm_, position, log, what):
+        arm.events.append(("open", position))
+        arm.grip = position
+        return position
+
+    to.close_on_brim, to.set_gripper = close_on_brim, set_gripper
 
     grasp.grab = grab
     to.grasp_pose, to.plan_cavity_take_out, to.run_take_out, to.execute_withdrawal = (
@@ -366,7 +381,7 @@ def test_a_container_runs_the_take_out_stopped_after_its_lift():
     out, arm, (_, to, pm, _) = grab(FOOD)
     names = [e[0] for e in arm.events]
     # no withdrawal, no carry; the line in checked again at the gripper's measured opening
-    assert names == ["grasp_pose", "standoffs", "check", "plan", "check", "lift"]
+    assert names == ["grasp_pose", "standoffs", "check", "plan", "check", "close", "lift"]
     assert arm.events[1] == ("standoffs", 0.0)  # the joystick backs it out
     _, point, reach_in, depth, up, pitch, heading = arm.events[0]
     assert to_front(FRONT, point) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.060])
@@ -375,6 +390,38 @@ def test_a_container_runs_the_take_out_stopped_after_its_lift():
     assert to.execute_withdrawal.__name__ == "execute_withdrawal"  # put back
     (checker,) = pm.checkers
     assert checker.closed and "fridge_peering_shelf_under" in checker.boxes
+
+
+@pytest.mark.parametrize("closed", [0.983, 0.97, 1.0])
+def test_a_take_out_closed_on_nothing_is_a_miss_reopened_before_the_lift(closed):
+    """Twin park sweep 7e6f540: the pads closed in front of the lid, the gripper read 0.983 and the
+    grab logged "holding". At grab_container_empty_grip (0.97) or more it is a miss: the gripper
+    goes back to the opening it reached in with, nothing is lifted, and it is GrabFailed (the arm
+    moved), which shelf view backs out of and reports as grab_failed."""
+    arm = Arm()
+    arm.closes_to = closed
+    libs = fake_libs(arm)
+    lines = []
+    with pytest.raises(sg.GrabFailed, match=sg.MISSED) as got:
+        sg.grab_selected(FOOD, front=at(FOOD), cfg=CFG, arm=arm, ctx=Ctx(), log=lines.append,
+                         world=None, execute=True, libs=libs)  # fmt: skip
+    names = [e[0] for e in arm.events]
+    assert names[-2:] == ["close", "open"] and "lift" not in names
+    assert arm.events[-1] == ("open", CFG["grab_container_grip_open"]) and arm.grip == 0.5
+    assert f"closed to {closed:.3f}" in str(got.value) and "reopened to 0.50" in str(got.value)
+    assert not any("holding" in m for m in lines)
+    assert libs[1].close_on_brim.__name__ == "close_on_brim"  # put back
+
+
+def test_a_take_out_closed_on_the_brim_is_held_and_logged_with_its_reading():
+    """#146's hardware close on its 3.8 mm brim read 0.935: a grip, under 0.97."""
+    arm = Arm()
+    arm.closes_to = 0.935
+    lines = []
+    out = sg.grab_selected(FOOD, front=at(FOOD), cfg=CFG, arm=arm, ctx=Ctx(), log=lines.append,
+                           world=None, execute=True, libs=fake_libs(arm))  # fmt: skip
+    assert out["lifted"] and out["gripper"] == 0.935
+    assert any("holding the food container (gripper 0.935, under" in m for m in lines)
 
 
 def test_the_take_out_checks_its_minimum_with_the_fingers_it_reaches_in_with():

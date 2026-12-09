@@ -398,9 +398,11 @@ PARAMS = {
     # grab_brim_height_m (m) over the shelf (the item at most grab_brim_tol_m shorter),
     # grab_container_depth_m (m) along the line in from its face, pitched grab_container_pitch_deg
     # (deg) nose-down, gripper at grab_container_grip_open, pre-grasp grab_container_reach_in_m (m)
-    # back, lifted grab_container_lift_m (m); its in-fridge lines kept grab_container_clear_min_m
-    # (m) off the boxes. Shelves: grab_shelf_thickness_m (m) thick, in cuRobo's world moved
-    # grab_curobo_shelf_clear_m (m) away from the item (its gripper spheres reach past the hull).
+    # back, lifted grab_container_lift_m (m), a close to grab_container_empty_grip (0 open .. 1
+    # closed) or more a miss (reopened, not lifted: grab_failed); its in-fridge lines kept
+    # grab_container_clear_min_m (m) off the boxes. Shelves: grab_shelf_thickness_m (m) thick, in
+    # cuRobo's world moved grab_curobo_shelf_clear_m (m) away from the item (its gripper spheres
+    # reach past the hull).
     # A can's pre-grasp: J2 at most grab_pre_j2_max_deg (deg; #142's -40 refuses the posture the
     # approach leaves the arm in), solved in its own process, refused after grab_ik_timeout_s (s).
     # The last look (refine_item): its class within grab_refine_tol_m (m) of where it was expected
@@ -423,6 +425,7 @@ PARAMS = {
     "grab_container_reach_in_m": 0.30,
     "grab_container_lift_m": 0.02,
     "grab_container_clear_min_m": 0.005,
+    "grab_container_empty_grip": 0.97,
     "grab_pre_j2_max_deg": 20.0,
     "grab_ik_timeout_s": 10.0,
     # The can's push and raise from its pre-grasp (#142's route_check joint paths, in the same
