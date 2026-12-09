@@ -177,7 +177,7 @@ class Recovering:
         self._decided(tally, dec.item, rc.LOOK, f"retarget {dec.moved_m * 100:.1f} cm",
                       rc.line(rc.RETARGET, dec.item.cls, cm=dec.moved_m * 100),
                       show=dec.moved_m > rc.MOVED_MIN_M)  # fmt: skip
-        g.retry = True
+        g.retry = g.onto = True
         return g
 
     def _offer_pick(self, tally, g, dec):
@@ -194,7 +194,7 @@ class Recovering:
         self._decided(tally, it, rc.PICK, f"{len(cands)} candidates", line, show=False)
         got = self._pick(it, g.front, cands, line)
         if got is not None:
-            g.it, g.retry = got, True
+            g.it, g.retry, g.onto = got, True, True
             return g
         self._unview()
         g.candidates = cands
@@ -524,11 +524,13 @@ class Recovering:
 class _Step:
     """A recovery's answer (Pipeline._recover): `retry` the grasp again with no press, else hold
     with `reason` (None: the failure's) and `candidates` for Pick on screen; the item, the front
-    and the chair's drive as the arm sees them after it."""
+    and the chair's drive as the arm sees them after it. `onto`: the item is one a look found (a
+    retarget, a pick): the arm onto its pre-look before the grasp (Pipeline._onto_found)."""
 
     def __init__(self, it, front, b):
         self.it, self.front, self.b = it, front, float(b)
         self.retry, self.reason, self.candidates, self.anchor = False, None, (), None
+        self.onto = False
 
 
 class _ViewPlan:

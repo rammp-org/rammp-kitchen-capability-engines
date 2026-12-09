@@ -56,6 +56,7 @@ from capability_engine import EngineError
 
 from . import approach as ap
 from . import failures, routes
+from . import recovery as rc
 from . import shelf_grab as sg
 from . import strategies as st
 from .grab_recovery import Recovering
@@ -442,12 +443,15 @@ class Pipeline(Recovering):
             step = self._recover(tally, it, front, b, reason, failed, strat, fwd) if auto else None
             self.last["recovery"] = tally.to_dict()
             if step is not None:
+                found_from = it
                 it, front, b = step.it, step.front, step.b
                 anchor = anchor or step.anchor
                 v._front = front
                 env = self.env(it, front, b)
                 if step.retry:
                     self.last["retries"] = tries
+                    if step.onto:
+                        self._onto_found(found_from, it, front, strat, env)
                     continue
                 reason, cands = step.reason or reason, step.candidates
             while True:
@@ -458,8 +462,9 @@ class Pipeline(Recovering):
                     got_it = self._pick(it, front, cands, reason.line)
                     if got_it is None:
                         continue
-                    it, choice = got_it, RETRY
+                    found_from, it, choice = it, got_it, RETRY
                     env = self.env(it, front, b)
+                    self._onto_found(found_from, it, front, strat, env)
                     break
                 if choice != ADJUST:
                     break
@@ -477,7 +482,7 @@ class Pipeline(Recovering):
                     env = self.env(it, front, b)
                     log.info(f"pipeline: Adjust: the chair drove {db * 100:.1f} cm in "
                              f"({b * 100:.1f} cm since the scan)")  # fmt: skip
-                    self._onto_pre_look(it, front, strat, env)
+                    self._onto_pre_look(it, front, strat, env, "Adjust")
                 if out == GRAB:
                     choice = RETRY
                     break
@@ -662,26 +667,41 @@ class Pipeline(Recovering):
             return None, out, 0.0
         return f3, out, float(f3.chair_progress())
 
-    def _onto_pre_look(self, it, front, strat, env) -> bool:
-        """After the chair moved (Adjust), the arm onto the item's pre-look pose from where the
-        chair took it: a straight leg by the chain's local IK (routes.leg), checked and run as
-        the move out's leg; the strategy warmed for its end meanwhile (the can's push and raise
-        from there). False, logged, nothing moved, when there is no leg: the grasp then starts
-        from here (the can: #142's own search)."""
+    def _onto_found(self, before, it, front, strat, env) -> bool:
+        """A recovery's retarget or pick took an item a look found: when it is more than
+        recovery.MOVED_MIN_M from `before` (where the arm's pre-look was aimed), the arm onto its
+        own pre-look (_onto_pre_look), so the grasp starts at its pre-grasp (the can:
+        presolve_here, not #142's 9.8 s search). Found from a recovery's view: the grasp from
+        there, as before (its checked way back kept for a Back out)."""
+        if getattr(self, "_viewed", None) is not None:
+            return False
+        d = float(np.linalg.norm(np.asarray(it.center, dtype=float)
+                                 - np.asarray(before.center, dtype=float)))  # fmt: skip
+        if d <= rc.MOVED_MIN_M:
+            return False
+        return self._onto_pre_look(it, front, strat, env, f"found {d * 100:.1f} cm off")
+
+    def _onto_pre_look(self, it, front, strat, env, why_here="Adjust") -> bool:
+        """After the chair moved (Adjust) or a look found the item elsewhere (_onto_found:
+        `why_here`), the arm onto the item's pre-look pose from where it is: a straight leg by the
+        chain's local IK (routes.leg), checked and run as the move out's leg; the strategy warmed
+        for its end meanwhile (the can's push and raise from there). False, logged, nothing
+        moved, when there is no leg: the grasp then starts from here (the can: #142's own
+        search)."""
         a, v, log = self.a, self.a._v, self.a._log
         T_B_S, _ = self._frames or self.frames()
         T_pre = strat.pre_look(it, front, a._cfg, env)
         q0 = np.asarray(v._arm.raw_joints(), dtype=float)
         path, why = routes.leg(v._level, v._T_cam_G, q0, T_B_S, T_pre, v._ctx.checkpoint)
         if path is None:
-            log.info(f"pipeline: Adjust: no leg onto the {it.cls}'s pre-look ({why})")
+            log.info(f"pipeline: {why_here}: no leg onto the {it.cls}'s pre-look ({why})")
             return False
         env.q_pre = np.asarray(path.q[-1], dtype=float)
         warm = threading.Thread(target=lambda: strat.warm(it, front, a._cfg, env), name="warm",
                                 daemon=True)  # fmt: skip
         warm.start()
-        log.info(f"pipeline: Adjust: onto the {it.cls}'s pre-look, {path.t[-1]:.1f} s")
-        a._run(path, "grab: onto the pre-look after Adjust", "line")
+        log.info(f"pipeline: {why_here}: onto the {it.cls}'s pre-look, {path.t[-1]:.1f} s")
+        a._run(path, f"grab: onto the pre-look ({why_here})", "line")
         while warm.is_alive():
             v._ctx.checkpoint()
             warm.join(WARM_WAIT_S)

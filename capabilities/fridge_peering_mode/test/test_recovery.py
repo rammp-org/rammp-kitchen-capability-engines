@@ -258,7 +258,10 @@ def test_a_mismatch_with_one_can_near_is_retargeted_with_no_press_and_one_look(m
     assert strat.items[1].item_id == CAN.item_id
     rec = got["pipeline"]["recovery"]
     assert (rec["moves"], rec["looks"], rec["drives"]) == (0, 1, 0)
-    assert len(r.arm.sent) == 1  # the move out only
+    # the move out, then the leg onto the found can's pre-look (its grasp starts at its
+    # pre-grasp: the can's presolve_here, not #142's search)
+    assert len(r.arm.sent) == 2
+    assert np.allclose(r.arm.q, r.arm.sent[1][1][-1][1])
     assert not [sc for _, sc in io.screens if sc.phase == pl.HELD]
     shown = [sc for _, sc in io.screens if sc.phase == gr.RECOVERING]
     assert shown[0].message == "the can is 7 cm from where the scan saw it: grabbing it there"
@@ -456,7 +459,7 @@ def test_several_cans_near_it_are_numbered_left_to_right_and_a_tap_picks_one(mon
     np.testing.assert_allclose(strat.items[1].center, pick.items[2].center)
     rec = got["pipeline"]["recovery"]
     assert (rec["moves"], rec["looks"]) == (0, 1) and "pick" in rec["used"]
-    assert len(r.arm.sent) == 1
+    assert len(r.arm.sent) == 2  # the move out, the leg onto the picked can's pre-look
 
 
 def test_the_stick_picks_too_right_then_up(monkeypatch):
