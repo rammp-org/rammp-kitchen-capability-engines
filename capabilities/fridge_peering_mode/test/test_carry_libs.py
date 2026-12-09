@@ -56,7 +56,8 @@ def carry(chain, q0):
     sent = []
     arm = types.SimpleNamespace(raw_joints=lambda: np.array(q0, dtype=float))
 
-    def execute(path, label):
+    def execute(path, label, speed_scale=None):
+        assert speed_scale == 1.0  # the carry's path is timed by its own limits
         got = guard.measure(bl.densify(path.q))
         if not got.ok:
             raise bf.EngineError("refused", f"{label}: refused: {got.why}")

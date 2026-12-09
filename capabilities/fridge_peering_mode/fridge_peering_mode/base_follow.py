@@ -1609,8 +1609,10 @@ class ApproachViews:
 
         def run(kind, label, path):
             try:
+                # timed by its own limits (CARRY_SPEED_MPS, CARRY_JOINT_SPEED_RAD_S), so at 1.0
+                # like _run_line's (snorlax 12-09: at go_to_speed_scale 0.3 a 15.7 s carry took 52 s)
                 with self._labelled(kind, label):
-                    v._execute(path, label)
+                    v._execute(path, label, speed_scale=1.0)
             except EngineError as exc:
                 if "refused:" not in str(exc):
                     raise
