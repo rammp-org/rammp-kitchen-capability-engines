@@ -64,7 +64,8 @@ needs `/clear_faults` before the gripper can open.
 | `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | without boxer | The scene segmenter's (RF-DETR's) 2D `box_class` box on the scene camera (`scene_detections_topic`) |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
-The camera subscriptions (and boxer's `box_topic`, when set) exist only while an action runs;
+The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
+`close` plans from the door file and has none, so its run log has no camera frames);
 the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
@@ -90,7 +91,7 @@ that stretch, the error says the hand is still on the handle and `holding_handle
 move the arm, so the node logs it); release it with `python3 -m microwave.open_door --release --execute`. An open
 with `push_open: false` ends holding the handle by design.
 
-`close` reaches over the open door's top to its outer side, the gripper closed and pointing down (tilted so the
+`close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
 seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
 (as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked

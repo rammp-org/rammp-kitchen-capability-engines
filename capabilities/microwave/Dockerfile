@@ -67,6 +67,11 @@ RUN . /opt/ros/humble/setup.sh \
     && colcon build \
     && rm -rf build log
 
+# The planning's local IK (measured on the close's search) solves many tiny (6x6) systems: multi-threaded
+# OpenBLAS made each inverse ~3 ms on a busy Jetson, doubling the close's search (microwave/__init__.py
+# sets the same). One thread. OMP_NUM_THREADS is left alone: open3d's detection work uses it.
+ENV OPENBLAS_NUM_THREADS=1
+
 # `ros2 launch` on Humble has no SIGTERM handler. As PID 1 it ignores the
 # SIGTERM `docker stop` (and `sheppy woof`) sends and is SIGKILLed after the
 # grace period, leaving the node no chance to stop cleanly. On SIGINT it shuts

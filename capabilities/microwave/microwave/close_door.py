@@ -3,9 +3,9 @@
 Where the door is comes from the door file the open saved (DOOR_FILE: the hinge, the closed door's face and normal, the
 door's height, how far it is open). The motion, all in arm_mount:
 
-1. Above: the gripper closed (a narrower hand), then one cuRobo joint move to a point above the open door's outer
-   side, the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point ABOVE_TOP_M over the
-   door's top.
+1. Above: one cuRobo joint move to a point above the open door's outer side, the gripper closing on the way (a
+   narrower hand), the hand pointing down (tipped so the wrist leans back toward the arm), its lowest point
+   ABOVE_TOP_M over the door's top.
 2. Down: a straight line down beside the door's outer face, PRE_M off it, between the hinge and the handle (the handle
    sticks out of that face, so the hand stays U_FROM_HANDLE_M inside it), to the push height.
 3. Sweep: a straight line from there to SEAT_FROM_M short of the closed door's front at that distance from the
@@ -478,14 +478,14 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
-        if not ai.gripper(1.0):  # closed: the narrowest hand
-            say("close: the gripper did not close -- stopping before the arm moves.")
-            return False
         over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
         over.append(JointTarget(p["knots"][-1], speed_scale=speed))
-        if not ai.go_to_joint_configs(over, "close: above the door"):
+        # the gripper closes (the narrowest hand) as the arm starts to move: the move returns once the arm is there
+        # and the fingers have stopped, so they are closed before the way down
+        if not ai.go_to_joint_configs(over, "close: above the door", gripper=1.0):
             say("close: did not reach the point above the door -- stopping.")
             return False
+        log.event("gripper", cmd=1.0, force=None, measured=float(ai.get_state()["gripper_pos"]))
         if mock:  # the mock driver doesn't move under a stream: the lines are planned, not run
             ok = True
             return ok

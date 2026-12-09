@@ -429,8 +429,11 @@ class Capability(CapabilityEngine):
             # exact point the real ones would be read (open_door.MOCK_DOOR_FACE/door_common's MOCK_HANDLE etc.)
             execute = True
             note = ""
-        else:
-            # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends
+        elif action_id == "open":
+            # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends.
+            # Only the open looks at the door: the close plans from the door file, and its plan search runs about
+            # twice as long with the camera's callbacks sharing the interpreter (12-08, snorlax), so it has none
+            # and its run log no frames
             camera = WristCamera(
                 self,
                 self.cfg["color_topic"],
@@ -442,7 +445,7 @@ class Capability(CapabilityEngine):
                 self.cfg["box_class"],
             )
             dc.set_camera(camera)
-            if action_id == "open" and not self.cfg["box_topic"]:
+            if not self.cfg["box_topic"]:
                 open_door.set_scene_camera(
                     WristCamera(
                         self,
