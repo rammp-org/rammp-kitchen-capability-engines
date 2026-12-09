@@ -145,8 +145,8 @@ PARAMS = {
     "front_check_plane_ahead_m": 0.055,
     "front_check_frames": 15,
     "front_check_yaw_deg": 5.0,
-    "front_max_disagreement_m": 0.03,
-    "front_max_lateral_disagreement_m": 0.03,
+    "front_max_disagreement_m": 0.15,
+    "front_max_lateral_disagreement_m": 0.15,
     "fridge_width_m": 0.4477,
     "fridge_height_m": 0.8262,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the

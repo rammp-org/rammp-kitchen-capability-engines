@@ -356,8 +356,11 @@ def regions(labels, dets) -> tuple:
         return None, "SAM 3 found neither the fridge's door nor its inside"
     fridge = np.isin(labels, [d[0] for d in fridges if d[0]])
     door = np.zeros(labels.shape, bool)
-    for d in doors:  # each door instance (a duplicate's pixels are the door too)
-        door |= _owned(labels, d, fridge)
+    for i, d in enumerate(doors):  # each door instance (a duplicate's pixels are the door too)
+        # only the best door may take back the fridge's pixels in its box: a low-score duplicate
+        # owning a few pixels has a box over the body (snorlax 12-08 night: a 0.58 door of 139 px
+        # took the whole fridge, leaving 0-10 depth points once the door was taken out)
+        door |= _owned(labels, d, fridge) if i == 0 else (labels == d[0] if d[0] else False)
     interior = np.zeros(labels.shape, bool)
     for d in interiors:
         interior |= _owned(labels, d, fridge & ~door)
@@ -833,8 +836,14 @@ class FrontMeasure:
                 "total_s": round(time.monotonic() - t0, 2),
             }
         )
-        why = "; ".join(w for w in (why, lat_why) if w)
-        if why:
+        # lenient (Alex, 12-08 night: "off by up to 15 cm is fine, it still finds the items"): the
+        # lateral check and a depth check with too few frames are warnings in the report; only a
+        # depth check that found the face and disagrees by more than front_max_disagreement_m
+        # refuses
+        warn = [w for w in (lat_why, why if med is None else "") if w]
+        if warn:
+            report["warnings"] = warn
+        if why and med is not None:
             raise MeasureError(why, report)
         front = front_dict(sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth)
         return front, report
