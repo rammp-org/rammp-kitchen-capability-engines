@@ -11,7 +11,7 @@ import re
 from capability_ui import explain, failure_text, sentence
 
 # what each action's button is called on the UI (node.UI_ACTIONS), for "open the door with ... first"
-BUTTON = {"open": "Open Fridge Door", "close": "Close Fridge Door"}
+BUTTON = {"open": "Open Fridge", "close": "Close Fridge Door"}
 
 HOLDING = "The hand may still be holding the handle."
 HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
@@ -372,6 +372,20 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         state = "The wheelchair and the arm are stopped."
         todo = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
         drove = False  # said already
+    elif code == "door_short":
+        deg = re.search(r"~(\d+) deg open", raw)
+        reason = (
+            "The fridge door opened only part of the way"
+            + (f" (about {deg.group(1)} degrees)" if deg else "")
+            + (": the gripper lost its hold on the handle." if "grip" in raw else ".")
+        )
+        state = "The arm let go of the handle and moved back."
+        todo = "Open the door the rest of the way by hand, or close it and try again."
+    elif code == "let_go":
+        plain = explain(raw.split(" Then:")[0])[0] if raw else None  # what failed; the let-go is the state below
+        reason = "The fridge open stopped after the gripper closed on the handle." + (f" {plain}" if plain else "")
+        state = "The arm let go of the handle and moved back."
+        todo = "Check the door, then close it or open it the rest of the way before trying again."
     elif code == "no_answer":
         reason = "There was no answer on the screen in time, so the fridge action ended."
         state = "The arm is holding still."
@@ -379,7 +393,7 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         reason = "Arm motion is turned off for the fridge on this robot."
         todo = "Ask the operator to restart the fridge with arm motion allowed (allow_execute)."
     elif code == "commissioning_open_only":
-        reason = "The fridge is in commissioning mode, where only Open Fridge Door runs from the screen."
+        reason = "The fridge is in commissioning mode, where only Open Fridge runs from the screen."
         state = "Nothing moved."
     else:
         reason, todo = explain(raw)

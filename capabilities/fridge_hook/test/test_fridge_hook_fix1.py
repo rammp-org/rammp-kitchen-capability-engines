@@ -317,6 +317,7 @@ def _engine(**cfg):
         _stage=Mock(),
         _step_open_phase=Mock(),
         _planner_world=lambda: types.SimpleNamespace(),
+        _door_checks=lambda: None,  # cuRobo checks the swing
         arm=Mock(),
     )
 

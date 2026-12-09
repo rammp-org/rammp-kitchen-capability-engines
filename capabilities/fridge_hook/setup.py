@@ -6,7 +6,8 @@ setup(
     name=package_name,
     version="0.1.0",
     packages=[package_name, f"{package_name}._door"],
-    package_data={package_name: ["RAMMP.Fridge.Handle5.STL"]},  # the handle model door_normal fits
+    # the handle model door_normal fits; the hook's plan library (plan_library)
+    package_data={package_name: ["RAMMP.Fridge.Handle5.STL", "hook_library.jsonl"]},
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml", "rammp-alternative.yaml"]),
