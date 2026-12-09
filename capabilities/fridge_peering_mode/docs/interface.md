@@ -437,44 +437,44 @@ before the grasp is planned, as `grab_can_scene_offset_m` moves the can's scene.
 (`strategies/cup.py`) the move ends `grab_cup_look_back_m` (m) further out than drinking's pre on the handle where the
 scan's cup puts it, the tool already in the grasp's level orientation; the wrist camera looks there, the arm still.
 
-| Name                             | Default             |
-| -------------------------------- | ------------------- |
-| `grab_mode`                      | `grasp`             |
-| `grab_reach_min_m`               | `0.7`               |
-| `grab_reach_max_m`               | `1.15`              |
-| `grab_can_depth_m`               | `0.015`             |
-| `grab_can_lateral_m`             | `0.0`               |
-| `grab_min_raise_m`               | `0.01`              |
-| `grab_raise_m`                   | `0.015`             |
-| `grab_palm_contact_n`            | `5.0`               |
-| `grab_headroom_margin_m`         | `0.01`              |
-| `grab_shelf_thickness_m`         | `0.02`              |
-| `grab_curobo_shelf_clear_m`      | `0.02`              |
-| `grab_brim_height_m`             | `0.060`             |
-| `grab_brim_tol_m`                | `0.04`              |
-| `grab_container_depth_m`         | `-0.025`            |
-| `grab_container_pitch_deg`       | `20.0`              |
-| `grab_container_grip_open`       | `0.5`               |
-| `grab_container_reach_in_m`      | `0.3`               |
-| `grab_container_lift_m`          | `0.02`              |
-| `grab_container_clear_min_m`     | `0.005`             |
-| `grab_container_empty_grip`      | `0.97`              |
-| `grab_pre_j2_max_deg`            | `20.0`              |
-| `grab_ik_timeout_s`              | `10.0`              |
-| `grab_refine_tol_m`              | `0.05`              |
-| `grab_refine_debug_dir`          | `"/tmp/fpm_refine"` |
-| `grab_min_wrist_deg`             | `10.0`              |
-| `grab_wrist_swing_max_deg`       | `30.0`              |
-| `grab_min_elbow_deg`             | `20.0`              |
-| `grab_can_height_frac`           | `0.6`               |
-| `grab_cup_lift_m`                | `0.02`              |
-| `grab_cup_turn_ok_deg`           | `[-5.0, 35.0]`      |
-| `grab_cup_reach_min_m`           | `0.6`               |
-| `grab_cup_reach_max_m`           | `0.9`               |
-| `grab_cup_handle_above_bottom_m` | `0.058`             |
-| `grab_cup_height_m`              | `0.17`              |
-| `grab_cup_scene_offset_m`        | `[0.0, 0.0, 0.0]`   |
-| `grab_cup_look_back_m`           | `0.05`              |
+| Name                             | Default                   |
+| -------------------------------- | ------------------------- |
+| `grab_mode`                      | `grasp`                   |
+| `grab_reach_min_m`               | `0.7`                     |
+| `grab_reach_max_m`               | `1.15`                    |
+| `grab_can_depth_m`               | `0.015`                   |
+| `grab_can_lateral_m`             | `0.0`                     |
+| `grab_min_raise_m`               | `0.01`                    |
+| `grab_raise_m`                   | `0.015`                   |
+| `grab_palm_contact_n`            | `5.0`                     |
+| `grab_headroom_margin_m`         | `0.01`                    |
+| `grab_shelf_thickness_m`         | `0.02`                    |
+| `grab_curobo_shelf_clear_m`      | `0.02`                    |
+| `grab_brim_height_m`             | `0.060`                   |
+| `grab_brim_tol_m`                | `0.04`                    |
+| `grab_container_depth_m`         | `-0.025`                  |
+| `grab_container_pitch_deg`       | `20.0`                    |
+| `grab_container_grip_open`       | `0.5`                     |
+| `grab_container_reach_in_m`      | `0.3`                     |
+| `grab_container_lift_m`          | `0.02`                    |
+| `grab_container_clear_min_m`     | `0.005`                   |
+| `grab_container_empty_grip`      | `0.97`                    |
+| `grab_pre_j2_max_deg`            | `20.0`                    |
+| `grab_ik_timeout_s`              | `10.0`                    |
+| `grab_refine_tol_m`              | `0.05`                    |
+| `grab_refine_debug_dir`          | `"/tmp/fpm_refine"`       |
+| `grab_min_wrist_deg`             | `10.0`                    |
+| `grab_wrist_swing_max_deg`       | `30.0`                    |
+| `grab_min_elbow_deg`             | `20.0`                    |
+| `grab_can_height_frac`           | `0.6`                     |
+| `grab_cup_lift_m`                | `0.02`                    |
+| `grab_cup_turn_ok_deg`           | `[-5.0, 35.0]`            |
+| `grab_cup_reach_min_m`           | `0.6`                     |
+| `grab_cup_reach_max_m`           | `0.9`                     |
+| `grab_cup_handle_above_bottom_m` | `0.058`                   |
+| `grab_cup_height_m`              | `0.17`                    |
+| `grab_cup_scene_offset_m`        | `[0.008, -0.011, -0.005]` |
+| `grab_cup_look_back_m`           | `0.05`                    |
 
 `self.arm` reads its `arm.*` parameters (listed in the fragment) once at startup and refuses
 changes afterwards.

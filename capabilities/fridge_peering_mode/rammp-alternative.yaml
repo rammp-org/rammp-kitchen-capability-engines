@@ -261,7 +261,7 @@ params:
   grab_cup_reach_max_m: 0.9
   grab_cup_handle_above_bottom_m: 0.058
   grab_cup_height_m: 0.17
-  grab_cup_scene_offset_m: [0.0, 0.0, 0.0]
+  grab_cup_scene_offset_m: [0.008, -0.011, -0.005]
   grab_cup_look_back_m: 0.05
 publishes:
   - /base/setpoint/twist

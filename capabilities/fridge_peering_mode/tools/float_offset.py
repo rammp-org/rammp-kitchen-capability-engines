@@ -1,10 +1,10 @@
 # ruff: noqa: T201 -- a command-line tool: it reports on stdout
 """A grasp's float-demo offset: where the user floated the gripper vs where the strategy planned it.
 
-Record /joint_states while the arm floats (fault mode on snorlax) and the user puts the gripper
-where the grasp should be (`ros2 bag record /joint_states`), then compare the arm's pose where it
-came to rest with the strategy's planned grasp. The difference, in the item's frame, is printed
-with the parameter line to set:
+Record /joint_states while the user puts the gripper where the grasp should be (floated in fault
+mode on snorlax, then Cartesian-jogged to the exact place: `ros2 bag record /joint_states`), then
+compare the arm's pose where it rested longest with the strategy's planned grasp. The difference,
+in the item's frame, is printed with the parameter line to set:
 
     can  the fridge front's axes (in, left, up): grab_can_scene_offset_m
     cup  the handle's frame (drinking's Handle.R: up, left, out of the window toward the arm):
@@ -15,17 +15,20 @@ the sensor puck: what cuRobo plans and self.arm reports), by the chain's FK in n
 Only positions count; the approach's and the full rotation's angles are printed for a sanity look.
 
 The floated pose (--floated): a bag directory or .db3 (sqlite3 rosbag2; read here without ROS), an
-.npz with T and Q (the jog scripts'), or seven joint angles (rad, comma-separated). From a
-recording, the mean of the last still stretch (--still-rad, --still-s), or the sample nearest
---at seconds after its start.
+.npz (T and Q, or js: t and the seven joints), or seven joint angles (rad, comma-separated). From
+a recording, the mean of its longest still stretch away from home (every sample within --still-rad
+of the stretch's first on every joint; its tool over NEAR_HOME_M from home's, node.py's
+home_joints_rad or --home: a recording starts and ends with the arm at home, often for longer than
+the demonstration), or of --window a,b (s after its start), or the sample nearest --at. The
+stretches of LIST_S or more are listed; a chosen pose near home is warned.
 
 The planned grasp: --planned (seven joint angles, its tool pose by FK), or, for the cup, the
 handle (--handle: the grab's out["handle"], drinking's Handle.to_json, as JSON or a file; or
 --model with --item: the scan's model, /tmp/fpm_model/<stamp>.json, and the cup's item_id: the
-handle where the scan's cup puts it, cup_grab.nominal_handle) and --grasp (drinking's pre or
-inside_top offset on it; both printed by default: whether a float marks the pre-grasp or the grasp
-is the user's call). The can's axes come from --model's front, else --normal, else the planned
-tool's z levelled (#142's push goes straight into the fridge).
+handle where the scan's cup puts it, cup_grab.nominal_handle) and --grasp (drinking's offset on
+it: inside_top by default, the grasp where opening the fingers locks them in the window, which is
+what Alex jogged to on 12-09; pre, or both). The can's axes come from --model's front, else
+--normal, else the planned tool's z levelled (#142's push goes straight into the fridge).
 
 --current: the offset the planned grasp already had (the parameter's value when it was planned);
 the printed parameter is it plus what this float measured.
@@ -34,8 +37,7 @@ the printed parameter is it plus what this float measured.
         capabilities/fridge_peering_mode/tools/float_offset.py can \\
         --floated=-0.0684,0.4761,-3.0946,-1.0078,-0.1024,0.2579,1.6276 \\
         --planned=-0.0486,0.4603,3.0551,-0.9849,-0.4361,0.2512,2.0743
-    ... float_offset.py cup --floated /tmp/jogw/jog4 --model /tmp/fpm_model/<stamp>.json \\
-        --item cup_1
+    ... float_offset.py cup --floated /tmp/jogw/jog4.npz --handle handle.json
 """
 
 from __future__ import annotations
@@ -60,9 +62,12 @@ from fridge_peering_mode.obstacles import front_axes  # noqa: E402
 
 URDF = PKG / "test" / "gen_1_5_arm.urdf"  # the robot's model (the driver's /arm/robot_description)
 TOOL = "arm_tool_frame"
-STILL_RAD = 0.002  # a sample within this of the last one (every joint) is the arm at rest
-STILL_S = 0.5  # the rest at the end at least this long, else a warning
-REST_REF = 10  # the rest measured from the median of the last samples (one noisy one moves it not)
+STILL_RAD = 0.002  # a sample within this of its stretch's first (every joint) is the arm at rest
+STILL_S = 0.5  # the chosen stretch shorter than this is warned
+LIST_S = 5.0  # the stretches at least this long are listed
+NEAR_HOME_M = 0.15  # the chosen pose's tool this near home's: warned
+# node.py's home_joints_rad (the driver's home preset as the shelf view uses it)
+HOME_Q = (0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785)
 PARAM = {"can": "grab_can_scene_offset_m", "cup": "grab_cup_scene_offset_m"}
 AXES = {"can": (("in", "out"), ("left", "right"), ("up", "down")),
         "cup": (("up", "down"), ("left", "right"), ("out", "in"))}  # fmt: skip
@@ -146,6 +151,9 @@ def read_joints(spec) -> tuple[np.ndarray, np.ndarray]:
     p = Path(str(spec))
     if p.suffix == ".npz" and p.exists():
         z = np.load(p)
+        if "js" in z.files:  # the jog scripts' later layout: t and the seven joints per row
+            js = np.asarray(z["js"], dtype=float)
+            return js[:, 0], js[:, 1:8]
         return np.asarray(z["T"], dtype=float), np.asarray(z["Q"], dtype=float)
     if p.exists():
         return read_bag(p)
@@ -159,25 +167,76 @@ def wrap(d):
     return (np.asarray(d, dtype=float) + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def rest(T, Q, at=None, still_rad=STILL_RAD) -> tuple[np.ndarray, str]:
-    """(q, how): the sample nearest `at` s after the start, or the mean of the last still stretch
-    (every sample within still_rad, on every joint, of the median of the last REST_REF ones)."""
+def stretches(T, Q, still_rad=STILL_RAD) -> list[tuple[int, int]]:
+    """[(first, last)] sample indices of the still stretches, in order: each from a sample on while
+    every joint stays within still_rad of it."""
+    Q = np.asarray(Q, dtype=float)
+    out, k = [], 0
+    while k < len(Q):
+        off = np.max(np.abs(wrap(Q[k:] - Q[k])), axis=1)
+        moved = np.nonzero(off > still_rad)[0]
+        j = k + (int(moved[0]) if len(moved) else len(Q) - k) - 1
+        out.append((k, j))
+        k = j + 1
+    return out
+
+
+def rest(T, Q, at=None, still_rad=STILL_RAD, window=None, away=None) -> tuple[np.ndarray, str]:
+    """(q, how): the sample nearest `at` s after the start; the mean of the samples in `window`
+    (a, b) s after it; or the mean of the longest still stretch (stretches) for which away(q) is
+    true (all of them when none is or no `away` is given)."""
     T, Q = np.asarray(T, dtype=float), np.asarray(Q, dtype=float)
+    s = T - T[0]
     if at is not None:
-        k = int(np.argmin(np.abs(T - T[0] - float(at))))
-        return Q[k], f"the sample at {T[k] - T[0]:.2f} s"
-    ref = Q[-1] + np.median(wrap(Q[-REST_REF:] - Q[-1]), axis=0)
-    off = np.max(np.abs(wrap(Q - ref)), axis=1)
-    k = len(Q)
-    while k > 0 and off[k - 1] <= still_rad:
-        k -= 1
-    k = min(k, len(Q) - 1)
-    q = Q[-1] + np.mean(wrap(Q[k:] - Q[-1]), axis=0)
-    dur = float(T[-1] - T[k])
-    how = f"the mean of the last {len(Q) - k} samples ({dur:.2f} s still, {still_rad} rad)"
+        k = int(np.argmin(np.abs(s - float(at))))
+        return Q[k], f"the sample at {s[k]:.2f} s"
+    if window is not None:
+        a, b = (float(v) for v in window)
+        m = (s >= a) & (s <= b)
+        if not m.any():
+            raise ValueError(f"no samples in {a:g}..{b:g} s (the recording is {s[-1]:.1f} s)")
+        spread = float(np.max(np.abs(wrap(Q[m] - Q[m][0]))))
+        q = Q[m][0] + np.mean(wrap(Q[m] - Q[m][0]), axis=0)
+        how = f"the mean of {int(m.sum())} samples in {a:g}..{b:g} s"
+        if spread > still_rad:
+            how += f" -- WARNING: the arm moved {spread:.4f} rad in it"
+        return q, how
+    st = stretches(T, Q, still_rad)
+    if away is not None:
+        st = [ij for ij in st if s[ij[1]] - s[ij[0]] < STILL_S or away(Q[ij[0]])] or st
+    i, j = max(st, key=lambda ij: (s[ij[1]] - s[ij[0]], ij[1]))
+    q = Q[i] + np.mean(wrap(Q[i : j + 1] - Q[i]), axis=0)
+    dur = float(s[j] - s[i])
+    how = (f"the mean of the longest still stretch, {s[i]:.1f}-{s[j]:.1f} s ({dur:.1f} s, "
+           f"{j - i + 1} samples, {still_rad} rad)")  # fmt: skip
     if len(Q) > 1 and dur < STILL_S:
-        how += f" -- WARNING: still for less than {STILL_S} s at the end"
+        how += f" -- WARNING: still for less than {STILL_S} s"
     return q, how
+
+
+def listed(T, Q, chain, still_rad=STILL_RAD) -> list[str]:
+    """One line per still stretch of at least STILL_S: its times and its tool point."""
+    s = np.asarray(T, dtype=float) - float(T[0])
+    out = []
+    for i, j in stretches(T, Q, still_rad):
+        if s[j] - s[i] >= LIST_S:
+            p = tool_pose(chain, Q[i])[:3, 3]
+            out.append(f"  still {s[i]:7.1f}-{s[j]:7.1f} s ({s[j] - s[i]:5.1f} s): tool at "
+                       f"{np.round(p, 3).tolist()}")  # fmt: skip
+    return out
+
+
+def home_distance(chain, q, home=HOME_Q) -> float:
+    return float(np.linalg.norm(tool_pose(chain, q)[:3, 3] - tool_pose(chain, home)[:3, 3]))
+
+
+def near_home(chain, q, home=HOME_Q) -> str:
+    """'' or a warning: the tool within NEAR_HOME_M of home's."""
+    d = home_distance(chain, q, home)
+    if d < NEAR_HOME_M:
+        return (f"WARNING: this pose's tool is {d * 100:.0f} cm from home's: the arm sent home, "
+                f"not the demonstration? (--window a,b picks the stretch)")  # fmt: skip
+    return ""
 
 
 # ------------------------------------------------------------------ poses and frames
@@ -272,13 +331,15 @@ def run(argv=None) -> list:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("item", choices=sorted(PARAM))
     ap.add_argument("--floated", required=True, help="bag dir/.db3, .npz, or 7 joint angles")
-    ap.add_argument("--at", type=float, help="s after the recording's start (default: the rest)")
+    ap.add_argument("--at", type=float, help="s after the recording's start")
+    ap.add_argument("--window", help="a,b: s after the start (default: the longest rest)")
     ap.add_argument("--still-rad", type=float, default=STILL_RAD)
+    ap.add_argument("--home", help="the home pose's 7 joints (default node.py's home_joints_rad)")
     ap.add_argument("--planned", help="the planned grasp's 7 joint angles")
     ap.add_argument("--handle", help="the cup: drinking's Handle JSON (text or file)")
     ap.add_argument("--model", help="the scan's model JSON (/tmp/fpm_model/<stamp>.json)")
     ap.add_argument("--item", help="the cup's item_id in --model")
-    ap.add_argument("--grasp", choices=["pre", "inside_top", "both"], default="both")
+    ap.add_argument("--grasp", choices=["pre", "inside_top", "both"], default="inside_top")
     ap.add_argument("--normal", help="the can: the fridge's normal (x,y,z, arm frame)")
     ap.add_argument("--current", help="the parameter's value when the grasp was planned")
     ap.add_argument("--urdf", default=str(URDF))
@@ -286,10 +347,17 @@ def run(argv=None) -> list:
 
     chain = tool_chain(a.urdf)
     T, Q = read_joints(a.floated)
-    q, how = rest(T, Q, a.at, a.still_rad)
+    home = _floats(a.home) if a.home else HOME_Q
+    q, how = rest(T, Q, a.at, a.still_rad, _floats(a.window) if a.window else None,
+                  lambda q: home_distance(chain, q, home) >= NEAR_HOME_M)  # fmt: skip
     Tf = tool_pose(chain, q)
-    out = [f"floated: {how}: joints {np.round(q, 4).tolist()}",
-           f"         tool ({TOOL}) at {np.round(Tf[:3, 3], 4).tolist()}"]  # fmt: skip
+    out = listed(T, Q, chain, a.still_rad) if len(Q) > 1 else []
+    out += [f"floated: {how}: joints {np.round(q, 4).tolist()}",
+            f"         tool ({TOOL}) at {np.round(Tf[:3, 3], 4).tolist()}, approach (z) "
+            f"{np.round(Tf[:3, 2], 3).tolist()}"]  # fmt: skip
+    warn = near_home(chain, q, home)
+    if warn:
+        out.append(warn)
     current = _floats(a.current) if a.current else None
     Tp = tool_pose(chain, _floats(a.planned)) if a.planned else None
     if Tp is not None:

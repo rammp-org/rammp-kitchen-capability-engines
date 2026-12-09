@@ -501,8 +501,13 @@ PARAMS = {
     # The cup's float-demo correction (tools/float_offset.py): up, left, out of the handle's
     # window (m, its frame), moving the handle, the cup and the fridge's model together as the
     # can's grab_can_scene_offset_m does. The grab pipeline's move ends grab_cup_look_back_m (m)
-    # further out than drinking's pre (strategies/cup.py pre_look), where the wrist camera looks
-    "grab_cup_scene_offset_m": [0.0, 0.0, 0.0],
+    # further out than drinking's pre (strategies/cup.py pre_look), where the wrist camera looks.
+    # snorlax 12-09 jog4 (Alex jogged to where opening the fingers locks them in the handle:
+    # drinking's inside_top): 0.8 cm up, 1.1 cm right, 0.5 cm in of inside_top on the handle
+    # measured from that run's last look (its window fitted on the wrist image; no depth or masks
+    # were saved), moved by the chair's 1.4 cm back-out (odometry). Uncertain: out +-3 cm (the
+    # window's range), up and left +-1.5 cm (odometry's yaw: 1.2 cm more right with it)
+    "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],
     "grab_cup_look_back_m": 0.05,
 }
 

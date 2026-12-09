@@ -138,12 +138,36 @@ def test_a_bag_is_read_without_ros_and_its_end_rest_is_the_floated_pose(tmp_path
     assert out[-1] == "grab_can_scene_offset_m: [0.001, -0.023, -0.021]"
 
 
+def test_the_demonstration_not_home_however_long_the_arm_rests_at_home(tmp_path):
+    """jog4 (snorlax 12-09): 120 s at home before, the demonstration's final pose 90 s, home again
+    at the end. The longest rest away from home is the demonstration's; --window picks another,
+    warned when it is home."""
+    T = np.arange(0.0, 60.0, 0.05)
+    home, demo = np.asarray(fo.HOME_Q), np.asarray(FLOATED)
+    Q = np.where(((T < 25.0) | (T >= 45.0))[:, None], home, demo)  # home 25 s, the demo 20 s, home
+    ramp = (T >= 25.0) & (T < 27.0)
+    Q[ramp] = home + ((T[ramp] - 25.0) / 2.0)[:, None] * (demo - home)
+    np.savez(tmp_path / "jog.npz", js=np.c_[T + 1.79e9, Q], odom=np.zeros((3, 4)))
+    out = fo.run(["can", f"--floated={tmp_path / 'jog.npz'}", f"--planned={csv(PLANNED)}"])
+    text = "\n".join(out)
+    assert "the longest still stretch, 27.0-45.0 s" in text and "WARNING" not in text
+    assert out[-1] == "grab_can_scene_offset_m: [0.001, -0.023, -0.021]"
+    assert sum(line.startswith("  still ") for line in out) == 3  # the stretches over 5 s listed
+    out = fo.run(["can", f"--floated={tmp_path / 'jog.npz'}", f"--planned={csv(PLANNED)}",
+                  "--window=50,59"])  # fmt: skip
+    assert any("WARNING: this pose's tool is 0 cm from home's" in line for line in out)
+
+
 def test_an_npz_and_a_sample_at_a_time(tmp_path):
     T, Q = floated_recording()
     np.savez(tmp_path / "jog.npz", T=T, Q=Q)
     Tn, Qn = fo.read_joints(tmp_path / "jog.npz")
     q, how = fo.rest(Tn, Qn, at=5.0)
     assert np.allclose(q, Q[250]) and "5.00 s" in how
+    q, how = fo.rest(Tn, Qn, window=(10.5, 11.5))
+    assert np.max(np.abs(q - FLOATED)) < 2e-4 and "WARNING" not in how
+    _, how = fo.rest(Tn, Qn, window=(2.0, 4.0))
+    assert "WARNING: the arm moved" in how
 
 
 def test_a_recording_that_ends_moving_is_warned():
@@ -184,7 +208,7 @@ def test_the_cups_offset_is_in_its_handles_frame_and_lands_the_grasp_on_the_floa
     off = [0.012, -0.03, 0.006]  # 1.2 cm up, 3 cm right, 6 mm out of the window
     c, front, p, R, q = handle_and_floated(off)
     (tmp_path / "h.json").write_text(json.dumps({"handle": {"p": p.tolist(), "R": R.tolist()}}))
-    out = fo.run(["cup", f"--floated={csv(q)}", f"--handle={tmp_path / 'h.json'}"])
+    out = fo.run(["cup", f"--floated={csv(q)}", f"--handle={tmp_path / 'h.json'}", "--grasp=both"])
     text = "\n".join(out)
     assert "[inside_top] the floated tool is 1.2 cm up, 3.0 cm right, 0.6 cm out" in text
     assert "[inside_top] grab_cup_scene_offset_m: [0.012, -0.03, 0.006]" in text
