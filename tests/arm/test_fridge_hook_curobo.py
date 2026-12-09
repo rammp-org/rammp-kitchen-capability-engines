@@ -689,7 +689,7 @@ def test_an_executed_close_logs_how_long_the_user_waited_still(fridge, capsys):
     assert close_door.run(arm, planner, True, goal_t0=t0)
     assert close_door.LAST_STILL_S >= 2.0
     out = capsys.readouterr().out
-    assert "s from the goal until the arm moves: re-detect" in out and "plan search" in out
+    assert "s from the goal until the arm moves: scene look" in out and "plan search" in out
 
 
 @pytest.mark.parametrize("where", ["route", "push", "back-out"])

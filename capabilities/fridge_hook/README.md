@@ -141,9 +141,28 @@ action's cancel and the search's time limits every 50 ms and kills the worker
 on either. The worker never calls the action's checkpoint: it reads the ROS
 goal handle, which a forked copy of the node must not touch.
 
+The wheelchair may be moved by hand between the open and the close, which moves
+the fridge in the arm's frame. Before it plans, the close measures that move with
+the scene camera and carries the door file by it (`relocalize.py`, goal setting
+`relocalize`, default true). When an executed open ends it keeps one scene frame.
+At the close, both frames get `close_base`'s look: vertical planes, the open door
+and the cabinet front. The move between the two looks, taken in the fridge's own
+frame, is laid onto the door file. The scene camera's tf is several degrees off
+the arm's (December 9: its cabinet front 9–11° turned from the door file's), and
+that error drops out of a move measured this way. The two looks run in forked
+children at once, about 2.5 s offline. A move over 0.8 m or 20°, or a door angle
+changed by more than 15°, is refused.
+
+Until December 9 the close re-detected the fridge with the wrist camera, SAM 3
+and ICP. Holding the container, the wrist sees the container. On December 9 at
+20:13 it put the fridge 14 cm sideways and 6° turned when the chair hadn't
+moved, and the close planned against the wrong door. It also took 14–27 s. The
+orchestrator's fridge box isn't used to crop the look: the open door swings
+outside it, and cropping to it cut the cabinet front and gave a wrong move.
+
 An executed close logs how long the arm stood still from the goal to its first
 motion (the base's drive or the arm's), and where that time went: the
-re-detect, the plan search and the rest (`still 12.3 s from the goal until the arm moves: ...`).
+scene look, the plan search and the rest (`still 12.3 s from the goal until the arm moves: ...`).
 
 A close that stops short (a driver error, the e-stop, a force limit) says where
 it stopped, in its log and in the action's error (`close_stop` in the payload):

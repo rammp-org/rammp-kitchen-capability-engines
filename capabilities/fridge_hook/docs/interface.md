@@ -17,6 +17,8 @@ button. The two close buttons are `close` and `close_base`.
 
 The fragment lists the topics and the ROS parameters accepted from Sheppy.
 The node reads aligned wrist RGB-D, queries SAM 3, and looks up the stamped
-camera transform into the arm mount. It uses the arm-driver and cuRobo
+camera transform into the arm mount. The close and `close_base` read the scene
+camera's aligned RGB-D: the close measures the wheelchair's move since the open
+with it. It uses the arm-driver and cuRobo
 interfaces through the capability engine. Its live diagnostics are optional.
 See the [README](../README.md) for the default settings and recovery behavior.

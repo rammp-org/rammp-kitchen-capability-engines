@@ -365,7 +365,7 @@ class DriveFlow(Flow):
         scope = load(
             NODE,
             UI_NAMES,
-            UI_METHODS | {"execute", "_execute", "_execute_action", "_let_go_error"},
+            UI_METHODS | {"execute", "_execute", "_execute_action", "_let_go_error", "_scene_camera"},
             **{k: v for k, v in self.scope.items() if k != "__builtins__"},
         )
         from fridge_hook._door import timing
@@ -419,6 +419,9 @@ class DriveFlow(Flow):
             camera_frame="",
             sam3_prompts=(),
             sam3_threshold=0.5,
+            scene_color_topic="/scene_camera/color/image_raw",
+            scene_camera_info_topic="/scene_camera/color/camera_info",
+            scene_depth_topic="/scene_camera/depth/image_rect_raw",
         )
         node._go_to_start = lambda ctx, execute, speed, note, step: OK
         node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
@@ -669,6 +672,51 @@ def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
     f.node.world_state_snapshot = {}
     f.press("close_door")
     assert [r["world_holding"] for r in runs] == ["tupperware_1", None]
+
+
+@pytest.mark.parametrize("relocalize", [True, False])
+def test_the_close_measures_the_chairs_move_with_the_scene_camera(relocalize):
+    # holding, the wrist sees the container: the close gets the scene camera (close_base's), on the scene topics
+    f = DriveFlow(0.0)
+    scope = f.node._execute_action.__globals__
+    made, runs, run = [], [], f.close_door.run
+
+    def camera(node, *topics, **k):  # the wrist camera (its run log's frames) is made too, on detect_topics (none here)
+        if topics[0].startswith("/scene"):
+            made.append(topics)
+            return ("scene camera", topics)
+        return None
+
+    scope["WristCamera"] = camera
+    f.close_door.run = lambda *a, **k: runs.append(k) or run(*a, **k)
+    f.close_door.GOAL_SETTINGS = ("relocalize",)
+    f.gripper = HOLDING
+    f.node.execute("close", {"execute": True, "drive_base": True, "relocalize": relocalize}, f.ctx)
+    if relocalize:
+        assert made == [
+            (
+                "/scene_camera/color/image_raw",
+                "/scene_camera/color/camera_info",
+                "/scene_camera/depth/image_rect_raw",
+                "base_link",
+                "",
+            )
+        ]
+        assert runs[0]["scene"] == ("scene camera", made[0])
+    else:
+        assert made == [] and runs[0]["scene"] is None
+
+
+def test_an_executed_open_keeps_its_reference_from_the_scene_camera():
+    f = OpenFlow()
+    scope = f.node._execute_action.__globals__
+    kept = []
+    scope["WristCamera"] = (
+        lambda node, *topics, **k: ("scene camera", topics[0]) if topics[0].startswith("/scene") else None
+    )
+    scope["relocalize"] = types.SimpleNamespace(capture_reference=kept.append)
+    assert f.node.execute("open", {"execute": True}, f.ctx)["executed"] is True
+    assert kept == [("scene camera", "/scene_camera/color/image_raw")]
 
 
 def test_the_gripper_decides_when_the_world_state_disagrees():

@@ -1348,15 +1348,7 @@ class Capability(CapabilityEngine):
         ctx.checkpoint()
         if self._fk is None:
             self._fk = Chain(self.arm.robot_description())
-        camera = WristCamera(
-            self,
-            self.cfg["scene_color_topic"],
-            self.cfg["scene_camera_info_topic"],
-            self.cfg["scene_depth_topic"],
-            rammp_arm.FRAME,
-            "",
-            checkpoint=ctx.checkpoint,
-        )
+        camera = self._scene_camera(ctx)
         dc.set_output(self.get_logger().info)
         try:
             report = base_close.run(self, ctx, self._fk, camera, execute, container=container, **settings)
@@ -1372,6 +1364,19 @@ class Capability(CapabilityEngine):
         finally:
             dc.set_output(None)
         return {**report, "note": note}
+
+    def _scene_camera(self, ctx):
+        """The scene RGB-D camera, for this action only (its subscriptions end with it): close_base's look, and the
+        close's measure of the wheelchair's move since the open (relocalize)."""
+        return WristCamera(
+            self,
+            self.cfg["scene_color_topic"],
+            self.cfg["scene_camera_info_topic"],
+            self.cfg["scene_depth_topic"],
+            rammp_arm.FRAME,
+            "",
+            checkpoint=ctx.checkpoint,
+        )
 
     def _execute(self, action_id, params, ctx):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
@@ -1666,8 +1671,8 @@ class Capability(CapabilityEngine):
                     predictive=fast and may_dock and docking_requested and not guidance_requested,
                     on_contact=None if self.mock else self._open_contact,  # the mock has no driver to ask
                 )
-                if ok and execute:  # the door file is true now: the view the close re-detects the fridge against
-                    relocalize.capture_reference(self.arm)
+                if ok and execute:  # the door file is true now: the scene frame the close measures the move from
+                    relocalize.capture_reference(self._scene_camera(ctx))
                 if ok and push_open.NEXT_STEP:  # the wheelchair move it asks for, where the goal was sent
                     ctx.progress(action_id, 1.0, push_open.NEXT_STEP)
                     note = f"{note}. {push_open.NEXT_STEP}" if note else push_open.NEXT_STEP
@@ -1683,6 +1688,8 @@ class Capability(CapabilityEngine):
                     drive_chair=drive_chair,
                     pushing=partial(self._contact_expected, execute, "close"),
                     goal_t0=goal_t0,
+                    # the scene camera measures the wheelchair's move since the open (the wrist sees the container)
+                    scene=self._scene_camera(ctx) if settings.get("relocalize", True) else None,
                     world_holding=((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get(
                         "holding"
                     ),

@@ -63,8 +63,8 @@ GOAL_SETTINGS = {
     "chair_back": None,  # how far the chair is moved back (m, - forward); 0: not moved; None: the plan picks it
     "close_to_deg": F.CLOSE_TO_DEG,  # swing the door shut until it is open this far (deg)
     "chair_moved": False,  # the chair has been moved as the plan asked: required to execute with a move
-    # re-detect the fridge first (relocalize.py): the door file carried by the wheelchair's move since the open, as the
-    # wrist camera measures it. False: the door file as the open left it, shifted only by the move the plan asked for
+    # measure the wheelchair's move since the open first (relocalize.py, with the scene camera) and carry the door file
+    # by it. False: the door file as the open left it, shifted only by the move the plan asked for
     "relocalize": True,
 }
 TRIED = []  # the last close's push starts planned by cuRobo: [(move, radius, z, yaw, via, outcome)] -- for the logs
@@ -1181,6 +1181,7 @@ def run(
     pushing=contextlib.nullcontext,
     world_holding=None,
     goal_t0=None,
+    scene=None,
     **settings,
 ):
     """The close as the node runs it, logged to RUNS_DIR/<time>_close. `planner`: this action's planning.Planner.
@@ -1189,11 +1190,13 @@ def run(
     door file; an execute goal with chair_moved uses the saved one. `drive_chair` (the goal's drive_base): an execute
     goal drives the chair itself instead of needing `chair_moved`. `world_holding`: what the orchestrator's world state
     says the gripper holds (logged against the gripper, which picks the strategy). `goal_t0` (time.monotonic()): when
-    the goal arrived (the node's); None: now. Returns True when it finished (or the dry run passed); raises Refused."""
+    the goal arrived (the node's); None: now. `scene`: the scene camera (perception.WristCamera on its topics), which
+    measures the wheelchair's move since the open (relocalize); None: the door file as it is. Returns True when it
+    finished (or the dry run passed); raises Refused."""
     global LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY, LAST_STILL_S, LAST_STOP
     LAST_CHAIR_BACK, LAST_INFO, LAST_STRATEGY, LAST_STILL_S, LAST_STOP = None, None, None, None, None
     t_goal = time.monotonic() if goal_t0 is None else float(goal_t0)
-    spent = {}  # where the time before the first motion went (s): the re-detect, the plan search
+    spent = {}  # where the time before the first motion went (s): the scene look, the plan search
     LAST_MOVE_WHY.clear()
     TRIED.clear()
     GEOMETRY_CACHE.clear()
@@ -1211,8 +1214,12 @@ def run(
         # where the fridge is now: the wheelchair may have been moved by hand since the open. In memory only (the door
         # file and the open's reference frame stay a pair); None: no reference, the door file as before
         t_look = time.monotonic()
-        door, measured = relocalize.relocalize(ai, door) if settings.get("relocalize", True) else (door, None)
-        spent["re-detect"] = time.monotonic() - t_look
+        door, measured = (
+            relocalize.relocalize(scene, door, poll=planner.checkpoint)
+            if settings.get("relocalize", True)
+            else (door, None)
+        )
+        spent["scene look"] = time.monotonic() - t_look
         deg = settings["door_deg"] if settings.get("door_deg") is not None else door["door_open_deg"]
         if float(deg) <= close_to_deg:
             # The close swings the door from where it is to close_to_deg: from at or under it there is nothing to push,
@@ -1253,7 +1260,7 @@ def run(
             chair_back = float(door["close_chair_back"])
             say(
                 f"the wheelchair was moved {how_moved(chair_back)}, as the last close plan asked"
-                + (" (where it really went: re-detected above)" if measured is not None else "")
+                + (" (where it really went: measured above)" if measured is not None else "")
             )
         moves = F.CLOSE_CHAIR_MOVES_M if chair_back is None else (float(chair_back),)
         # with the chair already moved (chair_moved), the door is where the move put it: no move left to make
@@ -1315,7 +1322,7 @@ def run(
         try:
             for move in moves:
                 t_move = time.monotonic()
-                # re-detected after the move: the measured move is in the door already, the planned one isn't added
+                # measured after the move: the measured move is in the door already, the planned one isn't added
                 shift = (
                     np.zeros(2) if moved_already and measured is not None else np.asarray(chair_back_dir, float) * move
                 )
