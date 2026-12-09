@@ -335,6 +335,10 @@ PARAMS = {
     # retreat uses
     "approach_enabled": True,
     "approach_chair": True,
+    # the drive-in's 0.15 m/s cap, slow-down and stops at the pre-grasp distance and short of
+    # contact; False: the stick drives the chair exactly as in normal operation and the user stops
+    # it (Grab offered once the chair is still within the grab's reach)
+    "approach_drive_limits": False,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,

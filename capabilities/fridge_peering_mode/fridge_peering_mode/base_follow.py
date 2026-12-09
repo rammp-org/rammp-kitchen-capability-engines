@@ -448,6 +448,7 @@ def params_from(cfg) -> ap.ApproachParams:
         reach_max=float(cfg["approach_reach_max_m"]),
         blend=float(cfg["approach_blend_m"]),
         base_enabled=bool(cfg["approach_chair"]),
+        drive_limits=bool(cfg["approach_drive_limits"]),
         base_speed=float(cfg["approach_base_speed_mps"]),
         base_accel=float(cfg["approach_base_accel_mps2"]),
         base_max=float(cfg["approach_base_max_m"]),
@@ -1095,7 +1096,10 @@ class ApproachViews:
             if self.p.base_enabled:
                 # 5 the drive-in: the arm holds its joints and rides with the chair; the stick
                 # drives the chair as in ENABLED, up to the pre-grasp distance
-                f2 = ap.ChairDrive(self._odom_now()[0], b_contact, b_goal, tol, b_need=b_need)
+                f2 = ap.ChairDrive(
+                    self._odom_now()[0], b_contact, b_goal, tol, b_need=b_need,
+                    limits=self.p.drive_limits,
+                )
                 out = self.drive_in(f2, item)
                 b = f2.chair_progress()
             else:  # approach_chair off: the grab reaches from here (_window): straight to it

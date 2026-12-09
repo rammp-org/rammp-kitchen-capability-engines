@@ -629,6 +629,29 @@ def test_drive_in_back_brakes_to_where_it_started():
     assert d.tick(0.05, (0.0, -1.0), 0, (0.0, 0.0, 0.0), 0.0).v == 0.0  # home: nothing
 
 
+@pytest.mark.parametrize("profile, y", [(0, 1.0), (2, 1.0), (1, 0.4), (0, -1.0), (2, -0.6)])
+def test_drive_in_without_limits_drives_exactly_as_enabled(profile, y):
+    # approach_drive_limits false (snorlax 12-08 night): no cap, no fence, no braking home
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.06, 0.10, 0.03, b_need=0.02, limits=False)
+    d.tick(0.05, (0.0, 0.0), profile, (0.05, 0.0, 0.0), 0.0)  # at the contact fence's margin
+    d.v_meas = 0.0
+    tk = d.tick(0.05, (0.0, y), profile, (0.05, 0.0, 0.0), 0.0)
+    assert tk.v == pytest.approx(ap.stick_twist(0.0, y, profile)[0], abs=1e-12)
+    assert not tk.at_fence and tk.closer == 0.0
+
+
+def test_drive_in_without_limits_is_ready_once_still_where_the_grab_reaches():
+    d = ap.ChairDrive((0.0, 0.0, 0.0), 0.40, 0.20, 0.03, b_need=0.08, limits=False)
+    for b, ready in ((0.05, False), (0.09, True), (0.30, True)):  # short of b_need: never
+        d.v_meas = 0.0
+        tk = d.tick(0.05, (0.0, 0.0), 0, (b, 0.0, 0.0), 0.0)
+        d.v_meas = 0.0
+        tk = d.tick(0.05, (0.0, 0.0), 0, (b, 0.0, 0.0), 0.0)
+        assert tk.ready is ready, b
+    d.v_meas = 0.0
+    assert not d.tick(0.05, (0.0, 1.0), 0, (0.30, 0.0, 0.0), 0.0).ready  # driving: not ready
+
+
 def test_ride_check_finds_where_the_held_arm_meets_the_fridge():
     def clearance(q, b):
         return 0.10 - b, "the gripper vs the shelf"

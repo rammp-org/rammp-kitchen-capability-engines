@@ -87,6 +87,9 @@ class ApproachParams:
     reach_max: float = 0.68  # the arm never reaches further than this
     blend: float = 0.05  # the chair starts this far before the hand-off
     base_enabled: bool = True
+    # the drive-in's cap, slow-down and fences (False: the stick drives the chair as in normal
+    # operation, the user stops it; snorlax 12-08 night, Alex: the limits spoil the drive)
+    drive_limits: bool = False
     base_speed: float = 0.15  # m/s, the chair's at most (chair_fence caps it near a fence)
     base_accel: float = 0.08  # m/s^2, its commanded ramp
     base_max: float = 0.40  # m, the chair never drives further than this from where it started
@@ -582,6 +585,7 @@ class ChairDrive:
     b0: float = 0.0
     trace: list = field(default_factory=list)  # (t, b, v_cmd, to_go)
     b_need: float = 0.0  # the grab reaches from here on: never ready before
+    limits: bool = True  # False: the stick's speed as in ENABLED, both ways, no fence (ready once still from b_need on)
 
     def __post_init__(self):
         self.fwd0 = np.array([math.cos(self.odom0[2]), math.sin(self.odom0[2])])
@@ -638,7 +642,9 @@ class ChairDrive:
         self.sent = [(t, v) for t, v in self.sent if t >= self.t - max(window, cf.IN_FLIGHT_S)]
         in_flight = max([v for t, v in self.sent if t >= self.t - window] + [abs(self.v_meas)])
         fence = math.inf  # the fences' command (contact's and the pre-grasp distance's)
-        if want > 0.0 and self.fenced:
+        if not self.limits:
+            v = want  # normal operation: the user drives and stops the chair
+        elif want > 0.0 and self.fenced:
             v = 0.0  # stopped at a fence: no creeping on (the stick let go and pushed again may)
         elif want > 0.0:
             # contact MARGIN_COLLISION_M short of b_stop, and the pre-grasp distance: a hard stop
@@ -673,10 +679,10 @@ class ChairDrive:
         # (from b_need on: its planned move to the pre-grasp covers the rest)
         ready = still and (
             b >= max(self.b_ready - self.ready_tol, self.b_need)
-            or (self.stopped_at_fence and b >= self.b_need)
+            or ((self.stopped_at_fence or not self.limits) and b >= self.b_need)
         )
         at_fence = self.stopped_at_fence and v == 0.0 and not ready
-        closer = self.closer(odom_age) if v == 0.0 and (ready or at_fence) else 0.0
+        closer = self.closer(odom_age) if self.limits and v == 0.0 and (ready or at_fence) else 0.0
         chair = "forward" if v > 0 else ("back" if v < 0 else "")
         self.trace.append((self.t, b, v, to_go))
         return DriveTick(v, b, to_go, ready, at_fence, chair, closer)
