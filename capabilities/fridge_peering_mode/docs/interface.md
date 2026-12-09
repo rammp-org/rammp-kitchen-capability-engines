@@ -337,8 +337,8 @@ Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach 
 Grab (`shelf_grab.py`), grab_mode "grasp" (the default): a can or a cup is grabbed by grab_container's `grab_can`
 (PR #142: cuRobo to the pre-grasp as a joint goal, a streamed straight push with a 12 N stop, the fingers rolled for a
 side grip, a gentle bounded close, a streamed raise), a food container by microwave_grab's take-out (PR #146: cuRobo to
-a pre-grasp on the line in, the straight line in with its last 10 cm in joint impedance, the close over and under the
-brim, a short lift), with the shelf standing in for the oven's glass. Both end holding the item lifted in the fridge,
+a pre-grasp on the line in, the gripper set on the way, the straight line in under position control (#146's validated
+Gen 1.5 setting), the close over and under the brim, a short lift), with the shelf standing in for the oven's glass. Both end holding the item lifted in the fridge,
 for the joystick's retreat: neither goes home. grab_mode "view": the camera stops level in front of the item,
 `grab_standoff_m` from its face. `grab_execute` false: the grab is planned and logged, nothing moves.
 
@@ -386,9 +386,9 @@ the expected box, .png and .json.
 | `grab_headroom_margin_m`     | `0.01`              |
 | `grab_shelf_thickness_m`     | `0.02`              |
 | `grab_curobo_shelf_clear_m`  | `0.02`              |
-| `grab_brim_height_m`         | `0.059`             |
+| `grab_brim_height_m`         | `0.060`             |
 | `grab_brim_tol_m`            | `0.04`              |
-| `grab_container_depth_m`     | `-0.015`            |
+| `grab_container_depth_m`     | `-0.025`            |
 | `grab_container_pitch_deg`   | `20.0`              |
 | `grab_container_grip_open`   | `0.5`               |
 | `grab_container_reach_in_m`  | `0.3`               |

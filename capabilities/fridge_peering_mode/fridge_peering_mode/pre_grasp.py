@@ -1,5 +1,6 @@
 """The can's pre-grasp search, run in a child Python by shelf_grab.presolve_pres (a GIL of its
-own: in the node #142's least_squares IK took 44-47 s, docs/shelf_view.md "Grab").
+own: in the node #142's least_squares IK took 44-47 s, docs/shelf_view.md "Grab"; #160 solves
+all seeds in one batch).
 
 For each of #142's pre-grasp stand-offs: every IK solution its nearest_pre would consider (the same
 seeds round the arm's joints, J2 at most PRE_J2_MAX_DEG, within PRE_MAX_CHANGE_DEG), nearest first,
@@ -199,27 +200,30 @@ def clearance(spheres: Spheres, q, boxes) -> tuple:
 def candidates(grasp, model, pre, quat, q_ref, free_j7=True, rng=None) -> list:
     """Every IK solution (joints, largest change rad) for the tool at (pre, quat) that #142's
     ik_near would consider from `q_ref` (its seeds, PRE_LIMIT_DEG, J2 at most PRE_J2_MAX_DEG),
-    nearest first, one per DEDUP_RAD; the short way round on the free joints."""
+    nearest first, one per DEDUP_RAD; the short way round on the free joints. All seeds solved
+    in one batch (#160's _ik_many: one numpy pass per step for all of them)."""
     rng = np.random.default_rng(0) if rng is None else rng
     hi = np.radians(np.asarray(grasp.PRE_LIMIT_DEG, float))
     lo = -hi
     hi = hi.copy()
     hi[1] = min(hi[1], np.radians(float(grasp.PRE_J2_MAX_DEG)))
     q_ref = np.asarray(q_ref, dtype=float)
-    R = Rotation.from_quat(quat)
-    seeds, found = int(grasp.PRE_SEEDS), []
-    for k in range(seeds):
-        if k == 0:
-            seed = q_ref
-        elif k < seeds * 2 // 3:
-            seed = q_ref + rng.normal(0.0, 0.6, 7)
+    seeds = [q_ref]
+    n = int(grasp.PRE_SEEDS)
+    for k in range(1, n):
+        if k < n * 2 // 3:
+            seeds.append(q_ref + rng.normal(0.0, 0.6, 7))
         else:
-            seed = rng.uniform(
-                np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
+            seeds.append(
+                rng.uniform(
+                    np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
+                )
             )
-        q = grasp._ik(model, np.asarray(pre, float), R, seed, lo, hi)
-        if q is None:
-            continue
+    qs, ok = grasp._ik_many(
+        model, np.asarray(pre, float), Rotation.from_quat(quat), np.array(seeds), lo, hi
+    )
+    found = []
+    for q in qs[ok]:
         q = q_ref + grasp._wrap(q - q_ref)
         dq = np.abs(q - q_ref)
         change = float(np.max(dq[:6] if free_j7 else dq))
@@ -289,7 +293,7 @@ def wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min
                 stream.FilletPath(p_grasp, None, p_grasp + np.array([0.0, 0.0, h])),
                 R,
                 lambda: None,
-                speed=grasp.STREAM_SPEED_SCALE * grasp.STREAM_RAISE_SPEED_MPS,
+                speed=grasp.STREAM_SPEED_SCALE * grasp.HYBRID_RAISE_SPEED_MPS,
                 rot_speed=stream.ROT_SPEED_RADPS,
             )
             why = path_ok(got.q)

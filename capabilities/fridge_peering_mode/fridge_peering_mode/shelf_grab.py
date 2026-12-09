@@ -11,8 +11,9 @@ library.
                     plan_cavity_take_out / run_take_out, the fridge's shelf standing in for the
                     oven's glass as in its cavity take-out: the tool brim_height_m over the shelf,
                     the hand pitched nose-down, the fingers half closed over and under the brim,
-                    the line in along the fridge's normal (position control, the last
-                    impedance_in in joint impedance), the close, the take_lift raise; the longest
+                    the line in along the fridge's normal (all of it in position control: #146
+                    552bebc's validated impedance_in 0, the gripper set on the way to the
+                    pre-grasp), the close, the take_lift raise; the longest
                     pre-grasp stand-off that plans whole. Its withdrawal is planned and checked
                     but not run (stop_after_lift): the grab ends holding after the lift.
 
@@ -104,9 +105,9 @@ PARAMS = {
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
-    "grab_brim_height_m": 0.059,
+    "grab_brim_height_m": 0.060,
     "grab_brim_tol_m": 0.04,
-    "grab_container_depth_m": -0.015,
+    "grab_container_depth_m": -0.025,
     "grab_container_pitch_deg": 20.0,
     "grab_container_grip_open": 0.5,
     "grab_container_reach_in_m": 0.30,
@@ -1098,7 +1099,8 @@ def take_out_cfg(cfg, check=None) -> dict:
 
     c = {
         "reach_in": float(cfg["grab_container_reach_in_m"]),
-        "impedance_in": 0.10,
+        # #146 552bebc's validated Gen 1.5 retrieval: the whole line in under position control
+        "impedance_in": 0.0,
         "grip_open": float(cfg["grab_container_grip_open"]),
         "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
         "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,

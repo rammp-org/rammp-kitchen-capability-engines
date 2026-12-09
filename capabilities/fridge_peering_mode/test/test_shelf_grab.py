@@ -111,7 +111,7 @@ def test_can_grasp_point_is_60pc_up_the_can_plus_the_chosen_depth_along_80_deg()
 
 def test_container_point_is_its_face_at_brim_height_over_its_shelf():
     p = sg.container_point(FOOD, FRONT, CFG)
-    assert to_front(FRONT, p) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.059])
+    assert to_front(FRONT, p) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.060])
 
 
 def test_from_the_scan_park_a_deep_item_is_past_the_reach_and_says_how_much_closer():
@@ -354,8 +354,8 @@ def test_a_container_runs_the_take_out_stopped_after_its_lift():
     assert names == ["grasp_pose", "standoffs", "check", "plan", "lift"]  # no withdrawal, no carry
     assert arm.events[1] == ("standoffs", 0.0)  # the joystick backs it out
     _, point, reach_in, depth, up, pitch, heading = arm.events[0]
-    assert to_front(FRONT, point) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.059])
-    assert (reach_in, depth, up, pitch) == (0.30, -0.015, 0.0, 20.0) and np.allclose(heading, N)
+    assert to_front(FRONT, point) == pytest.approx([FOOD.depth, FOOD.lateral, FOOD.bottom + 0.060])
+    assert (reach_in, depth, up, pitch) == (0.30, -0.025, 0.0, 20.0) and np.allclose(heading, N)
     assert out["lifted"] and out["withdrawal_planned_to"] == [0.7, 0, 0.3] and out["gripper"] == 0.7
     assert to.execute_withdrawal.__name__ == "execute_withdrawal"  # put back
     (checker,) = pm.checkers
@@ -367,7 +367,7 @@ def test_take_out_cfg_is_the_cavity_take_out_on_the_driver_api():
     assert c["straight_insertion"] and c["motion_speed_scale"] == 1.0 and c["grip_open"] == 0.5
     assert (
         c["take_lift"] == 0.02
-        and c["impedance_in"] == 0.10
+        and c["impedance_in"] == 0.0  # #146 552bebc: the line in all in position control
         and c["take_gains"]["kq"] == [400.0] * 7
     )
 

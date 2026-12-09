@@ -89,8 +89,10 @@ class Arm:
         self.q = np.asarray(q, float)
         return True
 
-    def execute_joint_trajectory(self, names, points, speed_scale=1.0, **kw):
+    def execute_joint_trajectory(self, names, points, speed_scale=1.0, gripper=None, **kw):
         points = list(points)
+        if gripper is not None:  # the fingers set on the way (#146 7e049d5)
+            self.gripper(gripper)
         self.moves.append(("trajectory", len(points), kw.get("control_mode")))
         self.q = np.asarray(points[-1][1], float)
         return types.SimpleNamespace(error_code=pm.SUCCESSFUL, error_string="")
@@ -244,9 +246,10 @@ def _intermediate(tool_model, q0, p1, R1, n=40):
     turn = Slerp([0.0, 1.0], Rotation.concatenate([R0, Rotation.from_matrix(R1)]))
     q = np.asarray(q0, dtype=float)
     for s in np.linspace(0.0, 1.0, n + 1)[1:]:
-        q = grasp._ik(tool_model, p0 + s * (p1 - p0), turn([s])[0], q, -hi, hi)
-        if q is None:
+        got, ok = grasp._ik_many(tool_model, p0 + s * (p1 - p0), turn([s])[0], q[None], -hi, hi)
+        if not ok[0]:
             return None
+        q = got[0]
     return q
 
 
