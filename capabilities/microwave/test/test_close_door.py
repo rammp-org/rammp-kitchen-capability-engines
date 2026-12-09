@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from capability_engine.arm_messages import Plan
+from capability_engine.arm_messages import GripperTarget, Plan
 
 from microwave import close_door as cd
 from microwave.kinematics import Chain
@@ -144,12 +144,13 @@ def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypa
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
     assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
-    assert arm.calls == [("reach", "close: above the door", {"gripper": 1.0})]
+    assert arm.calls == [("reach", "close: above the door", {"gripper": _MOVING_GRIP})]
 
 
-def _reach(fk, tmp_path, monkeypatch, answer):
+def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     """What cd.run's reach above the door asks of an arm with a planner, for a door open 90 deg: `answer(start,
-    goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own). The calls, in order."""
+    goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own, from VIEW). `q0`: where the arm
+    starts (default VIEW). The calls, in order."""
     monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
     cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
@@ -168,9 +169,20 @@ def _reach(fk, tmp_path, monkeypatch, answer):
         arm.q = np.asarray(points[-1][1], float)
         return SimpleNamespace(error_code=0, error_string="")
 
+    def to_start(ai, q, label, **kw):
+        arm.calls.append(("to start", label))
+        arm.q = np.asarray(q, float)
+        return True
+
+    monkeypatch.setattr(cd.dc, "checked_curobo_move", to_start)
     arm.execute_joint_trajectory = execute
-    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    if q0 is not None:
+        arm.q = np.asarray(q0, float)
+    assert cd.run(arm, fk, True, mock=True, **run_kw)  # mock: it ends once above the door
     return arm.calls, plan
+
+
+_MOVING_GRIP = GripperTarget(1.0, speed=cd.dc.GRIPPER_ON_THE_MOVE_SPEED)  # closing while the arm moves: slower
 
 
 def _as_plan(qs):
@@ -188,7 +200,7 @@ def test_the_reach_above_the_door_is_one_curobo_move_with_the_door_in_its_world(
     calls, _ = _reach(fk, tmp_path, monkeypatch, _direct)
     boxes = ["door_model_door", "door_model_handle", "door_model_body"]
     assert calls[0] == ("world", boxes) and calls[-1] == ("world", [])  # cuRobo plans round them; cleared after
-    assert sorted(calls[1:-1], key=str) == [("gripper", 1.0), ("run", 40, 0.3, {})]
+    assert sorted(calls[1:-1], key=str) == [("gripper", 1.0), ("run", 40, cd.dc.rammp_arm.GO_TO_SPEED_SCALE, {})]
 
 
 def _through_the_door(start, goal, plan):
@@ -207,7 +219,32 @@ def test_the_reach_goes_through_the_checked_ways_points_where_curobo_has_no_clea
     monkeypatch.setattr(cd.dc, "FREE_MOVE_MAX_SWING_RAD", np.pi)  # the free move's own checks pass that path
     calls, _ = _reach(fk, tmp_path, monkeypatch, answer)
     assert [c[0] for c in calls] == ["world", "world", "knots"]  # nothing run of cuRobo's; the door out of its world
-    assert calls[-1] == ("knots", cd.APPROACH_KNOTS, {"gripper": 1.0})
+    assert calls[-1] == ("knots", cd.APPROACH_KNOTS, {"gripper": _MOVING_GRIP})
+
+
+_HOME = np.asarray(VIEW, float) + np.radians([20.0, -30.0, 0.0, -20.0, 0.0, 30.0, 0.0])
+
+
+def test_planned_from_the_view_pose_the_reach_starts_where_the_arm_is(fk, tmp_path, monkeypatch):
+    """12-08, the user: skip the view pose. The way is planned from it; cuRobo's one move starts from here."""
+    starts = []
+
+    def answer(start, goal, plan):
+        starts.append(start)
+        np.testing.assert_allclose(goal, plan["way"][-1])  # the way planned from VIEW
+        return _direct(start, goal, plan)
+
+    calls, _ = _reach(fk, tmp_path, monkeypatch, answer, q0=_HOME, plan_from=VIEW)
+    np.testing.assert_allclose(starts[0], _HOME)
+    assert "to start" not in [c[0] for c in calls]
+
+
+def test_without_curobos_move_the_arm_goes_where_the_way_was_planned_from_first(fk, tmp_path, monkeypatch):
+    fail = lambda *a: Plan(False, "PLANNING_FAILED")  # noqa: E731
+    calls, _ = _reach(fk, tmp_path, monkeypatch, fail, q0=_HOME, plan_from=VIEW)
+    assert [c[0] for c in calls] == ["world", "world", "to start", "knots"]
+    calls, _ = _reach(fk, tmp_path, monkeypatch, fail, plan_from=VIEW)  # already there: straight on
+    assert [c[0] for c in calls] == ["world", "world", "knots"]
 
 
 def test_the_plan_from_its_own_process_is_the_same_plan(fk):

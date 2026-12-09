@@ -37,7 +37,7 @@ import signal
 import time
 
 import numpy as np
-from capability_engine.arm import JointTarget
+from capability_engine.arm import GripperTarget, JointTarget
 from door_common import common as dc
 from door_common.common import Refused, say
 from scipy.spatial.transform import Rotation as R
@@ -465,15 +465,25 @@ def stream_lines(arm, lines, clock=time):
 
 
 # -- the action -------------------------------------------------------------------------------------------------------
-def reach(ai, fk, df, p, speed):
+PLAN_START_TOL_DEG = 1.0  # the arm is where the way above the door was planned from if every joint is this close
+
+
+def _joint_off_deg(qa, qb):
+    """Largest single-joint difference (deg), the short way round."""
+    d = np.asarray(qa, float) - np.asarray(qb, float)
+    return float(np.degrees(np.max(np.abs((d + np.pi) % (2 * np.pi) - np.pi))))
+
+
+def reach(ai, fk, df, p, speed, start=None):
     """Above the door (plan `p`), the gripper closing on the way -- the narrowest hand, closed before the way down.
     ONE cuRobo joint move to the checked way's last joints, with the open door, its handle and the body in cuRobo's
     world so it plans round them, checked as a free move (dc.free_move_problem) and, on the arm's own model, for
     ARM_CLEAR_M from them at every sample, then run exactly as planned at the free moves' speed. 12-08 on the arm,
     through APPROACH_KNOTS points of the checked way instead -- three legs planned one by one at full speed, then
     joined: J3 and J7 turned ~70 deg each on the first, the hand going 17 cm at 0.17 m/s, then 34 cm at up to 0.47.
-    Where cuRobo has no such move, or this arm interface can't ask for one, those points as before. Returns whether
-    the arm got there."""
+    Where cuRobo has no such move, or this arm interface can't ask for one, those points as before -- from `start`, the
+    joints the way was planned from, if given: the arm goes there first (a checked cuRobo move, no door in its world,
+    as close_view_step's). Returns whether the arm got there."""
     label = "close: above the door"
     if all(hasattr(ai, a) for a in ("set_obstacles", "plan_to_joints", "execute_joint_trajectory")):
         obstacles = boxes(df, df["deg"])
@@ -481,8 +491,8 @@ def reach(ai, fk, df, p, speed):
         with dc.door_in_curobo(ai, named, label) as inside:
             pl, why = None, "" if inside else "the door is not in cuRobo's world"
             if not why:
-                start = np.asarray(ai.joint_states().position, float)
-                pl, why = dc.free_move_problem(ai, start, p["knots"][-1], keep_shape=False)
+                here = np.asarray(ai.joint_states().position, float)
+                pl, why = dc.free_move_problem(ai, here, p["knots"][-1], keep_shape=False)
             if not why:
                 gap = min(clearance(_capsule_points(fk, q), obstacles) for q in np.asarray(pl.q, float))
                 if gap < ARM_CLEAR_M:
@@ -498,17 +508,24 @@ def reach(ai, fk, df, p, speed):
                 closed()
                 return ok
         say(f"  {label}: not as one move ({why}) -- through {APPROACH_KNOTS} points of the checked way")
+    if start is not None and _joint_off_deg(ai.joint_states().position, start) > PLAN_START_TOL_DEG:
+        to = "close: to where the checked way starts"
+        if not dc.checked_curobo_move(ai, start, to, keep_shape=False, from_under_floor=True):
+            return False
     over = [JointTarget(q, blend_radius=APPROACH_BLEND_M, speed_scale=speed) for q in p["knots"][:-1]]
     over.append(JointTarget(p["knots"][-1], speed_scale=speed))
     # the gripper closes as the arm starts to move: the move returns once the arm is there and the fingers have stopped
-    return ai.go_to_joint_configs(over, label, gripper=1.0)
+    return ai.go_to_joint_configs(over, label, gripper=GripperTarget(1.0, speed=dc.GRIPPER_ON_THE_MOVE_SPEED))
 
 
-def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, **settings):
+def run(
+    ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
+):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
-    scales the free moves (cuRobo's). `pushing()`: a context entered for the streamed lines, the close's contact with
-    the door. Returns True when the door was pushed shut (or the dry run planned), False when
-    a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
+    scales the free moves (cuRobo's). `plan_from`: the joints the way above the door is planned from (default: where
+    the arm is); the reach goes there from where the arm is (reach). `pushing()`: a context entered for the streamed
+    lines, the close's contact with the door. Returns True when the door was pushed shut (or the dry run planned),
+    False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved)."""
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
     ok = False
@@ -527,7 +544,8 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             raise Refused(f"door file incomplete ({e!r}) -- refusing.") from e
         if df["deg"] < 30.0:
             raise Refused(f"the door file says the door is open only {df['deg']:.0f} deg -- nothing to push from.")
-        p = plan_apart(fk, df, np.asarray(ai.joint_states().position, float), s["push_z"])
+        start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
+        p = plan_apart(fk, df, start, s["push_z"])
         say(
             f"close: door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)}, handle {100 * df['u_h']:.0f} cm out;"
             f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, hand tilted {p['tilt']:.0f} deg (toward"
@@ -539,7 +557,7 @@ def run(ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextli
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
-        if not reach(ai, fk, df, p, speed):
+        if not reach(ai, fk, df, p, speed, None if plan_from is None else start):
             say("close: did not reach the point above the door -- stopping.")
             return False
         log.event("gripper", cmd=1.0, force=None, measured=float(ai.get_state()["gripper_pos"]))

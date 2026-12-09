@@ -43,7 +43,7 @@ On the bench (rammp_arm.RammpArm, no node):
    such hands the one nearest the grip, no wrist flip), the gripper closing meanwhile (a narrower hand round the
    door); over to above the inside of the door, the hand held (HOLD_FIXED); down until the tool is at the door top,
    PUSH_BEHIND_DOOR_M behind its inner face at the handle; push toward the hinge until PUSH_HINGE_SHORT_M short of
-   level with it, opening the door to ~90 deg (saved as PUSH_OPEN_DOOR_DEG); then back off the door and straight
+   level with it, opening the door past 90 deg (saved as _pushed_open_deg); then back off the door and straight
    home (back the way it came first, _back_legs, only where cuRobo has no way home from behind the door). From
    up-and-back to inside the door is ONE blended motion, and the way back to home another
    (PUSH_BLENDED, self.arm.blend through the checked plans), both in position control; the move off the handle and
@@ -184,10 +184,12 @@ PUSH_TOOL_ABOVE_TOP_M = 0.0  # ... to this height above the door top, pointing d
 # then push straight left (toward the hinge: further open), the hand's x and height kept, until it is level with the
 # detected hinge (the door file's hinge): the door then stands square to the arm, ~90 deg (11-02: 6 and 12 cm along
 # the door's normal didn't open it enough) -- stopping PUSH_HINGE_SHORT_M short of it
-PUSH_OPEN_DOOR_DEG = 90.0  # the door's opening the push leaves, saved for the close: taken, not measured (11-02:
-#   estimating it from the hand, which slides along the door as it pushes, said 106.7 deg for ~90 by eye)
-PUSH_HINGE_SHORT_M = 0.03  # the tool stops this short of the hinge's y, so the hand's far side, not its middle, lines
-#   up with the hinge (11-02: level with it opened the door further than needed)
+PUSH_OPEN_DOOR_DEG = 90.0  # the door's opening a push stopping PUSH_DOOR_90_SHORT_M short leaves, for the close:
+#   taken, not measured (11-02: estimating it from the hand, which slides along the door as it pushes, said 106.7 deg
+#   for ~90 by eye); a longer push adds what it turns the door past that (_pushed_open_deg)
+PUSH_DOOR_90_SHORT_M = 0.03
+PUSH_HINGE_SHORT_M = 0.0  # the tool stops this short of the hinge's y (12-08, the user: 3 cm short didn't push the
+#   door far enough; 11-02: level with it opened the door further than 90 deg)
 PUSH_BLEND_M = 0.02  # the stitched cuRobo motion passes its corners (up and back, above the door) this close, not
 #   stopping; small, so it doesn't cut the corner over the door top
 PUSH_TILT_TRY_DEG = (0, 30, 45, 60)  # the hand points down tilted this far from vertical, leaning away from the arm
@@ -296,6 +298,14 @@ def _push_poses(door, ee, clear_m, tilt_deg):
         out=out,
         how=f"the hand {tilt_deg} deg off straight down, fingertips {clear_m * 100:.1f} cm over the door top",
     )
+
+
+def _pushed_open_deg(P):
+    """The door's opening the push leaves (P: _push_poses'): PUSH_OPEN_DOOR_DEG, plus the turn of a door standing
+    square to the arm that moves its face at the push's x (that far from the hinge) the push's extra length past
+    PUSH_DOOR_90_SHORT_M short."""
+    extra = PUSH_DOOR_90_SHORT_M - PUSH_HINGE_SHORT_M
+    return PUSH_OPEN_DOOR_DEG + float(np.degrees(np.arctan2(extra, abs(float(P.df.hinge[0] - P.pushed[0])))))
 
 
 def _push_legs(P):
@@ -443,19 +453,24 @@ PUSH_REUSE_TURN_DEG = 4.0  # the new first move may turn the hand this far from 
 PUSH_REUSE_SIDE_M = 0.015  # and go this far sideways of straight back while the open fingers are still round the bar
 PUSH_REUSE_ROUND_BAR_M = 0.05  # ... its first 5 cm back (the 2F-85's fingers; open, ~3 cm free either side of it)
 PUSH_REUSE_END_DEG = 0.5  # it must end this close to the joints the kept plans go on from (a free move allows 2 deg)
+PUSH_AHEAD_START_DEG = 1.0  # the move off the handle asked during the swing (PushOpen.during_swing) runs only if the
+#   swing ended with every joint this close to where it was asked from (PUSH_SETTLE_DEG's)
 
 
 def _push_plans_after_swing(ai, door, ee, q, cand):
     """The push-open's plans from where the swing really ended: the hand pose `ee`, joints `q`, the door file `door`.
     PushOpen.check planned every move for the chosen candidate `cand` before the grasp, from the planned swing's end.
     When the swing left the arm and the door close to that (PUSH_REUSE_*), only the first move is asked again -- back
-    off the handle, from the real joints to the joints the planned one ends on, checked as a free move, the hand
-    staying as it grips, never going further into the door, and going straight back while the fingers are round the
-    bar -- and the rest run as they were checked, starting where it ends (PUSH_REUSE_END_DEG). 12-08: asking all
-    eight again held the handle 7 s. Where that first move doesn't pass, the first two are asked again instead
-    (_off_the_handle_again). Otherwise, and when those don't pass either, every move is asked again
+    off the handle, from the swing's end to the joints the planned one ends on (asked while the swing ran,
+    PushOpen.during_swing, if it ended within PUSH_AHEAD_START_DEG of that; else from here), checked as a free move,
+    the hand staying as it grips, never going further into the door, and going straight back while the fingers are
+    round the bar -- and the rest run as they were checked, starting where it ends (PUSH_REUSE_END_DEG). 12-08:
+    asking all eight again held the handle 7 s. Where that first move doesn't pass, the first two are asked again
+    instead (_off_the_handle_again). Otherwise, and when those don't pass either, every move is asked again
     (_plan_push_open). Returns as _plan_push_open."""
     kept = (cand or {}).get("push_open") if PUSH_REUSE_PLANS else None
+    ahead = (kept or {}).pop("ahead", None)  # PushOpen.during_swing's ask, ended with the swing
+    asked = ahead[1]() if ahead is not None else None
     if kept is None or not hasattr(ai, "plan_to_joints"):
         return _plan_push_open(ai, door, ee, q)
     P, plans = kept["P"], kept["plans"]
@@ -464,7 +479,7 @@ def _push_plans_after_swing(ai, door, ee, q, cand):
     hand, short = float(np.linalg.norm(off)), float(off @ P.out / np.linalg.norm(P.out))
     opened = abs(float(door["door_open_deg"]) - P.deg)
     joints = float(np.degrees(np.max(np.abs(short_delta(q, first[0])))))
-    why, fits = "", False  # fits: the swing ended where the plans were made for
+    why, fits, when = "", False, ""  # fits: the swing ended where the plans were made for
     if hand > PUSH_REUSE_HAND_M or opened > PUSH_REUSE_DOOR_DEG or joints > PUSH_REUSE_JOINT_DEG:
         why = (
             f"the hand {hand * 100:.1f} cm, the door {opened:.1f} deg, the joints {joints:.1f} deg off the plans' start"
@@ -475,7 +490,40 @@ def _push_plans_after_swing(ai, door, ee, q, cand):
         why = "the door opened the other way"
     if not why:
         fits = True
-        pl, why = dc.free_move_problem(ai, q, first[-1])
+        pl, why, when = None, "", "from the real joints"
+        if asked is not None and shared._joint_dist_deg(q, ahead[0]) <= PUSH_AHEAD_START_DEG:
+            pl, why = _onto_kept(ai, ee, ahead[0], first, P, asked)
+            when = "during the swing"
+            if why:
+                say(f"push-open: the move off the handle asked during the swing: {why} -- asked again from here")
+        if pl is None or why:
+            pl, why = _onto_kept(ai, ee, q, first, P)
+            when = "from the real joints"
+    if why and fits:
+        two, again = _off_the_handle_again(ai, ee, q, P, plans)
+        if two is not None:
+            say(
+                f"push-open: back off the handle and {plans[1][0]} planned again from the real joints ({why}), the "
+                "rest as checked before the grasp"
+            )
+            return P, [*two, *plans[2:]], None
+        why = f"{why}; {again}"
+    if why:
+        say(f"push-open: asked again in full ({why})")
+        return _plan_push_open(ai, door, ee, q)
+    say(
+        f"push-open: the swing ended {hand * 100:.1f} cm and {opened:.1f} deg from where the moves were planned: "
+        f"back off the handle planned {when}, the rest as checked before the grasp"
+    )
+    return P, [(plans[0][0], pl), *plans[1:]], None
+
+
+def _onto_kept(ai, ee, start, first, P, asked=None):
+    """cuRobo's move off the handle from joints `start` onto the kept push-open's (`first`: its first plan's joints),
+    `asked` if given (PushOpen.during_swing's), and why it can't run: checked as a free move, ending within
+    PUSH_REUSE_END_DEG of the kept plans' start, the hand (from `ee`, where it is) staying as it grips, never going
+    further into the door, going straight back while the fingers are round the bar. (plan, why)."""
+    pl, why = dc.free_move_problem(ai, start, first[-1], asked=asked)
     if not why:
         end = float(np.degrees(np.max(np.abs(short_delta(np.asarray(pl.q, dtype=float)[-1], first[-1])))))
         why = f"it ends {end:.1f} deg off the kept plans' start" if end > PUSH_REUSE_END_DEG else ""
@@ -496,23 +544,7 @@ def _push_plans_after_swing(ai, door, ee, q, cand):
                 why = f"sample {k}: the hand goes {side * 100:.1f} cm sideways, {back * 100:.1f} cm off the handle"
             if why:
                 break
-    if why and fits:
-        two, again = _off_the_handle_again(ai, ee, q, P, plans)
-        if two is not None:
-            say(
-                f"push-open: back off the handle and {plans[1][0]} planned again from the real joints ({why}), the "
-                "rest as checked before the grasp"
-            )
-            return P, [*two, *plans[2:]], None
-        why = f"{why}; {again}"
-    if why:
-        say(f"push-open: asked again in full ({why})")
-        return _plan_push_open(ai, door, ee, q)
-    say(
-        f"push-open: the swing ended {hand * 100:.1f} cm and {opened:.1f} deg from where the moves were planned: "
-        "back off the handle planned from the real joints, the rest as checked before the grasp"
-    )
-    return P, [(plans[0][0], pl), *plans[1:]], None
+    return pl, why
 
 
 def _off_the_handle_again(ai, ee, q, P, plans):
@@ -633,6 +665,15 @@ class PushOpen(shared.AfterSwing):
         # kept for after the swing (_push_plans_after_swing): the plans start at the planned swing's end
         cand["push_open"] = None if why else dict(door=door, P=P, plans=plans)
         return why is None, why or f"push-open OK ({P.how})"
+
+    def during_swing(self, cand, q_end):
+        """cuRobo's move off the handle onto the kept plans asked from the swing's end joints `q_end` while it runs
+        (12-08: asked after it, 0.6 s holding the handle): _push_plans_after_swing checks it."""
+        kept = cand.get("push_open")
+        if kept is None or not PUSH_REUSE_PLANS or not hasattr(self.ai, "plan_to_joints"):
+            return
+        q_end, goal = np.asarray(q_end, dtype=float), np.asarray(kept["plans"][0][1].q, dtype=float)[-1]
+        kept["ahead"] = (q_end, shared._on_the_move(lambda: self.ai.plan_to_joints(goal, q_end), "off the handle"))
 
 
 def _pose_T(pos, quat):
@@ -988,6 +1029,11 @@ def _view_step(view_only, mock, ai, scene, rb, execute):
     return False
 
 
+def view_joints():
+    """The view pose's joints (VIEW_JOINTS_DEG), radians."""
+    return np.radians(VIEW_JOINTS_DEG)
+
+
 def close_view_step(ai, execute):
     """Before the close: to the view pose (VIEW_JOINTS_DEG), so the close always plans from the same place -- the
     open ends at home. Already there (VIEW_AT_TOL_M and every joint within
@@ -1309,8 +1355,8 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
         raise
     gripper_done()
     _run_push_exact(ai, P, "push open", by["push open"], push_speed, held)
-    save_door_geometry(door_open_deg=PUSH_OPEN_DOOR_DEG)
-    say(f"door file: open {PUSH_OPEN_DOOR_DEG:.0f} deg after the push (taken, not measured)")
+    save_door_geometry(door_open_deg=_pushed_open_deg(P))
+    say(f"door file: open {_pushed_open_deg(P):.0f} deg after the push (taken, not measured)")
     if on_pushed is not None:
         on_pushed()
     # 12-08, the user: back off the door and straight home, not up and back over the door first -- where cuRobo has a
@@ -1402,8 +1448,8 @@ def push_open(ai, execute, on_release=None, on_pushed=None):
                     f"push-open: '{label}' stopped ({getattr(ai, 'last_error', '')}) -- the arm holds where it is."
                 )
     # the door's new opening, for the close: taken as square to the arm -- the push stops at the hinge's y
-    save_door_geometry(door_open_deg=PUSH_OPEN_DOOR_DEG)
-    say(f"door file: open {PUSH_OPEN_DOOR_DEG:.0f} deg after the push (taken, not measured)")
+    save_door_geometry(door_open_deg=_pushed_open_deg(P))
+    say(f"door file: open {_pushed_open_deg(P):.0f} deg after the push (taken, not measured)")
     if on_pushed is not None:
         on_pushed()
     return True

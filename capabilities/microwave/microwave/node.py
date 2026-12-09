@@ -272,8 +272,9 @@ class Capability(CapabilityEngine):
                 "type": "object",
                 "properties": {
                     **COMMON,
-                    # first to the open's view pose, so the close always plans from the same place (11-12)
-                    "from_view_pose": {"type": "boolean", "default": True},
+                    # first to the open's view pose, so the close always plans from the same place (11-12); off
+                    # by default (12-08, the user: skip it): the close plans from where the open left the arm, home
+                    "from_view_pose": {"type": "boolean", "default": False},
                     **{k: _schema(v) for k, v in close_door.CLOSE_DEFAULTS.items()},
                 },
             },
@@ -578,9 +579,10 @@ class Capability(CapabilityEngine):
                 returned_home = open_door.RETURNED_HOME
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
-                # no camera dependency (just the view pose's joints + dc.DOOR_FILE, a prior open's geometry): runs
-                # the same in mock as for real, exactly where a real close would
-                stop = open_door.close_view_step(self.arm, execute) if bool(params.get("from_view_pose", True)) else ""
+                # no camera dependency (dc.DOOR_FILE, a prior open's geometry; the view pose's joints with
+                # from_view_pose): runs the same in mock as for real, exactly where a real close would
+                at_view = bool(params.get("from_view_pose", False))
+                stop = open_door.close_view_step(self.arm, execute) if at_view else ""
                 if stop:  # a dry run away from the view pose: nothing planned or commanded
                     ok, note = True, stop
                 else:
@@ -594,6 +596,9 @@ class Capability(CapabilityEngine):
                         log_args=log_args,
                         mock=self.mock,
                         pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
+                        # planned from the view pose either way (from home the way above the door runs into joint
+                        # limits), reached from where the arm is
+                        plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),
                         **settings,
                     )
         except dc.Refused as e:
