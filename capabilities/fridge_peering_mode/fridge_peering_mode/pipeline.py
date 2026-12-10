@@ -400,22 +400,35 @@ class Pipeline(Recovering):
             and route.path is not None
             and route.variant != "cuRobo"
         ):
-            if self._frames is None:
-                self._frames = self.frames()
-            T_B_S, fwd_c = self._frames
-            T_pre_c = strat.pre_look(item, v._front, cfg, self.env(item, v._front, 0.0))
-            cu_route = self._plan_curobo_route(
-                item,
-                q_now,
-                T_B_S,
-                T_pre_c,
-                fwd_c,
-                routes.Pace.of(cfg, a.guard),
-                v._ctx.checkpoint,
-                front=v._front,
-            )
-            if cu_route is not None and cu_route.path is not None:
-                route, how = cu_route, "cuRobo at the press"
+            try:
+                if self._frames is None:
+                    self._frames = self.frames()
+                T_B_S, fwd_c = self._frames
+                T_pre_c = strat.pre_look(item, v._front, cfg, self.env(item, v._front, 0.0))
+                cu_route = self._plan_curobo_route(
+                    item,
+                    q_now,
+                    T_B_S,
+                    T_pre_c,
+                    fwd_c,
+                    routes.Pace.of(cfg, a.guard),
+                    v._ctx.checkpoint,
+                    front=v._front,
+                )
+                if cu_route is not None and cu_route.path is not None:
+                    route, how = cu_route, "cuRobo at the press"
+            except Exception as exc:  # noqa: BLE001 -- never crash the UI when cached route exists
+                v._ctx.checkpoint()
+                try:
+                    from capability_engine.driver_state import ControlTaken, EStopped
+
+                    if isinstance(exc, (ControlTaken, EStopped)):
+                        raise
+                except ImportError:
+                    pass
+                log.warning(
+                    f"pipeline: cuRobo move-out upgrade failed ({exc!r}); using cached route"
+                )
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             path = routes.blended(route.path, q_now) if off > routes.START_TOL_RAD else None
