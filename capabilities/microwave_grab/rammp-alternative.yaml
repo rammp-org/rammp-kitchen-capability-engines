@@ -67,7 +67,7 @@ params:
   cavity_brim_tol: 0.04  # detected container point vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
   ui_bridge_node_name: ui_bridge_node
-  record_bag: true
+  record_bag: false  # the per-run bag (runs/); off for demos
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   # the run bag stops taking camera sets and SAM3 overlays at this size (MB; ~2.6 MB/s with both cameras at 1 Hz);
@@ -95,6 +95,8 @@ params:
   lower_speed: 0.12
   # the plans (plans/, last_plan.json), the start position and the descent recordings (descents/)
   state_dir: /config/microwave_grab
+  # the diagnostic files in state_dir (plans/, last_*.json, descents/); off for demos
+  debug_files: false
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw
   camera_info_topic: /scene_camera/color/camera_info
