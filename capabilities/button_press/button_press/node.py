@@ -123,9 +123,11 @@ class Capability(CapabilityEngine):
         button_press.set_output(_LogLines(self.get_logger()))
         moves = "the arm WILL move" if self.settings["allow_execute"] and not self.mock else "nothing moves"
         self.get_logger().info(f"button_press: {moves}")
-        if not self.mock:  # load the button model now, not in the first press's wrist look
+        if not self.mock:  # load the button model now, not in the first look; build its engine if none
             threading.Thread(
-                target=button_model.load, args=(self.settings["button_engine_dir"], self.get_logger().info), daemon=True
+                target=button_model.start,
+                args=(self.settings["button_engine_dir"], self.get_logger().info),
+                daemon=True,
             ).start()
 
     @staticmethod

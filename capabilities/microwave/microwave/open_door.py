@@ -736,6 +736,23 @@ def _door_box(door, score):
     }
 
 
+def chair_moved(M):
+    """The chair drove (the line-up, at the view pose) after the scene camera saw the door, and the arm blocks that
+    camera from here: carry the door seen then -- the box the wrist detection crops to, and SCENE_DOOR -- to where it
+    is now. `M` (4x4) takes arm-base points from before the drive to after it."""
+    global SCENE_DOOR
+    R, t = M[:3, :3], M[:3, 3]
+
+    def moved(box):
+        return None if box is None else dict(box, center=R @ box["center"] + t, R=R @ box["R"])
+
+    cam = dc.camera()
+    cam.fixed_box = moved(cam.fixed_box)
+    if SCENE_DOOR is not None:
+        door = SCENE_DOOR
+        SCENE_DOOR = dict(door, face=R @ door["face"] + t, n=R @ door["n"], box=moved(door["box"]))
+
+
 def _detected_face():
     """Without boxer: the scene camera's view of the door places the view pose -- the scene segmenter's microwave box
     (RF-DETR), the door plane in it (no handle: it is too small from there), the face's centre (the middle of
@@ -970,6 +987,8 @@ def _fixed_view(ai, scene, rb, face, n, hand, remember):
     return q, pos
 
 
+LINE_UP = None  # () -> None, set by the node for a UI open with ui_line_up: run at the view pose before the looks
+#   (line_up.py: the person lines the chair up, guided on the UI); None: straight on to the looks
 VIEW_STOP = None  # why the last open ended at the view pose (_view_step), or None: it went on past it
 
 
@@ -1046,6 +1065,14 @@ def view_joints():
     return np.radians(VIEW_JOINTS_DEG)
 
 
+def _view_then_line_up(view_only, mock, *args):
+    """_view_step, then (an open going on from the view pose, LINE_UP set) the chair's line-up."""
+    stop = _view_step(view_only, mock, *args)
+    if not stop and not mock and LINE_UP is not None:
+        LINE_UP()
+    return stop
+
+
 def close_view_step(ai, execute):
     """Before the close: to the view pose (VIEW_JOINTS_DEG), so the close always plans from the same place -- the
     open ends at home. Already there (VIEW_AT_TOL_M and every joint within
@@ -1108,7 +1135,7 @@ def open_task(
         max_swing,
         min_swing,
         after_swing=PushOpen(ai) if push else None,
-        before_detect=partial(_view_step, view_only, mock),
+        before_detect=partial(_view_then_line_up, view_only, mock),
         on_grasp=on_grasp,
         mock=mock,
         before_grasp=before_grasp,
