@@ -55,6 +55,11 @@ GLOBALS = {
     "UI_OPEN_FRONT",
     "UI_LOOKING",
     "UI_UNSEEN",
+    "STOW",
+    "UI_ASK_STOW",
+    "UI_STILL_IN",
+    "UI_HOLDING_OUT",
+    "UI_NOT_STOWED",
     "BEAT_S",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
@@ -67,6 +72,7 @@ METHODS = {
     "_manual_pick_ui",
     "_ui_step",
     "_ask",
+    "_stow_short",
 }
 
 
@@ -466,6 +472,7 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
         "take_out",
         "pick_ready",
         "pick_close",
+        "pick_stow",
         "retrieve",
         "manual_pick_from_microwave",
     }
@@ -601,19 +608,21 @@ def make_pick(scope, ctx, checked=False):
 
 
 def test_the_manual_pick_asks_reaches_waits_for_grab_then_closes(scope):
-    ctx = FakeCtx(taps=["clear", "grab"])
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
     node = make_pick(scope, ctx)
-    assert node._ui_run(PICK, ctx) == {"executed": True}
+    assert node._ui_run(PICK, ctx)["executed"]
     assert [c.args[:2] for c in node.execute.call_args_list] == [
         ("pick_ready", {"execute": True}),
         ("pick_close", {"execute": True}),
+        ("pick_stow", {"execute": True}),
     ]
     messages = [unwrap(p["message"]) for p in ctx.sent]
     assert messages[0] == scope["UI_ASK_CLEAR"]
     assert scope["UI_MOVING"]["pick_ready"] in messages
     asked = messages.index(scope["UI_ASK_LINE_UP"])
     assert ctx.sent[asked]["buttons"] == [scope["GRAB_NOW"], panels.STOP]
-    assert messages[-1] == "Holding the tupperware. Drive straight back, slowly."
+    assert scope["UI_ASK_STOW"] in messages
+    assert messages[-1] == scope["UI_DONE"][PICK]
 
 
 def test_stop_at_path_is_clear_moves_nothing(scope):
@@ -649,34 +658,62 @@ def test_a_refused_close_is_shown_not_offered_again(scope):
 
 
 def test_a_refused_reach_is_offered_again(scope):
-    ctx = FakeCtx(taps=["clear", "grab"], answers=["retry"])
+    ctx = FakeCtx(taps=["clear", "grab", "stow"], answers=["retry"])
     node = make_pick(scope, ctx)
     node.execute.side_effect = [
         EngineError("refused", "cuRobo refused: no plan", True),
         {"executed": True},
         {"executed": True},
+        {"executed": True, "stowed": True},
     ]
-    assert node._ui_run(PICK, ctx) == {"executed": True}
-    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_ready", "pick_close"]
+    assert node._ui_run(PICK, ctx)["executed"]
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_ready", "pick_close", "pick_stow"]
 
 
 def test_after_backing_up_reach_out_is_the_go_ahead(scope):
-    ctx = FakeCtx(taps=["grab"])
+    ctx = FakeCtx(taps=["grab", "stow"])
     node = make_pick(scope, ctx, checked=True)
-    assert node._ui_run(PICK, ctx) == {"executed": True}
+    assert node._ui_run(PICK, ctx)["executed"]
     assert not any(unwrap(p["message"]).endswith(scope["UI_ASK_CLEAR"]) for p in ctx.sent)  # not asked again
-    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close"]
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close", "pick_stow"]
 
 
 def test_unseen_the_driver_is_told_to_check_the_distance(scope):
-    ctx = FakeCtx(taps=["clear", "grab"])
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
     node = make_pick(scope, ctx, checked=None)
     node._ui_run(PICK, ctx)
     assert unwrap(ctx.sent[0]["message"]) == f"{scope['UI_UNSEEN']} {scope['UI_ASK_CLEAR']}"
 
 
 def test_the_wrist_feed_is_up_while_lining_up(scope):
-    ctx = FakeCtx(taps=["clear", "grab"])
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
     node = make_pick(scope, ctx)
     node._ui_run(PICK, ctx)
     node._wrist_feed.assert_called_once()
+
+
+def test_stow_waits_until_the_hand_is_out_of_the_microwave(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow", "stow"])
+    node = make_pick(scope, ctx)
+    node._stow_short = Mock(side_effect=[0.05, -0.01])  # 5 cm still to back out, then clear (odom)
+    node._ui_run(PICK, ctx)
+    messages = [unwrap(p["message"]) for p in ctx.sent]
+    assert scope["UI_STILL_IN"].format(cm=5) in messages
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close", "pick_stow"]
+
+
+def test_a_stow_with_no_way_found_says_where_it_holds(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    node.execute.side_effect = [{"executed": True}, {"executed": True}, {"executed": True, "stowed": False}]
+    assert node._ui_run(PICK, ctx)["stowed"] is False
+    assert unwrap(ctx.sent[-1]["message"]) == scope["UI_NOT_STOWED"]
+
+
+def test_stop_before_stow_says_the_hand_holds_it_out_front(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stop"])
+    node = make_pick(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run(PICK, ctx)
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close"]
+    assert scope["UI_HOLDING_OUT"] in unwrap(ctx.sent[-1]["message"])

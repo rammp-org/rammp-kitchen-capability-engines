@@ -9,7 +9,13 @@ import pytest
 from microwave_grab import manual_pick as mp
 
 POSE = [0.1624, 0.2947, -2.7847, -1.4292, -2.5210, -0.6276, 2.4066]
-CFG = {"manual_pick_joints": POSE, "manual_pick_speed_scale": 0.3, "manual_pick_lift_m": 0.02, "grip_open": 0.0}
+CFG = {
+    "manual_pick_joints": POSE,
+    "manual_pick_speed_scale": 0.3,
+    "manual_pick_lift_m": 0.024,
+    "grip_open": 0.0,
+    "manual_pick_lift_pitch_deg": -22.0,
+}
 
 
 class Arm:
@@ -40,7 +46,9 @@ def fakes(monkeypatch):
     monkeypatch.setattr(
         mp.take_out, "move_timed", lambda arm, model, qs, what, speed, state, **k: arm.calls.append(("lift", qs))
     )
-    monkeypatch.setattr(mp.pm, "plan_line", lambda model, q, delta, name: ["line", round(float(delta[2]), 3)])
+    monkeypatch.setattr(
+        mp.take_out, "_plan_lift", lambda model, q, cfg: ["lift", cfg["take_lift"], cfg["lift_pitch_deg"]]
+    )
     model = SimpleNamespace(fk=lambda q: np.eye(4))
     return calls, model
 
@@ -74,8 +82,8 @@ def test_the_close_closes_then_lifts(fakes):
     _, model = fakes
     arm = Arm(POSE)
     out = mp.pick_close(arm, model, CFG, True, ctx(), print)
-    assert arm.calls == [("close",), ("lift", ["line", 0.02])]
-    assert out["lift_m"] == 0.02
+    assert arm.calls == [("close",), ("lift", ["lift", 0.024, -22.0])]  # the cavity take-out's rise and nose-up turn
+    assert out["lift_m"] == 0.024
 
 
 def test_the_close_refuses_off_the_pick_pose(fakes):

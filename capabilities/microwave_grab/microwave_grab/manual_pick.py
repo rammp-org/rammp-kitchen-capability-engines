@@ -4,8 +4,11 @@
                front of the chair, at the height of the container's brim in the microwave. The driver drives the chair
                until the brim is between the fingers, and stops.
   pick_close   from there, the gripper closes on the brim (take_out.close_on_brim: grab_container's force), then the
-               hand rises straight up manual_pick_lift_m, so the container clears the turntable. The arm stays there,
-               holding it; the driver backs out.
+               hand rises manual_pick_lift_m turning nose-up manual_pick_lift_pitch_deg on the way, as the cavity
+               take-out's lift does (take_out._plan_lift: the far side of the container comes up off the turntable
+               with the brim). The arm stays there, holding it; the driver backs out.
+  pick_stow    once the driver has backed out: the take-out's own level carry to near home (the node's _return_home,
+               take_return_joints), the container held as it is, ready to put on the table.
 
 Nothing is seen: pick_close closes only at the ready pose (the driver moved the chair, not the arm), and lifts only
 a gripper that stopped closed past take_out.CLOSED_MIN.
@@ -73,7 +76,8 @@ def pick_close(arm, model, cfg, execute, ctx, log):
             f"the arm is {off:.0f} deg from the microwave pick pose (at most {READY_TOL_DEG:.0f}): run Pick up from "
             "microwave again -- nothing moved"
         )
-    line = pm.plan_line(model, q, np.array([0.0, 0.0, lift]), "straight up") if lift > 0 else None
+    pitch = float(cfg["manual_pick_lift_pitch_deg"])
+    line = take_out._plan_lift(model, q, {"take_lift": lift, "lift_pitch_deg": pitch}) if lift > 0 else None
     if not execute:
         return {"executed": False, "off_deg": round(off, 1)}
     ctx.progress("close", 0.3, pausable=False)
@@ -83,5 +87,8 @@ def pick_close(arm, model, cfg, execute, ctx, log):
         ctx.progress("lift", 0.7, pausable=False)
         take_out.move_timed(arm, model, line, "the lift", take_out.LIFT_SPEED, "holding the container in the microwave")
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
-    log(f"holding the container, lifted {lift * 100:.1f} cm, tool at {np.round(T[:3, 3], 3).tolist()}")
-    return {"executed": True, "gripper": round(pos, 3), "lift_m": lift}
+    log(
+        f"holding the container, lifted {lift * 100:.1f} cm turning {pitch:+.0f} deg, tool at "
+        f"{np.round(T[:3, 3], 3).tolist()}"
+    )
+    return {"executed": True, "gripper": round(pos, 3), "lift_m": lift, "lift_pitch_deg": pitch}

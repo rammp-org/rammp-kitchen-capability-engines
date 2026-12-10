@@ -280,7 +280,10 @@ PARAMS = {
     # 0.83, -0.19, 0.33 m in arm_mount)
     "manual_pick_joints": [0.1624, 0.2947, -2.7847, -1.4292, -2.5210, -0.6276, 2.4066],
     "manual_pick_speed_scale": 0.3,  # cuRobo's move there (position control)
-    "manual_pick_lift_m": 0.02,  # straight up after the close: the container off the turntable
+    "manual_pick_lift_m": 0.024,  # up after the close: the container off the turntable (the cavity take-out's rise)
+    # ... turning the hand this much about its level left axis on the way (-: nose-up, raising the container's far
+    # side), as the cavity take-out's lift (cavity_lift_pitch_deg in the deployed yaml)
+    "manual_pick_lift_pitch_deg": -22.0,
     # before the reach (back_up.py): the scene camera locates the opening once, then odometry alone; with the chair
     # too close, a top-down floor box on the UI until it has backed up. The opening's centre must be this far in front
     # of the pick pose's tool (m): the fingers past the tool, the opening's recess behind the front, and a margin
@@ -339,11 +342,13 @@ UI_MOVING = {
     "retrieve": "Grabbing the tupperware: the arm is moving.",
     "pick_ready": "The arm is reaching out in front of the chair, the gripper open.",
     "manual_pick_from_microwave": "Closing on the tupperware and lifting it.",
+    "pick_stow": "Stowing the tupperware for the table: the arm is moving.",
 }
 UI_DONE = {
     "retrieve": "Holding the tupperware.",
-    "manual_pick_from_microwave": "Holding the tupperware. Drive straight back, slowly.",
+    "manual_pick_from_microwave": "Holding the tupperware, stowed for the table.",
 }
+UI_NOT_STOWED = "Holding the tupperware where it is: no way to stow it was found."
 UI_RETRY = {"retrieve": "Grab Tupperware", "manual_pick_from_microwave": "Try Again"}
 # the manual pick's two questions: the path out in front, then the line-up
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
@@ -354,6 +359,13 @@ UI_ASK_LINE_UP = (
     "closes and lifts it 2 cm."
 )
 UI_OPEN_FRONT = "The arm is out in front of the chair, the gripper open."
+STOW = {"button_id": "stow", "label": "Stow"}
+UI_ASK_STOW = (
+    "Holding the tupperware. Drive straight back, slowly, until it is out of the microwave. Then tap Stow: the arm "
+    "brings it in for the table."
+)
+UI_STILL_IN = "The tupperware may still be in the microwave: back out about {cm} cm more, then tap Stow."
+UI_HOLDING_OUT = "The arm is out in front of the chair, holding the tupperware."
 UI_LOOKING = "Looking at the microwave. Keep the chair still."
 UI_UNSEEN = "The arm couldn't see the microwave: make sure the chair is far enough back for the arm to reach out."
 BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
@@ -376,11 +388,12 @@ def _site_words(text, site):
 
 def _hand_note(action_id, phase, site="microwave"):
     """What the hand holds after a stop or failure in `phase` (the last ctx.progress phase of the run)."""
-    if action_id in ("pick_ready", "pick_close"):  # the manual pick (manual_pick.py)
+    if action_id in ("pick_ready", "pick_close", "pick_stow"):  # the manual pick (manual_pick.py)
         notes = {
             "reach": "The open hand is on its way out in front of the chair; nothing is held.",
             "close": "The gripper was closing on the tupperware: it may be holding it.",
             "lift": "The hand is holding the tupperware in the microwave.",
+            "return": "The hand is holding the tupperware, on its way to stow it.",
         }
         return notes.get(phase, "Nothing has been grasped.")
     where = "fridge" if site == "fridge" else "microwave"
@@ -496,6 +509,7 @@ class Capability(CapabilityEngine):
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
         Action("pick_ready", "Open the gripper and reach out to the manual pick pose", params_schema=EXECUTE),
         Action("pick_close", "At the manual pick pose: close on the brim and lift it", params_schema=EXECUTE),
+        Action("pick_stow", "Holding it out of the microwave: the level carry to near home", params_schema=EXECUTE),
         *(
             Action(ui_id, label, perception_classes=list(classes))
             for ui_id, (_, label, _, classes) in UI_ACTIONS.items()
@@ -675,8 +689,32 @@ class Capability(CapabilityEngine):
                 ui.notice(f"{STOPPED_MESSAGE} {UI_OPEN_FRONT}", title=f"{title}: stopped", style="warning")
             raise
         result = self._ui_step(ui, ctx, ui_id, "pick_close", UI_MOVING[ui_id])
-        ui.done(UI_DONE[ui_id], mock=bool(result.get("mock")))
-        return result
+        ask = UI_ASK_STOW
+        while True:  # the driver backs out, then Stow; with the microwave in odom, not while the hand may be in it
+            try:
+                self._ask(ui, ctx, ask, STOW, UI_HOLDING_OUT)
+            except Cancelled:
+                if ui.user_stopped:
+                    ui.notice(f"{STOPPED_MESSAGE} {UI_HOLDING_OUT}", title=f"{title}: stopped", style="warning")
+                raise
+            short = self._stow_short()
+            if short is None or short <= 0:
+                break
+            ask = UI_STILL_IN.format(cm=max(1, round(short * 100)))
+        stowed = self._ui_step(ui, ctx, ui_id, "pick_stow", UI_MOVING["pick_stow"])
+        done = UI_DONE[ui_id] if stowed.get("stowed", True) else UI_NOT_STOWED
+        ui.done(done, mock=bool(result.get("mock")))
+        return {**result, "stowed": stowed.get("stowed")}
+
+    def _stow_short(self):
+        """How much further back the chair must go before the stow (m; <= 0: clear), from the microwave the back-up
+        check fixed in odom; None when it wasn't (not seen, no odom: the driver judges)."""
+        pick = getattr(self, "_pick_clear", None)
+        if pick is None:
+            return None
+        clearance, odom = pick
+        chair = odom()
+        return None if chair is None else clearance.short(chair)
 
     def _wrist_feed(self, ui, ctx):
         """pick_view.wrist_feed on the wrist camera; nothing without ramms_ui_tools (or in the mock)."""
@@ -695,6 +733,7 @@ class Capability(CapabilityEngine):
         chair is already clear, True once the person tapped Reach out on the floor box. Nothing moves; a timeout is a
         recoverable refusal, Stop a cancel."""
         c, log = self.cfg, self.get_logger().info
+        self._pick_clear = None  # (Clearance, odom) for the stow's check, once the microwave is fixed in odom
         if self.mock or not c.get("manual_pick_back_up", True):
             return False
         try:
@@ -738,6 +777,7 @@ class Capability(CapabilityEngine):
             log(f"back up: {error}")
             return None
         clearance = back_up.Clearance(loc["fit"], T_odom_arm, T_base_arm, tool, c["manual_pick_clear_m"])
+        self._pick_clear = (clearance, odom)
         chair = odom() or clearance.chair_at_fit
         short = clearance.short(chair)
         log(
@@ -855,6 +895,15 @@ class Capability(CapabilityEngine):
                 return {**manual_pick.pick_ready(self.arm, self.cfg, execute, ctx, log), "note": note}
             if action_id == "pick_close":
                 return {**manual_pick.pick_close(self.arm, model, self.cfg, execute, ctx, log), "note": note}
+            if action_id == "pick_stow":
+                shape = self.cfg.get("take_return_joints")
+                if shape is None:
+                    log("stow: take_return_joints unset -- holding the container in place")
+                    return {"executed": False, "stowed": False, "note": note}
+                if not execute:
+                    return {"executed": False, "stowed": None, "note": note or "dry run: nothing planned"}
+                stowed = self._return_home(model, shape, self.cfg["take_exit_speed_scale"], ctx, log)
+                return {"executed": True, "stowed": stowed, "note": note}
             if action_id == "take_out":
                 if site == "microwave":
                     with self._grab_collision_world(
