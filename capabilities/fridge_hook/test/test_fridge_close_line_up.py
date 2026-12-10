@@ -110,7 +110,7 @@ def test_off_by_more_than_the_tolerance_is_not_parked():
 def test_the_box_is_on_the_floor_in_front_of_the_scene_camera():
     chair = Chair(Pose2D(0.0, 0.0, 0.0))
     chair.look()
-    chair.pose = chair.guide.target.goal * Pose2D(-1.2, 0.0, 0.0)  # 1.2 m short of it
+    chair.pose = chair.guide.target.goal * Pose2D(-1.6, 0.0, 0.0)  # 1.6 m short of it
     # the scene camera on the chair's right armrest, 1.0 m up, looking ahead and 35 deg down (optical: z ahead)
     look = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)  # columns: the camera's x, y, z in base_link
     down = np.array(
@@ -163,3 +163,25 @@ def test_once_fixed_it_never_looks_again_and_the_box_stays():
     chair.wait(3.0)  # standing still: the open's guide would look again here
     assert not chair.guide.wants_looks()
     assert chair.guide.target is target
+
+
+def test_the_nodes_tolerance_params_make_the_guides_tolerance():
+    """node._close_line_up builds the tolerance with tolerance_from: the node's defaults give the guide's Tolerance."""
+    t = C.tolerance_from({"close_line_up_along_m": 0.05, "close_line_up_across_m": 0.06, "close_line_up_yaw_deg": 4})
+    assert isinstance(t, Tolerance) and (t.along, t.across, t.yaw_deg) == (0.05, 0.06, 4.0)
+
+
+def test_the_box_is_gen_1_5s_chair_round_base_link():
+    """The chair's footprint is gen_1_5's (centred on its drive axle, base_link), not the toolkit's default, which
+    reaches 1.1 m ahead: its box would be drawn half a metre toward the fridge."""
+    xs = [p[0] for p in C.floor_box(Pose2D(0.0, 0.0, 0.0), Tolerance(0.0, 0.0, 0.0)).corners()]
+    assert (min(xs), max(xs)) == pytest.approx((-0.59, 0.61), abs=1e-6)
+
+
+def test_the_panel_says_why_it_waits_when_no_look_finds_the_door():
+    unseen = C.Parking(NO_POSE, footprint=C.FOOTPRINT, label="fridge")
+    assert C.words(unseen, C.UNSEEN_LOOKS - 1, 0)[1] != ("unseen",)  # not before UNSEEN_LOOKS looks
+    assert C.words(unseen, C.UNSEEN_LOOKS, 0) == (C.UNSEEN, ("unseen",))
+    assert C.words(unseen, C.UNSEEN_LOOKS + 5, 1)[1] != ("unseen",)  # one look found it: the tracker is fixing it
+    placed = Chair(Pose2D(0.0, 0.0, 0.0)).look()
+    assert placed.state != NO_POSE and C.words(placed, 10, 0)[1] != ("unseen",)  # placed: the box's own words

@@ -45,16 +45,26 @@ from ramms_ui_tools.parking import (
     Parking,
     ParkModel,
     Pose2D,
+    Tolerance,
     _ipts,
     _roi_draw,
 )
-from ramms_ui_tools.placement import Slack, grown_box
+from ramms_ui_tools.placement import GEN15_FOOTPRINT, Slack, grown_box
 from ramms_ui_tools.style import DARK_TEXT, SUCCESS, TEXT_LABEL_SELECTED
 
 from . import base_close
-from .line_up import _T, FOOTPRINT, T_BASE_ARM_GEN15, Tracker, spot_for
+from .line_up import _T, T_BASE_ARM_GEN15, Tracker, spot_for
 
 BUTTON_CLOSE, BUTTON_ANYWAY = "Close the door", "Close anyway"
+# gen_1_5's chair, centred on its drive axle (base_link), as the microwave's guide draws it. line_up.FOOTPRINT (the
+# toolkit's default) reaches 1.1 m ahead of base_link and 0.1 m behind: its box would be drawn 0.49 m toward the fridge
+FOOTPRINT = GEN15_FOOTPRINT
+# After this many looks that found no door, and none found yet, the panel says why it is waiting (as the open's, #220)
+UNSEEN_LOOKS = 3
+UNSEEN = (
+    "The camera can't see the open fridge door yet. Turn the chair toward the fridge with the door open, then hold "
+    "still."
+)
 
 
 @dataclass(frozen=True)
@@ -118,7 +128,14 @@ def fridge_seen(face: Face, pose: Pose2D, T_base_arm) -> FridgeAt:
     return FridgeAt(f.x, f.y, math.degrees(f.yaw))
 
 
-def floor_box(goal: Pose2D, tolerance) -> ParkBox:
+def tolerance_from(cfg) -> Tolerance:
+    """The node's close_line_up_along_m / _across_m / _yaw_deg as the guide's Tolerance."""
+    return Tolerance(
+        float(cfg["close_line_up_along_m"]), float(cfg["close_line_up_across_m"]), float(cfg["close_line_up_yaw_deg"])
+    )
+
+
+def floor_box(goal: Pose2D, tolerance: Tolerance) -> ParkBox:
     """The box to park inside: the chair's footprint at `goal`, grown by the tolerance on every side."""
     a, s, w = tolerance.along, tolerance.across, tolerance.yaw_deg
     return ParkBox(goal, grown_box(FOOTPRINT, Slack(ahead=(-a, a), left=(-s, s), yaw=(-w, w))))
@@ -188,12 +205,12 @@ def zone_for(zone: FloorZone | None, parking: Parking | None) -> FloorZone | Non
 class Target:
     """The fridge's face and the chair's goal in odom, fixed by one fix; then the words from the chair's odometry."""
 
-    def __init__(self, face: Face, target: FridgeAt, T_base_arm, tolerance, clock=time.monotonic):
+    def __init__(self, face: Face, target: FridgeAt, T_base_arm, tolerance: Tolerance, clock=time.monotonic):
         self.face, self.clock = face, clock
         self.goal = goal_for(face, target, T_base_arm)
         self.box = floor_box(self.goal, tolerance)
         self.model = ParkModel(
-            spot_for(face, self.goal, tolerance), face, FOOTPRINT, task="close the door", settle_s=0.6
+            spot_for(face, self.goal, tolerance, FOOTPRINT), face, FOOTPRINT, task="close the door", settle_s=0.6
         )
 
     def update(self, pose: Pose2D | None) -> Parking:
@@ -207,7 +224,7 @@ class Target:
 class Guide:
     """The looks, the fix in odom and the target, without ROS: `odom()` gives base_link in odom now (or None)."""
 
-    def __init__(self, target: FridgeAt, T_base_arm, tolerance, odom, clock=time.monotonic):
+    def __init__(self, target: FridgeAt, T_base_arm, tolerance: Tolerance, odom, clock=time.monotonic):
         self.fridge, self.T_base_arm, self.tolerance, self.clock = target, T_base_arm, tolerance, clock
         self.tracker = Tracker(odom, clock)
         self.target = None  # Target, once the tracker has fixed the face in odom
@@ -260,7 +277,25 @@ def tf_fns(tf_buffer):
     return tf, odom
 
 
-def run(engine, ctx, ui, camera, holding: bool, tolerance, timeout_s: float, log, target: FridgeAt | None = None):
+def words(parking: Parking, n_looks: int, n_found: int) -> tuple[str, tuple]:
+    """The panel's words and their key: box_sentence's, or why it is still waiting once UNSEEN_LOOKS looks have found
+    no door and none has been found yet."""
+    if parking.state == NO_POSE and n_found == 0 and n_looks >= UNSEEN_LOOKS:
+        return UNSEEN, ("unseen",)
+    return box_sentence(parking, "fridge", BUTTON_CLOSE, BUTTON_ANYWAY)
+
+
+def run(
+    engine,
+    ctx,
+    ui,
+    camera,
+    holding: bool,
+    tolerance: Tolerance,
+    timeout_s: float,
+    log,
+    target: FridgeAt | None = None,
+):
     """The floor box on the UI until the person presses Close the door (or Close anyway); returns whether the chair
     was parked then. `camera`: the scene RGB-D camera (the node's _scene_camera: grab(), tf_buffer, base_frame,
     topics). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, RuntimeError without odometry."""
@@ -333,7 +368,7 @@ def run(engine, ctx, ui, camera, holding: bool, tolerance, timeout_s: float, log
                     f"{math.degrees(t.goal.yaw):.1f} deg); the fridge seen now at ({seen.x:.3f}, {seen.y:.3f}, "
                     f"{seen.yaw_deg:.1f} deg) ({n_found}/{n_looks} looks found it)"
                 )
-            text, key = box_sentence(p, "fridge", BUTTON_CLOSE, BUTTON_ANYWAY)
+            text, key = words(p, n_looks, n_found)
             if key != said and now - said_at >= PANEL_MIN_S:
                 button = BUTTON_CLOSE if p.state == PARKED else BUTTON_ANYWAY
                 ui.send(text, [{"button_id": "close", "label": button}, {"button_id": "stop", "label": "Stop"}])

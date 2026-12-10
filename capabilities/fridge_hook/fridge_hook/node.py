@@ -956,9 +956,6 @@ class Capability(CapabilityEngine):
         from . import close_line_up  # here: ramms_ui_tools is only needed with ui_close_line_up on
 
         cfg = self.cfg
-        tolerance = close_line_up.Tolerance(
-            cfg["close_line_up_along_m"], cfg["close_line_up_across_m"], cfg["close_line_up_yaw_deg"]
-        )
         try:
             close_line_up.run(
                 self,
@@ -966,7 +963,7 @@ class Capability(CapabilityEngine):
                 ui,
                 self._scene_camera(ctx),
                 holding,
-                tolerance,
+                close_line_up.tolerance_from(cfg),
                 cfg["close_line_up_timeout_s"],
                 self.get_logger().info,
             )
