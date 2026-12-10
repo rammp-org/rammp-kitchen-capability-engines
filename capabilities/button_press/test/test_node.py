@@ -36,7 +36,15 @@ class Ctx:
 
 @pytest.mark.parametrize(
     "params",
-    [{"target": "popcorn"}, {"presses": -1}, {"presses": 11}, {"presses": True}, {"presses": 1.5}, {"no_return": 1}],
+    [
+        {"target": "popcorn"},
+        {"presses": -1},
+        {"presses": 11},
+        {"presses": True},
+        {"presses": 1.5},
+        {"no_return": 1},
+        {"choose_on_screen": "yes"},
+    ],
 )
 def test_bad_params_are_refused_before_anything_runs(engine, params):
     with pytest.raises(EngineError) as e:
@@ -164,6 +172,82 @@ def test_each_step_is_on_the_users_panel_and_its_stop_button_ends_the_run_as_a_c
         engine.execute("press_button", {}, ctx)
     assert [(p["progress"]["phase"], p["progress"]["pct"]) for p in ctx.panels] == [("detect", 10.0), ("stage", 25.0)]
     assert ended == [("stage", Cancelled)] and closed == [True]
+
+
+def test_choose_on_screen_asks_the_screen_at_the_staging_pose_and_closes_it_however_the_run_ends(engine, monkeypatch):
+    screens = []
+
+    class FakeScreen:
+        def __init__(self, ctx, ui, renderer, log, warn, title):
+            self.words, self.closed, self.asked = [], 0, []
+            screens.append(self)
+
+        def choose(self, run, domes, frame, beat=None):
+            self.asked.append((domes, frame))
+            return "timer_clock"
+
+        def progress(self, words):
+            self.words.append(words)
+
+        def close(self):
+            self.closed += 1
+
+    class FakeRun:
+        def __init__(self, args, eng, kin, checkpoint, step):
+            self.step, self.log_path, self.chooser = step, "", None
+            self.record_end = lambda step, error=None: None
+            self.arm = SimpleNamespace(sent_goals=0)
+
+        def close(self):
+            pass
+
+    def press_button(run, args, pub):
+        run.step("redetect", 0.4)
+        assert run.chooser is not None
+        chosen = run.chooser(run, "domes", "frame")
+        run.step("choose", 0.45, pausable=False)
+        run.step("plan", 0.5)
+        return {"dry_run": True, "pressed": 0, "returned": False, "target": chosen}
+
+    monkeypatch.setattr(node_mod, "Run", FakeRun)
+    monkeypatch.setattr(node_mod, "press_button", press_button)
+    monkeypatch.setattr(node_mod, "DomeScreen", FakeScreen)
+    monkeypatch.setattr(engine.renderer, "start", lambda: None)  # no drawing worker in the test
+    ctx = Ctx()
+    out = engine.execute("press_button", {"choose_on_screen": True}, ctx)
+    (screen,) = screens
+    assert out["target"] == "timer_clock" and screen.asked == [("domes", "frame")] and screen.closed == 1
+    assert screen.words[-1] == "Planning the press"  # the steps after the choice are words on the overlay
+    assert ("choose", 0.45, False) in ctx.progress_calls
+
+    screens.clear()
+    monkeypatch.setattr(node_mod, "press_button", lambda run, args, pub: (_ for _ in ()).throw(Abort("refused")))
+    with pytest.raises(EngineError):
+        engine.execute("press_button", {"choose_on_screen": True}, Ctx())
+    assert screens[0].closed == 1  # the overlay is hidden on a failure too
+
+
+def test_without_choose_on_screen_there_is_no_screen_and_no_chooser(engine, monkeypatch):
+    seen = []
+
+    class FakeRun:
+        def __init__(self, args, eng, kin, checkpoint, step):
+            self.step, self.log_path, self.chooser = step, "", None
+            self.record_end = lambda step, error=None: None
+            self.arm = SimpleNamespace(sent_goals=0)
+
+        def close(self):
+            pass
+
+    def press_button(run, args, pub):
+        seen.append(run.chooser)
+        return {"dry_run": True, "pressed": 0, "returned": False, "target": args.target}
+
+    monkeypatch.setattr(node_mod, "Run", FakeRun)
+    monkeypatch.setattr(node_mod, "press_button", press_button)
+    monkeypatch.setattr(node_mod, "DomeScreen", lambda *a: pytest.fail("a screen without choose_on_screen"))
+    assert engine.execute("press_button", {"target": "stop_eco"}, Ctx())["target"] == "stop_eco"
+    assert seen == [None]
 
 
 def test_the_run_settings_cannot_change_while_the_node_runs(engine):

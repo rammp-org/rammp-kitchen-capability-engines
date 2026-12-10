@@ -67,7 +67,18 @@ class Base:
 def load():
     """node.py's module constants, failure(), and the Capability class with only its UI methods (base: Base)."""
     tree = ast.parse((PKG / "node.py").read_text())
-    consts = {"MAX_PRESSES", "AT_PANEL", "AT_PANEL_NOTE", "UI_ACTIONS", "UI_OFFERED", "UI_MAX_PRESSES", "MOCK_RESULT"}
+    consts = {
+        "MAX_PRESSES",
+        "AT_PANEL",
+        "AT_PANEL_NOTE",
+        "UI_ACTIONS",
+        "UI_CHOOSE",
+        "UI_CHOOSE_LABEL",
+        "CHOOSE_TITLE",
+        "UI_OFFERED",
+        "UI_MAX_PRESSES",
+        "MOCK_RESULT",
+    }
     body = [
         n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in consts for t in n.targets)
     ]
@@ -97,6 +108,7 @@ def load():
         "failure_message": ui_text.failure_message,
         "bug_message": ui_text.bug_message,
         "dome_pattern": SimpleNamespace(NAMES=NAMES),
+        "LABELS": {"start_30s": "Start 30s", "wgt_time_defrost": "Defrost"},
         "DEFAULTS": SimpleNamespace(target="start_30s"),
         # the engine's own cancel (Control.CANCEL on itself): here, the fake ctx's
         "cancel_own_run": lambda engine: engine.test_ctx.cancel(),
@@ -168,12 +180,15 @@ class FakePress:
     def __init__(self, ctx, steps, *outcomes):
         self.ctx, self.steps, self.outcomes, self.calls = ctx, steps, list(outcomes), []
 
-    def __call__(self, args, ctx, phase, checkpoint, show):
+    def __call__(self, args, ctx, phase, checkpoint, show, ui=None, on_choice=None):
         self.calls.append(args)
+        self.kwargs = {"ui": ui, "on_choice": on_choice}
         outcome = self.outcomes.pop(0)
         for i, name in enumerate(self.steps):
             checkpoint()
             phase[0] = name
+            if name == "choose" and on_choice is not None:
+                on_choice(self.chosen)  # the user picked on the screen (DomeScreen)
             show(name, 0.1 * (i + 1), True)
         if callable(outcome) and not isinstance(outcome, type):
             return outcome(ctx)
@@ -222,10 +237,34 @@ def test_ui_targets_are_the_detectors_names_and_the_ids_read_as_buttons():
     assert UI_ACTIONS["press_start"][0] == "start_30s" and UI_ACTIONS["press_defrost"][0] == "wgt_time_defrost"
 
 
-def test_availability_offers_only_press_start_and_press_button_stays_an_action():
+def test_availability_offers_press_start_and_press_chosen_and_press_button_stays_an_action():
     node, _ = make()
-    assert [a.action_id for a in node.availability("microwave_1", {})] == ["press_start"]
-    assert [a.action_id for a in Capability.actions] == ["press_button", "press_start"]
+    assert [a.action_id for a in node.availability("microwave_1", {})] == ["press_start", "press_chosen"]
+    assert [a.action_id for a in Capability.actions] == ["press_button", "press_start", "press_chosen"]
+    assert Capability.actions[-1].label == "Choose a button to press"
+
+
+CHOOSE_STEPS = ("preflight", "detect", "stage", "redetect", "choose", "plan", "approach", "press", "return")
+
+
+def test_press_chosen_asks_no_count_and_names_the_picked_button_once_chosen():
+    node, ctx = make(replies=["done"], steps=CHOOSE_STEPS, outcomes=(dict(OK, pressed=1),))
+    node._press.chosen = "wgt_time_defrost"
+    node.execute("press_chosen", {}, ctx)
+    (args,) = node._press.calls
+    assert (args.target, args.presses, args.choose_on_screen) == ("start_30s", 1, True)
+    assert node._press.kwargs["ui"] is not None and node._press.kwargs["on_choice"] is not None
+    assert not any("How many presses" in p["message"] for p in ctx.sent)
+    moving = [p["message"] for p in ctx.sent if p.get("progress")]
+    assert "a button" in moving[0] and "Defrost" in moving[-1]  # the panel names it once it is picked
+    assert ctx.sent[-1]["message"] == "Pressed Defrost 1 time."
+
+
+def test_press_chosen_is_refused_like_the_others_when_the_arm_may_not_move():
+    node, ctx = make(replies=["done"], allow=False)
+    with pytest.raises(EngineError) as e:
+        node.execute("press_chosen", {}, ctx)
+    assert e.value.error_code == "execution_disabled" and node._press.calls == []
 
 
 def test_the_count_asked_becomes_the_presses_param():
@@ -421,7 +460,7 @@ def test_press_puts_where_the_run_left_the_arm_on_its_error_before_closing_the_r
     del node._press  # the class's own
     node.kin, node.target_pub = None, None
     phase = ["preflight"]
-    args = SimpleNamespace(target="start_30s", presses=1, execute=True)
+    args = SimpleNamespace(target="start_30s", presses=1, execute=True, choose_on_screen=False)
     with pytest.raises(EngineError) as raised:
         node._press(args, ctx, phase, ctx.checkpoint, quiet)
     assert raised.value.error_code == "approach_failed"

@@ -11,8 +11,8 @@ Presses one button on the microwave's control panel with the Kinova arm. Its act
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
 driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
-The UI is offered one one-button action, Start (below). It is activated when the user selects a
-`microwave`. Without it, no kitchen task can start the
+The UI is offered two actions: Start, and "Choose a button to press", where the user picks the button on the
+touchscreen at the staging pose (below). It is activated when the user selects a `microwave`. Without it, no kitchen task can start the
 microwave.
 
 **The arm moves only with `allow_execute: true`.** Otherwise every action is a dry run: detect,
@@ -32,6 +32,10 @@ and the return are not pausable: a cancel during them can leave the fingertip at
 | --------------------------- | --------------------------- | --------------- | --------------------------------------------------------------------------------------------------------- |
 | `/button_press/status`      | `std_msgs/String`           | 1 Hz            | Health topic: JSON `state` (idle/executing/paused), `action`, `instance_id`, `mode`, `registered`, `mock` |
 | `/button_press/target_pose` | `geometry_msgs/PoseStamped` | once per action | The planned pre-press tool pose, for viewing                                                              |
+
+Choosing on the screen, it also publishes the engine overlay camera through the engine (`ctx.publish_overlay_image`,
+the UI bridge's shared overlay topic, 720 x 720 at up to 20 Hz) from the staging pose to the end of the run, and
+shows and hides it (`ctx.set_overlay_visible`).
 
 Through `self.arm` it uses the arm driver's state topics, `/execute_joint_trajectory`,
 `/go_to_ee_pose`, the `ee_twist` stream and `/setpoint/gripper`, only while an action runs.
@@ -59,13 +63,15 @@ Served under `/button_press/`, types from `rammp_orchestrator_interfaces`:
 | `/button_press/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/button_press/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action         | Params                                                                                                                                                                              | Result payload                                            |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `press_button` | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false) | `{"dry_run", "pressed", "returned", "moved", "log_file"}` |
-| `press_start`  | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                               | the same                                                  |
+| Action         | Params                                                                                                                                                                                                                                                                                                                                   | Result payload                                                                                     |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `press_button` | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false), `choose_on_screen` (default false: the user picks the button at the staging pose; `target` is where staging aims, and what is pressed without a UI) | `{"dry_run", "pressed", "returned", "target", "moved", "log_file"}` (`target`: the button pressed) |
+| `press_start`  | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                                                                                                                                                                                    | the same                                                                                           |
+| `press_chosen` | none: one press of the button the user picks on the screen (below)                                                                                                                                                                                                                                                                       | the same                                                                                           |
 
 A failed action's `error_code` is `<step>_failed`, the step being `preflight`, `detect`, `stage`,
-`redetect`, `plan`, `approach`, `press` or `return`; the node's log says why ("HOLDING HERE": the
+`redetect`, `choose` (no choice in 10 minutes; the arm goes back to the start), `plan`, `approach`, `press` or
+`return`; the node's log says why ("HOLDING HERE": the
 arm holds where it stopped). After a failure in `approach`, `press` or `return` the fingertip may
 be at the panel, so those are never `recoverable`: a retry could press the button again, and a
 cuRobo move starting at the panel could hit the microwave (cuRobo's world has it, padded, so it may
@@ -76,14 +82,14 @@ cancel during those steps. Move the arm clear by hand before the next action.
 make action CAP=button_press ACTION=press_button PARAMS='{"target": "start_30s"}'
 ```
 
-`availability()` offers the UI only the registered one-button action; `press_button` stays callable
-directly (`make action`, a goal), unchanged.
+`availability()` offers the UI only the registered actions (`press_start`, `press_chosen`); `press_button` stays
+callable directly (`make action`, a goal), unchanged.
 
 ### The UI's one-button actions
 
-Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Only
-`press_start` is registered for now (`UI_OFFERED`, 2026-12-08): the pitched press and its aim are set up
-for START. The others are a line in `UI_OFFERED` away:
+Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Of these only
+`press_start` is registered for now (`UI_OFFERED`, 2026-12-08, with `press_chosen`): the pitched press and its aim
+are set up for START. The others are a line in `UI_OFFERED` away:
 
 | Action              | `target`           | Panel name  |
 | ------------------- | ------------------ | ----------- |
@@ -122,6 +128,25 @@ clear" as the next step.
 The panels go to the UI bridge through the engine's `ctx.update_user_panel()` / `ctx.poll_ui_event()`.
 `ui_bridge_node_name` (default `ui_bridge_node`) selects `/ui_bridge_node/request_user_input` and its
 `/update` service. JSON shapes are in [UI_JSON_SCHEMA.md](../../../docs/UI_JSON_SCHEMA.md).
+
+### Choosing the button on the screen (`press_chosen`, `choose_on_screen`)
+
+README: Choosing the button on the screen has the pictures. The run is the same up to the re-detect at the staging
+pose; then, the arm holding still (step `choose`):
+
+1. The engine overlay camera shows the wrist image framed on the five domes, each a translucent blue disc with its
+   name (Power, Defrost, Timer, Stop/Eco, Start 30s); title "Tap a button to press". The panel asks "Which button
+   should the arm press?" with the five as buttons and Stop.
+1. A tap on a disc, its name, or within 5 mm of its edge picks the nearest dome (yellow); a tap on nothing says
+   "No button there" and changes nothing. The panel asks "Press <name>?" with Press, Choose another and Stop.
+1. Press plans and runs the press for that dome. The overlay keeps the picture of the choice with the chosen dome
+   and the step in words, and is hidden when the run ends (done, failed, stopped or cancelled).
+
+`press_chosen` asks no count (one press) and names the button on its panels once it is picked. Stop while choosing
+cancels the action (the arm holds at staging); no choice in 10 minutes fails `choose` (recoverable; the arm goes back
+to the start). With no UI session the run presses `target` and never waits; with a panel but no overlay, the five
+panel buttons only. The dome's name is Stop/Eco, never "Stop", so it can't be mistaken for the panel's Stop. Mock
+and offline only so far: not run on the arm or RammpUI.
 
 ### The user's panel (`press_button`)
 

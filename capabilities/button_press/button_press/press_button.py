@@ -14,6 +14,9 @@ Steps:
   3. stage       always after a scene-camera estimate, otherwise when the camera is further
                  than CLOSE_VIEW_M: move (cuRobo) to a pose in front of the button and re-detect
                  the domes from ~25 cm. The press is only ever planned from the domes
+  3b. choose     only with a chooser (choose_on_screen): the arm holds still while the user picks
+                 one of the five measured domes on the screen (dome_choice.py); the panel frame
+                 moves to that dome, from the same measurement. No UI: the target, as before
   4. plan        pre-press tool pose: straight in along the normal, fingertips STANDOFF_M in front
                  of the button (prepress_pose), then PREPRESS_IN_M closer (the measured touch depth); the
                  approach and every press stroke are solved and gated in the sim before anything moves
@@ -42,7 +45,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -50,7 +53,7 @@ import rammp_arm
 from geometry_msgs.msg import PoseStamped
 from scipy.spatial.transform import Rotation
 
-from button_press import Abort, MotionFailed, button_model, dome_pattern, say, scene_finder, set_tee
+from button_press import Abort, MotionFailed, button_model, dome_choice, dome_pattern, say, scene_finder, set_tee
 from button_press.collision import Clearance, PlannerWorld, microwave_boxes
 from button_press.collision import describe as describe_boxes
 from button_press.geometry import PlaneFitError, max_joint_delta_deg
@@ -274,6 +277,9 @@ class Args:
     # nothing: 7 right puts the left fingertip on the button; 11 down puts the fingertips' top edge, which
     # leads in the pitched press, on its centre line
     prepress_aim_mm: tuple = (7.0, -11.0)
+    # the user picks the button on the screen at the staging pose (Run.chooser); `target` is then only where staging
+    # aims, and what is pressed when there is no UI to choose on
+    choose_on_screen: bool = False
 
 
 def start_bag(engine, run_dir, args):
@@ -305,11 +311,19 @@ class Run:
     and bag/ (a rosbag of the run, bag.py).
 
     `engine`: the running CapabilityEngine; `kin`: its Kinematics; `checkpoint`: the action's
-    ctx.checkpoint; `step(phase, fraction, pausable)`: reports progress (ctx.progress)."""
+    ctx.checkpoint; `step(phase, fraction, pausable)`: reports progress (ctx.progress); `chooser(run, domes, frame)`:
+    the user's choice of dome at the staging pose (choose_button), or None for no choice (the target is pressed)."""
 
-    def __init__(self, args, engine, kin, checkpoint, step=lambda *_: None):
+    def __init__(self, args, engine, kin, checkpoint, step=lambda *_: None, chooser=None):
         self.args = args
         self.checkpoint, self.step = checkpoint, step
+        self.chooser = chooser
+        # The latest dome measurement (measure_panel_frame_domes), for the choice: the five domes in the image
+        # (dome_choice.Domes), each dome's centre in the arm base frame, the panel normal, and the colour image.
+        self.domes = None
+        self.domes_base = None
+        self.domes_normal = None
+        self.domes_frame = None
         self._log_f = None
         self._log_lock = threading.Lock()  # scene frames are searched on worker threads
         self.log_path, self.run_dir, self.bag, self._console = "", None, None, None
@@ -806,7 +820,7 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
         except PlaneFitError as e:
             reasons.append(f"panel plane fit failed: {e}")
             continue
-        fits.append((np.array(fit.px[target]), n, dd, fit, color.header.stamp))
+        fits.append((np.array(fit.px[target]), n, dd, fit, color.header.stamp, color))
     pxs = np.array([f[0] for f in fits]) if fits else np.zeros((0, 2))
     px = np.median(pxs, axis=0) if fits else None
     # Drop single odd frames (a highlight flicker, a frame grabbed mid-settle) instead of failing
@@ -853,6 +867,22 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
     )
     say(f"  button xyz (base) {np.round(button, 3)}   panel normal (out) {np.round(n_base, 3)}")
     origin, R = panel_frame(button, n_base)
+    # every dome from the same frames, for a choice on the screen (choose_button): its pixel, and its centre in base
+    dome_px = {}
+    for name in dome_pattern.NAMES:
+        dome_px[name] = tuple(float(v) for v in np.median([f[3].px[name] for f in fits], axis=0))
+    last = fits[-1][5]
+    run.domes = dome_choice.Domes(
+        px=dome_px,
+        s_px=float(np.median([f[3].s_px for f in fits])),
+        s_mm=float(np.median([f[3].s_mm for f in fits])),
+        image_size=(int(last.width), int(last.height)),
+    )
+    run.domes_base = {
+        name: t_bc + R_bc @ dome_pattern.button_xyz_cam(np.array(p), n, dd, (fx, fy, cx, cy))
+        for name, p in dome_px.items()
+    }
+    run.domes_normal, run.domes_frame = n_base, last
     run.log(
         {
             "panel_frame_domes": {
@@ -862,6 +892,7 @@ def measure_panel_frame_domes(run: Run, target: str, after: int | None = None):
                 "fits": len(fits),
                 "seen": seen,
                 "spread_px": spread,
+                "dome_px": {k: list(v) for k, v in dome_px.items()},
             }
         }
     )
@@ -1224,6 +1255,37 @@ def redetect_at_staging(run: Run, a, origin, R, source: str, stopped: int):
     return origin, R
 
 
+def choose_button(run: Run, a, origin, R):
+    """Step 3b: the user's choice of button (run.chooser), with the arm holding still at the staging pose. The chosen
+    dome's panel frame comes from the same measurement the target's did (measure_panel_frame_domes: its pixel's ray
+    on the fitted panel plane), and the collision boxes are set from it. Returns (args, origin, R): the args' target
+    the chosen dome. No UI to choose on: the target, unchanged. No choice in time: Abort (back to the start)."""
+    run.step("choose", 0.45, pausable=False)  # the arm is still; the wait reads Stop, not a pause
+    say("\n== choose the button on the screen ==")
+    if run.domes is None:  # no dome measurement: nothing to choose from
+        say(f"  no dome measurement to choose from: pressing the target, {a.target}")
+        return a, origin, R
+    try:
+        chosen = run.chooser(run, run.domes, run.domes_frame)
+    except TimeoutError as e:
+        raise Abort(f"{e}: nothing was pressed") from None
+    if chosen is None:
+        say(f"  no screen to choose on: pressing the target, {a.target}")
+        run.log({"stage": "choose", "chosen": a.target, "how": "no UI"})
+        return a, origin, R
+    if chosen not in dome_pattern.NAMES:
+        raise Abort(f"chose {chosen!r}, which is not one of {dome_pattern.NAMES}")
+    was = origin
+    if chosen != a.target:
+        a = replace(a, target=chosen)
+        run.args = a
+        origin, R = panel_frame(run.domes_base[chosen], run.domes_normal)
+        run.set_obstacles(origin, R, f"chosen {chosen}")
+    say(f"  chosen: {chosen}, {np.linalg.norm(origin - was) * 100:.1f} cm from the staging target")
+    run.log({"stage": "choose", "chosen": chosen, "button_xyz": origin.tolist()})
+    return a, origin, R
+
+
 def approach_checked_points(go, p_goal) -> int:
     """How many points of the approach `go` (plan_press) get the clearance check: all but its last PREPRESS_IN_M."""
     return sum(np.linalg.norm(p - p_goal) >= PREPRESS_IN_M - 1e-9 for p, _ in go)
@@ -1339,7 +1401,7 @@ def _press_button(run: Run, a, pub) -> dict:
     run.step("preflight", 0.0)
     run.preflight()
     p0, R0 = arm.ee_pose()
-    done = {"dry_run": not a.execute, "pressed": 0, "returned": False}
+    done = {"dry_run": not a.execute, "pressed": 0, "returned": False, "target": a.target}
 
     run.step("detect", 0.1)
     say(f"\n== detect: {a.target} ==")
@@ -1388,6 +1450,11 @@ def _press_button(run: Run, a, pub) -> dict:
         say("\n== re-detect from the staging pose ==")
         origin, R = redetect_at_staging(run, a, origin, Rm, source, stopped)  # Rm: its retry's back-out axis
         run.set_obstacles(origin, R, "wrist re-detect at staging")
+        Rm = motion_frame(R)
+        run.panel = (run.panel[0], Rm[:, 2])
+    if run.chooser is not None:  # the arm is still: the user picks the button the press is planned for
+        a, origin, R = choose_button(run, a, origin, R)
+        done["target"] = a.target
         Rm = motion_frame(R)
         run.panel = (run.panel[0], Rm[:, 2])
     n_out = Rm[:, 2]

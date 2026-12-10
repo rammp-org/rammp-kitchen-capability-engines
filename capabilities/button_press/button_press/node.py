@@ -1,5 +1,6 @@
-"""The button press capability: `press_button`, that presses a microwave button, and the UI's
-one-button actions (UI_ACTIONS; only `press_start` is registered, UI_OFFERED) that run it for one button.
+"""The button press capability: `press_button`, that presses a microwave button, the UI's
+one-button actions (UI_ACTIONS; only `press_start` is registered, UI_OFFERED) that run it for one button,
+and `press_chosen` (UI_CHOOSE), where the user picks the button on the screen at the staging pose.
 
 It finds the button (scene camera, then the wrist camera's dome detector), plans and gates every
 leg in its sim, goes to the pre-press spot, presses by touch and comes back: press_button.py.
@@ -8,6 +9,12 @@ Everything orchestrator-facing comes from capability_engine.CapabilityEngine.
 A UI action asks how many presses (1-5), runs the press under a progress panel whose Stop cancels the
 action (the motion in flight stops), and ends with the result or the error on the panel
 (capability_ui.RunUI). It never dry-runs: with allow_execute false it refuses.
+
+Choosing on the screen (`press_chosen`, or `press_button` with choose_on_screen): the run stages and
+measures the five domes as always, then holds still while the wrist image is shown on the engine overlay
+camera with the domes drawn (dome_screen.py); a tap on one, or its button on the panel, then Press, picks
+the button the press is planned for (dome_choice.py, press_button.choose_button). Without a UI session it
+presses `target`, as before.
 
 SAFETY: the arm moves only with the allow_execute parameter true. Otherwise every action is a dry
 run (detect, plan, gate; nothing moves) and its result says so. Someone stands at the e-stop
@@ -26,6 +33,8 @@ from rcl_interfaces.msg import SetParametersResult
 
 import button_press
 from button_press import Abort, MotionFailed, button_model, dome_pattern
+from button_press.dome_choice import LABELS
+from button_press.dome_screen import DomeScreen, RendererHolder
 from button_press.kinematics import Kinematics
 from button_press.press_button import Args, Run, press_button
 from button_press.ui_panel import TEXT, Panel
@@ -49,9 +58,15 @@ UI_ACTIONS = {
     "press_defrost": ("wgt_time_defrost", "Defrost"),
     "press_stop_eco": ("stop_eco", "Stop/Eco"),
 }
-# The ones registered and offered to the UI. Only Start for now (2026-12-08): the pitched press and the aim
-# (prepress_aim_mm) are set up for START, and a Stop/Eco press that day was refused before the approach.
-UI_OFFERED = ("press_start",)
+# The UI's button for choosing the button on the screen (one press of the dome the user taps): staging aims at
+# DEFAULTS.target, the measurement there sees all five domes.
+UI_CHOOSE = "press_chosen"
+UI_CHOOSE_LABEL = "Choose a button to press"
+CHOOSE_TITLE = "Press a button"
+# The ones registered and offered to the UI. Start (2026-12-08): the pitched press and the aim (prepress_aim_mm) are
+# set up for START, and a Stop/Eco press that day was refused before the approach. press_chosen lets the user pick
+# any of the five: the same aim for each (mock and offline only so far, see README).
+UI_OFFERED = ("press_start", UI_CHOOSE)
 UI_MAX_PRESSES = 5
 MOCK_RESULT = {"dry_run": True, "pressed": 0, "returned": False, "moved": False, "log_file": ""}
 # ROS parameter -> its default (the run's settings that are not per action)
@@ -105,11 +120,17 @@ class Capability(CapabilityEngine):
                     "target": {"type": "string", "enum": list(dome_pattern.NAMES), "default": DEFAULTS.target},
                     "presses": {"type": "integer", "minimum": 0, "maximum": MAX_PRESSES, "default": 1},
                     "no_return": {"type": "boolean", "default": False},
+                    # the user picks the button on the screen at the staging pose; `target` is pressed without a UI
+                    "choose_on_screen": {"type": "boolean", "default": False},
                 },
             },
         ),
-        # the UI's buttons: each asks the count, then presses that button (UI_ACTIONS, _ui_run)
-        *(Action(ui_id, f"Press {UI_ACTIONS[ui_id][1]}") for ui_id in UI_OFFERED),
+        # the UI's buttons: each asks the count, then presses that button (UI_ACTIONS, _ui_run); press_chosen lets
+        # the user pick the button on the screen
+        *(
+            Action(ui_id, UI_CHOOSE_LABEL if ui_id == UI_CHOOSE else f"Press {UI_ACTIONS[ui_id][1]}")
+            for ui_id in UI_OFFERED
+        ),
     ]
 
     def __init__(self):
@@ -120,6 +141,8 @@ class Capability(CapabilityEngine):
         # For viewing the planned pre-press pose in RViz. A publisher receives nothing, so it lives
         # with the node.
         self.target_pub = self.create_publisher(PoseStamped, "~/target_pose", 1)
+        # The button choice's drawing worker (ramms_ui_tools), started by the first run that chooses, kept after.
+        self.renderer = RendererHolder()
         button_press.set_output(_LogLines(self.get_logger()))
         moves = "the arm WILL move" if self.settings["allow_execute"] and not self.mock else "nothing moves"
         self.get_logger().info(f"button_press: {moves}")
@@ -140,12 +163,15 @@ class Capability(CapabilityEngine):
         target = params.get("target", DEFAULTS.target)
         presses = params.get("presses", 1)
         no_return = params.get("no_return", False)
+        choose = params.get("choose_on_screen", False)
         if target not in dome_pattern.NAMES:
             raise EngineError("bad_params", f"target {target!r} is not one of {list(dome_pattern.NAMES)}")
         if isinstance(presses, bool) or not isinstance(presses, int) or not 0 <= presses <= MAX_PRESSES:
             raise EngineError("bad_params", f"presses must be an integer in [0, {MAX_PRESSES}], not {presses!r}")
         if not isinstance(no_return, bool):
             raise EngineError("bad_params", f"no_return must be true or false, not {no_return!r}")
+        if not isinstance(choose, bool):
+            raise EngineError("bad_params", f"choose_on_screen must be true or false, not {choose!r}")
         s = self.settings
         if s["far"] not in ("scene", "wrist"):
             raise EngineError("bad_config", f"the far parameter must be 'scene' or 'wrist', not {s['far']!r}")
@@ -153,6 +179,7 @@ class Capability(CapabilityEngine):
             target=target,
             presses=presses,
             no_return=no_return,
+            choose_on_screen=choose,
             execute=bool(s["allow_execute"]),
             log_dir=s["log_dir"],
             button_engine_dir=s["button_engine_dir"],
@@ -170,12 +197,12 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only the registered one-button actions (UI_OFFERED): `press_button` stays callable
-        directly (from the UI, with no params, it would press start_30s once with no way to pick)."""
+        """The UI is offered only the registered UI actions (UI_OFFERED): `press_button` stays callable directly (from
+        the UI, with no params, it would press start_30s once with no way to pick)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_OFFERED]
 
     def execute(self, action_id, params, ctx):
-        if action_id in UI_ACTIONS:
+        if action_id in UI_ACTIONS or action_id == UI_CHOOSE:
             return self._ui_run(action_id, params, ctx)
         args = self._args(params)
         if self.mock:
@@ -194,21 +221,49 @@ class Capability(CapabilityEngine):
                 raise Cancelled()
             ctx.checkpoint()
 
-        done = self._press(args, ctx, phase, checkpoint, panel.show)
+        def chosen(target):
+            panel.target = target.replace("_", " ")
+
+        done = self._press(args, ctx, phase, checkpoint, panel.show, on_choice=chosen)
         panel.show("done", 1.0, pausable=False, stop=False)
         return done
 
-    def _press(self, args, ctx, phase, checkpoint, show):
+    def _press(self, args, ctx, phase, checkpoint, show, ui=None, on_choice=None):
         """One press run (press_button.py). `phase[0]` follows its step; `show(step, fraction, pausable)` puts each
-        step on the user's screen. A failure is an EngineError named after its step (`failure`)."""
+        step on the user's screen. A failure is an EngineError named after its step (`failure`).
+
+        With args.choose_on_screen the user picks the button at the staging pose (DomeScreen, on `ui`, a RunUI; one
+        is made when None); `on_choice(target)` is told the pick. The overlay is hidden again however the run ends."""
+        screen = None
+        if args.choose_on_screen:
+            log = self.get_logger()
+            if ui is None:
+                ui = RunUI(ctx, CHOOSE_TITLE, cancel=lambda: cancel_own_run(self), logger=log)
+            self.renderer.start()  # the drawing worker starts now, while the run looks and stages
+            screen = DomeScreen(ctx, ui, self.renderer, log.info, log.warning, CHOOSE_TITLE)
+        target = [args.target]
 
         def step(name, fraction, pausable=True):
             checkpoint()
             phase[0] = name
-            ctx.progress(name, fraction, f"{args.target}: {name}", pausable=pausable)
-            show(name, fraction, pausable)
+            ctx.progress(name, fraction, f"{target[0]}: {name}", pausable=pausable)
+            if name != "choose":  # the choice shows its own panel
+                show(name, fraction, pausable)
+            if screen is not None:
+                screen.progress(TEXT.get(name, name))
+
+        def chooser(run, domes, frame):
+            beat = lambda: ctx.progress("choose", 0.45, "waiting for the user's choice", pausable=False)  # noqa: E731
+            picked = screen.choose(run, domes, frame, beat=beat)
+            if picked is not None:
+                target[0] = picked
+                if on_choice is not None:
+                    on_choice(picked)
+            return picked
 
         run = Run(args, self, self.kin, checkpoint, step)
+        if screen is not None:
+            run.chooser = chooser  # press_button.choose_button asks it at the staging pose
         self.get_logger().info(
             f"press_button: {args.target} x{args.presses} {'EXECUTE' if args.execute else 'dry run'}"
         )
@@ -225,6 +280,8 @@ class Capability(CapabilityEngine):
             raise
         finally:
             run.close()
+            if screen is not None:
+                screen.close()
         ctx.progress("done", 1.0, "dry run: nothing moved" if done["dry_run"] else "done")
         return dict(done, log_file=run.log_path, moved=run.arm.sent_goals > 0)
 
@@ -233,9 +290,13 @@ class Capability(CapabilityEngine):
     def _ui_run(self, ui_id, params, ctx):
         """Ask how many presses, press under a panel with Stop, show the result. A recoverable failure before the
         fingertip reached the panel (any step before AT_PANEL) offers the same press again; one at or after it, a
-        driver failure, a bug or a Stop is shown and not retried. Every final notice waits (bounded) for Done."""
-        target, name = UI_ACTIONS[ui_id]
-        title = f"Press {name}"
+        driver failure, a bug or a Stop is shown and not retried. Every final notice waits (bounded) for Done.
+
+        press_chosen (UI_CHOOSE) asks no count: one press of the button the user picks on the screen at the staging
+        pose; the panels name it once it is picked."""
+        choose = ui_id == UI_CHOOSE
+        target, name = (DEFAULTS.target, "a button") if choose else UI_ACTIONS[ui_id]
+        title = CHOOSE_TITLE if choose else f"Press {name}"
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         if not self.mock and not self.settings["allow_execute"]:
             message = (
@@ -244,18 +305,24 @@ class Capability(CapabilityEngine):
             )
             ui.refuse(DISABLED)  # the panel's words; the goal's error keeps the log's
             raise EngineError("execution_disabled", message, recoverable=True)
-        presses = self._ui_presses(ui, name, params)
-        args = self._args({"target": target, "presses": presses})
+        presses = 1 if choose else self._ui_presses(ui, name, params)
+        args = self._args({"target": target, "presses": presses, "choose_on_screen": choose})
         count = f"{presses} press{'' if presses == 1 else 'es'}"
         phase = ["preflight"]
+        who = [name]  # the button's name on the panels: press_chosen's, once picked
 
         def show(step, fraction, pausable=True):
-            ui.moving(f"{TEXT.get(step, step)}: {name}, {count}. The arm is moving.", 100.0 * fraction, step)
+            ui.moving(f"{TEXT.get(step, step)}: {who[0]}, {count}. The arm is moving.", 100.0 * fraction, step)
+
+        def picked(chosen):
+            who[0] = LABELS.get(chosen, chosen)
 
         def press():
             if self.mock:
                 ctx.progress("mock", 1.0, "mock: nothing detected or moved")
                 return dict(MOCK_RESULT)
+            if choose:
+                return self._press(args, ctx, phase, ctx.checkpoint, show, ui=ui, on_choice=picked)
             return self._press(args, ctx, phase, ctx.checkpoint, show)
 
         while True:
@@ -263,7 +330,7 @@ class Capability(CapabilityEngine):
             phase[0] = "preflight"
             try:
                 result = ui.motion(
-                    f"Pressing {name}, {count}. The arm is moving.",
+                    f"Pressing {who[0]}, {count}. The arm is moving.",
                     press,
                     stopped_note=lambda: AT_PANEL_NOTE if phase[0] in AT_PANEL else "",
                 )
@@ -273,7 +340,7 @@ class Capability(CapabilityEngine):
                 self.get_logger().error(f"{ui_id}: {error.error_code} during {phase[0]}: {error}")
                 # the panel's words (ui_text): what happened, the arm's state, what to do
                 message = failure_message(
-                    name,
+                    who[0],
                     TEXT.get(phase[0], phase[0]),
                     phase[0],
                     str(error),
@@ -290,10 +357,10 @@ class Capability(CapabilityEngine):
                 raise
             except Exception as error:  # a bug: shown too, then as before
                 self.get_logger().error(f"{ui_id}: {type(error).__name__} during {phase[0]}: {error}")
-                ui.error(bug_message(name, phase[0], error))
+                ui.error(bug_message(who[0], phase[0], error))
                 raise
             pressed = result.get("pressed", 0)
-            ui.done(f"Pressed {name} {pressed} time{'' if pressed == 1 else 's'}.", mock=self.mock)
+            ui.done(f"Pressed {who[0]} {pressed} time{'' if pressed == 1 else 's'}.", mock=self.mock)
             return result
 
     def _ui_presses(self, ui, name, params):

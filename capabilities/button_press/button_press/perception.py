@@ -142,6 +142,7 @@ class Perception:
         self.bridge = CvBridge()
         self.lock = threading.Lock()
         self.latest: dict[str, tuple[float, object]] = {}
+        self._listeners: dict[str, object] = {}  # name -> fn(msg), called with each new message (on())
         self.tfbuf = engine.create_action_tf_buffer()
         self._scene = None  # the scene camera's subscriptions, between start_scene() and stop_scene()
         ns = camera_ns.rstrip("/")
@@ -156,8 +157,20 @@ class Perception:
         def cb(msg):
             with self.lock:
                 self.latest[name] = (time.monotonic(), msg)
+                listener = self._listeners.get(name)
+            if listener is not None:
+                listener(msg)
 
         return cb
+
+    def on(self, name, fn):
+        """Call fn(msg) with every new message on `name` (on the executor: it must only store), or stop (fn None).
+        The button choice's feed takes the wrist camera's colour images this way (dome_screen.py)."""
+        with self.lock:
+            if fn is None:
+                self._listeners.pop(name, None)
+            else:
+                self._listeners[name] = fn
 
     def get_clock(self):
         return self.engine.get_clock()
