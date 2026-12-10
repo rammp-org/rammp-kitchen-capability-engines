@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 try:
-    from ramms_ui_tools.lineup import floorbox_overlay
+    from ramms_ui_tools.lineup import box_sentence, floorbox_overlay
     from ramms_ui_tools.parking import FAR, NO_POSE, PARKED, SETTLING, Face, Pose2D, Tolerance
 
     from microwave import floor_box as F
@@ -130,3 +130,54 @@ def test_the_box_turns_green_once_parked():
         return int(np.sum((img[..., 1] > img[..., 0] + 50) & (img[..., 1] > img[..., 2] + 30)))
 
     assert green(_rendered(PARKED)) > 20 * green(_rendered(FAR)) + 500
+
+
+# -- the close's floor box: back where the chair stood when the open took the handle
+
+
+def _door_file(chair=(1.0, 2.0, 0.5)):
+    """A door file as the open writes it (closed front in arm_mount, as start_placement's look saw it), with the chair's
+    pose in odom at the grasp (None: an older open's, without it)."""
+    m = L.start_placement()["measured_in_arm_base_m"]
+    door = dict(
+        closed_handle=m["handle"],
+        closed_normal=m["door_outward_normal"],
+        hinge=m["hinge_edge"],
+        door_z=m["door_z"],
+        door_open_deg=80.0,
+    )
+    if chair is not None:
+        door[F.CHAIR_KEY] = list(chair)
+    return door
+
+
+def _close(chair=(1.0, 2.0, 0.5)):
+    return F.close_target(_door_file(chair), T_BASE_ARM, L.start_front().door_span()[1], TOL)
+
+
+def test_the_close_goal_is_where_the_open_grasped():
+    t = _close()
+    assert (t.goal.x, t.goal.y, t.goal.yaw) == pytest.approx((1.0, 2.0, 0.5))
+    # the door on the map: the open's front moved with the chair, as the wrist's would have been
+    w = _wrist(Pose2D(1.0, 2.0, 0.5)).door
+    assert (t.door.x, t.door.y, t.door.yaw) == pytest.approx((w.x, w.y, w.yaw), abs=1e-6)
+
+
+def test_no_close_target_without_the_chair_pose():
+    assert _close(chair=None) is None  # an open from before the chair was saved
+    assert F.close_target({F.CHAIR_KEY: [0.0, 0.0, 0.0]}, T_BASE_ARM, 0.3, TOL) is None  # no closed front
+
+
+def test_the_close_parks_back_there_and_not_short_of_it():
+    t = [0.0]
+    target = _close()
+    target.clock = lambda: t[0]
+    back = target.goal * Pose2D(-0.15, 0.0, 0.0)  # 15 cm behind the open's spot
+    assert target.update(back).state not in (SETTLING, PARKED)
+    for _ in range(20):
+        t[0] += 0.1
+        p = target.update(target.goal)
+    assert p.state == PARKED
+    text, _ = box_sentence(p, "microwave", F.BUTTON_CLOSE, F.BUTTON_CLOSE_ANYWAY)
+    assert text == "Parked at the microwave. Press Close the door."
+    pickle.dumps(floorbox_overlay(p, None, appliance="microwave", button=F.BUTTON_CLOSE))

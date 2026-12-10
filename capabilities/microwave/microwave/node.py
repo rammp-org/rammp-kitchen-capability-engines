@@ -16,6 +16,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
+import json
 import math
 import sys
 import threading
@@ -135,6 +136,10 @@ PARAMS = {
     # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
     # The floor boxes move with the chair's odometry alone
     "ui_line_up_mode": "floor_box_wrist",
+    # the close's floor box (floor_box.close_target), before the arm moves: the chair driven back to where it stood
+    # when the open took the handle (the close plans from that open's door file, in arm_mount), on the scene camera.
+    # Without that pose in the door file (an older open, no odom) the close runs as without it
+    "ui_close_line_up": False,
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
     # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
@@ -421,6 +426,7 @@ class Capability(CapabilityEngine):
             self._said = []  # this run's logged lines (execute's say output): what a "stopped short" panel names
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
+            close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
             mode = self.cfg["ui_line_up_mode"]
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
@@ -430,6 +436,8 @@ class Capability(CapabilityEngine):
                 try:
                     if line_up and mode == "floor_box_scene":
                         self._floor_box(ctx, ui)
+                    elif close_box:
+                        self._floor_box(ctx, ui, close=True)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
                         lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
@@ -508,24 +516,30 @@ class Capability(CapabilityEngine):
         view.begin(self, dc.camera)
         return view
 
-    def _floor_box(self, ctx, ui):
-        """Before the arm moves (floor_box_scene): the chair driven to the microwave on the scene camera, the box placed
-        from odom3d's. Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+    def _floor_box(self, ctx, ui, close=False):
+        """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
+        (the open's floor_box_scene) or, `close`, where the chair stood when the open took the handle (the door file's;
+        without it the close goes on as it would have). Nothing moves; a timeout is a refusal the UI offers again,
+        Stop a cancel with its notice."""
         from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
-        cfg = self.cfg
+        cfg, log = self.cfg, self.get_logger().info
         tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        tf_buffer = self.create_action_tf_buffer()
+        target, words = None, {}
+        if close:
+            door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
+            T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
+            if T_base_arm is None:
+                T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+            width = line_up.start_front().door_span()[1]
+            target = floor_box.close_target(door, T_base_arm, width, tolerance)
+            if target is None:
+                log(f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it")
+                return
+            words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
         try:
-            floor_box.run(
-                self,
-                ctx,
-                ui,
-                self.create_action_tf_buffer(),
-                cfg,
-                tolerance,
-                cfg["line_up_timeout_s"],
-                self.get_logger().info,
-            )
+            floor_box.run(self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, **words)
         except TimeoutError as error:
             raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
         except Cancelled:
@@ -584,6 +598,34 @@ class Capability(CapabilityEngine):
             log(f"line-up: the chair drove {drove:.1f} cm: the scene camera's door is moved with it")
             open_door.chair_moved(M)
         ui.moving(f"{label}: the arm is moving.")
+
+    def _before_grasp(self, tf_buffer):
+        """Right after the open wrote the closed door's geometry (arm_mount), before the hand closes on the handle:
+        where the chair stands in odom, next to it in the door file (floor_box.CHAIR_KEY; None without odom, so an
+        older one can't linger) for the close's floor box; then the grasp's contact thresholds."""
+        try:
+            self._save_chair_pose(tf_buffer)
+        except Exception as error:  # noqa: BLE001 -- only the close's floor box needs it: the grasp goes on
+            self.get_logger().warning(f"open: chair pose not saved for the close: {error!r}")
+        self._contact.raise_to(self.cfg["open_contact_thresholds"])
+
+    @staticmethod
+    def _save_chair_pose(tf_buffer):
+        from rclpy.time import Time
+
+        try:
+            t = tf_buffer.lookup_transform("odom", "base_link", Time()).transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions: no odom
+            pose = None
+        else:
+            q = t.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            pose = [t.translation.x, t.translation.y, yaw]
+        dc.save_door_geometry(chair_in_odom=pose)  # floor_box.CHAIR_KEY (floor_box needs ramms_ui_tools)
+        where = (
+            "none (no odom TF)" if pose is None else f"({pose[0]:.3f}, {pose[1]:.3f}, {math.degrees(pose[2]):.1f} deg)"
+        )
+        dc.say(f"open: the chair in odom at the grasp: {where}")
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
@@ -724,7 +766,7 @@ class Capability(CapabilityEngine):
                     mock=self.mock,
                     before_grasp=None  # the mock has no driver to ask
                     if self.mock
-                    else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
+                    else lambda: self._before_grasp(camera.tf_buffer),
                 )
                 returned_home = open_door.RETURNED_HOME
             else:
