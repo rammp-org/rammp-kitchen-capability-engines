@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover
         pass
 
 
-from . import body_layers, lookat_cache, lookat_early, obstacles, poses, shelf_grab
+from . import body_layers, cavity_shadow, lookat_cache, lookat_early, obstacles, poses, shelf_grab
 from . import geometry as geo
 from . import items as itm
 from .arm_views import VIEWS, Scanner
@@ -358,6 +358,12 @@ PARAMS = {
     # demo 12-09: a can is grabbed by the direct reach (base_follow.ApproachViews._direct): straight
     # lines from the look-at inside the box Alex's jog swept, no fridge model, no drive-in
     "approach_direct": True,
+    # The fridge's interior fitted to the wrist depth as a box (cavity_fit.py), in shadow
+    # (cavity_shadow.py): logged and recorded beside the run (cavity_shadow_dir; "": no record),
+    # read by nothing. Off until it has been compared with the model the run moves on.
+    "cavity_shadow": False,
+    "cavity_shadow_hz": 5.0,
+    "cavity_shadow_dir": "/tmp/fpm_cavity",
     # snorlax 12-09 (Alex): no shelves in the collision model; just grab the items (the
     # measured rows refused grasps in free space)
     "model_shelves": False,
@@ -626,6 +632,7 @@ def _problems(cfg) -> list[str]:
     for name in (
         "static_tf_timeout_s",
         "front_tf_hz",
+        "cavity_shadow_hz",
         "front_max_age_s",
         "front_hold_wait_s",
         "base_enter_timeout_s",
@@ -1388,7 +1395,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         own = feed is None
         feed = ShelfFeed(self, ctx, cfg, tf, front) if own else feed
         feed.set_front(front)
-        io = None
+        io = shadow = None
         try:
             feed.start()
             io = RosIo(self, ctx, ui, cfg, self.fpm_base, feed, lambda: cancel_own_run(self))
@@ -1397,6 +1404,11 @@ class Capability(UiGoalRetry, CapabilityEngine):
             views = VIEWS[cfg["row_views"]](
                 self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok, lookat_target=target
             )
+            if cfg["cavity_shadow"]:  # watches the scanner's depth; nothing reads its answer
+                held = views  # its _front is the one in use: an approach moves it with the chair
+                shadow = cavity_shadow.start(
+                    scanner, lambda: getattr(held, "_front", None) or front, cfg, log
+                )
             views._set_scanning = feed.set_scanning
             if cfg["approach_enabled"]:  # Grab becomes an approach (base_follow.py)
                 views = self._fpm_approach_views(views, io)
@@ -1411,6 +1423,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 _error_code(e), f"{e} -- the arm holds where it is", recoverable=True
             ) from e
         finally:
+            if shadow is not None:
+                shadow.stop()
             if io is not None:
                 io.close()
             if own:

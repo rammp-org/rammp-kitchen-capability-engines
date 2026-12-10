@@ -201,6 +201,9 @@ params:
   door_hinge_side: "left"
   door_open_deg: 180.0
   approach_direct: true
+  cavity_shadow: false
+  cavity_shadow_hz: 5.0
+  cavity_shadow_dir: "/tmp/fpm_cavity"
   model_shelves: false
   model_door: false
   arm_left_wall_y_m: 0.30

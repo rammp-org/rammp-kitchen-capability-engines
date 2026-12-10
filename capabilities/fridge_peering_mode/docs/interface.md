@@ -323,25 +323,30 @@ A move whose start is inside cuRobo's joint-limit margin (START_IN_LIMIT_MARGIN)
 
 CuRobo plans every move round the fridge (obstacles.py): boxes on the held front for the body's carcass, open at the front, the cabinet round it and the open door with its bins. Sizes (m) from demo-twin ws11-fridge/scene/fridge_cabinet.yaml (ARCTIC CHEF in its cabinet): body depth without the door (taped), wall (estimated), the cabinet's gap to the body (taped: (cavity 0.5112 - door 0.4477) / 2), its wall (taped), its rail this far above the body (estimated), its face frame this far in front of the body (door slab + inset, estimated). The door: hinge on this side as seen from the robot, open this far (deg, 0 = closed), its width (taped), depth with the bins (estimated), slab in front of the body when closed (taped) and the hinge pin this far behind the slab's face (taped). For the 12-09 demo the door is modelled folded flat back (`door_open_deg` 180; 95 was its measured opening), and `model_door` false leaves the door out of the model and `model_shelves` false leaves the measured shelves out (Alex: the rows refused grasps in free space). `approach_direct` (the grab pipeline, docs/grab-pipeline-spec.md): Grab sends the item's move out on the route planned and body-checked after the scan (routes.py), its strategy grasps (strategies/); false: the corridor approach below. The back wall is measured at the look-at (the deepest dense surface of the wrist depth inside the opening, outside the items' masks, on its near side) and logged beside the model's; more than 2 cm from it, the measured one (at most 8 cm from the model) is used for every box from then on (the aim, the line, the grab, the way back). Whichever wall is in use, the grab moves it back behind the selected item's back + 1 cm, at most 8 cm behind the model's; logged. It never moves the wall for the gripper: when a can's open gripper at the push's end (measured on its meshes along the fridge's normal) would come nearer the wall than 1.5 cm, the grasp is pulled back along the approach (`grab_can_depth_m` less, at least -0.01: the pads on the can's axis); nearer than that allows, refused; logged.
 
-| Name                       | Default   |
-| -------------------------- | --------- |
-| `obstacles`                | `true`    |
-| `obstacle_body_depth_m`    | `0.3683`  |
-| `obstacle_wall_m`          | `0.04`    |
-| `obstacle_cabinet_gap_m`   | `0.0318`  |
-| `obstacle_cabinet_wall_m`  | `0.0476`  |
-| `obstacle_cabinet_top_m`   | `0.06`    |
-| `obstacle_cabinet_front_m` | `0.0545`  |
-| `door_hinge_side`          | `"left"`  |
-| `door_open_deg`            | `180.0`   |
-| `approach_direct`          | `true`    |
-| `model_shelves`            | `false`   |
-| `model_door`               | `false`   |
-| `arm_left_wall_y_m`        | `0.30`    |
-| `door_width_m`             | `0.4477`  |
-| `door_depth_m`             | `0.10668` |
-| `door_slab_m`              | `0.0445`  |
-| `door_pin_behind_face_m`   | `0.019`   |
+`cavity_shadow` (cavity_fit.py, cavity_shadow.py; off): the fridge's interior fitted to the wrist depth as a box, beside the run and read by nothing. Only the shape is assumed (upright walls, the side walls parallel, the back wall square to them); the yaw, the back wall and the width are fitted from above in the arm's frame: a ray that ends on a wall supports the box, a ray that passes through one contradicts it. A thread takes the scanner's depth at `cavity_shadow_hz` while the camera looks into the fridge the front describes, uses a frame only when the camera has moved since the last one it used, logs the box with what it stands on (a side wall counts only when seen at 20 deg or steeper: the stereo depth puts a grazing wall 15-35 mm inside where it is) and its difference from the model the run moves on (the front, `obstacle_body_depth_m`, `obstacle_wall_m`, `fridge_width_m`), and records a track and one depth frame a second (at most 60) under `cavity_shadow_dir`/<start time> ("": no record) for tools/cavity_replay.py. It restarts when the front moves or the rays contradict the box; an error in it is logged once and stays in it.
+
+| Name                       | Default             |
+| -------------------------- | ------------------- |
+| `obstacles`                | `true`              |
+| `obstacle_body_depth_m`    | `0.3683`            |
+| `obstacle_wall_m`          | `0.04`              |
+| `obstacle_cabinet_gap_m`   | `0.0318`            |
+| `obstacle_cabinet_wall_m`  | `0.0476`            |
+| `obstacle_cabinet_top_m`   | `0.06`              |
+| `obstacle_cabinet_front_m` | `0.0545`            |
+| `door_hinge_side`          | `"left"`            |
+| `door_open_deg`            | `180.0`             |
+| `approach_direct`          | `true`              |
+| `cavity_shadow`            | `false`             |
+| `cavity_shadow_hz`         | `5.0`               |
+| `cavity_shadow_dir`        | `"/tmp/fpm_cavity"` |
+| `model_shelves`            | `false`             |
+| `model_door`               | `false`             |
+| `arm_left_wall_y_m`        | `0.30`              |
+| `door_width_m`             | `0.4477`            |
+| `door_depth_m`             | `0.10668`           |
+| `door_slab_m`              | `0.0445`            |
+| `door_pin_behind_face_m`   | `0.019`             |
 
 Approach and retreat (approach.py, base_follow.py; docs/shelf_view.md "Approach and retreat"). Off by default; the arm and the chair move only with allow_execute.
 
