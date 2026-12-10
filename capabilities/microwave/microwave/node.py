@@ -17,6 +17,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
 """
 
 import math
+import sys
 import threading
 
 import rammp_arm
@@ -29,7 +30,7 @@ from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import close_door, handle_model, open_door, recording, ui_text
+from . import close_door, handle_model, open_door, recording, ui_text, ui_view
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -123,6 +124,10 @@ PARAMS = {
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
     "plan_workers": 8,
+    # an open from the UI shows its steps on the Stop panel, and its looks and cuRobo's plans on the UI's camera
+    # overlay until the hand takes the handle (ui_view.py, door_common.ui_view). Off: the panel says only that the
+    # arm is moving until then
+    "ui_planning_view": False,
     "record_bag": False,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -336,6 +341,7 @@ class Capability(CapabilityEngine):
         if mock_plan is not None:
             self.get_logger().info(f"mock_plan={self.cfg['mock_plan']}: the plan/gate stage is forced, not real")
         self._fk = None  # the arm's forward kinematics, from its model (read in the first close)
+        self._view = None  # this open's planning view (ui_view), while one runs: it hears every line said
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         if self.cfg["record_bag"] and not self.mock:
             self._set_up_bag()
@@ -396,12 +402,21 @@ class Capability(CapabilityEngine):
             self._holding_handle = None  # unknown until execute() says (on_hold)
             self._said = []  # this run's logged lines (execute's say output): what a "stopped short" panel names
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
+            view = self._planning_view(ui) if action_id == "open" and self.cfg.get("ui_planning_view") else None
             try:
-                result = ui.motion(
-                    f"{label}: the arm is moving.",
-                    lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
-                    stopped_note=lambda: self._ui_stopped_note(action_id),
-                )
+                try:
+                    result = ui.motion(
+                        f"{label}: the arm is moving.",
+                        lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
+                        stopped_note=lambda: self._ui_stopped_note(action_id),
+                    )
+                finally:
+                    if view is not None:  # a failure keeps its last picture up beside its notice; a Stop does not
+                        self._view = None
+                        shared_open.configure(LOOK_HOOK=None)
+                        error = sys.exc_info()[1]
+                        stopped = isinstance(error, Cancelled) or ui.user_stopped or ctx.cancelled()
+                        view.end(failed=error is not None and not stopped)
             except EngineError as error:
                 # stopped on the UI: the "Stopped" notice has said so; an orchestrator cancel has taken the UI back
                 if ui.user_stopped or ctx.cancelled():
@@ -420,6 +435,8 @@ class Capability(CapabilityEngine):
                     ui_text.retry(action_id, str(error), said, arm_error), label, title=f"Unable to {title.lower()}"
                 ):
                     raise
+                if view is not None:
+                    ui.hide_overlay()  # the failed try's last picture: not this try's
                 continue
             except Cancelled:
                 raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
@@ -443,6 +460,26 @@ class Capability(CapabilityEngine):
             said.append(str(text))
             del said[:-200]
         self.get_logger().info(text)
+        view = getattr(self, "_view", None)
+        if view is not None:
+            view.say(text)
+
+    def _planning_view(self, ui):
+        """The open's view on the UI (ui_view) while it looks and plans, begun on this thread and hooked to the looks
+        and self.arm's plans. The caller ends it."""
+        view = ui_view.view(ui, log=self.get_logger().warning)
+        fk = None
+        try:
+            if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
+                self._fk = Chain(self.arm.robot_description())
+            fk = lambda qs: self._fk.poses(qs)[0]  # noqa: E731
+        except Exception as error:  # noqa: BLE001 -- the view draws each plan's goal instead
+            self.get_logger().warning(f"UI planning view: no arm model, plans drawn by their goals: {error!r}")
+        view.watch_arm(self.arm, fk)
+        shared_open.configure(LOOK_HOOK=view.on_look)
+        self._view = view
+        view.begin(self, dc.camera)
+        return view
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
