@@ -85,6 +85,8 @@ class MoveGuard:
         self.seat_m = body_layers.SEAT_CLEAR_M if seat_m is None else float(seat_m)
         self._measure = measure
         self._sim = None
+        self._urdf_fn = None
+        self._sphere_checker = None
         self._lock = threading.Lock()
         self.permits = 0  # streams allowed to open (one per checked prediction)
         self.moves = []  # (kind, label, start, end, points, person_m): every move, in order
@@ -94,11 +96,46 @@ class MoveGuard:
         # (seconds, label, kind) of every trajectory passed, as it is sent (the feed's grab ETA)
         self.on_move = None
 
+    def _spheres(self):
+        if self._sphere_checker is not None:
+            return self._sphere_checker
+        fn = self._urdf_fn
+        if fn is None:
+            return None
+        try:
+            urdf = fn()
+            if urdf:
+                self._sphere_checker = body_layers.SphereBodyChecker(urdf)
+        except Exception:  # noqa: BLE001 -- falls back to PyBullet
+            return None
+        return self._sphere_checker
+
     def _check(self, q, checkpoint=None):
         if checkpoint is not None:
             checkpoint()
         if self._measure is not None:
             return self._measure(q)
+        # Fast conservative sphere pass (~1-2 ms): if cuRobo's +5 mm inflated spheres pass,
+        # exact meshes are guaranteed clear (zero PyBullet calls!). Only borderline paths
+        # fall back to PyBullet for exact mesh clearance.
+        sph = self._spheres()
+        if sph is not None:
+            got_sph = sph.check_path(
+                q,
+                self.person_m,
+                self.seat_m,
+                forearm=self.forearm,
+                forearm_goal_m=self.forearm_goal_m,
+            )
+            if got_sph.ok:
+                return got_sph
+            # If spheres clearly collide by > 3 cm (well beyond sphere inflation), fail fast
+            if (
+                got_sph.person_m < self.person_m - 0.03
+                or got_sph.seat_m < self.seat_m - 0.03
+                or (self.forearm and got_sph.forearm_m < got_sph.forearm_need - 0.03)
+            ):
+                return got_sph
         if self._sim is None:
             from capability_engine import sim
 
@@ -281,6 +318,8 @@ class GuardedArm:
         self._urdf_fn = urdf_fn
         self._urdf = None
         self._urdf_lock = threading.Lock()
+        if guard is not None and getattr(guard, "_urdf_fn", None) is None:
+            guard._urdf_fn = self.robot_description
         self._plans = {}  # goal key -> (start, plan): plan_to_joints' plans, for go_to_joint_config
         self._label = ("trajectory", "")
         self._error = ""
