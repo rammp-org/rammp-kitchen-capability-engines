@@ -6001,6 +6001,10 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
             return hand_carry_and_place(ctx, cfg, runner)
         if one:
             watch_setdown(ctx, from_top, carry)  # where the lid meets the table, watched
+        if not one and not from_top:
+            # nothing after the lift (no clear, the owner's 12-10): the spot is chosen and the carry planned from the
+            # lift's top, where the arm stands holding the lid
+            return choose_and_carry(ctx, cfg, runner, eyes, ahead=None)
         # while the clear flies, the carry to the scene camera's best spot from where it ends (carry_ahead):
         # flown after it where the spot chosen there is the same. Nothing is planned on the one-motion shape's,
         # whose set-down's watch is polled from its first sample
