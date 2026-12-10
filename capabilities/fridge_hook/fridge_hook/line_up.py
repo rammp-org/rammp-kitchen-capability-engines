@@ -301,7 +301,10 @@ class Tracker:
         ):
             self._still = (P, now, False)
             return
-        if not self._still[2] and self.face_W is not None and now - self._still[1] >= STILL_S:
+        # only after a real fix: while the first look's placement waits for its fix the looks are already going on,
+        # and restarting them would throw that look away (a look takes ~2.3 s, so the chair is nearly always still
+        # STILL_S between looks)
+        if not self._still[2] and self.face_W is not None and not self.wants_looks and now - self._still[1] >= STILL_S:
             self.wants_looks, self.pending = True, []
             self._still = (*self._still[:2], True)
 

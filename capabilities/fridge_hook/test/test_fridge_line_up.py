@@ -161,6 +161,18 @@ def test_with_odom_the_first_look_draws_at_once_and_the_looks_go_on():
     assert chair.guide.tracker.wants_looks  # ... not fixed: the next looks fix it
 
 
+def test_standing_still_between_the_first_looks_keeps_the_first():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # placed, not fixed
+    tracker = chair.guide.tracker
+    P = chair.pose
+    tracker.watch(P, 0.0)
+    tracker.watch(P, L.STILL_S + 1.0)  # still longer than STILL_S before the next look (a look takes ~2.3 s)
+    assert len(tracker.pending) == 1 and tracker.wants_looks  # the first look kept
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # the second, agreeing: fixed
+    assert not tracker.wants_looks
+
+
 def test_unseen_says_why_nothing_is_shown():
     chair = Chair(Pose2D(-0.10, 0.0, 0.0))
     p = chair.guide.view().parking
