@@ -1525,7 +1525,12 @@ class Capability(CapabilityEngine):
     # its space, for a selection typed by hand: the orchestrator's interactive_perception_node (the UI's object
     # list on snorlax) reads `add <instance_id> <perception_class>` split on spaces, so the first cannot be typed
     perception_classes = ["food container", "food_container"]
-    required_resources = ["arm", "gripper"]
+    # "base": hand_carry's joystick carry puts the wheelchair base in SHARED while the user moves the lid (the chair
+    # stands still; base.end_action takes it back to IDLE). The engine's self.base takes no mode request for an
+    # engine that does not declare it, and that is read as the node starts, before any parameter: so always
+    # declared; a run without hand_carry never asks the base for anything (snorlax 12-10 08:53: refused, "the
+    # base is not this engine's", the lid back on the box)
+    required_resources = ["arm", "gripper", "base"]
     actions = [
         Action(
             "open_box",
