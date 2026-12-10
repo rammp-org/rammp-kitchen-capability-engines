@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import sys
+import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -164,6 +165,95 @@ def test_cavity_stand_off_retries_complete_route(motion, monkeypatch):
     np.testing.assert_allclose([c["pre"][0] for c in candidates], [0.52, 0.57])
     assert selected["minimum_withdrawal_m"] == 0.28
     assert legs["out"][0] is start
+
+
+def test_cavity_stand_off_tries_last_working_one_first(motion, monkeypatch):
+    take, _ = motion
+    reaches = []
+    monkeypatch.setattr(take, "plan_take_out", lambda arm, model, start, c, cfg: reaches.append(c["reach_m"]) or {})
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]))
+    cfg = dict(reach_in=0.30, impedance_in=0.10)
+    selected, _ = take.plan_cavity_take_out(Mock(), Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), Mock(), 0.20)
+    assert reaches == [0.20]
+    assert selected["reach_m"] == 0.20
+    np.testing.assert_allclose(selected["pre"], [0.62, -0.25, 0.29])
+
+
+def test_cavity_stand_off_tries_the_one_just_outside_the_opening_first(motion, monkeypatch):
+    take, pm = motion
+    reaches = []
+
+    def plan(arm, model, start, c, cfg):
+        reaches.append(c["reach_m"])
+        if c["reach_m"] == 0.11:
+            raise pm.Refused("take-out approach: cuRobo refused: GOAL_IN_COLLISION")
+        return {}
+
+    monkeypatch.setattr(take, "plan_take_out", plan)
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]))
+    cfg = dict(reach_in=0.30, impedance_in=0.0)
+    run = take.plan_cavity_take_out
+    selected, _ = run(Mock(), Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), Mock(), 0.20, mouth_reach=0.11)
+    assert reaches == [0.11, 0.20]  # refused just outside: the fixed one that worked last time
+    assert selected["reach_m"] == 0.20
+    reaches.clear()
+    selected, _ = run(Mock(), Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), Mock(), mouth_reach=0.12)
+    assert reaches == [0.12] and selected["reach_m"] == 0.12
+    np.testing.assert_allclose(selected["pre"], [0.70, -0.25, 0.29])
+    reaches.clear()
+    run(Mock(), Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), Mock(), mouth_reach=0.34)  # deeper than reach_in
+    assert reaches == [0.30]
+
+
+def test_cavity_routes_ending_at_a_joint_limit_ask_to_back_the_chair_up(motion, monkeypatch):
+    take, pm = motion
+
+    def plan(arm, model, start, candidate, cfg):
+        if candidate["reach_m"] == 0.30:
+            raise pm.Refused("take-out approach: cuRobo refused: IK_FAIL")
+        raise pm.Refused("Move the chair back, about 4 cm: the withdrawal ends with J4 0.011 rad from its limit")
+
+    monkeypatch.setattr(take, "plan_take_out", plan)
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]))
+    log = Mock()
+    with pytest.raises(pm.Refused) as error:
+        take.plan_cavity_take_out(
+            Mock(), Mock(), np.zeros(7), cand, dict(reach_in=0.30, impedance_in=0.0), 0.2, Mock(), log
+        )
+    assert str(error.value).startswith("Move the chair back, about 4 cm: the arm would end the take-out")
+    assert "IK_FAIL" in log.call_args.args[0]  # every route's failure, in the log
+
+
+class LimitModel:
+    """Seven joints, J4 limited to +-2.57 rad; the tool moves 1 m per rad of J1 (a stand-in for the withdrawal)."""
+
+    limits = [(0.0, -1.0), (-2.2, 2.2), (0.0, -1.0), (-2.57, 2.57), (0.0, -1.0), (-2.1, 2.1), (0.0, -1.0)]
+
+    def fk(self, q):
+        T = np.eye(4)
+        T[0, 3] = q[0]
+        return T
+
+
+def test_carry_start_check_names_the_chair_move_that_frees_the_joint(motion):
+    take, pm = motion
+    # 12-10: 23.8 cm of withdrawal folded J4 from -103.3 to -146.6 deg, 0.011 rad from its limit
+    start, end = np.zeros(7), np.zeros(7)
+    start[3], end[3] = np.radians(-103.3), -2.57 + 0.011
+    end[0] = -0.238
+    with pytest.raises(pm.Refused, match=r"^Move the chair back, about 4 cm: the withdrawal ends with J4 0.011 rad"):
+        take.check_carry_start(LimitModel(), [start, end])
+    end[3] = -2.57 + 0.13
+    take.check_carry_start(LimitModel(), [start, end])  # free: nothing raised
+
+
+def test_carry_start_check_without_advice_when_the_withdrawal_did_not_bring_the_joint_there(motion):
+    take, pm = motion
+    start, end = np.zeros(7), np.zeros(7)
+    start[5] = end[5] = 2.05
+    end[0] = -0.2
+    with pytest.raises(pm.Refused, match=r"^the withdrawal ends with J6 0.050 rad"):
+        take.check_carry_start(LimitModel(), [start, end])
 
 
 def test_cavity_goal_anchors_required_withdrawal_at_measured_grasp(motion):
@@ -1172,6 +1262,32 @@ def test_approach_streams_gripper_target_even_when_already_open(motion, monkeypa
     assert wait.call_count == int(approach_succeeds)
     insertion.assert_not_called()
     close.assert_not_called()
+
+
+def test_work_during_the_approach_is_done_before_anything_after_it(motion, monkeypatch):
+    take, pm = motion
+    q = np.zeros(7)
+    events = []
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    arm.gripper_state.return_value = SimpleNamespace(position=0.0)
+
+    def approach(*args, **kwargs):
+        events.append("approach sent")
+        return SimpleNamespace(error_code=pm.SUCCESSFUL)
+
+    def during():
+        time.sleep(0.05)  # still running when the approach returns
+        events.append("side done")
+
+    arm.execute_joint_trajectory.side_effect = approach
+    monkeypatch.setattr(take, "gripper_at", Mock(side_effect=lambda *a, **k: events.append("gripper") or 0.5))
+    monkeypatch.setattr(take, "stopped_at", Mock(side_effect=pm.Refused("stop here")))
+    legs = dict(approach_t=[0, 1], approach=[q, q], approach_qd=[q, q], insertion_plans=[SimpleNamespace(q=[q])])
+    cfg = dict(grip_open=0.5, take_approach_speed_scale=0.3, during_approach=during)
+    with pytest.raises(pm.Refused, match="stop here"):
+        take.run_take_out(arm, Mock(), q, {}, legs, cfg, Mock(), Mock())
+    assert events == ["approach sent", "side done", "gripper"]
 
 
 @pytest.mark.parametrize("outcome", ["already_home", "plan_refused", "moving"])

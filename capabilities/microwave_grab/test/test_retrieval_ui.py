@@ -204,6 +204,38 @@ def test_no_carry_when_no_wrist_turn_gives_the_tilt():
     node.arm.go_to_ee_pose.assert_not_called()
 
 
+@pytest.mark.parametrize("tilted", [False, True])
+def test_carry_uses_the_goal_solved_during_the_approach_for_the_same_tilt(tilted):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    solved, again = np.arange(7.0) / 10, np.arange(7.0) / 20
+    take = SimpleNamespace(near_home=Mock(return_value=again), Rotation=Rotation, stopped_at=Mock(return_value=True))
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home", "_plan_level_return", "_run_level_return"},
+        HOLD_LEVEL="hold level",
+        take_out=take,
+        place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),
+        np=np,
+        rammp_arm=SimpleNamespace(JOINTS=["joint"]),
+        EngineError=EngineError,
+    )
+    node = cls()
+    node.arm = Mock()
+    node.arm.raw_joints.return_value = [0.0] * 7
+    node.arm.plan_to_pose.return_value = SimpleNamespace(success=False, message="PLANNING_FAILED", q=[], t=[], qd=[])
+    now, planned_end = np.eye(4), np.eye(4)
+    if tilted:  # the hand left the oven 2 deg off the planned tilt: solved again
+        planned_end[:3, :3] = Rotation.from_euler("y", 2, degrees=True).as_matrix()
+    model = Mock(fk=Mock(side_effect=lambda q: planned_end if isinstance(q, str) else now))
+    node._return_home(model, [0.5] * 7, 0.3, Mock(), Mock(), {"end": "planned end", "goal": solved})
+    assert take.near_home.called is tilted
+    used = take.near_home.return_value if tilted else solved
+    assert model.fk.call_args_list[-1].args[0] is used  # the carry's target pose is FK of the goal used
+
+
 def test_fitted_mouth_selects_home_before_camera_detection():
     refused = type("Refused", (Exception,), {})
     shifted = [0.1] * 7
