@@ -30,7 +30,7 @@ params:
   # microwave_place's drive_in_joints (#209, gen_1_5); fridge_joints starts as the same pose. Per robot.
   "microwave_joints": [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265]
   "fridge_joints": [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265]
-  # cuRobo's speed_scale on the way to that pose (0.01..1)
+  # cuRobo's speed_scale out to that pose and home (0.01..1)
   "speed_scale": 0.3
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02

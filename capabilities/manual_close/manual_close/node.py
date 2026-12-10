@@ -1,11 +1,11 @@
 """Close the microwave or fridge door by hand: the arm holds still out in front of the chair, the user drives the
-chair so the arm pushes the door shut, then taps Closed.
+chair so the arm pushes the door shut, then taps Closed and the arm goes home.
 
     microwave_manual_close  cuRobo takes the arm to microwave_joints (microwave_place's drive_in_joints, #209)
     fridge_manual_close     the same, to fridge_joints
 
-Each action shows only on its own appliance. Nothing is seen and nothing is measured: the user decides the door is
-shut. The arm stays where it is when the action ends.
+Each action shows only on its own appliance. Nothing is seen and nothing is measured: the user confirms the path in
+front of the chair is clear before the arm goes out, and decides when the door is shut.
 
     ros2 launch manual_close manual_close.launch.py use_orchestrator:=false mock:=true
     make action CAP=manual_close ACTION=microwave_manual_close
@@ -24,10 +24,11 @@ READY_JOINTS = [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265
 PARAMS = {
     "microwave_joints": READY_JOINTS,
     "fridge_joints": READY_JOINTS,
-    "speed_scale": 0.3,  # of cuRobo's speed, on the way out
+    "speed_scale": 0.3,  # of cuRobo's speed, out and home
 }
+CLEAR = {"button_id": "clear", "label": "Path is clear"}
 CLOSED = {"button_id": "closed", "label": "Closed"}
-BEAT_S = 20.0  # ctx.progress while the user drives: the orchestrator cancels a run silent for 120 s
+BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # action id: (appliance, its joints parameter)
 DOORS = {
     "microwave_manual_close": ("microwave", "microwave_joints"),
@@ -57,45 +58,64 @@ class Capability(CapabilityEngine):
                 f"{joints_name} must be seven joint angles in radians -- nothing moved",
             )
         ui = RunUI(ctx, f"Close {appliance}", cancel=lambda: cancel_own_run(self), logger=self.get_logger())
-        ctx.progress("move", 0.0, f"arm to {joints_name}", pausable=False)
-        try:
-            ui.motion("Moving the arm out in front of the chair.", lambda: self._move(joints, joints_name))
-        except EngineError as error:
-            ui.error(f"The arm stopped before it was in place: {error}.")
-            raise
-        return self._wait_closed(appliance, ui, ctx)
-
-    def _move(self, joints, joints_name):
-        try:
-            if self.arm.go_to_joint_config(joints, joints_name, speed_scale=self.cfg["speed_scale"]):
-                return
-            why = self.arm.last_error
-        except ArmError as error:
-            why = str(error)
-        raise EngineError("stopped", f"the arm did not reach {joints_name}: {why}")
-
-    def _wait_closed(self, appliance, ui, ctx):
-        """Closed ends the action; Stop cancels it (RunUI raises). Standalone (no UI) it ends at once."""
+        if self.orchestrated:
+            self._ask(
+                ui, ctx, "The arm will reach out in front of the chair. Is the path clear?", CLEAR, "Nothing moved."
+            )
+        self._move(ui, "Moving the arm out in front of the chair.", lambda: self._go_to_joints(joints, joints_name))
+        if not self.orchestrated:  # no UI to tap Closed on
+            self.get_logger().info("standalone: ending with the arm out in front of the chair")
+            return {"closed": False, "home": False}
         door = f"{appliance} door"
-        if not ui.send(
-            f"Drive the chair so the arm pushes the {door} shut. Tap Closed once it is closed.",
-            [CLOSED, STOP],
-        ):
-            self.get_logger().info("no UI: ending with the arm in place")
-            return {"closed": False, "ui": False}
+        self._ask(
+            ui,
+            ctx,
+            f"Drive the chair so the arm pushes the {door} shut. Then back away from the door and tap Closed: "
+            "the arm goes home.",
+            CLOSED,
+            "The arm is still out in front of the chair.",
+        )
+        ctx.update_object(self.instance_id, opened=False)
+        self.get_logger().info(f"{door} closed by the user")
+        self._move(ui, "Door closed. The arm is going home.", self._go_home)
+        return {"closed": True, "home": True}
+
+    def _ask(self, ui, ctx, message, button, left):
+        """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no tap
+        in PROMPT_TIMEOUT_S fails it, saying what the arm was `left` like. A panel the bridge dropped is re-sent."""
+        ui.send(message, [button, STOP])
         start = time.monotonic()
         while time.monotonic() - start < PROMPT_TIMEOUT_S:
-            ctx.progress("wait", 100.0, "waiting for Closed on the UI", pausable=False)
-            if ui._wait({CLOSED["button_id"]}, BEAT_S) == CLOSED["button_id"]:  # Stop raises (ui's own cancel)
-                ctx.update_object(self.instance_id, opened=False)
-                self.get_logger().info(f"{door} closed by the user")
-                return {"closed": True, "ui": True}
-        ui.error(f"No Closed tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. The arm is still out in front of the chair.")
+            ctx.progress("wait", 100.0, f"waiting for {button['label']} on the UI", pausable=False)
+            if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
+                return
+        ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")
         raise EngineError(
-            "no_answer",
-            f"no Closed within {PROMPT_TIMEOUT_S:.0f} s; the arm is still out",
-            recoverable=True,
+            "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
         )
+
+    def _move(self, ui, message, go):
+        """`go()` under the Stop panel; True from it or EngineError("stopped"), shown on the UI."""
+        try:
+            ui.motion(message, lambda: self._reached(go))
+        except EngineError as error:
+            ui.error(f"The arm stopped: {error}.")
+            raise
+
+    def _reached(self, go):
+        try:
+            if go():
+                return
+            why = self.arm.last_error or "the driver gave no reason"
+        except ArmError as error:
+            why = str(error)
+        raise EngineError("stopped", why)
+
+    def _go_to_joints(self, joints, joints_name):
+        return self.arm.go_to_joint_config(joints, joints_name, speed_scale=self.cfg["speed_scale"])
+
+    def _go_home(self):
+        return self.arm.go_to_preset("home", speed_scale=self.cfg["speed_scale"])
 
 
 def main():

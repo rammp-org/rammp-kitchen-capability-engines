@@ -6,12 +6,14 @@
 
 ## What it does
 
-Closes the microwave or fridge door by hand. cuRobo takes the arm to a fixed
-joint pose out in front of the chair (a joint-space plan, executed in position
-control at `speed_scale`); there it holds still while the user drives the chair
-so the arm pushes the door shut. The user taps **Closed** on the touchscreen and
-the action ends successfully, reporting the door closed (`opened: false` on the
-tapped object). The arm stays where it is.
+Closes the microwave or fridge door by hand. The touchscreen first asks
+whether the path in front of the chair is clear; on **Path is clear**, cuRobo
+takes the arm to a fixed joint pose out in front of the chair (a joint-space
+plan, executed in position control at `speed_scale`). There it holds still
+while the user drives the chair so the arm pushes the door shut, then backs
+away from the door and taps **Closed**. The door is reported closed
+(`opened: false` on the tapped object) and cuRobo takes the arm to its `home`
+preset, also at `speed_scale`; the action then ends successfully.
 
 Each appliance has its own action, offered only when that appliance is tapped:
 `microwave_manual_close` goes to `microwave_joints` (microwave_place's
@@ -19,15 +21,24 @@ Each appliance has its own action, offered only when that appliance is tapped:
 x 0.75, y -0.15, z 0.33 m in `arm_mount`), `fridge_manual_close` to
 `fridge_joints` (the same pose by default).
 
-Nothing is seen or measured: the user decides when the door is shut. cuRobo
-knows the chair and its user only, not the appliance or its door, so the chair
-must be clear of the door before the arm goes out. The base is not claimed: the
-user drives it with the joystick throughout.
+Nothing is seen or measured: the user confirms the path is clear and decides
+when the door is shut. cuRobo knows the chair and its user only, not the
+appliance or its door. The base is not claimed: the user drives it with the
+joystick throughout.
 
-**How it ends.** Closed: success. Stop: cancelled, the arm holds where it is.
-The arm not reaching the pose (a plan failure, a fault): `stopped`. No Closed
-within 10 minutes: `no_answer` (recoverable), the arm still out. With no UI
-(standalone) it ends as soon as the arm is in place.
+**How it ends.**
+
+- Closed, then home: success.
+- Stop on either question or during a move: cancelled. Nothing has moved if it
+  came on the path question; otherwise the arm holds where it is.
+- A move that fails (no plan, a fault): `stopped`. If it is the move home, the
+  door has already been reported closed.
+- No tap within 10 minutes on either question: `no_answer` (recoverable).
+- Standalone (`use_orchestrator:=false`, no UI): no questions; the arm goes out
+  and the action ends there, without going home.
+
+A panel the UI bridge drops is re-sent: a run under the orchestrator always
+waits for its taps.
 
 ## Publishes
 
@@ -52,10 +63,10 @@ Served under `/manual_close/`, types from `rammp_orchestrator_interfaces`:
 | `/manual_close/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/manual_close/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action                   | Params | Result payload                                                                |
-| ------------------------ | ------ | ----------------------------------------------------------------------------- |
-| `microwave_manual_close` | none   | `{"closed": true, "ui": true}` (standalone: `{"closed": false, "ui": false}`) |
-| `fridge_manual_close`    | none   | as above                                                                      |
+| Action                   | Params | Result payload                                                                    |
+| ------------------------ | ------ | --------------------------------------------------------------------------------- |
+| `microwave_manual_close` | none   | `{"closed": true, "home": true}` (standalone: `{"closed": false, "home": false}`) |
+| `fridge_manual_close`    | none   | as above                                                                          |
 
 Registers with `/rammp_orchestrator/register_engine` on startup, retrying until
 the orchestrator is up.
@@ -72,7 +83,7 @@ passes them as a params file.
 | `mock`                | `false`                  | `true` skips hardware (the mock alternative sets it)                                                                                                          |
 | `microwave_joints`    | #209's `drive_in_joints` | `microwave_manual_close`'s pose (rad, J1..J7). Per robot and microwave                                                                                        |
 | `fridge_joints`       | the same pose            | `fridge_manual_close`'s pose (rad, J1..J7). Per robot and fridge                                                                                              |
-| `speed_scale`         | `0.3`                    | cuRobo's speed_scale on the way to the pose (0.01..1)                                                                                                         |
+| `speed_scale`         | `0.3`                    | cuRobo's speed_scale out to the pose and home (0.01..1)                                                                                                       |
 | `ui_bridge_node_name` | `"ui_bridge_node"`       | Node name of the `rammp_ui_bridge` instance `ctx.update_user_panel()`/`ctx.poll_ui_event()`/`ctx.publish_overlay_image()`/`ctx.set_overlay_visible()` talk to |
 
 `self.arm` reads these `arm.*` parameters once at startup and refuses changes

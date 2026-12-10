@@ -44,18 +44,18 @@ from manual_close import node  # noqa: E402
 
 
 class Ctx:
-    def __init__(self, taps=(), ui=True):
-        self.taps, self.ui = list(taps), ui
+    def __init__(self, taps=(), drop=()):
+        self.taps, self.drop = list(taps), set(drop)  # drop: buttons whose panel the bridge fails to show
         self.panels, self.updates, self.beats = [], [], 0
         self.is_cancelled = False
 
     def update_user_panel(self, panel_json, **_):
         self.panels.append(panel_json)
-        return self.ui
+        return not self.drop & {b["button_id"] for b in panel_json["buttons"]}
 
-    def poll_ui_event(self):  # the user taps only once the Closed question is up
-        asked = self.panels and "closed" in str(self.panels[-1]["buttons"])
-        return {"type": "button", "button_id": self.taps.pop(0)} if asked and self.taps else None
+    def poll_ui_event(self):  # the user taps a button only once a panel with it is up
+        shown = self.panels and self.taps and self.taps[0] in str(self.panels[-1]["buttons"])
+        return {"type": "button", "button_id": self.taps.pop(0)} if shown else None
 
     def progress(self, phase, *_args, **_kwargs):
         self.beats += phase == "wait"
@@ -72,15 +72,19 @@ class Ctx:
 
 
 class Arm:
-    def __init__(self, reached=True, raises=None):
-        self.reached, self.raises, self.goals = reached, raises, []
+    def __init__(self, out=True, home=True, raises=None):
+        self.out, self.home, self.raises, self.goals = out, home, raises, []
         self.last_error = "no plan"
 
     def go_to_joint_config(self, q, label, speed_scale=None):
         self.goals.append((list(q), label, speed_scale))
         if self.raises:
             raise self.raises
-        return self.reached
+        return self.out
+
+    def go_to_preset(self, name, speed_scale=None):
+        self.goals.append((name, speed_scale))
+        return self.home
 
 
 class Log:
@@ -97,13 +101,17 @@ def fast(monkeypatch):
     monkeypatch.setattr(node, "BEAT_S", 0.01)
 
 
-def cap(arm, ctx):
+def cap(arm, ctx, orchestrated=True, instance_id="microwave_1"):
     c = node.Capability.__new__(node.Capability)
-    c.cfg = dict(node.PARAMS)
-    c.arm, c.instance_id = arm, "microwave_1"
+    c.cfg = dict(node.PARAMS, fridge_joints=[0.1] * 7)
+    c.arm, c.instance_id, c.orchestrated = arm, instance_id, orchestrated
     c.get_logger = Log
     node.cancel_own_run = lambda _engine: setattr(ctx, "is_cancelled", True)
     return c
+
+
+def buttons(ctx):
+    return [[b["button_id"] for b in p["buttons"]] for p in ctx.panels]
 
 
 def test_each_appliance_has_its_own_action():
@@ -113,50 +121,76 @@ def test_each_appliance_has_its_own_action():
     }
 
 
-@pytest.mark.parametrize("action_id", ["microwave_manual_close", "fridge_manual_close"])
-def test_closed_ends_the_action_and_marks_the_door_closed(action_id):
-    arm, ctx = Arm(), Ctx(taps=["closed"])
-    result = cap(arm, ctx).execute(action_id, {}, ctx)
-    assert result == {"closed": True, "ui": True}
-    assert arm.goals == [(node.READY_JOINTS, node.DOORS[action_id][1], 0.3)]
+@pytest.mark.parametrize(
+    "action_id, instance_id, joints",
+    [("microwave_manual_close", "microwave_1", node.READY_JOINTS), ("fridge_manual_close", "fridge_1", [0.1] * 7)],
+)
+def test_clear_then_closed_goes_out_marks_the_door_and_goes_home(action_id, instance_id, joints):
+    arm, ctx = Arm(), Ctx(taps=["clear", "closed"])
+    result = cap(arm, ctx, instance_id=instance_id).execute(action_id, {}, ctx)
+    assert result == {"closed": True, "home": True}
+    assert arm.goals == [(joints, node.DOORS[action_id][1], 0.3), ("home", 0.3)]
+    assert ctx.updates == [(instance_id, {"opened": False})]
+    asked = [b for b in buttons(ctx) if b != ["stop"]]
+    assert asked == [["clear", "stop"], ["closed", "stop"]]
+
+
+def test_stop_on_the_path_question_moves_nothing():
+    arm, ctx = Arm(), Ctx(taps=["stop"])
+    with pytest.raises(Cancelled):
+        cap(arm, ctx).execute("microwave_manual_close", {}, ctx)
+    assert arm.goals == [] and ctx.updates == []
+
+
+def test_stop_while_waiting_for_closed_leaves_the_arm_out():
+    arm, ctx = Arm(), Ctx(taps=["clear", "stop"])
+    with pytest.raises(Cancelled):
+        cap(arm, ctx).execute("fridge_manual_close", {}, ctx)
+    assert len(arm.goals) == 1 and ctx.updates == []
+
+
+def test_a_dropped_closed_panel_still_waits_for_closed():
+    arm, ctx = Arm(), Ctx(taps=["clear", "closed"], drop={"closed"})
+    assert cap(arm, ctx).execute("microwave_manual_close", {}, ctx) == {"closed": True, "home": True}
     assert ctx.updates == [("microwave_1", {"opened": False})]
-    assert [b["button_id"] for b in ctx.panels[-1]["buttons"]] == ["closed", "stop"]
 
 
 def test_waiting_keeps_the_run_alive():
-    ctx = Ctx(taps=["closed"])
+    ctx = Ctx(taps=["clear", "closed"])
     taps, polls = ctx.poll_ui_event, iter(range(10**6))
     ctx.poll_ui_event = lambda: taps() if ctx.beats >= 3 else next(polls) and None
     cap(Arm(), ctx).execute("microwave_manual_close", {}, ctx)
-    assert ctx.beats >= 2
+    assert ctx.beats >= 4
 
 
-def test_stop_while_waiting_cancels():
-    ctx = Ctx(taps=["stop"])
-    with pytest.raises(Cancelled):
-        cap(Arm(), ctx).execute("fridge_manual_close", {}, ctx)
-    assert ctx.updates == []
-
-
-@pytest.mark.parametrize("arm", [Arm(reached=False), Arm(raises=ArmError("fault"))])
-def test_arm_not_in_place_fails_without_asking(arm):
-    ctx = Ctx(taps=["closed"])
+@pytest.mark.parametrize("arm", [Arm(out=False), Arm(raises=ArmError("fault"))])
+def test_arm_not_out_fails_without_asking_closed(arm):
+    ctx = Ctx(taps=["clear", "closed"])
     with pytest.raises(EngineError) as error:
         cap(arm, ctx).execute("microwave_manual_close", {}, ctx)
     assert error.value.error_code == "stopped"
-    assert ctx.updates == [] and not any("Closed" in str(p["buttons"]) for p in ctx.panels)
+    assert ctx.updates == [] and ["closed", "stop"] not in buttons(ctx)
 
 
-def test_bad_joints_refuse_before_moving():
+def test_home_failing_still_marks_the_door_closed():
+    arm, ctx = Arm(home=False), Ctx(taps=["clear", "closed"])
+    with pytest.raises(EngineError) as error:
+        cap(arm, ctx).execute("microwave_manual_close", {}, ctx)
+    assert error.value.error_code == "stopped"
+    assert ctx.updates == [("microwave_1", {"opened": False})]
+
+
+def test_bad_joints_refuse_before_asking_or_moving():
     arm, ctx = Arm(), Ctx()
     c = cap(arm, ctx)
     c.cfg["fridge_joints"] = [0.0] * 6
     with pytest.raises(EngineError) as error:
         c.execute("fridge_manual_close", {}, ctx)
-    assert error.value.error_code == "bad_params" and arm.goals == []
+    assert error.value.error_code == "bad_params" and arm.goals == [] and ctx.panels == []
 
 
-def test_standalone_ends_once_in_place():
-    arm, ctx = Arm(), Ctx(ui=False)
-    assert cap(arm, ctx).execute("microwave_manual_close", {}, ctx) == {"closed": False, "ui": False}
-    assert len(arm.goals) == 1
+def test_standalone_goes_out_and_ends_there():
+    arm, ctx = Arm(), Ctx()
+    c = cap(arm, ctx, orchestrated=False)
+    assert c.execute("microwave_manual_close", {}, ctx) == {"closed": False, "home": False}
+    assert len(arm.goals) == 1 and ctx.updates == []
