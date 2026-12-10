@@ -33,6 +33,13 @@ MISSION_FRAMES_ENV = "BOX_OPENING_MISSION_FRAMES"
 # the scene camera is turned by it for the rest of that run; "none", the scene camera as its mount has it,
 # as before 2026-11-20. Nothing is carried from one run to the next.
 CAMERA_CHECK_ENV = "BOX_OPENING_CAMERA_CHECK"
+# A run's rows (runtime/runner.Runner: one per leg and per note) go to whoever started it down a pipe: the
+# number of the pipe's write end, open in the run. The node gives one to every run it starts (node.Run) and
+# reads its progress from it; unset (a run from a terminal), no rows are sent.
+ROWS_FD_ENV = "BOX_OPENING_ROWS_FD"
+# Whether a run also keeps its rows as a file, <state>/runs/run-<stamp>.jsonl. The node sets it from its
+# `run_log` (a debug switch, off by default: REVIEW_RULES R6); unset (a run from a terminal), the file is kept.
+RUN_LOG_ENV = "BOX_OPENING_RUN_LOG"
 
 
 def _env_on(name, env=None):
@@ -46,6 +53,23 @@ def mission_frames_enabled(env=None):
     default: a mission's frames are about 10 MB, written uncompressed, and only the newest
     detection_set.MISSIONS_KEPT are kept."""
     return _env_on(MISSION_FRAMES_ENV, env)
+
+
+def run_log_enabled(env=None):
+    """Whether a run keeps its rows as a file (RUN_LOG_ENV): where $BOX_OPENING_RUN_LOG says 1 (or on,
+    true, yes), and where it is not set at all (a run from a terminal keeps its record, as it always
+    did). The node always sets it, from its `run_log`, off by default."""
+    env = os.environ if env is None else env
+    return RUN_LOG_ENV not in env or _env_on(RUN_LOG_ENV, env)
+
+
+def rows_fd(env=None):
+    """The pipe a run sends its rows down (ROWS_FD_ENV), or None: not set, or not a number."""
+    env = os.environ if env is None else env
+    try:
+        return int(env[ROWS_FD_ENV])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def viz_enabled(env=None):

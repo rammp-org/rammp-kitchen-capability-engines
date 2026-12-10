@@ -105,3 +105,60 @@ def test_a_scene_block_of_the_wrong_size_is_not_the_buttons(monkeypatch):
 
 def test_a_scene_button_far_from_the_finders_is_not_taken(monkeypatch):
     assert scene_look(monkeypatch, START, shift_m=0.2) is None
+
+
+# ---- start: the node's load, building the engine when the robot has none --------------------------------------
+
+
+class FakeYOLO:
+    def __init__(self, path, task):
+        self.path = path
+
+    def predict(self, *a, **kw):
+        return []
+
+
+def starting(monkeypatch, tmp_path, engine_there=False, build_fails=False):
+    """bm.start with the loads and the build faked. Returns (the model it ends on, built?, log lines)."""
+    import sys
+    import types
+
+    engine = tmp_path / "button_block_pose-gpu-640x416-fp16-x.engine"
+    if engine_there:
+        engine.write_bytes(b"")
+    built, lines = [], []
+
+    def load(engine_dir, log):
+        bm._MODELS[engine_dir] = "weights on torch"
+
+    def build(weights, engine_dir, log):
+        if build_fails:
+            raise RuntimeError("no GPU")
+        built.append(engine_dir)
+        engine.write_bytes(b"")
+
+    monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=FakeYOLO))
+    monkeypatch.setattr(bm, "_MODELS", {})
+    monkeypatch.setattr(bm, "load", load)
+    monkeypatch.setattr(bm, "build", build)
+    monkeypatch.setattr(bm, "packaged_weights", lambda: tmp_path / "button_block_pose.pt")
+    monkeypatch.setattr(bm, "engine_path", lambda engine_dir, weights: engine)
+    bm.start(str(tmp_path), lines.append)
+    return bm._MODELS[str(tmp_path)], bool(built), lines
+
+
+def test_start_with_an_engine_builds_nothing(monkeypatch, tmp_path):
+    model, built, _ = starting(monkeypatch, tmp_path, engine_there=True)
+    assert model == "weights on torch" and not built  # load() took the engine; nothing to switch
+
+
+def test_start_without_an_engine_builds_one_and_switches_to_it(monkeypatch, tmp_path):
+    model, built, lines = starting(monkeypatch, tmp_path)
+    assert built and isinstance(model, FakeYOLO) and model.path.endswith(".engine")
+    assert lines[-1].startswith("button model: switched to")
+
+
+def test_a_failed_build_stays_on_the_weights(monkeypatch, tmp_path):
+    model, built, lines = starting(monkeypatch, tmp_path, build_fails=True)
+    assert model == "weights on torch" and not built
+    assert "staying on torch: no GPU" in lines[-1]

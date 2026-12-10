@@ -21,7 +21,7 @@ Steps:
   5. go          straight line to the pre-press spot, wrist turning to face the panel
   6. press       `presses` times: in along the normal until the wrist torques feel the button,
                  push_mm further (or until stop_nm); between presses PRESS_BACKOFF_M back off the button
-  7. return      back to the start JOINTS (Run.go_home), unless no_return
+  7. return      to the driver's HOME_PRESET (Run.go_home(preset=...)), where the other tasks end, unless no_return
 
 A dry run that needs staging stops after checking the staging goal: the rest can only be planned
 from the re-detect. Any failed check raises Abort, and the arm goes back to where it started first
@@ -167,6 +167,7 @@ RETRY_BACKOFF_M = 0.03  # re-detect at staging failed: back straight out this fa
 # aborted stroke in a straight line, never through cuRobo.
 RETREAT_OUT_M = 0.12
 HOME_TOL_DEG = 1.0  # go_home: the arm is home when every joint is within this of its start
+HOME_PRESET = "home"  # a run that gets as far as pressing ends at this preset of the driver's, not back at its start
 # The wrist camera: box-opening's D405 mount. Was "camera_color_optical_frame" (this package's own hand-eye
 # node); 2026-10-15 the restarted arm driver began publishing the Kinova vision module's frames under that
 # name, pointing 90 deg sideways, and a run without camera_frame put the button 57 cm off.
@@ -255,7 +256,7 @@ class Args:
     log_dir: str = ""  # a folder per action in this directory (run.jsonl, console.log, bag/); "" = none
     # the button model runs the TensorRT engine built into this directory, else its weights on torch; "" = torch
     button_engine_dir: str = button_model.ENGINE_DIR
-    record_bag: bool = True  # with log_dir: a rosbag of the run in its folder (bag.py)
+    record_bag: bool = False  # with log_dir: a rosbag of the run in its folder (bag.py)
     bag_frame_hz: float = 1.0  # camera frames a second in the rosbag (the cameras run at 15)
     mount_rpy_deg: tuple = (0.0, 0.0, 0.0)  # the arm base's orientation in rammp_arm.FRAME (mount.yaml)
     camera_frame: str = CAMERA_FRAME  # the wrist camera's optical frame in tf; "" = the image's own
@@ -574,13 +575,14 @@ class Run:
         """True if the arm is at its start joints (within HOME_TOL_DEG on every joint)."""
         return self.q0 is not None and max_joint_delta_deg(self.arm.joints(), self.q0) <= HOME_TOL_DEG
 
-    def go_home(self, why=None):
+    def go_home(self, why=None, preset=None):
         """Back to the start JOINTS (preflight's q0), not merely the start pose: the arm's own start
-        configuration, so runs do not drift through the redundant arm's postures. Straight out from the
-        panel first when the tool is within RETREAT_OUT_M of it (retreat), then cuRobo in joint space
-        (a joint at its limit is turned off it first: limit_retry). Nothing if already there or in a dry
-        run. Raises Abort / MotionFailed (the arm holds) if it cannot."""
-        if not self.args.execute or self.q0 is None or self.at_home():
+        configuration, so runs do not drift through the redundant arm's postures -- or, with `preset`, to
+        that driver preset instead (go_to_preset). Straight out from the panel first when the tool is
+        within RETREAT_OUT_M of it (retreat), then cuRobo (a joint at its limit is turned off it first:
+        limit_retry). Nothing in a dry run, or if already at the start (without `preset`). Raises Abort /
+        MotionFailed (the arm holds) if it cannot."""
+        if not self.args.execute or self.q0 is None or (preset is None and self.at_home()):
             return
         if why:
             say(f"  {why} -- going back to the start")
@@ -591,6 +593,12 @@ class Run:
                 self.retreat(n_out)
         if self.world.loaded is None:
             raise Abort("back to start: cuRobo's world has no microwave in it -- arm not commanded")
+        if preset is not None:
+            name = f"to '{preset}'"
+            self.limit_retry(
+                lambda: self.arm.go_to_preset(preset, name, self.log, speed_scale=CUROBO_SPEED_SCALE), name
+            )
+            return
         try:
             self.limit_retry(self.go_to_start, "back to start")
         except MotionFailed as e:
@@ -1412,8 +1420,8 @@ def _press_button(run: Run, a, pub) -> dict:
         say("\ndone (no_return: holding at the pre-press spot).")
         return done
     run.step("return", 0.9, pausable=False)
-    say("\n== back to start ==")
-    run.go_home()
+    say(f"\n== to '{HOME_PRESET}' ==")
+    run.go_home(preset=HOME_PRESET)
     done["returned"] = True
     say("\ndone.")
     return done

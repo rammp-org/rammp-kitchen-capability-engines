@@ -45,11 +45,12 @@ A lid that slipped out of the fingers on the way (the run's "the lid slipped on 
 knuckle read at the table) is never "on the table" either, whatever the set-down felt: the step that
 failed is the carry, and the result says the lid slipped out and that where it lies is not known.
 
-The engine writes it to its stdout. The run's full lines are kept in a file of their own beside the run
-log (runs/console-<stamp>.log in box opening's state folder: node.NodeLogHandler), which the result's last
-line names, so the console (`sheppy logs box_opening`, which shows stdout and stderr as one) is the flight
-view and the node's own few lines. With the node's `full_console` on they are on the console too, between
-the flight view's lines under their "[INFO] [...]" prefix, as before 2026-11-17.
+The engine writes it to its stdout. With the node's `console_file` on, the run's full lines are kept in a
+file of their own beside the run log (runs/console-<stamp>.log in box opening's state folder:
+node.NodeLogHandler), which the result's last line names, so the console (`sheppy logs box_opening`, which
+shows stdout and stderr as one) is the flight view and the node's own few lines. With the node's
+`full_console` on, or `console_file` off (the default: no file), they are on the console too, between the
+flight view's lines under their "[INFO] [...]" prefix, as before 2026-11-17.
 
 A line-up (the chair guided to where the arm opens the box, before a run or in the middle of one that
 found no press from where the chair stands, or no container at all) is a step of its own, said by the

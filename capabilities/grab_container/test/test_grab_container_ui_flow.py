@@ -48,7 +48,7 @@ GLOBALS = {
     "FREE_SPACE_SETTLE_S",
 }
 FUNCTIONS = {"_PhaseCtx", "MockOutcome"}
-METHODS = {"_ui_run", "_offer_microwave", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
+METHODS = {"_ui_run", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
 STOP = [{"button_id": "stop", "label": "Stop"}]
 DONE = [{"button_id": "done", "label": "Done"}]
 
@@ -178,8 +178,6 @@ def load():
         "np": np,
         "SimpleNamespace": SimpleNamespace,
         "IMPEDANCE": "impedance",
-        "Cancelled": Cancelled,
-        "DONE_BUTTON": panels.DONE,
         "HOLD_LEVEL": 1,  # GoToPreset.Goal.HOLD_LEVEL
         "time": time,
     }
@@ -353,7 +351,7 @@ GRAB_STEPS += [("grasp", 70.0), ("raise", 85.0)]
 def test_one_press_runs_grab_executing_with_each_step_on_the_stop_panel_then_done(scope):
     ctx = FakeCtx()
     node = make(scope, ctx, steps=GRAB_STEPS)
-    assert run(scope, node, ctx) == {"executed": True, "raised": True, "note": "", "microwave_ready": "declined"}
+    assert run(scope, node, ctx) == {"executed": True, "raised": True, "note": ""}
     assert node.calls == [("grab", {"execute": True})]
     assert ctx.phases == [p for p, _ in GRAB_STEPS] + ["ui"]  # "ui": before the Done notice's wait
     *moving, final = ctx.sent
@@ -361,12 +359,7 @@ def test_one_press_runs_grab_executing_with_each_step_on_the_stop_panel_then_don
     assert [p["message"] for p in moving] == [UI_TEXT.MOVING] + [UI_TEXT.progress(p, pct)[0] for p, pct in GRAB_STEPS]
     assert moving[-1]["progress"] == {"phase": "raise", "pct": 85.0, "pausable": False}
     assert "Opening the gripper." in moving[5]["message"] and "Closing" in moving[7]["message"]
-    # Done, with Get Ready for Microwave beside it (RunUI.ask's Stop last)
-    assert final == {
-        "title": UI_TEXT.TITLE,
-        "message": f"{UI_TEXT.DONE} {UI_TEXT.READY_OFFER}",
-        "buttons": [UI_TEXT.READY, *DONE, *STOP],
-    }
+    assert final == {"title": UI_TEXT.TITLE, "message": UI_TEXT.DONE, "buttons": DONE}
 
 
 def test_a_skipped_lift_is_said_on_done(scope):
@@ -380,7 +373,7 @@ def test_a_failed_return_home_is_said_on_done(scope):
     ctx = FakeCtx()
     node = make(scope, ctx, steps=GRAB_STEPS, result={"executed": True, "raised": True, "returned": False})
     run(scope, node, ctx)
-    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED  # still over the table: Get Ready is not offered
+    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED
 
 
 def stop_now(run_ctx):
@@ -452,7 +445,7 @@ def test_refusal_before_the_reach_offers_the_grab_again(scope, steps, raw, says)
     for code in ("HOLDING HERE", "IK_FAIL", "PLANNING_FAILED", "food container'", "-- "):
         assert code not in retry["message"]
     assert retry["buttons"] == [{"button_id": "retry", "label": UI_TEXT.RETRY_LABEL}, *STOP]
-    assert ctx.sent[-1]["message"] == f"{UI_TEXT.DONE} {UI_TEXT.READY_OFFER}"
+    assert ctx.sent[-1]["message"] == UI_TEXT.DONE
 
 
 def test_retries_reuse_the_first_tries_subscriptions(scope):
@@ -602,7 +595,7 @@ def test_mock_says_nothing_moved(scope):
     node.mock = True
     node.cfg["allow_execute"] = False  # a mock never moves: not refused
     run(scope, node, ctx)
-    assert ctx.sent[-1]["message"] == f"Mock: {UI_TEXT.DONE} No arm motion. {UI_TEXT.READY_OFFER}"
+    assert ctx.sent[-1]["message"] == f"Mock: {UI_TEXT.DONE} No arm motion."
 
 
 # -- mock_fail_repeat: the mock's own cycled failures, at the same steps/order the real grab would meet them ------

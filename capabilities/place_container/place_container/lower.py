@@ -181,7 +181,7 @@ def lower(arm, model, descent, cfg, rec, log):
     if samples is None:
         raise fail("the line down is too short to move")
     duration, length = float(samples[0][-1]), float(np.sum(lengths))
-    # "moving" scales with lower_speed (0.01 at the tuned 0.02), as the speed gate does
+    # "moving" scales with lower_speed (0.01 at the tuned 0.02, 0.0125 at 0.025), as the speed gate does
     contact = VzContact(stop=cfg["vz_stop"], moving=0.5 * cfg["lower_speed"])
     pushed = FzContact(rise=cfg["contact_fz_rise"])  # free air taken once the sag is over; no speed needed
     state = dict(t0=None, z=None, lag=lag)
@@ -217,9 +217,9 @@ def lower(arm, model, descent, cfg, rec, log):
 
     rec.phase = "descend"
     log(
-        f"lowering: {length * 100:.0f} cm in {duration:.0f} s (impedance), ~{cfg['lower_speed'] * 100:.0f} cm/s "
+        f"lowering: {length * 100:.0f} cm in {duration:.0f} s (impedance), ~{cfg['lower_speed'] * 100:g} cm/s "
         f"where the table should be ({meet * 100:.0f}% down); "
-        f"contact = vz back up to {cfg['vz_stop'] * 100:+.1f} cm/s, "
+        f"contact = vz back up to {cfg['vz_stop'] * 100:+g} cm/s, "
         f"not in the first {arm_m * 100:.1f} cm"
         + (
             f"; or the wrist force up {cfg['contact_fz_rise']:.1f} N over free air"

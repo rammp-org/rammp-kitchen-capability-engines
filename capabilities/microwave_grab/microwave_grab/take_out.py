@@ -33,13 +33,19 @@ STILL_CHECK_S, STILL_TOL = 0.3, 0.005  # before lifting: the fingers unmoved (wi
 CLOSED_MIN = 0.6  # ... and closed at least this far (on the brim, not stuck open)
 SET_TOL = 0.05  # the gripper may end at most this much more closed than asked ...
 OPEN_EXTRA = 0.15  # ... and at most this much more open
-LIFT_SPEED = 0.05  # m/s peak, the straight lift off the glass
+LIFT_SPEED = (
+    0.10  # m/s peak, the straight lift off the glass (its nose-up turn timed with it: 2.4 cm and 22 deg, ~2.4 s)
+)
 IMP_END_TOL = 0.03  # m: in impedance the hand lags its setpoint; this far off the grasp at most, or it does not close
 CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured reach_in
+MOUTH_STAND_OFF_M = 0.05  # m: the deep pre-grasp's tool this far in front of the microwave's front face
 CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
 CAVITY_MIN_LIFT_M = 0.010  # preserve a rise even when the measured grasp started above the target
 VIEW_SHIFT_LIMIT_M = 0.15
 VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians
+# rad: where the withdrawal ends, every limited joint this far inside its limit. The carry home is planned from there,
+# and cuRobo refuses a start within 0.1 rad of a limit (12-10: J4 0.011 rad off, the chair 0.864 m from the mouth)
+CARRY_START_MARGIN = 0.12
 
 
 def follow_view(model, home, reference_dock, mouth_xy, collision_check, log):
@@ -400,8 +406,40 @@ def _withdrawal_goal(model, q_grasp, cand):
     return grasp - max(to_pre, cand["minimum_withdrawal_m"]) * heading
 
 
-def plan_cavity_take_out(arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log):
-    """Choose the longest stand-off with a complete checked plan before commanding any motion."""
+def check_carry_start(model, qs):
+    """Refused when the withdrawal `qs` ends with a limited joint within CARRY_START_MARGIN of its limit: the carry
+    home could not be planned from there. When the withdrawal itself brought the joint there (it folds the elbow
+    toward the chair), the message starts "Move the chair back, about N cm": the withdrawal always ends about the same
+    distance in front of the mouth (the holder's far edge just out), so a dock N cm further back ends it N cm further
+    out, N from what the withdrawal costs that joint per cm."""
+    first, last = np.asarray(qs[0], dtype=float), np.asarray(qs[-1], dtype=float)
+    worst = None
+    for joint, (lo, hi) in enumerate(model.limits):
+        if lo < hi:
+            margin = min(last[joint] - lo, hi - last[joint])
+            if margin < CARRY_START_MARGIN and (worst is None or margin < worst[1]):
+                worst = (joint, margin, min(first[joint] - lo, hi - first[joint]))
+    if worst is None:
+        return
+    joint, margin, before = worst
+    detail = (
+        f"the withdrawal ends with J{joint + 1} {margin:.3f} rad from its limit, where the carry home can't start "
+        f"(needs {CARRY_START_MARGIN:.2f})"
+    )
+    length = float(np.linalg.norm(model.fk(last)[:3, 3] - model.fk(first)[:3, 3]))
+    if before - margin <= 0 or length <= 0:
+        raise pm.Refused(detail)
+    cm = int(np.ceil((CARRY_START_MARGIN - margin) / ((before - margin) / length) * 100))
+    raise pm.Refused(f"Move the chair back, about {cm} cm: {detail}")
+
+
+def plan_cavity_take_out(
+    arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log, first_reach=None, mouth_reach=None
+):
+    """Choose a stand-off with a complete checked plan before commanding any motion. `mouth_reach` (the pre-grasp just
+    outside the opening: cuRobo's approach does the travel, the straight line in only the part through the opening) is
+    tried first, then `first_reach` (the fixed one that worked last time), then the fixed ones longest first. The
+    chosen one is returned as the candidate's "reach_m"."""
     configured = float(cfg["reach_in"])
     impedance = float(cfg["impedance_in"])
     if not np.isfinite([configured, impedance]).all() or not 0.0 <= impedance < configured:
@@ -415,20 +453,30 @@ def plan_cavity_take_out(arm, model, q0, cand, cfg, minimum_withdrawal_m, checkp
             )
         cand = {**cand, "minimum_withdrawal_m": minimum_withdrawal_m}
     reaches = (configured, *(reach for reach in CAVITY_STAND_OFFS if impedance < reach < configured))
-    failures = []
+    if first_reach in reaches:
+        reaches = (first_reach, *(reach for reach in reaches if reach != first_reach))
+    if mouth_reach is not None and np.isfinite(mouth_reach) and impedance < mouth_reach < configured:
+        reaches = (float(mouth_reach), *reaches)
+    failures, chair = [], None
     for reach in reaches:
         checkpoint()
-        candidate = {**cand, "pre": cand["target"] - reach * cand["heading"]}
+        candidate = {**cand, "pre": cand["target"] - reach * cand["heading"], "reach_m": reach}
         try:
             legs = plan_take_out(arm, model, q0, candidate, cfg)
         except pm.Refused as error:
             failure = f"{reach * 100:g} cm stand-off: {error}"
             log(failure)
             failures.append(failure)
+            if chair is None and str(error).startswith("Move the chair "):
+                chair = str(error).split(":")[0]
         else:
             log(f"cavity take-out: {reach * 100:g} cm stand-off")
             return candidate, legs
-    raise pm.Refused("no checked cavity take-out route. " + " | ".join(failures))
+    routes = "no checked cavity take-out route. " + " | ".join(failures)
+    if chair:  # a route that failed only where the carry home starts: the chair's place is what to change
+        log(routes)
+        raise pm.Refused(f"{chair}: the arm would end the take-out too near a joint limit to carry the container home")
+    raise pm.Refused(routes)
 
 
 def plan_take_out(arm, model, q0, cand, cfg):
@@ -450,6 +498,8 @@ def plan_take_out(arm, model, q0, cand, cfg):
         return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
     withdrawal = _withdrawal_goal(model, legs["lift"][0], cand)
     exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], withdrawal, cfg)
+    if cfg.get("carry_home"):
+        check_carry_start(model, exit_plan["out"])
     return dict(
         approach=approach.q,
         approach_t=approach.t,
@@ -596,14 +646,20 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     log("-> cuRobo approach to pre-grasp (position control, stops at pre-grasp)")
     if on_the_way:
         c.get("before_command", lambda: None)()
-    result = arm.execute_joint_trajectory(
-        rammp_arm.JOINTS,
-        zip(legs["approach_t"], legs["approach"], legs["approach_qd"], strict=True),
-        speed_scale=c["take_approach_speed_scale"],
-        # Stream with the accepted arm goal and wait for the fingers to stop. A clearance threshold alone
-        # can already be satisfied at the initial aperture (e.g. fully open when asking for 0.50).
-        gripper=asked if on_the_way else None,
-    )
+    # c["during_approach"]: work for the arm model while the approach runs (nothing else uses it then: PyBullet is not
+    # thread-safe), done before anything after the approach does
+    with ThreadPoolExecutor(1) as pool:
+        side = pool.submit(c["during_approach"]) if "during_approach" in c else None
+        result = arm.execute_joint_trajectory(
+            rammp_arm.JOINTS,
+            zip(legs["approach_t"], legs["approach"], legs["approach_qd"], strict=True),
+            speed_scale=c["take_approach_speed_scale"],
+            # Stream with the accepted arm goal and wait for the fingers to stop. A clearance threshold alone
+            # can already be satisfied at the initial aperture (e.g. fully open when asking for 0.50).
+            gripper=asked if on_the_way else None,
+        )
+        if side is not None:
+            side.result()
     if result.error_code != pm.SUCCESSFUL:
         raise pm.Refused(f"STOPPED before insertion: cuRobo approach failed ({result.error_string})")
     if on_the_way:

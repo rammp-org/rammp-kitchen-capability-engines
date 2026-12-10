@@ -116,7 +116,7 @@ degrees at most) before it runs, and exactly that plan runs. Too low: nothing mo
 - **What is checked.** The hand from 0.30 m out in front of the arm's mount, with the container's base once it is held;
   the rest of the arm only from 0.20 m before the container (nearer, an ordinary grab drops the elbow below the table's
   height, in front of the table).
-- **Which moves.** Every route: the move to the view. After a `hybrid` grab, Get Ready for Microwave. `hybrid` also: the move to the pre-grasp, the push, the raise and
+- **Which moves.** Every route: the move to the view. `hybrid` also: the move to the pre-grasp, the push, the raise and
   the carry after a refused return. The return home is planned inside the driver, so it can't be checked first: the
   measured arm is watched, and the move is cancelled once it is under the floor and going down.
 - **Not checked:** home at the start, the streamed back-off, and the `streamed` and `planned` routes past the view.
@@ -314,13 +314,6 @@ In `execute()`:
   it and brought it back to the start position. Check by eye ..."; `grab`
   doesn't check the grip, and the notice says so when the lift or the return
   didn't run). Mock: "Mock: ... No arm motion."
-  A run that lifted it and brought it home also offers **Get Ready for Microwave** (90 s; Done or no answer: nothing
-  more moves): the arm, the gripper shut, goes to `microwave_place`'s start (`grab_container/ready.py`). The hand held
-  as a grab leaves it: cuRobo to the start's tool position with the container kept level (refused when it would tip more
-  than 2 degrees), then every joint the last few degrees. A hand held more than 12 degrees
-  otherwise is refused: the way there would tip it. Refused when
-  the hand is more than 0.80 m out in front (it may be inside the microwave). Not there: a "failed" notice, and the
-  action ends `get_ready_failed` with the arm holding where it is. `START_JOINTS` are gen_1_5's.
 
 While the brim is in the fingers the world state's gripper says so: `holding`
 is the selected `instance_id` from the grip that closed on it (mock and real

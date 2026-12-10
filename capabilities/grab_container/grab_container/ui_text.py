@@ -10,22 +10,10 @@ import re
 from capability_ui import wording as W
 
 TITLE = "Grab from table"
-# The button on a tupperware tap. microwave_place's take-out is "Grab from Microwave"; this one picks it up off the
-# table (by its brim: grab_container's ring detector).
+# The button on a tupperware tap: it picks it up off the table, by its brim (grab_container's ring detector).
 LABEL = "Grab from Table"
 RETRY_LABEL = "Grab"
 MOVING = "Grabbing the tupperware from the table by its brim: the arm is moving."
-# after a grab: the arm on to microwave_place's start (node._offer_microwave)
-READY = {"button_id": "microwave_ready", "label": "Get Ready for Microwave"}
-READY_OFFER = "Press Get Ready for Microwave to bring it to the microwave, or Done to leave it here."
-READY_MOVING = (
-    "Getting ready for the microwave: the arm is bringing the tupperware to the microwave, keeping it level. "
-    "The arm is moving."
-)
-READY_DONE = (
-    "The arm is ready at the microwave, holding the tupperware. Tap the microwave and press Place Tupperware in "
-    "Microwave."
-)
 # grab doesn't check the grip after closing (grasp.grab: "confirm by eye"), so Done doesn't claim one
 DONE = (
     "The gripper closed on the tupperware's brim, lifted it and brought it back to the start position. Check by eye "
@@ -227,15 +215,4 @@ def disabled():
     return (
         f"{TITLE} is turned off: this robot's grab_container capability was started with arm motion off. An "
         "operator has to restart it with arm motion on, for a supervised run."
-    )
-
-
-def ready_failed(why):
-    """Get Ready for Microwave didn't get there: why in plain words (no planner codes), that the hand still holds it,
-    and what to do."""
-    reason, todo = W.explain(why or "the arm couldn't plan the move")
-    return W.failure_text(
-        f"Couldn't get ready for the microwave: {reason[:1].lower()}{reason[1:]}",
-        "The arm is holding the tupperware where it is",
-        todo or "Press Done",
     )

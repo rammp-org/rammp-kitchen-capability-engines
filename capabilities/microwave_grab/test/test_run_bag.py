@@ -30,6 +30,7 @@ OVERLAY = "/test/sam3_overlay"
 # the node's recording settings, for the capability-level tests
 CFG = dict(
     record_bag=True,
+    debug_files=True,
     bag_frame_hz=1.0,
     bag_state_hz=25.0,
     bag_max_mb=500.0,

@@ -10,7 +10,7 @@ Presses one button on the microwave's control panel with the Kinova arm. Its act
 `press_button` finds the microwave (scene camera first, then the wrist camera's button model),
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
-driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
+driver's `ee_twist` stream, stopped by the wrist torques), and goes to the driver's `home` preset.
 The UI is offered one one-button action, Start (below). It is activated when the user selects a
 `microwave`. Without it, no kitchen task can start the
 microwave.
@@ -81,7 +81,7 @@ directly (`make action`, a goal), unchanged.
 
 ### The UI's one-button actions
 
-Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Only
+Each presses one button, then takes the arm to the driver's `home` preset (`node.py` `UI_ACTIONS`). Only
 `press_start` is registered for now (`UI_OFFERED`, 2026-12-08): the pitched press and its aim are set up
 for START. The others are a line in `UI_OFFERED` away:
 
@@ -156,9 +156,9 @@ params file.
 | `scene_depth_topic`   | `depth/image_rect_raw`         | Scene depth under `scene_ns`                                                                                                                       |
 | `detections`          | `true`                         | Narrow the scene search to the segmenter's microwave box                                                                                           |
 | `prepress_aim_mm`     | `[7.0, -11.0]`                 | The pre-press spot this far off the button's detected centre, x right / y up (mm): gen_1_5's, one fingertip's top edge on the button (README)      |
-| `log_dir`             | `/button_press_data`           | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
-| `button_engine_dir`   | `/config/button_press/engines` | The button model's TensorRT engine is built into and read from here (`build_button_engine`); none there or `""` = the weights on torch             |
-| `record_bag`          | `true`                         | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |
+| `log_dir`             | `""`                           | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none, nothing written (debug: `/button_press_data`)                           |
+| `button_engine_dir`   | `/config/button_press/engines` | The button model's TensorRT engine is read from here; none there: the node builds it (~6 min, torch meanwhile). `""` = the weights on torch        |
+| `record_bag`          | `false`                        | With `log_dir`, a rosbag of each run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state 10 Hz, WARN+ logs, tf. Skipped under 2 GB free |
 | `bag_frame_hz`        | `1.0`                          | Camera frames a second in the rosbag                                                                                                               |
 
 **Collision checking** (`collision.py`): every panel estimate (the first look, the re-detect at

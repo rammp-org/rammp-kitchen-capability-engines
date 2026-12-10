@@ -51,11 +51,10 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, Refused
 from capability_ui import RunUI, cancel_own_run
-from capability_ui.panels import DONE as DONE_BUTTON
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from scipy.spatial.transform import Rotation
 
-from . import floor, free_space, grasp, ready, route_check, scene, ui_text
+from . import floor, free_space, grasp, route_check, scene, ui_text
 
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
 # after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
@@ -479,38 +478,11 @@ class Capability(CapabilityEngine):
             waiting("Done")
             if not result.get("raised", True):
                 ui.done(ui_text.DONE_NOT_RAISED)
-            elif not result.get("returned", True):  # still over the table: nothing more is offered
+            elif not result.get("returned", True):
                 ui.done(ui_text.DONE_NOT_RETURNED)
             else:
-                message = f"Mock: {ui_text.DONE} No arm motion." if result.get("mock") else ui_text.DONE
-                result = {**result, **self._offer_microwave(ui, ctx, message, waiting, result)}
+                ui.done(ui_text.DONE, mock=bool(result.get("mock")))
             return result
-
-    def _offer_microwave(self, ui, ctx, message, waiting, grabbed):
-        """The grab's final panel with Get Ready for Microwave next to Done: pressed, the arm takes the held container
-        to microwave_place's start (_get_ready_for_microwave) under a Stop panel, then a notice says it is there. Done,
-        no answer in time or no UI: nothing more moves. Stop, and a move that doesn't get there, end the action as any
-        other step's (the grip stays shut, gripper.holding stays written). The outcome for the action's result."""
-        answer = ui.ask(f"{message} {ui_text.READY_OFFER}", [ui_text.READY, DONE_BUTTON], UI_PROMPT_TIMEOUT_S)
-        if answer != ui_text.READY["button_id"]:
-            return {"microwave_ready": "declined"}
-        ctx.progress("get_ready", 100.0, "Getting ready for the microwave", pausable=False)
-        try:
-            out = ui.motion(
-                ui_text.READY_MOVING,
-                lambda: self._get_ready_for_microwave(self.get_logger().info, ctx.checkpoint, grabbed),
-            )
-            if not out["microwave_start"]:
-                raise EngineError("get_ready_failed", out["why"], recoverable=True)
-        except Exception as error:  # Cancelled (Stop: motion() showed Stopped), an arm error, get_ready_failed
-            self.get_logger().error(f"{UI_GRAB}: get ready for microwave: {error!r}")
-            if not (ui.user_stopped or ctx.cancelled()):
-                waiting("Done")
-                ui.error(ui_text.ready_failed(str(error)))
-            raise
-        waiting("Done")
-        ui.done(ui_text.READY_DONE, mock=bool(grabbed.get("mock")))
-        return {"microwave_ready": "there", **out}
 
     def _grab(
         self,
@@ -847,50 +819,6 @@ class Capability(CapabilityEngine):
             return result.error_string or f"driver error {result.error_code}"
         time.sleep(0.3)  # /joint_states and /ee_state catch up with the move's end
         return ""
-
-    def _get_ready_for_microwave(self, log, checkpoint, grabbed):
-        """From wherever the arm holds the container (home, after a grab) to microwave_place's start pose (ready.py):
-        planned and checked first, over the grab's floor too (`grabbed`, grasp.grab's result). The gripper is not
-        touched. Refused, or a move that fails: holds where the arm is,
-        `why` in the outcome."""
-        out = {"microwave_start": False, "why": ""}
-
-        def failed(why):
-            log(f"microwave start: {why}")
-            return {**out, "why": why}
-
-        if self.mock:
-            return {**out, "microwave_start": self.arm.go_to_joint_config(list(ready.START_JOINTS), "microwave start")}
-        model = route_check.ToolModel(self.arm.robot_description())
-
-        def fk(q):
-            return model.fk(np.asarray(q, dtype=float))[:2]
-
-        try:
-            legs = ready.plan(self.arm, fk, HOLD_LEVEL, log, holding=True)
-            if "floor" in grabbed:
-                with floor.Floor(**grabbed["floor"]) as lowest:
-                    for name, leg, _ in legs:
-                        lowest.check(leg.q, 1.0, f"the {name}", floor.held_points(grabbed["grasp_rotation"]))
-        except (ready.NotReady, floor.TooLow) as e:
-            return failed(f"{e} -- holding where it is")
-        for name, leg, scale in legs:
-            checkpoint()
-            try:
-                result = self.arm.execute_joint_trajectory(
-                    rammp_arm.JOINTS, zip(leg.t, leg.q, leg.qd, strict=True), speed_scale=scale
-                )
-            except Refused as e:
-                return failed(f"the driver refused the {name} ({e}) -- holding where the arm is")
-            if result.error_code != 0:
-                return failed(f"{name}: {result.error_string or result.error_code} -- holding where the arm is")
-        q = np.asarray(self.arm.raw_joints(), dtype=float)
-        off = ready.off_deg(q)
-        out["microwave_start_joints_deg"] = np.degrees(q).round(1).tolist()
-        log(f"microwave start: joints {out['microwave_start_joints_deg']} deg, {off:.1f} deg off at most, holding")
-        if off > ready.END_TOL_DEG:
-            return failed(f"the arm stopped {off:.1f} deg short of the microwave start -- holding where the arm is")
-        return {**out, "microwave_start": True}
 
     def _carry(self, grabbed, log, motion):
         """After a refused return home: BACK_OFF_M straight back along the approach on the ee_twist stream (the
