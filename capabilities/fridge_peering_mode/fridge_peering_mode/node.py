@@ -233,11 +233,9 @@ PARAMS = {
     # back out of the fridge and the preset again. scan_mode "views": the overview / per-height
     # views below. grab_execute false: Grab plans the grab view and logs it, the arm does not move
     "scan_mode": "lookat",
-    # "ahead" (the default): the fridge square with the chair, the wrist looking straight along the
-    # chair's forward axis from where it is (lookat_ahead_offset_m, m, + = left), at the held
-    # front's depth and height: no fridge pose's lateral, which the open door pulls toward the
-    # hinge (snorlax 12-08 night: the orchestrator's 0.34 m against the opening's 0.14)
-    "lookat_target": "ahead",
+    # "front": aim the initial wrist look-at straight at the confirmed 3D fridge model center
+    # (front["origin"]) rather than "ahead" which ignored lateral offset.
+    "lookat_target": "front",
     "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.5,

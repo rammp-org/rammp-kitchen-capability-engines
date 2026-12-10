@@ -182,19 +182,30 @@ class Variant:
     aim: bool = False
     procedural: bool = False
     demo: bool = False
+    elbow_out: bool = False
 
 
 # Procedural staging route's two reference postures (from Alex's 12-09 float demo: J1 > 0, J3 ~ +3)
 PROC_CLEAR_Q = np.asarray(demo_corridors.DEMO_TOP_CAN_SEG1_Q[12], dtype=float)
 PROC_COMFORT_Q = np.asarray(demo_corridors.DEMO_TOP_CAN_SEG1_Q[-1], dtype=float)
-PROC_REST_GAIN = 0.12  # null-space elbow-out pole vector gain in kin.Chain.ik
+PROC_REST_GAIN = 0.22  # null-space elbow-out pole vector gain in kin.Chain.ik
+PROC_ELBOW_OUT_J1 = 0.85  # rad (+49 deg): keeps upper arm > 10 cm off lap for close/right items
+PROC_ELBOW_OUT_GAIN = 0.55
 
 # the route and its alternatives (recovery: a route the body check refuses, or with no local IK,
 # is replaced by the next before Grab is pressed; each is planned and checked like the first):
-# demo (Alex's 12-09 height-matched demonstrated corridor + straight local-IK finish), then
-# procedural (2-stage C2 Bezier + elbow pole vector), then aimed and the original guided fallbacks
+# procedural (2-stage C2 Bezier + elbow pole vector), procedural elbow-out (for close/right items),
+# demo (Alex's 12-09 height-matched corridor), then aimed and the original guided fallbacks
 VARIANTS = (
     Variant("procedural", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, procedural=True),
+    Variant(
+        "procedural elbow-out",
+        DIRECT_LEVEL_FROM,
+        DIRECT_ROLL_SPAN,
+        PRE_LOOK_LEAD_M,
+        procedural=True,
+        elbow_out=True,
+    ),
     Variant("demo", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, demo=True),
     Variant("aimed", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, aim=True),
     Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
@@ -424,7 +435,7 @@ def _plan_demo_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
     return out, knots, logs
 
 
-def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
+def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint, elbow_out: bool = False):
     """2-stage smooth procedural move-out:
     1) Joint-space glide q0 -> PROC_CLEAR_Q (clears the user's forearm/armrest cleanly).
     2) Tangent-continuous cubic Bezier from T_clear through a fridge-front staging point directly
@@ -461,6 +472,10 @@ def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
     ang = math.degrees(Rotation.from_matrix(R_c.T @ R_t).magnitude())
     n2 = max(14, int(math.ceil(poly / FREE_KNOT_M)), int(math.ceil(ang / 3.0)))
     q_comfort = q_c + _wrapped(PROC_COMFORT_Q - q_c)
+    if elbow_out:
+        q_comfort = q_comfort.copy()
+        q_comfort[0] = max(float(q_comfort[0]), PROC_ELBOW_OUT_J1)
+    rest_gain = PROC_ELBOW_OUT_GAIN if elbow_out else PROC_REST_GAIN
     has_chain = (
         hasattr(lv, "chain")
         and hasattr(lv, "T_ee_cam")
@@ -484,7 +499,7 @@ def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
         T_k = geo.make_transform(R_k, p_k) @ T_G_cam
         if has_chain:
             q_rest = (1.0 - u) * q_c + u * q_comfort
-            got_q, gwhy = lv.chain.ik(T_k, q, lv.T_ee_cam, q_rest=q_rest, rest_gain=PROC_REST_GAIN)
+            got_q, gwhy = lv.chain.ik(T_k, q, lv.T_ee_cam, q_rest=q_rest, rest_gain=rest_gain)
         else:
             got_q, gwhy = lv.goal(T_k, q)
         if got_q is None:
@@ -539,7 +554,9 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
     if var.demo:
         return _plan_demo_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint)
     if var.procedural:
-        return _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint)
+        return _plan_procedural_ik(
+            lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint, elbow_out=var.elbow_out
+        )
     # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
     # shelf in float: the can taken at its foot twisted and fell): it stops short of the pose
     m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - lead)))

@@ -68,15 +68,21 @@ DETECT_TIMEOUT_S = 15.0
 POLL_S = 0.02
 
 BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
+# Live fridge containers vary slightly around 8.4 cm (snorlax 12-09: real brim fit 9.1-9.3 cm)
+# and CPU torch runs ~1-2 fps, so 2 agreeing frames within 8 s avoids timing out at 1/5 frames.
+LOCAL_BRIM_N_FRAMES = 2
+LOCAL_BRIM_TIMEOUT_S = 8.0
+LOCAL_BRIM_RADIUS_TOL_M = 0.025
+LOCAL_BRIM_FIT_RMS_M = 0.018
 # the brim found this far (level) from the container the scan placed: another container, refused
-BRIM_MATCH_M = 0.10
+BRIM_MATCH_M = 0.15
 # Continuous YOLO watch during the final approach: start predicting once the wrist camera is
 # within APPROACH_WATCH_DIST_M of the scan brim; latch as soon as an unclipped brim fills at least
 # APPROACH_BBOX_FRAC of the frame (2 agreeing frames, or 1 crisp frame >= APPROACH_FAST_BBOX_FRAC).
 APPROACH_WATCH_DIST_M = 0.65
-APPROACH_BBOX_FRAC = 0.18
-APPROACH_FAST_BBOX_FRAC = 0.25
-APPROACH_FAST_CONF = 0.60
+APPROACH_BBOX_FRAC = 0.10
+APPROACH_FAST_BBOX_FRAC = 0.16
+APPROACH_FAST_CONF = 0.50
 # the approach turned at most this far off the fridge's normal toward the gripper (a pinch from
 # further round scrapes the opening's side)
 SKEW_MAX_DEG = 20.0
@@ -605,7 +611,16 @@ class LocalBrim:
             ) / max(float(h_img * w_img), 1.0)
             if bbox_frac < APPROACH_BBOX_FRAC:
                 continue
-            ring = grasp.ring_in_frame(m, dm, intr, R_cam, t_cam)
+            ov = {
+                k: v
+                for k, v in (
+                    ("RADIUS_TOL_M", LOCAL_BRIM_RADIUS_TOL_M),
+                    ("FIT_RMS_M", LOCAL_BRIM_FIT_RMS_M),
+                )
+                if hasattr(grasp, k)
+            }
+            with sg.constants(grasp, **ov):
+                ring = grasp.ring_in_frame(m, dm, intr, R_cam, t_cam)
             if isinstance(ring, str):
                 continue
             c_xy, r_fit, h_fit, rms = ring
@@ -714,7 +729,21 @@ class LocalBrim:
         t0 = time.monotonic()
         cam = WristCameraAdapter(self._wrist)
         try:
-            edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
+            if self._detect_fn is not None:
+                edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
+            else:
+                ov = {
+                    k: v
+                    for k, v in (
+                        ("N_FRAMES", LOCAL_BRIM_N_FRAMES),
+                        ("DETECT_TIMEOUT_S", LOCAL_BRIM_TIMEOUT_S),
+                        ("RADIUS_TOL_M", LOCAL_BRIM_RADIUS_TOL_M),
+                        ("FIT_RMS_M", LOCAL_BRIM_FIT_RMS_M),
+                    )
+                    if hasattr(grasp, k)
+                }
+                with sg.constants(grasp, **ov):
+                    edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
         except Exception as e:
             if isinstance(e, abort_cls) or type(e).__name__ == "Abort":
                 raise BrimNotFound(str(e)) from e
