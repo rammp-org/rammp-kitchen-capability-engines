@@ -400,7 +400,7 @@ BACK = ["depth:rise", "depth:turn-back", "reach:slide-out"]
 GRIP = ["grip:open", "reach:re-aim", "reach:slide-in", "depth:turn", "grip:approach", "grip:down"]
 # ... flown as two (GRIP_TOUCH): the way in to over the knob, then its last stretch from rest, watched (grip_down)
 GRIP_RUNS = [GRIP[:-1], GRIP[-1:]]
-CLOSE = ["grip:close", "lid:lift", "lid:clear"]
+CLOSE = ["grip:close", "lid:lift"]  # (no clear after the lift since 12-10)
 CARRY = ["lid:carry", "place:down", "place:touch"]
 # ... flown as two (SLIP_CHECK): the close and the lift, the fingers read at its top, then the clear and what
 # follows it from there
@@ -655,7 +655,7 @@ def test_a_knob_up_after_the_press_is_gripped_lifted_carried_set_down_and_the_ar
     assert grip["lid_z"] == pytest.approx(lid) and grip["pads_z"] == pytest.approx(lid - rlo.GRIP_BELOW_LID_M)
     out = capsys.readouterr().out
     assert (
-        "CLOSE, then the LIFT 40 mm straight up, the fingers read at its top; then ONE MOTION: lid:clear, lid:carry, "
+        "CLOSE, then the LIFT 45 mm straight up, the fingers read at its top; then ONE MOTION: lid:carry, "
         "place:down, place:touch" in out
     )
     assert "LID GRIPPED" in out and out.rstrip().endswith("arm home")
@@ -955,7 +955,7 @@ def test_where_nothing_was_planned_ahead_the_lift_flies_alone_and_the_spot_is_lo
     # chosen with the lid lifted is its own; home while the retreat flew, not while the set-down did (its watch
     # is polled from its first sample: test_the_set_down_hosts_no_planning_...)
     planned = {name: at for name, at in rec.plans}
-    assert planned["lid:carry"] == rec.events.index("lid:clear") + 1 == rec.events.index("spot-stop")
+    assert planned["lid:carry"] == rec.events.index("lid:lift") + 1 == rec.events.index("spot-stop")
     assert [name for name, _at in rec.plans].count("lid:carry") == 1
     assert planned["home"] == rec.events.index("place:retreat") + 1 == rec.events.index("home")
     # ... and from the look pose while the way back flew, for a stop there: unused, the lid coming off
@@ -2014,7 +2014,6 @@ def test_the_full_runs_free_air_lines_fly_at_the_compliant_speed_and_only_under_
             "depth:turn-back",
             "reach:slide-out",
             "grip:up",
-            "lid:clear",
             "place:retreat",
             "place:down",
         )
@@ -2336,7 +2335,7 @@ def test_the_lid_s_way_off_the_box_that_may_have_moved_without_starting_holds_th
     ends = {6: ("failed", {"message": "no result", "progress": 0.0})}
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], ends=ends)
     assert code == 1 and len(ctx.client.executed) == 6 and ctx.client.lets_go == []
-    assert rec.events[rec.events.index("lid:lift") + 1 :] == ["lid:clear", *CARRY]  # all sent, nothing after
+    assert rec.events[rec.events.index("lid:lift") + 1 :] == [*CARRY]  # all sent, nothing after
     out = capsys.readouterr().out
     assert "STOP: the lid's way from the box to the table did not start during " in out
     assert "the lid is let go where it lies" not in out
@@ -2497,7 +2496,7 @@ def test_with_the_slip_check_off_a_close_on_air_and_the_set_down_s_watch_are_as_
     monkeypatch.setattr(rlo, "SLIP_CHECK", False)
     # (the real watch first: the run with a stand-in for it below leaves that in place)
     _code, rec, _chain, _rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], setdown=None)
-    assert isinstance(rec.legs["lid:lift"].stop_when, rlo.SetdownContact) and rec.legs["lid:clear"].stop_when is None
+    assert isinstance(rec.legs["lid:lift"].stop_when, rlo.SetdownContact)
     (tmp_path / "on air").mkdir()
     code, rec, _chain, _rows = _full_flow(
         _fresh_ctx(), monkeypatch, tmp_path / "on air", [(BUTTON, 0.4), (UP, 9.0)], knuckle=AIR
@@ -2587,7 +2586,7 @@ def test_a_lid_sliding_out_at_the_lift_s_top_is_slipped_and_a_held_lid_s_flicker
     code, rec, _chain, rows = _full_flow(
         here, monkeypatch, tmp_path / "flicker", [(BUTTON, 0.4), (UP, 9.0)], top=[[0.416, 0.424] * 40]
     )
-    assert code == 0 and rec.events.count("lid:clear") == 1 and rec.events.count("place:touch") == 1
+    assert code == 0 and rec.events.count("lid:lift") == 1 and rec.events.count("place:touch") == 1
     (top,) = (r for r in rows if r["leg"] == "lift_top")
     assert (top["held"], top["settled"], top["closing"]) == (True, False, False)
 
@@ -5021,7 +5020,7 @@ NEAR = dict(extent=ROOMY, scene=_table(r=0.4))
 def _lift_flight(rec):
     """Where the lift's runner.run handed its legs: the plans made while the
     lift and the clear flew are those noted with this many events before."""
-    return rec.events.index("lid:clear") + 1
+    return rec.events.index("lid:lift") + 1
 
 
 def test_the_carry_planned_while_the_lift_flies_is_flown_where_the_spot_chosen_after_it_is_the_same(
@@ -5105,7 +5104,7 @@ def test_after_a_grip_once_more_the_carry_is_the_one_planned_while_its_own_lift_
         **NEAR,
     )
     assert code == 0 and rec.events.count("grip:close") == 2
-    second_lift = len(rec.events) - rec.events[::-1].index("lid:clear")  # events before the second lift's plans
+    second_lift = len(rec.events) - rec.events[::-1].index("lid:lift")  # events before the second lift's plans
     assert [at for name, at in rec.plans if name == "lid:carry"] == [second_lift]
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
     assert spot["ahead"]["flown"] is True and rec.most_at_once == 1
@@ -5305,7 +5304,7 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     monkeypatch.setattr(rp, "_plan_motion", _plan_by_ik(chain, home))
     lift, why = rlo.plan_lift(ctx, cfg, legs[-1].goal_joints, grip.stroke.quat)
     assert lift is not None, why
-    assert [lg.name for lg in lift.legs] == ["lid:lift", "lid:clear"]
+    assert [lg.name for lg in lift.legs] == ["lid:lift"]
     q_look = lift.legs[-1].goal_joints
     # where the lid goes, from the spot look: the first the hand reaches from there
     drop, tier, _says = next(rlo.spot_candidates(ctx, _bare(monkeypatch, ctx), LID - 0.10, q_look, seeds=(home,)))
@@ -5337,18 +5336,13 @@ def test_on_flatbot_the_whole_lid_off_is_reachable_for_every_box_of_the_brief(
     ctx.client.compliant = True
     flown, _info = retime_group([lg.traj for lg in one], [lg.speed for lg in one], JOINT_VMAX, runner.retime_params())
     assert check_like_executor(flown, JOINT_VMAX) == []
-    # the lid lifted straight up off the rim, then up and back toward the arm, clear of the box's padded volume
-    lift_leg, clear = lift.legs
+    # the lid lifted straight up off the rim, and nothing after it (no clear since 12-10)
+    (lift_leg,) = lift.legs
     _R, t_grip = chain.fk(legs[-1].goal_joints)
     _R, t_lift = chain.fk(lift_leg.goal_joints)
     assert t_lift[2] - t_grip[2] == pytest.approx(rlo.lift_off_m(ctx.model), abs=1e-4)
     assert lift.lift_m == pytest.approx(rlo.lift_off_m(ctx.model))  # the full lift, never the shorter one
     assert t_lift[:2] == pytest.approx(t_grip[:2], abs=1e-4)
-    _R, t_clear = chain.fk(clear.goal_joints)
-    from box_opening.worlds import planned_top_z
-
-    assert t_clear[2] >= planned_top_z(ctx.model, ctx.cpose) + rp.HOME_CLEAR_M
-    assert math.hypot(*t_clear[:2]) < math.hypot(*t_lift[:2])  # back toward the arm
 
 
 @pytest.mark.parametrize("box", FLATBOT_BOXES, ids=["%.3f,%.2f" % b for b in FLATBOT_BOXES])
@@ -5445,7 +5439,11 @@ def test_on_flatbot_the_free_air_lines_fly_faster_under_the_wrists_ceiling_and_s
     wrist = np.asarray(COMPLIANT_QD_CEILING[4:], float)
     timed = []
     for what, legs in executions.items():
-        assert any(lg.speed == COMPLIANT_FREE_LINE_SPEED for lg in legs), (what, [lg.speed for lg in legs])
+        # (the lift alone, since 12-10, flies at the lift's own speed: no free-air line in it)
+        assert what == "lift" or any(lg.speed == COMPLIANT_FREE_LINE_SPEED for lg in legs), (
+            what,
+            [lg.speed for lg in legs],
+        )
         plan_free = [lg for lg in legs if lg.plan_free]
         assert [(lg.name, runner._refusal(lg)) for lg in plan_free] == [(lg.name, None) for lg in plan_free], what
         timed += [(what, g) for g in merge_groups(legs) if any(lg.speed == COMPLIANT_FREE_LINE_SPEED for lg in g)]
@@ -5912,7 +5910,7 @@ def test_fingertips_that_meet_the_lid_on_the_way_down_stop_there_and_close_round
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], from_press=True)
     assert code == 0
     i = rec.events.index("grip:down")
-    assert rec.events[i : i + 5] == ["grip:down", "grip:settle", "grip:close", "lid:lift", "lid:clear"]
+    assert rec.events[i : i + 4] == ["grip:down", "grip:settle", "grip:close", "lid:lift"]
     runs = [names for names, _g in _executions(rec)]
     assert (
         ["grip:settle"] in runs and LIFTED in runs and CLEAR in runs and CLEAR + CARRY not in runs
@@ -6241,7 +6239,7 @@ def test_a_lift_planned_ahead_that_no_longer_starts_where_the_arm_stands_after_t
     code, rec, _chain, rows = _full_flow(ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)])
     assert code == 0
     closed = rec.events.index("grip:close")
-    assert rec.events[closed:] == [*LIFTED, "lid:lift", "lid:clear", "spot-stop", *CARRY, *HOME]
+    assert rec.events[closed:] == [*LIFTED, "lid:lift", "spot-stop", *CARRY, *HOME]
     assert rec.legs["lid:lift"].traj.points[0].positions == pytest.approx(at[0])  # from where the arm stands
     assert rec.events.count("grip:close") == 1  # closed once: the knob still held
     assert [r["ok"] for r in rows if r["leg"] == "reach_grip_result"] == [True]
@@ -6994,7 +6992,7 @@ def test_the_clear_after_the_lift_goes_only_as_high_as_the_carrys_floor_where_to
     chain = _HandAt(grip, R=trp.STRAIGHT_DOWN)
     monkeypatch.setattr(approach, "_chain", lambda: chain)
     lift, why = rlo.plan_lift(ctx, cfg, [0.0] * 7, [0, 0, 0, 1])
-    assert why is None and [lg.name for lg in lift.legs] == ["lid:lift", "lid:clear"]
+    assert why is None and [lg.name for lg in lift.legs] == ["lid:lift"]
     assert [xyz[2] for xyz, _q in chain.lines] == pytest.approx([grip + rlo.lift_off_m(ctx.model), want])
     assert lift.back_m == pytest.approx(rp.CLEAR_BACK_M) and lift.lift_m == pytest.approx(rlo.lift_off_m(ctx.model))
     # a high counter: no line up to clear_targets' flies (joint_6), the one up to the carry's floor does
@@ -7097,7 +7095,7 @@ def test_a_lift_no_straight_line_flies_goes_up_with_the_hand_leaning_further_bac
             max_step_rad=kinematics.MAX_STEP_RAD,
         )
     ]
-    assert [leg.name for leg in lift.legs] == ["lid:lift", "lid:clear"]
+    assert [leg.name for leg in lift.legs] == ["lid:lift"]
     assert all(leg.target[2] == pytest.approx(leaned) for leg in lift.legs)  # the clear at the lift's top attitude
     # the lid's low edge: its radius times the lean's sine, of the clearance past the cap
     lid_r = 0.5 * max(ctx.model.lid_dims[0], ctx.model.lid_dims[1])
@@ -8246,7 +8244,7 @@ def test_with_the_slip_check_off_the_close_the_lift_and_the_clear_host_the_carry
     flown_ = [tuple(names) for names, gains in _executions(rec) for _goal in gains]
     by = dict(zip(flown_, hosted, strict=True))
     assert by[tuple(CLOSE)] is True
-    assert [at for name, at in rec.plans if name == "lid:carry"] == [rec.events.index("lid:clear") + 1]
+    assert [at for name, at in rec.plans if name == "lid:carry"] == [rec.events.index("lid:lift") + 1]
 
 
 @pytest.mark.parametrize("check", [True, False], ids=["the slip check on", "off"])
@@ -9298,7 +9296,7 @@ def test_from_a_spot_left_the_next_is_chosen_with_the_lid_as_the_grip_took_it_an
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), setdown=["never", "met"]
     )
     assert code == 0 and len(plans) == 2
-    clear_end = rec.legs["lid:clear"].goal_joints
+    clear_end = rec.legs["lid:lift"].goal_joints
     (q1, kw1), (q2, kw2) = plans
     # the first spot's: the planner's way first, its path asked with the lid as it hangs where the clear ends
     assert q1 == pytest.approx(clear_end) and kw1.keys() == {"way", "first"} and kw1["first"] is True
@@ -10557,7 +10555,7 @@ def test_in_the_run_no_first_carry_that_passes_ahead_is_the_lift_alone_and_after
     code, rec, _chain, rows = _full_flow(
         ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, at_spot_stop=look
     )
-    assert code == 0 and rec.events[rec.events.index("lid:clear") + 1 :] == ["spot-stop", *CARRY, *HOME]
+    assert code == 0 and rec.events[rec.events.index("lid:lift") + 1 :] == ["spot-stop", *CARRY, *HOME]
     assert asked.count(False) >= 2 and asked.count(True) == 2  # both lookaheads asked; after the look, two spots
     (spot,) = (r for r in rows if r["leg"] == "lid_spot")
     assert spot["ahead"]["flown"] is False and FIRST_SINKS in spot["ahead"]["why"]
