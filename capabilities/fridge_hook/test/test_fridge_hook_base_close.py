@@ -291,7 +291,7 @@ def test_the_shut_door_box_holds_the_handle_and_the_hand_backs_clear_of_it(door)
     from fridge_hook.world import HANDLE_PROTRUSION_M
 
     assert bc.HANDLE_OUT_M == pytest.approx(HANDLE_PROTRUSION_M + 0.01)
-    assert bc.HOME_CLEAR_M - bc.HANDLE_OUT_M >= 0.02 + 0.02  # the planner's padding and 2 cm more
+    assert bc.HOME_CLEAR_M - bc.HANDLE_OUT_M >= 0.041 + 0.02 + 0.02  # the fingertips, the planner's padding, 2 cm
     box = bc.shut_door_box(door)
     yaw = np.radians(box["rpy_deg"][2])
     along, out = np.array([np.cos(yaw), np.sin(yaw)]), np.asarray(door["front_n"][:2], float)
