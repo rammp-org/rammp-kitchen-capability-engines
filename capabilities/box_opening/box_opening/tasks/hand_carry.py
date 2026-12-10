@@ -22,10 +22,10 @@ before the press:
    reach_lid_off's own from where the hand stands: 'place:down' to SETDOWN_SLOW_M over where the lid meets the
    table the box stands on, 'place:touch' slowly SETDOWN_PAST_M past it, watched by the SetdownContact
    (watch_setdown); the release, and the retreat straight back up to where Place here was pressed
-   (_release_and_home with home = the way back below). The run's joints are read fresh first (fresh_joints); where
-   no straight line leaves from there, the lid goes back along the user's path to the nearest point one does.
-4. THE WAY BACK. The kept path reversed, a compliant line through it, to the carry's start, and down to the lift's
-   top; home from there as every run's home flies (core's planned home, after the release's retreat).
+   (_release_and_home). The run's joints are read fresh first (fresh_joints); where no straight line leaves from
+   there, the lid goes back along the user's path to the nearest point one does.
+4. HOME. Planned from where the retreat ends, as every run's home flies (core's planned home). Owner 2026-12-10:
+   not back along the user's path to where the lid was picked up first.
 
 A cancel (the panel's Stop, the orchestrator's) is the run's Ctrl+C: the stream closes on its hold (zero twist)
 and the lid stays in the fingers, the arm holding where it stands, as for any stop of a carry.
@@ -465,24 +465,3 @@ def fresh_joints(client, settle_s=0.3, timeout_s=3.0):
     while client._q is None and time.monotonic() - t0 < settle_s + timeout_s:
         rclpy.spin_once(client.node, timeout_sec=0.02)
     return client.joints()
-
-
-def way_back(ctx, path, quat, world, start_joints):
-    """Step 4's leg: the kept path reversed, from where the release's retreat ends (the hand where Place here was
-    pressed) to the lift's top, a compliant line through each point at the lift top's attitude `quat`. None when
-    no line solves (the planned home from where the retreat ends instead)."""
-    from box_opening.runtime import approach
-    from box_opening.tasks import depth_press as dp
-
-    chain = approach._chain()
-    pts, q = [], [float(v) for v in start_joints]
-    for xyz in reversed(path[:-1]):
-        seg, why = chain.straight_line(q, [float(v) for v in xyz], quat)
-        if seg is None:
-            log.info("[hand_carry] the way back does not solve (%s): home is planned instead" % why)
-            return None
-        pts.extend([[float(v) for v in p] for p in (seg[1:] if pts else seg)])
-        q = pts[-1]
-    if len(pts) < 2:
-        return None
-    return dp.compliant_line(ctx, "lid:way_back", pts, quat, WAY_BACK_SPEED, world)

@@ -7522,6 +7522,7 @@ def _descent(
     sinks=0.0,
     firm=None,
     told=None,
+    credible_m=None,
 ):
     """A set-down's last stretch flown over a table: the reference's pads from 12 cm over where the plan
     has the lid meet the table (`top`) to SETDOWN_PAST_M under it, fast (135 mm/s) to where the slow
@@ -7551,7 +7552,13 @@ def _descent(
     rng = np.random.default_rng(seed)
     client = SimpleNamespace(last_execution=None)
     det = rlo.SetdownContact(
-        chain or tpc._Chain(), client, top, arm, end, slow_q=[arm - tpc.PAD] + [0.0] * 6 if slow_q else None
+        chain or tpc._Chain(),
+        client,
+        top,
+        arm,
+        end,
+        credible_m=credible_m,
+        slow_q=[arm - tpc.PAD] + [0.0] * 6 if slow_q else None,
     )
 
     def measured(t, zr):
@@ -7829,6 +7836,21 @@ def test_something_that_yields_first_met_above_where_the_table_can_be_is_never_t
             assert "something met %.0f mm over where the plan has the lid meet the table" % began in why
             assert "still held it up, %.0f mm over it" % stands in why
         assert (1.0 - sinks) * (thing - told["free"]) < rlo.SETDOWN_HELD_M + 0.003, lag
+
+
+@pytest.mark.parametrize("table_mm", [0, 39, 60])
+def test_the_joysticks_set_down_lets_go_on_whatever_the_lid_meets_on_its_slow_stretch(table_mm):
+    """2026-12-10 11:56 (hand_carry): the knob gripped at the press's touch, 39 mm over the cameras' lid top; the
+    lid met the table 39 mm over the plan and the planned set-downs' band read it "not the table". The user
+    chose the spot and watches it: the joystick's set-down lets go wherever the lid meets something on the
+    watched slow stretch (HAND_SETDOWN_CREDIBLE_M), and nothing met still lets nothing go."""
+    table = 0.20 + table_mm / 1000.0
+    det, stopped, _z = _descent(table=table, catch_up=0.005)
+    assert stopped is not None and det.credible() == (table_mm == 0)
+    det, stopped, _z = _descent(table=table, catch_up=0.005, credible_m=rlo.HAND_SETDOWN_CREDIBLE_M)
+    assert stopped is not None and det.credible() and det.contact[1] == pytest.approx(table, abs=0.004)
+    det, stopped, _z = _descent(catch_up=0.005, credible_m=rlo.HAND_SETDOWN_CREDIBLE_M)
+    assert stopped is None and not det.credible() and det.refusal()[0] == "never"
 
 
 def test_something_that_yields_and_then_gives_no_further_inside_the_band_is_still_not_the_table():

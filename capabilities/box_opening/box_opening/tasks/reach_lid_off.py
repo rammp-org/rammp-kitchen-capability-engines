@@ -3413,6 +3413,12 @@ class Carry:
 # fingers, the spring pressing on).
 SETDOWN_WATCH_M = SETDOWN_SLOW_M
 SETDOWN_FROM_CONTACT = True
+# The joystick's set-down (hand_carry_and_place): the user chose the spot and watches it, so whatever the lid meets
+# on the watched slow stretch is where it is let go, not only within SETDOWN_CREDIBLE_M of the plan. 2026-12-10
+# 11:56: the knob gripped at the press's touch, 39 mm over the cameras' lid top; the lid met the table 39 mm over
+# the plan, was read "not the table" and went back on the box. The settle (the arm catching up) still holds, and
+# nothing met by the touch's end still lets nothing go.
+HAND_SETDOWN_CREDIBLE_M = SETDOWN_WATCH_M
 # A watch that failed before it had the sent trajectory's heights finds where the slow stretch
 # begins by the joints the way down ends at (SetdownContact._descent_from): the sent point nearest
 # them, no further off than this on any joint (the set-down's lines are sent 2 mm a point, a few
@@ -3749,14 +3755,15 @@ class SetdownContact(PressContact):
         return out
 
 
-def watch_setdown(ctx, legs, carry):
+def watch_setdown(ctx, legs, carry, credible_m=None):
     """The set-down of `carry` (plan_carry's) watched as it flies in the
     execution `legs` begins (the first motion leg's stop_when): a
     SetdownContact on where the lid meets the table — SETDOWN_WATCH_M above
     where the plan puts that on, the execution's last stretch below there —
     cut where it meets with SETDOWN_FROM_CONTACT. Kept on the carry
     (carry.contact): the release asks it whether the lid met the table
-    (credible), and the reach_setdown row keeps its record. It is told the
+    (credible, within `credible_m` of the plan: SETDOWN_CREDIBLE_M by default), and the
+    reach_setdown row keeps its record. It is told the
     joints the slow stretch begins at (the way down's end): a watch that
     fails stops the descent from there, never the lift or the carry
     (SetdownContact.__call__). Returns it, or None: nothing to watch."""
@@ -3780,6 +3787,7 @@ def watch_setdown(ctx, legs, carry):
         expect + SETDOWN_WATCH_M,
         end,
         cut=SETDOWN_FROM_CONTACT,
+        credible_m=credible_m,
         slow_q=getattr(down, "goal_joints", None),
     )
     lead.stop_when = carry.contact
@@ -6153,7 +6161,7 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
         legs.insert(0, dp.compliant_line(ctx, "lid:back-to-spot", back, quat, hc.WAY_BACK_SPEED, world))
     drop = SimpleNamespace(xyz=[hover[0], hover[1], float(table_z)], lean_deg=0.0)
     carry = Carry(legs, lines[2], quat, drop, over_m=hc.SETDOWN_PAST_M, k_z=k_z)
-    watch_setdown(ctx, legs, carry)
+    watch_setdown(ctx, legs, carry, credible_m=HAND_SETDOWN_CREDIBLE_M)
     res = runner.run(legs, execute=True)
     last = res[-1] if res else None
     if not res or not all(r.ok for r in res):
@@ -6164,23 +6172,10 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
         if last is not None and _started(last):
             rp.let_go(ctx)
         return 1
-    # after the release, the retreat to where Place here was pressed, the joystick's path back and home from its
-    # end (planned now: the release's lookahead plans only from where the retreat ends)
-    home = None
-    # the path at the carry's height (not the rise off the box): the way back ends over where the carry began
-    carry_z = float(path[0][2]) + hc.HAND_RAISE_M - 0.01
-    kept = [pt for pt in path[1:] if float(pt[2]) >= carry_z][:: hc.WAY_BACK_EVERY]
-    back = hc.way_back(ctx, [*kept, hover], quat, world, lines[2][-1]) if kept else None
-    if back is not None:
-        try:
-            homeward = rp._home_legs(ctx, cfg, start=back.goal_joints)
-        except Exception as e:  # noqa: BLE001 -- the planner's refusal: home from the retreat's end instead
-            log.info("[press_demo] no home from the joystick path's start (%s): home from the lid instead" % e)
-            homeward = None
-        if homeward:
-            retreat = dp.compliant_line(ctx, "place:retreat", lines[2], quat, rp.free_line_speed(ctx), world)
-            home = [retreat, back, *homeward]
-    return _release_and_home(ctx, cfg, runner, carry, drop, "joystick", home, None)
+    # after the release, the retreat straight back up to where Place here was pressed and home planned from there
+    # while it flies (_release_and_home, nothing planned ahead). Owner 2026-12-10: not back along the joystick's
+    # path to where the lid was picked up first
+    return _release_and_home(ctx, cfg, runner, carry, drop, "joystick", None, None)
 
 
 # ---- the lid's spot, before the press --------------------------------------
