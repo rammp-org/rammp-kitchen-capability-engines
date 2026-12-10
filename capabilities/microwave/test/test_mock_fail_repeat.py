@@ -70,6 +70,7 @@ def scope():
     open_door.close_view_step.return_value = ""
     close_door = Mock(CLOSE_DEFAULTS={})
     close_door.run.return_value = True
+    close_door.holding_now.return_value = (False, "an empty hand")
     return load(
         NODE,
         {"UI_ACTIONS", "MOCK_FAILURE_CYCLE"},
@@ -93,6 +94,7 @@ def node(scope, mock_fail_repeat=1, allow_execute=True):
     n._said = []
     n.get_logger = Mock(return_value=Mock())
     n.arm = Mock()
+    n.world_state_snapshot = {}  # the orchestrator's world state at the last activate (CapabilityEngine's)
     return n
 
 
