@@ -195,7 +195,9 @@ PARAMS = {
     "release_above_m": 0.01,
     "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
-    "closer": 0.02,
+    # (0.035: the reach-in then stops with the wrist camera, above the opening, 1 cm off the microwave's front face;
+    # at 0.02 it was 0.6 cm, twin 2026-12-10)
+    "closer": 0.035,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
     "heading_offsets_deg": [0.0],
     # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
@@ -1203,7 +1205,14 @@ class Capability(CapabilityEngine):
                     payload_extent=payload,
                 )
                 if lo > hi:
-                    raise place_motion.StageFailed("height band", "hand and held container do not fit the cavity")
+                    raise place_motion.StageFailed(
+                        "height band",
+                        f"hand and held container do not fit the cavity: the tool would have to be {lo:.3f} m "
+                        f"(the container's {payload[0] * 100:.1f} cm / the hand's {extent[0] * 100:.1f} cm below it) "
+                        f"and {hi:.3f} m (the container's {payload[1] * 100:.1f} cm / the hand's "
+                        f"{extent[1] * 100:.1f} cm above it) high, at "
+                        f"{place_motion.nose_down_deg(model.fk(q)):.1f} deg nose-down",
+                    )
                 height = max(float(cand["target"][2]), lo)
                 if height > hi:
                     raise place_motion.StageFailed("height band", "carrying height exceeds the cavity ceiling band")
@@ -1217,9 +1226,12 @@ class Capability(CapabilityEngine):
             boxes = collision_world.cavity_boxes(
                 oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, cfg["microwave_wall_m"], comp_down, comp_up
             )
-            keepout = place_motion.carry_keepout(
-                oven, outer, det.RECESS, det.DEPTH + cfg["microwave_wall_m"], payload, cfg["clear_min"]
-            )
+            keepout = [
+                *place_motion.carry_keepout(
+                    oven, outer, det.RECESS, det.DEPTH + cfg["microwave_wall_m"], payload, cfg["clear_min"]
+                ),
+                place_motion.carry_door_keepout(door, oven, payload, cfg["clear_min"]),
+            ]
             pushed = collision_world.pre_shrink(
                 collision_world.planner_boxes([*boxes, *keepout], "microwave_place"), padding, no_pad
             ) + collision_world.planner_boxes([door], "microwave_place")
