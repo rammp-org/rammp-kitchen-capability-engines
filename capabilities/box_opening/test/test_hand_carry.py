@@ -116,3 +116,93 @@ def test_a_run_says_its_carry_request_apart_from_the_line_up():
     run_._read()
     assert run_.take_carry() == {"n": 1} and run_.take_carry() is None
     assert run_.messages() == []
+
+
+class _Log:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, text):
+        self.lines.append(("info", text))
+
+    def warning(self, text):
+        self.lines.append(("warning", text))
+
+
+class _Base:
+    """self.base as the carry uses it: send_twist raises once the MIB has left SHARED (`left`)."""
+
+    def __init__(self, left_after=None, reenter=True):
+        self.twists = 0
+        self.requests = []
+        self.left_after = left_after
+        self.reenter = reenter
+
+    def send_twist(self, vx, wz):
+        if self.left_after is not None and self.twists >= self.left_after:
+            raise RuntimeError("the MIB left SHARED for IDLE")
+        self.twists += 1
+
+    def request_mode(self, mode):
+        self.requests.append(mode)
+        if not self.reenter:
+            raise RuntimeError("the MIB is in ESTOP")
+        self.left_after = None
+
+
+class _Engine:
+    def __init__(self, base):
+        self.base, self._log = base, _Log()
+
+    def get_logger(self):
+        return self._log
+
+
+def test_the_carry_holds_the_base_in_shared_with_zero_twists():
+    eng = _Engine(_Base())
+    held = asked = 0.0
+    for _ in range(5):
+        held, asked = node.Capability._hold_shared(eng, held, asked)
+        held -= node.BASE_HOLD_S  # as if the period had passed
+    assert eng.base.twists == 5 and eng.base.requests == []
+
+
+def test_a_base_that_left_shared_is_asked_again_at_most_every_reask_period():
+    eng = _Engine(_Base(left_after=0))
+    held, asked = node.Capability._hold_shared(eng, 0.0, 0.0)
+    assert eng.base.requests == ["shared"]
+    # back in SHARED: the zero twists go on
+    held, asked = node.Capability._hold_shared(eng, held - node.BASE_HOLD_S, asked)
+    assert eng.base.twists == 1
+    # left again at once, but asked again only after BASE_REASK_S
+    eng.base.left_after = eng.base.twists
+    held, asked = node.Capability._hold_shared(eng, held - node.BASE_HOLD_S, asked)
+    assert eng.base.requests == ["shared"]
+    held, asked = node.Capability._hold_shared(eng, held - node.BASE_HOLD_S, asked - node.BASE_REASK_S)
+    assert eng.base.requests == ["shared", "shared"]
+
+
+def test_a_refused_reask_is_said_and_the_carry_goes_on():
+    eng = _Engine(_Base(left_after=0, reenter=False))
+    node.Capability._hold_shared(eng, 0.0, 0.0)
+    assert any("refused" in t for lvl, t in eng.get_logger().lines if lvl == "warning")
+
+
+class _Run:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, msg):
+        self.sent.append(msg)
+
+
+def test_the_hand_over_puts_the_base_in_shared_then_offers_place_here():
+    eng, run_, panel = _Engine(_Base()), _Run(), node.Panel(_Ctx(), lambda: True)
+    assert node.Capability._hand_over(eng, run_, panel) is not None
+    assert eng.base.requests == ["shared"] and run_.sent == [{"carry": "go"}] and panel.placing
+
+
+def test_a_hand_over_the_base_refuses_tells_the_run_to_stop_and_offers_nothing():
+    eng, run_, panel = _Engine(_Base(reenter=False)), _Run(), node.Panel(_Ctx(), lambda: True)
+    assert node.Capability._hand_over(eng, run_, panel) is None
+    assert run_.sent == [{"stop": True}] and not panel.placing
