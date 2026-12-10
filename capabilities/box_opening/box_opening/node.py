@@ -2487,11 +2487,11 @@ class Capability(CapabilityEngine):
         topics = [self._param(k) for k in ("line_up_color_topic", "line_up_depth_topic", "line_up_camera_info_topic")]
         urdf = state_dir(env) / "arm_robot_description.urdf"
         try:
-            reachable = table_guide.reach_check(config_path(self._param("container"), "containers"), urdf)
+            zone = table_guide.reach_zone(config_path(self._param("container"), "containers"), urdf)
         except Exception as e:  # noqa: BLE001 -- any: the guide then lines up on its tolerance, said
-            reachable = None
+            zone = None
             self.get_logger().warning("line-up: no reach check (%s): lined up within the tolerance" % e)
-        if reachable is None:
+        if zone is None:
             self.get_logger().warning("line-up: no arm URDF at %s: lined up within the tolerance" % urdf)
         try:
             table_guide.line_up(
@@ -2503,7 +2503,7 @@ class Capability(CapabilityEngine):
                 self._param("line_up_sweet_xy"),
                 self._param("line_up_tolerance"),
                 self._param("line_up_table_s"),
-                reachable=reachable,
+                zone=zone,
             )
         except TimeoutError as e:
             raise EngineError("refused", f"{e} -- nothing pressed", recoverable=True) from None

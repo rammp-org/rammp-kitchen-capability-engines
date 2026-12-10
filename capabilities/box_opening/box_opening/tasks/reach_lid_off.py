@@ -433,9 +433,9 @@ REGRIP_AIM_HITS = 3
 # mm straight up over boxes 0.60-0.78 m out (150 mm only at 0.58 m), so the
 # rest of the way out is up and back toward the arm (reach_press
 # .clear_targets), as the way home's clear goes.
-# The owner, 12-10: the lid lifted straight off the box, its edge 4 cm over the rim, and no clear after it:
-# the carry starts from the lift's top (plan_lift).
-LIFT_OFF_CLEAR_M = 0.040
+# The owner, 12-10: the lid lifted straight off the box, its edge 2 cm over the rim, nothing after it raises it
+# higher (no clear; the joystick's carry at the lift's height, hand_carry.HAND_RAISE_M 0)
+LIFT_OFF_CLEAR_M = 0.020
 # ... and where that lift, or every clear from its top, does not fly, this
 # much past it (plan_lift): 35 mm for the pink canister's 25 mm cap. On the
 # chair study's 0.86 / 0.91 m side counters (study/fixes/highcounter, 11-06)
@@ -6134,10 +6134,10 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
             ("place:touch", contact_z - hc.SETDOWN_PAST_M),
             ("place:retreat", over[2]),
         ):
+            # (only whether the arm can go straight there: the person chose the spot, and nothing of the run's
+            # keep-outs refuses it -- the owner, 12-10)
             pts, bad = chain.straight_line(at, [over[0], over[1], z], quat)
-            if pts is not None:
-                bad = dp.line_refusal(chain, pts)
-            if pts is None or bad is not None:
+            if pts is None:
                 return None, "%s: %s" % (name, bad)
             lines.append([[float(v) for v in pt] for pt in pts])
             at = lines[-1][-1]

@@ -42,13 +42,14 @@ def run(
     spot_arm=None,
     timeout_s=300.0,
     tolerance=G.TOLERANCE,
-    reachable=None,
+    zone=None,
 ):
     """Until the person presses task.button (or task.anyway). `topics`: (colour, depth, camera_info) of the scene
     camera. `spot_arm`: the place's spot (x, y, z in arm_mount, now), None for the grab (the container is measured).
     Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError.
-    `reachable`: None, or a callable (the item's x, y in arm_mount and the table's top z) -> bool that says the
-    chair is lined up in place of the tolerance round the sweet spot (box opening: inside the arm's reach).
+    `zone`: None, or a callable (the table's top z in arm_mount) -> (x0, x1, y0, y1) in arm_mount or None: a
+    rectangle drawn in place of the target, the chair lined up once the item is inside it (box opening: where the
+    arm can open the box from; the person chooses where in it).
     The camera's pose is read again every loop: a camera on the arm (the wrist's) may still be moving."""
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
@@ -117,19 +118,31 @@ def run(
     feed.start()
     ui.show_overlay()
     said, said_at, beat, last_obj, looks, found = None, 0.0, t0, None, 0, 0
-    asked = [None, False]  # reachable's last item (arm_mount) and its answer: asked again once it moves 5 mm
+    rect = [None, None]  # the table's top z (arm_mount) the zone was asked at, and its rectangle
 
     def lined_up(view):
-        if reachable is None:
+        if zone is None:
             return view.parking.state == PARKED
-        fixed, P = g.fixed, odom()
-        if fixed is None or fixed[1] is None or P is None or g.top_z is None:
+        if g.top_z is None:
             return False
-        ib = P.inverse().points([fixed[1]])[0]
-        item = G.apply(np.linalg.inv(T_base_arm), [float(ib[0]), float(ib[1]), float(g.top_z)])[0]
-        if asked[0] is None or float(np.linalg.norm(item - asked[0])) > 0.005:
-            asked[0], asked[1] = item, bool(reachable(tuple(float(v) for v in item)))
-        return asked[1]
+        T_arm_base = np.linalg.inv(T_base_arm)
+        zt = float(G.apply(T_arm_base, [0.0, 0.0, float(g.top_z)])[0][2])
+        if rect[0] is None or abs(zt - rect[0]) > 0.01:
+            rect[0], rect[1] = zt, zone(zt)
+            if rect[1] is not None:
+                x0, x1, y0, y1 = rect[1]
+                corners = G.apply(T_base_arm, [[x0, y0, zt], [x1, y0, zt], [x1, y1, zt], [x0, y1, zt]])
+                with lock:
+                    g.zone_base = corners
+        fixed, P, r = g.fixed, odom(), rect[1]
+        ok = False
+        if r is not None and fixed is not None and fixed[1] is not None and P is not None:
+            ib = P.inverse().points([fixed[1]])[0]
+            item = G.apply(T_arm_base, [float(ib[0]), float(ib[1]), float(g.top_z)])[0]
+            ok = bool(r[0] <= item[0] <= r[1] and r[2] <= item[1] <= r[3])
+        with lock:
+            g.reach_ok = ok
+        return ok
 
     try:
         while True:
@@ -189,12 +202,12 @@ def run(
                 view = g.view()
             text, key = G.sentence(view.parking, task)
             lined = lined_up(view)
-            if reachable is not None:
+            if zone is not None and g.fixed is not None:
                 key = (key, lined)
-                if lined and view.parking.state != PARKED:
-                    text = f"The chair is close enough: {task.item} is in reach. Press {task.button}."
-                elif not lined and view.parking.state == PARKED:
-                    text = f"Not in reach yet: move the chair a little closer to {task.item}."
+                if lined:
+                    text = f"{task.item.capitalize()} is inside the square. Press {task.button} to open it here."
+                else:
+                    text = f"Drive until {task.item} is inside the square: anywhere in it, the arm can open it."
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 # a task with no "anyway" (box opening) offers its button only once the chair is lined up
                 label = task.button if lined else task.anyway

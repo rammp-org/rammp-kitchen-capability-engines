@@ -507,12 +507,13 @@ class View:
     live_px: tuple | None
     card: TopCard | None
     crop: tuple | None
+    lined: bool | None = None  # a zone's (Guide.zone_base): the item inside it; None: the parking's own
 
 
 def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     """The frame for `view`: the ghost on the image, the card, the words."""
     p = view.parking
-    lined = p.state == PARKED
+    lined = p.state == PARKED if view.lined is None else view.lined
     layers = [OwnerChip(CHAIR, "", title=task.title)]
     if view.target_px:
         lines, closed = zip(*view.target_px, strict=True)
@@ -526,7 +527,9 @@ def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     if p.state == NO_POSE:
         message = "Looking for the table"
     elif lined:
-        layers += [StatusPill("Lined up"), PressBand(task.button, panel_side)]
+        layers += [StatusPill("Lined up" if view.lined is None else "In reach"), PressBand(task.button, panel_side)]
+    elif view.lined is not None:
+        hints = ("Drive until it is inside the square",)
     elif p.state == SETTLING:
         hints = ("Hold still",)
     else:
@@ -578,6 +581,9 @@ class Guide:
             None,
         )  # looks toward the next fix, in W (odom): (x, y, yaw) / (x, y)
         self.fixed = None  # (face (x, y, yaw), item (x, y) or None): the fix in W, moved by odometry alone
+        # a zone in place of the target (box opening: where the arm can open the box from): its corners in
+        # base_link at the table's top (chair-fixed), drawn in the target's place, and whether the item is in it
+        self.zone_base, self.reach_ok = None, None
         self.wants_looks = True
         self._still = None  # (pose, since, looked again): the chair's pose since it last moved
         self.last = None  # (Look, monotonic time)
@@ -730,6 +736,9 @@ class Guide:
             item_t = self.sweet_base  # the place: the spot is where the arm reaches best
         edge_t, ring_t = self._edge_and_ring(face_t, item_t, z)
         target_px = self._px(edge_t, ring_t)
+        zone = self.zone_base is not None
+        if zone:
+            target_px = self._px(None, np.asarray(self.zone_base, float))  # the zone alone: no exact spot
         live_px = card_live = card_item = None
         if pose is not None:
             inv = pose.inverse()
@@ -740,8 +749,8 @@ class Guide:
             card_live, card_item = tuple(map(tuple, edge_n[:, :2])), item_n
         far = max(float(edge_t[:, 0].max()), 0.9)  # the card frames the chair (x ~ 0) to just past the table's edge
         card = TopCard(
-            tuple(map(tuple, edge_t[:, :2])),
-            item_t,
+            card_live if zone and card_live is not None else tuple(map(tuple, edge_t[:, :2])),
+            None if zone else item_t,
             card_live,
             card_item,
             tuple(self.T_base_arm[:2, 3]),
@@ -749,4 +758,4 @@ class Guide:
             mid=(far / 2.0 + 0.1, 0.0),
             span_m=far + 0.6,
         )
-        return View(parking, target_px, live_px, card, None)
+        return View(parking, target_px, live_px, card, None, lined=self.reach_ok if zone else None)

@@ -45,10 +45,54 @@ def reach_check(container_path, urdf_path):
     return reachable
 
 
-def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s, reachable=None):
+def largest_rect(ok):
+    """The largest axis-aligned rectangle of True cells in the 2D bool array `ok`: (i0, i1, j0, j1), inclusive,
+    or None where no cell is True."""
+    n, m = ok.shape
+    h, best = [0] * m, (0, None)
+    for i in range(n):
+        for j in range(m):
+            h[j] = h[j] + 1 if ok[i, j] else 0
+        stack = []
+        for j in range(m + 1):
+            cur, start = (h[j] if j < m else 0), j
+            while stack and stack[-1][1] >= cur:
+                s, hh = stack.pop()
+                if hh * (j - s) > best[0]:
+                    best = (hh * (j - s), (i - hh + 1, i, s, j - 1))
+                start = s
+            stack.append((start, cur))
+    return best[1]
+
+
+def reach_zone(container_path, urdf_path, step=0.025, xs=(0.2, 1.0), ys=(-0.6, 0.6)):
+    """A callable (the table's top z in arm_mount) -> (x0, x1, y0, y1): the largest rectangle (arm_mount, m) of
+    container positions, every one of them asked on a `step` grid, from which the arm can open the box
+    (reach_check) -- or None where reach_check has no URDF."""
+    import numpy as np
+
+    reachable = reach_check(container_path, urdf_path)
+    if reachable is None:
+        return None
+    xv = np.arange(xs[0], xs[1] + 1e-9, step)
+    yv = np.arange(ys[0], ys[1] + 1e-9, step)
+
+    def zone(table_z):
+        ok = np.array([[reachable((x, y, table_z)) for y in yv] for x in xv], bool)
+        r = largest_rect(ok)
+        if r is None:
+            return None
+        i0, i1, j0, j1 = r
+        return float(xv[i0]), float(xv[i1]), float(yv[j0]), float(yv[j1])
+
+    return zone
+
+
+def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s, zone=None):
     """The guide until the person presses Open (or Stop): the shared guide's run. `topics`: the scene camera's
     (colour, depth, camera_info); `tolerance`: (along m, across m, yaw deg). Raises TimeoutError where no one lines
-    up within `timeout_s`. `reachable` (reach_check's): lined up once the container is in the arm's reach."""
+    up within `timeout_s`. `zone` (reach_zone's): the square drawn where the arm can open the box from, lined up
+    once the container is inside it."""
     along, across, yaw_deg = (float(v) for v in tolerance)
     return line_up_run.run(
         engine,
@@ -59,5 +103,5 @@ def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s, reacha
         log,
         timeout_s=float(timeout_s),
         tolerance=line_up_guide.Tolerance(along, across, yaw_deg),
-        reachable=reachable,
+        zone=zone,
     )
