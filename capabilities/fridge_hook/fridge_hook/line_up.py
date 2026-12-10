@@ -277,6 +277,12 @@ class Tracker:
                 fix = _median_face(self.pending[-2:])  # two looks that agree
             elif len(self.pending) >= LOCK_N:
                 fix = _median_face(self.pending[-LOCK_N:])
+            if fix is None and self.face_W is None:
+                # the first look places the face at once (12-10: a look takes ~2.3 s and with the chair off to the
+                # side most miss the handle, so waiting for LOCK_N left the screen empty ~40 s); the looks go on and
+                # fix it as above, and it moves only if they disagree with it by more than REFIX
+                self.face_W = self.pending[-1]
+                return
             if fix is not None:
                 if self.face_W is not None and not _apart(self.face_W, fix, REFIX_M, REFIX_DEG):
                     fix = self.face_W  # within REFIX of the last fix: nothing moves
@@ -743,6 +749,17 @@ def _box_overlay(parking, goal, tolerance, scene, src, pose, tf):
     return floor_box.overlay(parking, scene["box"], pose, T_cam_W, scene["K"], BUTTON_OPEN)
 
 
+UNSEEN_AFTER = 3  # looks that missed the handle, none found yet: say why there is nothing to show
+UNSEEN = "The arm's camera can't see the fridge handle yet. Turn the chair toward the handle, then hold still."
+
+
+def _unseen(parking, n_meas, n_found):
+    """The panel's words while no look has found the handle yet and UNSEEN_AFTER have missed, else None."""
+    if parking.state == NO_POSE and n_found == 0 and n_meas >= UNSEEN_AFTER:
+        return UNSEEN, ("unseen",)
+    return None
+
+
 def _box_sentence(parking):
     from . import floor_box
 
@@ -880,7 +897,9 @@ def run(
                 g.measured(front, pose)
                 view = g.view()
                 state["view"] = view
-            text, key = sentence(view.parking) if not boxed else _box_sentence(view.parking)
+            text, key = _unseen(view.parking, n_meas, n_found) or (
+                sentence(view.parking) if not boxed else _box_sentence(view.parking)
+            )
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 button = BUTTON_OPEN if view.parking.state == PARKED else BUTTON_ANYWAY
                 ui.send(text, [{"button_id": "open", "label": button}, {"button_id": "stop", "label": "Stop"}])
