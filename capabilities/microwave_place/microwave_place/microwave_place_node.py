@@ -282,9 +282,6 @@ UI_DONE = {
     "manual_place_in_microwave": "Tupperware placed in the microwave. Drive straight back, slowly.",
 }
 UI_DONE_RETRACTED = "Tupperware placed in the microwave. The arm is home."
-UI_DONE_RETRACT_FAILED = (
-    "Tupperware placed in the microwave, but the arm couldn't retract home. Move the arm clear manually."
-)
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
 UI_RETRY = {"retrieve": "Grab Tupperware", "manual_place_in_microwave": "Try Again"}
 # the manual place's two questions: the path out in front, then the drive in
@@ -650,8 +647,6 @@ class Capability(CapabilityEngine):
             done_message = UI_TEST_DONE
         elif action_id == "set_down" and result.get("retracted"):
             done_message = UI_DONE_RETRACTED
-        elif action_id == "set_down" and result.get("retract_error"):
-            done_message = UI_DONE_RETRACT_FAILED
         else:
             done_message = UI_DONE[ui_id]
         ui.done(done_message, mock=bool(result.get("mock")))

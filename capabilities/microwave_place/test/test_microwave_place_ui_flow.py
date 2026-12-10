@@ -48,7 +48,6 @@ GLOBALS = {
     "UI_TEST_MOVING",
     "UI_DONE",
     "UI_DONE_RETRACTED",
-    "UI_DONE_RETRACT_FAILED",
     "UI_TEST_DONE",
     "UI_RETRY",
     "UI_RETRYABLE",
@@ -805,11 +804,16 @@ def test_manual_place_done_message_reflects_auto_retract_outcome(scope):
     node._ui_run("manual_place_in_microwave", ctx)
     assert ctx.sent[-1]["message"] == scope["UI_DONE_RETRACTED"]
 
-    ctx2 = FakeCtx()
-    node2 = make(scope, ctx2)
-    node2.execute.side_effect = [OK, {"executed": True, "retracted": False, "retract_error": "PLANNING_FAILED"}]
-    node2._ui_run("manual_place_in_microwave", ctx2)
-    assert ctx2.sent[-1]["message"] == scope["UI_DONE_RETRACT_FAILED"]
+
+def test_manual_place_that_cannot_go_home_fails_and_says_the_tupperware_is_placed(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    error = EngineError("stopped", "STOPPED on the way home, the container placed: PLANNING_FAILED", recoverable=False)
+    node.execute.side_effect = [OK, error]
+    with pytest.raises(EngineError):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert "The tupperware is placed, but the arm couldn't go home." in ctx.sent[-1]["message"]
+    assert "PLANNING_FAILED" not in ctx.sent[-1]["message"]
 
 
 @pytest.fixture(autouse=True)

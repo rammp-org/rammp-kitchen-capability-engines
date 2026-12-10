@@ -64,6 +64,10 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
+            r"on the way home, the container placed",
+            lambda m: ("The tupperware is placed, but the arm couldn't go home.", "Move the arm clear by hand."),
+        ),
+        (
             r"without it standing on anything",
             lambda m: (
                 "The container didn't touch the bottom of the microwave, so the hand didn't let go.",

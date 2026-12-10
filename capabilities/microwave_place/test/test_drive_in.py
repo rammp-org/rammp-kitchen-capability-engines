@@ -149,7 +149,7 @@ def test_it_lowers_until_the_container_stands_and_lets_go_there(monkeypatch, flo
     assert floor - 0.006 < arm.let_go_at <= floor
     assert arm.q[2] == arm.let_go_at and arm.position == pm.RELEASE_OPEN  # and stays there
     ctx.write_world_state.assert_called_once_with(gripper={"holding": None})
-    assert ctx.seen == [("lower", 0.0, False), ("open", 0.0, False)]  # never offered to be paused
+    assert ctx.seen == [("lower", 0.0, False), ("open", 0.5, False)]  # never offered to be paused
 
 
 @pytest.mark.parametrize("bump", [None, 0.32])
@@ -408,6 +408,40 @@ def test_auto_retract_times_out_safely_with_progress_heartbeat(monkeypatch):
     assert len(back_beats) >= 3  # initial + >=2 periodic heartbeats across 12 s (every 5 s)
 
 
+def test_auto_retract_progress_never_goes_back(monkeypatch):
+    arm = Arm(monkeypatch, floor=0.28)
+
+    def odom():  # back 15 cm, forward 10, back clear
+        t = arm.t - start[0] if start else 0.0
+        return (-0.15 if t < 6 else (-0.05 if t < 12 else -0.30)) if start else 0.0, 0.0, 0.0, arm.t
+
+    start = []
+    arm.on_sleep = lambda t: start.append(t) if arm.let_go_at is not None and not start else None
+    result, ctx = set_down(arm, cfg=dict(CFG, drive_in_retract_m=0.25, drive_in_retract_timeout_s=30.0), odom=odom)
+    assert result["retracted"] is True
+    pcts = [p[1] for p in ctx.seen]
+    assert pcts == sorted(pcts) and pcts[-1] == 1.0
+
+
+@pytest.mark.parametrize("opening, cleared", [(True, True), (False, False)])
+def test_a_stop_as_the_hand_opens_says_it_holds_nothing(monkeypatch, opening, cleared):
+    """The driver holds the last gripper command: an opening under way finishes after the Stop."""
+    arm, ctx = Arm(monkeypatch, floor=0.28), context()
+
+    def gripper(position):
+        arm.let_go_at = float(arm.q[2])
+        arm.position = 0.80 if opening else arm.position
+
+    def checkpoint():
+        if arm.let_go_at is not None:
+            raise Cancelled()
+
+    arm.gripper, ctx.checkpoint = gripper, checkpoint
+    with pytest.raises(Cancelled):
+        set_down(arm, ctx=ctx)
+    assert ctx.write_world_state.called is cleared
+
+
 def test_auto_retract_cancel_during_back_out_stops_immediately(monkeypatch):
     arm = Arm(monkeypatch, floor=0.28)
     cancel_at = [None]
@@ -430,7 +464,7 @@ def test_auto_retract_cancel_during_back_out_stops_immediately(monkeypatch):
     assert arm.presets == []
 
 
-def test_auto_retract_go_to_preset_failure_keeps_placed_result(monkeypatch):
+def test_auto_retract_that_cannot_go_home_fails(monkeypatch):
     arm = Arm(monkeypatch, floor=0.28)
     arm.preset_ok = False
     arm.last_error = "PLANNING_FAILED"
@@ -442,11 +476,10 @@ def test_auto_retract_go_to_preset_failure_keeps_placed_result(monkeypatch):
 
     arm.on_sleep = on_sleep
     cfg = dict(CFG, drive_in_retract_m=0.25, drive_in_retract_timeout_s=30.0)
-    result, _ = set_down(arm, cfg=cfg, odom=lambda: (state["x"], 0.0, 0.0, arm.t))
-
-    assert result["executed"] is True
-    assert result["retracted"] is False
-    assert result["retract_error"] == "PLANNING_FAILED"
+    ctx = context()
+    with pytest.raises(pm.Refused, match="STOPPED on the way home, the container placed: PLANNING_FAILED"):
+        set_down(arm, cfg=cfg, odom=lambda: (state["x"], 0.0, 0.0, arm.t), ctx=ctx)
+    ctx.write_world_state.assert_called_with(gripper={"holding": None})  # placed all the same
     assert arm.presets == [("home", 0.3)]
 
 

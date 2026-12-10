@@ -35,6 +35,8 @@ HOME_PRESET = "home"  # the driver's home preset (go_to_preset)
 ODOM_WAIT_S = 2.0  # s: wait for live /base/odom after letting go before skipping auto-retract
 ODOM_STALE_S = 0.5  # s: odometry older than this stops waiting (never retract without confirmed clearance)
 BACK_RATE_HZ = 20.0  # Hz: reverse-odometry poll rate while waiting for clearance
+OPEN_PCT, RETRACT_PCT = 0.5, 0.9  # the bar as the hand lets go, and as the arm sets off home
+OPENING = 0.02  # of the gripper's travel: it has begun to open
 PROGRESS_S = 5.0  # s: progress heartbeat so the orchestrator never cancels a slow back-out (120 s limit)
 
 
@@ -206,8 +208,16 @@ def set_down(arm, model, cfg, execute, ctx, log, *, odom=None, say=None):
 
 
 def _let_go(arm, ctx, log, z):
-    ctx.progress("open", 0.0, pausable=False)
-    pm.open_to(arm, pm.Recorder(), log, pm.RELEASE_OPEN, ctx.checkpoint)
+    ctx.progress("open", OPEN_PCT, pausable=False)
+    shut = float(arm.gripper_state().position)
+    try:
+        pm.open_to(arm, pm.Recorder(), log, pm.RELEASE_OPEN, ctx.checkpoint)
+    except (pm.Refused, ArmError):
+        raise
+    except Exception:  # Cancelled: the driver holds the last gripper command, so an opening under way finishes
+        if float(arm.gripper_state().position) < shut - OPENING:
+            ctx.write_world_state(gripper={"holding": None})
+        raise
     if not ctx.write_world_state(gripper={"holding": None}):
         log("the world state's gripper.holding could not be cleared")
     log("Done: container placed, the hand where it let go")
@@ -248,7 +258,7 @@ def _auto_retract_on_reverse(arm, cfg, ctx, log, odom, anchor, retract_m, timeou
             say(message)
 
     log(f"waiting for chair to reverse {retract_m * 100:.0f} cm before auto-retract to '{HOME_PRESET}'")
-    backed = 0.0
+    backed = furthest = 0.0
     while True:
         ctx.checkpoint()
         pose = _fresh_pose(odom)
@@ -268,23 +278,22 @@ def _auto_retract_on_reverse(arm, cfg, ctx, log, odom, anchor, retract_m, timeou
         show(f"Tupperware placed. Pull the joystick back {cm} cm — the arm will retract automatically.")
         if last_beat is None or cm != last_cm or now - last_beat >= PROGRESS_S:
             last_beat, last_cm = now, cm
-            pct = float(np.clip(backed / retract_m, 0.0, 1.0))
+            furthest = max(furthest, float(np.clip(backed / retract_m, 0.0, 1.0)))
             ctx.progress(
                 "back_out",
-                pct,
+                OPEN_PCT + (RETRACT_PCT - OPEN_PCT) * furthest,
                 f"backing out: {max(0.0, backed) * 100:.0f} / {retract_m * 100:.0f} cm",
                 pausable=False,
             )
         time.sleep(dt)
 
     ctx.checkpoint()
-    ctx.progress("retract", 0.0, f"retracting arm to '{HOME_PRESET}'", pausable=False)
+    ctx.progress("retract", RETRACT_PCT, f"retracting arm to '{HOME_PRESET}'", pausable=False)
     show("Clear of the microwave. Retracting the arm home.")
     speed = float(cfg.get("take_exit_speed_scale", cfg["take_approach_speed_scale"]))
     if not arm.go_to_preset(HOME_PRESET, speed_scale=speed):
         why = getattr(arm, "last_error", "") or f"go_to_preset '{HOME_PRESET}' failed"
-        log(f"auto-retract to '{HOME_PRESET}' failed: {why}")
-        return {"backed_m": round(backed, 3), "retracted": False, "retract_error": why}
+        raise pm.Refused(f"STOPPED on the way home, the container placed: {why}")
     ctx.progress("retract", 1.0, f"arm retracted to '{HOME_PRESET}'", pausable=False)
     log(f"auto-retract complete: arm at '{HOME_PRESET}' after backing {backed * 100:.1f} cm")
     return {"backed_m": round(backed, 3), "retracted": True}
