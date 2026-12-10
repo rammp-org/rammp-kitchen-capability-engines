@@ -83,11 +83,15 @@ LEAD_M = 0.014
 SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.15  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
 BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off the door, in the push's stream
-# Before the joint move home (planned without the door or its handle), the hand backs straight off the door until it is
-# this far off it: past the handle's depth (HANDLE_PROTRUSION_M, 8.9 cm) with 4 cm to spare. The twin's park 039 (12-10:
-# the base stopped early on the chair clearance, the hand by the handle) went home through the handle 24 mm deep, in
-# one run of three pulling the shut door back open to 5.7 deg.
-HOME_CLEAR_M = 3.5 * 0.0254 + 0.04  # world.HANDLE_PROTRUSION_M + 4 cm (this module imports none of the package's)
+# The way home. The twin's park 039 (12-10: the base stopped early on the chair clearance, the hand beside the handle)
+# went home through the handle 24 mm deep, in one run of three pulling the shut door back open to 5.7 deg; backing
+# straight off first did not avoid it (the joint path home crosses the handle). So the hand first backs straight off
+# the door to HOME_CLEAR_M, then the shut door with its handle (shut_door_box: out to HANDLE_OUT_M off the front) is in
+# the planner for the move home. HANDLE_OUT_M: world.HANDLE_PROTRUSION_M (8.9 cm) + 1 cm (this module imports none of
+# the package's); HOME_CLEAR_M leaves the planner's 2 cm padding and 2 cm more between the hand and that box
+HANDLE_OUT_M = 3.5 * 0.0254 + 0.01
+HOME_CLEAR_M = HANDLE_OUT_M + 0.04
+SHUT_BOX_IN_M = 0.03  # the shut door's box reaches this far behind the cabinet front (the door, not the bins)
 V_BACK = 0.08  # m/s, that back-off
 # Holding the container, contact (hold_force_n) counts only within this of the seat: the container's first touch on the
 # door rings over hold_force_n for 2-3 ticks in the twin (21-57 N at 0.07 m/s, 12-08), where the empty hand's read 8 N
@@ -481,6 +485,26 @@ HOLD_HANDLE_Z_M = (0.154, 0.555)
 # at 0.725 m, a centimetre under the door's top)
 HOLD_HANDLE_CLEAR_M = 0.03
 HOLD_HANDLE_RAISE_M = 0.01  # the raise goes this far past the clearance: the push starts at the IK's pose, mm off
+
+
+def shut_door_box(door):
+    """The shut door with its handle as a box of cuRobo's world (arm_mount): along the cabinet front from the hinge to
+    the free edge, from SHUT_BOX_IN_M behind the front plane to HANDLE_OUT_M in front of it, over the height the look
+    saw. Wherever the handle is on the door, it is inside."""
+    shut = np.asarray(door["shut"], float)[:2]
+    shut = shut / np.linalg.norm(shut)
+    out = np.asarray(door["front_n"], float)[:2]
+    out = out / np.linalg.norm(out)  # the cabinet front's outward normal, toward the chair
+    hinge = np.asarray(door["hinge"], float)[:2]
+    on_front = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out)  # the hinge on the plane
+    centre = on_front + shut * DOOR_WIDTH_M / 2 + out * (HANDLE_OUT_M - SHUT_BOX_IN_M) / 2
+    z0, z1 = door["z"]
+    return {
+        "name": "door_shut",
+        "position": [float(centre[0]), float(centre[1]), float(z0 + z1) / 2],
+        "rpy_deg": [0.0, 0.0, math.degrees(math.atan2(shut[1], shut[0]))],
+        "dims": [DOOR_WIDTH_M, HANDLE_OUT_M + SHUT_BOX_IN_M, float(z1 - z0)],
+    }
 
 
 def slab(door, alpha_deg):
@@ -1347,8 +1371,10 @@ def run(
             if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
                 # not swung home from beside the handle: the door is shut, the arm stays where it is
                 report["home"] = "not taken: the hand couldn't back clear of the handle; the arm stays"
-            elif not arm.go_to_preset("home", speed_scale=arm_speed):
-                raise dc.Refused("the arm stopped on the way home")
+            else:
+                world.push([shut_door_box(door)], "close_base: home, round the shut door and its handle")
+                if not arm.go_to_preset("home", speed_scale=arm_speed):
+                    raise dc.Refused("the arm stopped on the way home")
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:

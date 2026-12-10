@@ -276,7 +276,8 @@ def test_a_push_that_backed_off_itself_backs_clear_of_the_handle_then_goes_home(
     arm = _Arm()
     report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
     door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
-    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "home", no_boxes]
+    shut_in = ("world", ["fridge_hook_door_shut"])
+    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", shut_in, "home", no_boxes]
     assert report["backed_off"] and "home" not in report
     # from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the (level) line, the hand's turn kept
     moved = np.asarray(arm.back_off_args[0]) - [0.6, 0.2, 0.6]
@@ -285,10 +286,22 @@ def test_a_push_that_backed_off_itself_backs_clear_of_the_handle_then_goes_home(
     np.testing.assert_allclose(arm.back_off_args[1], [0.0, 0.0, 0.0, 1.0])
 
 
-def test_the_home_clearance_is_past_the_handles_depth():
+def test_the_shut_door_box_holds_the_handle_and_the_hand_backs_clear_of_it(door):
     from fridge_hook.world import HANDLE_PROTRUSION_M
 
-    assert bc.HOME_CLEAR_M == pytest.approx(HANDLE_PROTRUSION_M + 0.04)
+    assert bc.HANDLE_OUT_M == pytest.approx(HANDLE_PROTRUSION_M + 0.01)
+    assert bc.HOME_CLEAR_M - bc.HANDLE_OUT_M >= 0.02 + 0.02  # the planner's padding and 2 cm more
+    box = bc.shut_door_box(door)
+    yaw = np.radians(box["rpy_deg"][2])
+    along, out = np.array([np.cos(yaw), np.sin(yaw)]), np.asarray(door["front_n"][:2], float)
+    out /= np.linalg.norm(out)
+    c = np.asarray(box["position"][:2])
+    hinge, front = np.asarray(door["hinge"], float), np.asarray(door["front_c"][:2], float)
+    # along the front from the hinge to the free edge; from SHUT_BOX_IN_M behind the front plane to HANDLE_OUT_M out
+    assert float((c - hinge) @ along) == pytest.approx(bc.DOOR_WIDTH_M / 2, abs=1e-6)
+    assert float((c - front) @ out) + box["dims"][1] / 2 == pytest.approx(bc.HANDLE_OUT_M, abs=1e-6)
+    assert float((c - front) @ out) - box["dims"][1] / 2 == pytest.approx(-bc.SHUT_BOX_IN_M, abs=1e-6)
+    assert box["dims"][2] == pytest.approx(door["z"][1] - door["z"][0])
 
 
 def test_a_hand_that_cant_back_clear_of_the_handle_stays_rather_than_swing_home(monkeypatch, tmp_path, door):
@@ -567,8 +580,9 @@ def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_pa
     arm = _Arm()
     _run(monkeypatch, tmp_path, door, arm)
     door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
-    # the planned back-off (the push ended without its own), on clear of the handle, home
-    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "back-off", "home", no_boxes]
+    # the planned back-off (the push ended without its own), on clear of the handle, home round the shut door
+    shut_in = ("world", ["fridge_hook_door_shut"])
+    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "back-off", shut_in, "home", no_boxes]
 
 
 def test_a_refused_reach_round_takes_the_door_out_of_the_planner(monkeypatch, tmp_path, door):
