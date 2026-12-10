@@ -44,10 +44,10 @@ def test_a_ui_goals_attempts_share_a_camera_and_the_goal_drops_it():
         return {"executed": True}
 
     node._ui_run = ui_run
-    assert node._ui_goal("retrieve", None) == {"executed": True}
+    assert node._ui_goal("place_in_microwave", None) == {"executed": True}
     assert len(made) == 2 and seen[0] is seen[1] is seen[2] and seen[3] is not seen[0]
     assert node._goal_cameras is None  # nothing kept between goals
-    node._ui_goal("retrieve", None)
+    node._ui_goal("place_in_microwave", None)
     assert len(made) == 4  # the next goal builds its own
 
 
@@ -69,5 +69,5 @@ def test_a_camera_that_could_not_be_built_is_not_kept_and_a_failed_goal_drops_it
 
     node._ui_run = ui_run
     with pytest.raises(ValueError):
-        node._ui_goal("retrieve", None)
+        node._ui_goal("place_in_microwave", None)
     assert len(calls) == 2 and node._goal_cameras is None
