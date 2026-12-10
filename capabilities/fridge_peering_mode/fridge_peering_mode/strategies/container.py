@@ -56,7 +56,7 @@ from .. import shelf_grab as sg
 from ..items import from_front
 from ..obstacles import front_axes
 from . import NoWrist
-from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee, step_in_ee
+from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee
 
 # grab_container's node and the action this strategy needs on it (not there yet: proposed to its
 # owner, docs/grab-pipeline-spec.md "D: container")
@@ -68,16 +68,26 @@ DETECT_TIMEOUT_S = 15.0
 POLL_S = 0.02
 
 BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
-# Live fridge containers viewed at an oblique angle already have clean 0.90+ YOLO masks; accept
-# a single good frame without multi-frame spread/radius/RMS rejections (Alex 12-10 hotfix).
-LOCAL_BRIM_N_FRAMES = 1
-LOCAL_BRIM_TIMEOUT_S = 6.0
+# microwave_grab/rim_detection.py nearest-50 stationary multi-frame brim localization:
+# at the fridge's shallow viewing angle + partial depth dropouts, ring_in_frame fails or drifts,
+# while 5x5 local median/MAD + 50 nearest depth pixels lands directly on the front brim lip.
+NEAREST_DEPTH_RANGE = (0.2, 2.0)  # m, valid wrist depth range
+NEAREST_POINTS = 50  # nearest locally consistent brim pixels averaged per frame
+DEPTH_WINDOW = 5  # local 5x5 masked neighborhood for median/MAD outlier filter
+DEPTH_MIN_NEIGHBORS = 5
+DEPTH_OUTLIER_FLOOR_M = 0.01
+DEPTH_OUTLIER_MAD_SCALE = 3.0 * 1.4826
+BRIM_CONF = 0.5
+BRIM_CLASS = "grabber"
+LOCAL_BRIM_N_FRAMES = 3
+LOCAL_BRIM_MASK_IOU = 0.80
+LOCAL_BRIM_TIMEOUT_S = 10.0
 LOCAL_BRIM_RADIUS_TOL_M = 0.12
 LOCAL_BRIM_FIT_RMS_M = 0.08
 LOCAL_BRIM_AGREE_M = 1.0
 # Relaxed match tolerance so a noisy initial scan depth never rejects the real brim in front of EE.
 BRIM_MATCH_M = 0.45
-# Continuous YOLO watch during the final approach & slow creep-in: latch on first clean frame.
+# Continuous YOLO watch constants (retained for backwards-compatible tests/imports).
 APPROACH_WATCH_DIST_M = 0.80
 APPROACH_BBOX_FRAC = 0.020
 APPROACH_FAST_BBOX_FRAC = 0.020
@@ -91,7 +101,7 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
-    "grab_container_brim_offset_m": [0.053, 0.0, 0.090],
+    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
     "grab_container_direct_stream": True,
@@ -140,7 +150,7 @@ class Brim:
 
     def point_facing(self, yaw_deg: float) -> np.ndarray:
         """The outer edge an approach along `yaw_deg` (level) meets first."""
-        if self.centre is None:
+        if self.centre is None or self.evidence.get("method") == "nearest_50":
             return np.asarray(self.edge, dtype=float)
         y = math.radians(yaw_deg)
         return np.asarray(self.centre, dtype=float) - self.radius * np.array(
@@ -473,9 +483,88 @@ class _LockedModel:
         return getattr(self._model, name)
 
 
+def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Pairwise mask IoU (matches microwave_grab.rim_detection.mask_iou)."""
+    a = np.asarray(a, dtype=bool)
+    b = np.asarray(b, dtype=bool)
+    if a.shape != b.shape:
+        return 0.0
+    union = int(np.count_nonzero(a | b))
+    return float(np.count_nonzero(a & b) / union) if union else 0.0
+
+
+def select_depth_pixels(depth_m: np.ndarray, mask: np.ndarray):
+    """50 nearest locally consistent depth pixels inside `mask` (microwave_grab.rim_detection).
+
+    Filters out sparse neighborhoods (< 5 valid pixels in a 5x5 masked window) and isolated
+    depth spikes (|d - local_median| > max(1 cm, 3 * 1.4826 * local_MAD)) before ranking by
+    depth. Returns (ys, xs, stats).
+    """
+    dm = np.asarray(depth_m, dtype=np.float32)
+    m = np.asarray(mask, dtype=bool)
+    valid = (
+        m
+        & np.isfinite(dm)
+        & (dm > NEAREST_DEPTH_RANGE[0])
+        & (dm < NEAREST_DEPTH_RANGE[1])
+    )
+    ys, xs = np.nonzero(valid)
+    if not len(xs):
+        return ys, xs, {"valid_depth_px": 0, "depth_outliers_px": 0}
+    image = np.where(valid, dm, np.nan)
+    pad = DEPTH_WINDOW // 2
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(image, pad, constant_values=np.nan), (DEPTH_WINDOW, DEPTH_WINDOW)
+    )[ys, xs].reshape(len(xs), -1)
+    median = np.nanmedian(windows, axis=1)
+    mad = np.nanmedian(np.abs(windows - median[:, None]), axis=1)
+    tolerance = np.maximum(DEPTH_OUTLIER_FLOOR_M, DEPTH_OUTLIER_MAD_SCALE * mad)
+    keep = (np.isfinite(windows).sum(axis=1) >= DEPTH_MIN_NEIGHBORS) & (
+        np.abs(dm[ys, xs] - median) <= tolerance
+    )
+    stats = {"valid_depth_px": int(len(xs)), "depth_outliers_px": int((~keep).sum())}
+    ys, xs = ys[keep], xs[keep]
+    pick = np.argsort(dm[ys, xs], kind="stable")[:NEAREST_POINTS]
+    return ys[pick], xs[pick], stats
+
+
+def nearest_brim_point(
+    depth_m: np.ndarray,
+    mask: np.ndarray,
+    intr: tuple[float, float, float, float],
+    R_cam: np.ndarray,
+    t_cam: np.ndarray,
+):
+    """Mean of 50 nearest locally consistent brim depth pixels in arm_mount.
+
+    Returns (point_3d, info_dict) or (None, reason_str).
+    """
+    ys, xs, stats = select_depth_pixels(depth_m, mask)
+    if len(xs) < NEAREST_POINTS:
+        return None, (
+            f"{len(xs)} filtered brim pixels with depth (need {NEAREST_POINTS}; "
+            f"valid {stats['valid_depth_px']}, outliers {stats['depth_outliers_px']})"
+        )
+    zs = np.asarray(depth_m[ys, xs], dtype=float)
+    fx, fy, cx, cy = intr
+    cam = np.column_stack(((xs - cx) * zs / fx, (ys - cy) * zs / fy, zs))
+    pts = cam @ np.asarray(R_cam, dtype=float).T + np.asarray(t_cam, dtype=float)
+    point = pts.mean(axis=0)
+    return point, {
+        "mean_depth_m": round(float(zs.mean()), 4),
+        "depth_min_m": round(float(zs.min()), 4),
+        "depth_max_m": round(float(zs.max()), 4),
+        "spread_m": round(float(np.max(np.linalg.norm(pts - point, axis=1))), 4),
+        "valid_depth_px": stats["valid_depth_px"],
+        "depth_outliers_px": stats["depth_outliers_px"],
+        "mask_px": int(np.count_nonzero(mask)),
+    }
+
+
 class LocalBrim:
-    """In-process GPU YOLO brim detector running grab_container.grasp.detect_ring directly on
-    this capability's wrist camera frames (no cross-container call to grab_container)."""
+    """In-process GPU YOLO brim detector using microwave_grab's stationary multi-frame
+    mask-IoU + 50-nearest locally consistent depth pixels method directly on this capability's
+    wrist camera frames."""
 
     def __init__(self, loader: BrimModelLoader | None = None, detect_fn=None, log=lambda s: None):
         self._loader = loader if loader is not None else BrimModelLoader(log=log)
@@ -729,54 +818,159 @@ class LocalBrim:
         if self._wrist is None or isinstance(self._wrist, NoWrist):
             raise NoDetector("no wrist camera for local brim YOLO")
         model = self._loader.get(checkpoint=checkpoint)
-        if self._detect_fn is not None:
-            detect_ring = self._detect_fn
-            abort_cls = ()
-        else:
-            try:
-                from grab_container import grasp
-            except ImportError as exc:
-                raise NoDetector(
-                    f"grab_container not installed for local brim YOLO: {exc}"
-                ) from exc
-            detect_ring = grasp.detect_ring
-            abort_cls = (grasp.Abort,)
         t0 = time.monotonic()
-        cam = WristCameraAdapter(self._wrist, fresh=True)
-        try:
-            if self._detect_fn is not None:
-                edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
-            else:
-                try:
-                    from microwave_grab import brim_engine
+        if self._detect_fn is not None:
+            cam = WristCameraAdapter(self._wrist, fresh=True)
+            try:
+                edge, ev = self._detect_fn(cam, model, yaw_deg, checkpoint)
+            except Exception as e:
+                if type(e).__name__ == "Abort":
+                    raise BrimNotFound(str(e)) from e
+                raise
+            edge = np.asarray(edge, dtype=float)
+            r = float(ev.get("radius", BRIM_RADIUS_M))
+            y = math.radians(yaw_deg)
+            centre = np.array([edge[0] + r * math.cos(y), edge[1] + r * math.sin(y), edge[2]])
+            log(f"grab: local YOLO brim in {time.monotonic() - t0:.2f} s: {ev}")
+            return Brim(edge=edge, radius=r, centre=centre, evidence=dict(ev))
 
-                    extra_lock = brim_engine.LOCK
-                except ImportError:
-                    extra_lock = None
-                locked_model = _LockedModel(model, self._predict_lock, extra_lock)
-                ov = {
-                    k: v
-                    for k, v in (
-                        ("N_FRAMES", LOCAL_BRIM_N_FRAMES),
-                        ("DETECT_TIMEOUT_S", LOCAL_BRIM_TIMEOUT_S),
-                        ("RADIUS_TOL_M", LOCAL_BRIM_RADIUS_TOL_M),
-                        ("FIT_RMS_M", LOCAL_BRIM_FIT_RMS_M),
-                        ("AGREE_M", LOCAL_BRIM_AGREE_M),
+        try:
+            from microwave_grab import brim_engine
+
+            extra_lock = brim_engine.LOCK
+        except ImportError:
+            extra_lock = None
+        locked_model = _LockedModel(model, self._predict_lock, extra_lock)
+
+        # Stationary multi-frame detection with exact-timestamp TF (microwave_grab method):
+        # require LOCAL_BRIM_N_FRAMES consecutive agreeing brim masks (pairwise IoU >=
+        # LOCAL_BRIM_MASK_IOU), lift the 50 nearest locally consistent depth pixels per frame
+        # at each frame's exact TF timestamp, and average those per-frame points.
+        cam = WristCameraAdapter(self._wrist, exact_tf=True, fresh=True)
+        deadline = t0 + LOCAL_BRIM_TIMEOUT_S
+        last_stamp = None
+        streak: list[dict] = []
+        rejected: dict[str, int] = {}
+        attempts = 0
+        while time.monotonic() < deadline:
+            checkpoint()
+            got = cam.frame(timeout=0.25, after=last_stamp)
+            if got is None:
+                continue
+            bgr, dm = got
+            last_stamp = cam.stamp
+            attempts += 1
+            try:
+                R_cam, t_cam = cam.pose_in_base(last_stamp)
+                intr = cam.intrinsics()
+            except Exception as exc:  # noqa: BLE001
+                why = f"no TF/intrinsics ({type(exc).__name__})"
+                rejected[why] = rejected.get(why, 0) + 1
+                streak = []
+                continue
+            res = locked_model.predict(
+                bgr, conf=BRIM_CONF, retina_masks=True, verbose=False
+            )[0]
+            if res.masks is None or res.boxes is None or len(res.boxes) == 0:
+                rejected["no brim mask"] = rejected.get("no brim mask", 0) + 1
+                streak = []
+                continue
+            classes = res.boxes.cls.tolist()
+            names = getattr(res, "names", None) or {}
+            idx = [i for i, c in enumerate(classes) if names.get(int(c)) == BRIM_CLASS]
+            if not idx:
+                rejected[f"no {BRIM_CLASS!r} class"] = rejected.get(f"no {BRIM_CLASS!r} class", 0) + 1
+                streak = []
+                continue
+            best = max(idx, key=lambda i: float(res.boxes.conf[i]))
+            conf = float(res.boxes.conf[best])
+            mask = res.masks.data[best].cpu().numpy() > 0.5
+            if mask.shape != dm.shape:
+                import cv2
+
+                mask = (
+                    cv2.resize(
+                        mask.astype(np.uint8),
+                        (dm.shape[1], dm.shape[0]),
+                        interpolation=cv2.INTER_NEAREST,
                     )
-                    if hasattr(grasp, k)
-                }
-                with sg.constants(grasp, **ov):
-                    edge, ev = detect_ring(cam, locked_model, yaw_deg, checkpoint)
-        except Exception as e:
-            if isinstance(e, abort_cls) or type(e).__name__ == "Abort":
-                raise BrimNotFound(str(e)) from e
-            raise
-        edge = np.asarray(edge, dtype=float)
-        r = float(ev.get("radius", BRIM_RADIUS_M))
-        y = math.radians(yaw_deg)
-        centre = np.array([edge[0] + r * math.cos(y), edge[1] + r * math.sin(y), edge[2]])
-        log(f"grab: local YOLO brim in {time.monotonic() - t0:.2f} s: {ev}")
-        return Brim(edge=edge, radius=r, centre=centre, evidence=dict(ev))
+                    > 0
+                )
+            pt, info = nearest_brim_point(dm, mask, intr, R_cam, t_cam)
+            if pt is None:
+                if hasattr(self._wrist, "show_mask"):
+                    self._wrist.show_mask(
+                        cam.unrotate_mask(mask),
+                        label=f"brim {conf:.2f} (low depth)",
+                        clipped=True,
+                        hold_s=4.0,
+                    )
+                rejected[str(info)] = rejected.get(str(info), 0) + 1
+                streak = []
+                continue
+            if hasattr(self._wrist, "show_mask"):
+                self._wrist.show_mask(
+                    cam.unrotate_mask(mask),
+                    label=f"brim {conf:.2f} d={info['mean_depth_m']:.2f}m",
+                    clipped=False,
+                    hold_s=6.0,
+                )
+            ious = [mask_iou(mask, s["mask"]) for s in streak]
+            if any(iou < LOCAL_BRIM_MASK_IOU for iou in ious):
+                rejected["masks disagree with streak"] = (
+                    rejected.get("masks disagree with streak", 0) + 1
+                )
+                streak = []
+            streak.append({"mask": mask, "point": pt, "conf": conf, "info": info})
+            if len(streak) < LOCAL_BRIM_N_FRAMES:
+                continue
+            pts = np.asarray([s["point"] for s in streak], dtype=float)
+            edge = pts.mean(axis=0)
+            frames_spread = float(np.max(np.linalg.norm(pts - edge, axis=1)))
+            iou_min = (
+                min(
+                    mask_iou(a["mask"], b["mask"])
+                    for i, a in enumerate(streak)
+                    for b in streak[i + 1 :]
+                )
+                if len(streak) > 1
+                else 1.0
+            )
+            y = math.radians(yaw_deg)
+            centre = np.array(
+                [
+                    edge[0] + BRIM_RADIUS_M * math.cos(y),
+                    edge[1] + BRIM_RADIUS_M * math.sin(y),
+                    edge[2],
+                ]
+            )
+            ev = {
+                "method": "nearest_50",
+                "frames": len(streak),
+                "attempts": attempts,
+                "iou_min": round(iou_min, 3),
+                "conf": round(min(s["conf"] for s in streak), 3),
+                "mean_depth_m": round(float(np.mean([s["info"]["mean_depth_m"] for s in streak])), 4),
+                "frames_spread_m": round(frames_spread, 4),
+                "spread_m": round(max(s["info"]["spread_m"] for s in streak), 4),
+                "valid_depth_px": streak[-1]["info"]["valid_depth_px"],
+                "depth_outliers_px": streak[-1]["info"]["depth_outliers_px"],
+                "frame_points": np.round(pts, 4).tolist(),
+                "radius": BRIM_RADIUS_M,
+            }
+            log(
+                f"grab: local YOLO brim (nearest-50) in {time.monotonic() - t0:.2f} s: "
+                f"{len(streak)} frames agree (IoU >= {iou_min:.3f}) in {attempts} tries, "
+                f"d={ev['mean_depth_m']:.3f} m, per-frame {ev['frame_points']} -> "
+                f"edge {np.round(edge, 4).tolist()} (spread {frames_spread * 100:.1f} cm)"
+            )
+            return Brim(edge=edge, radius=BRIM_RADIUS_M, centre=centre, evidence=ev)
+
+        why_summary = "; ".join(f"{k} x{n}" for k, n in rejected.items()) or "no exact-TF frames"
+        raise BrimNotFound(
+            f"brim not seen in {LOCAL_BRIM_N_FRAMES} agreeing frames within "
+            f"{LOCAL_BRIM_TIMEOUT_S:.0f} s ({attempts} tries; rejected: {why_summary})"
+        )
 
 
 # ------------------------------------------------------------------ geometry (pure)
@@ -928,10 +1122,6 @@ class ContainerStrategy:
             and not isinstance(env.wrist, NoWrist)
         ):
             self.detector.set_wrist(env.wrist)
-            n = front_axes(front)[0]
-            yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
-            c_scan = brim_centre_scan(item, front, {**PARAMS, **cfg})
-            self.detector.start_approach_watch(c_scan, yaw)
         self._plan_ahead(item, front, cfg, env)
 
     def _plan_ahead(self, item, front, cfg, env) -> None:
@@ -1019,41 +1209,9 @@ class ContainerStrategy:
         if hasattr(self.detector, "set_wrist") and env is not None:
             self.detector.set_wrist(env.wrist)
         urdf = self.robot_description() if self.robot_description is not None else None
-        if (
-            execute
-            and isinstance(self.detector, LocalBrim)
-            and self.detector.peek_approach_brim() is None
-            and self.detector.watch_alive()
-        ):
-            ctx.progress("detect", 0.0, f"{cls.capitalize()}: moving in while spotting its brim")
-            log(f"grab: brim YOLO creeping in {BRIM_CREEP_IN_M * 100:.0f} cm while watching live")
-            step_in_ee(arm, front, BRIM_CREEP_IN_M, duration_s=1.2, ctx=ctx, log=log, urdf=urdf)
-            tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
-            yaw0, _ = approach_yaw(c_scan, tool, front)
-        brim = (
-            self.detector.take_approach_brim()
-            if isinstance(self.detector, LocalBrim)
-            else None
-        )
-        if brim is not None:
-            log(f"grab: using brim latched on approach (0.0 s wait): {brim.evidence}")
+        brim = None
         backed = 0
-        after_stamp = None
         while brim is None:
-            if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
-                clipped, edges, after_stamp = self.detector.check_clipped(
-                    ctx.checkpoint, log, after=after_stamp
-                )
-                if clipped:
-                    log(
-                        f"grab: {cls} brim mask clipped ({', '.join(edges)}) -- backing EE "
-                        f"{BACKOFF_STEP_M * 100:.0f} cm ({backed + 1}/{BACKOFF_MAX_STEPS})"
-                    )
-                    if step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
-                        backed += 1
-                        tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
-                        yaw0, _ = approach_yaw(c_scan, tool, front)
-                        continue
             try:
                 brim = self.detector.detect(yaw0, ctx.checkpoint, log)
                 break
@@ -1063,7 +1221,7 @@ class ContainerStrategy:
             except BrimNotFound as e:
                 if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
                     log(
-                        f"grab: {cls} brim not fitted ({e}) -- backing EE "
+                        f"grab: {cls} brim not detected ({e}) -- backing EE "
                         f"{BACKOFF_STEP_M * 100:.0f} cm ({backed + 1}/{BACKOFF_MAX_STEPS})"
                     )
                     if step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):

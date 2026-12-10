@@ -288,7 +288,7 @@ params:
   grab_cup_scene_offset_m: [0.008, -0.011, -0.005]
   grab_cup_look_back_m: 0.1
   grab_cup_as_can_extra_m: 0.01
-  grab_container_brim_offset_m: [0.053, 0.0, 0.090]
+  grab_container_brim_offset_m: [0.0, 0.0, 0.0]
   grab_container_look_back_m: 0.35
   grab_container_look_up_m: 0.10
 publishes:

@@ -466,3 +466,120 @@ def test_can_direct_stream_stays_clear_of_cup_then_streams_straight_in():
     assert p_grasp[0] - p_level[0] >= 0.12 - 1e-6
     assert np.isclose(p_level[2], p_grasp[2]) and np.isclose(p_level[1], p_grasp[1])
     assert np.allclose(streams[1][3], p_grasp)
+
+
+def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
+    """LocalBrim.detect uses microwave_grab's 5x5 median/MAD + 50-nearest depth pixels
+    across 3 agreeing frames (mask IoU >= 0.80) with exact TF."""
+    import types
+
+    from fridge_peering_mode.strategies import WristFrame
+    from fridge_peering_mode.strategies import container as ct
+
+    H, W = 60, 80
+    mask = np.zeros((H, W), dtype=bool)
+    mask[20:40, 30:50] = True  # 400 px
+    depth = np.full((H, W), 0.65, dtype=np.float32)  # back wall
+    depth[22:32, 32:42] = 0.30  # 100 px front brim lip
+    depth[25, 35] = 0.21  # isolated near spike -> must be rejected by 5x5 median/MAD
+
+    ys, xs, stats = ct.select_depth_pixels(depth, mask)
+    assert len(xs) == ct.NEAREST_POINTS
+    assert np.allclose(depth[ys, xs], 0.30)
+    assert stats["depth_outliers_px"] >= 1
+
+    # Camera optical frame: +z forward (arm +x), +x right (arm -y), +y down (arm -z)
+    R_S_cam = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    T_S_cam = np.eye(4)
+    T_S_cam[:3, :3] = R_S_cam
+    T_S_cam[:3, 3] = np.array([0.40, 0.0, 0.45])
+    K = np.array([[500.0, 0.0, 40.0], [0.0, 500.0, 30.0], [0.0, 0.0, 1.0]])
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._a = np.asarray(arr)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._a
+
+        def tolist(self):
+            return self._a.tolist()
+
+        def __getitem__(self, idx):
+            return _FakeTensor(self._a[idx])
+
+        def __float__(self):
+            return float(self._a)
+
+        def __len__(self):
+            return len(self._a)
+
+    class _FakeBoxes:
+        def __init__(self):
+            self.cls = _FakeTensor([0])
+            self.conf = _FakeTensor([0.92])
+
+        def __len__(self):
+            return 1
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, bgr, **_kw):
+            self.calls += 1
+            m = mask.copy()
+            if self.calls == 2:
+                # 2nd frame shifts mask far away -> IoU reset -> must gather 3 fresh agreeing frames
+                m[:] = False
+                m[0:10, 0:10] = True
+            res = types.SimpleNamespace(
+                names={0: "grabber"},
+                boxes=_FakeBoxes(),
+                masks=types.SimpleNamespace(data=_FakeTensor(m[None, :, :].astype(np.float32))),
+            )
+            return [res]
+
+    class _FakeWrist:
+        def __init__(self):
+            self._n = 0
+            self.exact_calls = 0
+            self.shown = []
+
+        def latest_stamp_ns(self):
+            return 100
+
+        def latest(self, *, exact_tf=False):
+            if exact_tf:
+                self.exact_calls += 1
+            self._n += 1
+            return WristFrame(
+                color=np.zeros((H, W, 3), dtype=np.uint8),
+                depth=depth.copy(),
+                K=K.copy(),
+                K_depth=K.copy(),
+                T_S_cam=T_S_cam.copy(),
+                stamp_ns=100 + self._n * 10,
+            )
+
+        def show_mask(self, m, label="", clipped=False, hold_s=6.0):
+            self.shown.append((label, clipped))
+
+    loader = ct.BrimModelLoader(load_fn=lambda log=None: _FakeModel())
+    brim_det = ct.LocalBrim(loader=loader)
+    wrist = _FakeWrist()
+    brim_det.set_wrist(wrist)
+    logs = []
+    got = brim_det.detect(0.0, lambda: None, logs.append)
+
+    assert wrist.exact_calls >= 4  # frame 1 + reset frame 2 + 3 agreeing frames
+    assert got.evidence["method"] == "nearest_50"
+    assert got.evidence["frames"] == 3
+    assert got.evidence["iou_min"] >= ct.LOCAL_BRIM_MASK_IOU
+    # Depth 0.30 m along camera +z (+x in arm_mount) from t_cam.x=0.40 -> edge.x == 0.70
+    assert abs(got.edge[0] - 0.70) < 0.005
+    assert np.allclose(got.point_facing(15.0), got.edge)
+    assert any("nearest-50" in s for s in logs)

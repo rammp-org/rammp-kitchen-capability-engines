@@ -299,8 +299,8 @@ class Scanner:
         }
         self.topics = (cfg["wrist_depth_topic"], cfg["wrist_camera_info_topic"])
         self._lock = threading.Lock()
-        self._depths = deque(maxlen=45)  # ~1.5 s at 30 Hz
-        self._colors = deque(maxlen=10)  # ~1 s at 10 Hz
+        self._depths = deque(maxlen=120)  # ~4 s at 30 Hz (covers gen_1_5's 0.6-0.9 s TF lag)
+        self._colors = deque(maxlen=90)  # ~3-9 s at 10-30 Hz
         # SAM 3 segments the NEXT colour frame after the call, but may answer seconds later
         # (its first call after start-up): the first frames that follow a call are kept here
         self._capture, self._capture_colors = [], []
